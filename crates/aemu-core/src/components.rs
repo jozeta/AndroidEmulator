@@ -55,6 +55,7 @@ pub(crate) async fn view(core: &SharedCore) -> ComponentsView {
                 api_level: sys.api_level.clone(),
                 android_version: android_version_name(&sys.api_level),
                 package_path: p.path.clone(),
+                abi: sys.abi.clone(),
                 installed: is_installed,
                 size: p.archive_for(&core.host).map_or(0, |a| a.size),
                 channel: p.channel,
@@ -181,11 +182,14 @@ pub(crate) fn install(core: &SharedCore, path: String) -> Result<(), UserError> 
     {
         let mut installs = core.installs();
         if installs.contains_key(&path) {
-            return Err(uerr(
+            drop(installs);
+            let error = uerr(
                 format!("{path} is already being installed"),
                 "Wait for it to finish.",
                 "",
-            ));
+            );
+            core.emit(Event::InstallRejected { path, error });
+            return Ok(());
         }
         installs.insert(path.clone(), token.clone());
     }
@@ -195,9 +199,10 @@ pub(crate) fn install(core: &SharedCore, path: String) -> Result<(), UserError> 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<ComponentEvent>(64);
         let forward = {
             let core = core.clone();
+            let requested = path.clone();
             tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
-                    core.emit(Event::ComponentProgress(ev));
+                    core.emit(Event::ComponentProgress(as_requested(ev, &requested)));
                 }
             })
         };
@@ -219,6 +224,18 @@ pub(crate) fn install(core: &SharedCore, path: String) -> Result<(), UserError> 
         }
     });
     Ok(())
+}
+
+/// A dependency that fails makes the requested install fail: report it under
+/// the requested path, so whoever asked sees exactly one ending.
+fn as_requested(ev: ComponentEvent, requested: &str) -> ComponentEvent {
+    match ev {
+        ComponentEvent::Failed { error, .. } => ComponentEvent::Failed {
+            path: requested.to_string(),
+            error,
+        },
+        other => other,
+    }
 }
 
 pub(crate) fn cancel(core: &SharedCore, path: &str) {
@@ -328,6 +345,38 @@ mod tests {
             "36",
             &[],
             g
+        ));
+    }
+}
+
+#[cfg(test)]
+mod install_event_tests {
+    use super::*;
+    use aemu_sdk::Phase;
+
+    #[test]
+    fn a_failed_dependency_ends_the_requested_install() {
+        let error = uerr("Download failed", "Try again.", "");
+        let ev = ComponentEvent::Failed {
+            path: "platform-tools".into(),
+            error: error.clone(),
+        };
+        match as_requested(ev, "system-images;android-36;google_apis;arm64-v8a") {
+            ComponentEvent::Failed { path, error: e } => {
+                assert_eq!(path, "system-images;android-36;google_apis;arm64-v8a");
+                assert_eq!(e, error);
+            }
+            other => panic!("{other:?}"),
+        }
+        let progress = ComponentEvent::Progress {
+            path: "platform-tools".into(),
+            phase: Phase::Downloading,
+            done: 1,
+            total: 2,
+        };
+        assert!(matches!(
+            as_requested(progress, "x"),
+            ComponentEvent::Progress { path, .. } if path == "platform-tools"
         ));
     }
 }

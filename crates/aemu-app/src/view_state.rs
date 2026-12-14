@@ -124,6 +124,8 @@ pub struct ViewState {
     pub install_failed: bool,
     /// Installs that ended since the app last looked: `(path, succeeded)`.
     pub finished_installs: Vec<(String, bool)>,
+    /// Answers to `CreateDevice` since the app last looked: `true` if created.
+    pub device_answers: Vec<bool>,
     pub messages: Vec<Message>,
     /// Devices with a frame waiting in the core's frame store (the device
     /// window reads them).
@@ -147,6 +149,7 @@ impl ViewState {
             installing: BTreeSet::new(),
             install_failed: false,
             finished_installs: vec![],
+            device_answers: vec![],
             messages: vec![],
             pending_frames: BTreeSet::new(),
             quit: Quit::new(),
@@ -224,6 +227,16 @@ impl ViewState {
                 self.restart_required = restart_required;
             }
             Event::ComponentProgress(ev) => self.on_component_event(ev),
+            Event::InstallRejected { path, error } => {
+                self.finished_installs.push((path, false));
+                self.push_error(error);
+            }
+            Event::DeviceCreated(result) => {
+                self.device_answers.push(result.is_ok());
+                if let Err(e) = result {
+                    self.push_error(e);
+                }
+            }
             Event::Devices(devices) => {
                 self.devices = devices;
                 self.devices_loaded = true;
@@ -533,5 +546,19 @@ mod tests {
             s.finished_installs,
             [("system-images;x".to_string(), false)]
         );
+    }
+
+    #[test]
+    fn rejected_install_and_create_answers_reach_the_wizard() {
+        let mut s = ViewState::new();
+        s.apply(Event::InstallRejected {
+            path: "p".into(),
+            error: err("busy"),
+        });
+        assert_eq!(s.finished_installs, [("p".to_string(), false)]);
+        s.apply(Event::DeviceCreated(Err(err("bad name"))));
+        s.apply(Event::DeviceCreated(Ok("id".into())));
+        assert_eq!(s.device_answers, [false, true]);
+        assert_eq!(s.messages.len(), 2, "one banner per failure, no more");
     }
 }

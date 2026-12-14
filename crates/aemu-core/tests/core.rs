@@ -307,6 +307,10 @@ mod unix {
             |e| matches!(e, Event::Devices(l) if l.is_empty()),
         );
         h.send(Command::CreateDevice(spec("My Pixel")));
+        let created = h.wait_for("the create answer", |e| {
+            matches!(e, Event::DeviceCreated(_))
+        });
+        assert!(matches!(created, Event::DeviceCreated(Ok(id)) if !id.is_empty()));
         let e = h.wait_for(
             "the new device",
             |e| matches!(e, Event::Devices(l) if !l.is_empty()),
@@ -555,7 +559,18 @@ mod unix {
         });
         h.wait_error("isn't running");
         h.send(Command::CreateDevice(spec("   ")));
-        h.wait_error("name can't be used");
+        let answer = h.wait_for("the create answer", |e| {
+            matches!(e, Event::DeviceCreated(_))
+        });
+        assert!(
+            matches!(answer, Event::DeviceCreated(Err(u)) if u.title.contains("name can't be used"))
+        );
+        // The failure is answered once, not also as a generic error.
+        assert!(
+            !h.seen
+                .iter()
+                .any(|e| matches!(e, Event::Error(u) if u.title.contains("name can't be used")))
+        );
         h.send(Command::CopyToolsEnv);
         let e = h.wait_for("clipboard", |e| matches!(e, Event::Clipboard(_)));
         let want = format!("ADB_SERVER_SOCKET=tcp:127.0.0.1:{}", h.adb_port);
@@ -644,6 +659,18 @@ mod unix {
             (false, 1234, false)
         );
         assert_eq!(v.licenses_pending.len(), 1);
+        assert_eq!(img.abi, aemu_platform::Host::current().image_abi());
+
+        // Without the license the install ends at once, under the asked path.
+        let path = img.package_path.clone();
+        h.send(Command::InstallComponent(path.clone()));
+        let e = h.wait_for("the install ending", |e| {
+            matches!(e, Event::ComponentProgress(ComponentEvent::Failed { .. }))
+        });
+        assert!(matches!(
+            e,
+            Event::ComponentProgress(ComponentEvent::Failed { path: p, .. }) if p == path
+        ));
 
         h.send(Command::AcceptLicense("android-sdk-license".into()));
         h.wait_for(

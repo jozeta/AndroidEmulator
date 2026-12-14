@@ -9,7 +9,7 @@ use crate::theme;
 use crate::widgets::{Message, banner, card, muted, primary_button, truncate};
 use aemu_core::{
     AvdSpec, Channel, Command, ComponentsView, DeviceKind, DeviceProfile, FormFactor, ImageChoice,
-    builtin_profiles,
+    UserError, builtin_profiles,
 };
 use egui::{
     Frame, Id, Margin, Modal, ProgressBar, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit,
@@ -22,6 +22,13 @@ pub const RAM_STEP: u32 = 512;
 pub const CORES_RANGE: (u32, u32) = (1, 8);
 pub const STORAGE_RANGE: (u32, u32) = (2, 64);
 pub const NAME_MAX: usize = 64;
+
+const KIND_PLAY_STORE: &str = "Play Store: for normal app testing. Has the Play Store. No root, so HTTPS \
+     decryption and Frida are limited.";
+const KIND_RESEARCH: &str = "Research: for security testing. Root, system certificates and Frida. No Play \
+     Store app.";
+const INTEGRITY_NOTE: &str = "Apps that check device integrity (some banking apps and games) don't run on any \
+     emulator.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardStep {
@@ -55,6 +62,8 @@ pub struct WizardState {
     /// The user typed the name, so a new profile or version doesn't replace it.
     name_edited: bool,
     pending: Option<PendingCreate>,
+    /// `CreateDevice` was sent and the core hasn't answered yet.
+    creating: bool,
 }
 
 /// The API level as a sortable pair (`"36.1"` is `(36, 1)`); unknown text sorts first.
@@ -108,13 +117,26 @@ pub fn clean_name(name: &str) -> Result<String, &'static str> {
     }
 }
 
-fn in_range(value: u32, (low, high): (u32, u32)) -> bool {
-    (low..=high).contains(&value)
+/// Why the version list is empty, for the user.
+pub fn empty_versions_reason(
+    images: &[ImageChoice],
+    kind: DeviceKind,
+    show_previews: bool,
+    host_abi: &str,
+) -> &'static str {
+    let of_kind: Vec<&ImageChoice> = images.iter().filter(|i| i.kind == kind).collect();
+    let fitting: Vec<&&ImageChoice> = of_kind.iter().filter(|i| i.abi == host_abi).collect();
+    if !of_kind.is_empty() && fitting.is_empty() {
+        "None of the Android versions for this type run on this computer."
+    } else if !show_previews && fitting.iter().any(|i| i.channel != Channel::Stable) {
+        "Only preview versions are available. Tick Show preview versions."
+    } else {
+        "No Android versions are available. Open Components and check for updates."
+    }
 }
 
-/// The system image's ABI: the last segment of its package path.
-fn image_abi(image: &ImageChoice) -> &str {
-    image.package_path.rsplit(';').next().unwrap_or("")
+fn in_range(value: u32, (low, high): (u32, u32)) -> bool {
+    (low..=high).contains(&value)
 }
 
 impl Default for WizardState {
@@ -138,6 +160,7 @@ impl WizardState {
             show_previews: false,
             name_edited: false,
             pending: None,
+            creating: false,
         }
     }
 
@@ -166,7 +189,7 @@ impl WizardState {
     }
 
     pub fn back(&mut self) {
-        if self.pending.is_some() {
+        if self.busy() {
             return;
         }
         self.step = match self.step {
@@ -176,6 +199,20 @@ impl WizardState {
             WizardStep::Details => WizardStep::Profile,
             WizardStep::Confirm => WizardStep::Details,
         };
+    }
+
+    /// Unticking previews also drops a preview that was already chosen.
+    pub fn set_show_previews(&mut self, show: bool) {
+        self.show_previews = show;
+        if !show
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|i| i.channel != Channel::Stable)
+        {
+            self.image = None;
+            self.refresh_name();
+        }
     }
 
     /// Choosing another kind drops the version (each kind has its own images).
@@ -249,7 +286,7 @@ impl WizardState {
         if image.kind != kind {
             return Err("The Android version doesn't match the device type");
         }
-        if image_abi(image) != host_abi {
+        if image.abi != host_abi {
             return Err("This Android version doesn't run on this computer");
         }
         let display_name = self.check_details()?;
@@ -274,6 +311,7 @@ impl WizardState {
             return Err("Choose an Android version");
         };
         if image.installed {
+            self.creating = true;
             return Ok(Command::CreateDevice(spec));
         }
         let path = image.package_path.clone();
@@ -302,7 +340,24 @@ impl WizardState {
             return None;
         }
         let pending = self.pending.take()?;
-        ok.then_some(Command::CreateDevice(pending.spec))
+        if ok {
+            self.creating = true;
+            Some(Command::CreateDevice(pending.spec))
+        } else {
+            None
+        }
+    }
+
+    /// An image is downloading, or the create is waiting for the core.
+    pub fn busy(&self) -> bool {
+        self.pending.is_some() || self.creating
+    }
+
+    /// The core answered `CreateDevice`. Returns true when the wizard is done;
+    /// on a rejection it stays on Confirm so the choices are kept.
+    pub fn on_device_created(&mut self, ok: bool) -> bool {
+        self.creating = false;
+        ok
     }
 }
 
@@ -354,9 +409,9 @@ pub fn show(
                 WizardStep::Confirm => confirm_step(ui, w, v, actions),
             });
         ui.add_space(8.0);
-        footer(ui, w, v, actions)
+        footer(ui, w, v, messages, actions)
     });
-    response.inner || (response.should_close() && w.installing().is_none())
+    response.inner || (response.should_close() && !w.busy())
 }
 
 fn step_title(step: WizardStep) -> &'static str {
@@ -400,16 +455,8 @@ fn choice(ui: &mut Ui, selected: bool, title: &str, lines: &[&str]) -> bool {
 
 fn kind_step(ui: &mut Ui, w: &mut WizardState) {
     let options = [
-        (
-            DeviceKind::PlayStore,
-            "Play Store: for normal app testing. Has the Play Store. No root, so HTTPS \
-             decryption and Frida are limited.",
-        ),
-        (
-            DeviceKind::Research,
-            "Research: for security testing. Root, system certificates and Frida. No Play \
-             Store app.",
-        ),
+        (DeviceKind::PlayStore, KIND_PLAY_STORE),
+        (DeviceKind::Research, KIND_RESEARCH),
     ];
     for (kind, text) in options {
         let (title, rest) = text.split_once(": ").unwrap_or((kind.label(), text));
@@ -435,24 +482,26 @@ fn version_step(ui: &mut Ui, w: &mut WizardState, v: &WizardView) {
         return;
     };
     if kind == DeviceKind::PlayStore {
-        muted(
-            ui,
-            "Apps that check device integrity (some banking apps and games) don't run on any \
-             emulator.",
-        );
+        muted(ui, INTEGRITY_NOTE);
         ui.add_space(4.0);
     }
-    ui.checkbox(&mut w.show_previews, "Show preview versions");
+    let mut previews = w.show_previews;
+    if ui
+        .checkbox(&mut previews, "Show preview versions")
+        .changed()
+    {
+        w.set_show_previews(previews);
+    }
     ui.add_space(4.0);
     let host_abi = v.host_abi;
     let versions: Vec<&ImageChoice> = versions_for(&v.view.images, kind, w.show_previews)
         .into_iter()
-        .filter(|i| image_abi(i) == host_abi)
+        .filter(|i| i.abi == host_abi)
         .collect();
     if versions.is_empty() {
         muted(
             ui,
-            "No Android versions are available. Open Components and check for updates.",
+            empty_versions_reason(&v.view.images, kind, w.show_previews, host_abi),
         );
     }
     let picked = w.image.as_ref().map(|i| i.package_path.clone());
@@ -571,6 +620,16 @@ fn confirm_step(ui: &mut Ui, w: &WizardState, v: &WizardView, actions: &mut Vec<
     if image.installed {
         return;
     }
+    if w.installing().is_none() {
+        muted(
+            ui,
+            format!(
+                "The Android image is downloaded first ({}).",
+                format_bytes(image.size)
+            ),
+        );
+        ui.add_space(4.0);
+    }
     if let Some(path) = w.installing() {
         match v.progress.get(path) {
             Some(p) => {
@@ -594,19 +653,17 @@ fn confirm_step(ui: &mut Ui, w: &WizardState, v: &WizardView, actions: &mut Vec<
                 actions,
             );
         });
-    } else {
-        muted(
-            ui,
-            format!(
-                "The Android image is downloaded first ({}).",
-                format_bytes(image.size)
-            ),
-        );
     }
 }
 
 /// Back, Next and Create. Returns true when the wizard should close.
-fn footer(ui: &mut Ui, w: &mut WizardState, v: &WizardView, actions: &mut Vec<Action>) -> bool {
+fn footer(
+    ui: &mut Ui,
+    w: &mut WizardState,
+    v: &WizardView,
+    messages: &mut Vec<Message>,
+    actions: &mut Vec<Action>,
+) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
         if w.installing().is_some() {
@@ -615,6 +672,11 @@ fn footer(ui: &mut Ui, w: &mut WizardState, v: &WizardView, actions: &mut Vec<Ac
             {
                 actions.push(Action::Send(cmd));
             }
+            return;
+        }
+        if w.busy() {
+            ui.spinner();
+            ui.label("Creating the device…");
             return;
         }
         if w.step == WizardStep::Confirm {
@@ -628,11 +690,15 @@ fn footer(ui: &mut Ui, w: &mut WizardState, v: &WizardView, actions: &mut Vec<Ac
             let response = primary_button(ui, !needs_license, label);
             if needs_license {
                 response.on_disabled_hover_text("Accept the license first");
-            } else if response.clicked()
-                && let Ok(cmd) = w.begin_create(v.host_abi)
-            {
-                close = matches!(cmd, Command::CreateDevice(_));
-                actions.push(Action::Send(cmd));
+            } else if response.clicked() {
+                match w.begin_create(v.host_abi) {
+                    Ok(cmd) => actions.push(Action::Send(cmd)),
+                    Err(reason) => messages.push(Message::error(UserError {
+                        title: reason.into(),
+                        next_step: "Go back and check your choices.".into(),
+                        details: String::new(),
+                    })),
+                }
             }
         } else if primary_button(ui, w.can_next(), "Next").clicked() {
             w.next();
@@ -657,6 +723,7 @@ mod tests {
             api_level: api.into(),
             android_version: api.into(),
             package_path: format!("system-images;android-{api};google_apis;arm64-v8a"),
+            abi: "arm64-v8a".into(),
             installed,
             size: 1_000_000,
             channel,
@@ -840,5 +907,85 @@ mod tests {
         assert_eq!(w.step, WizardStep::Confirm);
         // A late success for it must not create anything either.
         assert!(w.on_install_result(path, true).is_none());
+    }
+
+    #[test]
+    fn device_answer_closes_only_on_success() {
+        let mut w = complete(true);
+        w.step = WizardStep::Confirm;
+        w.begin_create("arm64-v8a").expect("spec");
+        assert!(w.busy());
+        assert!(
+            !w.on_device_created(false),
+            "a rejection keeps the wizard open"
+        );
+        assert!(!w.busy());
+        assert_eq!(w.step, WizardStep::Confirm);
+        w.begin_create("arm64-v8a").expect("spec");
+        assert!(w.on_device_created(true));
+    }
+
+    #[test]
+    fn install_success_then_creating_until_answered() {
+        let mut w = complete(false);
+        let path = "system-images;android-35;google_apis;arm64-v8a";
+        w.begin_create("arm64-v8a").expect("spec");
+        assert!(w.on_install_result(path, true).is_some());
+        assert!(w.busy(), "still busy until the core answers the create");
+        assert!(w.installing().is_none());
+        assert!(w.on_device_created(true));
+    }
+
+    #[test]
+    fn busy_wizard_cannot_go_back() {
+        let mut w = complete(true);
+        w.step = WizardStep::Confirm;
+        w.begin_create("arm64-v8a").expect("spec");
+        w.back();
+        assert_eq!(w.step, WizardStep::Confirm);
+    }
+
+    #[test]
+    fn unticking_previews_drops_a_preview_selection() {
+        let mut w = WizardState::new();
+        w.pick_kind(DeviceKind::Research);
+        w.set_show_previews(true);
+        w.pick_image(&image(DeviceKind::Research, "37", Channel::Beta, false));
+        w.set_show_previews(false);
+        assert!(w.image.is_none());
+        w.set_show_previews(true);
+        w.pick_image(&image(DeviceKind::Research, "36", Channel::Stable, false));
+        w.set_show_previews(false);
+        assert!(w.image.is_some(), "a stable choice stays");
+    }
+
+    #[test]
+    fn empty_version_list_explains_itself() {
+        let beta = vec![image(DeviceKind::Research, "37", Channel::Beta, false)];
+        let r = empty_versions_reason(&beta, DeviceKind::Research, false, "arm64-v8a");
+        assert!(r.contains("Show preview versions"), "{r}");
+        let r = empty_versions_reason(&beta, DeviceKind::Research, true, "x86_64");
+        assert!(r.contains("this computer"), "{r}");
+        let r = empty_versions_reason(&[], DeviceKind::Research, false, "arm64-v8a");
+        assert!(r.contains("Components"), "{r}");
+    }
+
+    #[test]
+    fn copy_is_pinned() {
+        assert_eq!(
+            KIND_PLAY_STORE,
+            "Play Store: for normal app testing. Has the Play Store. No root, so HTTPS \
+             decryption and Frida are limited."
+        );
+        assert_eq!(
+            KIND_RESEARCH,
+            "Research: for security testing. Root, system certificates and Frida. No Play \
+             Store app."
+        );
+        assert_eq!(
+            INTEGRITY_NOTE,
+            "Apps that check device integrity (some banking apps and games) don't run on any \
+             emulator."
+        );
     }
 }

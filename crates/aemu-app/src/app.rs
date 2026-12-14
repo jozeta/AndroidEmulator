@@ -125,16 +125,23 @@ impl App {
         self.forward_installs();
     }
 
-    /// Tells the wizard about finished installs; it creates its device once
-    /// its image is in, and closes.
+    /// Tells the wizard about finished installs (it creates its device once
+    /// its image is in) and about the core's answer to the create (it closes
+    /// on success and stays open on a rejection).
     fn forward_installs(&mut self) {
         for (path, ok) in std::mem::take(&mut self.state.finished_installs) {
             let Some(w) = &mut self.wizard else {
                 continue;
             };
             if let Some(command) = w.on_install_result(&path, ok) {
-                self.wizard = None;
                 self.send(command);
+            }
+        }
+        for ok in std::mem::take(&mut self.state.device_answers) {
+            if let Some(w) = &mut self.wizard
+                && w.on_device_created(ok)
+            {
+                self.wizard = None;
             }
         }
     }

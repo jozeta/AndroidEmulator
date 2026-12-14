@@ -80,6 +80,8 @@ pub struct ImageChoice {
     pub api_level: String,
     pub android_version: String,
     pub package_path: String,
+    /// The image's ABI (`arm64-v8a`, `x86_64`), from the repository data.
+    pub abi: String,
     pub installed: bool,
     /// Download size in bytes.
     pub size: u64,
@@ -99,6 +101,15 @@ pub enum Event {
         restart_required: bool,
     },
     ComponentProgress(ComponentEvent),
+    /// `InstallComponent` was refused before it started (for example the
+    /// package is already being installed). Nothing else follows for it.
+    InstallRejected {
+        path: String,
+        error: UserError,
+    },
+    /// Answer to `CreateDevice`: the new device's id, or why it failed. Sent
+    /// before the new `Devices` list.
+    DeviceCreated(Result<String, UserError>),
     Devices(Vec<DeviceSummary>),
     /// A new frame for this device is in [`CoreHandle::frames`]. Sent at most
     /// once until the UI has read the frame: the UI must call

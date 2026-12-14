@@ -1,8 +1,8 @@
 //! Device list and AVD file operations (create, edit, clone, delete,
 //! snapshot removal while stopped).
 
-use crate::DeviceSummary;
 use crate::state::{BusyGuard, Core, SharedCore, busy, is_active, uerr};
+use crate::{DeviceSummary, Event};
 use aemu_avd::{
     Avd, AvdError, AvdSpec, android_version_name, clone_avd, create_avd, delete_avd, dir_size,
     is_locked, list_avds, list_snapshots, update_hardware,
@@ -143,10 +143,17 @@ fn avd_error(e: AvdError, title: &str) -> UserError {
     }
 }
 
+/// Creates the device and answers with `Event::DeviceCreated` (the failure
+/// is not also reported as a generic `Event::Error`).
 pub(crate) fn create(core: &Core, spec: &AvdSpec) -> Result<(), UserError> {
-    create_avd(&core.paths.avd_home, spec)
-        .map_err(|e| avd_error(e, "Couldn't create the device"))?;
-    core.emit_devices();
+    let result = create_avd(&core.paths.avd_home, spec)
+        .map(|avd| avd.id)
+        .map_err(|e| avd_error(e, "Couldn't create the device"));
+    let created = result.is_ok();
+    core.emit(Event::DeviceCreated(result));
+    if created {
+        core.emit_devices();
+    }
     Ok(())
 }
 
