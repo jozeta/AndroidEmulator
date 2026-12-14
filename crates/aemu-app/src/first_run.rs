@@ -20,6 +20,8 @@ pub struct Progress {
 pub struct FirstRunView<'a> {
     pub view: &'a ComponentsView,
     pub refresh: Refresh,
+    /// The license on screen has been visible long enough to accept.
+    pub license_armed: bool,
     pub accel: &'a AccelState,
     /// The acceleration check needs the emulator.
     pub emulator_installed: bool,
@@ -67,7 +69,18 @@ fn body(ui: &mut Ui, v: &FirstRunView, actions: &mut Vec<Action>) {
             }
         }),
         Refresh::Done => match v.view.licenses_pending.first() {
-            Some(license) => license_step(ui, v.view.licenses_pending.len(), license, actions),
+            Some(license) => {
+                ui.push_id(&license.id, |ui| {
+                    license_step(
+                        ui,
+                        v.view.licenses_pending.len(),
+                        license,
+                        v.license_armed,
+                        actions,
+                    )
+                })
+                .inner
+            }
             None => {
                 card(ui, |ui| {
                     ui.label(RichText::new("Step 2: Hardware acceleration").strong());
@@ -84,6 +97,7 @@ fn license_step(
     ui: &mut Ui,
     pending: usize,
     license: &aemu_core::License,
+    armed: bool,
     actions: &mut Vec<Action>,
 ) {
     card(ui, |ui| {
@@ -125,7 +139,10 @@ fn license_step(
             });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if primary_button(ui, true, "Accept").clicked() {
+            let accept = primary_button(ui, armed, "Accept");
+            if !armed {
+                accept.on_disabled_hover_text("Read the license first");
+            } else if accept.clicked() {
                 actions.push(Action::Send(Command::AcceptLicense(license.id.clone())));
             }
             if ui.button("Decline and quit").clicked() {

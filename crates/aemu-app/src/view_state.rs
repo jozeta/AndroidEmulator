@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Banners kept at once; older ones are dropped.
 const MAX_MESSAGES: usize = 4;
+/// Seconds a license must be on screen before it can be accepted.
+pub const LICENSE_ARM_AFTER: f64 = 1.0;
 /// Seconds after which a stuck quit offers "Quit anyway".
 pub const FORCE_QUIT_AFTER: f64 = 15.0;
 
@@ -125,6 +127,8 @@ pub struct ViewState {
     /// window reads them).
     pub pending_frames: BTreeSet<String>,
     pub quit: Quit,
+    /// The license on screen and when it first appeared.
+    license_shown: Option<(String, f64)>,
 }
 
 impl ViewState {
@@ -143,6 +147,20 @@ impl ViewState {
             messages: vec![],
             pending_frames: BTreeSet::new(),
             quit: Quit::new(),
+            license_shown: None,
+        }
+    }
+
+    /// Whether Accept may be clicked for this license: it must have been
+    /// on screen for [`LICENSE_ARM_AFTER`] seconds, so a double click or a
+    /// click during a switch can't accept a license nobody has seen.
+    pub fn license_armed(&mut self, id: &str, now: f64) -> bool {
+        match &self.license_shown {
+            Some((shown, since)) if shown == id => now - since >= LICENSE_ARM_AFTER,
+            _ => {
+                self.license_shown = Some((id.to_string(), now));
+                false
+            }
         }
     }
 
@@ -455,6 +473,18 @@ mod tests {
         assert_eq!(s.messages.len(), 1);
         assert!(!s.quit.request(0.0), "no Quit is sent to a dead core");
         assert!(s.quit.is_ready());
+    }
+
+    #[test]
+    fn accept_is_armed_after_a_second_and_resets_per_license() {
+        let mut s = ViewState::new();
+        assert!(!s.license_armed("a", 10.0));
+        assert!(!s.license_armed("a", 10.5));
+        assert!(s.license_armed("a", 11.0));
+        // The next license starts its own timer, even right after a click.
+        assert!(!s.license_armed("b", 11.1));
+        assert!(!s.license_armed("b", 11.9));
+        assert!(s.license_armed("b", 12.1));
     }
 
     #[test]

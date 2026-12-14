@@ -297,12 +297,30 @@ impl eframe::App for App {
                     ui.vertical_centered(|ui| ui.spinner());
                 } else if state.needs_first_run() {
                     let emulator_installed = state.emulator_installed();
+                    let now = ui.ctx().input(|i| i.time);
+                    let pending = state
+                        .view
+                        .as_ref()
+                        .and_then(|v| v.licenses_pending.first())
+                        .map(|l| l.id.clone());
+                    let license_armed = match pending {
+                        Some(id) => {
+                            let armed = state.license_armed(&id, now);
+                            if !armed {
+                                // Enable the button without waiting for input.
+                                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                            }
+                            armed
+                        }
+                        None => false,
+                    };
                     if let Some(view) = &state.view {
                         first_run::show(
                             ui,
                             &FirstRunView {
                                 view,
                                 refresh: state.refresh,
+                                license_armed,
                                 accel: &state.accel,
                                 emulator_installed,
                                 progress: &state.progress,
