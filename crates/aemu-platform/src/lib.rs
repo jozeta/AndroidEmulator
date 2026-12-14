@@ -1,9 +1,13 @@
 //! Host detection, application paths and version for AndroidEmulator.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod accel;
+pub mod disk;
 pub mod host;
 pub mod paths;
 
+pub use accel::{AccelStatus, WINDOWS_ACCEL_HELP, parse_accel_check};
+pub use disk::free_space;
 pub use host::{Host, HostArch, HostOs};
 pub use paths::{AppPaths, PlatformError};
 
