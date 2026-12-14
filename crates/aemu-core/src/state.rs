@@ -73,33 +73,26 @@ pub(crate) struct Recording {
 pub(crate) struct Live {
     pub state: RunState,
     pub display_name: String,
-    /// Started by this app (we hold the process); false for devices found
-    /// running at startup.
-    pub spawned: bool,
     /// Control channel of the device's supervisor task (None once it ended).
     pub ctl: Option<UnboundedSender<Ctl>>,
     pub client: Option<EmulatorClient>,
     pub input: Option<UnboundedSender<Input>>,
     pub console_port: Option<u16>,
+    pub grpc_port: Option<u16>,
     pub stream: Option<AbortHandle>,
     pub recording: Option<Recording>,
 }
 
 impl Live {
-    pub(crate) fn new(
-        state: RunState,
-        display_name: String,
-        spawned: bool,
-        ctl: UnboundedSender<Ctl>,
-    ) -> Self {
+    pub(crate) fn new(state: RunState, display_name: String, ctl: UnboundedSender<Ctl>) -> Self {
         Live {
             state,
             display_name,
-            spawned,
             ctl: Some(ctl),
             client: None,
             input: None,
             console_port: None,
+            grpc_port: None,
             stream: None,
             recording: None,
         }
@@ -111,6 +104,7 @@ impl Live {
         self.client = None;
         self.input = None;
         self.console_port = None;
+        self.grpc_port = None;
         self.recording = None;
         if let Some(s) = self.stream.take() {
             s.abort();
@@ -129,10 +123,12 @@ pub(crate) struct Knobs {
     pub pictures_dir: Option<PathBuf>,
     pub console_token_home: Option<PathBuf>,
     pub check_accel: bool,
+    pub pick_ports: Option<crate::PortPicker>,
 }
 
 impl Knobs {
-    pub(crate) fn from_options(o: &CoreOptions) -> Self {
+    /// Takes the port picker out of `o`; copies the rest.
+    pub(crate) fn from_options(o: &mut CoreOptions) -> Self {
         Knobs {
             skip_grpc: o.skip_grpc,
             emulator_bin: o.emulator_bin.clone(),
@@ -143,6 +139,7 @@ impl Knobs {
             pictures_dir: o.pictures_dir.clone(),
             console_token_home: o.console_token_home.clone(),
             check_accel: o.check_accel,
+            pick_ports: o.pick_ports.take(),
         }
     }
 }
@@ -260,6 +257,14 @@ impl Core {
                 )
             }),
             _ => Err(not_running(id)),
+        }
+    }
+
+    /// A console and gRPC port pair not in `in_use`.
+    pub(crate) fn pick_ports(&self, in_use: &[u16]) -> Option<(u16, u16)> {
+        match &self.knobs.pick_ports {
+            Some(pick) => pick(in_use),
+            None => aemu_emulator::pick_ports(in_use),
         }
     }
 

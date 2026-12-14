@@ -143,7 +143,42 @@ mod unix {
                 console_token_home: Some(self.tmp.path().join("home")),
                 check_accel: false,
                 sources: Some(vec![]),
+                pick_ports: None,
             }
+        }
+
+        /// Options for a spawned device that talks to in-process fakes: the
+        /// core is made to pick `console` and `grpc` (the fakes' ports) and
+        /// connects over gRPC with the fake emulator's token `tok`.
+        fn options_with_ports(&self, console: u16, grpc: u16) -> CoreOptions {
+            let mut opts = self.options(RUN_FOREVER);
+            opts.skip_grpc = false;
+            opts.pick_ports = Some(Box::new(move |_| Some((console, grpc))));
+            opts
+        }
+
+        fn write_console_token(&self, token: &str) {
+            let home = self.tmp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join(".emulator_console_auth_token"), token).unwrap();
+        }
+
+        /// `port.serial` of every discovery file in the run folder.
+        fn console_ports(&self) -> Vec<u16> {
+            std::fs::read_dir(&self.run)
+                .unwrap()
+                .filter_map(|e| {
+                    let p = e.unwrap().path();
+                    let name = p.file_name()?.to_str()?.to_string();
+                    if !(name.starts_with("pid_") && name.ends_with(".ini")) {
+                        return None;
+                    }
+                    let text = std::fs::read_to_string(&p).ok()?;
+                    text.lines()
+                        .find_map(|l| l.strip_prefix("port.serial="))
+                        .and_then(|v| v.parse().ok())
+                })
+                .collect()
         }
 
         fn start(&mut self, opts: CoreOptions) {
@@ -232,8 +267,13 @@ mod unix {
             std::fs::write(
                 &f,
                 format!(
-                    "avd.id={id}\navd.dir={}\nport.serial=1\n{extra}",
-                    self.paths.avd_home.join(format!("{id}.avd")).display()
+                    "avd.id={id}\navd.dir={}\n{}{extra}",
+                    self.paths.avd_home.join(format!("{id}.avd")).display(),
+                    if extra.contains("port.serial=") {
+                        ""
+                    } else {
+                        "port.serial=1\n"
+                    }
                 ),
             )
             .unwrap();
@@ -272,6 +312,14 @@ mod unix {
             Event::Devices(list) => list.iter().find(|d| d.id == id).map(|d| d.state.clone()),
             _ => None,
         }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
     }
 
     fn sleeper() -> std::process::Child {
@@ -426,7 +474,8 @@ mod unix {
         let first = h.wait_for("first device list", |e| matches!(e, Event::Devices(_)));
         assert_eq!(state_in(&first, &id), Some(RunState::Running));
         h.quit(true);
-        // Quit never stops a device this app did not start.
+        // Quit tries to stop it (no gRPC, no console here) but never signals
+        // a pid taken from a discovery file.
         assert!(pid_alive(child.id()));
         let _ = child.kill();
         let _ = child.wait();
@@ -571,10 +620,21 @@ mod unix {
                 .iter()
                 .any(|e| matches!(e, Event::Error(u) if u.title.contains("name can't be used")))
         );
+        assert!(
+            !argv(&h.adb_log).contains(&"start-server".to_string()),
+            "adb started too early for this test"
+        );
         h.send(Command::CopyToolsEnv);
         let e = h.wait_for("clipboard", |e| matches!(e, Event::Clipboard(_)));
         let want = format!("ADB_SERVER_SOCKET=tcp:127.0.0.1:{}", h.adb_port);
         assert!(matches!(e, Event::Clipboard(t) if t == want));
+        // Our server runs before the user's adb is pointed at its port, so
+        // their adb never starts a server there with their keys.
+        assert!(
+            argv(&h.adb_log).contains(&"start-server".to_string()),
+            "{:?}",
+            argv(&h.adb_log)
+        );
         h.quit(true);
     }
 
@@ -918,7 +978,9 @@ mod unix {
         const TOKEN: &str = "tok-frames";
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (port, _fake, _task) = rt.block_on(start(TOKEN));
+        let (port, fake, _task) = rt.block_on(start(TOKEN));
+        fake.hold_streams
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut h = Harness::new();
         let id = h.create("Phone");
         let mut child = sleeper();
@@ -1118,6 +1180,358 @@ mod unix {
         assert_eq!(d.cores, Some(want.cores));
         assert_eq!(d.storage_gb, Some(want.storage_gb));
         h.quit(true);
+    }
+
+    #[test]
+    fn refresh_and_settings_answer_while_a_download_is_in_progress() {
+        use aemu_sdk::{Archive, RemotePackage, Repository};
+        use futures::future::BoxFuture;
+        use std::sync::mpsc;
+
+        // A download server that accepts and then never answers.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (accepted_tx, accepted) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut held = vec![];
+            while let Ok((sock, _)) = server.accept() {
+                held.push(sock);
+                let _ = accepted_tx.send(());
+            }
+        });
+
+        struct Slow(u16);
+        impl ComponentSource for Slow {
+            fn name(&self) -> &str {
+                "slow"
+            }
+            fn fetch<'a>(
+                &'a self,
+                _c: &'a reqwest::Client,
+            ) -> BoxFuture<'a, Result<Repository, aemu_sdk::SdkError>> {
+                let url = format!("http://127.0.0.1:{}/emulator.zip", self.0);
+                Box::pin(async move {
+                    Ok(Repository {
+                        licenses: vec![],
+                        packages: vec![RemotePackage {
+                            path: "emulator".into(),
+                            display_name: "Android Emulator".into(),
+                            revision: Revision {
+                                major: 1,
+                                ..Default::default()
+                            },
+                            channel: Channel::Stable,
+                            license_ref: None,
+                            dependencies: vec![],
+                            archives: vec![Archive {
+                                host_os: None,
+                                host_arch: None,
+                                size: 1000,
+                                sha1: "a".repeat(40),
+                                url,
+                            }],
+                            sys_img: None,
+                            obsolete: false,
+                        }],
+                    })
+                })
+            }
+        }
+
+        let mut h = Harness::new();
+        let mut opts = h.options(RUN_FOREVER);
+        opts.sources = Some(vec![Box::new(Slow(port))]);
+        h.start(opts);
+        h.send(Command::RefreshComponents);
+        h.wait_for("the first refresh", |e| {
+            matches!(e, Event::ComponentsRefreshed(Ok(())))
+        });
+        h.send(Command::InstallComponent("emulator".into()));
+        accepted
+            .recv_timeout(WAIT)
+            .expect("the download never started");
+
+        // The download hangs; the component list and the settings still answer.
+        h.send(Command::RefreshComponents);
+        h.wait_for("a refresh during the download", |e| {
+            matches!(e, Event::ComponentsRefreshed(Ok(())))
+        });
+        h.send(Command::UpdateSettings(Settings {
+            channel: Channel::Beta,
+            ..base_settings(&h)
+        }));
+        h.wait_for(
+            "settings during the download",
+            |e| matches!(e, Event::Settings { settings, .. } if settings.channel == Channel::Beta),
+        );
+        h.send(Command::CancelInstall("emulator".into()));
+        h.wait_for("the cancelled install", |e| {
+            matches!(e, Event::ComponentProgress(ComponentEvent::Failed { path, .. }) if path == "emulator")
+        });
+        h.quit(true);
+    }
+
+    #[test]
+    fn spawned_device_boots_over_grpc_and_takes_input() {
+        use aemu_testkit::fake_grpc::start;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (grpc, fake, _task) = rt.block_on(start("tok"));
+        let console = free_port();
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options_with_ports(console, grpc));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        let states: Vec<RunState> = h.seen.iter().filter_map(|e| state_in(e, &id)).collect();
+        let pos = |s: RunState| states.iter().position(|x| *x == s).unwrap();
+        assert!(pos(RunState::Starting) < pos(RunState::Booting));
+        assert!(pos(RunState::Booting) < pos(RunState::Running));
+
+        h.send(Command::Key {
+            id: id.clone(),
+            key: KeyPress::Home,
+        });
+        h.send(Command::Touch {
+            id: id.clone(),
+            x: 10,
+            y: 20,
+            pressed: true,
+        });
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let calls = fake.calls();
+            let key = calls.contains(&"send_key key=\"GoHome\" text=\"\" type=2".to_string());
+            let touch = calls.iter().any(|c| c.starts_with("send_touch 10 20"));
+            if key && touch {
+                break;
+            }
+            assert!(Instant::now() < deadline, "input never arrived: {calls:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        h.quit(true);
+        assert!(fake.calls().contains(&"set_vm_state 5".to_string()));
+    }
+
+    #[test]
+    fn an_ended_screen_stream_is_reported_and_reopened() {
+        use aemu_testkit::fake_grpc::start;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // The fake's streams end after their frames.
+        let (grpc, fake, _task) = rt.block_on(start("tok"));
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options_with_ports(free_port(), grpc));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        h.send(Command::OpenStream {
+            id: id.clone(),
+            width: 4,
+            height: 2,
+        });
+        h.wait_for("a frame", |e| matches!(e, Event::FrameReady(i) if *i == id));
+        assert!(h.handle().frames.latest(&id).is_some());
+        h.wait_for(
+            "the end of the stream",
+            |e| matches!(e, Event::StreamEnded(i) if *i == id),
+        );
+        // Read what is there (the UI's contract), so the next frame is announced.
+        let _ = h.handle().frames.latest(&id);
+        h.wait_for(
+            "a frame of the reopened stream",
+            |e| matches!(e, Event::FrameReady(i) if *i == id),
+        );
+        let opened = fake
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("stream_screenshot"))
+            .count();
+        assert!(
+            opened >= 2,
+            "the stream was not reopened: {:?}",
+            fake.calls()
+        );
+
+        // A closed stream is not reopened.
+        h.send(Command::CloseStream(id.clone()));
+        std::thread::sleep(Duration::from_millis(300));
+        let before = fake.calls().len();
+        std::thread::sleep(Duration::from_millis(1500));
+        let reopened = fake.calls()[before..]
+            .iter()
+            .any(|c| c.starts_with("stream_screenshot"));
+        assert!(!reopened, "a closed stream was reopened");
+        h.quit(true);
+    }
+
+    #[test]
+    fn two_devices_started_together_get_distinct_ports() {
+        let mut h = Harness::new();
+        let ids: Vec<String> = (0..4).map(|i| h.create(&format!("D{i}"))).collect();
+        h.start(h.options(RUN_FOREVER));
+        for id in &ids {
+            h.send(Command::StartDevice {
+                id: id.clone(),
+                cold_boot: false,
+                snapshot: None,
+            });
+        }
+        for id in &ids {
+            h.wait_state(id, |s| *s == RunState::Running);
+        }
+        let mut ports = h.console_ports();
+        assert_eq!(ports.len(), ids.len(), "{ports:?}");
+        ports.sort();
+        ports.dedup();
+        assert_eq!(ports.len(), ids.len(), "two devices share a console port");
+        h.quit(true);
+    }
+
+    #[test]
+    fn start_retries_with_other_ports_when_the_picked_ones_were_taken() {
+        // Someone takes the first gRPC port between the pick and the launch.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_grpc = taken.local_addr().unwrap().port();
+        let (first_console, second_console, second_grpc) = (free_port(), free_port(), free_port());
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        let mut opts = h.options(RUN_FOREVER);
+        opts.emulator_bin = Some(aemu_testkit::scripts::discovery_emulator_with(
+            &h.bin(),
+            &h.run,
+            &format!(
+                "if [ \"$GRPC\" = \"{busy_grpc}\" ]; then echo 'grpc port in use' >&2; exit 1; fi"
+            ),
+            RUN_FOREVER,
+        ));
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = calls.clone();
+        opts.pick_ports = Some(Box::new(move |in_use: &[u16]| {
+            seen.lock().unwrap().push(in_use.to_vec());
+            if in_use.contains(&first_console) {
+                Some((second_console, second_grpc))
+            } else {
+                Some((first_console, busy_grpc))
+            }
+        }));
+        h.start(opts);
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        assert_eq!(h.console_ports(), vec![second_console]);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(
+            !h.seen.iter().any(|e| matches!(e, Event::Error(_))),
+            "{:#?}",
+            h.seen
+        );
+        h.quit(true);
+        drop(taken);
+    }
+
+    /// A running spawned device with a fake console and gRPC server; the
+    /// screen is being recorded.
+    fn recording_device(
+        fail_stop: bool,
+    ) -> (
+        Harness,
+        String,
+        aemu_testkit::fake_console::FakeConsole,
+        tokio::runtime::Runtime,
+    ) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (grpc, _fake, _task) = rt.block_on(aemu_testkit::fake_grpc::start("tok"));
+        let (console, fake_console, _ctask) =
+            rt.block_on(aemu_testkit::fake_console::start("ctok"));
+        fake_console
+            .fail_stop
+            .store(fail_stop, std::sync::atomic::Ordering::SeqCst);
+        let mut h = Harness::new();
+        h.write_console_token("ctok");
+        let id = h.create("Phone");
+        h.start(h.options_with_ports(console, grpc));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        h.send(Command::StartRecording(id.clone()));
+        h.wait_for(
+            "the recording",
+            |e| matches!(e, Event::Devices(l) if l.iter().any(|d| d.id == id && d.recording)),
+        );
+        (h, id, fake_console, rt)
+    }
+
+    #[test]
+    fn stopping_a_recording_device_saves_the_recording() {
+        let (mut h, id, console, _rt) = recording_device(false);
+        h.send(Command::StopDevice(id.clone()));
+        let saved = h.wait_for("the saved recording", |e| matches!(e, Event::Saved { .. }));
+        let Event::Saved { what, path } = saved else {
+            unreachable!()
+        };
+        assert_eq!(what, "Recording");
+        assert_eq!(path.parent().unwrap(), h.pictures().join("AndroidEmulator"));
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            aemu_testkit::fake_console::FAKE_WEBM
+        );
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        assert!(
+            console
+                .commands()
+                .contains(&"screenrecord stop".to_string())
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn a_recording_that_cant_be_saved_on_stop_is_reported() {
+        let (mut h, id, _console, _rt) = recording_device(true);
+        h.send(Command::StopDevice(id.clone()));
+        let e = h.wait_error("recording");
+        assert!(e.title.contains("couldn't be saved"), "{e:?}");
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        h.quit(true);
+    }
+
+    #[test]
+    fn quit_also_stops_devices_found_running() {
+        use aemu_testkit::fake_grpc::start;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, fake, _task) = rt.block_on(start("tok-quit"));
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        let mut child = sleeper();
+        h.plant_discovery(
+            child.id(),
+            &id,
+            &format!("grpc.port={port}\ngrpc.token=tok-quit\n"),
+        );
+        let mut opts = h.options(RUN_FOREVER);
+        opts.skip_grpc = false;
+        h.start(opts);
+        h.wait_state(&id, |s| *s == RunState::Running);
+        h.quit(true);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            fake.calls().contains(&"set_vm_state 5".to_string()),
+            "{:?}",
+            fake.calls()
+        );
     }
 
     #[test]

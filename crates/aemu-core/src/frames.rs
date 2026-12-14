@@ -84,6 +84,14 @@ impl FrameStore {
         notify
     }
 
+    /// Whether stream `generation` is still the device's current stream (not
+    /// replaced, closed or stopped).
+    pub(crate) fn is_current(&self, id: &str, generation: u64) -> bool {
+        self.lock()
+            .get(id)
+            .is_some_and(|s| s.generation == generation)
+    }
+
     /// Forgets the device's frame and stream (closed or device stopped).
     pub(crate) fn remove(&self, id: &str) {
         self.lock().remove(id);
@@ -132,8 +140,10 @@ mod tests {
             "the new stream was not announced"
         );
         assert_eq!(s.latest("a").unwrap().0, 1);
+        assert!(!s.is_current("a", old) && s.is_current("a", new));
         // After the device stopped, a late frame is dropped.
         s.remove("a");
+        assert!(!s.is_current("a", new));
         assert!(!s.put("a", new, frame(2)));
         assert!(s.latest("a").is_none());
     }

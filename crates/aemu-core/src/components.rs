@@ -93,15 +93,20 @@ pub(crate) async fn emit_view(core: &SharedCore) {
 }
 
 /// Fetches the component list from Google's repository, then sends the view
-/// and the typed result (`Event::ComponentsRefreshed`).
+/// and the typed result (`Event::ComponentsRefreshed`). The fetch runs without
+/// a lock on the manager (an install may be downloading meanwhile); the
+/// write lock is only taken to swap the list in.
 pub(crate) async fn refresh(core: SharedCore) {
-    let result = {
-        let mut m = core.components.write().await;
-        let r = m.refresh().await;
-        for w in m.warnings() {
-            tracing::warn!("component source failed: {w}");
+    let fetcher = core.components.read().await.fetcher();
+    let result = match fetcher.fetch().await {
+        Ok(fetched) => {
+            for w in fetched.warnings() {
+                tracing::warn!("component source failed: {w}");
+            }
+            core.components.write().await.apply(fetched);
+            Ok(())
         }
-        r
+        Err(e) => Err(e),
     };
     let result = result.map_err(|e| {
         uerr(
@@ -206,15 +211,22 @@ pub(crate) fn install(core: &SharedCore, path: String) -> Result<(), UserError> 
                 }
             })
         };
-        let mut installed = false;
-        {
-            let m = core.components.read().await;
-            // Failures arrive as `ComponentEvent::Failed` with a user error.
-            match m.install(&path, tx, token).await {
-                Ok(_) => installed = true,
-                Err(e) => tracing::warn!("install of {path} failed: {e}"),
+        // Planned under the read lock, downloaded without it: refresh and
+        // settings need the write lock meanwhile. The manager's install lock
+        // still runs installs one at a time.
+        let job = core.components.read().await.prepare_install(&path);
+        tracing::info!("installing {path}");
+        // Failures arrive as `ComponentEvent::Failed` with a user error.
+        let installed = match job.run(tx, token).await {
+            Ok(c) => {
+                tracing::info!("installed {} {}", c.path, c.revision);
+                true
             }
-        }
+            Err(e) => {
+                tracing::warn!("install of {path} failed: {e}");
+                false
+            }
+        };
         let _ = forward.await;
         core.installs().remove(&path);
         emit_view(&core).await;
@@ -269,13 +281,17 @@ pub(crate) async fn check_accel(core: SharedCore, explicit: bool) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    aemu_platform::process::hide_console(&mut cmd);
     match tokio::time::timeout(ACCEL_CHECK_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
+            // The framed answer is on stdout; stderr only helps when it is not.
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            text.push('\n');
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
             let code = out.status.code().unwrap_or(-1);
-            core.emit(Event::Accel(aemu_platform::parse_accel_check(
-                &stdout, code, &core.host,
-            )));
+            let status = aemu_platform::parse_accel_check(&text, code, &core.host);
+            tracing::info!(?status, "acceleration check");
+            core.emit(Event::Accel(status));
         }
         Ok(Err(e)) => report_accel_failure(&core, explicit, e.to_string()),
         Err(_) => report_accel_failure(&core, explicit, "timed out".into()),

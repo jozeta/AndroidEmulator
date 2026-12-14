@@ -131,6 +131,8 @@ pub struct ViewState {
     /// Devices with a frame waiting in the core's frame store (the device
     /// window reads them).
     pub pending_frames: BTreeSet<String>,
+    /// Devices whose screen stream ended since the windows last looked.
+    pub ended_streams: BTreeSet<String>,
     /// Technical details of the error that made a device fail, by device
     /// id, while it is failed (the device window shows them).
     pub failure_details: BTreeMap<String, String>,
@@ -159,6 +161,7 @@ impl ViewState {
             device_answers: vec![],
             messages: vec![],
             pending_frames: BTreeSet::new(),
+            ended_streams: BTreeSet::new(),
             failure_details: BTreeMap::new(),
             last_error_details: None,
             quit: Quit::new(),
@@ -253,6 +256,9 @@ impl ViewState {
             }
             Event::FrameReady(id) => {
                 self.pending_frames.insert(id);
+            }
+            Event::StreamEnded(id) => {
+                self.ended_streams.insert(id);
             }
             Event::Saved { what, path } => {
                 self.push_message(Message::info(format!("{what} saved to {}", path.display())));
@@ -418,6 +424,17 @@ mod tests {
         assert!(!s.installing.contains("emulator"));
         assert_eq!(s.begin_install(), vec!["emulator"]);
         assert!(!s.install_failed);
+    }
+
+    #[test]
+    fn ended_streams_are_kept_for_the_windows() {
+        let mut s = ViewState::new();
+        s.apply(Event::StreamEnded("a".into()));
+        s.apply(Event::StreamEnded("a".into()));
+        assert_eq!(
+            s.ended_streams.iter().collect::<Vec<_>>(),
+            vec![&"a".to_string()]
+        );
     }
 
     #[test]

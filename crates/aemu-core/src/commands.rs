@@ -79,7 +79,8 @@ pub enum Command {
         height: u32,
     },
     CloseStream(String),
-    /// Put the line that points the user's own adb at our server on the clipboard.
+    /// Start our adb server if needed, then put the line that points the
+    /// user's own adb at it on the clipboard (`Event::Clipboard`).
     CopyToolsEnv,
     /// Validate, save and apply new settings. Answered with `Event::Settings`
     /// (or an `Event::Error` if the values are refused). The channel and
@@ -221,7 +222,14 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             tokio::spawn(components::check_accel(core.clone(), true));
         }
         Command::CopyToolsEnv => {
-            core.emit(Event::Clipboard(aemu_adb::tools_env_line(core.adb_port)))
+            // Our server must run first: otherwise the user's adb would start
+            // one on our port, with their keys.
+            let c = core.clone();
+            tokio::spawn(async move {
+                if c.ensure_adb().await.is_some() {
+                    c.emit(Event::Clipboard(aemu_adb::tools_env_line(c.adb_port)));
+                }
+            });
         }
         // Handled by the command loop.
         Command::Quit => {}

@@ -16,7 +16,8 @@ pub struct Settings {
     pub adb_port: u16,
     /// Newest release channel offered for components (default stable).
     pub channel: Channel,
-    /// Whether quitting stops the devices this app started (default true).
+    /// Whether quitting stops all running devices of this app, also those
+    /// found running at startup (default true).
     pub stop_devices_on_quit: bool,
 }
 

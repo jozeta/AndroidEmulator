@@ -151,12 +151,55 @@ pub(crate) async fn start_recording(core: SharedCore, id: String) -> Result<(), 
 
 pub(crate) async fn stop_recording(core: SharedCore, id: String) -> Result<(), UserError> {
     let (port, _) = console_port(&core, &id)?;
+    finish_recording(&core, &id, port).await
+}
+
+/// Before a device stops (or is left running at quit): ends a recording in
+/// progress and saves it. If that fails the user is told; a recording is
+/// never dropped silently.
+pub(crate) async fn save_recording_before_stop(core: &SharedCore, id: &str) {
+    let (port, recording) = core
+        .live()
+        .get(id)
+        .map_or((None, false), |l| (l.console_port, l.recording.is_some()));
+    if !recording {
+        return;
+    }
+    let result = match port {
+        Some(port) => finish_recording(core, id, port).await,
+        None => Err(uerr("No console", "", "the device has no console port")),
+    };
+    if let Err(e) = result {
+        // Its staging folder goes away with it.
+        if let Some(l) = core.live().get_mut(id) {
+            l.recording = None;
+        }
+        report_lost_recording(
+            core,
+            &core.name_of(id),
+            format!("{}: {}", e.title, e.details),
+        );
+    }
+}
+
+/// Tells the user that the recording of device `name` is lost.
+pub(crate) fn report_lost_recording(core: &SharedCore, name: &str, details: String) {
+    core.error(uerr(
+        format!("The recording of {name} couldn't be saved"),
+        "Stop a recording before you stop its device.",
+        details,
+    ));
+}
+
+/// `screenrecord stop`, then moves the file into the Pictures folder and
+/// sends `Event::Saved`.
+async fn finish_recording(core: &SharedCore, id: &str, port: u16) -> Result<(), UserError> {
     let staging = core
         .live()
-        .get(&id)
+        .get(id)
         .and_then(|l| l.recording.as_ref().map(|r| r.file.clone()))
         .ok_or_else(|| uerr("Not recording", "", ""))?;
-    let mut c = console(&core, port).await?;
+    let mut c = console(core, port).await?;
     c.stop_recording().await.map_err(|e| {
         uerr(
             "Couldn't stop recording",
@@ -168,16 +211,16 @@ pub(crate) async fn stop_recording(core: SharedCore, id: String) -> Result<(), U
     // folder is removed when `rec` is dropped.
     let rec = core
         .live()
-        .get_mut(&id)
+        .get_mut(id)
         .and_then(|l| l.recording.take())
         .ok_or_else(|| uerr("Not recording", "", ""))?;
     core.emit_devices();
     wait_for_file(&staging).await?;
-    let dir = output_dir(&core);
+    let dir = output_dir(core);
     let name = staging
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| id.clone());
+        .unwrap_or_else(|| id.to_string());
     let target = tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir)?;
         let target = free_path(&dir, &name, "webm");
@@ -188,6 +231,7 @@ pub(crate) async fn stop_recording(core: SharedCore, id: String) -> Result<(), U
     .await
     .map_err(save_error)?
     .map_err(save_error)?;
+    tracing::info!("recording of {id} saved");
     core.emit(Event::Saved {
         what: "Recording".into(),
         path: target,

@@ -116,6 +116,10 @@ pub enum Event {
     /// `frames.latest(id)` for every `FrameReady(id)` it receives, or no
     /// further `FrameReady` for that device arrives.
     FrameReady(String),
+    /// The screen stream of this device ended (the emulator closed it). The
+    /// core opens it again on its own while the device runs; until the next
+    /// `FrameReady` the screen shown is stale.
+    StreamEnded(String),
     /// A screenshot or recording was saved.
     Saved {
         what: String,
@@ -154,7 +158,14 @@ pub struct CoreOptions {
     pub check_accel: bool,
     /// Component sources (default: Google's repository).
     pub sources: Option<Vec<Box<dyn ComponentSource>>>,
+    /// Picks a device's console and gRPC ports, given the ports already in
+    /// use (default: the first free pair from 5554/8554). Tests use it to
+    /// start a fake emulator on the ports of their in-process fakes.
+    pub pick_ports: Option<PortPicker>,
 }
+
+/// See [`CoreOptions::pick_ports`]: `in_use` -> `(console, grpc)`.
+pub type PortPicker = Box<dyn Fn(&[u16]) -> Option<(u16, u16)> + Send + Sync>;
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -169,6 +180,7 @@ impl Default for CoreOptions {
             console_token_home: None,
             check_accel: true,
             sources: None,
+            pick_ports: None,
         }
     }
 }
@@ -212,7 +224,7 @@ pub fn start_with(
     let emitter = Emitter::new(ev_tx, repaint);
     let host = Host::current();
     let (settings, warning) = Settings::load(&paths.settings_file);
-    let knobs = Knobs::from_options(&opts);
+    let knobs = Knobs::from_options(&mut opts);
     let sources = opts
         .sources
         .take()

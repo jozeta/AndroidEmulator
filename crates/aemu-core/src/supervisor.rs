@@ -1,10 +1,17 @@
 //! One supervisor task per device with an emulator process.
 //!
-//! Spawned devices: `Starting` (ports picked, process spawned) -> `Booting`
+//! Spawned devices: `Starting` (ports picked and reserved, process spawned;
+//! if it exits at once because another program took one of the ports, up to
+//! two more tries with other ports) -> `Booting`
 //! (discovery file found, gRPC connected) -> `Running` (`is_booted` or adb
 //! `sys.boot_completed`), within the boot timeout (180 s) or `Failed`.
-//! Stop: `Stopping`, gRPC `shutdown`, wait up to 20 s, then kill the process
-//! group. An exit while running is `Failed("The emulator stopped unexpectedly")`.
+//! Stop: `Stopping`, a recording in progress is stopped and saved, gRPC
+//! `shutdown`, wait up to 20 s, then kill the process group. An exit while
+//! running is `Failed("The emulator stopped unexpectedly")`.
+//!
+//! The screen stream of a running device is reopened with a backoff when the
+//! emulator ends it (`Event::StreamEnded`), until it is closed or replaced or
+//! the device stops.
 //!
 //! Devices found running at startup (attached) have no process handle. Their
 //! discovery pid is only ever probed, never signalled: stop is gRPC `shutdown`,
@@ -13,12 +20,13 @@
 
 use crate::Event;
 use crate::devices::find_avd;
+use crate::media::{report_lost_recording, save_recording_before_stop};
 use crate::state::{Live, SharedCore, busy, is_active, uerr};
 use aemu_adb::{Adb, serial_for_console_port};
 use aemu_avd::touch_last_used;
 use aemu_emulator::{
     ConsoleClient, ConsoleCommand, DiscoveryInfo, EmuError, EmulatorClient, EmulatorProcess,
-    KeyPress, LaunchOptions, Orientation, RunState, emulator_env, pick_ports, pid_alive,
+    KeyPress, LaunchOptions, Orientation, RunState, emulator_env, pid_alive, ports_free,
     scan_running,
 };
 use aemu_sdk::UserError;
@@ -37,6 +45,11 @@ const CONSOLE_KILL_WAIT: Duration = Duration::from_secs(5);
 const ADB_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest accepted text input in one command.
 const MAX_TEXT_CHARS: usize = 4096;
+/// Launches tried when the emulator exits at once because its ports were taken.
+const PORT_ATTEMPTS: u32 = 3;
+/// First and longest wait before a screen stream is reopened.
+const STREAM_RETRY_FIRST: Duration = Duration::from_millis(500);
+const STREAM_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// Requests to a device's supervisor task.
 pub(crate) enum Ctl {
@@ -69,21 +82,32 @@ async fn or_ctl<T>(ctl: &mut UnboundedReceiver<Ctl>, fut: impl Future<Output = T
 
 /// Removes the device's runtime entry (it is stopped) and tells the UI.
 fn finish_stopped(core: &SharedCore, id: &str) {
-    if let Some(mut l) = core.live().remove(id) {
+    let lost = core.live().remove(id).and_then(|mut l| {
+        let lost = l.recording.is_some().then(|| l.display_name.clone());
         l.disconnect();
+        lost
+    });
+    if let Some(name) = lost {
+        report_lost_recording(core, &name, "the emulator stopped".into());
     }
+    tracing::info!("{id} stopped");
     core.frames.remove(id);
     core.emit_devices();
 }
 
 /// Marks the device failed, reports `err` and tells the UI.
 fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
-    if let Some(l) = core.live().get_mut(id) {
+    let lost = core.live().get_mut(id).and_then(|l| {
+        let lost = l.recording.is_some().then(|| l.display_name.clone());
         l.disconnect();
         l.state = RunState::Failed(state_text.to_string());
-    }
+        lost
+    });
     core.frames.remove(id);
     core.error(err);
+    if let Some(name) = lost {
+        report_lost_recording(core, &name, "the emulator stopped".into());
+    }
     core.emit_devices();
 }
 
@@ -111,7 +135,7 @@ pub(crate) fn start_device(
         }
         live.insert(
             id.to_string(),
-            Live::new(RunState::Starting, avd.display_name.clone(), true, tx),
+            Live::new(RunState::Starting, avd.display_name.clone(), tx),
         );
     }
     core.emit_devices();
@@ -119,13 +143,29 @@ pub(crate) fn start_device(
     Ok(())
 }
 
-/// Console, adb and gRPC ports of every device we know about.
-fn ports_in_use(core: &SharedCore) -> Vec<u16> {
-    core.live()
+/// Picks a console and gRPC port pair for `id` and records it in one step
+/// (under one lock), so devices starting together never get the same ports.
+/// `excluded` holds ports an earlier launch found taken.
+fn reserve_ports(core: &SharedCore, id: &str, excluded: &[u16]) -> Option<(u16, u16)> {
+    let mut live = core.live();
+    let mut in_use: Vec<u16> = live
         .values()
-        .filter_map(|l| l.console_port)
-        .flat_map(|c| [c, c.saturating_add(1), c.saturating_add(3000)])
-        .collect()
+        .filter_map(|l| l.console_port.map(|c| (c, l.grpc_port)))
+        .flat_map(|(c, g)| {
+            [
+                c,
+                c.saturating_add(1),
+                g.unwrap_or_else(|| c.saturating_add(3000)),
+            ]
+        })
+        .collect();
+    in_use.extend_from_slice(excluded);
+    let (console, grpc) = core.pick_ports(&in_use)?;
+    if let Some(l) = live.get_mut(id) {
+        l.console_port = Some(console);
+        l.grpc_port = Some(grpc);
+    }
+    Some((console, grpc))
 }
 
 async fn run_spawned(
@@ -145,66 +185,78 @@ async fn run_spawned(
         )
     };
     let adb = core.ensure_adb().await;
-    let Some((console_port, grpc_port)) = pick_ports(&ports_in_use(&core)) else {
-        fail(
-            &core,
-            &id,
-            "No free ports",
-            cant_start("no free console/gRPC port pair in 5554..5682".into()),
-        );
-        return;
-    };
-    if let Some(l) = core.live().get_mut(&id) {
-        l.console_port = Some(console_port);
-    }
     if let Err(e) = touch_last_used(&mut avd) {
         tracing::warn!("could not record the last launch of {id}: {e}");
     }
-    let opts = LaunchOptions {
-        avd_id: id.clone(),
-        console_port,
-        grpc_port,
-        cold_boot,
-        snapshot,
-        http_proxy: None,
-        tcpdump: None,
-        writable_system: false,
-        wipe_data: false,
-    };
     let env = emulator_env(&core.paths, core.adb_port);
-    let mut proc = match EmulatorProcess::spawn(
-        &core.emulator_bin(),
-        &opts,
-        &env,
-        &core.paths.avd_home,
-        &core.paths.logs,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            fail(&core, &id, "Couldn't start", cant_start(e.to_string()));
-            return;
-        }
-    };
-    let deadline = Instant::now() + core.knobs.boot_timeout;
-
-    // Starting: wait for the discovery file.
     let dirs = core.discovery_dirs();
-    let info = match or_ctl(&mut ctl, proc.wait_ready(&dirs, core.knobs.boot_timeout)).await {
-        Step::Done(Ok(info)) => info,
-        Step::Done(Err(e)) => {
-            proc.kill().await;
-            let (state, details) = match e {
-                EmuError::ExitedEarly { code, stderr_tail } => (
-                    "The emulator stopped while starting",
-                    format!("exit code {code:?}\n{stderr_tail}"),
-                ),
-                EmuError::Timeout => ("The emulator didn't start in time", e.to_string()),
-                other => ("Couldn't start", other.to_string()),
-            };
-            fail(&core, &id, state, cant_start(details));
+    let mut excluded: Vec<u16> = vec![];
+    let mut attempt = 1;
+    // Starting: launch, then wait for the discovery file.
+    let (mut proc, info, console_port, grpc_port, deadline) = loop {
+        let Some((console_port, grpc_port)) = reserve_ports(&core, &id, &excluded) else {
+            fail(
+                &core,
+                &id,
+                "No free ports",
+                cant_start("no free console/gRPC port pair in 5554..5682".into()),
+            );
             return;
+        };
+        tracing::info!("starting {id}: console port {console_port}, gRPC port {grpc_port}");
+        let opts = LaunchOptions {
+            avd_id: id.clone(),
+            console_port,
+            grpc_port,
+            cold_boot,
+            snapshot: snapshot.clone(),
+            http_proxy: None,
+            tcpdump: None,
+            writable_system: false,
+            wipe_data: false,
+        };
+        let mut proc = match EmulatorProcess::spawn(
+            &core.emulator_bin(),
+            &opts,
+            &env,
+            &core.paths.avd_home,
+            &core.paths.logs,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                fail(&core, &id, "Couldn't start", cant_start(e.to_string()));
+                return;
+            }
+        };
+        let deadline = Instant::now() + core.knobs.boot_timeout;
+        let e = match or_ctl(&mut ctl, proc.wait_ready(&dirs, core.knobs.boot_timeout)).await {
+            Step::Done(Ok(info)) => break (proc, info, console_port, grpc_port, deadline),
+            Step::Done(Err(e)) => e,
+            Step::Ctl(c) => return on_ctl_spawned(&core, &id, proc, None, c).await,
+        };
+        proc.kill().await;
+        // Another program may have taken a port between the pick and the
+        // launch: try again with other ports.
+        let ports = [console_port, console_port.saturating_add(1), grpc_port];
+        if matches!(e, EmuError::ExitedEarly { .. })
+            && attempt < PORT_ATTEMPTS
+            && !ports_free(&ports)
+        {
+            tracing::warn!("{id} exited at once and a port of {ports:?} is taken; retrying");
+            excluded.extend(ports);
+            attempt += 1;
+            continue;
         }
-        Step::Ctl(c) => return on_ctl_spawned(&core, &id, proc, None, c).await,
+        let (state, details) = match e {
+            EmuError::ExitedEarly { code, stderr_tail } => (
+                "The emulator stopped while starting",
+                format!("exit code {code:?}\n{stderr_tail}"),
+            ),
+            EmuError::Timeout => ("The emulator didn't start in time", e.to_string()),
+            other => ("Couldn't start", other.to_string()),
+        };
+        fail(&core, &id, state, cant_start(details));
+        return;
     };
 
     // Booting: connect gRPC and wait for Android.
@@ -257,6 +309,7 @@ async fn run_spawned(
     }
 
     // Running: watch for an unexpected exit.
+    tracing::info!("{id} is running");
     core.set_state(&id, RunState::Running);
     loop {
         match or_ctl(&mut ctl, tokio::time::sleep(EXIT_POLL)).await {
@@ -320,6 +373,7 @@ async fn on_ctl_spawned(
 ) {
     match cmd {
         Some(Ctl::Detach(ack)) => {
+            save_recording_before_stop(core, id).await;
             proc.detach();
             let _ = ack.send(());
         }
@@ -341,6 +395,7 @@ async fn stop_spawned(
     client: Option<EmulatorClient>,
 ) {
     core.set_state(id, RunState::Stopping);
+    save_recording_before_stop(core, id).await;
     if let Some(c) = client {
         if let Err(e) = c.shutdown().await {
             tracing::warn!("gRPC shutdown of {id} failed: {e}");
@@ -385,8 +440,9 @@ pub(crate) async fn rediscover(core: &SharedCore) {
             }
         };
         let (tx, rx) = unbounded_channel();
-        let mut live = Live::new(RunState::Running, avd.display_name.clone(), false, tx);
+        let mut live = Live::new(RunState::Running, avd.display_name.clone(), tx);
         live.console_port = info.console_port;
+        live.grpc_port = info.grpc_port;
         core.live().insert(avd.id.clone(), live);
         if let Some(c) = &client {
             attach_client(core, &avd.id, c.clone());
@@ -430,6 +486,7 @@ async fn run_attached(
                 }
             }
             Step::Ctl(Some(Ctl::Detach(ack))) => {
+                save_recording_before_stop(&core, &id).await;
                 let _ = ack.send(());
                 return;
             }
@@ -458,6 +515,7 @@ async fn stop_attached(
     client: Option<&EmulatorClient>,
 ) -> bool {
     core.set_state(id, RunState::Stopping);
+    save_recording_before_stop(core, id).await;
     if let Some(c) = client {
         match c.shutdown().await {
             Ok(()) => {
@@ -532,8 +590,8 @@ pub(crate) async fn restart(core: SharedCore, id: String) -> Result<(), UserErro
     start_device(&core, &id, false, None)
 }
 
-/// Quit: stop the devices we started (in parallel) or detach from them, end
-/// supervision of attached devices, cancel installs and stop adb.
+/// Quit: stop every device of this app (in parallel; also those found
+/// running at startup) or detach from them, cancel installs and stop adb.
 pub(crate) async fn quit(core: &SharedCore, stop_devices: bool) {
     let entries: Vec<(bool, UnboundedSender<Ctl>)> = core
         .live()
@@ -541,7 +599,7 @@ pub(crate) async fn quit(core: &SharedCore, stop_devices: bool) {
         .filter_map(|l| {
             l.ctl
                 .clone()
-                .map(|c| (stop_devices && l.spawned && is_active(&l.state), c))
+                .map(|c| (stop_devices && is_active(&l.state), c))
         })
         .collect();
     let mut waits = vec![];
@@ -639,36 +697,13 @@ pub(crate) fn open_stream(
     let client = core.client(id)?;
     // A new stream starts from a clean slot; frames of the old one are dropped.
     let generation = core.frames.begin(id);
-    let task = {
-        let core = core.clone();
-        let id = id.to_string();
-        tokio::spawn(async move {
-            let stream = match client.stream_screen(width, height).await {
-                Ok(s) => s,
-                Err(e) => {
-                    return core.error(uerr(
-                        "Couldn't show the screen",
-                        "Close and reopen the device window.",
-                        e.to_string(),
-                    ));
-                }
-            };
-            futures::pin_mut!(stream);
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(frame) => {
-                        if core.frames.put(&id, generation, frame) {
-                            core.emit(Event::FrameReady(id.clone()));
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!("screen stream of {id} ended: {e}");
-                        break;
-                    }
-                }
-            }
-        })
-    };
+    let task = tokio::spawn(stream_task(
+        core.clone(),
+        id.to_string(),
+        client,
+        (width, height),
+        generation,
+    ));
     let old = core
         .live()
         .get_mut(id)
@@ -677,6 +712,69 @@ pub(crate) fn open_stream(
         old.abort();
     }
     Ok(())
+}
+
+/// Copies frames into the store. The emulator only sends a frame when the
+/// screen changes, so a quiet stream is normal; one that ends is reported
+/// (`Event::StreamEnded`) and reopened after 0.5 s, 1 s, 2 s, ... (at most
+/// 5 s), while the device runs and the stream is still the current one.
+async fn stream_task(
+    core: SharedCore,
+    id: String,
+    mut client: EmulatorClient,
+    (width, height): (u32, u32),
+    generation: u64,
+) {
+    let mut wait = STREAM_RETRY_FIRST;
+    let mut first = true;
+    // An end was reported and no frame came since.
+    let mut announced = false;
+    loop {
+        match client.stream_screen(width, height).await {
+            Ok(stream) => {
+                futures::pin_mut!(stream);
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(frame) => {
+                            wait = STREAM_RETRY_FIRST;
+                            announced = false;
+                            if core.frames.put(&id, generation, frame) {
+                                core.emit(Event::FrameReady(id.clone()));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("screen stream of {id} failed: {e}");
+                            break;
+                        }
+                    }
+                }
+                tracing::info!("screen stream of {id} ended");
+            }
+            Err(e) if first => {
+                return core.error(uerr(
+                    "Couldn't show the screen",
+                    "Close and reopen the device window.",
+                    e.to_string(),
+                ));
+            }
+            Err(e) => tracing::warn!("could not reopen the screen stream of {id}: {e}"),
+        }
+        first = false;
+        if !announced {
+            announced = true;
+            core.emit(Event::StreamEnded(id.clone()));
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(STREAM_RETRY_MAX);
+        if !core.frames.is_current(&id, generation) {
+            return;
+        }
+        match core.client(&id) {
+            Ok(c) => client = c,
+            // The device no longer runs.
+            Err(_) => return,
+        }
+    }
 }
 
 pub(crate) fn close_stream(core: &SharedCore, id: &str) {

@@ -24,8 +24,6 @@ use std::time::Duration;
 /// Seconds the window size must stay the same before the stream is
 /// re-requested at the new size.
 pub const RESIZE_SETTLE: f64 = 0.3;
-/// Seconds without a frame (while running) before "Waiting for the screen…".
-pub const STALL_AFTER: f64 = 3.0;
 /// Share of the monitor height the screen gets when a window opens.
 const SCREEN_SHARE: f32 = 0.75;
 /// Share of the monitor width a window may take.
@@ -252,12 +250,36 @@ pub fn status_text(state: &RunState) -> Option<&'static str> {
     }
 }
 
-/// No frame for [`STALL_AFTER`] seconds since the last one (or since the
-/// stream was opened).
-pub fn stalled(last_frame_at: Option<f64>, stream_since: Option<f64>, now: f64) -> bool {
-    last_frame_at
-        .or(stream_since)
-        .is_some_and(|t| now - t >= STALL_AFTER)
+/// Whether to show "Waiting for the screen…". The emulator sends a frame
+/// only when the screen changes, so time without frames means nothing; the
+/// window waits only before the first frame of a stream and after the core
+/// said the stream ended, until the next frame.
+#[derive(Debug, Default)]
+pub struct ScreenWait {
+    waiting: bool,
+}
+
+impl ScreenWait {
+    pub fn stream_opened(&mut self) {
+        self.waiting = true;
+    }
+
+    pub fn stream_ended(&mut self) {
+        self.waiting = true;
+    }
+
+    pub fn frame(&mut self) {
+        self.waiting = false;
+    }
+
+    /// The device is not running.
+    pub fn reset(&mut self) {
+        self.waiting = false;
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
 }
 
 /// Devices started from the library whose window opens once they run.
@@ -340,8 +362,7 @@ pub struct WindowState {
     new_frame: Option<Arc<Frame>>,
     texture: Option<TextureHandle>,
     frame_size: Option<(u32, u32)>,
-    last_frame_at: Option<f64>,
-    stream_since: Option<f64>,
+    wait: ScreenWait,
     sizer: StreamSizer,
     touch: TouchTracker,
     asking_close: bool,
@@ -379,8 +400,7 @@ impl DeviceWindow {
                 new_frame: None,
                 texture: None,
                 frame_size: None,
-                last_frame_at: None,
-                stream_since: None,
+                wait: ScreenWait::default(),
                 sizer: StreamSizer::default(),
                 touch: TouchTracker::default(),
                 asking_close: false,
@@ -416,6 +436,17 @@ impl DeviceWindow {
 
     pub fn is_closed(&self) -> bool {
         lock(&self.state).closed
+    }
+
+    /// The core said the screen stream ended (it reopens it).
+    pub fn stream_ended(&self) {
+        lock(&self.state).wait.stream_ended();
+    }
+
+    /// "Waiting for the screen…" is shown.
+    #[cfg(test)]
+    pub fn is_waiting(&self) -> bool {
+        lock(&self.state).wait.waiting()
     }
 
     /// Shows the window; call every pass of the root viewport while open.
@@ -467,13 +498,12 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     let keys_to_device = ctx.memory(|m| m.focused().is_none()) && !popup_open && !st.asking_close;
     // A touch can't stay down while the pointer is elsewhere.
     let pointer_blocked = popup_open || st.asking_close;
-    upload_frame(&ctx, st, now);
+    upload_frame(&ctx, st);
 
     let running = st.device.state == RunState::Running;
     if !running {
         st.sizer.reset();
-        st.stream_since = None;
-        st.last_frame_at = None;
+        st.wait.reset();
         // After a restart, don't show the previous run's last frame.
         st.frame_size = None;
         st.touch.release();
@@ -501,7 +531,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
 }
 
 /// Uploads a new frame into the window's texture and follows rotation.
-fn upload_frame(ctx: &Context, st: &mut WindowState, now: f64) {
+fn upload_frame(ctx: &Context, st: &mut WindowState) {
     let Some(frame) = st.new_frame.take() else {
         return;
     };
@@ -521,7 +551,7 @@ fn upload_frame(ctx: &Context, st: &mut WindowState, now: f64) {
         }
     }
     st.frame_size = Some((frame.width, frame.height));
-    st.last_frame_at = Some(now);
+    st.wait.frame();
     if frame.width != frame.height {
         let landscape = frame.width > frame.height;
         if st.landscape == Some(!landscape) {
@@ -668,7 +698,7 @@ fn screen_ui(
             width,
             height,
         });
-        st.stream_since.get_or_insert(now);
+        st.wait.stream_opened();
     }
     if st.sizer.settling() {
         ctx.request_repaint_after(Duration::from_secs_f64(RESIZE_SETTLE));
@@ -692,12 +722,8 @@ fn screen_ui(
         keyboard_input(&ctx, id, out);
     }
 
-    if stalled(st.last_frame_at, st.stream_since, now) {
+    if st.wait.waiting() {
         waiting_overlay(ui, area);
-    } else if let Some(t) = st.last_frame_at.or(st.stream_since) {
-        // Wake up to show the overlay if no frame comes.
-        let left = (t + STALL_AFTER - now).max(0.05);
-        ctx.request_repaint_after(Duration::from_secs_f64(left));
     }
 }
 
@@ -1051,18 +1077,45 @@ mod tests {
     }
 
     #[test]
-    fn status_and_stall() {
+    fn status_texts() {
         assert_eq!(status_text(&RunState::Starting), Some("Starting…"));
         assert_eq!(status_text(&RunState::Booting), Some("Booting Android…"));
         assert_eq!(status_text(&RunState::Running), None);
-        assert!(
-            !stalled(None, None, 100.0),
-            "no stream, nothing to wait for"
-        );
-        assert!(!stalled(None, Some(10.0), 12.0));
-        assert!(stalled(None, Some(10.0), 13.0), "no first frame in 3 s");
-        assert!(!stalled(Some(20.0), Some(10.0), 22.9));
-        assert!(stalled(Some(20.0), Some(10.0), 23.0));
+    }
+
+    #[test]
+    fn waiting_shows_before_the_first_frame_and_after_a_stream_ended() {
+        let mut w = ScreenWait::default();
+        assert!(!w.waiting(), "no stream, nothing to wait for");
+        w.stream_opened();
+        assert!(w.waiting(), "no first frame yet");
+        w.frame();
+        // A still screen sends no frames: that is not a reason to wait.
+        assert!(!w.waiting());
+        w.stream_ended();
+        assert!(w.waiting());
+        w.frame();
+        assert!(!w.waiting());
+        w.stream_ended();
+        w.reset();
+        assert!(!w.waiting(), "a stopped device waits for nothing");
+    }
+
+    #[test]
+    fn an_ended_stream_shows_the_overlay_until_the_next_frame() {
+        let ctx = Context::default();
+        let w = DeviceWindow::new(device("d", RunState::Running), None);
+        pass(&ctx, &w, vec![]);
+        assert!(w.is_waiting());
+        let frame = || Arc::new(Frame::validated(4, 8, 1, vec![0; 4 * 8 * 3]).expect("frame"));
+        w.push_frame(frame());
+        pass(&ctx, &w, vec![]);
+        assert!(!w.is_waiting());
+        w.stream_ended();
+        assert!(w.is_waiting());
+        w.push_frame(frame());
+        pass(&ctx, &w, vec![]);
+        assert!(!w.is_waiting());
     }
 
     fn device(id: &str, state: RunState) -> DeviceSummary {
