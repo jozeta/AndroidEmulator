@@ -1,0 +1,227 @@
+//! Commands from the UI and their dispatch. Every handler returns a
+//! `Result`; failures become `Event::Error`. Anything slow runs in a spawned
+//! task so the command loop stays responsive.
+
+use crate::state::SharedCore;
+use crate::supervisor::{self, Input};
+use crate::{Event, components, devices, media};
+use aemu_avd::AvdSpec;
+use aemu_emulator::KeyPress;
+use aemu_sdk::UserError;
+use std::future::Future;
+
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// Fetch the component list from Google's repository.
+    RefreshComponents,
+    /// Accept the license with this id (an explicit user click).
+    AcceptLicense(String),
+    /// Install a component (and its missing dependencies) by package path.
+    InstallComponent(String),
+    CancelInstall(String),
+    CreateDevice(AvdSpec),
+    StartDevice {
+        id: String,
+        cold_boot: bool,
+        snapshot: Option<String>,
+    },
+    StopDevice(String),
+    RestartDevice(String),
+    EditDevice {
+        id: String,
+        display_name: String,
+        ram_mb: u32,
+        cores: u32,
+        storage_gb: u32,
+    },
+    CloneDevice {
+        id: String,
+        new_name: String,
+    },
+    DeleteDevice(String),
+    SaveSnapshot {
+        id: String,
+        name: String,
+    },
+    LoadSnapshot {
+        id: String,
+        name: String,
+    },
+    DeleteSnapshot {
+        id: String,
+        name: String,
+    },
+    OpenAndroidSettings(String),
+    Screenshot(String),
+    StartRecording(String),
+    StopRecording(String),
+    /// Rotate a quarter turn clockwise.
+    Rotate(String),
+    Key {
+        id: String,
+        key: KeyPress,
+    },
+    /// Touch at device pixels (`x`, `y`), pressed or released.
+    Touch {
+        id: String,
+        x: i32,
+        y: i32,
+        pressed: bool,
+    },
+    Text {
+        id: String,
+        text: String,
+    },
+    /// Stream the screen at this size into `CoreHandle::frames`.
+    OpenStream {
+        id: String,
+        width: u32,
+        height: u32,
+    },
+    CloseStream(String),
+    /// Put the line that points the user's own adb at our server on the clipboard.
+    CopyToolsEnv,
+    /// Stop (or detach from) devices, stop adb, then send `Event::QuitReady`.
+    Quit {
+        stop_devices: bool,
+    },
+}
+
+/// Runs `fut` in the background and reports its error, if any.
+fn background(
+    core: &SharedCore,
+    fut: impl Future<Output = Result<(), UserError>> + Send + 'static,
+) {
+    let core = core.clone();
+    tokio::spawn(async move {
+        if let Err(e) = fut.await {
+            core.error(e);
+        }
+    });
+}
+
+/// Handles every command but `Quit`.
+pub(crate) fn handle(core: &SharedCore, cmd: Command) {
+    if let Err(e) = dispatch(core, cmd) {
+        core.error(e);
+    }
+}
+
+fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
+    match cmd {
+        Command::RefreshComponents => {
+            tokio::spawn(components::refresh(core.clone()));
+        }
+        Command::AcceptLicense(id) => {
+            background(core, components::accept_license(core.clone(), id))
+        }
+        Command::InstallComponent(path) => components::install(core, path)?,
+        Command::CancelInstall(path) => components::cancel(core, &path),
+        Command::CreateDevice(spec) => devices::create(core, &spec)?,
+        Command::StartDevice {
+            id,
+            cold_boot,
+            snapshot,
+        } => supervisor::start_device(core, &id, cold_boot, snapshot)?,
+        Command::StopDevice(id) => {
+            supervisor::request_stop(core, &id);
+        }
+        Command::RestartDevice(id) => background(core, supervisor::restart(core.clone(), id)),
+        Command::EditDevice {
+            id,
+            display_name,
+            ram_mb,
+            cores,
+            storage_gb,
+        } => devices::edit(core, &id, &display_name, ram_mb, cores, storage_gb)?,
+        Command::CloneDevice { id, new_name } => devices::clone(core, &id, &new_name)?,
+        Command::DeleteDevice(id) => devices::delete(core, &id)?,
+        Command::SaveSnapshot { id, name } => {
+            let client = core.client(&id)?;
+            let c = core.clone();
+            background(core, async move {
+                client
+                    .save_snapshot(&name)
+                    .await
+                    .map_err(|e| snapshot_error("save", e))?;
+                c.emit_devices();
+                Ok(())
+            });
+        }
+        Command::LoadSnapshot { id, name } => {
+            let client = core.client(&id)?;
+            background(core, async move {
+                client
+                    .load_snapshot(&name)
+                    .await
+                    .map_err(|e| snapshot_error("load", e))
+            });
+        }
+        Command::DeleteSnapshot { id, name } => {
+            if crate::state::is_active(&core.state_of(&id)) {
+                let client = core.client(&id)?;
+                let c = core.clone();
+                background(core, async move {
+                    client
+                        .delete_snapshot(&name)
+                        .await
+                        .map_err(|e| snapshot_error("delete", e))?;
+                    c.emit_devices();
+                    Ok(())
+                });
+            } else {
+                devices::delete_snapshot_files(core, &id, &name)?;
+            }
+        }
+        Command::OpenAndroidSettings(id) => {
+            let port = core
+                .live()
+                .get(&id)
+                .filter(|l| l.state == aemu_emulator::RunState::Running)
+                .and_then(|l| l.console_port)
+                .ok_or_else(|| crate::state::not_running(&id))?;
+            let c = core.clone();
+            background(core, async move {
+                let adb = c.ensure_adb().await.ok_or_else(|| {
+                    crate::state::uerr("adb isn't available", "See the earlier message.", "")
+                })?;
+                adb.open_android_settings(&aemu_adb::serial_for_console_port(port))
+                    .await
+                    .map_err(|e| {
+                        crate::state::uerr(
+                            "Couldn't open Android settings",
+                            "Wait until the device has fully started, then try again.",
+                            e.to_string(),
+                        )
+                    })
+            });
+        }
+        Command::Screenshot(id) => background(core, media::screenshot(core.clone(), id)),
+        Command::StartRecording(id) => background(core, media::start_recording(core.clone(), id)),
+        Command::StopRecording(id) => background(core, media::stop_recording(core.clone(), id)),
+        Command::Rotate(id) => supervisor::send_input(core, &id, Input::Rotate)?,
+        Command::Key { id, key } => supervisor::send_input(core, &id, Input::Key(key))?,
+        Command::Touch { id, x, y, pressed } => {
+            supervisor::send_input(core, &id, Input::Touch { x, y, pressed })?;
+        }
+        Command::Text { id, text } => supervisor::send_input(core, &id, Input::Text(text))?,
+        Command::OpenStream { id, width, height } => {
+            supervisor::open_stream(core, &id, width, height)?;
+        }
+        Command::CloseStream(id) => supervisor::close_stream(core, &id),
+        Command::CopyToolsEnv => core.emit(Event::Clipboard(aemu_adb::tools_env_line(
+            core.settings.adb_port,
+        ))),
+        // Handled by the command loop.
+        Command::Quit { .. } => {}
+    }
+    Ok(())
+}
+
+fn snapshot_error(verb: &str, e: aemu_emulator::EmuError) -> UserError {
+    crate::state::uerr(
+        format!("Couldn't {verb} the snapshot"),
+        "Try again; see Details for the technical cause.",
+        e.to_string(),
+    )
+}

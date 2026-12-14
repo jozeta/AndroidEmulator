@@ -1,9 +1,7 @@
 //! gRPC client against an in-process fake emulator.
 
-mod common;
-
 use aemu_emulator::{EmuError, EmulatorClient, KeyPress, Orientation};
-use common::fake_emulator::{FAKE_PNG, start};
+use aemu_testkit::fake_grpc::{FAKE_PNG, start};
 use futures::StreamExt;
 
 const TOKEN: &str = "tok-123";

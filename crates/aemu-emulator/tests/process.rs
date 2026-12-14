@@ -22,16 +22,9 @@ mod unix {
     use super::opts;
     use aemu_emulator::{EmuError, EmulatorProcess, emulator_env, pid_alive};
     use aemu_platform::AppPaths;
-    use std::os::unix::fs::PermissionsExt;
+    use aemu_testkit::scripts::fake_emulator as script;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
-
-    fn script(dir: &Path, body: &str) -> PathBuf {
-        let p = dir.join("fake-emulator");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p
-    }
 
     struct Fixture {
         tmp: tempfile::TempDir,
@@ -239,6 +232,26 @@ wait"#
     }
 
     #[tokio::test]
+    async fn detach_leaves_the_emulator_running() {
+        let f = fixture();
+        let pidfile = f.tmp.path().join("gc.pid");
+        let p = f.spawn(&format!(
+            "sleep 60 &\necho $! > '{}'\nwait",
+            pidfile.display()
+        ));
+        let launcher = p.pid().unwrap();
+        let gc = read_pid(&pidfile).await;
+        p.detach();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (launcher_alive, gc_alive) = (pid_alive(launcher), pid_alive(gc));
+        // Clean up the process group ourselves.
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{launcher}")])
+            .status();
+        assert!(launcher_alive && gc_alive, "detach stopped the emulator");
+    }
+
+    #[tokio::test]
     async fn dropping_the_process_kills_its_children() {
         let f = fixture();
         let pidfile = f.tmp.path().join("gc.pid");
@@ -258,14 +271,8 @@ mod windows {
     use super::opts;
     use aemu_emulator::{EmuError, EmulatorProcess, emulator_env};
     use aemu_platform::AppPaths;
-    use std::path::{Path, PathBuf};
+    use aemu_testkit::scripts::fake_emulator as script;
     use std::time::Duration;
-
-    fn script(dir: &Path, body: &str) -> PathBuf {
-        let p = dir.join("fake-emulator.cmd");
-        std::fs::write(&p, format!("@echo off\r\n{body}\r\n")).unwrap();
-        p
-    }
 
     #[tokio::test]
     async fn early_exit_reports_stderr_tail() {

@@ -11,7 +11,7 @@ pub mod ports;
 pub mod process;
 pub mod secret;
 
-/// Generated protobuf and gRPC types (client, plus server for test fakes).
+/// Generated protobuf and gRPC types (client; plus server with the `test-fakes` feature).
 #[doc(hidden)]
 #[allow(clippy::all, clippy::pedantic, clippy::nursery, missing_docs)]
 #[allow(non_camel_case_types)]

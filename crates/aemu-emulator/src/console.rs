@@ -32,6 +32,8 @@ pub enum ConsoleCommand {
     ScreenRecordStop,
     /// `avd name`
     AvdName,
+    /// `kill`: the emulator exits at once (no clean shutdown).
+    Kill,
 }
 
 impl ConsoleCommand {
@@ -51,6 +53,7 @@ impl ConsoleCommand {
             }
             ConsoleCommand::ScreenRecordStop => Ok("screenrecord stop".into()),
             ConsoleCommand::AvdName => Ok("avd name".into()),
+            ConsoleCommand::Kill => Ok("kill".into()),
         }
     }
 }
@@ -265,6 +268,7 @@ mod tests {
             ConsoleCommand::ScreenRecordStop.render().unwrap(),
             "screenrecord stop"
         );
+        assert_eq!(ConsoleCommand::Kill.render().unwrap(), "kill");
         for bad in [
             "/tmp/x\nkill",
             "/tmp/x\rkill",

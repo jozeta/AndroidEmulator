@@ -119,6 +119,21 @@ mod job {
             }
         }
 
+        /// Lets the processes outlive the handle: clears kill-on-close, then
+        /// closes the handle (on drop).
+        pub fn release(self) {
+            // SAFETY: the handle is valid until drop; `info` outlives the call.
+            unsafe {
+                let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+            }
+        }
+
         pub fn terminate(&self) {
             // SAFETY: the handle is valid until drop.
             unsafe {
@@ -332,6 +347,23 @@ impl EmulatorProcess {
             Ok(pgid) if !self.group_gone => unsafe { libc::kill(-pgid, 0) == 0 },
             _ => false,
         }
+    }
+
+    /// Leaves the emulator running after this handle is gone (quitting the app
+    /// without stopping devices): nothing is signalled now or later. Its output
+    /// pipes close when this app exits, so later output is lost.
+    pub fn detach(mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.release();
+        }
+        #[cfg(unix)]
+        {
+            self.group_gone = true;
+        }
+        // `kill_on_drop` would still kill the launcher, so the child's
+        // destructor must never run.
+        std::mem::forget(self);
     }
 
     /// The exit code if the process has exited (-1 when killed by a signal).

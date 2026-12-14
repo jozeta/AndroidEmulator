@@ -16,6 +16,10 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tracing = { workspace = true }
 
+[features]
+# Also generate the gRPC server half (used only by the test fakes in aemu-testkit).
+test-fakes = []
+
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }
 tonic-prost-build = { workspace = true }
@@ -27,6 +31,7 @@ libc = { workspace = true }
 windows-sys = { workspace = true }
 
 [dev-dependencies]
+aemu-testkit = { path = "../aemu-testkit" }
 tempfile = { workspace = true }
 
 [lints]

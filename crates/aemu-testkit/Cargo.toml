@@ -1,0 +1,16 @@
+[package]
+name = "aemu-testkit"
+description = "Test fakes shared by the crates' tests (dev-dependency only, never shipped)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aemu-emulator = { path = "../aemu-emulator", features = ["test-fakes"] }
+futures = { workspace = true }
+tokio = { workspace = true }
+tonic = { workspace = true }
+
+[lints]
+workspace = true

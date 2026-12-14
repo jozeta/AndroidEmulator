@@ -1,0 +1,681 @@
+//! Core orchestration against a fake emulator, a fake adb and (for gRPC) an
+//! in-process fake emulator server. No network, no real SDK, nothing under
+//! `~/.android` or `~/Library/Android`.
+
+use aemu_core::Settings;
+use aemu_core::*;
+
+#[test]
+fn settings_defaults_and_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("sub").join("settings.toml");
+
+    // Missing file: defaults, no warning.
+    let (s, warning) = Settings::load(&file);
+    assert_eq!(s.adb_port, 5137);
+    assert_eq!(s.channel, Channel::Stable);
+    assert!(s.stop_devices_on_quit);
+    assert_eq!(s, Settings::default());
+    assert!(warning.is_none());
+
+    // Round trip.
+    let changed = Settings {
+        adb_port: 6000,
+        channel: Channel::Beta,
+        stop_devices_on_quit: false,
+    };
+    changed.save(&file).unwrap();
+    assert_eq!(Settings::load(&file), (changed, None));
+
+    // Unknown keys are ignored; missing keys take their default.
+    std::fs::write(
+        &file,
+        "adb_port = 7000\nfuture_option = \"x\"\n[later]\na = 1\n",
+    )
+    .unwrap();
+    let (s, warning) = Settings::load(&file);
+    assert_eq!(s.adb_port, 7000);
+    assert_eq!(s.channel, Channel::Stable);
+    assert!(warning.is_none());
+
+    // Invalid file: defaults plus a warning.
+    std::fs::write(&file, "adb_port = \"not a number\"\n").unwrap();
+    let (s, warning) = Settings::load(&file);
+    assert_eq!(s, Settings::default());
+    assert!(warning.is_some());
+    std::fs::write(&file, "this is = = not toml").unwrap();
+    assert!(Settings::load(&file).1.is_some());
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use aemu_emulator::pid_alive;
+    use aemu_testkit::scripts::{argv, discovery_emulator, fake_adb};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    const WAIT: Duration = Duration::from_secs(10);
+    const RUN_FOREVER: &str = "sleep 600 &\nwait";
+
+    struct Harness {
+        tmp: tempfile::TempDir,
+        paths: AppPaths,
+        run: PathBuf,
+        adb_log: PathBuf,
+        handle: Option<CoreHandle>,
+        seen: Vec<Event>,
+    }
+
+    fn private_dir(p: &Path) {
+        std::fs::create_dir_all(p).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    impl Harness {
+        fn new() -> Harness {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = AppPaths::from_root(tmp.path().join("root"));
+            paths.ensure_dirs().unwrap();
+            let run = tmp.path().join("run");
+            private_dir(&run);
+            let bin = tmp.path().join("bin");
+            private_dir(&bin);
+            let (_, adb_log) = fake_adb(&bin, "exit 0");
+            Harness {
+                tmp,
+                paths,
+                run,
+                adb_log,
+                handle: None,
+                seen: vec![],
+            }
+        }
+
+        fn bin(&self) -> PathBuf {
+            self.tmp.path().join("bin")
+        }
+
+        fn pictures(&self) -> PathBuf {
+            self.tmp.path().join("pictures")
+        }
+
+        fn options(&self, emulator_after: &str) -> CoreOptions {
+            CoreOptions {
+                skip_grpc: true,
+                emulator_bin: Some(discovery_emulator(&self.bin(), &self.run, emulator_after)),
+                adb_bin: Some(self.bin().join("adb")),
+                discovery_dirs: Some(vec![self.run.clone()]),
+                boot_timeout: Duration::from_secs(10),
+                stop_grace: Duration::from_secs(1),
+                pictures_dir: Some(self.pictures()),
+                console_token_home: Some(self.tmp.path().join("home")),
+                check_accel: false,
+                sources: Some(vec![]),
+            }
+        }
+
+        fn start(&mut self, opts: CoreOptions) {
+            self.handle = Some(start_with(self.paths.clone(), Box::new(|| {}), opts));
+        }
+
+        fn handle(&self) -> &CoreHandle {
+            self.handle.as_ref().unwrap()
+        }
+
+        fn send(&self, c: Command) {
+            self.handle().commands.send(c).unwrap();
+        }
+
+        /// The next event matching `pred` (all events are kept in `seen`).
+        fn wait_for(&mut self, what: &str, pred: impl Fn(&Event) -> bool) -> Event {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.handle().events.recv_timeout(left) {
+                    Ok(e) => {
+                        self.seen.push(e.clone());
+                        if pred(&e) {
+                            return e;
+                        }
+                    }
+                    Err(_) => panic!("timed out waiting for {what}; saw {:#?}", self.seen),
+                }
+            }
+        }
+
+        /// Waits until the device list shows `id` in a wanted state; the
+        /// latest list already received counts too.
+        fn wait_state(&mut self, id: &str, want: impl Fn(&RunState) -> bool) -> RunState {
+            let latest = self.seen.iter().rev().find_map(|e| state_in(e, id));
+            if let Some(s) = latest.filter(&want) {
+                return s;
+            }
+            let e = self.wait_for("a device state", |e| {
+                state_in(e, id).as_ref().is_some_and(&want)
+            });
+            state_in(&e, id).unwrap()
+        }
+
+        fn wait_error(&mut self, title_part: &str) -> UserError {
+            match self.wait_for(
+                title_part,
+                |e| matches!(e, Event::Error(u) if u.title.contains(title_part)),
+            ) {
+                Event::Error(u) => u,
+                _ => unreachable!(),
+            }
+        }
+
+        fn create(&self, name: &str) -> String {
+            aemu_avd::create_avd(&self.paths.avd_home, &spec(name))
+                .unwrap()
+                .id
+        }
+
+        fn quit(&mut self, stop_devices: bool) {
+            self.send(Command::Quit { stop_devices });
+            self.wait_for("QuitReady", |e| matches!(e, Event::QuitReady));
+            self.handle.take().unwrap().join();
+        }
+
+        fn emulator_pid(&self, id: &str) -> u32 {
+            std::fs::read_to_string(self.run.join(format!("{id}.pid")))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        }
+
+        /// A discovery file for `pid` naming AVD `id` of our AVD home.
+        fn plant_discovery(&self, pid: u32, id: &str, extra: &str) {
+            let f = self.run.join(format!("pid_{pid}.ini"));
+            std::fs::write(
+                &f,
+                format!(
+                    "avd.id={id}\navd.dir={}\nport.serial=1\n{extra}",
+                    self.paths.avd_home.join(format!("{id}.avd")).display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                let _ = h.commands.send(Command::Quit { stop_devices: true });
+                h.join();
+            }
+        }
+    }
+
+    fn spec(name: &str) -> AvdSpec {
+        let profile = builtin_profiles()
+            .into_iter()
+            .find(|p| p.id == "pixel_9")
+            .unwrap();
+        AvdSpec {
+            display_name: name.into(),
+            kind: DeviceKind::Research,
+            api_level: "36".into(),
+            abi: "arm64-v8a".into(),
+            ram_mb: profile.ram_mb,
+            storage_gb: profile.storage_gb,
+            cores: profile.cores,
+            profile,
+        }
+    }
+
+    fn state_in(e: &Event, id: &str) -> Option<RunState> {
+        match e {
+            Event::Devices(list) => list.iter().find(|d| d.id == id).map(|d| d.state.clone()),
+            _ => None,
+        }
+    }
+
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap()
+    }
+
+    fn kill_group(pid: u32) {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status();
+    }
+
+    fn wait_dead(pid: u32) -> bool {
+        let deadline = Instant::now() + WAIT;
+        while pid_alive(pid) {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
+    #[test]
+    fn create_then_list_device() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        h.wait_for(
+            "initial list",
+            |e| matches!(e, Event::Devices(l) if l.is_empty()),
+        );
+        h.send(Command::CreateDevice(spec("My Pixel")));
+        let e = h.wait_for(
+            "the new device",
+            |e| matches!(e, Event::Devices(l) if !l.is_empty()),
+        );
+        let Event::Devices(list) = e else {
+            unreachable!()
+        };
+        assert_eq!(list.len(), 1);
+        let d = &list[0];
+        assert_eq!(d.display_name, "My Pixel");
+        assert_eq!(d.kind, DeviceKind::Research);
+        assert_eq!(d.form_factor, FormFactor::Phone);
+        assert_eq!(
+            (d.api_level.as_str(), d.android_version.as_str()),
+            ("36", "16")
+        );
+        assert_eq!(d.resolution, (1080, 2424));
+        assert_eq!(d.state, RunState::Stopped);
+        assert!(d.disk_bytes > 0);
+        h.quit(true);
+    }
+
+    #[test]
+    fn start_runs_through_states() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        let states: Vec<RunState> = h.seen.iter().filter_map(|e| state_in(e, &id)).collect();
+        let pos = |s: RunState| states.iter().position(|x| *x == s).unwrap();
+        assert!(pos(RunState::Starting) < pos(RunState::Booting));
+        assert!(pos(RunState::Booting) < pos(RunState::Running));
+        // last_used was recorded on start.
+        let avd = aemu_avd::list_avds(&h.paths.avd_home).remove(0);
+        assert!(avd.meta.last_used.is_some());
+        // The private adb server was started lazily on our port.
+        let adb = argv(&h.adb_log);
+        assert!(
+            adb.windows(3).any(|w| w == ["-P", "5137", "start-server"]),
+            "{adb:?}"
+        );
+
+        h.send(Command::StopDevice(id.clone()));
+        h.wait_state(&id, |s| *s == RunState::Stopping);
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        h.quit(true);
+    }
+
+    #[test]
+    fn edit_refused_while_running() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        h.send(Command::EditDevice {
+            id: id.clone(),
+            display_name: "New".into(),
+            ram_mb: 4096,
+            cores: 2,
+            storage_gb: 8,
+        });
+        let e = h.wait_error("Stop the device to edit");
+        assert!(e.next_step.contains("Phone"), "{e:?}");
+        h.send(Command::DeleteDevice(id.clone()));
+        h.wait_error("Stop the device to delete");
+        h.send(Command::CloneDevice {
+            id: id.clone(),
+            new_name: "Copy".into(),
+        });
+        h.wait_error("Stop the device to clone");
+        h.quit(true);
+        assert_eq!(aemu_avd::list_avds(&h.paths.avd_home).len(), 1);
+    }
+
+    #[test]
+    fn locked_device_is_refused_with_files_in_use() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        std::fs::write(
+            h.paths
+                .avd_home
+                .join(format!("{id}.avd"))
+                .join("hardware-qemu.ini.lock"),
+            "",
+        )
+        .unwrap();
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::DeleteDevice(id.clone()));
+        let e = h.wait_error("files are still in use");
+        assert!(e.next_step.contains("wait a moment"), "{e:?}");
+        h.quit(true);
+        assert_eq!(aemu_avd::list_avds(&h.paths.avd_home).len(), 1);
+    }
+
+    #[test]
+    fn rediscovers_running_device_from_discovery_file() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        let mut child = sleeper();
+        h.plant_discovery(child.id(), &id, "");
+        h.start(h.options(RUN_FOREVER));
+        let first = h.wait_for("first device list", |e| matches!(e, Event::Devices(_)));
+        assert_eq!(state_in(&first, &id), Some(RunState::Running));
+        h.quit(true);
+        // Quit never stops a device this app did not start.
+        assert!(pid_alive(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn attached_device_stop_never_signals_discovery_pid() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        let mut child = sleeper();
+        h.plant_discovery(child.id(), &id, "");
+        h.start(h.options(RUN_FOREVER));
+        h.wait_state(&id, |s| *s == RunState::Running);
+        h.send(Command::StopDevice(id.clone()));
+        let e = h.wait_error("Couldn't stop Phone");
+        assert_eq!(
+            e.next_step,
+            "Close it from the emulator or restart your computer."
+        );
+        h.wait_state(&id, |s| *s == RunState::Running);
+        std::thread::sleep(Duration::from_millis(300));
+        let alive = pid_alive(child.id()) && child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(alive, "the discovery pid was signalled");
+        h.quit(true);
+    }
+
+    #[test]
+    fn unexpected_exit_marks_failed() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options("echo 'qemu: fatal: boom' >&2\nsleep 2\nexit 3"));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        let failed = h.wait_state(&id, |s| matches!(s, RunState::Failed(_)));
+        assert_eq!(
+            failed,
+            RunState::Failed("The emulator stopped unexpectedly".into())
+        );
+        let e = h
+            .seen
+            .iter()
+            .find_map(|e| match e {
+                Event::Error(u) if u.title == "Phone stopped unexpectedly" => Some(u.clone()),
+                _ => None,
+            })
+            .expect("an error event");
+        assert!(e.details.contains("qemu: fatal: boom"), "{e:?}");
+        // A failed device can be edited and started again.
+        h.send(Command::EditDevice {
+            id: id.clone(),
+            display_name: "Renamed".into(),
+            ram_mb: 2048,
+            cores: 2,
+            storage_gb: 8,
+        });
+        h.wait_for(
+            "the edit",
+            |e| matches!(e, Event::Devices(l) if l.iter().any(|d| d.display_name == "Renamed")),
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn quit_stops_spawned_devices() {
+        let mut h = Harness::new();
+        let a = h.create("A");
+        let b = h.create("B");
+        h.start(h.options(RUN_FOREVER));
+        for id in [&a, &b] {
+            h.send(Command::StartDevice {
+                id: id.clone(),
+                cold_boot: false,
+                snapshot: None,
+            });
+        }
+        h.wait_state(&a, |s| *s == RunState::Running);
+        h.wait_state(&b, |s| *s == RunState::Running);
+        let pids = [h.emulator_pid(&a), h.emulator_pid(&b)];
+        assert!(pids.iter().all(|p| pid_alive(*p)));
+        h.quit(true);
+        for p in pids {
+            assert!(wait_dead(p), "emulator {p} survived quit");
+        }
+        assert!(argv(&h.adb_log).contains(&"kill-server".to_string()));
+    }
+
+    #[test]
+    fn quit_without_stop_leaves_device_running() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        let pid = h.emulator_pid(&id);
+        h.quit(false);
+        std::thread::sleep(Duration::from_millis(500));
+        let alive = pid_alive(pid);
+        kill_group(pid);
+        assert!(alive, "the detached emulator was stopped");
+    }
+
+    #[test]
+    fn bad_commands_become_errors_and_the_core_keeps_going() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: "nope".into(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_error("Device not found");
+        h.send(Command::Screenshot("nope".into()));
+        h.wait_error("isn't running");
+        h.send(Command::Touch {
+            id: "nope".into(),
+            x: 1,
+            y: 1,
+            pressed: true,
+        });
+        h.wait_error("isn't running");
+        h.send(Command::CreateDevice(spec("   ")));
+        h.wait_error("name can't be used");
+        h.send(Command::CopyToolsEnv);
+        let e = h.wait_for("clipboard", |e| matches!(e, Event::Clipboard(_)));
+        assert!(matches!(e, Event::Clipboard(t) if t == "ADB_SERVER_SOCKET=tcp:127.0.0.1:5137"));
+        h.quit(true);
+    }
+
+    #[test]
+    fn components_view_from_a_fake_source_and_license_accept() {
+        use aemu_sdk::{Archive, RemotePackage, Repository, SysImgDetails};
+        use futures::future::BoxFuture;
+
+        struct Fake;
+        impl ComponentSource for Fake {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn fetch<'a>(
+                &'a self,
+                _c: &'a reqwest::Client,
+            ) -> BoxFuture<'a, Result<Repository, aemu_sdk::SdkError>> {
+                let abi = aemu_platform::Host::current().image_abi().to_string();
+                Box::pin(async move {
+                    Ok(Repository {
+                        licenses: vec![License {
+                            id: "android-sdk-license".into(),
+                            text: "Terms".into(),
+                        }],
+                        packages: vec![RemotePackage {
+                            path: format!("system-images;android-36;google_apis;{abi}"),
+                            display_name: "Google APIs".into(),
+                            revision: Revision {
+                                major: 1,
+                                ..Default::default()
+                            },
+                            channel: Channel::Stable,
+                            license_ref: Some("android-sdk-license".into()),
+                            dependencies: vec![],
+                            archives: vec![Archive {
+                                host_os: None,
+                                host_arch: None,
+                                size: 1234,
+                                sha1: "a".repeat(40),
+                                url: "https://dl.google.com/android/repository/x.zip".into(),
+                            }],
+                            sys_img: Some(SysImgDetails {
+                                api_level: "36".into(),
+                                tags: vec!["google_apis".into()],
+                                abi,
+                                extension_level: None,
+                            }),
+                            obsolete: false,
+                        }],
+                    })
+                })
+            }
+        }
+
+        let mut h = Harness::new();
+        let mut opts = h.options(RUN_FOREVER);
+        opts.sources = Some(vec![Box::new(Fake)]);
+        h.start(opts);
+        let first = h.wait_for("local view", |e| matches!(e, Event::Components(_)));
+        let Event::Components(v) = first else {
+            unreachable!()
+        };
+        assert_eq!(v.missing_base, vec!["emulator", "platform-tools"]);
+        assert!(v.images.is_empty());
+
+        h.send(Command::RefreshComponents);
+        let e = h.wait_for(
+            "refreshed view",
+            |e| matches!(e, Event::Components(v) if !v.images.is_empty()),
+        );
+        let Event::Components(v) = e else {
+            unreachable!()
+        };
+        let img = &v.images[0];
+        assert_eq!(img.kind, DeviceKind::Research);
+        assert_eq!(
+            (img.api_level.as_str(), img.android_version.as_str()),
+            ("36", "16")
+        );
+        assert_eq!(
+            (img.installed, img.size, img.tablet_image),
+            (false, 1234, false)
+        );
+        assert_eq!(v.licenses_pending.len(), 1);
+
+        h.send(Command::AcceptLicense("android-sdk-license".into()));
+        h.wait_for(
+            "license accepted",
+            |e| matches!(e, Event::Components(v) if v.licenses_pending.is_empty()),
+        );
+        h.send(Command::AcceptLicense("unknown".into()));
+        h.wait_error("License not found");
+        h.quit(true);
+    }
+
+    #[test]
+    fn attached_device_over_grpc_streams_screenshots_and_stops_with_shutdown() {
+        use aemu_testkit::fake_grpc::{FAKE_PNG, start};
+        const TOKEN: &str = "tok-core";
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, fake, _task) = rt.block_on(start(TOKEN));
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        let mut child = sleeper();
+        h.plant_discovery(
+            child.id(),
+            &id,
+            &format!("grpc.port={port}\ngrpc.token={TOKEN}\n"),
+        );
+        let mut opts = h.options(RUN_FOREVER);
+        opts.skip_grpc = false;
+        h.start(opts);
+        h.wait_state(&id, |s| *s == RunState::Running);
+
+        h.send(Command::OpenStream {
+            id: id.clone(),
+            width: 4,
+            height: 2,
+        });
+        h.wait_for("a frame", |e| matches!(e, Event::FrameReady(i) if *i == id));
+        let (seq, frame) = h.handle().frames.latest(&id).unwrap();
+        assert!(seq >= 1);
+        assert_eq!((frame.width, frame.height, frame.rgb.len()), (4, 2, 24));
+
+        h.send(Command::Screenshot(id.clone()));
+        let saved = h.wait_for("the screenshot", |e| matches!(e, Event::Saved { .. }));
+        let Event::Saved { what, path } = saved else {
+            unreachable!()
+        };
+        assert_eq!(what, "Screenshot");
+        assert_eq!(path.parent().unwrap(), h.pictures().join("AndroidEmulator"));
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with(&format!("{id}-")) && name.ends_with(".png"),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), FAKE_PNG);
+
+        h.send(Command::Key {
+            id: id.clone(),
+            key: KeyPress::Back,
+        });
+        h.send(Command::Rotate(id.clone()));
+
+        // The sleeper ignores the shutdown request and there is no console:
+        // the core must report it and leave the process alone.
+        h.send(Command::StopDevice(id.clone()));
+        h.wait_error("Couldn't stop Phone");
+        let calls = fake.calls();
+        assert!(calls.contains(&"send_key key=\"GoBack\" text=\"\" type=2".to_string()));
+        assert!(calls.contains(&"set_physical_model target=1 [0.0, 0.0, -90.0]".to_string()));
+        assert!(calls.contains(&"set_vm_state 5".to_string()), "{calls:?}");
+        let alive = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(alive);
+        h.quit(true);
+    }
+}

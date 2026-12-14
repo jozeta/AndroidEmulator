@@ -10,6 +10,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+aemu-testkit = { path = "../aemu-testkit" }
 tempfile = { workspace = true }
 
 [lints]

@@ -384,33 +384,13 @@ mod tests {
     #[cfg(unix)]
     mod fake {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
         use std::path::Path;
 
-        /// Fake adb: logs one argv entry per line to `$ADB_LOG`, then runs `body`.
-        pub fn make(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
-            let bin = dir.join("adb");
-            let log = dir.join("argv.log");
-            let script = format!(
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$ADB_LOG\"; done\n{body}\n"
-            );
-            std::fs::write(&bin, script).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-            (bin, log)
-        }
+        pub use aemu_testkit::scripts::argv;
 
         pub fn adb(dir: &Path, body: &str, port: u16) -> (Adb, PathBuf) {
-            let (bin, log) = make(dir, body);
-            let env = vec![("ADB_LOG".into(), log.clone().into_os_string())];
-            (Adb::new(bin, port, env), log)
-        }
-
-        pub fn argv(log: &Path) -> Vec<String> {
-            std::fs::read_to_string(log)
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_owned)
-                .collect()
+            let (bin, log) = aemu_testkit::scripts::fake_adb(dir, body);
+            (Adb::new(bin, port, vec![]), log)
         }
     }
 

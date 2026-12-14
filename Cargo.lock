@@ -6,6 +6,7 @@ version = 4
 name = "aemu-adb"
 version = "0.1.0"
 dependencies = [
+ "aemu-testkit",
  "tempfile",
  "thiserror",
  "tokio",
@@ -23,10 +24,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "aemu-core"
+version = "0.1.0"
+dependencies = [
+ "aemu-adb",
+ "aemu-avd",
+ "aemu-emulator",
+ "aemu-platform",
+ "aemu-sdk",
+ "aemu-testkit",
+ "directories",
+ "futures",
+ "reqwest",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "aemu-emulator"
 version = "0.1.0"
 dependencies = [
  "aemu-platform",
+ "aemu-testkit",
  "directories",
  "futures",
  "libc",
@@ -71,6 +94,16 @@ dependencies = [
  "tracing",
  "wiremock",
  "zip",
+]
+
+[[package]]
+name = "aemu-testkit"
+version = "0.1.0"
+dependencies = [
+ "aemu-emulator",
+ "futures",
+ "tokio",
+ "tonic",
 ]
 
 [[package]]

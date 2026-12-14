@@ -68,6 +68,7 @@ crates/aemu-proxy     MITM proxy, flow model and store, HAR/cURL export
 crates/aemu-capture   pcap reading, TCP/UDP/DNS summaries
 crates/aemu-core      orchestration API the UI calls (commands + events over channels)
 crates/aemu-app       egui UI
+crates/aemu-testkit   test fakes (fake emulator/adb scripts, fake gRPC server); dev-dependency only
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)
 docs/superpowers/     design specs and implementation plans
 ```

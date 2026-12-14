@@ -1,4 +1,4 @@
-//! An in-process fake emulator gRPC server for tests: checks the bearer token,
+//! An in-process fake emulator gRPC server: checks the bearer token,
 //! records the calls it receives and serves a few canned answers.
 
 use aemu_emulator::pb;

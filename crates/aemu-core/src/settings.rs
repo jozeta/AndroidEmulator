@@ -1,0 +1,122 @@
+//! App settings, stored as TOML at `AppPaths::settings_file`.
+
+use aemu_sdk::Channel;
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
+
+/// Default port of the private adb server.
+pub const DEFAULT_ADB_PORT: u16 = 5137;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// Port of the private adb server (default 5137).
+    pub adb_port: u16,
+    /// Newest release channel offered for components (default stable).
+    pub channel: Channel,
+    /// Whether quitting stops the devices this app started (default true).
+    pub stop_devices_on_quit: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            adb_port: DEFAULT_ADB_PORT,
+            channel: Channel::Stable,
+            stop_devices_on_quit: true,
+        }
+    }
+}
+
+/// On-disk form. Every key is optional and unknown keys are ignored, so files
+/// from older or newer versions still load.
+#[derive(Serialize, Deserialize, Default)]
+struct SettingsFile {
+    adb_port: Option<u16>,
+    channel: Option<String>,
+    stop_devices_on_quit: Option<bool>,
+}
+
+fn channel_name(c: Channel) -> &'static str {
+    match c {
+        Channel::Stable => "stable",
+        Channel::Beta => "beta",
+        Channel::Dev => "dev",
+        Channel::Canary => "canary",
+    }
+}
+
+fn channel_from(name: &str) -> Option<Channel> {
+    match name {
+        "stable" => Some(Channel::Stable),
+        "beta" => Some(Channel::Beta),
+        "dev" => Some(Channel::Dev),
+        "canary" => Some(Channel::Canary),
+        _ => None,
+    }
+}
+
+impl Settings {
+    /// Reads the settings. A missing file gives the defaults; an unreadable or
+    /// invalid file gives the defaults plus a warning for the user.
+    pub fn load(path: &Path) -> (Settings, Option<String>) {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
+            Err(e) => {
+                return (
+                    Settings::default(),
+                    Some(format!("{}: {e}", path.display())),
+                );
+            }
+        };
+        let file: SettingsFile = match toml::from_str(&text) {
+            Ok(f) => f,
+            Err(e) => {
+                return (
+                    Settings::default(),
+                    Some(format!("{}: {e}", path.display())),
+                );
+            }
+        };
+        let defaults = Settings::default();
+        let mut warning = None;
+        let channel = match file.channel.as_deref() {
+            None => defaults.channel,
+            Some(name) => channel_from(name).unwrap_or_else(|| {
+                warning = Some(format!("unknown channel {name:?}; using stable"));
+                defaults.channel
+            }),
+        };
+        let adb_port = match file.adb_port {
+            Some(0) => {
+                warning = Some("adb_port 0 is not a usable port; using 5137".into());
+                defaults.adb_port
+            }
+            Some(p) => p,
+            None => defaults.adb_port,
+        };
+        let settings = Settings {
+            adb_port,
+            channel,
+            stop_devices_on_quit: file
+                .stop_devices_on_quit
+                .unwrap_or(defaults.stop_devices_on_quit),
+        };
+        (settings, warning)
+    }
+
+    /// Writes the settings (creating the parent folder).
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let file = SettingsFile {
+            adb_port: Some(self.adb_port),
+            channel: Some(channel_name(self.channel).to_string()),
+            stop_devices_on_quit: Some(self.stop_devices_on_quit),
+        };
+        let text = toml::to_string(&file).map_err(io::Error::other)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, text)
+    }
+}
