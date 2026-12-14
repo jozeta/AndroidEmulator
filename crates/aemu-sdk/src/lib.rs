@@ -3,11 +3,15 @@
 
 pub mod download;
 pub mod error;
+pub mod install;
+pub mod inventory;
 pub mod license;
 pub mod repo;
 
 pub use download::{DownloadProgress, download_verified, http_client};
 pub use error::SdkError;
+pub use install::{install_atomically, install_dir, unpack_zip};
+pub use inventory::{InstalledComponent, MARKER_FILE, scan_installed};
 pub use license::{LicenseStore, license_hash};
 pub use repo::{
     Archive, Channel, License, REPO_BASE, RemotePackage, Repository, Revision, SysImgDetails,
