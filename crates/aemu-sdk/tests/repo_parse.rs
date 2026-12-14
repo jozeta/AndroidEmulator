@@ -1,0 +1,150 @@
+use aemu_platform::{Host, HostArch, HostOs};
+use aemu_sdk::{Channel, REPO_BASE, Repository, Revision, SdkError, parse_repository, sys_img_url};
+
+const MAIN: &str = include_str!("fixtures/repository2-3.xml");
+const PLAYSTORE: &str = include_str!("fixtures/sys-img-google_apis_playstore.xml");
+const GOOGLE_APIS: &str = include_str!("fixtures/sys-img-google_apis.xml");
+
+fn main_repo() -> Repository {
+    parse_repository(MAIN, REPO_BASE).expect("parse main repository")
+}
+
+fn host(os: HostOs, arch: HostArch) -> Host {
+    Host { os, arch }
+}
+
+fn is_sha1(s: &str) -> bool {
+    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[test]
+fn parses_stable_emulator_for_both_hosts() {
+    let repo = main_repo();
+    let emu = repo
+        .packages
+        .iter()
+        .find(|p| p.path == "emulator" && p.channel == Channel::Stable)
+        .expect("stable emulator");
+    assert_eq!(emu.revision.to_string(), "37.3.10");
+    let mac = emu
+        .archive_for(&host(HostOs::MacOs, HostArch::Aarch64))
+        .expect("mac archive");
+    assert!(mac.url.starts_with(REPO_BASE), "{}", mac.url);
+    assert!(mac.url.ends_with(".zip"), "{}", mac.url);
+    assert!(is_sha1(&mac.sha1), "{}", mac.sha1);
+    assert!(mac.size > 0);
+    let win = emu
+        .archive_for(&host(HostOs::Windows, HostArch::X64))
+        .expect("windows archive");
+    assert!(win.url.starts_with(REPO_BASE), "{}", win.url);
+    assert_ne!(win.url, mac.url);
+}
+
+#[test]
+fn parses_platform_tools() {
+    let repo = main_repo();
+    let pt = repo
+        .packages
+        .iter()
+        .find(|p| p.path == "platform-tools" && p.channel == Channel::Stable)
+        .expect("stable platform-tools");
+    assert_eq!(pt.revision.to_string(), "37.0.3");
+    assert!(
+        pt.archive_for(&host(HostOs::MacOs, HostArch::Aarch64))
+            .is_some()
+    );
+    assert!(
+        pt.archive_for(&host(HostOs::Windows, HostArch::X64))
+            .is_some()
+    );
+}
+
+#[test]
+fn parses_licenses() {
+    let repo = main_repo();
+    for id in ["android-sdk-license", "android-sdk-preview-license"] {
+        let l = repo
+            .licenses
+            .iter()
+            .find(|l| l.id == id)
+            .unwrap_or_else(|| panic!("license {id}"));
+        assert!(!l.text.trim().is_empty());
+        assert!(!l.text.contains("&quot;") && !l.text.contains("&amp;"));
+    }
+}
+
+#[test]
+fn parses_sys_img_details() {
+    let base = "https://dl.google.com/android/repository/sys-img/google_apis_playstore/";
+    let repo = parse_repository(PLAYSTORE, base).expect("parse");
+    let p = repo
+        .packages
+        .iter()
+        .find(|p| p.path == "system-images;android-36;google_apis_playstore;arm64-v8a")
+        .expect("android-36 playstore arm64");
+    let d = p.sys_img.as_ref().expect("sys img details");
+    assert_eq!(d.api_level, "36");
+    assert!(d.tags.iter().any(|t| t == "google_apis_playstore"));
+    assert_eq!(d.abi, "arm64-v8a");
+    assert!(p.license_ref.is_some());
+    assert!(!p.dependencies.is_empty());
+    let a = &p.archives[0];
+    assert!(a.url.starts_with(base), "{}", a.url);
+    assert!(is_sha1(&a.sha1));
+}
+
+#[test]
+fn parses_minor_api_levels() {
+    let base = "https://dl.google.com/android/repository/sys-img/google_apis/";
+    let repo = parse_repository(GOOGLE_APIS, base).expect("parse");
+    assert!(
+        repo.packages
+            .iter()
+            .any(|p| p.sys_img.as_ref().is_some_and(|d| d.api_level == "37.2"))
+    );
+}
+
+#[test]
+fn rejects_garbage() {
+    assert!(matches!(
+        parse_repository("<not-xml", REPO_BASE),
+        Err(SdkError::Xml(_))
+    ));
+    assert!(matches!(
+        parse_repository("", REPO_BASE),
+        Err(SdkError::Xml(_))
+    ));
+}
+
+#[test]
+fn revision_orders_preview_before_release() {
+    let rc = Revision {
+        major: 37,
+        minor: 4,
+        micro: 0,
+        preview: Some(2),
+    };
+    let rel = Revision {
+        major: 37,
+        minor: 4,
+        micro: 0,
+        preview: None,
+    };
+    let older = Revision {
+        major: 37,
+        minor: 3,
+        micro: 10,
+        preview: None,
+    };
+    assert!(rc < rel);
+    assert!(older < rc);
+    assert_eq!(older.to_string(), "37.3.10");
+}
+
+#[test]
+fn builds_sys_img_url() {
+    assert_eq!(
+        sys_img_url("google_apis"),
+        "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml"
+    );
+}
