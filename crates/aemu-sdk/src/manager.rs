@@ -95,6 +95,11 @@ impl ComponentManager {
         self
     }
 
+    /// Changes the newest channel offered, for a manager already in use.
+    pub fn set_channel_max(&mut self, max: Channel) {
+        self.channel_max = max;
+    }
+
     /// Allow `install` to pick revisions from channels up to `max` (default `Stable`).
     pub fn with_channel_max(mut self, max: Channel) -> Self {
         self.channel_max = max;

@@ -151,7 +151,11 @@ pub(crate) struct Core {
     pub paths: AppPaths,
     pub host: Host,
     pub knobs: Knobs,
-    pub settings: Settings,
+    /// Current settings; the adb port in them only counts after a restart
+    /// (see `adb_port`).
+    pub settings: Mutex<Settings>,
+    /// The adb port this run uses (fixed at startup).
+    pub adb_port: u16,
     pub emitter: Emitter,
     pub frames: FrameStore,
     pub live: Mutex<HashMap<String, Live>>,
@@ -167,6 +171,13 @@ pub(crate) struct Core {
 }
 
 impl Core {
+    pub(crate) fn settings(&self) -> Settings {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn emit(&self, event: Event) {
         self.emitter.emit(event);
     }
@@ -292,7 +303,7 @@ impl Core {
         if let Some((adb, _)) = guard.as_ref() {
             return Some(adb.clone());
         }
-        let port = self.settings.adb_port;
+        let port = self.adb_port;
         // Something already listens on the port: an adb server we didn't start.
         let ours = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok();
         let adb = Adb::new(self.adb_bin(), port, emulator_env(&self.paths, port));

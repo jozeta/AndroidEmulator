@@ -171,7 +171,7 @@ async fn run_spawned(
         writable_system: false,
         wipe_data: false,
     };
-    let env = emulator_env(&core.paths, core.settings.adb_port);
+    let env = emulator_env(&core.paths, core.adb_port);
     let mut proc = match EmulatorProcess::spawn(
         &core.emulator_bin(),
         &opts,

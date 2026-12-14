@@ -81,10 +81,15 @@ pub enum Command {
     CloseStream(String),
     /// Put the line that points the user's own adb at our server on the clipboard.
     CopyToolsEnv,
-    /// Stop (or detach from) devices, stop adb, then send `Event::QuitReady`.
-    Quit {
-        stop_devices: bool,
-    },
+    /// Validate, save and apply new settings. Answered with `Event::Settings`
+    /// (or an `Event::Error` if the values are refused). The channel and
+    /// `stop_devices_on_quit` apply at once; the adb port after a restart.
+    UpdateSettings(crate::Settings),
+    /// Run the hardware acceleration check again (answered with `Event::Accel`).
+    CheckAccel,
+    /// Stop (or detach from) devices as the setting says, stop adb, then
+    /// send `Event::QuitReady`.
+    Quit,
 }
 
 /// Runs `fut` in the background and reports its error, if any.
@@ -209,11 +214,17 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             supervisor::open_stream(core, &id, width, height)?;
         }
         Command::CloseStream(id) => supervisor::close_stream(core, &id),
-        Command::CopyToolsEnv => core.emit(Event::Clipboard(aemu_adb::tools_env_line(
-            core.settings.adb_port,
-        ))),
+        Command::UpdateSettings(settings) => {
+            background(core, components::update_settings(core.clone(), settings));
+        }
+        Command::CheckAccel => {
+            tokio::spawn(components::check_accel(core.clone(), true));
+        }
+        Command::CopyToolsEnv => {
+            core.emit(Event::Clipboard(aemu_adb::tools_env_line(core.adb_port)))
+        }
         // Handled by the command loop.
-        Command::Quit { .. } => {}
+        Command::Quit => {}
     }
     Ok(())
 }

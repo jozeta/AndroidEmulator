@@ -184,15 +184,6 @@ pub fn valid_snapshot_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
-/// The private adb server's port: not the normal adb port and not reserved.
-pub fn valid_adb_port(port: u16) -> Result<(), &'static str> {
-    match port {
-        5037 => Err("5037 is the normal adb server's port; pick another"),
-        0..=1023 => Err("Ports below 1024 are reserved; pick 1024 or higher"),
-        _ => Ok(()),
-    }
-}
-
 /// `done / total` as 0.0 to 1.0 (0 when the total is unknown).
 pub fn fraction(done: u64, total: u64) -> f32 {
     if total == 0 {
@@ -384,14 +375,6 @@ mod tests {
         assert!(!valid_snapshot_name("a b"));
         assert!(!valid_snapshot_name("../x"));
         assert!(!valid_snapshot_name(&"a".repeat(41)));
-    }
-
-    #[test]
-    fn adb_ports() {
-        assert!(valid_adb_port(5137).is_ok());
-        assert!(valid_adb_port(5037).is_err());
-        assert!(valid_adb_port(80).is_err());
-        assert!(valid_adb_port(1024).is_ok());
     }
 
     #[test]

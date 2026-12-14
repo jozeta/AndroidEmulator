@@ -58,7 +58,27 @@ fn channel_from(name: &str) -> Option<Channel> {
     }
 }
 
+/// Why `port` can't be the private adb server's port, if it can't.
+pub fn adb_port_problem(port: u16) -> Option<String> {
+    if port == USER_ADB_PORT {
+        Some(format!(
+            "adb_port {port} is the normal adb server's port; use another"
+        ))
+    } else if port < 1024 {
+        Some(format!(
+            "adb_port {port} is a reserved port; use 1024 or higher"
+        ))
+    } else {
+        None
+    }
+}
+
 impl Settings {
+    /// Whether these values may be saved.
+    pub fn validate(&self) -> Result<(), String> {
+        adb_port_problem(self.adb_port).map_or(Ok(()), Err)
+    }
+
     /// Reads the settings. A missing file gives the defaults; an unreadable or
     /// invalid file gives the defaults plus a warning for the user.
     pub fn load(path: &Path) -> (Settings, Option<String>) {
@@ -91,19 +111,13 @@ impl Settings {
             }),
         };
         let adb_port = match file.adb_port {
-            Some(p) if p == USER_ADB_PORT => {
-                warnings.push(format!(
-                    "adb_port {p} is the normal adb server's port; using {DEFAULT_ADB_PORT}"
-                ));
-                defaults.adb_port
-            }
-            Some(p) if p < 1024 => {
-                warnings.push(format!(
-                    "adb_port {p} is a reserved port; using {DEFAULT_ADB_PORT}"
-                ));
-                defaults.adb_port
-            }
-            Some(p) => p,
+            Some(p) => match adb_port_problem(p) {
+                Some(problem) => {
+                    warnings.push(format!("{problem}; using {DEFAULT_ADB_PORT}"));
+                    defaults.adb_port
+                }
+                None => p,
+            },
             None => defaults.adb_port,
         };
         let settings = Settings {

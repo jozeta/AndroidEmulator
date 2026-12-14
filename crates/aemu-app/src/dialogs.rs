@@ -2,7 +2,7 @@
 
 use crate::app::{Action, Dialog};
 use crate::components_view::{self, ComponentsDialogView};
-use crate::model::{format_bytes, valid_adb_port};
+use crate::model::format_bytes;
 use crate::theme;
 use crate::widgets::{muted, primary_button};
 use aemu_core::{Channel, Command, Settings};
@@ -39,12 +39,13 @@ pub fn show(
     ctx: &egui::Context,
     dialog: &mut Dialog,
     components: &ComponentsDialogView,
+    restart_required: bool,
     actions: &mut Vec<Action>,
 ) -> bool {
     let response = Modal::new(Id::unique("dialog")).show(ctx, |ui| {
         ui.set_width(440.0);
         match dialog {
-            Dialog::Settings(draft) => settings(ui, draft, actions),
+            Dialog::Settings(draft) => settings(ui, draft, restart_required, actions),
             Dialog::About => about(ui),
             Dialog::Components => components_view::show(ui, components, actions),
             Dialog::Clone {
@@ -52,6 +53,13 @@ pub fn show(
                 name,
                 disk_bytes,
             } => clone_dialog(ui, id, name, *disk_bytes, actions),
+            Dialog::Edit {
+                id,
+                name,
+                ram_mb,
+                cores,
+                storage_gb,
+            } => edit_dialog(ui, id, name, [ram_mb, cores, storage_gb], actions),
             Dialog::Confirm {
                 title,
                 message,
@@ -63,7 +71,12 @@ pub fn show(
     response.inner || response.should_close()
 }
 
-fn settings(ui: &mut Ui, draft: &mut SettingsDraft, actions: &mut Vec<Action>) -> bool {
+fn settings(
+    ui: &mut Ui,
+    draft: &mut SettingsDraft,
+    restart_required: bool,
+    actions: &mut Vec<Action>,
+) -> bool {
     ui.heading("Settings");
     ui.add_space(4.0);
     egui::Grid::new("settings-grid")
@@ -88,10 +101,16 @@ fn settings(ui: &mut Ui, draft: &mut SettingsDraft, actions: &mut Vec<Action>) -
             ui.add(DragValue::new(&mut draft.adb_port).range(1..=65535));
             ui.end_row();
         });
-    let port = valid_adb_port(draft.adb_port);
-    if let Err(reason) = port {
+    let check = draft.to_settings().validate();
+    if let Err(reason) = &check {
         let p = theme::palette_of(ui);
         ui.label(RichText::new(reason).color(p.bad_text));
+    }
+    if restart_required {
+        muted(
+            ui,
+            "A saved adb port is waiting for the next start of the app.",
+        );
     }
     ui.checkbox(
         &mut draft.stop_devices_on_quit,
@@ -104,7 +123,7 @@ fn settings(ui: &mut Ui, draft: &mut SettingsDraft, actions: &mut Vec<Action>) -
     ui.add_space(8.0);
     let mut close = false;
     ui.horizontal(|ui| {
-        if primary_button(ui, port.is_ok(), "Save").clicked() {
+        if primary_button(ui, check.is_ok(), "Save").clicked() {
             actions.push(Action::SaveSettings(draft.to_settings()));
             close = true;
         }
@@ -165,6 +184,52 @@ fn clone_dialog(
             actions.push(Action::Send(Command::CloneDevice {
                 id: id.to_string(),
                 new_name: name.trim().to_string(),
+            }));
+            close = true;
+        }
+        if ui.button("Cancel").clicked() {
+            close = true;
+        }
+    });
+    close
+}
+
+fn edit_dialog(
+    ui: &mut Ui,
+    id: &str,
+    name: &mut String,
+    [ram_mb, cores, storage_gb]: [&mut u32; 3],
+    actions: &mut Vec<Action>,
+) -> bool {
+    ui.heading("Edit device");
+    ui.add_space(4.0);
+    ui.label("Name");
+    ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
+    egui::Grid::new("edit-grid")
+        .num_columns(2)
+        .spacing([16.0, 10.0])
+        .show(ui, |ui| {
+            ui.label("Memory (MB)");
+            ui.add(DragValue::new(ram_mb).range(512..=32_768).speed(64));
+            ui.end_row();
+            ui.label("CPU cores");
+            ui.add(DragValue::new(cores).range(1..=16));
+            ui.end_row();
+            ui.label("Storage (GB)");
+            ui.add(DragValue::new(storage_gb).range(1..=512));
+            ui.end_row();
+        });
+    muted(ui, "Changes apply the next time the device starts.");
+    ui.add_space(8.0);
+    let mut close = false;
+    ui.horizontal(|ui| {
+        if primary_button(ui, !name.trim().is_empty(), "Save").clicked() {
+            actions.push(Action::Send(Command::EditDevice {
+                id: id.to_string(),
+                display_name: name.trim().to_string(),
+                ram_mb: *ram_mb,
+                cores: *cores,
+                storage_gb: *storage_gb,
             }));
             close = true;
         }

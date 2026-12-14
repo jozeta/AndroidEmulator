@@ -45,6 +45,12 @@ pub(crate) fn summaries(avd_home: &Path, states: &LiveStates) -> Vec<DeviceSumma
                 resolution: a.resolution(),
                 last_used: a.meta.last_used.clone(),
                 disk_bytes: dir_size(&a.dir),
+                ram_mb: config_number(&a, "hw.ramSize"),
+                cores: config_number(&a, "hw.cpu.ncore"),
+                storage_gb: a
+                    .config
+                    .get("disk.dataPartition.size")
+                    .and_then(parse_size_gb),
                 snapshots: list_snapshots(&a),
                 id: a.id,
                 display_name: a.display_name,
@@ -54,6 +60,29 @@ pub(crate) fn summaries(avd_home: &Path, states: &LiveStates) -> Vec<DeviceSumma
             }
         })
         .collect()
+}
+
+fn config_number(avd: &Avd, key: &str) -> Option<u32> {
+    avd.config.get(key).and_then(|v| v.trim().parse().ok())
+}
+
+/// A size such as `10G`, `10240M` or a plain byte count, in whole GB
+/// (rounded up). `None` for anything else.
+fn parse_size_gb(text: &str) -> Option<u32> {
+    const GB: u64 = 1024 * 1024 * 1024;
+    let text = text.trim();
+    let digits_end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let n: u64 = text[..digits_end].parse().ok()?;
+    let unit: u64 = match text[digits_end..].trim().to_ascii_uppercase().as_str() {
+        "G" | "GB" => GB,
+        "M" | "MB" => 1024 * 1024,
+        "K" | "KB" => 1024,
+        "" => 1,
+        _ => return None,
+    };
+    u32::try_from(n.checked_mul(unit)?.div_ceil(GB)).ok()
 }
 
 pub(crate) fn find_avd(core: &Core, id: &str) -> Result<Avd, UserError> {
@@ -228,4 +257,22 @@ pub(crate) fn delete_snapshot_files(
         })
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size_gb;
+
+    #[test]
+    fn size_in_gb() {
+        assert_eq!(parse_size_gb("10G"), Some(10));
+        assert_eq!(parse_size_gb(" 6GB "), Some(6));
+        assert_eq!(parse_size_gb("2048M"), Some(2));
+        assert_eq!(parse_size_gb("1500M"), Some(2));
+        assert_eq!(parse_size_gb("10737418240"), Some(10));
+        assert_eq!(parse_size_gb(""), None);
+        assert_eq!(parse_size_gb("lots"), None);
+        assert_eq!(parse_size_gb("10X"), None);
+        assert_eq!(parse_size_gb("99999999999999999999G"), None);
+    }
 }

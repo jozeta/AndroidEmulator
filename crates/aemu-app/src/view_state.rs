@@ -1,0 +1,489 @@
+//! What the window knows, folded from core events. No egui in here, so the
+//! rules (refresh result, quit, accel check, installs) are unit-tested.
+
+use crate::first_run::Progress;
+use crate::widgets::Message;
+use aemu_core::{
+    AccelStatus, ComponentEvent, ComponentsView, DeviceSummary, Event, Settings, UserError,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Banners kept at once; older ones are dropped.
+const MAX_MESSAGES: usize = 4;
+/// Seconds after which a stuck quit offers "Quit anyway".
+pub const FORCE_QUIT_AFTER: f64 = 15.0;
+
+/// Whether the component list from Google has arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    Loading,
+    Done,
+    Failed,
+}
+
+/// The hardware acceleration check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccelState {
+    /// Not checked yet (the check needs the emulator).
+    Unknown,
+    Checking,
+    Known(AccelStatus),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum QuitPhase {
+    Running,
+    /// `Command::Quit` is sent at this time; waiting for `QuitReady`.
+    Stopping {
+        since: f64,
+    },
+    Ready,
+}
+
+/// The quit sequence: ask the core, wait, close. If the core is gone
+/// nothing will answer, so that counts as done.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quit {
+    pub phase: QuitPhase,
+    pub core_gone: bool,
+}
+
+impl Quit {
+    pub fn new() -> Quit {
+        Quit {
+            phase: QuitPhase::Running,
+            core_gone: false,
+        }
+    }
+
+    /// The user wants to quit. Returns true if `Command::Quit` must be sent.
+    pub fn request(&mut self, now: f64) -> bool {
+        match self.phase {
+            QuitPhase::Running if self.core_gone => {
+                self.phase = QuitPhase::Ready;
+                false
+            }
+            QuitPhase::Running => {
+                self.phase = QuitPhase::Stopping { since: now };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn core_ready(&mut self) {
+        self.phase = QuitPhase::Ready;
+    }
+
+    /// The core's event channel closed.
+    pub fn core_disconnected(&mut self) {
+        self.core_gone = true;
+        if matches!(self.phase, QuitPhase::Stopping { .. }) {
+            self.phase = QuitPhase::Ready;
+        }
+    }
+
+    /// Stopping for long enough that "Quit anyway" is offered.
+    pub fn can_force(&self, now: f64) -> bool {
+        matches!(self.phase, QuitPhase::Stopping { since } if now - since >= FORCE_QUIT_AFTER)
+    }
+
+    pub fn force(&mut self) {
+        self.phase = QuitPhase::Ready;
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        matches!(self.phase, QuitPhase::Stopping { .. })
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.phase == QuitPhase::Ready
+    }
+}
+
+/// Something the app must do with the outside world after an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Clipboard(String),
+    Close,
+}
+
+pub struct ViewState {
+    pub settings: Option<Settings>,
+    /// Saved settings that only apply after a restart (the adb port).
+    pub restart_required: bool,
+    pub view: Option<ComponentsView>,
+    pub refresh: Refresh,
+    pub devices: Vec<DeviceSummary>,
+    pub devices_loaded: bool,
+    pub accel: AccelState,
+    pub progress: BTreeMap<String, Progress>,
+    pub installing: BTreeSet<String>,
+    pub install_failed: bool,
+    pub messages: Vec<Message>,
+    /// Devices with a frame waiting in the core's frame store (the device
+    /// window reads them).
+    pub pending_frames: BTreeSet<String>,
+    pub quit: Quit,
+}
+
+impl ViewState {
+    pub fn new() -> ViewState {
+        ViewState {
+            settings: None,
+            restart_required: false,
+            view: None,
+            refresh: Refresh::Loading,
+            devices: vec![],
+            devices_loaded: false,
+            accel: AccelState::Unknown,
+            progress: BTreeMap::new(),
+            installing: BTreeSet::new(),
+            install_failed: false,
+            messages: vec![],
+            pending_frames: BTreeSet::new(),
+            quit: Quit::new(),
+        }
+    }
+
+    pub fn push_message(&mut self, message: Message) {
+        self.messages.push(message);
+        if self.messages.len() > MAX_MESSAGES {
+            self.messages.remove(0);
+        }
+    }
+
+    pub fn push_error(&mut self, e: UserError) {
+        self.push_message(Message::error(e));
+    }
+
+    /// Applies a batch; of several `Devices` or `Components` events only the
+    /// newest matters, so only that one is applied.
+    pub fn apply_batch(&mut self, events: Vec<Event>) -> Vec<Effect> {
+        let last_devices = events.iter().rposition(|e| matches!(e, Event::Devices(_)));
+        let last_view = events
+            .iter()
+            .rposition(|e| matches!(e, Event::Components(_)));
+        let mut effects = vec![];
+        for (i, event) in events.into_iter().enumerate() {
+            let stale = match &event {
+                Event::Devices(_) => Some(i) != last_devices,
+                Event::Components(_) => Some(i) != last_view,
+                _ => false,
+            };
+            if !stale {
+                effects.extend(self.apply(event));
+            }
+        }
+        effects
+    }
+
+    pub fn apply(&mut self, event: Event) -> Vec<Effect> {
+        match event {
+            Event::Components(view) => self.view = Some(view),
+            Event::ComponentsRefreshed(Ok(())) => self.refresh = Refresh::Done,
+            Event::ComponentsRefreshed(Err(e)) => {
+                self.refresh = Refresh::Failed;
+                self.push_error(e);
+            }
+            Event::Settings {
+                settings,
+                restart_required,
+            } => {
+                // The first one is the startup state; later ones answer a save.
+                if self.settings.is_some() {
+                    let text = if restart_required {
+                        "Settings saved. The adb port applies after you restart the app."
+                    } else {
+                        "Settings saved."
+                    };
+                    self.push_message(Message::info(text));
+                }
+                self.settings = Some(settings);
+                self.restart_required = restart_required;
+            }
+            Event::ComponentProgress(ev) => self.on_component_event(ev),
+            Event::Devices(devices) => {
+                self.devices = devices;
+                self.devices_loaded = true;
+            }
+            Event::FrameReady(id) => {
+                self.pending_frames.insert(id);
+            }
+            Event::Saved { what, path } => {
+                self.push_message(Message::info(format!("{what} saved to {}", path.display())));
+            }
+            Event::Clipboard(text) => return vec![Effect::Clipboard(text)],
+            Event::Error(e) => {
+                if self.accel == AccelState::Checking {
+                    self.accel = AccelState::Unknown;
+                }
+                self.push_error(e);
+            }
+            Event::Accel(status) => self.accel = AccelState::Known(status),
+            Event::QuitReady => {
+                self.quit.core_ready();
+                return vec![Effect::Close];
+            }
+        }
+        vec![]
+    }
+
+    fn on_component_event(&mut self, ev: ComponentEvent) {
+        match ev {
+            ComponentEvent::Progress {
+                path,
+                phase,
+                done,
+                total,
+            } => {
+                self.progress.insert(path, Progress { phase, done, total });
+            }
+            ComponentEvent::Installed(c) => {
+                self.progress.remove(&c.path);
+                self.installing.remove(&c.path);
+            }
+            ComponentEvent::Failed { path, error } => {
+                self.progress.remove(&path);
+                self.installing.remove(&path);
+                self.install_failed = true;
+                self.push_error(error);
+            }
+        }
+    }
+
+    /// The core's event channel closed without a `QuitReady`.
+    pub fn core_disconnected(&mut self) {
+        let first = !self.quit.core_gone;
+        self.quit.core_disconnected();
+        if first && !self.quit.is_ready() {
+            self.push_error(UserError {
+                title: "The background service stopped".into(),
+                next_step: "Restart the app.".into(),
+                details: String::new(),
+            });
+        }
+    }
+
+    /// A refresh was requested: the next `ComponentsRefreshed` answers it.
+    pub fn begin_refresh(&mut self) {
+        self.refresh = Refresh::Loading;
+    }
+
+    /// Marks the missing base components as installing; returns the ones
+    /// that still need an install command.
+    pub fn begin_install(&mut self) -> Vec<String> {
+        self.install_failed = false;
+        let missing = self
+            .view
+            .as_ref()
+            .map(|v| v.missing_base.clone())
+            .unwrap_or_default();
+        missing
+            .into_iter()
+            .filter(|p| self.installing.insert(p.clone()))
+            .collect()
+    }
+
+    pub fn begin_accel_check(&mut self) {
+        self.accel = AccelState::Checking;
+    }
+
+    pub fn emulator_installed(&self) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|v| v.installed.iter().any(|c| c.path == "emulator"))
+    }
+
+    pub fn needs_first_run(&self) -> bool {
+        self.view
+            .as_ref()
+            .is_some_and(|v| !v.licenses_pending.is_empty() || !v.missing_base.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn err(title: &str) -> UserError {
+        UserError {
+            title: title.into(),
+            next_step: String::new(),
+            details: String::new(),
+        }
+    }
+
+    #[test]
+    fn refresh_failure_is_not_overwritten_by_the_next_view() {
+        let mut s = ViewState::new();
+        assert_eq!(s.refresh, Refresh::Loading);
+        s.apply(Event::Components(ComponentsView::default()));
+        assert_eq!(
+            s.refresh,
+            Refresh::Loading,
+            "the startup view isn't an answer"
+        );
+        // The core sends the view first, then the result.
+        s.apply(Event::Components(ComponentsView::default()));
+        s.apply(Event::ComponentsRefreshed(Err(err("offline"))));
+        assert_eq!(s.refresh, Refresh::Failed);
+        assert_eq!(s.messages.len(), 1);
+        // Later views (after an install, a license) keep the result.
+        s.apply(Event::Components(ComponentsView::default()));
+        assert_eq!(s.refresh, Refresh::Failed);
+        s.begin_refresh();
+        assert_eq!(s.refresh, Refresh::Loading);
+        s.apply(Event::ComponentsRefreshed(Ok(())));
+        assert_eq!(s.refresh, Refresh::Done);
+    }
+
+    #[test]
+    fn failed_install_is_remembered_and_cleared_on_retry() {
+        let mut s = ViewState::new();
+        s.apply(Event::Components(ComponentsView {
+            missing_base: vec!["emulator".into(), "platform-tools".into()],
+            ..Default::default()
+        }));
+        assert_eq!(s.begin_install(), vec!["emulator", "platform-tools"]);
+        assert!(s.begin_install().is_empty(), "no double install");
+        s.apply(Event::ComponentProgress(ComponentEvent::Failed {
+            path: "emulator".into(),
+            error: err("download failed"),
+        }));
+        assert!(s.install_failed);
+        assert!(!s.installing.contains("emulator"));
+        assert_eq!(s.begin_install(), vec!["emulator"]);
+        assert!(!s.install_failed);
+    }
+
+    #[test]
+    fn accel_check_states() {
+        let mut s = ViewState::new();
+        s.begin_accel_check();
+        assert_eq!(s.accel, AccelState::Checking);
+        s.apply(Event::Error(err("Couldn't check hardware acceleration")));
+        assert_eq!(s.accel, AccelState::Unknown);
+        s.begin_accel_check();
+        let status = AccelStatus::Ready {
+            detail: "ok".into(),
+        };
+        s.apply(Event::Accel(status.clone()));
+        assert_eq!(s.accel, AccelState::Known(status));
+    }
+
+    #[test]
+    fn settings_events() {
+        let mut s = ViewState::new();
+        s.apply(Event::Settings {
+            settings: Settings::default(),
+            restart_required: false,
+        });
+        assert!(s.messages.is_empty(), "startup state is silent");
+        s.apply(Event::Settings {
+            settings: Settings::default(),
+            restart_required: true,
+        });
+        assert!(s.restart_required);
+        assert_eq!(s.messages.len(), 1);
+    }
+
+    #[test]
+    fn batch_applies_only_the_newest_list() {
+        let mut s = ViewState::new();
+        let device = |name: &str| {
+            let mut d = sample_device();
+            d.display_name = name.into();
+            d
+        };
+        s.apply_batch(vec![
+            Event::Devices(vec![device("old")]),
+            Event::Clipboard("x".into()),
+            Event::Devices(vec![device("new")]),
+        ]);
+        assert_eq!(s.devices.len(), 1);
+        assert_eq!(s.devices[0].display_name, "new");
+    }
+
+    #[test]
+    fn clipboard_and_quit_ready_are_effects() {
+        let mut s = ViewState::new();
+        assert_eq!(
+            s.apply(Event::Clipboard("line".into())),
+            vec![Effect::Clipboard("line".into())]
+        );
+        assert_eq!(s.apply(Event::QuitReady), vec![Effect::Close]);
+        assert!(s.quit.is_ready());
+    }
+
+    #[test]
+    fn messages_are_capped() {
+        let mut s = ViewState::new();
+        for i in 0..10 {
+            s.push_message(Message::info(format!("m{i}")));
+        }
+        assert_eq!(s.messages.len(), MAX_MESSAGES);
+        assert_eq!(s.messages[0].title, "m6");
+    }
+
+    #[test]
+    fn quit_normal_path() {
+        let mut q = Quit::new();
+        assert!(q.request(1.0), "the first request sends Quit");
+        assert!(!q.request(2.0), "not twice");
+        assert!(q.is_stopping());
+        assert!(!q.can_force(10.0));
+        assert!(q.can_force(16.0));
+        q.core_ready();
+        assert!(q.is_ready());
+    }
+
+    #[test]
+    fn quit_when_the_core_dies_while_stopping() {
+        let mut q = Quit::new();
+        q.request(0.0);
+        q.core_disconnected();
+        assert!(q.is_ready(), "nobody is left to answer");
+    }
+
+    #[test]
+    fn quit_when_the_core_is_already_gone() {
+        let mut s = ViewState::new();
+        s.core_disconnected();
+        assert_eq!(s.messages.len(), 1, "the user is told once");
+        s.core_disconnected();
+        assert_eq!(s.messages.len(), 1);
+        assert!(!s.quit.request(0.0), "no Quit is sent to a dead core");
+        assert!(s.quit.is_ready());
+    }
+
+    #[test]
+    fn quit_anyway_works() {
+        let mut q = Quit::new();
+        q.request(0.0);
+        q.force();
+        assert!(q.is_ready());
+    }
+
+    fn sample_device() -> DeviceSummary {
+        use aemu_core::{DeviceKind, FormFactor, RunState};
+        DeviceSummary {
+            id: "d".into(),
+            display_name: "d".into(),
+            kind: DeviceKind::Research,
+            form_factor: FormFactor::Phone,
+            android_version: "16".into(),
+            api_level: "36".into(),
+            abi: "arm64-v8a".into(),
+            resolution: (1080, 2424),
+            state: RunState::Stopped,
+            last_used: None,
+            disk_bytes: 0,
+            snapshots: vec![],
+            recording: false,
+            ram_mb: None,
+            cores: None,
+            storage_gb: None,
+        }
+    }
+}

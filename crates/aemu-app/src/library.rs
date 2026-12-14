@@ -7,6 +7,7 @@ use crate::model::{
     valid_snapshot_name,
 };
 use crate::theme;
+use crate::view_state::AccelState;
 use crate::widgets::{
     action_button, card, menu_item, muted, primary_button, state_color, status_dot, truncate,
 };
@@ -18,14 +19,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// shown but disabled.
 const WIZARD_READY: bool = false;
 const WIZARD_PENDING: &str = "The new-device wizard arrives in the next update";
-const EDIT_PENDING: &str = "Editing hardware settings arrives in the next update";
+const EDIT_UNREADABLE: &str = "This device's hardware settings can't be read";
 const WINDOW_PENDING: &str = "The device window arrives in the next update";
 const NAME_LIMIT: usize = 60;
 
 pub struct LibraryView<'a> {
     pub devices: &'a [DeviceSummary],
     pub devices_loaded: bool,
-    pub accel: Option<&'a AccelStatus>,
+    pub accel: &'a AccelState,
+    pub emulator_installed: bool,
     pub now_unix: i64,
     pub disk_shown: &'a BTreeSet<String>,
     pub snapshot_names: &'a mut BTreeMap<String, String>,
@@ -36,6 +38,7 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
         devices,
         devices_loaded,
         accel,
+        emulator_installed,
         now_unix,
         disk_shown,
         snapshot_names,
@@ -52,11 +55,15 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
                     }
                 });
             });
-            if let Some(
-                status @ (AccelStatus::NeedsSetup { .. } | AccelStatus::Unsupported { .. }),
-            ) = accel
+            if let AccelState::Known(
+                AccelStatus::NeedsSetup { .. } | AccelStatus::Unsupported { .. },
+            )
+            | AccelState::Checking = accel
             {
-                first_run::acceleration(ui, Some(status));
+                card(ui, |ui| {
+                    ui.label(RichText::new("Hardware acceleration").strong());
+                    first_run::acceleration(ui, accel, emulator_installed, actions);
+                });
             }
             if !devices_loaded {
                 ui.add_space(24.0);
@@ -288,12 +295,23 @@ fn more_menu(
     if menu_item(ui, "Open device settings", a.open_settings) {
         actions.push(Action::Send(Command::OpenAndroidSettings(d.id.clone())));
     }
-    let edit = a.edit.and(Err(EDIT_PENDING));
-    menu_item(ui, "Edit…", edit);
+    let edit = a.edit.and(match (d.ram_mb, d.cores, d.storage_gb) {
+        (Some(_), Some(_), Some(_)) => Ok(()),
+        _ => Err(EDIT_UNREADABLE),
+    });
+    if menu_item(ui, "Edit…", edit) {
+        actions.push(Action::dialog(Dialog::Edit {
+            id: d.id.clone(),
+            name: d.display_name.clone(),
+            ram_mb: d.ram_mb.unwrap_or(2048),
+            cores: d.cores.unwrap_or(2),
+            storage_gb: d.storage_gb.unwrap_or(8),
+        }));
+    }
     if menu_item(ui, "Clone…", a.clone) {
         actions.push(Action::dialog(Dialog::Clone {
             id: d.id.clone(),
-            name: format!("{} copy", truncate(&d.display_name, NAME_LIMIT)),
+            name: format!("{} copy", d.display_name),
             disk_bytes: d.disk_bytes,
         }));
     }

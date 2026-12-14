@@ -1,25 +1,22 @@
-//! The application: owns the core handle, folds core events into view state,
-//! routes between first run and the library, and handles quitting.
+//! The application: owns the core handle, feeds core events into
+//! [`ViewState`], routes between first run and the library, and quits.
 
 use crate::components_view::ComponentsDialogView;
 use crate::dialogs::{self, SettingsDraft};
-use crate::first_run::{self, FirstRunView, Progress, Refresh};
+use crate::first_run::{self, FirstRunView};
 use crate::library::{self, LibraryView};
 use crate::model::is_active;
 use crate::theme;
-use crate::widgets::{self, Message};
-use aemu_core::{
-    AccelStatus, AppPaths, Command, ComponentEvent, ComponentsView, CoreHandle, DeviceSummary,
-    Event, Settings,
-};
+use crate::view_state::{Effect, ViewState};
+use crate::widgets;
+use aemu_core::{AppPaths, Command, ComponentsView, CoreHandle, Settings};
 use egui::{CentralPanel, Frame, Id, Margin, Modal, Panel, RichText, Ui};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Title of the core's error when the component list couldn't be fetched.
-const REFRESH_FAILED_TITLE: &str = "Couldn't load the component list";
-/// Banners kept at once; older ones are dropped.
-const MAX_MESSAGES: usize = 4;
+/// Events handled per frame; more means another frame right away.
+const EVENTS_PER_FRAME: usize = 256;
 
 /// What a view asks the app to do (views never touch the core directly).
 pub enum Action {
@@ -29,10 +26,13 @@ pub enum Action {
     /// Install every missing base component.
     StartInstall,
     CancelInstalls,
+    CheckAccel,
     ToggleDiskUse(String),
     SaveSettings(Settings),
     /// Close the app (the user declined the license).
     Quit,
+    /// Close now, without waiting for the devices.
+    QuitAnyway,
 }
 
 impl Action {
@@ -50,6 +50,13 @@ pub enum Dialog {
         name: String,
         disk_bytes: u64,
     },
+    Edit {
+        id: String,
+        name: String,
+        ram_mb: u32,
+        cores: u32,
+        storage_gb: u32,
+    },
     Confirm {
         title: String,
         message: String,
@@ -58,64 +65,25 @@ pub enum Dialog {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuitState {
-    Running,
-    /// `Command::Quit` is sent; waiting for `Event::QuitReady`.
-    Stopping,
-    Ready,
-}
-
 pub struct App {
     core: CoreHandle,
-    paths: AppPaths,
-    settings: Settings,
-    view: Option<ComponentsView>,
-    refresh: Refresh,
-    /// Components events seen: the first one is the startup view, before
-    /// the refresh from Google has answered.
-    components_events: u32,
-    devices: Vec<DeviceSummary>,
-    devices_loaded: bool,
-    accel: Option<AccelStatus>,
-    progress: BTreeMap<String, Progress>,
-    installing: BTreeSet<String>,
-    install_failed: bool,
-    messages: Vec<Message>,
-    /// Devices with a frame waiting in `core.frames` (read by the device window).
-    pending_frames: BTreeSet<String>,
+    state: ViewState,
     disk_shown: BTreeSet<String>,
     snapshot_names: BTreeMap<String, String>,
     dialog: Option<Dialog>,
-    quit: QuitState,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths) -> App {
         theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        let core = aemu_core::start(paths.clone(), Box::new(move || ctx.request_repaint()));
-        let (settings, _warning) = Settings::load(&paths.settings_file);
-        // The core reports a settings problem itself; this copy is for the dialog.
+        let core = aemu_core::start(paths, Box::new(move || ctx.request_repaint()));
         let mut app = App {
             core,
-            paths,
-            settings,
-            view: None,
-            refresh: Refresh::Loading,
-            components_events: 0,
-            devices: vec![],
-            devices_loaded: false,
-            accel: None,
-            progress: BTreeMap::new(),
-            installing: BTreeSet::new(),
-            install_failed: false,
-            messages: vec![],
-            pending_frames: BTreeSet::new(),
+            state: ViewState::new(),
             disk_shown: BTreeSet::new(),
             snapshot_names: BTreeMap::new(),
             dialog: None,
-            quit: QuitState::Running,
         };
         app.send(Command::RefreshComponents);
         app
@@ -123,97 +91,46 @@ impl App {
 
     fn send(&mut self, command: Command) {
         if self.core.commands.send(command).is_err() {
-            // The core is gone: nothing will answer a quit either.
-            self.quit = QuitState::Ready;
-            self.push_message(Message::error(aemu_core::UserError {
-                title: "The background service stopped".into(),
-                next_step: "Restart the app.".into(),
-                details: String::new(),
-            }));
+            self.state.core_disconnected();
         }
     }
 
-    fn push_message(&mut self, message: Message) {
-        self.messages.push(message);
-        if self.messages.len() > MAX_MESSAGES {
-            self.messages.remove(0);
-        }
-    }
-
+    /// Takes up to [`EVENTS_PER_FRAME`] events from the core.
     fn drain_events(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.core.events.try_recv() {
-            match event {
-                Event::Components(view) => {
-                    self.components_events += 1;
-                    if self.components_events > 1 {
-                        self.refresh = Refresh::Done;
-                    }
-                    self.view = Some(view);
-                }
-                Event::ComponentProgress(ev) => self.on_component_event(ev),
-                Event::Devices(devices) => {
-                    self.devices = devices;
-                    self.devices_loaded = true;
-                }
-                Event::FrameReady(id) => {
-                    self.pending_frames.insert(id);
-                }
-                Event::Saved { what, path } => {
-                    self.push_message(Message::info(format!("{what} saved to {}", path.display())));
-                }
-                Event::Clipboard(text) => ctx.copy_text(text),
-                Event::Error(e) => {
-                    if e.title == REFRESH_FAILED_TITLE {
-                        self.refresh = Refresh::Failed;
-                    }
-                    self.push_message(Message::error(e));
-                }
-                Event::Accel(status) => self.accel = Some(status),
-                Event::QuitReady => {
-                    self.quit = QuitState::Ready;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        let mut batch = Vec::new();
+        while batch.len() < EVENTS_PER_FRAME {
+            match self.core.events.try_recv() {
+                Ok(event) => batch.push(event),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.state.core_disconnected();
+                    break;
                 }
             }
         }
-    }
-
-    fn on_component_event(&mut self, ev: ComponentEvent) {
-        match ev {
-            ComponentEvent::Progress {
-                path,
-                phase,
-                done,
-                total,
-            } => {
-                self.progress.insert(path, Progress { phase, done, total });
-            }
-            ComponentEvent::Installed(c) => {
-                self.progress.remove(&c.path);
-                self.installing.remove(&c.path);
-            }
-            ComponentEvent::Failed { path, error } => {
-                self.progress.remove(&path);
-                self.installing.remove(&path);
-                self.install_failed = true;
-                self.push_message(Message::error(error));
+        if batch.len() == EVENTS_PER_FRAME {
+            ctx.request_repaint();
+        }
+        for effect in self.state.apply_batch(batch) {
+            match effect {
+                Effect::Clipboard(text) => ctx.copy_text(text),
+                Effect::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }
         }
     }
 
     fn request_quit(&mut self, ctx: &egui::Context) {
-        if self.quit != QuitState::Running {
-            return;
+        let now = ctx.input(|i| i.time);
+        if self.state.quit.request(now) {
+            self.send(Command::Quit);
         }
-        self.quit = QuitState::Stopping;
-        let stop_devices = self.settings.stop_devices_on_quit;
-        self.send(Command::Quit { stop_devices });
-        if self.quit == QuitState::Ready {
+        if self.state.quit.is_ready() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
     fn handle_close_request(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.viewport().close_requested()) || self.quit == QuitState::Ready {
+        if !ctx.input(|i| i.viewport().close_requested()) || self.state.quit.is_ready() {
             return;
         }
         // Keep the window until the devices are handled.
@@ -226,63 +143,50 @@ impl App {
             Action::Send(command) => self.send(command),
             Action::Dialog(d) => self.dialog = Some(*d),
             Action::RefreshComponents => {
-                self.refresh = Refresh::Loading;
-                // The next view is the answer to this refresh.
-                self.components_events = self.components_events.max(1);
+                self.state.begin_refresh();
                 self.send(Command::RefreshComponents);
             }
             Action::StartInstall => {
-                let missing = self
-                    .view
-                    .as_ref()
-                    .map(|v| v.missing_base.clone())
-                    .unwrap_or_default();
-                self.install_failed = false;
-                for path in missing {
-                    if self.installing.insert(path.clone()) {
-                        self.send(Command::InstallComponent(path));
-                    }
+                for path in self.state.begin_install() {
+                    self.send(Command::InstallComponent(path));
                 }
             }
             Action::CancelInstalls => {
-                let paths: Vec<String> = self.installing.iter().cloned().collect();
+                let paths: Vec<String> = self.state.installing.iter().cloned().collect();
                 for path in paths {
                     self.send(Command::CancelInstall(path));
                 }
+            }
+            Action::CheckAccel => {
+                self.state.begin_accel_check();
+                self.send(Command::CheckAccel);
             }
             Action::ToggleDiskUse(id) => {
                 if !self.disk_shown.remove(&id) {
                     self.disk_shown.insert(id);
                 }
             }
-            Action::SaveSettings(settings) => match settings.save(&self.paths.settings_file) {
-                Ok(()) => self.settings = settings,
-                Err(e) => self.push_message(Message::error(aemu_core::UserError {
-                    title: "Couldn't save the settings".into(),
-                    next_step: "Check that the app's data folder is writable.".into(),
-                    details: e.to_string(),
-                })),
-            },
+            Action::SaveSettings(settings) => self.send(Command::UpdateSettings(settings)),
             Action::Quit => self.request_quit(ctx),
+            Action::QuitAnyway => {
+                self.state.quit.force();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
-    }
-
-    fn needs_first_run(&self) -> bool {
-        self.view
-            .as_ref()
-            .is_some_and(|v| !v.licenses_pending.is_empty() || !v.missing_base.is_empty())
     }
 
     fn show_messages(&mut self, ui: &mut Ui) {
         let mut dismiss = None;
-        for (i, m) in self.messages.iter().enumerate() {
-            if widgets::banner(ui, m) {
-                dismiss = Some(i);
-            }
+        for (i, m) in self.state.messages.iter().enumerate() {
+            ui.push_id(i, |ui| {
+                if widgets::banner(ui, m) {
+                    dismiss = Some(i);
+                }
+            });
             ui.add_space(6.0);
         }
         if let Some(i) = dismiss {
-            self.messages.remove(i);
+            self.state.messages.remove(i);
         }
     }
 
@@ -300,8 +204,9 @@ impl App {
                 actions.push(Action::dialog(Dialog::Components));
             }
             if ui.link("Settings").clicked() {
+                let settings = self.state.settings.clone().unwrap_or_default();
                 actions.push(Action::dialog(Dialog::Settings(
-                    SettingsDraft::from_settings(&self.settings),
+                    SettingsDraft::from_settings(&settings),
                 )));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -313,6 +218,45 @@ impl App {
                     actions.push(Action::Send(Command::CopyToolsEnv));
                 }
             });
+        });
+    }
+
+    fn show_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        let empty = ComponentsView::default();
+        let components = ComponentsDialogView {
+            view: self.state.view.as_ref().unwrap_or(&empty),
+            progress: &self.state.progress,
+            installing: &self.state.installing,
+            devices_active: self.state.devices.iter().any(|d| is_active(&d.state)),
+        };
+        let restart_required = self.state.restart_required;
+        if !dialogs::show(ctx, &mut dialog, &components, restart_required, actions) {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    fn show_quit_overlay(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if !self.state.quit.is_stopping() {
+            return;
+        }
+        // Wake up to show the "Quit anyway" button when its time comes.
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let now = ctx.input(|i| i.time);
+        let can_force = self.state.quit.can_force(now);
+        Modal::new(Id::unique("quitting")).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Stopping devices…");
+            });
+            if can_force {
+                widgets::muted(ui, "This is taking longer than expected.");
+                if ui.button("Quit anyway").clicked() {
+                    actions.push(Action::QuitAnyway);
+                }
+            }
         });
     }
 }
@@ -347,20 +291,23 @@ impl eframe::App for App {
             )
             .show(ui, |ui| {
                 self.show_messages(ui);
-                if self.view.is_none() {
+                let state = &mut self.state;
+                if state.view.is_none() {
                     ui.add_space(48.0);
                     ui.vertical_centered(|ui| ui.spinner());
-                } else if self.needs_first_run() {
-                    if let Some(view) = &self.view {
+                } else if state.needs_first_run() {
+                    let emulator_installed = state.emulator_installed();
+                    if let Some(view) = &state.view {
                         first_run::show(
                             ui,
                             &FirstRunView {
                                 view,
-                                refresh: self.refresh,
-                                accel: self.accel.as_ref(),
-                                progress: &self.progress,
-                                installing: &self.installing,
-                                install_failed: self.install_failed,
+                                refresh: state.refresh,
+                                accel: &state.accel,
+                                emulator_installed,
+                                progress: &state.progress,
+                                installing: &state.installing,
+                                install_failed: state.install_failed,
                             },
                             &mut actions,
                         );
@@ -369,9 +316,10 @@ impl eframe::App for App {
                     library::show(
                         ui,
                         LibraryView {
-                            devices: &self.devices,
-                            devices_loaded: self.devices_loaded,
-                            accel: self.accel.as_ref(),
+                            devices: &state.devices,
+                            devices_loaded: state.devices_loaded,
+                            accel: &state.accel,
+                            emulator_installed: state.emulator_installed(),
                             now_unix: now_unix(),
                             disk_shown: &self.disk_shown,
                             snapshot_names: &mut self.snapshot_names,
@@ -382,36 +330,9 @@ impl eframe::App for App {
             });
 
         self.show_dialog(&ctx, &mut actions);
-        if self.quit == QuitState::Stopping {
-            Modal::new(Id::unique("quitting")).show(&ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Stopping devices…");
-                });
-            });
-        }
+        self.show_quit_overlay(&ctx, &mut actions);
         for action in actions {
             self.apply(&ctx, action);
-        }
-    }
-}
-
-impl App {
-    fn show_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let Some(mut dialog) = self.dialog.take() else {
-            return;
-        };
-        let empty = ComponentsView::default();
-        let components = ComponentsDialogView {
-            view: self.view.as_ref().unwrap_or(&empty),
-            progress: &self.progress,
-            installing: &self.installing,
-            devices_active: self.devices.iter().any(|d| is_active(&d.state)),
-        };
-        // A dialog opened by this frame's actions replaces nothing here:
-        // `self.dialog` is restored below unless it closes.
-        if !dialogs::show(ctx, &mut dialog, &components, actions) {
-            self.dialog = Some(dialog);
         }
     }
 }

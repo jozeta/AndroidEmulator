@@ -53,6 +53,10 @@ pub struct DeviceSummary {
     pub snapshots: Vec<SnapshotInfo>,
     /// A screen recording is in progress.
     pub recording: bool,
+    /// Hardware settings from the device's config (`None` if missing or odd).
+    pub ram_mb: Option<u32>,
+    pub cores: Option<u32>,
+    pub storage_gb: Option<u32>,
 }
 
 /// What the components screen and the new-device wizard show.
@@ -86,6 +90,14 @@ pub struct ImageChoice {
 #[derive(Debug, Clone)]
 pub enum Event {
     Components(ComponentsView),
+    /// Answer to `RefreshComponents`, after the new `Components` view.
+    ComponentsRefreshed(Result<(), UserError>),
+    /// The settings in use: sent at startup and after `UpdateSettings`.
+    /// `restart_required`: saved values that only apply after a restart.
+    Settings {
+        settings: Settings,
+        restart_required: bool,
+    },
     ComponentProgress(ComponentEvent),
     Devices(Vec<DeviceSummary>),
     /// A new frame for this device is in [`CoreHandle::frames`]. Sent at most
@@ -201,7 +213,8 @@ pub fn start_with(
         paths,
         host,
         knobs,
-        settings,
+        settings: Mutex::new(settings.clone()),
+        adb_port: settings.adb_port,
         emitter,
         frames: frames.clone(),
         live: Mutex::default(),
@@ -246,7 +259,7 @@ fn fail_and_answer_quit(core: &Core, commands: &SharedCommands, details: String)
     core.error(startup_error(details));
     let rx = commands.lock().unwrap_or_else(|e| e.into_inner());
     while let Ok(cmd) = rx.recv() {
-        if matches!(cmd, Command::Quit { .. }) {
+        if matches!(cmd, Command::Quit) {
             core.emit(Event::QuitReady);
             return;
         }
@@ -311,15 +324,19 @@ async fn run(
             w,
         ));
     }
+    core.emit(Event::Settings {
+        settings: core.settings(),
+        restart_required: false,
+    });
     supervisor::rediscover(&core).await;
     core.emit_devices();
     components::emit_view(&core).await;
-    tokio::spawn(components::check_accel(core.clone()));
+    tokio::spawn(components::check_accel(core.clone(), false));
 
     loop {
         match rx.recv().await {
-            Some(Command::Quit { stop_devices }) => {
-                supervisor::quit(&core, stop_devices).await;
+            Some(Command::Quit) => {
+                supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 core.flush_devices().await;
                 core.emit(Event::QuitReady);
                 return;
@@ -327,7 +344,7 @@ async fn run(
             Some(cmd) => commands::handle(&core, cmd),
             // The UI is gone without a Quit: follow the setting.
             None => {
-                supervisor::quit(&core, core.settings.stop_devices_on_quit).await;
+                supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 return;
             }
         }

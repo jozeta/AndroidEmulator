@@ -205,7 +205,15 @@ mod unix {
         }
 
         fn quit(&mut self, stop_devices: bool) {
-            self.send(Command::Quit { stop_devices });
+            if !stop_devices {
+                self.send(Command::UpdateSettings(Settings {
+                    adb_port: self.adb_port,
+                    channel: Channel::Stable,
+                    stop_devices_on_quit: false,
+                }));
+                self.wait_for("settings", |e| matches!(e, Event::Settings { .. }));
+            }
+            self.send(Command::Quit);
             self.wait_for("QuitReady", |e| matches!(e, Event::QuitReady));
             self.handle.take().unwrap().join();
         }
@@ -236,7 +244,7 @@ mod unix {
     impl Drop for Harness {
         fn drop(&mut self) {
             if let Some(h) = self.handle.take() {
-                let _ = h.commands.send(Command::Quit { stop_devices: true });
+                let _ = h.commands.send(Command::Quit);
                 h.join();
             }
         }
@@ -916,6 +924,185 @@ mod unix {
         );
         let _ = child.kill();
         let _ = child.wait();
+        h.quit(true);
+    }
+
+    fn base_settings(h: &Harness) -> Settings {
+        Settings {
+            adb_port: h.adb_port,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn settings_event_at_startup() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let e = h.wait_for("settings", |e| matches!(e, Event::Settings { .. }));
+        let Event::Settings {
+            settings,
+            restart_required,
+        } = e
+        else {
+            unreachable!()
+        };
+        assert_eq!(settings.adb_port, h.adb_port);
+        assert!(!restart_required);
+        h.quit(true);
+    }
+
+    #[test]
+    fn update_settings_saves_and_applies() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let new = Settings {
+            channel: Channel::Beta,
+            stop_devices_on_quit: false,
+            ..base_settings(&h)
+        };
+        h.send(Command::UpdateSettings(new.clone()));
+        let e = h.wait_for(
+            "settings",
+            |e| matches!(e, Event::Settings { settings, .. } if settings.channel == Channel::Beta),
+        );
+        let Event::Settings {
+            settings,
+            restart_required,
+        } = e
+        else {
+            unreachable!()
+        };
+        assert_eq!(settings, new);
+        assert!(!restart_required, "channel and quit apply live");
+        assert_eq!(Settings::load(&h.paths.settings_file), (new.clone(), None));
+
+        // A different adb port is saved but needs a restart.
+        let moved = Settings {
+            adb_port: new.adb_port.wrapping_add(1).max(1024),
+            ..new
+        };
+        h.send(Command::UpdateSettings(moved.clone()));
+        let e = h.wait_for("settings", |e| {
+            matches!(e, Event::Settings { settings, .. } if settings.adb_port == moved.adb_port)
+        });
+        assert!(matches!(
+            e,
+            Event::Settings {
+                restart_required: true,
+                ..
+            }
+        ));
+        h.quit(false);
+    }
+
+    #[test]
+    fn update_settings_rejects_bad_port() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let before = std::fs::read_to_string(&h.paths.settings_file).unwrap();
+        for port in [5037, 80] {
+            h.send(Command::UpdateSettings(Settings {
+                adb_port: port,
+                ..base_settings(&h)
+            }));
+            h.wait_error("settings");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&h.paths.settings_file).unwrap(),
+            before
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn refresh_result_is_typed() {
+        use aemu_sdk::{Repository, SdkError};
+        use futures::future::BoxFuture;
+
+        struct Source(bool);
+        impl ComponentSource for Source {
+            fn name(&self) -> &str {
+                "fake"
+            }
+            fn fetch<'a>(
+                &'a self,
+                _c: &'a reqwest::Client,
+            ) -> BoxFuture<'a, Result<Repository, SdkError>> {
+                let ok = self.0;
+                Box::pin(async move {
+                    if ok {
+                        Ok(Repository {
+                            licenses: vec![],
+                            packages: vec![],
+                        })
+                    } else {
+                        Err(SdkError::Network("offline".into()))
+                    }
+                })
+            }
+        }
+
+        for ok in [false, true] {
+            let mut h = Harness::new();
+            let mut opts = h.options(RUN_FOREVER);
+            opts.sources = Some(vec![Box::new(Source(ok))]);
+            h.start(opts);
+            h.send(Command::RefreshComponents);
+            let e = h.wait_for("refresh result", |e| {
+                matches!(e, Event::ComponentsRefreshed(_))
+            });
+            let Event::ComponentsRefreshed(r) = e else {
+                unreachable!()
+            };
+            assert_eq!(r.is_ok(), ok);
+            if let Err(u) = r {
+                assert!(u.details.contains("offline"));
+            }
+            h.quit(true);
+        }
+    }
+
+    #[test]
+    fn check_accel_without_emulator_says_so() {
+        let mut h = Harness::new();
+        let mut opts = h.options(RUN_FOREVER);
+        opts.emulator_bin = Some(h.tmp.path().join("missing-emulator"));
+        h.start(opts);
+        h.send(Command::CheckAccel);
+        h.wait_error("emulator isn't installed");
+        h.quit(true);
+    }
+
+    #[test]
+    fn summary_has_hardware_values() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        let e = h.wait_for(
+            "the device",
+            |e| matches!(e, Event::Devices(l) if !l.is_empty()),
+        );
+        let Event::Devices(list) = e else {
+            unreachable!()
+        };
+        let want = spec("Phone");
+        let d = list.iter().find(|d| d.id == id).unwrap();
+        assert_eq!(d.ram_mb, Some(want.ram_mb));
+        assert_eq!(d.cores, Some(want.cores));
+        assert_eq!(d.storage_gb, Some(want.storage_gb));
+        h.quit(true);
+    }
+
+    #[test]
+    fn clone_with_a_bad_name_reaches_the_ui_as_an_error() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::CloneDevice {
+            id,
+            new_name: "bad\nname".into(),
+        });
+        h.wait_for("an error", |e| matches!(e, Event::Error(_)));
         h.quit(true);
     }
 }

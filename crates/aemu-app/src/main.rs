@@ -10,6 +10,7 @@ mod first_run;
 mod library;
 mod model;
 mod theme;
+mod view_state;
 mod widgets;
 
 use aemu_core::AppPaths;

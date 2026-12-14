@@ -16,7 +16,7 @@ const ACCEL_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn view(core: &SharedCore) -> ComponentsView {
     let m = core.components.read().await;
-    let channel = core.settings.channel;
+    let channel = core.settings().channel;
     let installed = m.installed();
     let missing_base = m.missing(&BASE_COMPONENTS);
     let updates = m
@@ -91,7 +91,8 @@ pub(crate) async fn emit_view(core: &SharedCore) {
     core.emit(Event::Components(v));
 }
 
-/// Fetches the component list from Google's repository, then sends the view.
+/// Fetches the component list from Google's repository, then sends the view
+/// and the typed result (`Event::ComponentsRefreshed`).
 pub(crate) async fn refresh(core: SharedCore) {
     let result = {
         let mut m = core.components.write().await;
@@ -101,14 +102,52 @@ pub(crate) async fn refresh(core: SharedCore) {
         }
         r
     };
-    if let Err(e) = result {
-        core.error(uerr(
+    let result = result.map_err(|e| {
+        uerr(
             "Couldn't load the component list",
             "Check your internet connection and try again.",
             e.to_string(),
-        ));
-    }
+        )
+    });
     emit_view(&core).await;
+    core.emit(Event::ComponentsRefreshed(result));
+}
+
+/// Saves and applies new settings.
+pub(crate) async fn update_settings(
+    core: SharedCore,
+    settings: crate::Settings,
+) -> Result<(), UserError> {
+    settings.validate().map_err(|problem| {
+        uerr(
+            "These settings can't be used",
+            "Change the value and try again.",
+            problem,
+        )
+    })?;
+    let path = core.paths.settings_file.clone();
+    let to_save = settings.clone();
+    tokio::task::spawn_blocking(move || to_save.save(&path))
+        .await
+        .map_err(|e| uerr("Couldn't save the settings", "Try again.", e.to_string()))?
+        .map_err(|e| {
+            uerr(
+                "Couldn't save the settings",
+                "Check that the app's data folder is writable.",
+                e.to_string(),
+            )
+        })?;
+    *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+    core.components
+        .write()
+        .await
+        .set_channel_max(settings.channel);
+    emit_view(&core).await;
+    core.emit(Event::Settings {
+        restart_required: settings.adb_port != core.adb_port,
+        settings,
+    });
+    Ok(())
 }
 
 pub(crate) async fn accept_license(core: SharedCore, id: String) -> Result<(), UserError> {
@@ -152,6 +191,7 @@ pub(crate) fn install(core: &SharedCore, path: String) -> Result<(), UserError> 
     }
     let core = core.clone();
     tokio::spawn(async move {
+        let is_emulator = path == "emulator";
         let (tx, mut rx) = tokio::sync::mpsc::channel::<ComponentEvent>(64);
         let forward = {
             let core = core.clone();
@@ -161,16 +201,22 @@ pub(crate) fn install(core: &SharedCore, path: String) -> Result<(), UserError> 
                 }
             })
         };
+        let mut installed = false;
         {
             let m = core.components.read().await;
             // Failures arrive as `ComponentEvent::Failed` with a user error.
-            if let Err(e) = m.install(&path, tx, token).await {
-                tracing::warn!("install of {path} failed: {e}");
+            match m.install(&path, tx, token).await {
+                Ok(_) => installed = true,
+                Err(e) => tracing::warn!("install of {path} failed: {e}"),
             }
         }
         let _ = forward.await;
         core.installs().remove(&path);
         emit_view(&core).await;
+        // The acceleration check needs the emulator.
+        if installed && is_emulator {
+            check_accel(core.clone(), false).await;
+        }
     });
     Ok(())
 }
@@ -181,15 +227,27 @@ pub(crate) fn cancel(core: &SharedCore, path: &str) {
     }
 }
 
-/// Runs `emulator -accel-check` (if the emulator is installed) and reports it.
-pub(crate) async fn check_accel(core: SharedCore) {
+/// Runs `emulator -accel-check` and reports it. Automatic runs (`explicit`
+/// false) stay quiet when the emulator is missing or the check is switched
+/// off; a requested run says why it can't run.
+pub(crate) async fn check_accel(core: SharedCore, explicit: bool) {
     let bin = core.emulator_bin();
-    if !core.knobs.check_accel || !bin.is_file() {
+    if !bin.is_file() {
+        if explicit {
+            core.error(uerr(
+                "The emulator isn't installed yet",
+                "Install the components first; the check needs the emulator.",
+                bin.display().to_string(),
+            ));
+        }
+        return;
+    }
+    if !explicit && !core.knobs.check_accel {
         return;
     }
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("-accel-check")
-        .envs(emulator_env(&core.paths, core.settings.adb_port))
+        .envs(emulator_env(&core.paths, core.adb_port))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -202,8 +260,19 @@ pub(crate) async fn check_accel(core: SharedCore) {
                 &stdout, code, &core.host,
             )));
         }
-        Ok(Err(e)) => tracing::warn!("could not run the acceleration check: {e}"),
-        Err(_) => tracing::warn!("the acceleration check timed out"),
+        Ok(Err(e)) => report_accel_failure(&core, explicit, e.to_string()),
+        Err(_) => report_accel_failure(&core, explicit, "timed out".into()),
+    }
+}
+
+fn report_accel_failure(core: &SharedCore, explicit: bool, details: String) {
+    tracing::warn!("acceleration check failed: {details}");
+    if explicit {
+        core.error(uerr(
+            "Couldn't check hardware acceleration",
+            "Try again in a moment.",
+            details,
+        ));
     }
 }
 

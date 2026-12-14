@@ -1,20 +1,13 @@
-//! First run: licenses, hardware acceleration status and the base download.
+//! First run: license, hardware acceleration status, then the base download.
 
 use crate::app::Action;
 use crate::model::{component_title, format_bytes, fraction};
 use crate::theme;
+use crate::view_state::{AccelState, Refresh};
 use crate::widgets::{card, muted, primary_button, truncate};
 use aemu_core::{AccelStatus, Command, ComponentsView, Phase};
 use egui::{ProgressBar, RichText, ScrollArea, TextEdit, TextStyle, Ui};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Whether the component list from Google has arrived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refresh {
-    Loading,
-    Done,
-    Failed,
-}
 
 /// Progress of one component's install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +20,9 @@ pub struct Progress {
 pub struct FirstRunView<'a> {
     pub view: &'a ComponentsView,
     pub refresh: Refresh,
-    pub accel: Option<&'a AccelStatus>,
+    pub accel: &'a AccelState,
+    /// The acceleration check needs the emulator.
+    pub emulator_installed: bool,
     pub progress: &'a BTreeMap<String, Progress>,
     pub installing: &'a BTreeSet<String>,
     /// The last install attempt failed or was cancelled.
@@ -49,14 +44,13 @@ pub fn show(ui: &mut Ui, v: &FirstRunView, actions: &mut Vec<Action>) {
                     muted(ui, "A few things to set up first. This happens once.");
                     ui.add_space(8.0);
                     body(ui, v, actions);
-                    ui.add_space(8.0);
-                    acceleration(ui, v.accel);
                     ui.add_space(16.0);
                 });
             });
         });
 }
 
+/// License first; once accepted, acceleration status and the download.
 fn body(ui: &mut Ui, v: &FirstRunView, actions: &mut Vec<Action>) {
     match v.refresh {
         Refresh::Loading => card(ui, |ui| {
@@ -74,7 +68,14 @@ fn body(ui: &mut Ui, v: &FirstRunView, actions: &mut Vec<Action>) {
         }),
         Refresh::Done => match v.view.licenses_pending.first() {
             Some(license) => license_step(ui, v.view.licenses_pending.len(), license, actions),
-            None => download(ui, v, actions),
+            None => {
+                card(ui, |ui| {
+                    ui.label(RichText::new("Step 2: Hardware acceleration").strong());
+                    acceleration(ui, v.accel, v.emulator_installed, actions);
+                });
+                ui.add_space(8.0);
+                download(ui, v, actions);
+            }
         },
     }
 }
@@ -136,7 +137,7 @@ fn license_step(
 
 fn download(ui: &mut Ui, v: &FirstRunView, actions: &mut Vec<Action>) {
     card(ui, |ui| {
-        ui.label(RichText::new("Step 2: Download").strong());
+        ui.label(RichText::new("Step 3: Download").strong());
         muted(
             ui,
             "These come straight from Google and are checked before they are installed.",
@@ -188,33 +189,52 @@ pub fn progress_text(p: &Progress) -> String {
     }
 }
 
-/// The acceleration line. The check needs the emulator, so on a first run
-/// it appears only after the download (and the next app start).
-pub fn acceleration(ui: &mut Ui, accel: Option<&AccelStatus>) {
+/// The acceleration status with, where it helps, a "Check again" button.
+/// The check needs the emulator, so before the download there is nothing to
+/// show but a note.
+pub fn acceleration(
+    ui: &mut Ui,
+    accel: &AccelState,
+    emulator_installed: bool,
+    actions: &mut Vec<Action>,
+) {
     let p = theme::palette_of(ui);
-    card(ui, |ui| {
-        ui.label(RichText::new("Hardware acceleration").strong());
-        match accel {
-            None => muted(
-                ui,
-                "Checked once the emulator is installed, when the app starts.",
-            ),
-            Some(AccelStatus::Ready { detail }) => {
-                ui.label(RichText::new("Ready").color(p.ok_text));
-                if !detail.is_empty() {
-                    muted(ui, truncate(detail, 300));
+    match accel {
+        AccelState::Checking => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking…");
+            });
+        }
+        AccelState::Unknown => {
+            if emulator_installed {
+                if ui.button("Check").clicked() {
+                    actions.push(Action::CheckAccel);
                 }
-            }
-            Some(AccelStatus::NeedsSetup { reason, help }) => {
-                ui.label(RichText::new("Needs setup").color(p.warn_text));
-                ui.label(truncate(reason, 300));
-                ui.label(*help);
-                muted(ui, "Restart the app after changing this to check again.");
-            }
-            Some(AccelStatus::Unsupported { reason }) => {
-                ui.label(RichText::new("Not available").color(p.bad_text));
-                ui.label(truncate(reason, 300));
+            } else {
+                muted(ui, "Checked automatically once the emulator is installed.");
             }
         }
-    });
+        AccelState::Known(AccelStatus::Ready { detail }) => {
+            ui.label(RichText::new("Ready").color(p.ok_text));
+            if !detail.is_empty() {
+                muted(ui, truncate(detail, 300));
+            }
+        }
+        AccelState::Known(AccelStatus::NeedsSetup { reason, help }) => {
+            ui.label(RichText::new("Needs setup").color(p.warn_text));
+            ui.label(truncate(reason, 300));
+            ui.label(*help);
+            if ui.button("Check again").clicked() {
+                actions.push(Action::CheckAccel);
+            }
+        }
+        AccelState::Known(AccelStatus::Unsupported { reason }) => {
+            ui.label(RichText::new("Not available").color(p.bad_text));
+            ui.label(truncate(reason, 300));
+            if ui.button("Check again").clicked() {
+                actions.push(Action::CheckAccel);
+            }
+        }
+    }
 }
