@@ -298,6 +298,39 @@ impl PendingOpens {
     }
 }
 
+/// Where the newest frame of a device comes from (the core's frame store).
+pub trait FrameSource {
+    /// The newest frame, marking it read.
+    fn latest_frame(&self, id: &str) -> Option<Arc<Frame>>;
+}
+
+impl FrameSource for aemu_core::FrameStore {
+    fn latest_frame(&self, id: &str) -> Option<Arc<Frame>> {
+        self.latest(id).map(|(_, frame)| frame)
+    }
+}
+
+/// Reads the frame of every announced device (the frame store's contract:
+/// otherwise no further `FrameReady` comes for it), whether or not its
+/// window is open, and hands each to its window. Returns the windows to
+/// repaint.
+pub fn hand_off_frames(
+    source: &impl FrameSource,
+    pending: &mut std::collections::BTreeSet<String>,
+    windows: &std::collections::BTreeMap<String, DeviceWindow>,
+) -> Vec<ViewportId> {
+    let mut repaint = vec![];
+    for id in std::mem::take(pending) {
+        if let Some(frame) = source.latest_frame(&id)
+            && let Some(w) = windows.get(&id)
+        {
+            w.push_frame(frame);
+            repaint.push(w.viewport());
+        }
+    }
+    repaint
+}
+
 /// What one device window shows and remembers between passes.
 pub struct WindowState {
     device: DeviceSummary,
@@ -430,8 +463,10 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     }
     // Decided before any widget runs: Enter in the snapshot name field must
     // not also reach the device when the field loses focus this pass.
-    let keys_to_device =
-        !ctx.text_edit_focused() && !egui::Popup::is_any_open(&ctx) && !st.asking_close;
+    let popup_open = egui::Popup::is_any_open(&ctx);
+    let keys_to_device = ctx.memory(|m| m.focused().is_none()) && !popup_open && !st.asking_close;
+    // A touch can't stay down while the pointer is elsewhere.
+    let pointer_blocked = popup_open || st.asking_close;
     upload_frame(&ctx, st, now);
 
     let running = st.device.state == RunState::Running;
@@ -455,7 +490,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         .frame(egui::Frame::new().fill(fill))
         .show(ui, |ui| {
             if running {
-                screen_ui(ui, id, st, now, keys_to_device, out);
+                screen_ui(ui, id, st, now, keys_to_device, pointer_blocked, out);
             } else {
                 status_ui(ui, id, st, &p, out);
             }
@@ -519,7 +554,7 @@ fn toolbar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command
             } else {
                 b.tooltip
             };
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(BUTTON_SIZE), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(BUTTON_SIZE), Sense::CLICK);
             response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
             if enabled && (response.hovered() || response.has_focus()) {
                 let fill = ui.style().interact(&response).bg_fill;
@@ -539,8 +574,12 @@ fn toolbar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command
                 match toolbar::action_for(b.tool, id, st.device.recording) {
                     ToolAction::Send(command) => out.push(command),
                     ToolAction::ShowLibrary => {
-                        ui.ctx()
-                            .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+                        let ctx = ui.ctx();
+                        ctx.send_viewport_cmd_to(
+                            ViewportId::ROOT,
+                            ViewportCommand::Minimized(false),
+                        );
+                        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
                     }
                     // The popup below opens on the click.
                     ToolAction::ToggleSnapshots => {}
@@ -611,11 +650,13 @@ fn screen_ui(
     st: &mut WindowState,
     now: f64,
     keys_to_device: bool,
+    pointer_blocked: bool,
     out: &mut Vec<Command>,
 ) {
     let ctx = ui.ctx().clone();
     let area = ui.max_rect();
-    let response = ui.allocate_rect(area, Sense::click_and_drag());
+    // Not focusable: keys go to the device, not to egui widgets.
+    let response = ui.allocate_rect(area, Sense::CLICK | Sense::DRAG);
     let display = oriented_size(st.device.resolution, st.frame_size);
 
     // Stream at the on-screen pixel size, re-requested once a resize settles.
@@ -639,7 +680,14 @@ fn screen_ui(
             .image(texture.id(), fit_rect(area, size), uv, Color32::WHITE);
     }
 
-    pointer_input(&ctx, &response, area, display, id, st, out);
+    if pointer_blocked {
+        // A popup or the close dialog has the pointer: end any touch.
+        if let Some(t) = st.touch.release() {
+            out.push(t.command(id));
+        }
+    } else {
+        pointer_input(&ctx, &response, area, display, id, st, out);
+    }
     if keys_to_device {
         keyboard_input(&ctx, id, out);
     }
@@ -662,16 +710,30 @@ fn pointer_input(
     st: &mut WindowState,
     out: &mut Vec<Command>,
 ) {
-    let (pressed, down, pos) = ctx.input(|i| {
+    let (pressed, down, pos, lost) = ctx.input(|i| {
+        let lost = i.viewport().focused == Some(false)
+            || i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::PointerGone));
         (
             i.pointer.primary_pressed(),
             i.pointer.primary_down(),
             i.pointer.interact_pos(),
+            lost,
         )
     });
+    // The release may never reach this window (focus moved away, the
+    // pointer left): end the touch now.
+    if lost {
+        if let Some(t) = st.touch.release() {
+            out.push(t.command(id));
+        }
+        return;
+    }
     let to_device =
         |pos: Pos2| map_view_to_device((pos - area.min).into(), area.size().into(), display);
-    if pressed && response.hovered() && !st.asking_close {
+    // At most one touch per pass: the press, or the drag to the newest position.
+    if pressed && response.hovered() {
         if let Some(at) = pos.and_then(to_device) {
             out.push(st.touch.press(at).command(id));
         }
@@ -1067,11 +1129,21 @@ mod tests {
 
     /// Runs one pass of the window's drawing code headless.
     fn pass(ctx: &Context, w: &DeviceWindow, events: Vec<egui::Event>) -> Vec<Command> {
-        let input = egui::RawInput {
+        pass_with(ctx, w, events, true)
+    }
+
+    fn pass_with(
+        ctx: &Context,
+        w: &DeviceWindow,
+        events: Vec<egui::Event>,
+        focused: bool,
+    ) -> Vec<Command> {
+        let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(444.0, 800.0))),
             events,
             ..Default::default()
         };
+        input.viewports.entry(ViewportId::ROOT).or_default().focused = Some(focused);
         let mut out = vec![];
         let mut output = ctx.run_ui(input, |ui| draw(ui, &w.id, &mut lock(&w.state), &mut out));
         // No renderer here to apply the font and screen textures.
@@ -1166,5 +1238,128 @@ mod tests {
         w.update_device(&device("d", RunState::Stopped), None);
         assert!(pass(&ctx, &w, vec![]).is_empty());
         assert!(!w.is_closed());
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// A running window with one frame shown.
+    fn running_window(ctx: &Context) -> DeviceWindow {
+        let w = DeviceWindow::new(device("d", RunState::Running), None);
+        let frame = Frame::validated(360, 800, 1, vec![0; 360 * 800 * 3]).expect("frame");
+        w.push_frame(Arc::new(frame));
+        pass(ctx, &w, vec![]);
+        w
+    }
+
+    #[test]
+    fn tab_then_enter_does_not_press_a_toolbar_button() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let mut out = vec![];
+        for _ in 0..3 {
+            out.extend(pass(&ctx, &w, vec![key(egui::Key::Tab)]));
+            out.extend(pass(&ctx, &w, vec![key(egui::Key::Enter)]));
+            out.extend(pass(&ctx, &w, vec![key(egui::Key::Space)]));
+        }
+        assert!(
+            !out.iter().any(|c| matches!(
+                c,
+                Command::Key {
+                    key: KeyPress::Power,
+                    ..
+                }
+            )),
+            "{out:?}"
+        );
+        assert!(ctx.memory(|m| m.focused()).is_none(), "nothing took focus");
+    }
+
+    /// Presses at the centre and returns the touch commands of the press.
+    fn press_centre(ctx: &Context, w: &DeviceWindow) -> Vec<Command> {
+        let centre = Pos2::new(200.0, 400.0);
+        pass(ctx, w, vec![egui::Event::PointerMoved(centre)]);
+        pass(ctx, w, vec![click(centre, true)])
+    }
+
+    fn is_release(out: &[Command]) -> bool {
+        matches!(out, [Command::Touch { pressed: false, .. }])
+    }
+
+    #[test]
+    fn a_held_touch_is_released_when_the_pointer_is_gone() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        assert_eq!(press_centre(&ctx, &w).len(), 1);
+        let out = pass(&ctx, &w, vec![egui::Event::PointerGone]);
+        assert!(is_release(&out), "{out:?}");
+    }
+
+    #[test]
+    fn a_held_touch_is_released_when_the_window_loses_focus() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        assert_eq!(press_centre(&ctx, &w).len(), 1);
+        let out = pass_with(&ctx, &w, vec![], false);
+        assert!(is_release(&out), "{out:?}");
+        // No new press while the button is still held in egui's view.
+        assert!(pass_with(&ctx, &w, vec![], false).is_empty());
+    }
+
+    #[test]
+    fn a_held_touch_is_released_when_the_close_dialog_opens() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        assert_eq!(press_centre(&ctx, &w).len(), 1);
+        lock(&w.state).asking_close = true;
+        let out = pass(&ctx, &w, vec![]);
+        assert!(is_release(&out), "{out:?}");
+    }
+
+    /// Records which frames were asked for.
+    #[derive(Default)]
+    struct FakeFrames {
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl FrameSource for FakeFrames {
+        fn latest_frame(&self, id: &str) -> Option<Arc<Frame>> {
+            self.asked.lock().unwrap().push(id.to_string());
+            Frame::validated(2, 2, 1, vec![0; 12]).ok().map(Arc::new)
+        }
+    }
+
+    #[test]
+    fn every_announced_frame_is_read_and_open_windows_get_it() {
+        let frames = FakeFrames::default();
+        let mut windows = std::collections::BTreeMap::new();
+        windows.insert(
+            "a".to_string(),
+            DeviceWindow::new(device("a", RunState::Running), None),
+        );
+        let mut pending: std::collections::BTreeSet<String> =
+            ["a".to_string(), "b".to_string()].into();
+        let repaint = hand_off_frames(&frames, &mut pending, &windows);
+        assert!(pending.is_empty());
+        // "b" has no window, but its frame is still read (the store's contract).
+        assert_eq!(*frames.asked.lock().unwrap(), ["a", "b"]);
+        assert_eq!(repaint, [windows["a"].viewport()]);
+        assert!(lock(&windows["a"].state).new_frame.is_some());
     }
 }

@@ -2,7 +2,7 @@
 //! [`ViewState`], routes between first run and the library, and quits.
 
 use crate::components_view::ComponentsDialogView;
-use crate::device_window::{DeviceWindow, PendingOpens};
+use crate::device_window::{DeviceWindow, PendingOpens, hand_off_frames};
 use crate::dialogs::{self, SettingsDraft};
 use crate::first_run::{self, FirstRunView};
 use crate::library::{self, LibraryView};
@@ -170,19 +170,26 @@ impl App {
     }
 
     /// Hands new frames and device states to the open windows, opens the
-    /// windows of devices that started, drops closed windows and shows the
-    /// rest.
-    fn update_windows(&mut self, ctx: &egui::Context) {
-        // The frame store's contract: read every frame announced.
-        for id in std::mem::take(&mut self.state.pending_frames) {
-            if let Some((_, frame)) = self.core.frames.latest(&id)
-                && let Some(w) = self.windows.get(&id)
-            {
-                w.push_frame(frame);
-                ctx.request_repaint_of(w.viewport());
-            }
+    /// windows of devices that started and drops closed windows. Runs in
+    /// `logic`, so it also runs while the main window is hidden.
+    fn sync_windows(&mut self, ctx: &egui::Context) {
+        for viewport in hand_off_frames(
+            &self.core.frames,
+            &mut self.state.pending_frames,
+            &self.windows,
+        ) {
+            ctx.request_repaint_of(viewport);
         }
-        for id in self.open_when_running.take_ready(&self.state.devices) {
+        let ready = self.open_when_running.take_ready(&self.state.devices);
+        if !ready.is_empty() {
+            // New windows appear in the next `ui` pass; ask for one even
+            // if the main window is minimized.
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::RequestPaintWhileHidden,
+            );
+        }
+        for id in ready {
             self.open_window(ctx, &id);
         }
         let devices = &self.state.devices;
@@ -203,6 +210,10 @@ impl App {
             }
             keep
         });
+    }
+
+    /// Declares the open windows; every `ui` pass must, or they close.
+    fn show_windows(&self, ctx: &egui::Context) {
         for w in self.windows.values() {
             w.show(ctx, self.core.commands.clone());
         }
@@ -398,10 +409,17 @@ fn now_unix() -> i64 {
 }
 
 impl eframe::App for App {
+    /// Runs before every `ui` pass and also while the main window is
+    /// minimized or covered (when `ui` doesn't run), so core events and
+    /// frames keep flowing to the device windows.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events(ctx);
+        self.handle_close_request(ctx);
+        self.sync_windows(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drain_events(&ctx);
-        self.handle_close_request(&ctx);
         let mut actions: Vec<Action> = vec![];
 
         let p = theme::palette_of(ui);
@@ -483,6 +501,6 @@ impl eframe::App for App {
         for action in actions {
             self.apply(&ctx, action);
         }
-        self.update_windows(&ctx);
+        self.show_windows(&ctx);
     }
 }
