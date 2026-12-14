@@ -5,6 +5,6 @@ pub mod ini;
 pub mod profiles;
 pub mod versions;
 
-pub use ini::IniFile;
+pub use ini::{IniError, IniFile};
 pub use profiles::{DeviceProfile, FormFactor, builtin_profiles};
 pub use versions::android_version_name;

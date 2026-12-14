@@ -1,5 +1,14 @@
 //! Minimal ordered `key=value` INI handling for AVD files.
 
+/// Why an INI key or value was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum IniError {
+    #[error("invalid INI key: {0:?}")]
+    InvalidKey(String),
+    #[error("invalid INI value: {0:?}")]
+    InvalidValue(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IniFile {
     entries: Vec<(String, String)>,
@@ -9,6 +18,8 @@ impl IniFile {
     /// Parses `key=value` lines. Comments (`#`, `;`), blank lines and lines
     /// without `=` are dropped; keys and values are trimmed. Accepts CRLF and
     /// a leading UTF-8 BOM. Only the first `=` splits, so values may contain `=`.
+    /// Duplicate keys collapse: the last value wins and the key keeps the
+    /// position of its first occurrence.
     pub fn parse(text: &str) -> IniFile {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut ini = IniFile::default();
@@ -18,10 +29,9 @@ impl IniFile {
                 continue;
             }
             if let Some((key, value)) = line.split_once('=') {
-                let key = key.trim();
-                if !key.is_empty() {
-                    ini.set(key, value.trim());
-                }
+                // Lines that `set` would reject (control characters, spaces
+                // in keys, ...) are dropped, like other malformed lines.
+                let _ = ini.set(key.trim(), value.trim());
             }
         }
         ini
@@ -35,11 +45,27 @@ impl IniFile {
     }
 
     /// Replaces the value of an existing key in place, or appends a new entry.
-    pub fn set(&mut self, key: &str, value: &str) {
+    ///
+    /// Rejects anything that would not survive a write and re-parse: keys that
+    /// are empty, contain `=`, whitespace or control characters, or start with
+    /// `#` or `;`; values with control characters (including newlines) or
+    /// leading/trailing whitespace. Nothing is changed on error.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), IniError> {
+        if key.is_empty()
+            || key.starts_with(['#', ';'])
+            || key.contains('=')
+            || key.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(IniError::InvalidKey(key.to_string()));
+        }
+        if value.trim() != value || value.chars().any(char::is_control) {
+            return Err(IniError::InvalidValue(value.to_string()));
+        }
         match self.entries.iter_mut().find(|(k, _)| k == key) {
             Some(entry) => entry.1 = value.to_string(),
             None => self.entries.push((key.to_string(), value.to_string())),
         }
+        Ok(())
     }
 }
 
@@ -97,8 +123,8 @@ target=android-37.2
     #[test]
     fn ini_set_replaces_in_place() {
         let mut ini = IniFile::parse("a=1\nb=2\nc=3\n");
-        ini.set("b", "20");
-        ini.set("d", "4");
+        ini.set("b", "20").unwrap();
+        ini.set("d", "4").unwrap();
         assert_eq!(ini.to_string(), "a=1\nb=20\nc=3\nd=4\n");
     }
 
@@ -134,5 +160,35 @@ target=android-37.2
         let ini = IniFile::parse("AvdId=A\n");
         assert_eq!(ini.get("avdid"), None);
         assert_eq!(ini.get("AvdId"), Some("A"));
+    }
+
+    #[test]
+    fn ini_set_rejects_injection_and_non_round_tripping_input() {
+        let mut ini = IniFile::parse("k=v\n");
+        for value in ["x\nk2=v", "x\r", "a\tb", " lead", "trail ", "nul\0"] {
+            assert!(
+                matches!(ini.set("k", value), Err(IniError::InvalidValue(_))),
+                "{value:?}"
+            );
+        }
+        for key in ["", "a=b", "a\nb", "a b", "#c", ";c", "a\rb"] {
+            assert!(
+                matches!(ini.set(key, "v"), Err(IniError::InvalidKey(_))),
+                "{key:?}"
+            );
+        }
+        assert_eq!(ini.get("k2"), None);
+        assert_eq!(ini.to_string(), "k=v\n");
+    }
+
+    #[test]
+    fn ini_set_accepted_values_round_trip() {
+        let mut ini = IniFile::default();
+        ini.set("avd.ini.displayname", "Pixel 9 \u{b7} Research \u{b7} 16")
+            .unwrap();
+        ini.set("empty", "").unwrap();
+        ini.set("eq", "a=b").unwrap();
+        ini.set("hash", "#not a comment").unwrap();
+        assert_eq!(IniFile::parse(&ini.to_string()), ini);
     }
 }
