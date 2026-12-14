@@ -19,6 +19,12 @@ const STDERR_IN_ERROR_CAP: usize = 2048;
 /// keep them open).
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 const MAX_SERIAL_LEN: usize = 64;
+/// Variables adb honours that override `-P` or pick a device.
+const ROUTING_VARS: [&str; 3] = [
+    "ADB_SERVER_SOCKET",
+    "ANDROID_ADB_SERVER_PORT",
+    "ANDROID_SERIAL",
+];
 
 /// Errors from running adb.
 #[derive(Debug, thiserror::Error)]
@@ -100,13 +106,36 @@ fn parse_devices(output: &str) -> Vec<(String, String)> {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("* ") && !l.starts_with("List of devices"))
         .filter_map(|l| {
-            let mut parts = l.split_whitespace();
-            let serial = parts.next()?;
-            let state = parts.next()?;
-            Some((serial.to_owned(), state.to_owned()))
+            // `adb devices` lines are `<serial>\t<state>`; anything else (e.g. a
+            // server version mismatch message) is not a device.
+            let (serial, rest) = l.split_once('\t')?;
+            let serial = serial.trim();
+            let rest = rest.trim();
+            if serial.is_empty() || serial.contains(char::is_whitespace) {
+                return None;
+            }
+            let state = KNOWN_STATES
+                .iter()
+                .find(|s| rest == **s || rest.starts_with(&format!("{s} ")))?;
+            Some((serial.to_owned(), (*state).to_owned()))
         })
         .collect()
 }
+
+const KNOWN_STATES: [&str; 12] = [
+    "device",
+    "offline",
+    "unauthorized",
+    "bootloader",
+    "recovery",
+    "sideload",
+    "rescue",
+    "authorizing",
+    "connecting",
+    "host",
+    "no permissions",
+    "unknown",
+];
 
 /// Reads a pipe to the end, keeping at most `OUTPUT_CAP` bytes.
 #[derive(Default)]
@@ -193,10 +222,14 @@ impl Adb {
         self
     }
 
-    /// Run adb with `-P <port>` and `args`, bounded by `timeout`. Never passes
-    /// `-a`, so the server stays on loopback.
-    async fn exec(&self, args: &[OsString], timeout: Duration) -> Result<Exec, AdbError> {
+    /// Build the adb command. Variables that would redirect adb to another
+    /// server (or device) are removed from the inherited environment unless
+    /// the caller's `env` sets them.
+    fn command(&self, args: &[OsString]) -> Command {
         let mut cmd = Command::new(&self.bin);
+        for var in ROUTING_VARS {
+            cmd.env_remove(var);
+        }
         cmd.arg("-P")
             .arg(self.port.to_string())
             .args(args)
@@ -205,6 +238,15 @@ impl Adb {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd
+    }
+
+    /// Run adb with `-P <port>` and `args`, bounded by `timeout`. Never passes
+    /// `-a`, so the server stays on loopback.
+    async fn exec(&self, args: &[OsString], timeout: Duration) -> Result<Exec, AdbError> {
+        let mut cmd = self.command(args);
         let mut child = cmd.spawn().map_err(AdbError::Spawn)?;
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(AdbError::Spawn(std::io::Error::other("no pipes")));
@@ -283,18 +325,19 @@ impl Adb {
         validate_serial(serial)?;
         let poll = async {
             loop {
-                // Errors are expected while the device is still coming up.
-                if let Ok(v) = self.shell(serial, &["getprop", "sys.boot_completed"]).await
-                    && v.trim() == "1"
-                {
-                    return;
+                match self.shell(serial, &["getprop", "sys.boot_completed"]).await {
+                    Ok(v) if v.trim() == "1" => return Ok(()),
+                    // Device offline / not ready yet, or one slow call: keep polling.
+                    Ok(_) | Err(AdbError::Failed { .. } | AdbError::Timeout) => {}
+                    // Cannot succeed by waiting.
+                    Err(e) => return Err(e),
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
         tokio::time::timeout(timeout, poll)
             .await
-            .map_err(|_| AdbError::Timeout)
+            .map_err(|_| AdbError::Timeout)?
     }
 
     /// Open the Android settings screen.
@@ -382,14 +425,55 @@ mod tests {
 
     #[test]
     fn parse_devices_skips_noise() {
-        let out = "* daemon not running; starting now at tcp:127.0.0.1:5137\n* daemon started successfully\nList of devices attached\nemulator-5554\toffline\nbroken\n\nemulator-5556 unauthorized\n";
+        let out = "* daemon not running; starting now at tcp:127.0.0.1:5137\n* daemon started successfully\nList of devices attached\nemulator-5554\toffline\nbroken\n\nemulator-5556 unauthorized\nadb server version (41) doesn't match this client (40); killing...\nfoo\tbogus\nUSB1\tno permissions (user is not in the plugdev group)\n";
         assert_eq!(
             parse_devices(out),
             vec![
                 ("emulator-5554".to_owned(), "offline".to_owned()),
-                ("emulator-5556".to_owned(), "unauthorized".to_owned())
+                ("USB1".to_owned(), "no permissions".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn routing_env_is_cleared_unless_supplied() {
+        let env = vec![("ANDROID_SERIAL".into(), "emulator-5554".into())];
+        let adb = Adb::new(PathBuf::from("adb"), 5137, env);
+        let cmd = adb.command(&[]);
+        let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        for var in ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT"] {
+            assert_eq!(envs.get(std::ffi::OsStr::new(var)), Some(&None), "{var}");
+        }
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("ANDROID_SERIAL")),
+            Some(&Some(std::ffi::OsStr::new("emulator-5554")))
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_binary_is_spawn_error_quickly() {
+        let adb = Adb::new(PathBuf::from("/nonexistent/adb"), 5137, vec![]);
+        let started = std::time::Instant::now();
+        let r = adb
+            .wait_boot_completed("emulator-5554", Duration::from_secs(20))
+            .await;
+        assert!(matches!(r, Err(AdbError::Spawn(_))), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_holding_pipes_does_not_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = fake::adb(dir.path(), "sleep 8 &\necho started", 5137);
+        let started = std::time::Instant::now();
+        adb.start_server().await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let out = adb
+            .run(&["start-server"], Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert_eq!(out.trim(), "started");
     }
 
     #[test]
