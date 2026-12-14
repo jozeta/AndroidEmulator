@@ -2,10 +2,39 @@
 //! process supervision.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod console;
 pub mod discovery;
+pub mod grpc;
+pub mod input;
 pub mod launch;
 pub mod ports;
 pub mod process;
+pub mod secret;
+
+/// Generated protobuf and gRPC types (client, plus server for test fakes).
+#[doc(hidden)]
+#[allow(clippy::all, clippy::pedantic, clippy::nursery, missing_docs)]
+#[allow(non_camel_case_types)]
+pub mod pb {
+    // The generated code refers to `emulator_snapshot` relative to the package
+    // path, so the module tree mirrors the proto packages.
+    pub mod android {
+        pub mod emulation {
+            pub mod control {
+                tonic::include_proto!("android.emulation.control");
+            }
+        }
+    }
+    pub mod emulator_snapshot {
+        tonic::include_proto!("emulator_snapshot");
+    }
+    pub use android::emulation::control::*;
+}
+
+pub use console::{ConsoleClient, ConsoleCommand, console_token_path};
+pub use grpc::{EmulatorClient, Frame};
+pub use input::{KeyPress, Orientation, map_view_to_device};
+pub use secret::Secret;
 
 pub use discovery::{DiscoveryInfo, discovery_dirs, parse_discovery, pid_alive, scan_running};
 pub use launch::{LaunchOptions, emulator_env};

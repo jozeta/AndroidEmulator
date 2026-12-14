@@ -39,6 +39,20 @@ pub enum EmuError {
     },
     #[error("the emulator did not become ready in time")]
     Timeout,
+    #[error("could not connect to the emulator: {0}")]
+    Connect(String),
+    #[error("emulator gRPC call failed: {0}")]
+    Grpc(String),
+    #[error("emulator console error: {0}")]
+    Console(String),
+    #[error("emulator console I/O failed: {0}")]
+    ConsoleIo(std::io::Error),
+    #[error("the emulator console token file {0} is missing or unreadable")]
+    ConsoleTokenMissing(PathBuf),
+    #[error("timed out waiting for the emulator")]
+    Deadline,
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
 }
 
 type Tail = Arc<Mutex<VecDeque<String>>>;

@@ -1,0 +1,108 @@
+//! gRPC client against an in-process fake emulator.
+
+mod common;
+
+use aemu_emulator::{EmuError, EmulatorClient, KeyPress, Orientation};
+use common::fake_emulator::{FAKE_PNG, start};
+use futures::StreamExt;
+
+const TOKEN: &str = "tok-123";
+
+#[tokio::test]
+async fn stream_skips_malformed_frames_and_sends_the_token() {
+    let (port, fake, _task) = start(TOKEN).await;
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    let frames: Vec<_> = c.stream_screen(4, 2).await.unwrap().collect().await;
+    // The fake sends one truncated frame first; it must be dropped.
+    assert_eq!(frames.len(), 3);
+    for (i, f) in frames.into_iter().enumerate() {
+        let f = f.unwrap();
+        assert_eq!((f.width, f.height), (4, 2));
+        assert_eq!(f.rgb.len(), 4 * 2 * 3);
+        assert_eq!(f.seq, i as u32 + 1);
+    }
+    // RGB888 is format 2.
+    assert!(
+        fake.calls()
+            .contains(&"stream_screenshot format=2 4x2".to_string())
+    );
+}
+
+#[tokio::test]
+async fn wrong_token_is_rejected() {
+    let (port, _fake, _task) = start(TOKEN).await;
+    let c = EmulatorClient::connect(port, "nope").await.unwrap();
+    match c.is_booted().await {
+        Err(EmuError::Grpc(m)) => assert!(m.contains("Unauthenticated"), "{m}"),
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stream_rejects_bad_sizes_before_calling() {
+    let (port, fake, _task) = start(TOKEN).await;
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    for (w, h) in [(0, 10), (10, 0), (8193, 10), (10, 8193)] {
+        assert!(matches!(
+            c.stream_screen(w, h).await,
+            Err(EmuError::InvalidArgument(_))
+        ));
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn status_screenshot_and_input_calls() {
+    let (port, fake, _task) = start(TOKEN).await;
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    assert!(c.is_booted().await.unwrap());
+    assert_eq!(c.screenshot_png().await.unwrap(), FAKE_PNG);
+    c.send_touch(10, 20, true).await.unwrap();
+    c.send_touch(10, 20, false).await.unwrap();
+    c.send_key(KeyPress::Back).await.unwrap();
+    c.send_text("hi").await.unwrap();
+    c.rotate(Orientation::Landscape).await.unwrap();
+    c.shutdown().await.unwrap();
+    let calls = fake.calls();
+    assert!(calls.contains(&"send_touch 10 20 pressure=1024".to_string()));
+    assert!(calls.contains(&"send_touch 10 20 pressure=0".to_string()));
+    assert!(calls.contains(&"send_key key=\"GoBack\" text=\"\" type=2".to_string()));
+    assert!(calls.contains(&"send_key key=\"\" text=\"hi\" type=2".to_string()));
+    // ROTATION is physical type 1; Landscape is z = -90.
+    assert!(calls.contains(&"set_physical_model target=1 [0.0, 0.0, -90.0]".to_string()));
+    // SHUTDOWN is run state 5.
+    assert!(calls.contains(&"set_vm_state 5".to_string()));
+}
+
+#[tokio::test]
+async fn snapshots_round_trip_and_report_failures() {
+    let (port, _fake, _task) = start(TOKEN).await;
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    assert!(c.list_snapshots().await.unwrap().is_empty());
+    c.save_snapshot("clean").await.unwrap();
+    assert_eq!(c.list_snapshots().await.unwrap(), vec!["clean"]);
+    c.load_snapshot("clean").await.unwrap();
+    assert!(matches!(
+        c.load_snapshot("missing").await,
+        Err(EmuError::Grpc(m)) if m.contains("no such snapshot")
+    ));
+    c.delete_snapshot("clean").await.unwrap();
+    assert!(c.list_snapshots().await.unwrap().is_empty());
+    assert!(matches!(
+        c.save_snapshot("bad\nname").await,
+        Err(EmuError::InvalidArgument(_))
+    ));
+}
+
+#[tokio::test]
+async fn connect_to_a_closed_port_fails() {
+    assert!(EmulatorClient::connect(1, TOKEN).await.is_err());
+}
+
+#[tokio::test]
+async fn token_with_control_characters_is_refused() {
+    assert!(matches!(
+        EmulatorClient::connect(1, "a\nb").await,
+        Err(EmuError::InvalidArgument(_))
+    ));
+}

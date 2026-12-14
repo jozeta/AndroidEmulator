@@ -8,9 +8,17 @@ publish.workspace = true
 [dependencies]
 aemu-platform = { path = "../aemu-platform" }
 directories = { workspace = true }
+futures = { workspace = true }
+prost = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
 tracing = { workspace = true }
+
+[build-dependencies]
+protoc-bin-vendored = { workspace = true }
+tonic-prost-build = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -1,0 +1,281 @@
+//! Client for the emulator's telnet-style console (`127.0.0.1:<console_port>`).
+//!
+//! Commands are built from [`ConsoleCommand`], never from free text, so no
+//! newline can be injected into the console. Responses are size-limited and
+//! every read has a timeout.
+
+use crate::EmuError;
+use crate::secret::Secret;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+/// Maximum response size accepted from the console.
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// How long to wait for a console response.
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const TOKEN_FILE: &str = ".emulator_console_auth_token";
+
+/// Where the emulator keeps its console auth token: `<user_home>/.emulator_console_auth_token`.
+pub fn console_token_path(user_home: &Path) -> PathBuf {
+    user_home.join(TOKEN_FILE)
+}
+
+/// A console command. Arguments are validated before they are rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsoleCommand {
+    /// `screenrecord start <file>`
+    ScreenRecordStart(PathBuf),
+    /// `screenrecord stop`
+    ScreenRecordStop,
+    /// `avd name`
+    AvdName,
+}
+
+impl ConsoleCommand {
+    /// Renders the command line (without the line terminator).
+    pub fn render(&self) -> Result<String, EmuError> {
+        match self {
+            ConsoleCommand::ScreenRecordStart(path) => {
+                let p = path.to_str().ok_or_else(|| {
+                    EmuError::InvalidArgument("recording path is not valid UTF-8".into())
+                })?;
+                if p.is_empty() || p.chars().any(char::is_control) {
+                    return Err(EmuError::InvalidArgument(
+                        "recording path is empty or has control characters".into(),
+                    ));
+                }
+                Ok(format!("screenrecord start {p}"))
+            }
+            ConsoleCommand::ScreenRecordStop => Ok("screenrecord stop".into()),
+            ConsoleCommand::AvdName => Ok("avd name".into()),
+        }
+    }
+}
+
+/// Parses the text received so far. Returns `None` while the response is not
+/// complete (no terminating `OK` / `KO` line yet). `Some(Ok(body))` carries the
+/// lines before `OK`; `Some(Err(Console(msg)))` carries the text after `KO: `.
+pub fn parse_response(text: &str) -> Option<Result<String, EmuError>> {
+    // Only complete lines count; a trailing partial line is still arriving.
+    let complete = &text[..text.rfind('\n')? + 1];
+    let mut body: Vec<&str> = Vec::new();
+    for line in complete.lines() {
+        let line = line.trim_end_matches('\r');
+        if line == "OK" {
+            return Some(Ok(body.join("\n")));
+        }
+        if line == "KO" {
+            return Some(Err(EmuError::Console("command failed".into())));
+        }
+        if let Some(msg) = line.strip_prefix("KO:") {
+            return Some(Err(EmuError::Console(msg.trim().to_string())));
+        }
+        body.push(line);
+    }
+    None
+}
+
+/// A connected, authenticated console session.
+pub struct ConsoleClient {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for ConsoleClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleClient").finish_non_exhaustive()
+    }
+}
+
+impl ConsoleClient {
+    /// Connects to `127.0.0.1:<port>` and authenticates with `auth_token`.
+    pub async fn connect(port: u16, auth_token: &str) -> Result<Self, EmuError> {
+        Self::connect_with_timeout(port, auth_token, RESPONSE_TIMEOUT).await
+    }
+
+    /// Like [`connect`](Self::connect) with a custom response timeout.
+    pub async fn connect_with_timeout(
+        port: u16,
+        auth_token: &str,
+        timeout: Duration,
+    ) -> Result<Self, EmuError> {
+        let token = Secret::new(auth_token);
+        if token.expose().is_empty() || token.expose().chars().any(char::is_control) {
+            return Err(EmuError::InvalidArgument(
+                "console token is empty or has control characters".into(),
+            ));
+        }
+        let stream = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
+        )
+        .await
+        .map_err(|_| EmuError::Deadline)?
+        .map_err(EmuError::ConsoleIo)?;
+        let mut client = ConsoleClient {
+            stream,
+            buf: Vec::new(),
+            timeout,
+        };
+        // The greeting ends with an `OK` line.
+        client.read_response().await?;
+        client
+            .send_line(&format!("auth {}", token.expose()))
+            .await?;
+        client.read_response().await?;
+        Ok(client)
+    }
+
+    /// Reads the token from `<user_home>/.emulator_console_auth_token` and
+    /// connects. The file is created by the emulator; it is only read.
+    pub async fn connect_with_home(port: u16, user_home: &Path) -> Result<Self, EmuError> {
+        let path = console_token_path(user_home);
+        let token = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|_| EmuError::ConsoleTokenMissing(path))?;
+        Self::connect(port, token.trim()).await
+    }
+
+    /// Like [`connect_with_home`](Self::connect_with_home) using the current
+    /// user's home folder.
+    pub async fn connect_default(port: u16) -> Result<Self, EmuError> {
+        let home = directories::BaseDirs::new()
+            .map(|d| d.home_dir().to_path_buf())
+            .ok_or_else(|| EmuError::Connect("cannot determine the home folder".into()))?;
+        Self::connect_with_home(port, &home).await
+    }
+
+    /// Sends one command and returns the response body (without `OK`).
+    pub async fn command(&mut self, cmd: &ConsoleCommand) -> Result<String, EmuError> {
+        let line = cmd.render()?;
+        self.send_line(&line).await?;
+        self.read_response().await
+    }
+
+    /// `screenrecord start <file>`
+    pub async fn start_recording(&mut self, file: &Path) -> Result<(), EmuError> {
+        self.command(&ConsoleCommand::ScreenRecordStart(file.to_path_buf()))
+            .await
+            .map(|_| ())
+    }
+
+    /// `screenrecord stop`
+    pub async fn stop_recording(&mut self) -> Result<(), EmuError> {
+        self.command(&ConsoleCommand::ScreenRecordStop)
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_line(&mut self, line: &str) -> Result<(), EmuError> {
+        let mut data = Vec::with_capacity(line.len() + 2);
+        data.extend_from_slice(line.as_bytes());
+        data.extend_from_slice(b"\r\n");
+        tokio::time::timeout(self.timeout, self.stream.write_all(&data))
+            .await
+            .map_err(|_| EmuError::Deadline)?
+            .map_err(EmuError::ConsoleIo)
+    }
+
+    async fn read_response(&mut self) -> Result<String, EmuError> {
+        tokio::time::timeout(self.timeout, self.read_response_inner())
+            .await
+            .map_err(|_| EmuError::Deadline)?
+    }
+
+    async fn read_response_inner(&mut self) -> Result<String, EmuError> {
+        let mut chunk = [0u8; 4096];
+        loop {
+            // Untrusted device output: lossy decoding, never executed.
+            let text = String::from_utf8_lossy(&self.buf).into_owned();
+            if let Some(result) = parse_response(&text) {
+                self.buf.clear();
+                return result;
+            }
+            if self.buf.len() >= MAX_RESPONSE_BYTES {
+                self.buf.clear();
+                return Err(EmuError::Console("response too large".into()));
+            }
+            let n = self
+                .stream
+                .read(&mut chunk)
+                .await
+                .map_err(EmuError::ConsoleIo)?;
+            if n == 0 {
+                return Err(EmuError::Console("console closed the connection".into()));
+            }
+            let room = MAX_RESPONSE_BYTES.saturating_sub(self.buf.len());
+            // Keep at most one byte over the cap so the size check fires.
+            self.buf.extend_from_slice(&chunk[..n.min(room + 1)]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_incomplete_is_none() {
+        assert!(parse_response("").is_none());
+        assert!(parse_response("Android Console: hello\r\n").is_none());
+        // `OK` without a line terminator is not complete yet.
+        assert!(parse_response("data\r\nOK").is_none());
+    }
+
+    #[test]
+    fn parse_ok_returns_body() {
+        let r = parse_response("line one\r\nline two\r\nOK\r\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r, "line one\nline two");
+        assert_eq!(parse_response("OK\r\n").unwrap().unwrap(), "");
+    }
+
+    #[test]
+    fn parse_ko_is_console_error() {
+        match parse_response("KO: bad\r\n").unwrap() {
+            Err(EmuError::Console(m)) => assert_eq!(m, "bad"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        match parse_response("KO\r\n").unwrap() {
+            Err(EmuError::Console(_)) => {}
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ok_inside_a_line_is_not_a_terminator() {
+        assert!(parse_response("OKAY then\r\n").is_none());
+        assert!(parse_response("not OK\r\n").is_none());
+    }
+
+    #[test]
+    fn commands_render_and_reject_injection() {
+        assert_eq!(
+            ConsoleCommand::ScreenRecordStart(PathBuf::from("/tmp/x.webm"))
+                .render()
+                .unwrap(),
+            "screenrecord start /tmp/x.webm"
+        );
+        assert_eq!(
+            ConsoleCommand::ScreenRecordStop.render().unwrap(),
+            "screenrecord stop"
+        );
+        for bad in ["/tmp/x\nkill", "/tmp/x\rkill", "", "/tmp/\0x"] {
+            let r = ConsoleCommand::ScreenRecordStart(PathBuf::from(bad)).render();
+            assert!(matches!(r, Err(EmuError::InvalidArgument(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn token_path_is_in_home() {
+        assert_eq!(
+            console_token_path(Path::new("/home/u")),
+            PathBuf::from("/home/u/.emulator_console_auth_token")
+        );
+    }
+}

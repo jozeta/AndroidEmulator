@@ -1,0 +1,589 @@
+//! An in-process fake emulator gRPC server for tests: checks the bearer token,
+//! records the calls it receives and serves a few canned answers.
+
+use aemu_emulator::pb;
+use aemu_emulator::pb::emulator_controller_server::{EmulatorController, EmulatorControllerServer};
+use aemu_emulator::pb::snapshot_service_server::{SnapshotService, SnapshotServiceServer};
+use futures::{Stream, StreamExt};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+use tonic::{Request, Response, Status};
+
+pub type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+/// Smallest valid PNG header; the client only checks the signature.
+pub const FAKE_PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+
+#[derive(Clone, Default)]
+pub struct Fake {
+    pub log: Arc<Mutex<Vec<String>>>,
+    pub snapshots: Arc<Mutex<Vec<String>>>,
+}
+
+impl Fake {
+    fn record(&self, entry: String) {
+        if let Ok(mut l) = self.log.lock() {
+            l.push(entry);
+        }
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.log.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+}
+
+/// Starts the fake on `127.0.0.1:0`; returns its port and the shared state.
+pub async fn start(token: &str) -> (u16, Fake, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake emulator");
+    let port = listener.local_addr().expect("local addr").port();
+    let fake = Fake::default();
+    let expected = format!("Bearer {token}");
+    let check = move |req: Request<()>| -> Result<Request<()>, Status> {
+        match req.metadata().get("authorization") {
+            Some(v) if v.as_bytes() == expected.as_bytes() => Ok(req),
+            _ => Err(Status::unauthenticated("bad or missing token")),
+        }
+    };
+    let controller = EmulatorControllerServer::with_interceptor(fake.clone(), check.clone());
+    let snapshots = SnapshotServiceServer::with_interceptor(fake.clone(), check);
+    let task = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(controller)
+            .add_service(snapshots)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    (port, fake, task)
+}
+
+fn image(width: u32, height: u32, seq: u32, bytes: usize) -> pb::Image {
+    pb::Image {
+        format: Some(pb::ImageFormat {
+            width,
+            height,
+            ..Default::default()
+        }),
+        image: vec![seq as u8; bytes],
+        seq,
+        ..Default::default()
+    }
+}
+
+#[tonic::async_trait]
+impl EmulatorController for Fake {
+    type streamSensorStream = BoxStream<pb::SensorValue>;
+    type streamPhysicalModelStream = BoxStream<pb::PhysicalModelValue>;
+    type streamClipboardStream = BoxStream<pb::ClipData>;
+    type streamScreenshotStream = BoxStream<pb::Image>;
+    type streamAudioStream = BoxStream<pb::AudioPacket>;
+    type streamLogcatStream = BoxStream<pb::LogMessage>;
+    type streamNotificationStream = BoxStream<pb::Notification>;
+
+    async fn get_status(&self, _r: Request<()>) -> Result<Response<pb::EmulatorStatus>, Status> {
+        Ok(Response::new(pb::EmulatorStatus {
+            booted: true,
+            ..Default::default()
+        }))
+    }
+
+    async fn get_screenshot(
+        &self,
+        r: Request<pb::ImageFormat>,
+    ) -> Result<Response<pb::Image>, Status> {
+        self.record(format!("get_screenshot format={}", r.get_ref().format));
+        Ok(Response::new(pb::Image {
+            image: FAKE_PNG.to_vec(),
+            ..Default::default()
+        }))
+    }
+
+    async fn stream_screenshot(
+        &self,
+        r: Request<pb::ImageFormat>,
+    ) -> Result<Response<Self::streamScreenshotStream>, Status> {
+        let f = r.into_inner();
+        self.record(format!(
+            "stream_screenshot format={} {}x{}",
+            f.format, f.width, f.height
+        ));
+        let (w, h) = (f.width, f.height);
+        let n = (w * h * 3) as usize;
+        // One truncated frame (must be dropped), then three good ones.
+        let items = vec![
+            Ok(image(w, h, 0, n - 1)),
+            Ok(image(w, h, 1, n)),
+            Ok(image(w, h, 2, n)),
+            Ok(image(w, h, 3, n)),
+        ];
+        Ok(Response::new(futures::stream::iter(items).boxed()))
+    }
+
+    async fn send_touch(&self, r: Request<pb::TouchEvent>) -> Result<Response<()>, Status> {
+        let t = r.get_ref().touches.first().cloned().unwrap_or_default();
+        self.record(format!(
+            "send_touch {} {} pressure={}",
+            t.x, t.y, t.pressure
+        ));
+        Ok(Response::new(()))
+    }
+
+    async fn send_key(&self, r: Request<pb::KeyboardEvent>) -> Result<Response<()>, Status> {
+        let k = r.into_inner();
+        self.record(format!(
+            "send_key key={:?} text={:?} type={}",
+            k.key, k.text, k.event_type
+        ));
+        Ok(Response::new(()))
+    }
+
+    async fn set_physical_model(
+        &self,
+        r: Request<pb::PhysicalModelValue>,
+    ) -> Result<Response<()>, Status> {
+        let m = r.into_inner();
+        let data = m.value.map(|v| v.data).unwrap_or_default();
+        self.record(format!("set_physical_model target={} {:?}", m.target, data));
+        Ok(Response::new(()))
+    }
+
+    async fn set_vm_state(&self, r: Request<pb::VmRunState>) -> Result<Response<()>, Status> {
+        self.record(format!("set_vm_state {}", r.get_ref().state));
+        Ok(Response::new(()))
+    }
+
+    async fn stream_sensor(
+        &self,
+        _request: tonic::Request<pb::SensorValue>,
+    ) -> Result<tonic::Response<Self::streamSensorStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_sensor(
+        &self,
+        _request: tonic::Request<pb::SensorValue>,
+    ) -> Result<tonic::Response<pb::SensorValue>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_sensor(
+        &self,
+        _request: tonic::Request<pb::SensorValue>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_physical_model(
+        &self,
+        _request: tonic::Request<pb::PhysicalModelValue>,
+    ) -> Result<tonic::Response<pb::PhysicalModelValue>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn stream_physical_model(
+        &self,
+        _request: tonic::Request<pb::PhysicalModelValue>,
+    ) -> Result<tonic::Response<Self::streamPhysicalModelStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_clipboard(
+        &self,
+        _request: tonic::Request<pb::ClipData>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_clipboard(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<tonic::Response<pb::ClipData>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn stream_clipboard(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<tonic::Response<Self::streamClipboardStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_battery(
+        &self,
+        _request: tonic::Request<pb::BatteryState>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_battery(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<tonic::Response<pb::BatteryState>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_gps(
+        &self,
+        _request: tonic::Request<pb::GpsState>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_gps(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<tonic::Response<pb::GpsState>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn send_fingerprint(
+        &self,
+        _request: tonic::Request<pb::Fingerprint>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn send_mouse(
+        &self,
+        _request: tonic::Request<pb::MouseEvent>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn inject_wheel(
+        &self,
+        _request: tonic::Request<tonic::Streaming<pb::WheelEvent>>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn stream_input_event(
+        &self,
+        _request: tonic::Request<tonic::Streaming<pb::InputEvent>>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn send_phone(
+        &self,
+        _request: tonic::Request<pb::PhoneCall>,
+    ) -> Result<tonic::Response<pb::PhoneResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn send_sms(
+        &self,
+        _request: tonic::Request<pb::SmsMessage>,
+    ) -> Result<tonic::Response<pb::PhoneResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_phone_number(
+        &self,
+        _request: tonic::Request<pb::PhoneNumber>,
+    ) -> Result<tonic::Response<pb::PhoneResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn stream_audio(
+        &self,
+        _request: tonic::Request<pb::AudioFormat>,
+    ) -> Result<tonic::Response<Self::streamAudioStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn inject_audio(
+        &self,
+        _request: tonic::Request<tonic::Streaming<pb::AudioPacket>>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_logcat(
+        &self,
+        _request: tonic::Request<pb::LogMessage>,
+    ) -> Result<tonic::Response<pb::LogMessage>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn stream_logcat(
+        &self,
+        _request: tonic::Request<pb::LogMessage>,
+    ) -> Result<tonic::Response<Self::streamLogcatStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_vm_state(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<tonic::Response<pb::VmRunState>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_display_configurations(
+        &self,
+        _request: tonic::Request<pb::DisplayConfigurations>,
+    ) -> Result<tonic::Response<pb::DisplayConfigurations>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_display_configurations(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<tonic::Response<pb::DisplayConfigurations>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn stream_notification(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<tonic::Response<Self::streamNotificationStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn rotate_virtual_scene_camera(
+        &self,
+        _request: tonic::Request<pb::RotationRadian>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_virtual_scene_camera_velocity(
+        &self,
+        _request: tonic::Request<pb::Velocity>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_posture(
+        &self,
+        _request: tonic::Request<pb::Posture>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_brightness(
+        &self,
+        _request: tonic::Request<pb::BrightnessValue>,
+    ) -> Result<tonic::Response<pb::BrightnessValue>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_brightness(
+        &self,
+        _request: tonic::Request<pb::BrightnessValue>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_display_mode(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<tonic::Response<pb::DisplayMode>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_display_mode(
+        &self,
+        _request: tonic::Request<pb::DisplayMode>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn set_xr_options(
+        &self,
+        _request: tonic::Request<pb::XrOptions>,
+    ) -> Result<tonic::Response<()>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+
+    async fn get_xr_options(
+        &self,
+        _request: tonic::Request<()>,
+    ) -> Result<tonic::Response<pb::XrOptions>, tonic::Status> {
+        Err(tonic::Status::unimplemented(
+            "not part of the fake emulator",
+        ))
+    }
+}
+
+fn done(id: String, success: bool) -> Result<Response<pb::SnapshotPackage>, Status> {
+    Ok(Response::new(pb::SnapshotPackage {
+        snapshot_id: id,
+        success,
+        err: if success {
+            vec![]
+        } else {
+            b"no such snapshot".to_vec()
+        },
+        ..Default::default()
+    }))
+}
+
+#[tonic::async_trait]
+impl SnapshotService for Fake {
+    type PullSnapshotStream = BoxStream<pb::SnapshotPackage>;
+
+    async fn list_snapshots(
+        &self,
+        _r: Request<pb::SnapshotFilter>,
+    ) -> Result<Response<pb::SnapshotList>, Status> {
+        let names = self.snapshots.lock().map(|s| s.clone()).unwrap_or_default();
+        Ok(Response::new(pb::SnapshotList {
+            snapshots: names
+                .into_iter()
+                .map(|n| pb::SnapshotDetails {
+                    snapshot_id: n,
+                    ..Default::default()
+                })
+                .collect(),
+        }))
+    }
+
+    async fn save_snapshot(
+        &self,
+        r: Request<pb::SnapshotPackage>,
+    ) -> Result<Response<pb::SnapshotPackage>, Status> {
+        let id = r.into_inner().snapshot_id;
+        self.record(format!("save_snapshot {id}"));
+        if let Ok(mut s) = self.snapshots.lock() {
+            s.push(id.clone());
+        }
+        done(id, true)
+    }
+
+    async fn load_snapshot(
+        &self,
+        r: Request<pb::SnapshotPackage>,
+    ) -> Result<Response<pb::SnapshotPackage>, Status> {
+        let id = r.into_inner().snapshot_id;
+        self.record(format!("load_snapshot {id}"));
+        let known = self
+            .snapshots
+            .lock()
+            .map(|s| s.contains(&id))
+            .unwrap_or(false);
+        done(id, known)
+    }
+
+    async fn delete_snapshot(
+        &self,
+        r: Request<pb::SnapshotPackage>,
+    ) -> Result<Response<pb::SnapshotPackage>, Status> {
+        let id = r.into_inner().snapshot_id;
+        self.record(format!("delete_snapshot {id}"));
+        let mut known = false;
+        if let Ok(mut s) = self.snapshots.lock() {
+            known = s.contains(&id);
+            s.retain(|n| *n != id);
+        }
+        done(id, known)
+    }
+
+    async fn pull_snapshot(
+        &self,
+        _r: Request<pb::SnapshotPackage>,
+    ) -> Result<Response<Self::PullSnapshotStream>, Status> {
+        Err(Status::unimplemented("not part of the fake emulator"))
+    }
+
+    async fn push_snapshot(
+        &self,
+        _r: Request<tonic::Streaming<pb::SnapshotPackage>>,
+    ) -> Result<Response<pb::SnapshotPackage>, Status> {
+        Err(Status::unimplemented("not part of the fake emulator"))
+    }
+
+    async fn track_process(
+        &self,
+        _r: Request<pb::IceboxTarget>,
+    ) -> Result<Response<pb::IceboxTarget>, Status> {
+        Err(Status::unimplemented("not part of the fake emulator"))
+    }
+
+    async fn update_snapshot(
+        &self,
+        _r: Request<pb::SnapshotUpdateDescription>,
+    ) -> Result<Response<pb::SnapshotDetails>, Status> {
+        Err(Status::unimplemented("not part of the fake emulator"))
+    }
+
+    async fn get_screenshot(
+        &self,
+        _r: Request<pb::SnapshotId>,
+    ) -> Result<Response<pb::SnapshotScreenshotFile>, Status> {
+        Err(Status::unimplemented("not part of the fake emulator"))
+    }
+}

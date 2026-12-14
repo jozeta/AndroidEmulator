@@ -1,0 +1,363 @@
+//! gRPC client for the emulator controller (`127.0.0.1:<grpc_port>`).
+//!
+//! Connects to loopback only, authenticates with `authorization: Bearer
+//! <token>` and treats everything the emulator sends as untrusted: frames are
+//! size-checked before they are handed out.
+
+use crate::EmuError;
+use crate::input::{KeyPress, Orientation};
+use crate::pb;
+use crate::pb::emulator_controller_client::EmulatorControllerClient;
+use crate::pb::snapshot_service_client::SnapshotServiceClient;
+use crate::secret::Secret;
+use futures::{Stream, StreamExt};
+use std::future::Future;
+use std::time::Duration;
+use tonic::metadata::{Ascii, MetadataValue};
+use tonic::service::Interceptor;
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::{Channel, Endpoint};
+
+/// Largest accepted frame width or height.
+pub const MAX_DIMENSION: u32 = 8192;
+/// Largest accepted PNG screenshot.
+const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Saving or loading a snapshot can take a while.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// One screen frame, RGB888 (three bytes per pixel, row by row).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub seq: u32,
+    pub rgb: Vec<u8>,
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("seq", &self.seq)
+            .field("rgb_len", &self.rgb.len())
+            .finish()
+    }
+}
+
+impl Frame {
+    /// Builds a frame from untrusted parts: both sides must be 1..=8192 and
+    /// `rgb.len()` must equal `width * height * 3`.
+    pub fn validated(width: u32, height: u32, seq: u32, rgb: Vec<u8>) -> Result<Frame, EmuError> {
+        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err(EmuError::InvalidArgument(format!(
+                "frame size {width}x{height} is outside 1..={MAX_DIMENSION}"
+            )));
+        }
+        let expected = u64::from(width) * u64::from(height) * 3;
+        if rgb.len() as u64 != expected {
+            return Err(EmuError::InvalidArgument(format!(
+                "frame has {} bytes, expected {expected}",
+                rgb.len()
+            )));
+        }
+        Ok(Frame {
+            width,
+            height,
+            seq,
+            rgb,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct AuthInterceptor(MetadataValue<Ascii>);
+
+impl Interceptor for AuthInterceptor {
+    fn call(&mut self, mut req: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+        req.metadata_mut().insert("authorization", self.0.clone());
+        Ok(req)
+    }
+}
+
+type Service = InterceptedService<Channel, AuthInterceptor>;
+
+/// A connected emulator controller.
+#[derive(Clone)]
+pub struct EmulatorClient {
+    controller: EmulatorControllerClient<Service>,
+    snapshots: SnapshotServiceClient<Service>,
+}
+
+impl std::fmt::Debug for EmulatorClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmulatorClient").finish_non_exhaustive()
+    }
+}
+
+fn grpc_err(s: tonic::Status) -> EmuError {
+    EmuError::Grpc(format!("{:?}: {}", s.code(), s.message()))
+}
+
+async fn call<T>(
+    limit: Duration,
+    fut: impl Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, EmuError> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .map_err(|_| EmuError::Deadline)?
+        .map_err(grpc_err)
+}
+
+impl EmulatorClient {
+    /// Connects to `http://127.0.0.1:<grpc_port>` with the discovery-file token.
+    pub async fn connect(grpc_port: u16, token: &str) -> Result<Self, EmuError> {
+        let secret = Secret::new(token);
+        let mut value: MetadataValue<Ascii> =
+            format!("Bearer {}", secret.expose()).parse().map_err(|_| {
+                EmuError::InvalidArgument("the gRPC token is not a valid header".into())
+            })?;
+        value.set_sensitive(true);
+        let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{grpc_port}"))
+            .map_err(|e| EmuError::Connect(e.to_string()))?
+            .connect_timeout(CONNECT_TIMEOUT);
+        let channel = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect())
+            .await
+            .map_err(|_| EmuError::Deadline)?
+            .map_err(|e| EmuError::Connect(e.to_string()))?;
+        let interceptor = AuthInterceptor(value);
+        Ok(EmulatorClient {
+            controller: EmulatorControllerClient::with_interceptor(
+                channel.clone(),
+                interceptor.clone(),
+            ),
+            snapshots: SnapshotServiceClient::with_interceptor(channel, interceptor),
+        })
+    }
+
+    /// Streams screen frames as RGB888 at `width` x `height`. Frames whose
+    /// byte length does not match are skipped.
+    pub async fn stream_screen(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<impl Stream<Item = Result<Frame, EmuError>> + use<>, EmuError> {
+        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err(EmuError::InvalidArgument(format!(
+                "frame size must be 1..={MAX_DIMENSION} pixels"
+            )));
+        }
+        let format = pb::ImageFormat {
+            format: pb::image_format::ImgFormat::Rgb888 as i32,
+            width,
+            height,
+            ..Default::default()
+        };
+        let mut c = self.controller.clone();
+        let stream = call(CALL_TIMEOUT, c.stream_screenshot(format))
+            .await?
+            .into_inner();
+        Ok(stream.filter_map(|item| async move {
+            match item {
+                Err(s) => Some(Err(grpc_err(s))),
+                Ok(img) => {
+                    let (w, h) = img.format.as_ref().map_or((0, 0), |f| (f.width, f.height));
+                    match Frame::validated(w, h, img.seq, img.image) {
+                        Ok(f) => Some(Ok(f)),
+                        Err(e) => {
+                            tracing::warn!("dropped a screen frame: {e}");
+                            None
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
+    /// One screenshot as PNG bytes.
+    pub async fn screenshot_png(&self) -> Result<Vec<u8>, EmuError> {
+        let format = pb::ImageFormat {
+            format: pb::image_format::ImgFormat::Png as i32,
+            ..Default::default()
+        };
+        let mut c = self.controller.clone();
+        let img = call(CALL_TIMEOUT, c.get_screenshot(format))
+            .await?
+            .into_inner()
+            .image;
+        if img.len() > MAX_PNG_BYTES || !img.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(EmuError::Grpc("the screenshot is not a valid PNG".into()));
+        }
+        Ok(img)
+    }
+
+    /// Sends a touch (`pressed`) or release at device pixel `x`, `y`.
+    pub async fn send_touch(&self, x: i32, y: i32, pressed: bool) -> Result<(), EmuError> {
+        let touch = pb::Touch {
+            x,
+            y,
+            identifier: 0,
+            pressure: if pressed { 1024 } else { 0 },
+            ..Default::default()
+        };
+        let event = pb::TouchEvent {
+            touches: vec![touch],
+            display: 0,
+        };
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.send_touch(event)).await?;
+        Ok(())
+    }
+
+    /// Presses and releases a key.
+    pub async fn send_key(&self, key: KeyPress) -> Result<(), EmuError> {
+        let event = pb::KeyboardEvent {
+            event_type: pb::keyboard_event::KeyEventType::Keypress as i32,
+            key: key.key_name().to_string(),
+            ..Default::default()
+        };
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.send_key(event)).await?;
+        Ok(())
+    }
+
+    /// Types text into the focused field.
+    pub async fn send_text(&self, text: &str) -> Result<(), EmuError> {
+        let event = pb::KeyboardEvent {
+            event_type: pb::keyboard_event::KeyEventType::Keypress as i32,
+            text: text.to_string(),
+            ..Default::default()
+        };
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.send_key(event)).await?;
+        Ok(())
+    }
+
+    /// Rotates the virtual device (physical model ROTATION).
+    pub async fn rotate(&self, o: Orientation) -> Result<(), EmuError> {
+        let model = pb::PhysicalModelValue {
+            target: pb::physical_model_value::PhysicalType::Rotation as i32,
+            status: pb::physical_model_value::State::Ok as i32,
+            value: Some(pb::ParameterValue {
+                data: vec![0.0, 0.0, o.z_degrees()],
+            }),
+        };
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.set_physical_model(model)).await?;
+        Ok(())
+    }
+
+    /// Whether Android has finished booting.
+    pub async fn is_booted(&self) -> Result<bool, EmuError> {
+        let mut c = self.controller.clone();
+        Ok(call(CALL_TIMEOUT, c.get_status(()))
+            .await?
+            .into_inner()
+            .booted)
+    }
+
+    /// Asks the emulator to shut down cleanly.
+    pub async fn shutdown(&self) -> Result<(), EmuError> {
+        let state = pb::VmRunState {
+            state: pb::vm_run_state::RunState::Shutdown as i32,
+        };
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.set_vm_state(state)).await?;
+        Ok(())
+    }
+
+    /// Saves a quick-boot style snapshot under `name`.
+    pub async fn save_snapshot(&self, name: &str) -> Result<(), EmuError> {
+        let mut c = self.snapshots.clone();
+        let r = call(SNAPSHOT_TIMEOUT, c.save_snapshot(snapshot_package(name)?)).await?;
+        snapshot_result(r.into_inner())
+    }
+
+    /// Loads the snapshot `name`.
+    pub async fn load_snapshot(&self, name: &str) -> Result<(), EmuError> {
+        let mut c = self.snapshots.clone();
+        let r = call(SNAPSHOT_TIMEOUT, c.load_snapshot(snapshot_package(name)?)).await?;
+        snapshot_result(r.into_inner())
+    }
+
+    /// Deletes the snapshot `name`.
+    pub async fn delete_snapshot(&self, name: &str) -> Result<(), EmuError> {
+        let mut c = self.snapshots.clone();
+        let r = call(CALL_TIMEOUT, c.delete_snapshot(snapshot_package(name)?)).await?;
+        snapshot_result(r.into_inner())
+    }
+
+    /// Names of all snapshots of the running device.
+    pub async fn list_snapshots(&self) -> Result<Vec<String>, EmuError> {
+        let filter = pb::SnapshotFilter {
+            status_filter: pb::snapshot_filter::LoadStatus::All as i32,
+        };
+        let mut c = self.snapshots.clone();
+        let list = call(CALL_TIMEOUT, c.list_snapshots(filter))
+            .await?
+            .into_inner();
+        Ok(list.snapshots.into_iter().map(|s| s.snapshot_id).collect())
+    }
+}
+
+fn snapshot_package(name: &str) -> Result<pb::SnapshotPackage, EmuError> {
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(EmuError::InvalidArgument("invalid snapshot name".into()));
+    }
+    Ok(pb::SnapshotPackage {
+        snapshot_id: name.to_string(),
+        ..Default::default()
+    })
+}
+
+fn snapshot_result(p: pb::SnapshotPackage) -> Result<(), EmuError> {
+    if p.success {
+        return Ok(());
+    }
+    let msg: String = String::from_utf8_lossy(&p.err).chars().take(200).collect();
+    Err(EmuError::Grpc(format!("snapshot operation failed: {msg}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_validation_accepts_exact_length() {
+        let f = Frame::validated(2, 3, 7, vec![0; 18]).unwrap();
+        assert_eq!((f.width, f.height, f.seq, f.rgb.len()), (2, 3, 7, 18));
+    }
+
+    #[test]
+    fn frame_validation_rejects_bad_length() {
+        assert!(Frame::validated(2, 3, 0, vec![0; 17]).is_err());
+        assert!(Frame::validated(2, 3, 0, vec![0; 19]).is_err());
+        assert!(Frame::validated(2, 3, 0, vec![]).is_err());
+    }
+
+    #[test]
+    fn frame_validation_rejects_bad_dimensions() {
+        assert!(Frame::validated(0, 3, 0, vec![]).is_err());
+        assert!(Frame::validated(3, 0, 0, vec![]).is_err());
+        assert!(Frame::validated(8193, 1, 0, vec![0; 8193 * 3]).is_err());
+        assert!(Frame::validated(1, 8193, 0, vec![0; 8193 * 3]).is_err());
+        assert!(Frame::validated(u32::MAX, u32::MAX, 0, vec![0; 3]).is_err());
+        assert!(Frame::validated(8192, 1, 0, vec![0; 8192 * 3]).is_ok());
+    }
+
+    #[test]
+    fn frame_debug_hides_pixels() {
+        let f = Frame::validated(1, 1, 0, vec![1, 2, 3]).unwrap();
+        let s = format!("{f:?}");
+        assert!(s.contains("rgb_len") && !s.contains("[1, 2, 3]"));
+    }
+
+    #[test]
+    fn snapshot_names_are_checked() {
+        assert!(snapshot_package("clean").is_ok());
+        assert!(snapshot_package("").is_err());
+        assert!(snapshot_package("a\nb").is_err());
+    }
+}
