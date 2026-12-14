@@ -16,7 +16,8 @@ pub fn sys_img_url(tag: &str) -> String {
     format!("{REPO_BASE}sys-img/{tag}/sys-img2-3.xml")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Ordered by risk: `Stable < Beta < Dev < Canary`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Channel {
     Stable,
     Beta,
