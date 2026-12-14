@@ -1,0 +1,319 @@
+//! The device library: one card per device, with its actions.
+
+use crate::app::{Action, Dialog};
+use crate::first_run;
+use crate::model::{
+    Actions, action_availability, android_label, format_bytes, format_last_used, state_label,
+    valid_snapshot_name,
+};
+use crate::theme;
+use crate::widgets::{
+    action_button, card, menu_item, muted, primary_button, state_color, status_dot, truncate,
+};
+use aemu_core::{AccelStatus, Command, DeviceKind, DeviceSummary, FormFactor, RunState};
+use egui::{Button, Layout, RichText, ScrollArea, TextEdit, Ui};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The new-device wizard is a separate step; until it lands the button is
+/// shown but disabled.
+const WIZARD_READY: bool = false;
+const WIZARD_PENDING: &str = "The new-device wizard arrives in the next update";
+const EDIT_PENDING: &str = "Editing hardware settings arrives in the next update";
+const WINDOW_PENDING: &str = "The device window arrives in the next update";
+const NAME_LIMIT: usize = 60;
+
+pub struct LibraryView<'a> {
+    pub devices: &'a [DeviceSummary],
+    pub devices_loaded: bool,
+    pub accel: Option<&'a AccelStatus>,
+    pub now_unix: i64,
+    pub disk_shown: &'a BTreeSet<String>,
+    pub snapshot_names: &'a mut BTreeMap<String, String>,
+}
+
+pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
+    let LibraryView {
+        devices,
+        devices_loaded,
+        accel,
+        now_unix,
+        disk_shown,
+        snapshot_names,
+    } = v;
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.heading("Devices");
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !devices.is_empty() {
+                        new_device_button(ui, true);
+                    }
+                });
+            });
+            if let Some(
+                status @ (AccelStatus::NeedsSetup { .. } | AccelStatus::Unsupported { .. }),
+            ) = accel
+            {
+                first_run::acceleration(ui, Some(status));
+            }
+            if !devices_loaded {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| ui.spinner());
+            } else if devices.is_empty() {
+                empty_state(ui);
+            }
+            for d in devices {
+                ui.push_id(&d.id, |ui| {
+                    let names = snapshot_names.entry(d.id.clone()).or_default();
+                    row(ui, d, now_unix, disk_shown.contains(&d.id), names, actions);
+                });
+            }
+            ui.add_space(8.0);
+        });
+}
+
+fn new_device_button(ui: &mut Ui, primary: bool) {
+    let response = if primary {
+        primary_button(ui, WIZARD_READY, "New device")
+    } else {
+        ui.add_enabled(WIZARD_READY, Button::new("New device"))
+    };
+    if !WIZARD_READY {
+        response.on_disabled_hover_text(WIZARD_PENDING);
+    }
+}
+
+fn empty_state(ui: &mut Ui) {
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.heading("No devices yet");
+        muted(ui, "Create a virtual Android device to get started.");
+        ui.add_space(8.0);
+        new_device_button(ui, true);
+    });
+}
+
+fn kind_label(kind: DeviceKind) -> &'static str {
+    kind.label()
+}
+
+fn form_label(form: FormFactor) -> &'static str {
+    match form {
+        FormFactor::Phone => "Phone",
+        FormFactor::Tablet => "Tablet",
+    }
+}
+
+fn row(
+    ui: &mut Ui,
+    d: &DeviceSummary,
+    now_unix: i64,
+    disk_shown: bool,
+    snapshot_name: &mut String,
+    actions: &mut Vec<Action>,
+) {
+    let p = theme::palette_of(ui);
+    let a = action_availability(&d.state);
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(truncate(&d.display_name, NAME_LIMIT))
+                    .strong()
+                    .size(16.0),
+            );
+            muted(ui, format!("· {}", kind_label(d.kind)));
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(state_label(&d.state)).color(state_color(&p, &d.state)));
+                status_dot(ui, state_color(&p, &d.state));
+            });
+        });
+        muted(
+            ui,
+            format!(
+                "{} · {} · {} · {}×{}",
+                form_label(d.form_factor),
+                android_label(&d.android_version, &d.api_level),
+                truncate(&d.abi, 30),
+                d.resolution.0,
+                d.resolution.1
+            ),
+        );
+        let mut line = format!(
+            "Last used: {}",
+            format_last_used(d.last_used.as_deref(), now_unix)
+        );
+        if disk_shown {
+            line.push_str(&format!(" · Disk use: {}", format_bytes(d.disk_bytes)));
+        }
+        muted(ui, line);
+        if let RunState::Failed(msg) = &d.state {
+            ui.label(RichText::new(format!("Failed: {}", truncate(msg, 300))).color(p.bad_text));
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| buttons(ui, d, &a, disk_shown, snapshot_name, actions));
+    });
+}
+
+fn buttons(
+    ui: &mut Ui,
+    d: &DeviceSummary,
+    a: &Actions,
+    disk_shown: bool,
+    snapshot_name: &mut String,
+    actions: &mut Vec<Action>,
+) {
+    let id = &d.id;
+    let running = d.state == RunState::Running;
+    if running {
+        // Opening the device window is built in a later step.
+        let reason = a.start.err().unwrap_or(WINDOW_PENDING);
+        ui.add_enabled(false, Button::new("Open"))
+            .on_disabled_hover_text(reason);
+    } else if action_button(ui, "Start", a.start) {
+        actions.push(Action::Send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        }));
+    }
+    if action_button(ui, "Stop", a.stop) {
+        actions.push(Action::Send(Command::StopDevice(id.clone())));
+    }
+    if action_button(ui, "Restart", a.restart) {
+        actions.push(Action::Send(Command::RestartDevice(id.clone())));
+    }
+    ui.menu_button("Snapshots ▾", |ui| {
+        snapshots_menu(ui, d, a, snapshot_name, actions)
+    });
+    ui.menu_button("⋯", |ui| more_menu(ui, d, a, disk_shown, actions))
+        .response
+        .on_hover_text("More actions");
+}
+
+fn snapshots_menu(
+    ui: &mut Ui,
+    d: &DeviceSummary,
+    a: &Actions,
+    snapshot_name: &mut String,
+    actions: &mut Vec<Action>,
+) {
+    ui.set_min_width(280.0);
+    ui.horizontal(|ui| {
+        ui.add_enabled(
+            a.save_snapshot.is_ok(),
+            TextEdit::singleline(snapshot_name)
+                .hint_text("Snapshot name")
+                .desired_width(150.0),
+        );
+        let valid = valid_snapshot_name(snapshot_name);
+        let name_check = if valid {
+            Ok(())
+        } else {
+            Err("Use 1 to 40 letters, digits, - or _")
+        };
+        let allowed = a.save_snapshot.and(name_check);
+        if action_button(ui, "Save", allowed) {
+            actions.push(Action::Send(Command::SaveSnapshot {
+                id: d.id.clone(),
+                name: std::mem::take(snapshot_name),
+            }));
+            ui.close();
+        }
+    });
+    if let Err(reason) = a.save_snapshot {
+        muted(ui, reason);
+    }
+    ui.separator();
+    if d.snapshots.is_empty() {
+        muted(ui, "No snapshots yet");
+    }
+    for s in &d.snapshots {
+        ui.horizontal(|ui| {
+            ui.label(truncate(&s.name, NAME_LIMIT));
+            muted(ui, format_bytes(s.size));
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_delete = match d.state {
+                    RunState::Starting | RunState::Booting | RunState::Stopping => {
+                        Err("Wait until the device has settled")
+                    }
+                    _ => Ok(()),
+                };
+                if action_button(ui, "Delete", can_delete) {
+                    actions.push(Action::dialog(Dialog::Confirm {
+                        title: "Delete snapshot?".into(),
+                        message: format!(
+                            "The snapshot \"{}\" of {} will be deleted.",
+                            truncate(&s.name, NAME_LIMIT),
+                            truncate(&d.display_name, NAME_LIMIT)
+                        ),
+                        confirm: "Delete".into(),
+                        command: Box::new(Command::DeleteSnapshot {
+                            id: d.id.clone(),
+                            name: s.name.clone(),
+                        }),
+                    }));
+                    ui.close();
+                }
+                if action_button(ui, "Restore", a.restore_snapshot) {
+                    let command = if d.state == RunState::Running {
+                        Command::LoadSnapshot {
+                            id: d.id.clone(),
+                            name: s.name.clone(),
+                        }
+                    } else {
+                        Command::StartDevice {
+                            id: d.id.clone(),
+                            cold_boot: false,
+                            snapshot: Some(s.name.clone()),
+                        }
+                    };
+                    actions.push(Action::Send(command));
+                    ui.close();
+                }
+            });
+        });
+    }
+}
+
+fn more_menu(
+    ui: &mut Ui,
+    d: &DeviceSummary,
+    a: &Actions,
+    disk_shown: bool,
+    actions: &mut Vec<Action>,
+) {
+    ui.set_min_width(200.0);
+    if menu_item(ui, "Open device settings", a.open_settings) {
+        actions.push(Action::Send(Command::OpenAndroidSettings(d.id.clone())));
+    }
+    let edit = a.edit.and(Err(EDIT_PENDING));
+    menu_item(ui, "Edit…", edit);
+    if menu_item(ui, "Clone…", a.clone) {
+        actions.push(Action::dialog(Dialog::Clone {
+            id: d.id.clone(),
+            name: format!("{} copy", truncate(&d.display_name, NAME_LIMIT)),
+            disk_bytes: d.disk_bytes,
+        }));
+    }
+    if menu_item(ui, "Delete…", a.delete) {
+        actions.push(Action::dialog(Dialog::Confirm {
+            title: "Delete device?".into(),
+            message: format!(
+                "{} and all its data will be deleted. This can't be undone.",
+                truncate(&d.display_name, NAME_LIMIT)
+            ),
+            confirm: "Delete".into(),
+            command: Box::new(Command::DeleteDevice(d.id.clone())),
+        }));
+    }
+    let label = if disk_shown {
+        "Hide disk use"
+    } else {
+        "Show disk use"
+    };
+    if menu_item(ui, label, Ok(())) {
+        actions.push(Action::ToggleDiskUse(d.id.clone()));
+    }
+}

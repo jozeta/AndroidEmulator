@@ -1,0 +1,185 @@
+//! Small shared widgets. Text from the core and from devices is always shown
+//! as plain text (labels), never rendered as markup.
+
+use crate::model::Availability;
+use crate::theme::{self, Palette};
+use aemu_core::{RunState, UserError};
+use egui::{Button, Frame, Margin, RichText, Sense, Stroke, Ui, Vec2};
+
+/// A message banner at the top of the window.
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub kind: MessageKind,
+    pub title: String,
+    pub next_step: String,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageKind {
+    Error,
+    Info,
+}
+
+impl Message {
+    pub fn error(e: UserError) -> Message {
+        Message {
+            kind: MessageKind::Error,
+            title: e.title,
+            next_step: e.next_step,
+            details: e.details,
+        }
+    }
+
+    pub fn info(title: impl Into<String>) -> Message {
+        Message {
+            kind: MessageKind::Info,
+            title: title.into(),
+            next_step: String::new(),
+            details: String::new(),
+        }
+    }
+}
+
+/// Cuts text to `max` characters (adds an ellipsis), for untrusted strings.
+pub fn truncate(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text.to_string(),
+    }
+}
+
+pub fn muted(ui: &mut Ui, text: impl Into<String>) {
+    let color = theme::palette_of(ui).muted;
+    ui.label(RichText::new(text.into()).color(color));
+}
+
+/// A rounded panel on the surface colour.
+pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = theme::palette_of(ui);
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(theme::card_radius())
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// The one accent-coloured button of a screen.
+pub fn primary_button(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
+    let p = theme::palette_of(ui);
+    ui.add_enabled(
+        enabled,
+        Button::new(RichText::new(text).color(p.on_accent).strong()).fill(p.accent),
+    )
+}
+
+/// A button that explains why it is disabled.
+pub fn action_button(ui: &mut Ui, text: &str, availability: Availability) -> bool {
+    let response = ui.add_enabled(availability.is_ok(), Button::new(text));
+    match availability {
+        Ok(()) => response.clicked(),
+        Err(reason) => {
+            response.on_disabled_hover_text(reason);
+            false
+        }
+    }
+}
+
+/// A menu entry that explains why it is disabled; closes the menu on click.
+pub fn menu_item(ui: &mut Ui, text: &str, availability: Availability) -> bool {
+    let clicked = action_button_wide(ui, text, availability);
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+fn action_button_wide(ui: &mut Ui, text: &str, availability: Availability) -> bool {
+    let response = ui.add_enabled(
+        availability.is_ok(),
+        Button::new(text).min_size(Vec2::new(ui.available_width().max(180.0), 28.0)),
+    );
+    match availability {
+        Ok(()) => response.clicked(),
+        Err(reason) => {
+            response.on_disabled_hover_text(reason);
+            false
+        }
+    }
+}
+
+/// A small filled circle, next to a status text (colour is never the only cue).
+pub fn status_dot(ui: &mut Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.5, color);
+}
+
+pub fn state_color(p: &Palette, state: &RunState) -> egui::Color32 {
+    match state {
+        RunState::Running => p.ok,
+        RunState::Starting | RunState::Booting | RunState::Stopping => p.warn,
+        RunState::Failed(_) => p.bad,
+        RunState::Stopped => p.muted,
+    }
+}
+
+/// Shows one banner; returns true when the user dismisses it.
+pub fn banner(ui: &mut Ui, message: &Message) -> bool {
+    let p = theme::palette_of(ui);
+    let accent = match message.kind {
+        MessageKind::Error => p.bad,
+        MessageKind::Info => p.accent,
+    };
+    let mut dismissed = false;
+    Frame::new()
+        .fill(p.elevated)
+        .stroke(Stroke::new(1.0, accent))
+        .corner_radius(theme::card_radius())
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&message.title).strong());
+                    if !message.next_step.is_empty() {
+                        ui.label(&message.next_step);
+                    }
+                    if !message.details.is_empty() {
+                        ui.collapsing("Details", |ui| {
+                            ui.label(
+                                RichText::new(truncate(&message.details, 2000))
+                                    .monospace()
+                                    .small(),
+                            );
+                        });
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if ui
+                        .add(Button::new("Dismiss").min_size(Vec2::new(0.0, 28.0)))
+                        .clicked()
+                    {
+                        dismissed = true;
+                    }
+                });
+            });
+        });
+    dismissed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_counts_characters() {
+        assert_eq!(truncate("abc", 5), "abc");
+        assert_eq!(truncate("abcdef", 3), "abc…");
+        assert_eq!(truncate("åäöxyz", 3), "åäö…");
+    }
+}
