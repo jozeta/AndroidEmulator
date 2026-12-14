@@ -4,6 +4,8 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyPress {
     Back,
+    /// Android's Home button (`GoHome`). The keyboard's Home key is
+    /// `Named("Home")`.
     Home,
     AppSwitch,
     Power,
@@ -18,7 +20,7 @@ impl KeyPress {
     pub fn key_name(&self) -> &str {
         match self {
             KeyPress::Back => "GoBack",
-            KeyPress::Home => "Home",
+            KeyPress::Home => "GoHome",
             KeyPress::AppSwitch => "AppSwitch",
             KeyPress::Power => "Power",
             KeyPress::VolumeUp => "AudioVolumeUp",
@@ -167,6 +169,10 @@ mod tests {
     #[test]
     fn key_names_match_emulator() {
         assert_eq!(KeyPress::Back.key_name(), "GoBack");
+        // Android's Home button, not the keyboard's Home key (that is
+        // `Named("Home")`).
+        assert_eq!(KeyPress::Home.key_name(), "GoHome");
+        assert_eq!(KeyPress::Named("Home".into()).key_name(), "Home");
         assert_eq!(KeyPress::VolumeUp.key_name(), "AudioVolumeUp");
         assert_eq!(KeyPress::Named("Enter".into()).key_name(), "Enter");
     }

@@ -4,11 +4,14 @@
 pub mod accel;
 pub mod disk;
 pub mod host;
+pub mod instance;
 pub mod paths;
+pub mod process;
 
 pub use accel::{AccelStatus, WINDOWS_ACCEL_HELP, parse_accel_check};
 pub use disk::free_space;
 pub use host::{Host, HostArch, HostOs};
+pub use instance::{InstanceLock, acquire_instance_lock};
 pub use paths::{AppPaths, PlatformError};
 
 /// Application version, read from the repository `VERSION` file.
@@ -25,6 +28,9 @@ mod tests {
 
     #[test]
     fn app_version_matches_file() {
-        assert_eq!(app_version(), "0.1.0");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../VERSION");
+        let file = std::fs::read_to_string(path).unwrap();
+        assert_eq!(app_version(), file.trim());
+        assert!(!app_version().is_empty());
     }
 }

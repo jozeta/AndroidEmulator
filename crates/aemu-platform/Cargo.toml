@@ -9,6 +9,7 @@ publish.workspace = true
 directories = { workspace = true }
 fs4 = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

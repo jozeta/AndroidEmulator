@@ -35,6 +35,14 @@ pub fn fake_emulator(dir: &Path, body: &str) -> PathBuf {
 /// SIGTERM, and otherwise runs `after` (for example `sleep 600 & wait`).
 #[cfg(unix)]
 pub fn discovery_emulator(dir: &Path, run_dir: &Path, after: &str) -> PathBuf {
+    discovery_emulator_with(dir, run_dir, "", after)
+}
+
+/// [`discovery_emulator`] that runs `before` once the arguments are read
+/// (`$ID`, `$CONSOLE` and `$GRPC` are set), before the discovery file is
+/// written; for example to exit early on a given port.
+#[cfg(unix)]
+pub fn discovery_emulator_with(dir: &Path, run_dir: &Path, before: &str, after: &str) -> PathBuf {
     // umask: discovery files that others can write are not trusted.
     let body = r#"umask 077
 ID=""; CONSOLE=0; GRPC=0
@@ -46,6 +54,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+@BEFORE@
 F="@RUN@/pid_$$.ini"
 trap 'rm -f "$F"; exit 0' TERM
 echo $$ > "@RUN@/$ID.pid"
@@ -53,6 +62,7 @@ printf 'avd.id=%s\navd.dir=%s/%s.avd\nport.serial=%s\nport.adb=%s\ngrpc.port=%s\
 mv "$F.tmp" "$F"
 @AFTER@"#
         .replace("@RUN@", &run_dir.display().to_string())
+        .replace("@BEFORE@", before)
         .replace("@AFTER@", after);
     fake_emulator(dir, &body)
 }

@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aemu-platform = { path = "../aemu-platform" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 

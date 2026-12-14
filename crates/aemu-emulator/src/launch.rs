@@ -28,6 +28,10 @@ impl LaunchOptions {
             self.grpc_port.to_string().into(),
             "-grpc-use-token".into(),
             "-qt-hide-window".into(),
+            // No usage statistics and no crash reports to Google.
+            "-no-metrics".into(),
+            "-crash-report-mode".into(),
+            "never".into(),
         ];
         if self.cold_boot {
             a.push("-no-snapshot-load".into());
@@ -109,7 +113,10 @@ mod tests {
                 "-grpc",
                 "8556",
                 "-grpc-use-token",
-                "-qt-hide-window"
+                "-qt-hide-window",
+                "-no-metrics",
+                "-crash-report-mode",
+                "never"
             ]
         );
     }
@@ -125,7 +132,7 @@ mod tests {
         o.wipe_data = true;
         let a = strs(o.args());
         assert_eq!(
-            a[8..],
+            a[11..],
             [
                 "-no-snapshot-load",
                 "-snapshot",

@@ -3,5 +3,6 @@
 //! dev-dependency; nothing here ships in the app.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+pub mod fake_console;
 pub mod fake_grpc;
 pub mod scripts;

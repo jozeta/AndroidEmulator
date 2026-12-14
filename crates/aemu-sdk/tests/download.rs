@@ -241,3 +241,38 @@ async fn short_body_is_size_mismatch() {
     assert!(matches!(err, SdkError::SizeMismatch { .. }), "{err:?}");
     assert!(!dir.path().join("file.zip.part").exists());
 }
+
+#[tokio::test]
+async fn a_silent_server_hits_the_read_timeout() {
+    let body = data();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body.clone())
+                .set_delay(std::time::Duration::from_secs(5)),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("file.zip");
+    let client =
+        aemu_sdk::download::http_client_with_read_timeout(std::time::Duration::from_millis(300))
+            .unwrap();
+    let started = std::time::Instant::now();
+    let err = download_verified(
+        &client,
+        &archive(&server, &body),
+        &dest,
+        &noop,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, SdkError::Network(_)), "{err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "no read timeout: {:?}",
+        started.elapsed()
+    );
+}

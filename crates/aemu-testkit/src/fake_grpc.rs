@@ -21,6 +21,9 @@ pub struct Fake {
     pub snapshots: Arc<Mutex<Vec<String>>>,
     /// When set, stream frames one pixel wider than requested.
     pub oversize: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, screen streams stay open after their frames (like a still
+    /// screen on a real emulator); otherwise they end.
+    pub hold_streams: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Fake {
@@ -124,7 +127,14 @@ impl EmulatorController for Fake {
             Ok(image(w, h, 2, n)),
             Ok(image(w, h, 3, n)),
         ];
-        Ok(Response::new(futures::stream::iter(items).boxed()))
+        let frames = futures::stream::iter(items);
+        if self.hold_streams.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(Response::new(
+                frames.chain(futures::stream::pending()).boxed(),
+            ))
+        } else {
+            Ok(Response::new(frames.boxed()))
+        }
     }
 
     async fn send_touch(&self, r: Request<pb::TouchEvent>) -> Result<Response<()>, Status> {

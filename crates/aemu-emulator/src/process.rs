@@ -174,6 +174,7 @@ impl EmulatorProcess {
             .stdout(Stdio::from(out))
             .stderr(Stdio::from(err))
             .kill_on_drop(true);
+        aemu_platform::process::hide_console(&mut cmd);
         // Own process group so `kill` reaches the qemu children as well.
         #[cfg(unix)]
         cmd.process_group(0);

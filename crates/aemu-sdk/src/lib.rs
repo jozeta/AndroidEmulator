@@ -16,7 +16,9 @@ pub use error::SdkError;
 pub use install::{install_atomically, install_dir, unpack_zip};
 pub use inventory::{InstalledComponent, MARKER_FILE, scan_installed};
 pub use license::{LicenseStore, license_hash};
-pub use manager::{ComponentEvent, ComponentManager, FreeSpaceFn, Phase};
+pub use manager::{
+    ComponentEvent, ComponentManager, Fetched, Fetcher, FreeSpaceFn, InstallJob, Phase,
+};
 pub use repo::{
     Archive, Channel, License, REPO_BASE, RemotePackage, Repository, Revision, SysImgDetails,
     parse_repository, sys_img_url,

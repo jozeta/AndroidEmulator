@@ -27,6 +27,19 @@ async fn stream_skips_malformed_frames_and_sends_the_token() {
 }
 
 #[tokio::test]
+async fn client_debug_output_never_contains_the_token() {
+    let (port, _fake, _task) = start(TOKEN).await;
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    for s in [
+        format!("{c:?}"),
+        format!("{c:#?}"),
+        format!("{:?}", Some(&c)),
+    ] {
+        assert!(!s.contains(TOKEN), "{s}");
+    }
+}
+
+#[tokio::test]
 async fn wrong_token_is_rejected() {
     let (port, _fake, _task) = start(TOKEN).await;
     let c = EmulatorClient::connect(port, "nope").await.unwrap();

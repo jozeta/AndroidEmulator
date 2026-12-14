@@ -238,8 +238,7 @@ impl Adb {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        aemu_platform::process::hide_console(&mut cmd);
         cmd
     }
 

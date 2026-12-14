@@ -5,12 +5,17 @@ use futures::StreamExt;
 use reqwest::{StatusCode, header, redirect};
 use sha1::{Digest, Sha1};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 /// The only host a redirect may lead to.
 const ALLOWED_REDIRECT_HOST: &str = "dl.google.com";
 const MAX_REDIRECTS: usize = 5;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection that sends nothing for this long is given up (the download
+/// can be resumed later).
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadProgress {
@@ -32,9 +37,14 @@ fn redirect_allowed(url: &reqwest::Url, previous_hops: usize) -> bool {
 }
 
 /// HTTP client for SDK downloads: rustls, `AndroidEmulator/<version>` user agent, 30 s connect
-/// timeout, and redirects only to https://dl.google.com/android/repository/ (at most 5).
+/// timeout, 60 s read timeout (no data for that long fails the request), and redirects only to https://dl.google.com/android/repository/ (at most 5).
 /// Fails rather than falling back to a client without the redirect policy.
 pub fn http_client() -> Result<reqwest::Client, SdkError> {
+    http_client_with_read_timeout(READ_TIMEOUT)
+}
+
+/// [`http_client`] with another read timeout (tests use a short one).
+pub fn http_client_with_read_timeout(read_timeout: Duration) -> Result<reqwest::Client, SdkError> {
     let policy = redirect::Policy::custom(|attempt| {
         if redirect_allowed(attempt.url(), attempt.previous().len()) {
             attempt.follow()
@@ -44,7 +54,8 @@ pub fn http_client() -> Result<reqwest::Client, SdkError> {
     });
     reqwest::Client::builder()
         .user_agent(format!("AndroidEmulator/{}", aemu_platform::app_version()))
-        .connect_timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(read_timeout)
         .redirect(policy)
         .build()
         .map_err(net)

@@ -20,6 +20,11 @@ pub fn pick_ports(in_use: &[u16]) -> Option<(u16, u16)> {
     pick_ports_with(in_use, is_free)
 }
 
+/// Whether every port in `ports` can be bound on loopback right now.
+pub fn ports_free(ports: &[u16]) -> bool {
+    ports.iter().all(|p| is_free(*p))
+}
+
 /// [`pick_ports`] with the "is this port free" check injected.
 fn pick_ports_with(in_use: &[u16], free: impl Fn(u16) -> bool) -> Option<(u16, u16)> {
     (FIRST_CONSOLE..=LAST_CONSOLE).step_by(2).find_map(|c| {
@@ -62,6 +67,15 @@ mod tests {
             pick_ports_with(&[], |p| !busy.contains(&p)),
             Some((5556, 8556))
         );
+    }
+
+    #[test]
+    fn ports_free_sees_a_bound_port() {
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(!ports_free(&[port]));
+        drop(held);
+        assert!(ports_free(&[port]));
     }
 
     #[test]

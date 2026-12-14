@@ -252,6 +252,83 @@ mod tests {
         assert!(dirs[0].ends_with("Library/Caches/TemporaryItems/avd/running"));
     }
 
+    /// A run folder with one discovery file for this process naming
+    /// `<tmp>/avd/A.avd`; returns `(tmp, run folder, discovery file, avd home)`.
+    #[cfg(unix)]
+    fn one_entry() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("avd");
+        std::fs::create_dir_all(home.join("A.avd")).unwrap();
+        let run = tmp.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = run.join(format!("pid_{}.ini", std::process::id()));
+        std::fs::write(
+            &file,
+            format!("avd.id=A\navd.dir={}\n", home.join("A.avd").display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        (tmp, run, file, home)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_discovery_files_and_folders_are_not_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let (_tmp, run, file, home) = one_entry();
+        assert_eq!(scan_running(std::slice::from_ref(&run), &home).len(), 1);
+        for m in [0o666, 0o620, 0o602] {
+            mode(&file, m);
+            assert!(
+                scan_running(std::slice::from_ref(&run), &home).is_empty(),
+                "file mode {m:o} was trusted"
+            );
+        }
+        mode(&file, 0o600);
+        for m in [0o777, 0o770, 0o707] {
+            mode(&run, m);
+            assert!(
+                scan_running(std::slice::from_ref(&run), &home).is_empty(),
+                "folder mode {m:o} was trusted"
+            );
+        }
+        mode(&run, 0o700);
+        assert_eq!(scan_running(std::slice::from_ref(&run), &home).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_owned_metadata_is_not_trusted() {
+        use std::os::unix::fs::MetadataExt;
+        let (_tmp, _run, file, _home) = one_entry();
+        let meta = std::fs::metadata(&file).unwrap();
+        assert!(trusted(&meta));
+        // Files of another user can't be created without privileges, so the
+        // owner check itself is tested on a file owned by root.
+        let root_owned = std::fs::metadata("/").unwrap();
+        // SAFETY: geteuid has no preconditions.
+        if root_owned.uid() != unsafe { libc::geteuid() } {
+            assert!(!trusted(&root_owned));
+        }
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_token() {
+        let d = parse_discovery("grpc.token=TOPSECRET-123\ngrpc.port=1\n", 7);
+        for s in [
+            format!("{d:?}"),
+            format!("{d:#?}"),
+            format!("{:?}", Some(&d)),
+        ] {
+            assert!(!s.contains("TOPSECRET-123"), "{s}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn scan_running_filters_foreign_and_dead() {

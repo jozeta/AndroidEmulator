@@ -13,6 +13,7 @@ use aemu_platform::{AppPaths, Host};
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
@@ -43,18 +44,101 @@ pub enum ComponentEvent {
     },
 }
 
+type SharedFreeSpaceFn = Arc<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
+
 pub struct ComponentManager {
     paths: AppPaths,
     host: Host,
-    sources: Vec<Box<dyn ComponentSource>>,
+    sources: Arc<Vec<Box<dyn ComponentSource>>>,
     licenses: Vec<License>,
     packages: Vec<RemotePackage>,
     warnings: Vec<String>,
     /// Newest channel `install` may pick a revision from (default: stable only).
     channel_max: Channel,
-    free_space: FreeSpaceFn,
+    free_space: SharedFreeSpaceFn,
     /// Held for a whole install so two installs never race on the same target directory.
-    install_lock: Mutex<()>,
+    install_lock: Arc<Mutex<()>>,
+}
+
+/// Fetches the component list without borrowing the manager, so a caller can
+/// fetch without holding a lock on it; see [`ComponentManager::fetcher`].
+pub struct Fetcher {
+    sources: Arc<Vec<Box<dyn ComponentSource>>>,
+}
+
+/// A fetched component list, to [`apply`](ComponentManager::apply).
+pub struct Fetched {
+    licenses: Vec<License>,
+    packages: Vec<RemotePackage>,
+    warnings: Vec<String>,
+}
+
+impl Fetched {
+    /// Sources that failed while at least one other succeeded.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+}
+
+impl Fetcher {
+    /// Fetches every source. A failing source becomes a warning as long as at
+    /// least one other source succeeded; if all fail, the first error is returned.
+    pub async fn fetch(&self) -> Result<Fetched, SdkError> {
+        let client = http_client()?;
+        let mut licenses: Vec<License> = vec![];
+        let mut packages = vec![];
+        let mut warnings = vec![];
+        let mut first_err: Option<SdkError> = None;
+        let mut ok = 0usize;
+        for source in self.sources.iter() {
+            match source.fetch(&client).await {
+                Ok(repo) => {
+                    ok += 1;
+                    for l in repo.licenses {
+                        if !licenses.contains(&l) {
+                            licenses.push(l);
+                        }
+                    }
+                    packages.extend(repo.packages);
+                }
+                Err(e) => {
+                    warnings.push(format!("{}: {e}", source.name()));
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if ok == 0
+            && let Some(e) = first_err
+        {
+            return Err(e);
+        }
+        Ok(Fetched {
+            licenses,
+            packages,
+            warnings,
+        })
+    }
+}
+
+/// One package of an install plan.
+struct Step {
+    pkg: RemotePackage,
+    /// Minimum revision a dependency needs (`None`: any).
+    min: Option<Revision>,
+    /// The requested package itself: installed even if present.
+    requested: bool,
+}
+
+/// An install planned by [`ComponentManager::prepare_install`]. It owns
+/// everything it needs, so the manager need not stay borrowed (or locked)
+/// while it downloads.
+pub struct InstallJob {
+    path: String,
+    plan: Result<Vec<Step>, SdkError>,
+    paths: AppPaths,
+    host: Host,
+    free_space: SharedFreeSpaceFn,
+    lock: Arc<Mutex<()>>,
 }
 
 /// Disk needed for an archive: download plus unpacked copy plus the previous version.
@@ -79,19 +163,19 @@ impl ComponentManager {
         Self {
             paths,
             host,
-            sources,
+            sources: Arc::new(sources),
             licenses: vec![],
             packages: vec![],
             warnings: vec![],
             channel_max: Channel::Stable,
-            free_space: Box::new(aemu_platform::free_space),
-            install_lock: Mutex::new(()),
+            free_space: Arc::new(aemu_platform::free_space),
+            install_lock: Arc::new(Mutex::new(())),
         }
     }
 
     /// Replace the free-space probe (tests inject a small or fixed value).
     pub fn with_free_space_fn(mut self, f: FreeSpaceFn) -> Self {
-        self.free_space = f;
+        self.free_space = Arc::from(f);
         self
     }
 
@@ -110,38 +194,23 @@ impl ComponentManager {
     /// [`warnings`](Self::warnings) as long as at least one other source succeeded; if all
     /// fail, the first error is returned and the previous list is kept.
     pub async fn refresh(&mut self) -> Result<(), SdkError> {
-        let client = http_client()?;
-        let mut licenses: Vec<License> = vec![];
-        let mut packages = vec![];
-        let mut warnings = vec![];
-        let mut first_err: Option<SdkError> = None;
-        let mut ok = 0usize;
-        for source in &self.sources {
-            match source.fetch(&client).await {
-                Ok(repo) => {
-                    ok += 1;
-                    for l in repo.licenses {
-                        if !licenses.contains(&l) {
-                            licenses.push(l);
-                        }
-                    }
-                    packages.extend(repo.packages);
-                }
-                Err(e) => {
-                    warnings.push(format!("{}: {e}", source.name()));
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if ok == 0
-            && let Some(e) = first_err
-        {
-            return Err(e);
-        }
-        self.licenses = licenses;
-        self.packages = packages;
-        self.warnings = warnings;
+        let fetched = self.fetcher().fetch().await?;
+        self.apply(fetched);
         Ok(())
+    }
+
+    /// A fetcher for the component list that does not borrow the manager.
+    pub fn fetcher(&self) -> Fetcher {
+        Fetcher {
+            sources: self.sources.clone(),
+        }
+    }
+
+    /// Replaces the merged list with a fetched one.
+    pub fn apply(&mut self, fetched: Fetched) {
+        self.licenses = fetched.licenses;
+        self.packages = fetched.packages;
+        self.warnings = fetched.warnings;
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -219,6 +288,16 @@ impl ComponentManager {
 
     /// Install order for `path`: missing dependencies first (depth first), then `path`.
     fn plan(&self, path: &str) -> Result<Vec<&RemotePackage>, SdkError> {
+        Ok(self
+            .plan_steps(path)?
+            .into_iter()
+            .map(|(pkg, _, _)| pkg)
+            .collect())
+    }
+
+    /// [`plan`](Self::plan) with each package's minimum revision and whether
+    /// it is the requested one.
+    fn plan_steps(&self, path: &str) -> Result<PlanSteps<'_>, SdkError> {
         let installed = self.installed();
         let mut order = vec![];
         let mut seen = HashSet::new();
@@ -233,7 +312,7 @@ impl ComponentManager {
         force: bool,
         installed: &[InstalledComponent],
         seen: &mut HashSet<String>,
-        order: &mut Vec<&'a RemotePackage>,
+        order: &mut PlanSteps<'a>,
     ) -> Result<(), SdkError> {
         if !seen.insert(path.to_string()) {
             return Ok(());
@@ -255,7 +334,7 @@ impl ComponentManager {
         for (dep, dep_min) in &pkg.dependencies {
             self.plan_into(dep, *dep_min, false, installed, seen, order)?;
         }
-        order.push(pkg);
+        order.push((pkg, min, force));
         Ok(())
     }
 
@@ -285,35 +364,37 @@ impl ComponentManager {
         events: Sender<ComponentEvent>,
         cancel: CancellationToken,
     ) -> Result<InstalledComponent, SdkError> {
-        let _guard = self.install_lock.lock().await;
-        let plan = match self.check_plan(path) {
-            Ok(p) => p,
-            Err(e) => {
-                emit_failed(&events, path, &e).await;
-                return Err(e);
-            }
-        };
-        let mut last = None;
-        for pkg in plan {
-            match self.install_one(pkg, &events, &cancel).await {
-                Ok(c) => {
-                    let _ = events.send(ComponentEvent::Installed(c.clone())).await;
-                    last = Some(c);
-                }
-                Err(e) => {
-                    emit_failed(&events, &pkg.path, &e).await;
-                    return Err(e);
-                }
-            }
+        self.prepare_install(path).run(events, cancel).await
+    }
+
+    /// Plans installing `path` (checking licenses) and returns a job that
+    /// owns what it needs: run it after letting go of the manager.
+    pub fn prepare_install(&self, path: &str) -> InstallJob {
+        let plan = self.check_plan(path).map(|steps| {
+            steps
+                .into_iter()
+                .map(|(pkg, min, requested)| Step {
+                    pkg: pkg.clone(),
+                    min,
+                    requested,
+                })
+                .collect()
+        });
+        InstallJob {
+            path: path.to_string(),
+            plan,
+            paths: self.paths.clone(),
+            host: self.host,
+            free_space: self.free_space.clone(),
+            lock: self.install_lock.clone(),
         }
-        last.ok_or_else(|| SdkError::NotFound(path.to_string()))
     }
 
     /// The plan, after checking that every license it needs is known and accepted.
-    fn check_plan(&self, path: &str) -> Result<Vec<&RemotePackage>, SdkError> {
-        let plan = self.plan(path)?;
+    fn check_plan(&self, path: &str) -> Result<PlanSteps<'_>, SdkError> {
+        let plan = self.plan_steps(path)?;
         let store = LicenseStore::new(&self.paths.sdk);
-        for id in plan.iter().filter_map(|p| p.license_ref.as_deref()) {
+        for id in plan.iter().filter_map(|(p, _, _)| p.license_ref.as_deref()) {
             let accepted = self
                 .licenses
                 .iter()
@@ -324,6 +405,53 @@ impl ComponentManager {
             }
         }
         Ok(plan)
+    }
+}
+
+/// Packages in install order with their minimum revision and whether each is
+/// the requested one.
+type PlanSteps<'a> = Vec<(&'a RemotePackage, Option<Revision>, bool)>;
+
+impl InstallJob {
+    /// Installs the planned packages, one install at a time across the
+    /// manager. Dependencies another install has put in place meanwhile are
+    /// skipped. Every failure is also sent as `ComponentEvent::Failed`.
+    pub async fn run(
+        mut self,
+        events: Sender<ComponentEvent>,
+        cancel: CancellationToken,
+    ) -> Result<InstalledComponent, SdkError> {
+        let lock = self.lock.clone();
+        let _guard = lock.lock().await;
+        let plan = match std::mem::replace(&mut self.plan, Ok(vec![])) {
+            Ok(p) => p,
+            Err(e) => {
+                emit_failed(&events, &self.path, &e).await;
+                return Err(e);
+            }
+        };
+        let installed = scan_installed(&self.paths.sdk);
+        let mut last = None;
+        for step in &plan {
+            let present = !step.requested
+                && installed
+                    .iter()
+                    .any(|c| c.path == step.pkg.path && step.min.is_none_or(|m| c.revision >= m));
+            if present {
+                continue;
+            }
+            match self.install_one(&step.pkg, &events, &cancel).await {
+                Ok(c) => {
+                    let _ = events.send(ComponentEvent::Installed(c.clone())).await;
+                    last = Some(c);
+                }
+                Err(e) => {
+                    emit_failed(&events, &step.pkg.path, &e).await;
+                    return Err(e);
+                }
+            }
+        }
+        last.ok_or_else(|| SdkError::NotFound(self.path.clone()))
     }
 
     async fn install_one(

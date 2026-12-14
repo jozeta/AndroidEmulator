@@ -261,5 +261,15 @@ pub fn acceleration(
                 actions.push(Action::CheckAccel);
             }
         }
+        AccelState::Known(AccelStatus::Unknown { raw }) => {
+            ui.label(RichText::new("Unknown").color(p.warn_text));
+            ui.label("The emulator's answer couldn't be read. Devices may still start.");
+            if !raw.trim().is_empty() {
+                muted(ui, truncate(raw.trim(), 300));
+            }
+            if ui.button("Check again").clicked() {
+                actions.push(Action::CheckAccel);
+            }
+        }
     }
 }

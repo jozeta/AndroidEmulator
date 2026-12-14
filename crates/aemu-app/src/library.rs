@@ -51,7 +51,9 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
                 });
             });
             if let AccelState::Known(
-                AccelStatus::NeedsSetup { .. } | AccelStatus::Unsupported { .. },
+                AccelStatus::NeedsSetup { .. }
+                | AccelStatus::Unsupported { .. }
+                | AccelStatus::Unknown { .. },
             )
             | AccelState::Checking = accel
             {
