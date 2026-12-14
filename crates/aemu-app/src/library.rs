@@ -12,11 +12,10 @@ use crate::widgets::{
     action_button, card, menu_item, muted, primary_button, state_color, status_dot, truncate,
 };
 use aemu_core::{AccelStatus, Command, DeviceKind, DeviceSummary, FormFactor, RunState};
-use egui::{Button, Layout, RichText, ScrollArea, TextEdit, Ui};
+use egui::{Layout, RichText, ScrollArea, TextEdit, Ui};
 use std::collections::{BTreeMap, BTreeSet};
 
 const EDIT_UNREADABLE: &str = "This device's hardware settings can't be read";
-const WINDOW_PENDING: &str = "The device window arrives in the next update";
 const NAME_LIMIT: usize = 60;
 
 pub struct LibraryView<'a> {
@@ -165,10 +164,9 @@ fn buttons(
     let id = &d.id;
     let running = d.state == RunState::Running;
     if running {
-        // Opening the device window is built in a later step.
-        let reason = a.start.err().unwrap_or(WINDOW_PENDING);
-        ui.add_enabled(false, Button::new("Open"))
-            .on_disabled_hover_text(reason);
+        if action_button(ui, "Open", a.start) {
+            actions.push(Action::OpenDevice(id.clone()));
+        }
     } else if action_button(ui, "Start", a.start) {
         actions.push(Action::Send(Command::StartDevice {
             id: id.clone(),

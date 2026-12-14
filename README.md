@@ -76,7 +76,15 @@ Planned settings (documented with defaults as they are built):
 
 ## How to
 
-Coming with M1: create a device, start it, take snapshots, record the screen.
+More how-tos are coming with M1 (create a device, snapshots, recording).
+
+**Use a device window.** Start a device in the library; its window opens once Android is running
+(or click **Open** on a running device). Click and drag on the screen to touch, type to enter
+text; Backspace, Enter, Tab, Escape and the arrow keys are passed on. The toolbar on the right has,
+top to bottom: Power, Volume up/down, Rotate, Back, Home, Recents, Screenshot (saved to your
+Pictures folder), Record (shows a red REC while recording; click again to stop), Snapshots (save
+with a name, restore), Android settings and Library. Closing the window asks whether to **Stop**
+the device or **Keep running in background**; open it again from the library.
 
 ## Development
 

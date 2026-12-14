@@ -1,0 +1,1170 @@
+//! One window per open device: the screen, a narrow toolbar on the right
+//! and mouse/keyboard input.
+//!
+//! Each window is a deferred egui viewport. Its draw callback runs on its
+//! own schedule, so everything it needs lives in a [`WindowState`] behind a
+//! mutex; the app (root viewport) feeds it the device's summary and new
+//! frames, and drops the window once it is closed. Commands are collected
+//! while the lock is held and sent after it is released.
+
+use crate::model::{format_bytes, is_active, valid_snapshot_name};
+use crate::theme::{self, Palette};
+use crate::toolbar::{self, TOOLBAR, TOOLBAR_WIDTH, Tool, ToolAction};
+use crate::widgets::{muted, primary_button, state_color, truncate};
+use aemu_core::{Command, DeviceSummary, Frame, KeyPress, RunState, map_view_to_device};
+use egui::{
+    Button, CentralPanel, Color32, Context, Id, Modal, Panel, Pos2, Rect, RectAlign, RichText,
+    Role, ScrollArea, Sense, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportBuilder,
+    ViewportCommand, ViewportId, WidgetInfo, vec2,
+};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// Seconds the window size must stay the same before the stream is
+/// re-requested at the new size.
+pub const RESIZE_SETTLE: f64 = 0.3;
+/// Seconds without a frame (while running) before "Waiting for the screen…".
+pub const STALL_AFTER: f64 = 3.0;
+/// Share of the monitor height the screen gets when a window opens.
+const SCREEN_SHARE: f32 = 0.75;
+/// Share of the monitor width a window may take.
+const MAX_WIDTH_SHARE: f32 = 0.9;
+/// Screen height when the monitor size is unknown.
+const FALLBACK_SCREEN_HEIGHT: f32 = 900.0;
+/// The toolbar's buttons need this much height.
+const MIN_HEIGHT: f32 = 480.0;
+const MIN_SCREEN_WIDTH: f32 = 160.0;
+const BUTTON_SIZE: f32 = 36.0;
+const NAME_LIMIT: usize = 60;
+const NAME_RULE: &str = "Use 1 to 40 letters, digits, - or _";
+const WAIT: &str = "Wait until the device has started";
+
+/// The `KeyPress` for a key that doesn't type text (letters and digits
+/// arrive as text instead).
+pub fn key_for_egui(key: egui::Key) -> Option<KeyPress> {
+    use egui::Key as K;
+    let name = match key {
+        K::Backspace => "Backspace",
+        K::Enter => "Enter",
+        K::Tab => "Tab",
+        K::Escape => "Escape",
+        K::Delete => "Delete",
+        K::ArrowUp => "ArrowUp",
+        K::ArrowDown => "ArrowDown",
+        K::ArrowLeft => "ArrowLeft",
+        K::ArrowRight => "ArrowRight",
+        K::Home => "Home",
+        K::End => "End",
+        K::PageUp => "PageUp",
+        K::PageDown => "PageDown",
+        _ => return None,
+    };
+    Some(KeyPress::Named(name.into()))
+}
+
+/// The display size in the orientation the frames show: the device's
+/// resolution, swapped when the frame is landscape and the device portrait
+/// (or the other way round).
+pub fn oriented_size(resolution: (u32, u32), frame: Option<(u32, u32)>) -> (u32, u32) {
+    match frame {
+        Some((w, h)) if w != h && (w > h) != (resolution.0 > resolution.1) => {
+            (resolution.1, resolution.0)
+        }
+        _ => resolution,
+    }
+}
+
+/// The largest rectangle with `content`'s aspect ratio, centred in `area`
+/// (letterboxed).
+pub fn fit_rect(area: Rect, content: (u32, u32)) -> Rect {
+    let (cw, ch) = (content.0.max(1) as f32, content.1.max(1) as f32);
+    let scale = (area.width() / cw).min(area.height() / ch).max(0.0);
+    Rect::from_center_size(area.center(), vec2(cw * scale, ch * scale))
+}
+
+/// Window inner size for a display of `display` pixels (in its current
+/// orientation): the screen at 75% of the monitor height, not wider than 90%
+/// of the monitor, plus the toolbar.
+pub fn window_size_for(display: (u32, u32), monitor: Option<Vec2>) -> Vec2 {
+    let aspect = display.0.max(1) as f32 / display.1.max(1) as f32;
+    let (mut h, max_w) = match monitor {
+        Some(m) if m.x > 0.0 && m.y > 0.0 => (m.y * SCREEN_SHARE, m.x * MAX_WIDTH_SHARE),
+        _ => (FALLBACK_SCREEN_HEIGHT, f32::INFINITY),
+    };
+    let mut w = h * aspect;
+    if w + TOOLBAR_WIDTH > max_w {
+        w = (max_w - TOOLBAR_WIDTH).max(MIN_SCREEN_WIDTH);
+        h = w / aspect;
+    }
+    vec2(
+        w.max(MIN_SCREEN_WIDTH).round() + TOOLBAR_WIDTH,
+        h.max(MIN_HEIGHT).round(),
+    )
+}
+
+/// Frame size to stream for an on-screen area of `px` physical pixels:
+/// never larger than the display. `None` while the area is empty.
+pub fn stream_size(px: Vec2, display: (u32, u32)) -> Option<(u32, u32)> {
+    if !(px.x.is_finite() && px.y.is_finite()) || px.x < 1.0 || px.y < 1.0 {
+        return None;
+    }
+    let w = (px.x.round() as u32).clamp(1, display.0.max(1));
+    let h = (px.y.round() as u32).clamp(1, display.1.max(1));
+    Some((w, h))
+}
+
+/// When to (re)open the screen stream: the first size at once, a new size
+/// only after it has stayed the same for [`RESIZE_SETTLE`] seconds.
+#[derive(Debug, Default)]
+pub struct StreamSizer {
+    requested: Option<(u32, u32)>,
+    candidate: Option<((u32, u32), f64)>,
+}
+
+impl StreamSizer {
+    /// The wanted size at time `now`; returns the size to open the stream
+    /// at, if it must be (re)opened now.
+    pub fn update(&mut self, wanted: (u32, u32), now: f64) -> Option<(u32, u32)> {
+        if self.requested.is_none() || self.requested == Some(wanted) {
+            self.candidate = None;
+            let open = self.requested.is_none();
+            self.requested = Some(wanted);
+            return open.then_some(wanted);
+        }
+        match self.candidate {
+            Some((size, since)) if size == wanted => {
+                if now - since >= RESIZE_SETTLE {
+                    self.candidate = None;
+                    self.requested = Some(wanted);
+                    Some(wanted)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                self.candidate = Some((wanted, now));
+                None
+            }
+        }
+    }
+
+    /// A new size is waiting to settle.
+    pub fn settling(&self) -> bool {
+        self.candidate.is_some()
+    }
+
+    /// The stream is gone (the device stopped).
+    pub fn reset(&mut self) {
+        *self = StreamSizer::default();
+    }
+}
+
+/// A touch to send, in device pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Touch {
+    pub x: i32,
+    pub y: i32,
+    pub pressed: bool,
+}
+
+impl Touch {
+    fn command(self, id: &str) -> Command {
+        Command::Touch {
+            id: id.to_string(),
+            x: self.x,
+            y: self.y,
+            pressed: self.pressed,
+        }
+    }
+}
+
+/// Turns press, drag and release into touches without repeats.
+#[derive(Debug, Default)]
+pub struct TouchTracker {
+    down: Option<(i32, i32)>,
+}
+
+impl TouchTracker {
+    pub fn press(&mut self, at: (i32, i32)) -> Touch {
+        self.down = Some(at);
+        Touch {
+            x: at.0,
+            y: at.1,
+            pressed: true,
+        }
+    }
+
+    /// The pointer moved while pressed; only a new point is sent.
+    pub fn drag(&mut self, at: (i32, i32)) -> Option<Touch> {
+        match self.down {
+            Some(prev) if prev != at => Some(self.press(at)),
+            _ => None,
+        }
+    }
+
+    /// Releases at the last point, if a touch is down.
+    pub fn release(&mut self) -> Option<Touch> {
+        self.down.take().map(|(x, y)| Touch {
+            x,
+            y,
+            pressed: false,
+        })
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down.is_some()
+    }
+}
+
+/// The buttons of "Stop this device?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseChoice {
+    Stop,
+    KeepRunning,
+    Cancel,
+}
+
+/// What a choice does: the command to send, and whether the window closes.
+pub fn close_outcome(choice: CloseChoice, id: &str) -> (Option<Command>, bool) {
+    match choice {
+        CloseChoice::Stop => (Some(Command::StopDevice(id.to_string())), true),
+        CloseChoice::KeepRunning => (None, true),
+        CloseChoice::Cancel => (None, false),
+    }
+}
+
+/// Closing the window asks first only while the device is starting or
+/// running; a stopped, failed or stopping device's window just closes.
+pub fn close_needs_confirmation(state: &RunState) -> bool {
+    is_active(state) && *state != RunState::Stopping
+}
+
+/// The centred status shown instead of the screen.
+pub fn status_text(state: &RunState) -> Option<&'static str> {
+    match state {
+        RunState::Starting => Some("Starting…"),
+        RunState::Booting => Some("Booting Android…"),
+        RunState::Stopping => Some("Stopping…"),
+        RunState::Stopped => Some("This device is stopped"),
+        RunState::Failed(_) => Some("The device stopped with an error"),
+        RunState::Running => None,
+    }
+}
+
+/// No frame for [`STALL_AFTER`] seconds since the last one (or since the
+/// stream was opened).
+pub fn stalled(last_frame_at: Option<f64>, stream_since: Option<f64>, now: f64) -> bool {
+    last_frame_at
+        .or(stream_since)
+        .is_some_and(|t| now - t >= STALL_AFTER)
+}
+
+/// Devices started from the library whose window opens once they run.
+#[derive(Debug, Default)]
+pub struct PendingOpens {
+    /// Device id, and whether it has been seen starting.
+    ids: std::collections::BTreeMap<String, bool>,
+}
+
+impl PendingOpens {
+    pub fn insert(&mut self, id: String) {
+        self.ids.insert(id, false);
+    }
+
+    /// The devices that are running now (their windows should open). A
+    /// device that stopped or failed after starting, or was deleted, is
+    /// forgotten.
+    pub fn take_ready(&mut self, devices: &[DeviceSummary]) -> Vec<String> {
+        let mut ready = vec![];
+        self.ids.retain(|id, seen_active| {
+            let Some(d) = devices.iter().find(|d| d.id == *id) else {
+                return false;
+            };
+            match d.state {
+                RunState::Running => {
+                    ready.push(id.clone());
+                    false
+                }
+                // Until the start shows up, the list may still say stopped.
+                RunState::Stopped | RunState::Failed(_) => !*seen_active,
+                _ => {
+                    *seen_active = true;
+                    true
+                }
+            }
+        });
+        ready
+    }
+}
+
+/// What one device window shows and remembers between passes.
+pub struct WindowState {
+    device: DeviceSummary,
+    /// Technical details of the error that made the device fail.
+    failure_details: Option<String>,
+    /// A frame read from the core, not uploaded yet.
+    new_frame: Option<Arc<Frame>>,
+    texture: Option<TextureHandle>,
+    frame_size: Option<(u32, u32)>,
+    last_frame_at: Option<f64>,
+    stream_since: Option<f64>,
+    sizer: StreamSizer,
+    touch: TouchTracker,
+    asking_close: bool,
+    snapshot_name: String,
+    /// The frames are landscape (to resize the window when they turn).
+    landscape: Option<bool>,
+    monitor: Option<Vec2>,
+    /// The window should go away; the app drops it on its next pass.
+    closed: bool,
+}
+
+/// The app's handle to one device window.
+pub struct DeviceWindow {
+    id: String,
+    viewport: ViewportId,
+    initial_size: Vec2,
+    state: Arc<Mutex<WindowState>>,
+}
+
+fn lock(state: &Mutex<WindowState>) -> MutexGuard<'_, WindowState> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl DeviceWindow {
+    pub fn new(device: DeviceSummary, monitor: Option<Vec2>) -> DeviceWindow {
+        let id = device.id.clone();
+        let initial_size = window_size_for(device.resolution, monitor);
+        DeviceWindow {
+            viewport: ViewportId::from_hash_of(&id),
+            id,
+            initial_size,
+            state: Arc::new(Mutex::new(WindowState {
+                device,
+                failure_details: None,
+                new_frame: None,
+                texture: None,
+                frame_size: None,
+                last_frame_at: None,
+                stream_since: None,
+                sizer: StreamSizer::default(),
+                touch: TouchTracker::default(),
+                asking_close: false,
+                snapshot_name: String::new(),
+                landscape: None,
+                monitor,
+                closed: false,
+            })),
+        }
+    }
+
+    pub fn viewport(&self) -> ViewportId {
+        self.viewport
+    }
+
+    /// Hands over a frame read from the core's frame store.
+    pub fn push_frame(&self, frame: Arc<Frame>) {
+        lock(&self.state).new_frame = Some(frame);
+    }
+
+    /// The device's latest summary and failure details; true if the window
+    /// must redraw.
+    pub fn update_device(&self, device: &DeviceSummary, failure: Option<&String>) -> bool {
+        let mut st = lock(&self.state);
+        let failure = failure.cloned();
+        if st.device == *device && st.failure_details == failure {
+            return false;
+        }
+        st.device = device.clone();
+        st.failure_details = failure;
+        true
+    }
+
+    pub fn is_closed(&self) -> bool {
+        lock(&self.state).closed
+    }
+
+    /// Shows the window; call every pass of the root viewport while open.
+    pub fn show(&self, ctx: &Context, commands: Sender<Command>) {
+        let name = truncate(&lock(&self.state).device.display_name, NAME_LIMIT);
+        let builder = ViewportBuilder::default()
+            .with_title(format!("{name} — AndroidEmulator"))
+            .with_inner_size(self.initial_size)
+            .with_min_inner_size([TOOLBAR_WIDTH + MIN_SCREEN_WIDTH, MIN_HEIGHT]);
+        let state = self.state.clone();
+        let id = self.id.clone();
+        ctx.show_viewport_deferred(self.viewport, builder, move |ui, _class| {
+            let mut out = vec![];
+            {
+                let mut st = lock(&state);
+                draw(ui, &id, &mut st, &mut out);
+            }
+            for command in out {
+                // A gone core is reported by the main window.
+                let _ = commands.send(command);
+            }
+        });
+    }
+}
+
+fn close_window(ctx: &Context, st: &mut WindowState) {
+    st.closed = true;
+    ctx.request_repaint_of(ViewportId::ROOT);
+}
+
+fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
+    let p = theme::palette_of(ui);
+    if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
+        st.monitor = Some(m);
+    }
+    if ctx.input(|i| i.viewport().close_requested()) {
+        if close_needs_confirmation(&st.device.state) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            st.asking_close = true;
+        } else {
+            close_window(&ctx, st);
+        }
+    }
+    // Decided before any widget runs: Enter in the snapshot name field must
+    // not also reach the device when the field loses focus this pass.
+    let keys_to_device =
+        !ctx.text_edit_focused() && !egui::Popup::is_any_open(&ctx) && !st.asking_close;
+    upload_frame(&ctx, st, now);
+
+    let running = st.device.state == RunState::Running;
+    if !running {
+        st.sizer.reset();
+        st.stream_since = None;
+        st.last_frame_at = None;
+        // After a restart, don't show the previous run's last frame.
+        st.frame_size = None;
+        st.touch.release();
+    }
+
+    Panel::right("toolbar")
+        .exact_size(TOOLBAR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(p.sidebar))
+        .show(ui, |ui| toolbar_ui(ui, id, st, out));
+    let fill = if running { Color32::BLACK } else { p.bg };
+    CentralPanel::default()
+        .frame(egui::Frame::new().fill(fill))
+        .show(ui, |ui| {
+            if running {
+                screen_ui(ui, id, st, now, keys_to_device, out);
+            } else {
+                status_ui(ui, id, st, &p, out);
+            }
+        });
+    if st.asking_close {
+        close_dialog(&ctx, id, st, out);
+    }
+}
+
+/// Uploads a new frame into the window's texture and follows rotation.
+fn upload_frame(ctx: &Context, st: &mut WindowState, now: f64) {
+    let Some(frame) = st.new_frame.take() else {
+        return;
+    };
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    if w == 0 || h == 0 || frame.rgb.len() != w * h * 3 {
+        return;
+    }
+    let image = egui::ColorImage::from_rgb([w, h], &frame.rgb);
+    match &mut st.texture {
+        Some(t) => t.set(image, TextureOptions::LINEAR),
+        None => {
+            st.texture = Some(ctx.load_texture(
+                format!("screen-{}", st.device.id),
+                image,
+                TextureOptions::LINEAR,
+            ))
+        }
+    }
+    st.frame_size = Some((frame.width, frame.height));
+    st.last_frame_at = Some(now);
+    if frame.width != frame.height {
+        let landscape = frame.width > frame.height;
+        if st.landscape == Some(!landscape) {
+            // The device turned: turn the window with it.
+            let display = oriented_size(st.device.resolution, st.frame_size);
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size_for(
+                display, st.monitor,
+            )));
+        }
+        st.landscape = Some(landscape);
+    }
+}
+
+fn toolbar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    let p = theme::palette_of(ui);
+    let running = st.device.state == RunState::Running;
+    ui.add_space(6.0);
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let mut group = TOOLBAR.first().map_or(0, |b| b.group);
+        for b in TOOLBAR {
+            if b.group != group {
+                ui.add_space(10.0);
+                group = b.group;
+            }
+            let enabled = running || !toolbar::needs_running(b.tool);
+            let recording = b.tool == Tool::Record && st.device.recording;
+            let tooltip = if recording {
+                toolbar::STOP_RECORDING
+            } else {
+                b.tooltip
+            };
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(BUTTON_SIZE), Sense::click());
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
+            if enabled && (response.hovered() || response.has_focus()) {
+                let fill = ui.style().interact(&response).bg_fill;
+                ui.painter().rect_filled(rect, 8.0, fill);
+            }
+            let color = if enabled { p.text } else { p.muted };
+            toolbar::paint_icon(ui.painter(), rect.shrink(8.0), b.tool, color, recording);
+            let response = if enabled {
+                response.on_hover_text(tooltip)
+            } else {
+                response.on_hover_text(format!("{tooltip} · {WAIT}"))
+            };
+            if !enabled {
+                continue;
+            }
+            if response.clicked() {
+                match toolbar::action_for(b.tool, id, st.device.recording) {
+                    ToolAction::Send(command) => out.push(command),
+                    ToolAction::ShowLibrary => {
+                        ui.ctx()
+                            .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+                    }
+                    // The popup below opens on the click.
+                    ToolAction::ToggleSnapshots => {}
+                }
+            }
+            if b.tool == Tool::Snapshot {
+                egui::Popup::menu(&response)
+                    .align(RectAlign::LEFT_START)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| snapshot_popup(ui, id, st, out));
+            }
+        }
+    });
+}
+
+fn snapshot_popup(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    ui.set_min_width(280.0);
+    ui.label(RichText::new("Snapshots").strong());
+    let valid = valid_snapshot_name(&st.snapshot_name);
+    ui.horizontal(|ui| {
+        let edit = ui.add(
+            TextEdit::singleline(&mut st.snapshot_name)
+                .hint_text("Snapshot name")
+                .char_limit(40)
+                .desired_width(170.0),
+        );
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let save = ui
+            .add_enabled(valid, Button::new("Save"))
+            .on_disabled_hover_text(NAME_RULE);
+        if valid && (save.clicked() || enter) {
+            out.push(Command::SaveSnapshot {
+                id: id.to_string(),
+                name: std::mem::take(&mut st.snapshot_name),
+            });
+            ui.close();
+        }
+    });
+    if !valid && !st.snapshot_name.is_empty() {
+        muted(ui, NAME_RULE);
+    }
+    ui.separator();
+    if st.device.snapshots.is_empty() {
+        muted(ui, "No snapshots yet");
+    }
+    ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+        for s in &st.device.snapshots {
+            ui.horizontal(|ui| {
+                ui.label(truncate(&s.name, 40));
+                muted(ui, format_bytes(s.size));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Restore").clicked() {
+                        out.push(Command::LoadSnapshot {
+                            id: id.to_string(),
+                            name: s.name.clone(),
+                        });
+                        ui.close();
+                    }
+                });
+            });
+        }
+    });
+}
+
+fn screen_ui(
+    ui: &mut Ui,
+    id: &str,
+    st: &mut WindowState,
+    now: f64,
+    keys_to_device: bool,
+    out: &mut Vec<Command>,
+) {
+    let ctx = ui.ctx().clone();
+    let area = ui.max_rect();
+    let response = ui.allocate_rect(area, Sense::click_and_drag());
+    let display = oriented_size(st.device.resolution, st.frame_size);
+
+    // Stream at the on-screen pixel size, re-requested once a resize settles.
+    if let Some(wanted) = stream_size(area.size() * ctx.pixels_per_point(), display)
+        && let Some((width, height)) = st.sizer.update(wanted, now)
+    {
+        out.push(Command::OpenStream {
+            id: id.to_string(),
+            width,
+            height,
+        });
+        st.stream_since.get_or_insert(now);
+    }
+    if st.sizer.settling() {
+        ctx.request_repaint_after(Duration::from_secs_f64(RESIZE_SETTLE));
+    }
+
+    if let (Some(texture), Some(size)) = (&st.texture, st.frame_size) {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ui.painter()
+            .image(texture.id(), fit_rect(area, size), uv, Color32::WHITE);
+    }
+
+    pointer_input(&ctx, &response, area, display, id, st, out);
+    if keys_to_device {
+        keyboard_input(&ctx, id, out);
+    }
+
+    if stalled(st.last_frame_at, st.stream_since, now) {
+        waiting_overlay(ui, area);
+    } else if let Some(t) = st.last_frame_at.or(st.stream_since) {
+        // Wake up to show the overlay if no frame comes.
+        let left = (t + STALL_AFTER - now).max(0.05);
+        ctx.request_repaint_after(Duration::from_secs_f64(left));
+    }
+}
+
+fn pointer_input(
+    ctx: &Context,
+    response: &egui::Response,
+    area: Rect,
+    display: (u32, u32),
+    id: &str,
+    st: &mut WindowState,
+    out: &mut Vec<Command>,
+) {
+    let (pressed, down, pos) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let to_device =
+        |pos: Pos2| map_view_to_device((pos - area.min).into(), area.size().into(), display);
+    if pressed && response.hovered() && !st.asking_close {
+        if let Some(at) = pos.and_then(to_device) {
+            out.push(st.touch.press(at).command(id));
+        }
+    } else if down && st.touch.is_down() {
+        // Keep dragging along the edge when the pointer leaves the screen.
+        let screen = fit_rect(area, display).shrink(0.5);
+        if let Some(at) = pos.map(|p| screen.clamp(p)).and_then(to_device)
+            && let Some(t) = st.touch.drag(at)
+        {
+            out.push(t.command(id));
+        }
+    }
+    if !down && let Some(t) = st.touch.release() {
+        out.push(t.command(id));
+    }
+}
+
+fn keyboard_input(ctx: &Context, id: &str, out: &mut Vec<Command>) {
+    let events = ctx.input(|i| i.events.clone());
+    for event in events {
+        match event {
+            egui::Event::Text(text) | egui::Event::Paste(text) if !text.is_empty() => {
+                out.push(Command::Text {
+                    id: id.to_string(),
+                    text,
+                });
+            }
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.command && !modifiers.ctrl => {
+                if let Some(key) = key_for_egui(key) {
+                    out.push(Command::Key {
+                        id: id.to_string(),
+                        key,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn waiting_overlay(ui: &mut Ui, area: Rect) {
+    let p = theme::palette_of(ui);
+    let galley = ui.painter().layout_no_wrap(
+        "Waiting for the screen…".into(),
+        egui::FontId::proportional(13.0),
+        p.text,
+    );
+    let pill = Rect::from_center_size(
+        Pos2::new(area.center().x, area.top() + 28.0),
+        galley.size() + vec2(24.0, 12.0),
+    );
+    ui.painter()
+        .rect_filled(pill, pill.height() / 2.0, p.elevated.gamma_multiply(0.92));
+    ui.painter()
+        .galley(pill.center() - galley.size() / 2.0, galley, p.text);
+}
+
+fn status_ui(ui: &mut Ui, id: &str, st: &mut WindowState, p: &Palette, out: &mut Vec<Command>) {
+    let ctx = ui.ctx().clone();
+    let state = st.device.state.clone();
+    ui.add_space((ui.available_height() * 0.35).max(24.0));
+    ui.vertical_centered(|ui| {
+        ui.set_max_width((ui.available_width() - 32.0).max(120.0));
+        let text = status_text(&state).unwrap_or_default();
+        match &state {
+            RunState::Starting | RunState::Booting | RunState::Stopping => {
+                ui.spinner();
+                ui.add_space(8.0);
+                ui.label(RichText::new(text).color(state_color(p, &state)).size(15.0));
+            }
+            RunState::Stopped => {
+                ui.label(RichText::new(text).size(15.0));
+                ui.add_space(8.0);
+                if primary_button(ui, true, "Start").clicked() {
+                    out.push(Command::StartDevice {
+                        id: id.to_string(),
+                        cold_boot: false,
+                        snapshot: None,
+                    });
+                }
+                if ui.button("Close").clicked() {
+                    close_window(&ctx, st);
+                }
+            }
+            RunState::Failed(reason) => {
+                ui.label(RichText::new(text).color(p.bad_text).size(15.0));
+                ui.label(truncate(reason, 300));
+                if let Some(details) = st.failure_details.as_deref().filter(|d| !d.is_empty()) {
+                    egui::CollapsingHeader::new("Show details")
+                        .id_salt("failure-details")
+                        .show(ui, |ui| {
+                            ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(truncate(details, 4000)).monospace().small(),
+                                );
+                            });
+                        });
+                }
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    close_window(&ctx, st);
+                }
+            }
+            RunState::Running => {}
+        }
+    });
+}
+
+fn close_dialog(ctx: &Context, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    let mut choice = None;
+    let modal = Modal::new(Id::unique(("stop-device", id))).show(ctx, |ui| {
+        ui.set_max_width(360.0);
+        ui.heading("Stop this device?");
+        muted(
+            ui,
+            "It can keep running in the background; open it again from the library.",
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if primary_button(ui, true, "Stop").clicked() {
+                choice = Some(CloseChoice::Stop);
+            }
+            if ui.button("Keep running in background").clicked() {
+                choice = Some(CloseChoice::KeepRunning);
+            }
+            if ui.button("Cancel").clicked() {
+                choice = Some(CloseChoice::Cancel);
+            }
+        });
+    });
+    if choice.is_none() && modal.should_close() {
+        choice = Some(CloseChoice::Cancel);
+    }
+    let Some(choice) = choice else {
+        return;
+    };
+    st.asking_close = false;
+    let (command, close) = close_outcome(choice, id);
+    out.extend(command);
+    if close {
+        close_window(ctx, st);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aemu_core::{DeviceKind, FormFactor};
+
+    #[test]
+    fn key_mapping_basics() {
+        let named = |s: &str| Some(KeyPress::Named(s.into()));
+        assert_eq!(key_for_egui(egui::Key::Backspace), named("Backspace"));
+        assert_eq!(key_for_egui(egui::Key::Enter), named("Enter"));
+        assert_eq!(key_for_egui(egui::Key::ArrowUp), named("ArrowUp"));
+        assert_eq!(key_for_egui(egui::Key::ArrowLeft), named("ArrowLeft"));
+        // Letters arrive as text, not as keys.
+        assert_eq!(key_for_egui(egui::Key::A), None);
+        assert_eq!(key_for_egui(egui::Key::Space), None);
+    }
+
+    #[test]
+    fn frames_turn_the_display_size() {
+        assert_eq!(oriented_size((1080, 2400), None), (1080, 2400));
+        assert_eq!(oriented_size((1080, 2400), Some((540, 1200))), (1080, 2400));
+        assert_eq!(oriented_size((1080, 2400), Some((1200, 540))), (2400, 1080));
+        // A tablet that is landscape by default, shown in portrait.
+        assert_eq!(oriented_size((2560, 1600), Some((800, 1280))), (1600, 2560));
+        assert_eq!(oriented_size((1080, 2400), Some((500, 500))), (1080, 2400));
+    }
+
+    #[test]
+    fn touches_map_to_device_pixels_in_both_orientations() {
+        // Portrait: a 500x1000 view shows a 1080x2400 device scaled down
+        // (the frame itself may be smaller still; touches use device pixels).
+        let area = Rect::from_min_size(Pos2::new(0.0, 0.0), vec2(500.0, 1000.0));
+        let display = oriented_size((1080, 2400), Some((450, 1000)));
+        let centre = area.center() - area.min;
+        assert_eq!(
+            map_view_to_device(centre.into(), area.size().into(), display),
+            Some((540, 1200))
+        );
+        // Rotated: the frame is landscape, the same view is letterboxed
+        // top and bottom and the far right edge is x = 2399.
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 1000.0));
+        let display = oriented_size((1080, 2400), Some((1000, 450)));
+        assert_eq!(display, (2400, 1080));
+        let screen = fit_rect(wide, display);
+        assert!((screen.height() - 450.0).abs() < 0.01);
+        let (x, y) =
+            map_view_to_device((999.9, 500.0), wide.size().into(), display).expect("inside");
+        assert_eq!((x, y), (2399, 540));
+        assert_eq!(
+            map_view_to_device((500.0, 100.0), wide.size().into(), display),
+            None,
+            "the bar above the screen is not the device"
+        );
+    }
+
+    #[test]
+    fn fit_rect_letterboxes() {
+        let area = Rect::from_min_size(Pos2::new(10.0, 0.0), vec2(500.0, 1000.0));
+        let r = fit_rect(area, (1080, 2400));
+        assert!((r.width() - 450.0).abs() < 0.01 && (r.height() - 1000.0).abs() < 0.01);
+        assert!((r.left() - 35.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn window_size_fits_the_monitor() {
+        // Portrait phone: 75% of a 1000-point-high monitor, plus the toolbar.
+        let s = window_size_for((1080, 2400), Some(vec2(1600.0, 1000.0)));
+        assert_eq!(s, vec2((750.0f32 * 0.45).round() + TOOLBAR_WIDTH, 750.0));
+        // Landscape would be 1687 wide: capped at 90% of the width.
+        let s = window_size_for((2400, 1080), Some(vec2(1600.0, 1000.0)));
+        assert_eq!(s.x, 1440.0);
+        assert_eq!(
+            s.y,
+            MIN_HEIGHT.max(((1440.0 - TOOLBAR_WIDTH) / 2400.0 * 1080.0).round())
+        );
+        // Unknown monitor: 900 points high.
+        assert_eq!(window_size_for((1080, 2400), None).y, 900.0);
+    }
+
+    #[test]
+    fn stream_size_is_capped_at_the_display() {
+        assert_eq!(
+            stream_size(vec2(800.0, 1600.0), (1080, 2400)),
+            Some((800, 1600))
+        );
+        assert_eq!(
+            stream_size(vec2(1600.0, 3000.0), (1080, 2400)),
+            Some((1080, 2400))
+        );
+        assert_eq!(stream_size(vec2(0.0, 100.0), (1080, 2400)), None);
+        assert_eq!(stream_size(vec2(f32::NAN, 100.0), (1080, 2400)), None);
+    }
+
+    #[test]
+    fn stream_is_re_requested_only_after_the_size_settles() {
+        let mut s = StreamSizer::default();
+        assert_eq!(s.update((400, 800), 0.0), Some((400, 800)), "first at once");
+        assert_eq!(s.update((400, 800), 0.1), None);
+        // Resizing: sizes keep changing, nothing is sent.
+        assert_eq!(s.update((410, 820), 0.2), None);
+        assert_eq!(s.update((420, 840), 0.3), None);
+        assert!(s.settling());
+        assert_eq!(s.update((420, 840), 0.55), None, "only 0.25 s stable");
+        assert_eq!(s.update((420, 840), 0.61), Some((420, 840)));
+        assert!(!s.settling());
+        // Back to the requested size before it settles: nothing to do.
+        assert_eq!(s.update((500, 900), 1.0), None);
+        assert_eq!(s.update((420, 840), 1.1), None);
+        assert_eq!(s.update((420, 840), 2.0), None);
+        // After the device stopped, the next stream opens at once.
+        s.reset();
+        assert_eq!(s.update((420, 840), 3.0), Some((420, 840)));
+    }
+
+    #[test]
+    fn touch_tracker_sends_press_drag_release_without_repeats() {
+        let mut t = TouchTracker::default();
+        assert_eq!(t.release(), None, "no release without a press");
+        assert_eq!(t.drag((1, 1)), None, "no drag without a press");
+        assert_eq!(
+            t.press((10, 20)),
+            Touch {
+                x: 10,
+                y: 20,
+                pressed: true
+            }
+        );
+        assert_eq!(t.drag((10, 20)), None, "same point");
+        assert_eq!(
+            t.drag((12, 25)),
+            Some(Touch {
+                x: 12,
+                y: 25,
+                pressed: true
+            })
+        );
+        assert_eq!(
+            t.release(),
+            Some(Touch {
+                x: 12,
+                y: 25,
+                pressed: false
+            })
+        );
+        assert!(!t.is_down());
+    }
+
+    #[test]
+    fn close_dialog_choices() {
+        let (cmd, close) = close_outcome(CloseChoice::Stop, "d");
+        assert!(matches!(cmd, Some(Command::StopDevice(id)) if id == "d"));
+        assert!(close);
+        assert!(matches!(
+            close_outcome(CloseChoice::KeepRunning, "d"),
+            (None, true)
+        ));
+        assert!(matches!(
+            close_outcome(CloseChoice::Cancel, "d"),
+            (None, false)
+        ));
+        assert!(close_needs_confirmation(&RunState::Running));
+        assert!(close_needs_confirmation(&RunState::Booting));
+        assert!(!close_needs_confirmation(&RunState::Stopped));
+        assert!(!close_needs_confirmation(&RunState::Stopping));
+        assert!(!close_needs_confirmation(&RunState::Failed("x".into())));
+    }
+
+    #[test]
+    fn status_and_stall() {
+        assert_eq!(status_text(&RunState::Starting), Some("Starting…"));
+        assert_eq!(status_text(&RunState::Booting), Some("Booting Android…"));
+        assert_eq!(status_text(&RunState::Running), None);
+        assert!(
+            !stalled(None, None, 100.0),
+            "no stream, nothing to wait for"
+        );
+        assert!(!stalled(None, Some(10.0), 12.0));
+        assert!(stalled(None, Some(10.0), 13.0), "no first frame in 3 s");
+        assert!(!stalled(Some(20.0), Some(10.0), 22.9));
+        assert!(stalled(Some(20.0), Some(10.0), 23.0));
+    }
+
+    fn device(id: &str, state: RunState) -> DeviceSummary {
+        DeviceSummary {
+            id: id.into(),
+            display_name: id.into(),
+            kind: DeviceKind::Research,
+            form_factor: FormFactor::Phone,
+            android_version: "16".into(),
+            api_level: "36".into(),
+            abi: "arm64-v8a".into(),
+            resolution: (1080, 2400),
+            state,
+            last_used: None,
+            disk_bytes: 0,
+            snapshots: vec![],
+            recording: false,
+            ram_mb: None,
+            cores: None,
+            storage_gb: None,
+        }
+    }
+
+    #[test]
+    fn started_devices_open_when_running() {
+        let mut p = PendingOpens::default();
+        p.insert("a".into());
+        p.insert("b".into());
+        // The list may not show the start yet.
+        assert!(
+            p.take_ready(&[
+                device("a", RunState::Stopped),
+                device("b", RunState::Stopped)
+            ])
+            .is_empty()
+        );
+        assert!(
+            p.take_ready(&[
+                device("a", RunState::Booting),
+                device("b", RunState::Starting)
+            ])
+            .is_empty()
+        );
+        // a runs; b failed while starting and is forgotten.
+        assert_eq!(
+            p.take_ready(&[
+                device("a", RunState::Running),
+                device("b", RunState::Failed("x".into()))
+            ]),
+            vec!["a".to_string()]
+        );
+        assert!(
+            p.take_ready(&[
+                device("a", RunState::Running),
+                device("b", RunState::Running)
+            ])
+            .is_empty()
+        );
+        // A deleted device is forgotten too.
+        p.insert("c".into());
+        assert!(p.take_ready(&[]).is_empty());
+        assert!(p.take_ready(&[device("c", RunState::Running)]).is_empty());
+    }
+
+    /// Runs one pass of the window's drawing code headless.
+    fn pass(ctx: &Context, w: &DeviceWindow, events: Vec<egui::Event>) -> Vec<Command> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(444.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = vec![];
+        let mut output = ctx.run_ui(input, |ui| draw(ui, &w.id, &mut lock(&w.state), &mut out));
+        // No renderer here to apply the font and screen textures.
+        output.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn a_running_window_streams_and_turns_clicks_and_typing_into_input() {
+        let ctx = Context::default();
+        let w = DeviceWindow::new(device("d", RunState::Booting), None);
+        assert!(pass(&ctx, &w, vec![]).is_empty(), "no stream while booting");
+        w.update_device(&device("d", RunState::Running), None);
+        let out = pass(&ctx, &w, vec![]);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::OpenStream {
+                    width: 400,
+                    height: 800,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        let frame = Frame::validated(360, 800, 1, vec![0; 360 * 800 * 3]).expect("frame");
+        w.push_frame(Arc::new(frame));
+        let centre = Pos2::new(200.0, 400.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: centre,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(centre)]);
+        let out = pass(&ctx, &w, vec![button(true)]);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Touch {
+                    x: 540,
+                    y: 1200,
+                    pressed: true,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        let out = pass(&ctx, &w, vec![button(false)]);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Touch {
+                    x: 540,
+                    y: 1200,
+                    pressed: false,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        let out = pass(
+            &ctx,
+            &w,
+            vec![
+                egui::Event::Text("hi".into()),
+                egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            matches!(out.as_slice(), [Command::Text { text, .. }, Command::Key { key: KeyPress::Named(k), .. }] if text == "hi" && k == "Backspace"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn stopped_and_failed_windows_draw_their_status() {
+        let ctx = Context::default();
+        let w = DeviceWindow::new(device("d", RunState::Failed("Couldn't start".into())), None);
+        let details = "exit code Some(1)".to_string();
+        assert!(w.update_device(
+            &device("d", RunState::Failed("Couldn't start".into())),
+            Some(&details)
+        ));
+        assert!(pass(&ctx, &w, vec![]).is_empty());
+        w.update_device(&device("d", RunState::Stopped), None);
+        assert!(pass(&ctx, &w, vec![]).is_empty());
+        assert!(!w.is_closed());
+    }
+}

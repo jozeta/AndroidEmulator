@@ -4,7 +4,8 @@
 use crate::first_run::Progress;
 use crate::widgets::Message;
 use aemu_core::{
-    AccelStatus, ComponentEvent, ComponentsView, DeviceSummary, Event, Settings, UserError,
+    AccelStatus, ComponentEvent, ComponentsView, DeviceSummary, Event, RunState, Settings,
+    UserError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -130,6 +131,12 @@ pub struct ViewState {
     /// Devices with a frame waiting in the core's frame store (the device
     /// window reads them).
     pub pending_frames: BTreeSet<String>,
+    /// Technical details of the error that made a device fail, by device
+    /// id, while it is failed (the device window shows them).
+    pub failure_details: BTreeMap<String, String>,
+    /// Details of the newest error: the core reports a device's failure
+    /// just before the device list that shows it failed.
+    last_error_details: Option<String>,
     pub quit: Quit,
     /// The license on screen and when it first appeared.
     license_shown: Option<(String, f64)>,
@@ -152,6 +159,8 @@ impl ViewState {
             device_answers: vec![],
             messages: vec![],
             pending_frames: BTreeSet::new(),
+            failure_details: BTreeMap::new(),
+            last_error_details: None,
             quit: Quit::new(),
             license_shown: None,
         }
@@ -238,6 +247,7 @@ impl ViewState {
                 }
             }
             Event::Devices(devices) => {
+                self.note_failures(&devices);
                 self.devices = devices;
                 self.devices_loaded = true;
             }
@@ -249,6 +259,7 @@ impl ViewState {
             }
             Event::Clipboard(text) => return vec![Effect::Clipboard(text)],
             Event::Error(e) => {
+                self.last_error_details = Some(e.details.clone());
                 if self.accel == AccelState::Checking {
                     self.accel = AccelState::Unknown;
                 }
@@ -261,6 +272,22 @@ impl ViewState {
             }
         }
         vec![]
+    }
+
+    /// Remembers why devices that just failed did, and forgets devices that
+    /// are no longer failed.
+    fn note_failures(&mut self, devices: &[DeviceSummary]) {
+        let failed = |d: &DeviceSummary| matches!(d.state, RunState::Failed(_));
+        for d in devices.iter().filter(|d| failed(d)) {
+            let was_failed = self.devices.iter().any(|old| old.id == d.id && failed(old));
+            if !was_failed
+                && let Some(details) = self.last_error_details.as_ref().filter(|s| !s.is_empty())
+            {
+                self.failure_details.insert(d.id.clone(), details.clone());
+            }
+        }
+        self.failure_details
+            .retain(|id, _| devices.iter().any(|d| d.id == *id && failed(d)));
     }
 
     fn on_component_event(&mut self, ev: ComponentEvent) {
@@ -560,5 +587,34 @@ mod tests {
         s.apply(Event::DeviceCreated(Ok("id".into())));
         assert_eq!(s.device_answers, [false, true]);
         assert_eq!(s.messages.len(), 2, "one banner per failure, no more");
+    }
+
+    #[test]
+    fn a_failed_device_keeps_the_details_of_its_error() {
+        let mut s = ViewState::new();
+        let with_state = |state: RunState| {
+            let mut d = sample_device();
+            d.state = state;
+            d
+        };
+        s.apply(Event::Devices(vec![with_state(RunState::Starting)]));
+        s.apply(Event::Error(UserError {
+            title: "Couldn't start".into(),
+            next_step: String::new(),
+            details: "exit code Some(1)\nstderr tail".into(),
+        }));
+        s.apply(Event::Devices(vec![with_state(RunState::Failed(
+            "x".into(),
+        ))]));
+        assert_eq!(s.failure_details["d"], "exit code Some(1)\nstderr tail");
+        // A later, unrelated error doesn't replace them.
+        s.apply(Event::Error(err("other")));
+        s.apply(Event::Devices(vec![with_state(RunState::Failed(
+            "x".into(),
+        ))]));
+        assert_eq!(s.failure_details["d"], "exit code Some(1)\nstderr tail");
+        // Started again: forgotten.
+        s.apply(Event::Devices(vec![with_state(RunState::Starting)]));
+        assert!(s.failure_details.is_empty());
     }
 }

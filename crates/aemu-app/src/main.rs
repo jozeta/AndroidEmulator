@@ -5,11 +5,13 @@
 
 mod app;
 mod components_view;
+mod device_window;
 mod dialogs;
 mod first_run;
 mod library;
 mod model;
 mod theme;
+mod toolbar;
 mod view_state;
 mod widgets;
 mod wizard;

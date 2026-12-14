@@ -2,6 +2,7 @@
 //! [`ViewState`], routes between first run and the library, and quits.
 
 use crate::components_view::ComponentsDialogView;
+use crate::device_window::{DeviceWindow, PendingOpens};
 use crate::dialogs::{self, SettingsDraft};
 use crate::first_run::{self, FirstRunView};
 use crate::library::{self, LibraryView};
@@ -30,6 +31,8 @@ pub enum Action {
     CancelInstalls,
     CheckAccel,
     OpenWizard,
+    /// Open (or bring forward) a running device's window.
+    OpenDevice(String),
     ToggleDiskUse(String),
     SaveSettings(Settings),
     /// Close the app (the user declined the license).
@@ -75,6 +78,10 @@ pub struct App {
     snapshot_names: BTreeMap<String, String>,
     dialog: Option<Dialog>,
     wizard: Option<WizardState>,
+    /// Open device windows by device id.
+    windows: BTreeMap<String, DeviceWindow>,
+    /// Devices started from the library; their windows open once they run.
+    open_when_running: PendingOpens,
 }
 
 impl App {
@@ -89,6 +96,8 @@ impl App {
             snapshot_names: BTreeMap::new(),
             dialog: None,
             wizard: None,
+            windows: BTreeMap::new(),
+            open_when_running: PendingOpens::default(),
         };
         app.send(Command::RefreshComponents);
         app
@@ -146,6 +155,59 @@ impl App {
         }
     }
 
+    /// Opens the device's window, or brings it forward if it is open.
+    fn open_window(&mut self, ctx: &egui::Context, id: &str) {
+        if let Some(w) = self.windows.get(id) {
+            ctx.send_viewport_cmd_to(w.viewport(), egui::ViewportCommand::Focus);
+            return;
+        }
+        let Some(device) = self.state.devices.iter().find(|d| d.id == id) else {
+            return;
+        };
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        self.windows
+            .insert(id.to_string(), DeviceWindow::new(device.clone(), monitor));
+    }
+
+    /// Hands new frames and device states to the open windows, opens the
+    /// windows of devices that started, drops closed windows and shows the
+    /// rest.
+    fn update_windows(&mut self, ctx: &egui::Context) {
+        // The frame store's contract: read every frame announced.
+        for id in std::mem::take(&mut self.state.pending_frames) {
+            if let Some((_, frame)) = self.core.frames.latest(&id)
+                && let Some(w) = self.windows.get(&id)
+            {
+                w.push_frame(frame);
+                ctx.request_repaint_of(w.viewport());
+            }
+        }
+        for id in self.open_when_running.take_ready(&self.state.devices) {
+            self.open_window(ctx, &id);
+        }
+        let devices = &self.state.devices;
+        let failures = &self.state.failure_details;
+        let commands = &self.core.commands;
+        self.windows.retain(|id, w| {
+            let device = devices.iter().find(|d| d.id == *id);
+            let keep = !w.is_closed() && device.is_some();
+            if let Some(d) = device
+                && keep
+                && w.update_device(d, failures.get(id))
+            {
+                ctx.request_repaint_of(w.viewport());
+            }
+            if !keep {
+                // A gone core is reported elsewhere.
+                let _ = commands.send(Command::CloseStream(id.clone()));
+            }
+            keep
+        });
+        for w in self.windows.values() {
+            w.show(ctx, self.core.commands.clone());
+        }
+    }
+
     fn request_quit(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
         if self.state.quit.request(now) {
@@ -167,7 +229,13 @@ impl App {
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
-            Action::Send(command) => self.send(command),
+            Action::Send(command) => {
+                if let Command::StartDevice { id, .. } = &command {
+                    self.open_when_running.insert(id.clone());
+                }
+                self.send(command);
+            }
+            Action::OpenDevice(id) => self.open_window(ctx, &id),
             Action::Dialog(d) => self.dialog = Some(*d),
             Action::RefreshComponents => {
                 self.state.begin_refresh();
@@ -415,5 +483,6 @@ impl eframe::App for App {
         for action in actions {
             self.apply(&ctx, action);
         }
+        self.update_windows(&ctx);
     }
 }
