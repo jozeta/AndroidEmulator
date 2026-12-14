@@ -22,7 +22,22 @@ fn unsafe_path(what: impl Into<String>) -> SdkError {
 }
 
 fn bad_segment(seg: &str) -> bool {
-    seg.is_empty() || seg == "." || seg == ".." || seg.contains(['/', '\\', ':', '\0'])
+    if seg.is_empty() || seg.contains(['/', '\\', ':', '\0']) {
+        return true;
+    }
+    // Windows drops trailing dots and spaces, so `.. ` or `...` can act like `..`.
+    if seg.ends_with(['.', ' ']) {
+        return true;
+    }
+    // Windows device names, with or without an extension (`aux.txt`).
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end();
+    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    let upper = stem.to_ascii_uppercase();
+    RESERVED.contains(&upper.as_str())
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit()
+            && upper.as_bytes()[3] != b'0')
 }
 
 /// Directory a package installs into: its `;`-separated path segments become folders.
@@ -240,25 +255,53 @@ fn write_marker(dir: &Path, pkg: &RemotePackage, sha1: &str) -> Result<(), SdkEr
     Ok(())
 }
 
+fn previous_dir(target: &Path) -> PathBuf {
+    let mut name: OsString = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".previous");
+    target.with_file_name(name)
+}
+
+/// An interrupted install can leave only `<target>.previous` behind: put it back.
+fn recover_previous(target: &Path) -> Result<(), SdkError> {
+    let previous = previous_dir(target);
+    if previous.exists() && !target.exists() {
+        tracing::warn!(dir = %previous.display(), "restoring version left by an interrupted install");
+        fs::rename(&previous, target)?;
+    }
+    Ok(())
+}
+
 /// Move `staging` into place at `target`, keeping any old version until the move worked.
 fn swap_into_place(staging: &Path, target: &Path) -> Result<(), SdkError> {
-    let mut previous_name: OsString = target.file_name().unwrap_or_default().to_os_string();
-    previous_name.push(".previous");
-    let previous = target.with_file_name(previous_name);
+    swap_with(staging, target, |from, to| fs::rename(from, to))
+}
 
-    if previous.exists() {
-        fs::remove_dir_all(&previous)?; // leftover from an interrupted install
+fn swap_with(
+    staging: &Path,
+    target: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), SdkError> {
+    let previous = previous_dir(target);
+    if previous.exists() && target.exists() {
+        fs::remove_dir_all(&previous)?; // stale: the target is intact
     }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
     let had_old = target.exists();
     if had_old {
-        fs::rename(target, &previous)?;
+        rename(target, &previous)?;
     }
-    if let Err(e) = fs::rename(staging, target) {
-        if had_old && let Err(restore) = fs::rename(&previous, target) {
+    if let Err(e) = rename(staging, target) {
+        if had_old && let Err(restore) = rename(&previous, target) {
             tracing::error!(error = %restore, "could not restore the previous version");
+            return Err(SdkError::Io(io::Error::new(
+                e.kind(),
+                format!(
+                    "install failed ({e}) and the previous version could not be restored ({restore}); it remains in {}",
+                    previous.display()
+                ),
+            )));
         }
         return Err(e.into());
     }
@@ -277,6 +320,7 @@ pub fn install_atomically(
     sha1: &str,
 ) -> Result<InstalledComponent, SdkError> {
     let target = install_dir(sdk_root, &pkg.path)?;
+    recover_previous(&target)?;
     let staging_root = sdk_root.join(".staging");
     fs::create_dir_all(&staging_root)?;
     let nanos = SystemTime::now()
@@ -288,8 +332,10 @@ pub fn install_atomically(
         .and_then(|()| write_marker(&staging, pkg, sha1))
         .and_then(|()| swap_into_place(&staging, &target));
 
-    if staging.exists() {
-        let _ = fs::remove_dir_all(&staging);
+    if staging.exists()
+        && let Err(e) = fs::remove_dir_all(&staging)
+    {
+        tracing::warn!(dir = %staging.display(), error = %e, "could not remove staging directory");
     }
     let _ = fs::remove_dir(&staging_root); // only succeeds when empty
     result?;
@@ -303,6 +349,62 @@ pub fn install_atomically(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_and_dotted_segments_are_bad() {
+        for bad in [
+            ".", "..", "...", ".. ", "a.", "a ", "CON", "con", "Aux.txt", "nul", "COM1", "lpt9.x",
+            "prn ",
+        ] {
+            assert!(bad_segment(bad), "{bad:?}");
+        }
+        for ok in [
+            "emulator", "lib.so", "COM0", "CONSOLE", "COM10", "a b", "x86_64", ".hidden",
+        ] {
+            assert!(!bad_segment(ok), "{ok:?}");
+        }
+    }
+
+    fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("emulator");
+        let staging = d.path().join("stage");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old"), b"1").unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        (d, target, staging)
+    }
+
+    #[test]
+    fn failed_swap_restores_previous() {
+        let (_d, target, staging) = dirs();
+        // Only the staging -> target rename fails.
+        let r = swap_with(&staging, &target, |from, to| {
+            if from == staging {
+                Err(io::Error::other("boom"))
+            } else {
+                fs::rename(from, to)
+            }
+        });
+        assert!(r.is_err());
+        assert!(target.join("old").exists());
+        assert!(!previous_dir(&target).exists());
+    }
+
+    #[test]
+    fn failed_restore_is_reported() {
+        let (_d, target, staging) = dirs();
+        let r = swap_with(&staging, &target, |from, to| {
+            if from == staging || to == target {
+                Err(io::Error::other("boom"))
+            } else {
+                fs::rename(from, to)
+            }
+        });
+        let msg = r.unwrap_err().to_string();
+        assert!(msg.contains("could not be restored"), "{msg}");
+        assert!(previous_dir(&target).join("old").exists());
+    }
 
     #[test]
     fn rfc3339_known_dates() {

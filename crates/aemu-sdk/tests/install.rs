@@ -284,3 +284,33 @@ fn unsafe_zip_install_leaves_nothing_behind() {
     assert!(!sdk.join("emulator").exists());
     assert!(scan_installed(&sdk).is_empty());
 }
+
+#[test]
+fn interrupted_install_is_recovered_before_the_next_one() {
+    let d = tempfile::tempdir().unwrap();
+    let sdk = d.path().join("sdk");
+    let zip = d.path().join("z.zip");
+    make_zip(&zip, &[Entry::File("t/old", b"1", 0o644)]);
+    install_atomically(&zip, &sdk, &pkg("emulator", 1), "a").unwrap();
+    // Simulate a crash between "move target aside" and "move staging in".
+    fs::rename(sdk.join("emulator"), sdk.join("emulator.previous")).unwrap();
+    fs::write(&zip, b"not a zip").unwrap();
+    assert!(install_atomically(&zip, &sdk, &pkg("emulator", 2), "b").is_err());
+    assert!(sdk.join("emulator/old").exists());
+    assert!(!sdk.join("emulator.previous").exists());
+    assert_eq!(scan_installed(&sdk)[0].revision.major, 1);
+}
+
+#[test]
+fn windows_style_names_are_rejected() {
+    let root = Path::new("sdk");
+    for bad in ["a;.. ;b", "a;...", "a;aux.txt", "a;CON", "a;x."] {
+        assert!(install_dir(root, bad).is_err(), "{bad:?}");
+    }
+    let d = tempfile::tempdir().unwrap();
+    let zip = d.path().join("a.zip");
+    for name in ["top/.. /evil", "top/nul.txt", "top/dots...", "top/ok/ "] {
+        make_zip(&zip, &[Entry::File(name, b"x", 0o644)]);
+        unsafe_path(unpack_zip(&zip, &d.path().join("out")));
+    }
+}
