@@ -15,3 +15,10 @@
 .vscode/
 .idea/
 *.swp
+
+# Rust
+target/
+
+# Local research (not committed)
+research_notes/
+reports/
