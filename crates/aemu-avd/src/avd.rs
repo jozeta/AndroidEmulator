@@ -16,6 +16,8 @@ use crate::profiles::{DeviceProfile, FormFactor, builtin_profiles};
 
 const CONFIG_FILE: &str = "config.ini";
 const META_FILE: &str = "aemu.toml";
+/// Marker of a folder that is being deleted (`<id>.avd.deleting-<nanos>`).
+const DELETING: &str = ".deleting-";
 const MAX_NAME_CHARS: usize = 64;
 /// Windows device names that cannot be used as file names.
 const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
@@ -316,8 +318,7 @@ pub fn create_avd(avd_home: &Path, spec: &AvdSpec) -> Result<Avd, AvdError> {
         write_new(&pointer_path, &pointer.to_string())
     })();
     if let Err(err) = result {
-        let _ = fs::remove_dir_all(&dir);
-        return Err(err);
+        return Err(cleanup_failed(&dir, err));
     }
     Ok(Avd {
         id,
@@ -381,19 +382,45 @@ fn infer_meta(config: &IniFile) -> AvdMeta {
     }
 }
 
+/// `<avd_home>/<id>.avd` if it is a real directory (not a symlink) that
+/// resolves to a direct child of `avd_home`.
+fn own_dir(avd_home: &Path, id: &str) -> Option<PathBuf> {
+    if !valid_id(id) {
+        return None;
+    }
+    let dir = avd_home.join(format!("{id}.avd"));
+    let meta = dir.symlink_metadata().ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || !is_inside(avd_home, &dir) {
+        return None;
+    }
+    let canon = fs::canonicalize(&dir).ok()?;
+    (canon.parent() == fs::canonicalize(avd_home).ok().as_deref()).then_some(dir)
+}
+
+/// Best-effort removal of folders left behind by an interrupted delete.
+fn sweep_deleting(avd_home: &Path) {
+    let Ok(entries) = fs::read_dir(avd_home) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().contains(DELETING)
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Err(err) = fs::remove_dir_all(entry.path())
+        {
+            tracing::warn!("could not remove {}: {err}", entry.path().display());
+        }
+    }
+}
+
 fn read_avd(avd_home: &Path, pointer_path: &Path) -> Option<Avd> {
     let id = pointer_path.file_stem()?.to_str()?.to_string();
     if !valid_id(&id) {
         return None;
     }
-    let pointer = IniFile::parse(&fs::read_to_string(pointer_path).ok()?);
-    let dir = match pointer.get("path") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => avd_home.join(format!("{id}.avd")),
-    };
-    if !is_inside(avd_home, &dir) {
-        return None;
-    }
+    // The pointer's `path=` is deliberately ignored: this app always keeps an
+    // AVD in `<avd_home>/<id>.avd`.
+    let dir = own_dir(avd_home, &id)?;
     let config = IniFile::parse(&fs::read_to_string(dir.join(CONFIG_FILE)).ok()?);
     let meta = fs::read_to_string(dir.join(META_FILE))
         .ok()
@@ -416,6 +443,7 @@ fn read_avd(avd_home: &Path, pointer_path: &Path) -> Option<Avd> {
 /// Lists the AVDs in `avd_home`, sorted by display name. Broken entries
 /// (missing folder, folder outside `avd_home`, unreadable config) are skipped.
 pub fn list_avds(avd_home: &Path) -> Vec<Avd> {
+    sweep_deleting(avd_home);
     let Ok(entries) = fs::read_dir(avd_home) else {
         return Vec::new();
     };
@@ -472,12 +500,7 @@ pub fn clone_avd(avd_home: &Path, src: &Avd, new_display_name: &str) -> Result<A
     }
     fs::create_dir_all(avd_home)?;
     let avd_home = absolute(avd_home)?;
-    if !is_inside(&avd_home, &src.dir) {
-        return Err(AvdError::NotFound(format!(
-            "{} is not inside the AVD folder",
-            src.dir.display()
-        )));
-    }
+    let src_dir = own_dir_of(&avd_home, src)?;
     let id = avd_id_for(&name, &existing_ids(&avd_home));
     let dir = avd_home.join(format!("{id}.avd"));
     let pointer_path = avd_home.join(format!("{id}.ini"));
@@ -499,14 +522,13 @@ pub fn clone_avd(avd_home: &Path, src: &Avd, new_display_name: &str) -> Result<A
 
     fs::create_dir(&dir)?;
     let result = (|| -> Result<(), AvdError> {
-        copy_tree(&src.dir, &dir, true)?;
+        copy_tree(&src_dir, &dir, true)?;
         fs::write(dir.join(CONFIG_FILE), config.to_string())?;
         write_meta(&dir, &meta)?;
         write_new(&pointer_path, &pointer.to_string())
     })();
     if let Err(err) = result {
-        let _ = fs::remove_dir_all(&dir);
-        return Err(err);
+        return Err(cleanup_failed(&dir, err));
     }
     Ok(Avd {
         id,
@@ -515,6 +537,20 @@ pub fn clone_avd(avd_home: &Path, src: &Avd, new_display_name: &str) -> Result<A
         config,
         meta,
     })
+}
+
+/// Removes a half-created folder; if that fails too, says where the leftover is.
+fn cleanup_failed(dir: &Path, err: AvdError) -> AvdError {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => err,
+        Err(rm) => {
+            tracing::warn!("could not remove {}: {rm}", dir.display());
+            AvdError::Io(std::io::Error::other(format!(
+                "{err}; leftover folder {} could not be removed: {rm}",
+                dir.display()
+            )))
+        }
+    }
 }
 
 fn copy_tree(from: &Path, to: &Path, top: bool) -> Result<(), AvdError> {
@@ -548,32 +584,51 @@ fn copy_tree(from: &Path, to: &Path, top: bool) -> Result<(), AvdError> {
 }
 
 /// Deletes an AVD's folder and pointer. Refused while locked, and only ever
-/// touches a real folder inside `avd_home`.
+/// touches the AVD's own folder `<avd_home>/<id>.avd`.
+///
+/// The folder is first renamed to `<id>.avd.deleting-<nanos>` (atomic, and it
+/// fails fast if something holds it open), then the pointer is removed, then
+/// the renamed tree. If that last step fails the leftover is logged and swept
+/// by a later `list_avds`.
 pub fn delete_avd(avd_home: &Path, avd: &Avd) -> Result<(), AvdError> {
     if is_locked(avd) {
         return Err(AvdError::Locked(avd.id.clone()));
     }
-    if !valid_id(&avd.id) {
-        return Err(AvdError::InvalidName(avd.id.clone()));
+    let dir = own_dir_of(avd_home, avd)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let doomed = avd_home.join(format!("{}.avd{DELETING}{nanos}", avd.id));
+    fs::rename(&dir, &doomed)?;
+    if let Err(err) = fs::remove_file(avd_home.join(format!("{}.ini", avd.id)))
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        if let Err(back) = fs::rename(&doomed, &dir) {
+            tracing::warn!("could not restore {}: {back}", dir.display());
+        }
+        return Err(err.into());
     }
-    let is_real_dir = avd
-        .dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
-    if !is_real_dir || !is_inside(avd_home, &avd.dir) {
-        return Err(AvdError::NotFound(format!(
-            "{} is not an AVD folder inside the AVD home",
-            avd.dir.display()
-        )));
+    if let Err(err) = fs::remove_dir_all(&doomed) {
+        tracing::warn!("could not remove {}: {err}", doomed.display());
     }
-    // Pointer first: a half-deleted folder is then never listed.
-    match fs::remove_file(avd_home.join(format!("{}.ini", avd.id))) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    fs::remove_dir_all(&avd.dir)?; // does not follow symlinks
     Ok(())
+}
+
+/// The folder of `avd` inside `avd_home`, checked to be the AVD's own folder.
+fn own_dir_of(avd_home: &Path, avd: &Avd) -> Result<PathBuf, AvdError> {
+    let not_found = || {
+        AvdError::NotFound(format!(
+            "{} is not the AVD folder of {}",
+            avd.dir.display(),
+            avd.id
+        ))
+    };
+    let dir = own_dir(avd_home, &avd.id).ok_or_else(not_found)?;
+    match (fs::canonicalize(&dir), fs::canonicalize(&avd.dir)) {
+        (Ok(a), Ok(b)) if a == b => Ok(dir),
+        _ => Err(not_found()),
+    }
 }
 
 /// Total size in bytes of the files under `path` (symlinks are not followed).

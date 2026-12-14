@@ -325,3 +325,128 @@ fn snapshots_and_sizes() {
     assert!(dir_size(&avd.dir) >= 500);
     assert_eq!(dir_size(Path::new("/definitely/not/here")), 0);
 }
+
+#[test]
+fn pointer_path_is_ignored_and_sibling_is_safe() {
+    let h = home();
+    let good = create_avd(h.path(), &spec("Good", DeviceKind::Research, "36")).unwrap();
+    for (i, path) in [
+        format!("{}", good.dir.display()),
+        format!("{}/Good.avd/..", h.path().display()),
+        format!("{}/../..", h.path().display()),
+    ]
+    .iter()
+    .enumerate()
+    {
+        fs::write(
+            h.path().join(format!("Evil{i}.ini")),
+            format!("path={path}\n"),
+        )
+        .unwrap();
+    }
+    // None of the pointers has its own folder: only Good is listed.
+    let list = list_avds(h.path());
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "Good");
+
+    // A fake Avd pointing at Good's folder cannot delete or clone it.
+    let mut evil = good.clone();
+    evil.id = "Evil0".into();
+    assert!(delete_avd(h.path(), &evil).is_err());
+    assert!(clone_avd(h.path(), &evil, "X").is_err());
+    assert!(good.dir.join("config.ini").is_file());
+    assert!(h.path().join("Good.ini").exists());
+}
+
+#[test]
+fn pointer_with_own_folder_ignores_path_value() {
+    let h = home();
+    let good = create_avd(h.path(), &spec("Good", DeviceKind::Research, "36")).unwrap();
+    let other = create_avd(h.path(), &spec("Other", DeviceKind::PlayStore, "35")).unwrap();
+    fs::write(
+        h.path().join("Other.ini"),
+        format!("path={}\n", good.dir.display()),
+    )
+    .unwrap();
+    let list = list_avds(h.path());
+    let o = list.iter().find(|a| a.id == "Other").unwrap();
+    assert_eq!(o.dir, other.dir);
+    assert_eq!(o.display_name, "Other");
+    delete_avd(h.path(), o).unwrap();
+    assert!(good.dir.join("config.ini").is_file());
+}
+
+#[test]
+fn invalid_pointer_stem_is_skipped() {
+    let h = home();
+    fs::create_dir(h.path().join("a b.avd")).unwrap();
+    fs::write(h.path().join("a b.avd/config.ini"), "AvdId=a b\n").unwrap();
+    fs::write(h.path().join("a b.ini"), "target=android-36\n").unwrap();
+    assert!(list_avds(h.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_avd_folder_is_skipped_and_refused() {
+    let h = home();
+    let outside = home();
+    fs::write(outside.path().join("config.ini"), "AvdId=Sym\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), h.path().join("Sym.avd")).unwrap();
+    fs::write(h.path().join("Sym.ini"), "target=android-36\n").unwrap();
+    assert!(list_avds(h.path()).is_empty());
+
+    let mut real = create_avd(h.path(), &spec("Real", DeviceKind::Research, "36")).unwrap();
+    real.id = "Sym".into();
+    real.dir = h.path().join("Sym.avd");
+    assert!(delete_avd(h.path(), &real).is_err());
+    assert!(clone_avd(h.path(), &real, "C").is_err());
+    assert!(outside.path().join("config.ini").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_renames_first_so_partial_failure_leaves_no_orphan() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = home();
+    let avd = create_avd(h.path(), &spec("Stuck", DeviceKind::Research, "36")).unwrap();
+    // A read-only subfolder with a file: remove_dir_all fails partway.
+    let sub = avd.dir.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("f"), "x").unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+
+    delete_avd(h.path(), &avd).unwrap();
+    // Gone from the listing, id is free again, the folder name is not blocked.
+    assert!(!h.path().join("Stuck.avd").exists());
+    assert!(!h.path().join("Stuck.ini").exists());
+    let leftovers: Vec<_> = fs::read_dir(h.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".avd.deleting-"))
+        .collect();
+    assert_eq!(leftovers.len(), 1);
+    let again = create_avd(h.path(), &spec("Stuck", DeviceKind::Research, "36")).unwrap();
+    assert_eq!(again.id, "Stuck");
+
+    // Once permissions allow it, the next listing sweeps the leftover.
+    let leftover = leftovers[0].path();
+    fs::set_permissions(leftover.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(list_avds(h.path()).len(), 1);
+    assert!(!leftover.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn clone_failure_leaves_no_destination() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = home();
+    let src = create_avd(h.path(), &spec("Src", DeviceKind::Research, "36")).unwrap();
+    let secret = src.dir.join("unreadable.img");
+    fs::write(&secret, "x").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    let err = clone_avd(h.path(), &src, "Dst").unwrap_err();
+    assert!(matches!(err, AvdError::Io(_)), "{err:?}");
+    assert!(!h.path().join("Dst.avd").exists());
+    assert!(!h.path().join("Dst.ini").exists());
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+}
