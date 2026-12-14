@@ -6,17 +6,24 @@ Android Studio, no Java), creates phone and tablet devices with or without Googl
 security toolbox: HTTPS interception with certificate management, a traffic inspector, packet
 capture, root shell, Frida and API call recording.
 
-**Version:** 0.1.0 · **Status:** design approved, implementation starting (milestone M1). Started 2026-12-14.
+**Version:** 0.1.0 · **Status:** milestone M1 (emulator manager) is implemented; the security
+toolbox below ("Planned features") comes in later milestones. Started 2026-12-14.
 
-> Nothing below "Planned features" works yet. This README describes the approved design
-> ([docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md))
-> and will be updated as each milestone lands.
+> M1 is code-complete but has not had its first live run with a real device yet, and there are no
+> installers. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
 
-### 0.1.0
+### 0.1.0 (Unreleased, milestone M1)
 
-- Project created; design approved. Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
+- First run: Android SDK license (accepted by an explicit click), hardware acceleration check, and
+  verified downloads of the emulator and platform-tools.
+- New-device wizard with two kinds of device, Play Store and Research.
+- Device library: start, stop, restart, edit, clone, delete, snapshots, disk use.
+- Device window with a right-hand toolbar, touch and keyboard input, screenshots and recordings.
+- A private adb server, plus "Use with my tools" for your own terminal.
+
+Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Who it's for
 
@@ -51,49 +58,118 @@ don't run on any emulator.
 
 ## Installation
 
-Not yet available. Planned: signed installers for macOS (Apple Silicon, notarized) and Windows (x64).
+There are no installers yet (signed ones are planned: macOS Apple Silicon notarized, Windows x64).
+Build from source:
+
+```sh
+# Rust via rustup (stable, see rust-toolchain.toml)
+git clone <repository> && cd AndroidEmulator
+cargo run --release -p aemu-app
+```
+
+To build an installable bundle, install [cargo-packager](https://crates.io/crates/cargo-packager)
+(`cargo install cargo-packager --locked`) and run
+`cd crates/aemu-app && cargo packager --release --formats app,dmg` (macOS) or `--formats nsis`
+(Windows). Output goes to `target/packager`. The manual workflow `.github/workflows/release.yml`
+does the same on both platforms and signs when signing secrets exist.
 
 On first run the app shows the Android SDK license, checks hardware acceleration, and downloads the
-emulator, platform-tools and the system images you choose from Google (they may not be bundled).
+emulator, platform-tools and the system images you choose from Google. Nothing from Google is
+bundled.
 
-**Requirements (planned):**
+**Requirements:**
 
 - macOS on Apple Silicon, or Windows 10/11 x64.
 - Windows: Windows Hypervisor Platform enabled (needs admin and a reboot; the app explains how).
 - Not inside another virtual machine.
-- Disk space: about 1 GB for the tools plus 1–3 GB per Android version.
+- Disk space: about 1 GB for the tools plus 1-3 GB per Android version.
 
 ## Configuration
 
-Planned settings (documented with defaults as they are built):
+Open **Settings** in the library footer. Settings are stored in `settings.toml` in the data folder
+(every key optional; unknown keys are ignored; an invalid file falls back to the defaults with a warning).
 
-- **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
-  `%LOCALAPPDATA%\AndroidEmulator` (Windows). Holds the app's own SDK, devices and sessions. The app
-  never touches an existing Android SDK.
-- **Update channel** for components: stable (default), beta, canary.
-- **Proxy:** listens on `127.0.0.1` only; upstream proxy (e.g. Burp) optional.
-- **"Use with my tools":** gives your terminal adb, Frida and objection access to the app's private adb server.
+| Setting (key) | Default | What it does |
+|---|---|---|
+| Component channel (`channel`) | `stable` | Newest release channel offered for components: `stable`, `beta`, `dev`, `canary`. Applies at once. |
+| adb port (`adb_port`) | `5137` | Port of the app's private adb server. 5037 (your normal adb) and ports below 1024 are rejected. Applies the next time the app starts. |
+| Stop devices when the app quits (`stop_devices_on_quit`) | `true` | Stops the devices this app started when you quit. |
+
+**Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
+`%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
+another folder. It holds `sdk/` (the app's own Android SDK), `avd/` (devices), `android-user-home/`
+(the private adb key), `sessions/`, `logs/` and `settings.toml`. The app never reads or writes an
+existing Android SDK or `~/.android`.
+
+**Logs:** emulator output goes to `logs/emulator-<device>-<time>.log`; the 10 newest per device are kept.
+
+**Screenshots and recordings:** saved in `~/Pictures/AndroidEmulator` (Windows:
+`%USERPROFILE%\Pictures\AndroidEmulator`) as `<device>-<YYYYMMDD-HHMMSS>.png` / `.mp4`. The
+time in the file name is UTC.
+
+**Planned for later milestones:** a proxy that listens on `127.0.0.1` only, with an optional upstream
+proxy (e.g. Burp).
 
 ## How to
 
-More how-tos are coming with M1 (create a device, snapshots, recording).
+**First run.** Start the app. Read and accept the license (the Accept button unlocks after you have
+scrolled through it), check that acceleration shows Ready (on Windows follow the steps if it says
+Needs setup), then click Download and install. Progress is shown; every download is verified
+before it is unpacked.
 
-**Use a device window.** Start a device in the library; its window opens once Android is running
-(or click **Open** on a running device). Click and drag on the screen to touch, type to enter
-text; Backspace, Enter, Tab, Escape and the arrow keys are passed on. The toolbar on the right has,
-top to bottom: Power, Volume up/down, Rotate, Back, Home, Recents, Screenshot (saved to your
-Pictures folder), Record (shows a red REC while recording; click again to stop), Snapshots (save
-with a name, restore), Android settings and Library. Closing the window asks whether to **Stop**
-the device or **Keep running in background**; open it again from the library.
+**Create a device.** In the library choose New device: pick Play Store or Research, phone or tablet,
+the Android version, the device and a name. Hardware (RAM, cores, storage) is under Advanced. The
+system image is downloaded first if needed.
+
+**Start and stop.** Use Start in the library; the device window opens when Android is running (or
+click Open on a running device). Stop shuts down cleanly. Restart, Edit, Clone and Delete are
+in the device's menu; Edit, Clone and Delete need the device stopped. Unavailable actions are
+greyed out with the reason.
+
+**Snapshots.** In the device window, Snapshots saves the current state under a name and restores
+or deletes a saved one. A stopped device can also boot into a snapshot from the library.
+
+**Screenshot and recording.** Toolbar Screenshot saves a PNG; Record starts a recording (a red REC
+shows) and a second click stops it. Files go to the Pictures folder described above.
+
+**Use with my tools.** Click "Use with my tools" in the library footer. It copies
+`ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`; set that in your terminal and your own `adb`, Frida or
+objection reach the app's devices without touching your normal adb server.
+
+**Use a device window.** Click and drag on the screen to touch, type to enter text; Backspace,
+Enter, Tab, Escape and the arrow keys are passed on. The toolbar on the right has, top to bottom:
+Power, Volume up/down, Rotate, Back, Home, Recents, Screenshot, Record, Snapshots, Android settings
+and Library. Closing the window asks whether to **Stop** the device or **Keep running in
+background**; open it again from the library.
+
+**Components.** The Components link in the footer shows what is installed, offers updates and
+installs; nothing replaces a component that a running device uses.
 
 ## Development
 
-Rust (Cargo workspace), egui UI, tokio. Build and test commands will be listed here once the
-workspace exists. See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
+Rust (Cargo workspace), egui UI, tokio. Checks:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace          # tests needing a real emulator are #[ignore]d
+cargo deny check                # licenses and advisories
+```
+
+See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
 
 ## Screenshots
 
-Coming with M1.
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/first-run.png" alt="First run" width="360"><br>First run: license, acceleration check and downloads</td>
+    <td align="center"><!-- TODO: library screenshot --><em>Device library<br>(to be added after the first live run)</em></td>
+  </tr>
+  <tr>
+    <td align="center"><!-- TODO: wizard screenshot --><em>New-device wizard<br>(to be added after the first live run)</em></td>
+    <td align="center"><!-- TODO: device window screenshot --><em>Device window with toolbar<br>(to be added after the first live run)</em></td>
+  </tr>
+</table>
 
 ## Security
 

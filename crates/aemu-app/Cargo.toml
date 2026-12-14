@@ -15,5 +15,22 @@ aemu-platform = { path = "../aemu-platform" }
 eframe = { workspace = true }
 egui = { workspace = true }
 
+[package.metadata.packager]
+product-name = "AndroidEmulator"
+identifier = "io.github.jozeta.androidemulator"
+version = "0.1.0"
+description = "Runs Google's Android Emulator with a minimal UI and a security toolbox."
+authors = ["jozeta"]
+license-file = "../../LICENSE"
+formats = ["app", "dmg", "nsis"]
+out-dir = "../../target/packager"
+binaries = [{ path = "aemu-app", main = true }]
+
+[package.metadata.packager.macos]
+minimum-system-version = "13.0"
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+
 [lints]
 workspace = true

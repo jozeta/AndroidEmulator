@@ -10,7 +10,9 @@ toolbox for developers and security researchers. The approved design is
 `docs/superpowers/specs/2026-12-14-androidemulator-design.md`; read it before planning any work.
 The research behind it is in `reports/Android emulator wrapper research.md` (local, gitignored).
 
-Status: design approved 2026-12-14; implementation of milestone M1 not started yet.
+Status: milestone M1 (emulator manager) is implemented on branch `m1-emulator-manager`; the live
+end-to-end check with a real device is still pending (the owner runs it), and the README's
+screenshots other than first run are to be added after it.
 
 ## Decisions (don't reopen without the owner)
 
@@ -41,37 +43,39 @@ unnecessary dependencies · professional quality.
 
 ## Commands
 
-Not yet: the Cargo workspace is created in the first M1 task. Planned:
+Prefix with `PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$PATH"` (Homebrew rustup; `cargo deny` is a Homebrew install).
 
 ```sh
-cargo run -p aemu-app            # run the app
+cargo run -p aemu-app            # run the app (AEMU_DATA_DIR=<dir> uses another data folder)
 cargo test --workspace           # tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 cargo deny check                 # licenses and advisories
+cargo install cargo-packager --locked                              # once
+cd crates/aemu-app && cargo packager --release --formats app,dmg   # macOS bundle -> target/packager
 ```
 
 Tests needing a real emulator are `#[ignore]`d; run them with `cargo test -- --ignored`.
+The release workflow (`.github/workflows/release.yml`, manual) builds unsigned or signed installers
+and uploads them as artifacts; it never publishes a release.
 
 ## Layout
 
-Planned (design §7):
-
 ```
-crates/aemu-platform  paths, acceleration checks, OS keystore, process helpers (macOS/Windows)
+crates/aemu-platform  paths (AppPaths, AEMU_DATA_DIR), acceleration checks, process helpers, app version
 crates/aemu-sdk       component manager: repository XML, licenses, download, verify, install/update
 crates/aemu-avd       device profiles, AVD .ini files, snapshots, clone/delete
-crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), console
-crates/aemu-adb       private adb server, shell, install, logcat, files, root
-crates/aemu-certs     CA identities, keystore, device injection, status
-crates/aemu-proxy     MITM proxy, flow model and store, HAR/cURL export
-crates/aemu-capture   pcap reading, TCP/UDP/DNS summaries
-crates/aemu-core      orchestration API the UI calls (commands + events over channels)
-crates/aemu-app       egui UI
-crates/aemu-testkit   test fakes (fake emulator/adb scripts, fake gRPC server); dev-dependency only
+crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), logs; feature `test-fakes`
+crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell, install
+crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files
+crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
+crates/aemu-app       egui UI (first run, library, wizard, device window, dialogs)
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)
 docs/superpowers/     design specs and implementation plans
 ```
+
+Later milestones add `aemu-certs`, `aemu-proxy` and `aemu-capture` (design §7). In M1 adb is a plain
+CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 
 ## Working agreements
 

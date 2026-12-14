@@ -272,6 +272,12 @@ of the milestone that depends on it, and the design is adjusted if a check fails
 | SCT embedding for Android 17 targets | spike with rcgen / a test CT log | Android 17 follow-up |
 | License §3.1 ("solely to develop applications") | legal read | public release |
 
+Verified in the M1 spike (live emulator, macOS): the emulator's discovery files are
+`~/Library/Caches/TemporaryItems/avd/running/pid_<pid>.ini` (Windows: `%TEMP%\avd\running`), not under
+`ANDROID_USER_HOME`; `ANDROID_USER_HOME` is respected for the adb key (`adbkey`); the console auth
+token is `~/.emulator_console_auth_token` in the real home folder (read-only use); and the emulator's
+stdout does not print the gRPC token (it is read from the discovery file).
+
 Also known: Play Integrity fails on every emulator, so "Google Play support" means the Play Store and
 Play services work, not that integrity-gated apps (some banking, games) run. The wizard says so.
 
