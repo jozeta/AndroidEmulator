@@ -12,6 +12,7 @@ mod model;
 mod theme;
 mod view_state;
 mod widgets;
+mod wizard;
 
 use aemu_core::AppPaths;
 

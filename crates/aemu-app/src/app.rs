@@ -9,7 +9,9 @@ use crate::model::is_active;
 use crate::theme;
 use crate::view_state::{Effect, ViewState};
 use crate::widgets;
+use crate::wizard::{self, WizardState, WizardView};
 use aemu_core::{AppPaths, Command, ComponentsView, CoreHandle, Settings};
+use aemu_platform::Host;
 use egui::{CentralPanel, Frame, Id, Margin, Modal, Panel, RichText, Ui};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::TryRecvError;
@@ -27,6 +29,7 @@ pub enum Action {
     StartInstall,
     CancelInstalls,
     CheckAccel,
+    OpenWizard,
     ToggleDiskUse(String),
     SaveSettings(Settings),
     /// Close the app (the user declined the license).
@@ -71,6 +74,7 @@ pub struct App {
     disk_shown: BTreeSet<String>,
     snapshot_names: BTreeMap<String, String>,
     dialog: Option<Dialog>,
+    wizard: Option<WizardState>,
 }
 
 impl App {
@@ -84,6 +88,7 @@ impl App {
             disk_shown: BTreeSet::new(),
             snapshot_names: BTreeMap::new(),
             dialog: None,
+            wizard: None,
         };
         app.send(Command::RefreshComponents);
         app
@@ -115,6 +120,21 @@ impl App {
             match effect {
                 Effect::Clipboard(text) => ctx.copy_text(text),
                 Effect::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+        self.forward_installs();
+    }
+
+    /// Tells the wizard about finished installs; it creates its device once
+    /// its image is in, and closes.
+    fn forward_installs(&mut self) {
+        for (path, ok) in std::mem::take(&mut self.state.finished_installs) {
+            let Some(w) = &mut self.wizard else {
+                continue;
+            };
+            if let Some(command) = w.on_install_result(&path, ok) {
+                self.wizard = None;
+                self.send(command);
             }
         }
     }
@@ -157,6 +177,7 @@ impl App {
                     self.send(Command::CancelInstall(path));
                 }
             }
+            Action::OpenWizard => self.wizard = Some(WizardState::new()),
             Action::CheckAccel => {
                 self.state.begin_accel_check();
                 self.send(Command::CheckAccel);
@@ -235,6 +256,40 @@ impl App {
         let restart_required = self.state.restart_required;
         if !dialogs::show(ctx, &mut dialog, &components, restart_required, actions) {
             self.dialog = Some(dialog);
+        }
+    }
+
+    fn show_wizard(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(mut w) = self.wizard.take() else {
+            return;
+        };
+        let empty = ComponentsView::default();
+        let view = self.state.view.as_ref().unwrap_or(&empty);
+        // The license on screen needs its reading time, like on first run.
+        let needs_license = w.step == wizard::WizardStep::Confirm
+            && w.image.as_ref().is_some_and(|i| !i.installed)
+            && w.installing().is_none();
+        let now = ctx.input(|i| i.time);
+        let first = view.licenses_pending.first().map(|l| l.id.clone());
+        let license_armed = match first {
+            Some(id) if needs_license => {
+                let armed = self.state.license_armed(&id, now);
+                if !armed {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                armed
+            }
+            _ => false,
+        };
+        let view = self.state.view.as_ref().unwrap_or(&empty);
+        let v = WizardView {
+            view,
+            progress: &self.state.progress,
+            license_armed,
+            host_abi: Host::current().image_abi(),
+        };
+        if !wizard::show(ctx, &mut w, &v, &mut self.state.messages, actions) {
+            self.wizard = Some(w);
         }
     }
 
@@ -348,6 +403,7 @@ impl eframe::App for App {
             });
 
         self.show_dialog(&ctx, &mut actions);
+        self.show_wizard(&ctx, &mut actions);
         self.show_quit_overlay(&ctx, &mut actions);
         for action in actions {
             self.apply(&ctx, action);

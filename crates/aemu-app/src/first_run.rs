@@ -73,9 +73,11 @@ fn body(ui: &mut Ui, v: &FirstRunView, actions: &mut Vec<Action>) {
                 ui.push_id(&license.id, |ui| {
                     license_step(
                         ui,
+                        "Step 1: License",
                         v.view.licenses_pending.len(),
                         license,
                         v.license_armed,
+                        Some(("Decline and quit", Action::Quit)),
                         actions,
                     )
                 })
@@ -93,15 +95,19 @@ fn body(ui: &mut Ui, v: &FirstRunView, actions: &mut Vec<Action>) {
     }
 }
 
-fn license_step(
+/// The license text with an Accept button that is only enabled once `armed`.
+/// `decline` is an optional second button with the action it triggers.
+pub fn license_step(
     ui: &mut Ui,
+    title: &str,
     pending: usize,
     license: &aemu_core::License,
     armed: bool,
+    decline: Option<(&str, Action)>,
     actions: &mut Vec<Action>,
 ) {
     card(ui, |ui| {
-        ui.label(RichText::new("Step 1: License").strong());
+        ui.label(RichText::new(title).strong());
         let more = if pending > 1 {
             format!(" ({} more after this one)", pending - 1)
         } else {
@@ -145,8 +151,10 @@ fn license_step(
             } else if accept.clicked() {
                 actions.push(Action::Send(Command::AcceptLicense(license.id.clone())));
             }
-            if ui.button("Decline and quit").clicked() {
-                actions.push(Action::Quit);
+            if let Some((label, action)) = decline
+                && ui.button(label).clicked()
+            {
+                actions.push(action);
             }
         });
     });

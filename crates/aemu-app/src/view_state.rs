@@ -122,6 +122,8 @@ pub struct ViewState {
     pub progress: BTreeMap<String, Progress>,
     pub installing: BTreeSet<String>,
     pub install_failed: bool,
+    /// Installs that ended since the app last looked: `(path, succeeded)`.
+    pub finished_installs: Vec<(String, bool)>,
     pub messages: Vec<Message>,
     /// Devices with a frame waiting in the core's frame store (the device
     /// window reads them).
@@ -144,6 +146,7 @@ impl ViewState {
             progress: BTreeMap::new(),
             installing: BTreeSet::new(),
             install_failed: false,
+            finished_installs: vec![],
             messages: vec![],
             pending_frames: BTreeSet::new(),
             quit: Quit::new(),
@@ -260,11 +263,13 @@ impl ViewState {
             ComponentEvent::Installed(c) => {
                 self.progress.remove(&c.path);
                 self.installing.remove(&c.path);
+                self.finished_installs.push((c.path, true));
             }
             ComponentEvent::Failed { path, error } => {
                 self.progress.remove(&path);
                 self.installing.remove(&path);
                 self.install_failed = true;
+                self.finished_installs.push((path, false));
                 self.push_error(error);
             }
         }
@@ -515,5 +520,18 @@ mod tests {
             cores: None,
             storage_gb: None,
         }
+    }
+
+    #[test]
+    fn failed_install_is_reported_for_the_wizard() {
+        let mut s = ViewState::new();
+        s.apply(Event::ComponentProgress(ComponentEvent::Failed {
+            path: "system-images;x".into(),
+            error: err("no"),
+        }));
+        assert_eq!(
+            s.finished_installs,
+            [("system-images;x".to_string(), false)]
+        );
     }
 }

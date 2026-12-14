@@ -15,10 +15,6 @@ use aemu_core::{AccelStatus, Command, DeviceKind, DeviceSummary, FormFactor, Run
 use egui::{Button, Layout, RichText, ScrollArea, TextEdit, Ui};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The new-device wizard is a separate step; until it lands the button is
-/// shown but disabled.
-const WIZARD_READY: bool = false;
-const WIZARD_PENDING: &str = "The new-device wizard arrives in the next update";
 const EDIT_UNREADABLE: &str = "This device's hardware settings can't be read";
 const WINDOW_PENDING: &str = "The device window arrives in the next update";
 const NAME_LIMIT: usize = 60;
@@ -51,7 +47,7 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
                 ui.heading("Devices");
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                     if !devices.is_empty() {
-                        new_device_button(ui, true);
+                        new_device_button(ui, actions);
                     }
                 });
             });
@@ -69,7 +65,7 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| ui.spinner());
             } else if devices.is_empty() {
-                empty_state(ui);
+                empty_state(ui, actions);
             }
             for d in devices {
                 ui.push_id(&d.id, |ui| {
@@ -81,24 +77,19 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
         });
 }
 
-fn new_device_button(ui: &mut Ui, primary: bool) {
-    let response = if primary {
-        primary_button(ui, WIZARD_READY, "New device")
-    } else {
-        ui.add_enabled(WIZARD_READY, Button::new("New device"))
-    };
-    if !WIZARD_READY {
-        response.on_disabled_hover_text(WIZARD_PENDING);
+fn new_device_button(ui: &mut Ui, actions: &mut Vec<Action>) {
+    if primary_button(ui, true, "New device").clicked() {
+        actions.push(Action::OpenWizard);
     }
 }
 
-fn empty_state(ui: &mut Ui) {
+fn empty_state(ui: &mut Ui, actions: &mut Vec<Action>) {
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
         ui.heading("No devices yet");
         muted(ui, "Create a virtual Android device to get started.");
         ui.add_space(8.0);
-        new_device_button(ui, true);
+        new_device_button(ui, actions);
     });
 }
 

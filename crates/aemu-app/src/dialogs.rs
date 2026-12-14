@@ -118,7 +118,7 @@ fn settings(
     );
     muted(
         ui,
-        "Stable is the default. The channel and the adb port apply the next time the app starts.",
+        "Stable is the default. The channel applies at once; the adb port applies the next time the app starts.",
     );
     ui.add_space(8.0);
     let mut close = false;
