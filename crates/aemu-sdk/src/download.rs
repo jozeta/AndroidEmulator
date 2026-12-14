@@ -18,17 +18,28 @@ pub struct DownloadProgress {
     pub total: u64,
 }
 
+/// Whether a redirect to `url` may be followed. `previous_hops` is the number of URLs already
+/// visited (the original request plus earlier redirects), so the 5th redirect has 5 and the
+/// 6th has 6. Only plain https://dl.google.com/android/repository/... is accepted.
+fn redirect_allowed(url: &reqwest::Url, previous_hops: usize) -> bool {
+    previous_hops <= MAX_REDIRECTS
+        && url.scheme() == "https"
+        && url.host_str() == Some(ALLOWED_REDIRECT_HOST)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/android/repository/")
+}
+
 /// HTTP client for SDK downloads: rustls, `AndroidEmulator/<version>` user agent, 30 s connect
-/// timeout, and redirects only to https://dl.google.com (at most 5).
-pub fn http_client() -> reqwest::Client {
+/// timeout, and redirects only to https://dl.google.com/android/repository/ (at most 5).
+/// Fails rather than falling back to a client without the redirect policy.
+pub fn http_client() -> Result<reqwest::Client, SdkError> {
     let policy = redirect::Policy::custom(|attempt| {
-        let url = attempt.url();
-        if attempt.previous().len() >= MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if url.scheme() == "https" && url.host_str() == Some(ALLOWED_REDIRECT_HOST) {
+        if redirect_allowed(attempt.url(), attempt.previous().len()) {
             attempt.follow()
         } else {
-            attempt.error("redirect to a disallowed host")
+            attempt.error("redirect not allowed")
         }
     });
     reqwest::Client::builder()
@@ -36,7 +47,7 @@ pub fn http_client() -> reqwest::Client {
         .connect_timeout(std::time::Duration::from_secs(30))
         .redirect(policy)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(net)
 }
 
 fn part_path(dest: &Path) -> PathBuf {
@@ -210,4 +221,37 @@ pub async fn download_verified(
     }
     tokio::fs::rename(&part, dest).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed(url: &str, hops: usize) -> bool {
+        redirect_allowed(&reqwest::Url::parse(url).unwrap(), hops)
+    }
+
+    #[test]
+    fn redirect_policy() {
+        let ok = "https://dl.google.com/android/repository/x.zip";
+        assert!(allowed(ok, 1));
+        assert!(allowed(ok, 5));
+        assert!(!allowed(ok, 6));
+        for bad in [
+            "http://dl.google.com/android/repository/x.zip",
+            "https://evil.com/android/repository/x.zip",
+            "https://dl.google.com.evil.com/android/repository/x.zip",
+            "https://dl.google.com:8443/android/repository/x.zip",
+            "https://user@dl.google.com/android/repository/x.zip",
+            "https://user:pw@dl.google.com/android/repository/x.zip",
+            "https://dl.google.com/other/x.zip",
+        ] {
+            assert!(!allowed(bad, 1), "{bad}");
+        }
+    }
+
+    #[test]
+    fn client_builds() {
+        assert!(http_client().is_ok());
+    }
 }
