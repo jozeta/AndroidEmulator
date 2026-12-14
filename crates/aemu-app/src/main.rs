@@ -1,4 +1,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+// No console window behind the app on Windows (release builds).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 //! AndroidEmulator desktop app: the egui/eframe shell, first run and the
 //! device library. All work happens in `aemu-core`; this crate only draws.
@@ -9,6 +11,7 @@ mod device_window;
 mod dialogs;
 mod first_run;
 mod library;
+mod logging;
 mod model;
 mod theme;
 mod toolbar;
@@ -30,6 +33,21 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
     };
+    // One instance at a time: two would share the SDK, devices and adb port.
+    // Held until the app exits.
+    let _instance = match aemu_platform::acquire_instance_lock(&paths.root) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => return already_running(),
+        Err(e) => {
+            // The core reports an unusable data folder; don't block on it here.
+            eprintln!("AndroidEmulator couldn't check for another instance: {e}");
+            None
+        }
+    };
+    if let Err(e) = logging::init(&paths.logs) {
+        eprintln!("AndroidEmulator couldn't open its log file: {e}");
+    }
+    tracing::info!("AndroidEmulator {} starting", aemu_platform::app_version());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AndroidEmulator")
@@ -42,4 +60,52 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc, paths)))),
     )
+}
+
+/// Tells the user that the app already runs, in a small window (on Windows
+/// there is no console to print to).
+fn already_running() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("AndroidEmulator")
+            .with_inner_size([360.0, 130.0])
+            .with_resizable(false),
+        ..Default::default()
+    };
+    // Its own name, so it never touches the main window's saved state.
+    eframe::run_ui_native(
+        "AndroidEmulator (already running)",
+        options,
+        |ui, _frame| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.heading("AndroidEmulator is already running");
+                ui.label("Switch to its window instead.");
+                ui.add_space(8.0);
+                if ui.button("OK").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    /// The version lives in `VERSION`, `[workspace.package]`, the packager
+    /// settings and the README; they must agree.
+    #[test]
+    fn versions_agree() {
+        let version = aemu_platform::app_version();
+        assert_eq!(env!("CARGO_PKG_VERSION"), version);
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            manifest.contains(&format!("\nversion = \"{version}\"\n")),
+            "the packager version in crates/aemu-app/Cargo.toml is not {version}"
+        );
+        let readme = include_str!("../../../README.md");
+        assert!(
+            readme.contains(&format!("**Version:** {version}")),
+            "README.md does not show version {version}"
+        );
+    }
 }

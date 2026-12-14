@@ -25,9 +25,8 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 thiserror = "2"
 tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 directories = "6"
-rfd = "0.18"
 fs4 = "1"
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
@@ -38,5 +37,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 wiremock = "0.6"
 tempfile = "3"
 
-[workspace.lints.cargo]
-unused_workspace_dependencies = "allow"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

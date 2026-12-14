@@ -16,6 +16,20 @@ Milestone M1, emulator manager:
 - Private adb server with its own port and key (setting `adb_port`), plus "Use with my tools" to copy the line that points your own adb at it.
 - Settings: component channel, adb port, stop devices on quit.
 - Packaging configuration (cargo-packager) and a manual release workflow that builds macOS and Windows installers and signs them when signing secrets exist.
+- Review fixes before the M1 merge:
+  - The toolbar's Home button now goes to Android's home screen (it sent the keyboard's Home key).
+  - A still screen no longer shows "Waiting for the screen…"; the overlay shows only until the first frame, and when the emulator ends the screen stream the app reopens it by itself.
+  - Installing a large component no longer blocks refreshing the component list, the license view or saving settings.
+  - Devices started at the same moment always get different ports; a start whose ports were just taken by another program is retried with other ports.
+  - Stopping a device (or quitting) while it records saves the recording first, or says it couldn't.
+  - "Stop devices when the app quits" also stops devices still running from an earlier session.
+  - "Use with my tools" starts the app's adb server first, so your own adb never starts one on its port.
+  - The hardware acceleration check reads the emulator's real answer (it showed a wrong result before).
+  - Emulators start with `-no-metrics -crash-report-mode never`: no usage statistics or crash reports to Google.
+  - Only one copy of the app runs at a time.
+  - The app writes its own log, `logs/app.log` (the four previous ones are kept).
+  - Windows: no console windows for the app, the emulator, adb or the acceleration check.
+  - Downloads that stall for 60 seconds fail (and can be resumed) instead of hanging.
 - Approved the v1.0 design: Rust + egui app wrapping Google's official Android Emulator, milestones M1-M5 (`docs/superpowers/specs/2026-12-14-androidemulator-design.md`).
 
 ## 0.1.0 (2026-12-14)

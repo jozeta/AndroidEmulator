@@ -93,7 +93,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 |---|---|---|
 | Component channel (`channel`) | `stable` | Newest release channel offered for components: `stable`, `beta`, `dev`, `canary`. Applies at once. |
 | adb port (`adb_port`) | `5137` | Port of the app's private adb server. 5037 (your normal adb) and ports below 1024 are rejected. Applies the next time the app starts. |
-| Stop devices when the app quits (`stop_devices_on_quit`) | `true` | Stops the devices this app started when you quit. |
+| Stop devices when the app quits (`stop_devices_on_quit`) | `true` | Stops all of this app's running devices when you quit, also those still running from an earlier session. Off: they keep running and the app finds them again at its next start. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
@@ -102,6 +102,15 @@ another folder. It holds `sdk/` (the app's own Android SDK), `avd/` (devices), `
 existing Android SDK or `~/.android`.
 
 **Logs:** emulator output goes to `logs/emulator-<device>-<time>.log`; the 10 newest per device are kept.
+The app's own log is `logs/app.log` (readable only by you; each start begins a new one and the
+previous four are kept as `app.1.log` ... `app.4.log`). Tokens never appear in it.
+
+**Emulator flags:** every device starts with `-grpc <port> -grpc-use-token -qt-hide-window -port
+<console> -no-metrics -crash-report-mode never`, so the emulator sends no usage statistics or crash
+reports to Google.
+
+**One instance:** only one copy of the app runs at a time; starting a second one says
+"AndroidEmulator is already running".
 
 **Screenshots and recordings:** saved in `~/Pictures/AndroidEmulator` (Windows:
 `%USERPROFILE%\Pictures\AndroidEmulator`) as `<device>-<YYYYMMDD-HHMMSS>.png` / `.webm`. The
@@ -143,6 +152,18 @@ background**; open it again from the library.
 
 **Components.** The Components link in the footer shows what is installed, offers updates and
 installs; nothing replaces a component that a running device uses.
+
+**Stop while recording.** Stopping a device (or quitting) while it records stops the recording and
+saves it first; if that isn't possible, the app says so.
+
+## Known limits
+
+- **Recording needs a temporary folder without spaces.** The emulator's recorder can't take a path
+  with spaces; on Windows profiles whose name contains a space, set `TEMP` to a folder without
+  spaces (macOS: `TMPDIR`). Screenshots are not affected.
+- **File names use UTC.** Screenshot and recording names carry the time in UTC, not local time.
+- **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
+- **No live run yet.** M1 has not been run against a real emulator and device end to end.
 
 ## Development
 

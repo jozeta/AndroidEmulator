@@ -29,7 +29,8 @@ About before the first release.
 - **Own SDK only** in the app's data folder; never read or write an existing Android SDK.
 - Wizard offers two device kinds: **Play Store** (google_apis_playstore, no root) and **Research**
   (google_apis, rootable). Unsupported features are disabled with a reason.
-- **egui/eframe** UI; emulator runs with `-qt-hide-window -grpc-use-token`, frames via gRPC
+- **egui/eframe** UI; emulator runs with `-qt-hide-window -grpc-use-token -no-metrics
+  -crash-report-mode never` (no telemetry), frames via gRPC
   `streamScreenshot` at display size. Several devices at once, one window each.
 - **Private adb server** (own port, own `ANDROID_USER_HOME`) plus a "Use with my tools" handoff.
 - M1 shells out to the downloaded `adb` binary on the private port (`-P <port>`) instead of using the
@@ -89,7 +90,9 @@ CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 - Plan before building; implement in small, tested steps (failing test first).
 - Never commit secrets. `.env` files are gitignored; commit only `.env.example` with placeholders.
 - **Private keys** never in logs, settings, exports or crash reports: use redacting newtypes, and
-  `tracing` with a redaction layer.
+  `tracing` with a redaction layer. Today secrets are kept out by the redacting types (`Secret`,
+  `DiscoveryInfo`'s `Debug`); the app logs to `<data>/logs/app.log` (aemu-app `logging.rs`, INFO for
+  our crates, WARN for dependencies). The tracing redaction layer itself is still planned (M3a).
 - **Untrusted data** (device output, APK contents, network bodies, repository XML, downloads) is
   shown as plain text only, size-limited, never rendered as HTML or executed. Zip paths are checked
   for traversal; downloads are checksum-verified before unpacking.
