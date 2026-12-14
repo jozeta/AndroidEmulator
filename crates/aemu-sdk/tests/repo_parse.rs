@@ -148,3 +148,31 @@ fn builds_sys_img_url() {
         "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml"
     );
 }
+
+fn one_archive_xml(url: &str, sha1: &str, size: &str) -> String {
+    format!(
+        r#"<sdk:sdk-repository xmlns:sdk="x"><remotePackage path="p"><revision><major>1</major></revision><archives><archive><complete><size>{size}</size><checksum type="sha1">{sha1}</checksum><url>{url}</url></complete></archive></archives></remotePackage></sdk:sdk-repository>"#
+    )
+}
+
+#[test]
+fn rejects_unsafe_archive_urls_and_bad_checksums() {
+    let sha = "a".repeat(40);
+    for url in ["https://evil.com/x.zip", "../../x.zip", "x.zip?://evil"] {
+        let xml = one_archive_xml(url, &sha, "5");
+        assert!(
+            matches!(parse_repository(&xml, REPO_BASE), Err(SdkError::Xml(_))),
+            "{url}"
+        );
+    }
+    for (sha1, size) in [("", "5"), ("zz", "5"), (sha.as_str(), "0")] {
+        let xml = one_archive_xml("x.zip", sha1, size);
+        assert!(matches!(
+            parse_repository(&xml, REPO_BASE),
+            Err(SdkError::Xml(_))
+        ));
+    }
+    let ok = one_archive_xml("x.zip", &sha.to_uppercase(), "5");
+    let repo = parse_repository(&ok, REPO_BASE).expect("valid");
+    assert_eq!(repo.packages[0].archives[0].sha1, sha);
+}

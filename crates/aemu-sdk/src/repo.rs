@@ -145,15 +145,47 @@ fn channel_from_ref(r: &str) -> Channel {
 }
 
 /// `https://host/a/b/file.xml` + `x.zip` -> `https://host/a/b/x.zip`.
-fn resolve_url(base_url: &str, url: &str) -> String {
-    if url.contains("://") {
-        return url.to_string();
+///
+/// The result must lie under [`REPO_BASE`]: an absolute URL is accepted only if it already
+/// starts with it, and relative URLs must be plain paths (no scheme, `..`, query, etc.).
+fn resolve_url(base_url: &str, url: &str) -> Result<String, SdkError> {
+    let bad = || SdkError::Xml(format!("unsafe archive URL: {url:?}"));
+    let path = url.strip_prefix(REPO_BASE).unwrap_or(url);
+    let plain = !path.is_empty()
+        && path.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && !seg
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || "?#\\@:".contains(c))
+        });
+    if !plain {
+        return Err(bad());
+    }
+    if path.len() != url.len() {
+        return Ok(url.to_string());
     }
     let dir = match base_url.rfind('/') {
         Some(i) => &base_url[..=i],
-        None => "",
+        None => return Err(bad()),
     };
-    format!("{dir}{}", url.trim_start_matches('/'))
+    let full = format!("{dir}{url}");
+    if full.starts_with(REPO_BASE) {
+        Ok(full)
+    } else {
+        Err(bad())
+    }
+}
+
+fn validate_archive(a: &Archive) -> Result<(), SdkError> {
+    if a.sha1.len() != 40 || !a.sha1.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(SdkError::Xml(format!("invalid sha1 for {}", a.url)));
+    }
+    if a.size == 0 {
+        return Err(SdkError::Xml(format!("missing size for {}", a.url)));
+    }
+    Ok(())
 }
 
 fn local_name(e: &BytesStart<'_>) -> String {
@@ -329,10 +361,12 @@ impl Parser<'_> {
                     ("host-arch", "archive") => b.archive.host_arch = Some(t.to_string()),
                     ("size", "complete") => b.archive.size = parse_num(t, "size")?,
                     ("checksum", "complete") => b.archive.sha1 = t.to_ascii_lowercase(),
-                    ("url", "complete") => b.archive.url = resolve_url(self.base_url, t),
+                    ("url", "complete") => b.archive.url = resolve_url(self.base_url, t)?,
                     ("archive", "archives") => {
                         let a = std::mem::replace(&mut b.archive, new_archive());
+                        // Archives without a complete download (e.g. patch-only) are skipped.
                         if !a.url.is_empty() {
+                            validate_archive(&a)?;
                             b.pkg.archives.push(a);
                         }
                     }
@@ -392,4 +426,75 @@ pub fn parse_repository(xml: &str, base_url: &str) -> Result<Repository, SdkErro
         return Err(SdkError::Xml("document is empty or truncated".into()));
     }
     Ok(p.out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIR: &str = "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml";
+
+    #[test]
+    fn resolves_safe_urls() {
+        assert_eq!(
+            resolve_url(DIR, "x.zip").ok().as_deref(),
+            Some("https://dl.google.com/android/repository/sys-img/google_apis/x.zip")
+        );
+        let abs = "https://dl.google.com/android/repository/sys-img/google_apis/x.zip";
+        assert_eq!(resolve_url(DIR, abs).ok().as_deref(), Some(abs));
+    }
+
+    #[test]
+    fn rejects_unsafe_urls() {
+        for u in [
+            "https://evil.com/x.zip",
+            "http://dl.google.com/android/repository/x.zip",
+            "//evil.com/x.zip",
+            "/x.zip",
+            "\\evil\\x.zip",
+            "../../x.zip",
+            "a/./x.zip",
+            "a//x.zip",
+            "x.zip?://evil",
+            "x.zip#f",
+            "user@evil.com/x.zip",
+            "https://dl.google.com/android/repository/../x.zip",
+            "",
+        ] {
+            assert!(resolve_url(DIR, u).is_err(), "{u} should be rejected");
+        }
+        assert!(resolve_url("https://evil.com/a.xml", "x.zip").is_err());
+    }
+
+    #[test]
+    fn rejects_bad_checksum_or_size() {
+        let ok = Archive {
+            host_os: None,
+            host_arch: None,
+            size: 1,
+            sha1: "a".repeat(40),
+            url: "u".into(),
+        };
+        assert!(validate_archive(&ok).is_ok());
+        for bad in [
+            Archive {
+                sha1: String::new(),
+                ..ok.clone()
+            },
+            Archive {
+                sha1: "g".repeat(40),
+                ..ok.clone()
+            },
+            Archive {
+                sha1: "a".repeat(39),
+                ..ok.clone()
+            },
+            Archive {
+                size: 0,
+                ..ok.clone()
+            },
+        ] {
+            assert!(validate_archive(&bad).is_err());
+        }
+    }
 }
