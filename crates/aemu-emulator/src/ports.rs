@@ -17,43 +17,57 @@ fn is_free(port: u16) -> bool {
 /// the emulator does. That surfaces as `EmuError::ExitedEarly`; the caller
 /// retries with the failed console port added to `in_use`.
 pub fn pick_ports(in_use: &[u16]) -> Option<(u16, u16)> {
+    pick_ports_with(in_use, is_free)
+}
+
+/// [`pick_ports`] with the "is this port free" check injected.
+fn pick_ports_with(in_use: &[u16], free: impl Fn(u16) -> bool) -> Option<(u16, u16)> {
     (FIRST_CONSOLE..=LAST_CONSOLE).step_by(2).find_map(|c| {
         let g = FIRST_GRPC + (c - FIRST_CONSOLE);
         let ports = [c, c + 1, g];
-        (!ports.iter().any(|p| in_use.contains(p) || !is_free(*p))).then_some((c, g))
+        (!ports.iter().any(|p| in_use.contains(p) || !free(*p))).then_some((c, g))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
-    fn pick_ports_skips_used() {
+    fn pick_ports_smoke_on_real_ports() {
         let (c, g) = pick_ports(&[]).expect("a free pair");
         assert_eq!(c % 2, 0);
         assert!((5554..=5682).contains(&c));
         assert_eq!(g, 8554 + (c - 5554));
-        let (c2, _) = pick_ports(&[c]).expect("another pair");
-        assert_ne!(c, c2);
-        assert!(c2 > c);
+    }
+
+    #[test]
+    fn pick_ports_skips_used() {
+        let all_free = |_: u16| true;
+        assert_eq!(pick_ports_with(&[], all_free), Some((5554, 8554)));
+        assert_eq!(pick_ports_with(&[5554], all_free), Some((5556, 8556)));
+        // The adb port (console + 1) counts too.
+        assert_eq!(pick_ports_with(&[5555], all_free), Some((5556, 8556)));
     }
 
     #[test]
     fn pick_ports_skips_busy_or_reserved_grpc_port() {
-        let (c, _) = pick_ports(&[]).expect("a free pair");
-        let g = FIRST_GRPC + (c - FIRST_CONSOLE);
+        let all_free = |_: u16| true;
         // in_use covers the gRPC port
-        assert_ne!(pick_ports(&[g]).map(|p| p.0), Some(c));
-        // a listener holds the gRPC port
-        if let Ok(_l) = TcpListener::bind(("127.0.0.1", g)) {
-            assert_ne!(pick_ports(&[]).map(|p| p.0), Some(c));
-        }
+        assert_eq!(pick_ports_with(&[8554], all_free), Some((5556, 8556)));
+        // something else listens on the gRPC port
+        let busy: HashSet<u16> = [8554].into();
+        assert_eq!(
+            pick_ports_with(&[], |p| !busy.contains(&p)),
+            Some((5556, 8556))
+        );
     }
 
     #[test]
     fn pick_ports_none_when_all_used() {
         let all: Vec<u16> = (5554..=5683).collect();
-        assert_eq!(pick_ports(&all), None);
+        assert_eq!(pick_ports_with(&all, |_| true), None);
+        assert_eq!(pick_ports_with(&[], |_| false), None);
     }
 }

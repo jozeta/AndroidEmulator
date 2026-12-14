@@ -22,6 +22,8 @@ use tonic::transport::{Channel, Endpoint};
 pub const MAX_DIMENSION: u32 = 8192;
 /// Largest accepted PNG screenshot.
 const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
+/// Room for protobuf framing around the pixel data.
+const FRAME_SLACK: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Saving or loading a snapshot can take a while.
@@ -98,7 +100,8 @@ impl std::fmt::Debug for EmulatorClient {
 }
 
 fn grpc_err(s: tonic::Status) -> EmuError {
-    EmuError::Grpc(format!("{:?}: {}", s.code(), s.message()))
+    let msg: String = s.message().chars().take(200).collect();
+    EmuError::Grpc(format!("{:?}: {msg}", s.code()))
 }
 
 async fn call<T>(
@@ -115,6 +118,9 @@ impl EmulatorClient {
     /// Connects to `http://127.0.0.1:<grpc_port>` with the discovery-file token.
     pub async fn connect(grpc_port: u16, token: &str) -> Result<Self, EmuError> {
         let secret = Secret::new(token);
+        if token.is_empty() {
+            return Err(EmuError::InvalidArgument("the gRPC token is empty".into()));
+        }
         let mut value: MetadataValue<Ascii> =
             format!("Bearer {}", secret.expose()).parse().map_err(|_| {
                 EmuError::InvalidArgument("the gRPC token is not a valid header".into())
@@ -155,15 +161,22 @@ impl EmulatorClient {
             height,
             ..Default::default()
         };
-        let mut c = self.controller.clone();
+        // tonic's default limit is 4 MiB; a frame at the requested size is bigger.
+        let limit = (width as usize) * (height as usize) * 3 + FRAME_SLACK;
+        let mut c = self.controller.clone().max_decoding_message_size(limit);
         let stream = call(CALL_TIMEOUT, c.stream_screenshot(format))
             .await?
             .into_inner();
-        Ok(stream.filter_map(|item| async move {
+        Ok(stream.filter_map(move |item| async move {
             match item {
                 Err(s) => Some(Err(grpc_err(s))),
                 Ok(img) => {
                     let (w, h) = img.format.as_ref().map_or((0, 0), |f| (f.width, f.height));
+                    // The emulator may scale down, never up.
+                    if w > width || h > height {
+                        tracing::warn!("dropped a screen frame larger than requested");
+                        return None;
+                    }
                     match Frame::validated(w, h, img.seq, img.image) {
                         Ok(f) => Some(Ok(f)),
                         Err(e) => {
@@ -182,7 +195,10 @@ impl EmulatorClient {
             format: pb::image_format::ImgFormat::Png as i32,
             ..Default::default()
         };
-        let mut c = self.controller.clone();
+        let mut c = self
+            .controller
+            .clone()
+            .max_decoding_message_size(MAX_PNG_BYTES + FRAME_SLACK);
         let img = call(CALL_TIMEOUT, c.get_screenshot(format))
             .await?
             .into_inner()

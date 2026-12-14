@@ -42,9 +42,9 @@ impl ConsoleCommand {
                 let p = path.to_str().ok_or_else(|| {
                     EmuError::InvalidArgument("recording path is not valid UTF-8".into())
                 })?;
-                if p.is_empty() || p.chars().any(char::is_control) {
+                if p.is_empty() || p.chars().any(|c| c.is_control() || c.is_whitespace()) {
                     return Err(EmuError::InvalidArgument(
-                        "recording path is empty or has control characters".into(),
+                        "recording path is empty or has whitespace or control characters".into(),
                     ));
                 }
                 Ok(format!("screenrecord start {p}"))
@@ -265,7 +265,14 @@ mod tests {
             ConsoleCommand::ScreenRecordStop.render().unwrap(),
             "screenrecord stop"
         );
-        for bad in ["/tmp/x\nkill", "/tmp/x\rkill", "", "/tmp/\0x"] {
+        for bad in [
+            "/tmp/x\nkill",
+            "/tmp/x\rkill",
+            "",
+            "/tmp/\0x",
+            "/Users/u/Library/Application Support/x.webm",
+            "/tmp/a\tb",
+        ] {
             let r = ConsoleCommand::ScreenRecordStart(PathBuf::from(bad)).render();
             assert!(matches!(r, Err(EmuError::InvalidArgument(_))), "{bad:?}");
         }

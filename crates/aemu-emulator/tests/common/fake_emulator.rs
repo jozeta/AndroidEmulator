@@ -19,6 +19,8 @@ pub const FAKE_PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
 pub struct Fake {
     pub log: Arc<Mutex<Vec<String>>>,
     pub snapshots: Arc<Mutex<Vec<String>>>,
+    /// When set, stream frames one pixel wider than requested.
+    pub oversize: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Fake {
@@ -109,7 +111,11 @@ impl EmulatorController for Fake {
             "stream_screenshot format={} {}x{}",
             f.format, f.width, f.height
         ));
-        let (w, h) = (f.width, f.height);
+        let (w, h) = if self.oversize.load(std::sync::atomic::Ordering::SeqCst) {
+            (f.width + 1, f.height)
+        } else {
+            (f.width, f.height)
+        };
         let n = (w * h * 3) as usize;
         // One truncated frame (must be dropped), then three good ones.
         let items = vec![

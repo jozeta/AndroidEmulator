@@ -7,28 +7,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
     let proto_dir = manifest.join("../../proto");
     let protoc = protoc_bin_vendored::protoc_bin_path()?;
-    // SAFETY: the build script is single-threaded when it sets this.
-    unsafe { std::env::set_var("PROTOC", protoc) };
     let include = protoc_bin_vendored::include_path()?;
 
-    // `snapshot.proto` is imported by `snapshot_service.proto` and not compiled
-    // on its own. The vendored copy is currently a one-line link target instead
-    // of the real file; until it is replaced, a stub with the one message the
-    // service refers to (`Snapshot`, whose fields we never read) is used.
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
-    let mut includes = Vec::new();
-    let vendored = std::fs::read_to_string(proto_dir.join("snapshot.proto")).unwrap_or_default();
-    if !vendored.contains("syntax") {
-        let stub_dir = out_dir.join("proto-stub");
-        std::fs::create_dir_all(&stub_dir)?;
-        std::fs::write(
-            stub_dir.join("snapshot.proto"),
-            "syntax = \"proto3\";\npackage emulator_snapshot;\nmessage Snapshot {}\n",
-        )?;
-        includes.push(stub_dir);
+    // `snapshot.proto` is only imported by `snapshot_service.proto`, but it must
+    // be a real proto file: fail early with a clear message if it is not.
+    let snapshot = std::fs::read_to_string(proto_dir.join("snapshot.proto")).map_err(|e| {
+        format!("proto/snapshot.proto is missing or unreadable ({e}); vendor the real file")
+    })?;
+    if !snapshot.contains("syntax") {
+        return Err(
+            "proto/snapshot.proto has no `syntax` line (a link placeholder?); \
+                    vendor the real file"
+                .into(),
+        );
     }
-    includes.push(proto_dir.clone());
-    includes.push(include);
+    let includes = vec![proto_dir.clone(), include];
 
     let files = ["emulator_controller.proto", "snapshot_service.proto"];
     let paths: Vec<PathBuf> = files.iter().map(|f| proto_dir.join(f)).collect();
@@ -38,9 +31,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
 
     // The server half is only used by the in-process fake emulator in tests.
+    let mut config = tonic_prost_build::Config::new();
+    config.protoc_executable(protoc);
     tonic_prost_build::configure()
         .build_client(true)
         .build_server(true)
-        .compile_protos(&paths, &includes)?;
+        .compile_with_config(config, &paths, &includes)?;
     Ok(())
 }

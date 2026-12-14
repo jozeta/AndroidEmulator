@@ -106,3 +106,33 @@ async fn token_with_control_characters_is_refused() {
         Err(EmuError::InvalidArgument(_))
     ));
 }
+
+#[tokio::test]
+async fn frames_larger_than_the_default_message_limit_arrive() {
+    let (port, _fake, _task) = start(TOKEN).await;
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    // 1080 x 1400 x 3 = 4.5 MB, over tonic's 4 MiB default.
+    let frames: Vec<_> = c.stream_screen(1080, 1400).await.unwrap().collect().await;
+    assert_eq!(frames.len(), 3);
+    for f in frames {
+        assert_eq!(f.unwrap().rgb.len(), 1080 * 1400 * 3);
+    }
+}
+
+#[tokio::test]
+async fn frames_bigger_than_requested_are_dropped() {
+    let (port, fake, _task) = start(TOKEN).await;
+    fake.oversize
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    let frames: Vec<_> = c.stream_screen(4, 2).await.unwrap().collect().await;
+    assert!(frames.is_empty(), "{frames:?}");
+}
+
+#[tokio::test]
+async fn empty_token_is_refused() {
+    assert!(matches!(
+        EmulatorClient::connect(1, "").await,
+        Err(EmuError::InvalidArgument(_))
+    ));
+}
