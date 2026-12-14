@@ -1,8 +1,33 @@
-# --- Baseline: macOS, Claude Code and secrets ---
+# macOS
 .DS_Store
 ._*
+.AppleDouble
+.LSOverride
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.lnk
+*.stackdump
+~$*
+# Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+# Claude Code and its tools
 .claude/settings.local.json
+.claude/worktrees/
+.worktrees/
+.superpowers/
 .remember/
+.playwright-mcp/
+PRODUCT_RESEARCH_AND_FEATURE_ROADMAP.md
+# Secrets
 .env
 .env.*
 !.env.example
@@ -10,11 +35,9 @@
 *.key
 *.p12
 *.pfx
-
-# Editors
-.vscode/
-.idea/
-*.swp
+# Logs
+*.log
+logs/
 
 # Rust
 target/
