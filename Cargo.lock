@@ -7,8 +7,10 @@ name = "aemu-avd"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tempfile",
  "thiserror",
  "toml",
+ "tracing",
 ]
 
 [[package]]
