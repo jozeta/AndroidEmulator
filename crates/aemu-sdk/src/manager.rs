@@ -357,6 +357,8 @@ impl ComponentManager {
             let _ = events.try_send(progress(Phase::Downloading, p.done, p.total));
         };
         download_verified(&client, archive, &zip, &on_progress, cancel).await?;
+        // The verified archive is removed on every exit path from here on.
+        let _zip_guard = RemoveOnDrop(zip.clone());
 
         let send = |phase: Phase| events.send(progress(phase, archive.size, archive.size));
         let _ = send(Phase::Verifying).await;
@@ -366,15 +368,23 @@ impl ComponentManager {
         let _ = send(Phase::Unpacking).await;
         let sdk = self.paths.sdk.clone();
         let (zip2, pkg2, sha1) = (zip.clone(), pkg.clone(), archive.sha1.clone());
-        let result =
+        let installed =
             tokio::task::spawn_blocking(move || install_atomically(&zip2, &sdk, &pkg2, &sha1))
                 .await
-                .map_err(|e| SdkError::Io(io::Error::other(e.to_string())))?;
+                .map_err(|e| SdkError::Io(io::Error::other(e.to_string())))??;
         let _ = send(Phase::Finalizing).await;
-        if let Err(e) = std::fs::remove_file(&zip) {
+        Ok(installed)
+    }
+}
+
+/// Deletes a file when dropped.
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
             tracing::warn!(error = %e, "could not remove the downloaded archive");
         }
-        result
     }
 }
 

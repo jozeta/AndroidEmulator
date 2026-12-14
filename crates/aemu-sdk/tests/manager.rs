@@ -117,7 +117,7 @@ fn failing(name: &str) -> Box<dyn ComponentSource> {
     })
 }
 
-fn paths() -> (tempfile::TempDir, AppPaths) {
+fn temp_paths() -> (tempfile::TempDir, AppPaths) {
     let dir = tempfile::tempdir().unwrap();
     let p = AppPaths::from_root(dir.path().to_path_buf());
     (dir, p)
@@ -165,7 +165,7 @@ fn big_free(_: &Path) -> std::io::Result<u64> {
 
 #[tokio::test]
 async fn refresh_merges_sources() {
-    let (_d, paths) = paths();
+    let (_d, paths) = temp_paths();
     let mut m = ComponentManager::new(
         paths,
         host(),
@@ -190,23 +190,17 @@ async fn refresh_merges_sources() {
     assert_eq!(m.warnings().len(), 1);
     assert!(m.warnings()[0].contains('c'));
 
-    let mut all_fail =
-        ComponentManager::new(paths_only(), host(), vec![failing("x"), failing("y")]);
+    let (_d2, p2) = temp_paths();
+    let mut all_fail = ComponentManager::new(p2, host(), vec![failing("x"), failing("y")]);
     assert!(matches!(
         all_fail.refresh().await,
         Err(SdkError::Network(_))
     ));
 }
 
-fn paths_only() -> AppPaths {
-    let (d, p) = paths();
-    std::mem::forget(d);
-    p
-}
-
 #[tokio::test]
 async fn system_images_filtered_by_host_abi_and_tag() {
-    let (_d, paths) = paths();
+    let (_d, paths) = temp_paths();
     let mut obsolete = image(
         "system-images;android-30;google_apis;arm64-v8a",
         "30",
@@ -281,7 +275,7 @@ async fn system_images_filtered_by_host_abi_and_tag() {
 #[tokio::test]
 async fn install_requires_license() {
     let server = MockServer::start().await;
-    let (_d, paths) = paths();
+    let (_d, paths) = temp_paths();
     let lic = License {
         id: "android-sdk-license".into(),
         text: "Terms".into(),
@@ -335,7 +329,7 @@ async fn install_requires_license() {
 #[tokio::test]
 async fn install_pulls_dependencies_first() {
     let server = MockServer::start().await;
-    let (_d, paths) = paths();
+    let (_d, paths) = temp_paths();
     let emu = served(&server, "emulator", 1, &[], None).await;
     let img = served(
         &server,
@@ -376,7 +370,7 @@ async fn install_pulls_dependencies_first() {
 #[tokio::test]
 async fn install_reports_progress_phases_in_order() {
     let server = MockServer::start().await;
-    let (_d, paths) = paths();
+    let (_d, paths) = temp_paths();
     let emu = served(&server, "emulator", 1, &[], None).await;
     let mut m = ComponentManager::new(paths, host(), vec![source("a", repo(vec![emu]))])
         .with_free_space_fn(Box::new(big_free));
@@ -413,7 +407,7 @@ async fn install_reports_progress_phases_in_order() {
 
 #[tokio::test]
 async fn disk_full_is_reported() {
-    let (_d, paths) = paths();
+    let (_d, paths) = temp_paths();
     let mut m = ComponentManager::new(
         paths,
         host(),
@@ -456,4 +450,114 @@ fn user_error_copy_for_checksum() {
         "Try again. If it keeps happening, your network may be altering downloads."
     );
     assert!(e.details.contains("checksum"));
+}
+
+#[tokio::test]
+async fn cyclic_dependencies_terminate() {
+    let server = MockServer::start().await;
+    let (_d, paths) = temp_paths();
+    let a = served(&server, "a", 1, &["b"], None).await;
+    let b = served(&server, "b", 1, &["a"], None).await;
+    let mut m = ComponentManager::new(paths, host(), vec![source("s", repo(vec![a, b]))])
+        .with_free_space_fn(Box::new(big_free));
+    m.refresh().await.unwrap();
+    let (tx, rx) = mpsc::channel(256);
+    let res = m.install("a", tx, CancellationToken::new()).await.unwrap();
+    assert_eq!(res.path, "a");
+    let order: Vec<String> = drain(rx)
+        .await
+        .into_iter()
+        .filter_map(|e| match e {
+            ComponentEvent::Installed(c) => Some(c.path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, vec!["b", "a"]);
+}
+
+#[tokio::test]
+async fn cancel_reports_and_keeps_part_file() {
+    let (_d, paths) = temp_paths();
+    let sdk = paths.sdk.clone();
+    let mut p = pkg("emulator", 1, Channel::Stable);
+    p.archives[0].sha1 = "ab".repeat(20);
+    let part = sdk
+        .join(".downloads")
+        .join(format!("{}.zip.part", "ab".repeat(20)));
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, b"partial").unwrap();
+    let mut m = ComponentManager::new(paths, host(), vec![source("s", repo(vec![p]))])
+        .with_free_space_fn(Box::new(big_free));
+    m.refresh().await.unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let (tx, rx) = mpsc::channel(16);
+    let err = m.install("emulator", tx, cancel).await.unwrap_err();
+    assert!(matches!(err, SdkError::Cancelled), "{err:?}");
+    let events = drain(rx).await;
+    assert!(matches!(
+        events.last(),
+        Some(ComponentEvent::Failed { error, .. }) if error.title == "Download cancelled"
+    ));
+    assert!(part.exists(), "the .part file must stay for resuming");
+}
+
+#[tokio::test]
+async fn updates_lists_newer_stable_revisions() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mk = || AppPaths::from_root(dir.path().to_path_buf());
+    let v1 = served(&server, "emulator", 1, &[], None).await;
+    let mut m = ComponentManager::new(mk(), host(), vec![source("s", repo(vec![v1]))])
+        .with_free_space_fn(Box::new(big_free));
+    m.refresh().await.unwrap();
+    let (tx, _rx) = mpsc::channel(256);
+    m.install("emulator", tx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(m.updates().is_empty());
+
+    let v2 = pkg("emulator", 2, Channel::Stable);
+    let v3_beta = pkg("emulator", 3, Channel::Beta);
+    let mut m2 = ComponentManager::new(mk(), host(), vec![source("s", repo(vec![v2, v3_beta]))]);
+    m2.refresh().await.unwrap();
+    let ups = m2.updates();
+    assert_eq!(ups.len(), 1);
+    assert_eq!(ups[0].0.revision, rev(1));
+    assert_eq!(ups[0].1.revision, rev(2));
+}
+
+#[tokio::test]
+async fn license_refusal_emits_failed_event() {
+    let (_d, paths) = temp_paths();
+    let mut p = pkg("emulator", 1, Channel::Stable);
+    p.license_ref = Some("lic".into());
+    let mut m = ComponentManager::new(
+        paths,
+        host(),
+        vec![source(
+            "s",
+            Repository {
+                licenses: vec![License {
+                    id: "lic".into(),
+                    text: "t".into(),
+                }],
+                packages: vec![p],
+            },
+        )],
+    )
+    .with_free_space_fn(Box::new(big_free));
+    m.refresh().await.unwrap();
+    let (tx, rx) = mpsc::channel(16);
+    let err = m
+        .install("emulator", tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::LicenseNotAccepted { .. }));
+    let events = drain(rx).await;
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        &events[0],
+        ComponentEvent::Failed { path, error } if path == "emulator" && error.title == "License not accepted"
+    ));
 }
