@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd"]
+members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator"]
 
 [workspace.package]
 version = "0.1.0"
@@ -32,6 +32,8 @@ fs4 = "1"
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
 hex = "0.4"
+libc = "0.2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 # dev
 wiremock = "0.6"
 tempfile = "3"

@@ -1,0 +1,262 @@
+//! Emulator discovery files (`pid_<pid>.ini`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+#[derive(Clone)]
+pub struct DiscoveryInfo {
+    pub pid: u32,
+    pub grpc_port: Option<u16>,
+    pub grpc_token: Option<String>,
+    pub avd_id: Option<String>,
+    pub avd_dir: Option<PathBuf>,
+    pub console_port: Option<u16>,
+    pub adb_port: Option<u16>,
+    pub emulator_version: Option<String>,
+}
+
+impl std::fmt::Debug for DiscoveryInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoveryInfo")
+            .field("pid", &self.pid)
+            .field("grpc_port", &self.grpc_port)
+            .field(
+                "grpc_token",
+                &self.grpc_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("avd_id", &self.avd_id)
+            .field("avd_dir", &self.avd_dir)
+            .field("console_port", &self.console_port)
+            .field("adb_port", &self.adb_port)
+            .field("emulator_version", &self.emulator_version)
+            .finish()
+    }
+}
+
+/// Parses the `key=value` lines of a discovery file. The `cmdline` key is
+/// ignored on purpose (it can contain the token flag and paths).
+pub fn parse_discovery(text: &str, pid: u32) -> DiscoveryInfo {
+    let mut map: HashMap<&str, &str> = HashMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            map.entry(k.trim()).or_insert(v.trim());
+        }
+    }
+    let num = |k: &str| map.get(k).and_then(|v| v.parse::<u16>().ok());
+    let text_of = |k: &str| {
+        map.get(k)
+            .filter(|v| !v.is_empty())
+            .map(|v| (*v).to_string())
+    };
+    DiscoveryInfo {
+        pid,
+        grpc_port: num("grpc.port"),
+        grpc_token: text_of("grpc.token"),
+        avd_id: text_of("avd.id").or_else(|| text_of("avd.name")),
+        avd_dir: text_of("avd.dir").map(PathBuf::from),
+        console_port: num("port.serial"),
+        adb_port: num("port.adb"),
+        emulator_version: text_of("emulator.version"),
+    }
+}
+
+/// Folders where the emulator writes `pid_<pid>.ini`, most likely first
+/// (on Windows the temp dir comes first because it is the real location).
+pub fn discovery_dirs(user_home: &Path) -> Vec<PathBuf> {
+    let tail = Path::new("avd").join("running");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Some(base) = directories::BaseDirs::new() {
+        dirs.push(
+            base.home_dir()
+                .join("Library/Caches/TemporaryItems")
+                .join(&tail),
+        );
+    }
+    dirs.push(std::env::temp_dir().join(&tail));
+    dirs.push(user_home.join(&tail));
+    let mut seen: Vec<PathBuf> = Vec::new();
+    dirs.retain(|d| {
+        let new = !seen.contains(d);
+        if new {
+            seen.push(d.clone());
+        }
+        new
+    });
+    dirs
+}
+
+/// A parsed discovery file with its file modification time.
+pub(crate) struct Entry {
+    pub info: DiscoveryInfo,
+    pub modified: Option<SystemTime>,
+}
+
+fn pid_from_name(name: &str) -> Option<u32> {
+    name.strip_prefix("pid_")?
+        .strip_suffix(".ini")?
+        .parse()
+        .ok()
+}
+
+/// Reads every `pid_<pid>.ini` in `dirs` whose pid is alive and whose `avd.dir`
+/// is a direct child of `our_avd_home` (both canonicalised).
+pub(crate) fn scan_entries(dirs: &[PathBuf], our_avd_home: &Path) -> Vec<Entry> {
+    let Ok(home) = std::fs::canonicalize(our_avd_home) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let Some(pid) = name.to_str().and_then(pid_from_name) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(ent.path()) else {
+                continue;
+            };
+            let info = parse_discovery(&text, pid);
+            let ours = info
+                .avd_dir
+                .as_ref()
+                .and_then(|d| std::fs::canonicalize(d).ok())
+                .is_some_and(|d| d.parent() == Some(home.as_path()));
+            if ours && pid_alive(pid) {
+                let modified = ent.metadata().and_then(|m| m.modified()).ok();
+                out.push(Entry { info, modified });
+            }
+        }
+    }
+    out
+}
+
+pub fn scan_running(dirs: &[PathBuf], our_avd_home: &Path) -> Vec<DiscoveryInfo> {
+    scan_entries(dirs, our_avd_home)
+        .into_iter()
+        .map(|e| e.info)
+        .collect()
+}
+
+/// Whether a process with this pid exists.
+#[cfg(unix)]
+pub fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Whether a process with this pid exists and has not exited.
+#[cfg(windows)]
+pub fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain Win32 calls; the handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        ok && code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "emulator.build=15917651\navd.id=Pixel_10\nemulator.version=37.1.11.0\nport.serial=5600\nport.adb=5601\navd.name=Pixel 10\navd.dir=/Users/zeta/.android/avd/Pixel_10.avd\ncmdline=\"/x/qemu\" \"-avd\" \"Pixel_10\" \"-grpc-use-token\"\ngrpc.token=REDACTED_TEST_TOKEN\nlauncher.dir=/x\ngrpc.allowlist=/x/a.json\ngrpc.port=8600\n";
+
+    #[test]
+    fn parse_discovery_reads_keys() {
+        let d = parse_discovery(SAMPLE, 42);
+        assert_eq!(d.pid, 42);
+        assert_eq!(d.grpc_port, Some(8600));
+        assert_eq!(d.grpc_token.as_deref(), Some("REDACTED_TEST_TOKEN"));
+        assert_eq!(d.avd_id.as_deref(), Some("Pixel_10"));
+        assert_eq!(
+            d.avd_dir,
+            Some(PathBuf::from("/Users/zeta/.android/avd/Pixel_10.avd"))
+        );
+        assert_eq!(d.console_port, Some(5600));
+        assert_eq!(d.adb_port, Some(5601));
+        assert_eq!(d.emulator_version.as_deref(), Some("37.1.11.0"));
+    }
+
+    #[test]
+    fn avd_id_falls_back_to_name() {
+        let d = parse_discovery("avd.name=Pixel 10\r\nport.serial=bogus\n", 1);
+        assert_eq!(d.avd_id.as_deref(), Some("Pixel 10"));
+        assert_eq!(d.console_port, None);
+    }
+
+    #[test]
+    fn discovery_debug_redacts_token() {
+        let d = parse_discovery(SAMPLE, 42);
+        let s = format!("{d:?}");
+        assert!(!s.contains("REDACTED_TEST_TOKEN"));
+        assert!(s.contains("redacted"));
+        assert!(s.contains("8600"));
+    }
+
+    #[test]
+    fn discovery_dirs_include_fallbacks_without_duplicates() {
+        let home = Path::new("/h/user");
+        let dirs = discovery_dirs(home);
+        assert!(dirs.contains(&home.join("avd").join("running")));
+        assert!(dirs.contains(&std::env::temp_dir().join("avd").join("running")));
+        let mut sorted = dirs.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), dirs.len());
+        #[cfg(target_os = "macos")]
+        assert!(dirs[0].ends_with("Library/Caches/TemporaryItems/avd/running"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_running_filters_foreign_and_dead() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("avd");
+        let mine = home.join("A.avd");
+        let other = tmp.path().join("other").join("B.avd");
+        std::fs::create_dir_all(mine.join("sub")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let run = tmp.path().join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let w = |name: &str, dir: &Path| {
+            std::fs::write(
+                run.join(name),
+                format!("avd.id=A\navd.dir={}\ngrpc.port=1\n", dir.display()),
+            )
+            .unwrap();
+        };
+        let me = std::process::id();
+        let parent = std::os::unix::process::parent_id();
+        w(&format!("pid_{me}.ini"), &mine);
+        // dead pid
+        w("pid_4000000.ini", &mine);
+        // alive but a foreign avd dir
+        w("pid_1.ini", &other);
+        // alive but not a direct child of the avd home
+        w(&format!("pid_{parent}.ini"), &mine.join("sub"));
+        std::fs::write(run.join("junk.txt"), "x").unwrap();
+        let found = scan_running(&[run, tmp.path().join("missing")], &home);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].pid, me);
+    }
+}
