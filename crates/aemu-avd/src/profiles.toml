@@ -1,0 +1,59 @@
+[[profile]]
+id = "medium_phone"
+name = "Medium Phone"
+manufacturer = "Generic"
+form_factor = "phone"
+width = 1080
+height = 2400
+density = 420
+ram_mb = 2048
+storage_gb = 8
+cores = 4
+
+[[profile]]
+id = "pixel_9"
+name = "Pixel 9"
+manufacturer = "Google"
+form_factor = "phone"
+width = 1080
+height = 2424
+density = 420
+ram_mb = 2048
+storage_gb = 8
+cores = 4
+
+[[profile]]
+id = "pixel_9_pro_xl"
+name = "Pixel 9 Pro XL"
+manufacturer = "Google"
+form_factor = "phone"
+width = 1344
+height = 2992
+density = 480
+ram_mb = 2048
+storage_gb = 8
+cores = 4
+
+[[profile]]
+id = "medium_tablet"
+name = "Medium Tablet"
+manufacturer = "Generic"
+form_factor = "tablet"
+width = 2560
+height = 1600
+density = 320
+ram_mb = 3072
+storage_gb = 8
+cores = 4
+
+[[profile]]
+id = "pixel_tablet"
+name = "Pixel Tablet"
+manufacturer = "Google"
+form_factor = "tablet"
+width = 2560
+height = 1600
+density = 320
+ram_mb = 3072
+storage_gb = 8
+cores = 4

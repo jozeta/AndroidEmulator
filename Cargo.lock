@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "aemu-avd"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "aemu-platform"
 version = "0.1.0"
 dependencies = [
