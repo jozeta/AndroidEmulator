@@ -20,15 +20,11 @@ jobs:
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    # Signing secrets are mapped to the environment once, so steps can test them.
+    # Only booleans at job level; each secret is mapped onto the one step that needs it,
+    # so installs and builds never see the signing material.
     env:
-      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-      APPLE_ID: ${{ secrets.APPLE_ID }}
-      APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
-      WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+      HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+      HAS_WINDOWS_CERT: ${{ secrets.WINDOWS_CERTIFICATE != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,12 +32,15 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+        run: cargo install cargo-packager --locked --version 0.11.8
       - name: Build release binary
         run: cargo build --release --locked -p aemu-app --target ${{ matrix.target }}
 
       - name: Import Apple certificate
-        if: ${{ runner.os == 'macOS' && env.APPLE_CERTIFICATE != '' }}
+        if: ${{ runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true' }}
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
         run: |
           echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security create-keychain -p "" build.keychain
@@ -50,10 +49,14 @@ jobs:
           security import "$RUNNER_TEMP/cert.p12" -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "" build.keychain
           rm "$RUNNER_TEMP/cert.p12"
-      # Signs and notarizes when the Apple secrets above exist (cargo-packager reads
+      # Signs and notarizes when the Apple secrets exist (cargo-packager reads
       # APPLE_* from the environment); otherwise the build is unsigned.
       - name: Package (macOS)
         if: ${{ runner.os == 'macOS' }}
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         working-directory: crates/aemu-app
         run: cargo packager --release --target ${{ matrix.target }} --formats app,dmg
 
@@ -62,7 +65,10 @@ jobs:
         working-directory: crates/aemu-app
         run: cargo packager --release --target ${{ matrix.target }} --formats nsis
       - name: Sign Windows installer
-        if: ${{ runner.os == 'Windows' && env.WINDOWS_CERTIFICATE != '' }}
+        if: ${{ runner.os == 'Windows' && env.HAS_WINDOWS_CERT == 'true' }}
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         shell: pwsh
         run: |
           $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'

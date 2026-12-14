@@ -12,7 +12,12 @@ The research behind it is in `reports/Android emulator wrapper research.md` (loc
 
 Status: milestone M1 (emulator manager) is implemented on branch `m1-emulator-manager`; the live
 end-to-end check with a real device is still pending (the owner runs it), and the README's
-screenshots other than first run are to be added after it.
+screenshots other than first run are to be added after it. Only macOS has been exercised so far;
+Windows is untested.
+
+**Open release blocker:** third-party license notices (egui fonts OFL-1.1/Ubuntu-font-1.0 and all
+crate licenses) must ship with any distributed binary. Generate a notices file and link it from
+About before the first release.
 
 ## Decisions (don't reopen without the owner)
 
@@ -96,7 +101,8 @@ CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 - Version 0.1.0 (in `VERSION`). Show it in the app (library footer and About window, read from that
   file). Bump it on every push that changes the app (patch: fixes, minor: features, major: breaking
   changes), and in the same commit move "Unreleased" under the new version and update the README's
-  version and "What's new".
+  version and "What's new". Also keep `version` in `[package.metadata.packager]` of
+  `crates/aemu-app/Cargo.toml` equal to `VERSION`.
 - The README stays detailed: what it is, installation, configuration and settings, how-tos, and
   screenshots in a grid with a caption under each.
 - There is no GitHub remote yet. Don't push or create repos unless asked.

@@ -104,7 +104,7 @@ existing Android SDK or `~/.android`.
 **Logs:** emulator output goes to `logs/emulator-<device>-<time>.log`; the 10 newest per device are kept.
 
 **Screenshots and recordings:** saved in `~/Pictures/AndroidEmulator` (Windows:
-`%USERPROFILE%\Pictures\AndroidEmulator`) as `<device>-<YYYYMMDD-HHMMSS>.png` / `.mp4`. The
+`%USERPROFILE%\Pictures\AndroidEmulator`) as `<device>-<YYYYMMDD-HHMMSS>.png` / `.webm`. The
 time in the file name is UTC.
 
 **Planned for later milestones:** a proxy that listens on `127.0.0.1` only, with an optional upstream
@@ -112,8 +112,7 @@ proxy (e.g. Burp).
 
 ## How to
 
-**First run.** Start the app. Read and accept the license (the Accept button unlocks after you have
-scrolled through it), check that acceleration shows Ready (on Windows follow the steps if it says
+**First run.** Start the app. Read and accept the license (the Accept button unlocks after a short delay), check that acceleration shows Ready (on Windows follow the steps if it says
 Needs setup), then click Download and install. Progress is shown; every download is verified
 before it is unpacked.
 
@@ -122,8 +121,8 @@ the Android version, the device and a name. Hardware (RAM, cores, storage) is un
 system image is downloaded first if needed.
 
 **Start and stop.** Use Start in the library; the device window opens when Android is running (or
-click Open on a running device). Stop shuts down cleanly. Restart, Edit, Clone and Delete are
-in the device's menu; Edit, Clone and Delete need the device stopped. Unavailable actions are
+click Open on a running device). Stop shuts down cleanly, and Restart is a button next to it. Edit, Clone and Delete are
+in the device's menu and need the device stopped. Unavailable actions are
 greyed out with the reason.
 
 **Snapshots.** In the device window, Snapshots saves the current state under a name and restores
@@ -173,8 +172,8 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
 
 ## Security
 
-See [SECURITY.md](SECURITY.md). Private CA keys stay in the OS keystore and never appear in logs or
-exports; all local services listen on `127.0.0.1` only; downloads are checksum-verified.
+See [SECURITY.md](SECURITY.md). Planned for M3a: private CA keys stay in the OS keystore and never appear in logs or
+exports. Already true: all local services listen on `127.0.0.1` only; downloads are checksum-verified.
 
 ## License
 
