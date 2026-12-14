@@ -45,6 +45,26 @@ fn settings_defaults_and_roundtrip() {
     assert!(warning.is_some());
     std::fs::write(&file, "this is = = not toml").unwrap();
     assert!(Settings::load(&file).1.is_some());
+
+    // The user's normal adb port and privileged ports are refused; every
+    // warning is kept.
+    for bad in [5037, 80, 1023] {
+        std::fs::write(&file, format!("adb_port = {bad}\n")).unwrap();
+        let (s, warning) = Settings::load(&file);
+        assert_eq!(s.adb_port, 5137, "{bad}");
+        assert!(warning.unwrap().contains(&bad.to_string()));
+    }
+    std::fs::write(&file, "adb_port = 5037\nchannel = \"nightly\"\n").unwrap();
+    let w = Settings::load(&file).1.unwrap();
+    assert!(w.contains("5037") && w.contains("nightly"), "{w}");
+
+    // Saving is atomic: no temporary file is left behind.
+    Settings::default().save(&file).unwrap();
+    let names: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("settings.toml")]);
 }
 
 #[cfg(unix)]
@@ -64,6 +84,9 @@ mod unix {
         paths: AppPaths,
         run: PathBuf,
         adb_log: PathBuf,
+        /// A free port per harness: tests run in parallel, each with its own
+        /// private adb server port.
+        adb_port: u16,
         handle: Option<CoreHandle>,
         seen: Vec<Event>,
     }
@@ -83,11 +106,18 @@ mod unix {
             let bin = tmp.path().join("bin");
             private_dir(&bin);
             let (_, adb_log) = fake_adb(&bin, "exit 0");
+            let adb_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            std::fs::write(&paths.settings_file, format!("adb_port = {adb_port}\n")).unwrap();
             Harness {
                 tmp,
                 paths,
                 run,
                 adb_log,
+                adb_port,
                 handle: None,
                 seen: vec![],
             }
@@ -312,7 +342,8 @@ mod unix {
         // The private adb server was started lazily on our port.
         let adb = argv(&h.adb_log);
         assert!(
-            adb.windows(3).any(|w| w == ["-P", "5137", "start-server"]),
+            adb.windows(3)
+                .any(|w| w == ["-P", &h.adb_port.to_string(), "start-server"]),
             "{adb:?}"
         );
 
@@ -480,7 +511,8 @@ mod unix {
     fn quit_without_stop_leaves_device_running() {
         let mut h = Harness::new();
         let id = h.create("Phone");
-        h.start(h.options(RUN_FOREVER));
+        // The emulator writes again after the app's runtime is gone.
+        h.start(h.options("sleep 1\necho after-quit\necho after-quit-err >&2\nsleep 600 &\nwait"));
         h.send(Command::StartDevice {
             id: id.clone(),
             cold_boot: false,
@@ -489,7 +521,7 @@ mod unix {
         h.wait_state(&id, |s| *s == RunState::Running);
         let pid = h.emulator_pid(&id);
         h.quit(false);
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(2000));
         let alive = pid_alive(pid);
         kill_group(pid);
         assert!(alive, "the detached emulator was stopped");
@@ -518,7 +550,8 @@ mod unix {
         h.wait_error("name can't be used");
         h.send(Command::CopyToolsEnv);
         let e = h.wait_for("clipboard", |e| matches!(e, Event::Clipboard(_)));
-        assert!(matches!(e, Event::Clipboard(t) if t == "ADB_SERVER_SOCKET=tcp:127.0.0.1:5137"));
+        let want = format!("ADB_SERVER_SOCKET=tcp:127.0.0.1:{}", h.adb_port);
+        assert!(matches!(e, Event::Clipboard(t) if t == want));
         h.quit(true);
     }
 
@@ -676,6 +709,213 @@ mod unix {
         let _ = child.kill();
         let _ = child.wait();
         assert!(alive);
+        h.quit(true);
+    }
+
+    #[test]
+    fn components_view_offers_only_base_images_from_real_fixtures() {
+        use aemu_sdk::{Repository, parse_repository, sys_img_url};
+        use futures::future::BoxFuture;
+
+        struct Fixture(&'static str);
+        impl ComponentSource for Fixture {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn fetch<'a>(
+                &'a self,
+                _c: &'a reqwest::Client,
+            ) -> BoxFuture<'a, Result<Repository, aemu_sdk::SdkError>> {
+                Box::pin(async move {
+                    let path = format!(
+                        "{}/../aemu-sdk/tests/fixtures/sys-img-{}.xml",
+                        env!("CARGO_MANIFEST_DIR"),
+                        self.0
+                    );
+                    let xml = std::fs::read_to_string(path).unwrap();
+                    parse_repository(&xml, &sys_img_url(self.0))
+                })
+            }
+        }
+
+        let mut h = Harness::new();
+        let mut opts = h.options(RUN_FOREVER);
+        opts.sources = Some(vec![
+            Box::new(Fixture("google_apis")),
+            Box::new(Fixture("google_apis_playstore")),
+        ]);
+        h.start(opts);
+        h.send(Command::RefreshComponents);
+        let e = h.wait_for(
+            "refreshed view",
+            |e| matches!(e, Event::Components(v) if !v.images.is_empty()),
+        );
+        let Event::Components(v) = e else {
+            unreachable!()
+        };
+        let abi = aemu_platform::Host::current().image_abi();
+        for kind in [DeviceKind::PlayStore, DeviceKind::Research] {
+            let imgs: Vec<&ImageChoice> = v.images.iter().filter(|i| i.kind == kind).collect();
+            assert!(
+                imgs.iter().any(|i| i.package_path
+                    == format!("system-images;android-36;{};{abi}", kind.tag_id())),
+                "{kind:?}: {imgs:#?}"
+            );
+            let mut apis: Vec<&str> = imgs.iter().map(|i| i.api_level.as_str()).collect();
+            let n = apis.len();
+            apis.sort();
+            apis.dedup();
+            assert_eq!(
+                apis.len(),
+                n,
+                "duplicate API levels for {kind:?}: {imgs:#?}"
+            );
+            for i in imgs {
+                let seg: Vec<&str> = i.package_path.split(';').collect();
+                assert_eq!(seg[2], kind.tag_id(), "{i:?}");
+                assert_eq!(seg[1], format!("android-{}", i.api_level), "{i:?}");
+                assert!(!i.tablet_image);
+                assert_eq!(i.channel, Channel::Stable);
+            }
+        }
+        h.quit(true);
+    }
+
+    #[test]
+    fn restart_spawned_device_boots_it_again() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        let first = h.emulator_pid(&id);
+        h.send(Command::RestartDevice(id.clone()));
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        h.wait_state(&id, |s| *s == RunState::Running);
+        assert!(wait_dead(first));
+        assert_ne!(h.emulator_pid(&id), first);
+        h.quit(true);
+    }
+
+    #[test]
+    fn restart_attached_device_starts_it_again_after_it_stopped() {
+        use aemu_testkit::fake_grpc::start;
+        const TOKEN: &str = "tok-restart";
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, _fake, _task) = rt.block_on(start(TOKEN));
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        let mut child = sleeper();
+        h.plant_discovery(
+            child.id(),
+            &id,
+            &format!("grpc.port={port}\ngrpc.token={TOKEN}\n"),
+        );
+        let mut opts = h.options(RUN_FOREVER);
+        opts.skip_grpc = false;
+        opts.stop_grace = Duration::from_secs(5);
+        h.start(opts);
+        h.wait_state(&id, |s| *s == RunState::Running);
+        h.send(Command::RestartDevice(id.clone()));
+        h.wait_state(&id, |s| *s == RunState::Stopping);
+        // The emulator obeys the shutdown request.
+        let _ = child.kill();
+        let _ = child.wait();
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        // Restart then starts it again (this fake emulator has no gRPC
+        // server, so it cannot get further than Booting).
+        h.wait_state(&id, |s| *s == RunState::Starting);
+        h.quit(true);
+    }
+
+    #[test]
+    fn adb_server_we_did_not_start_is_left_running() {
+        let mut h = Harness::new();
+        // Someone else's adb server already listens on the configured port.
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = other.local_addr().unwrap().port();
+        std::fs::write(&h.paths.settings_file, format!("adb_port = {port}\n")).unwrap();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        h.quit(true);
+        let adb = argv(&h.adb_log);
+        assert!(adb.contains(&"start-server".to_string()), "{adb:?}");
+        assert!(!adb.contains(&"kill-server".to_string()), "{adb:?}");
+    }
+
+    #[test]
+    fn clone_and_delete_finish_in_the_background() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::CloneDevice {
+            id: id.clone(),
+            new_name: "Copy".into(),
+        });
+        h.wait_for(
+            "the clone",
+            |e| matches!(e, Event::Devices(l) if l.len() == 2),
+        );
+        h.send(Command::DeleteDevice(id.clone()));
+        let e = h.wait_for(
+            "the delete",
+            |e| matches!(e, Event::Devices(l) if l.len() == 1),
+        );
+        let Event::Devices(l) = e else { unreachable!() };
+        assert_eq!(l[0].display_name, "Copy");
+        h.quit(true);
+    }
+
+    #[test]
+    fn reopening_a_stream_delivers_frames_again() {
+        use aemu_testkit::fake_grpc::start;
+        const TOKEN: &str = "tok-frames";
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, _fake, _task) = rt.block_on(start(TOKEN));
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        let mut child = sleeper();
+        h.plant_discovery(
+            child.id(),
+            &id,
+            &format!("grpc.port={port}\ngrpc.token={TOKEN}\n"),
+        );
+        let mut opts = h.options(RUN_FOREVER);
+        opts.skip_grpc = false;
+        h.start(opts);
+        h.wait_state(&id, |s| *s == RunState::Running);
+        let open = Command::OpenStream {
+            id: id.clone(),
+            width: 4,
+            height: 2,
+        };
+        // The UI does not read the first frame before reopening.
+        h.send(open.clone());
+        h.wait_for("a frame", |e| matches!(e, Event::FrameReady(i) if *i == id));
+        h.send(open);
+        h.wait_for(
+            "a frame after reopening",
+            |e| matches!(e, Event::FrameReady(i) if *i == id),
+        );
+        let (seq, _) = h.handle().frames.latest(&id).unwrap();
+        assert!(
+            seq <= 3,
+            "the reopened stream continued the old sequence: {seq}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
         h.quit(true);
     }
 }

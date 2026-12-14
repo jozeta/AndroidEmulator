@@ -35,6 +35,7 @@ dependencies = [
  "aemu-testkit",
  "directories",
  "futures",
+ "libc",
  "reqwest",
  "serde",
  "tempfile",

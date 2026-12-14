@@ -89,7 +89,9 @@ pub enum Event {
     ComponentProgress(ComponentEvent),
     Devices(Vec<DeviceSummary>),
     /// A new frame for this device is in [`CoreHandle::frames`]. Sent at most
-    /// once until the UI has read the frame.
+    /// once until the UI has read the frame: the UI must call
+    /// `frames.latest(id)` for every `FrameReady(id)` it receives, or no
+    /// further `FrameReady` for that device arrives.
     FrameReady(String),
     /// A screenshot or recording was saved.
     Saved {
@@ -159,7 +161,9 @@ pub struct CoreHandle {
 
 impl CoreHandle {
     /// Waits for the core thread to end (after `QuitReady`, or after the
-    /// command sender is dropped).
+    /// command sender is dropped). If the core couldn't start, an
+    /// `Event::Error` says so; `Quit` is still answered with `QuitReady` when
+    /// at least the core thread is running.
     pub fn join(mut self) {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -192,6 +196,7 @@ pub fn start_with(
         .unwrap_or_else(GoogleRepoSource::default_sources);
     let manager =
         ComponentManager::new(paths.clone(), host, sources).with_channel_max(settings.channel);
+    let (devices_tx, devices_rx) = tokio::sync::mpsc::unbounded_channel();
     let core = Arc::new(Core {
         paths,
         host,
@@ -203,11 +208,21 @@ pub fn start_with(
         components: tokio::sync::RwLock::new(manager),
         installs: Mutex::default(),
         adb: tokio::sync::Mutex::new(None),
+        devices_tx,
+        busy: Mutex::default(),
     });
-    let thread = std::thread::Builder::new()
+    let thread_core = core.clone();
+    let thread = match std::thread::Builder::new()
         .name("aemu-core".into())
-        .spawn(move || run_thread(core, cmd_rx, warning))
-        .ok();
+        .spawn(move || run_thread(thread_core, cmd_rx, devices_rx, warning))
+    {
+        Ok(t) => Some(t),
+        Err(e) => {
+            // Nothing can answer commands now; the UI shows the error.
+            core.error(startup_error(e.to_string()));
+            None
+        }
+    };
     CoreHandle {
         commands: cmd_tx,
         events: ev_rx,
@@ -216,36 +231,72 @@ pub fn start_with(
     }
 }
 
+fn startup_error(details: String) -> UserError {
+    uerr(
+        "The app couldn't start its background service",
+        "Restart the app.",
+        details,
+    )
+}
+
+type SharedCommands = Arc<Mutex<std::sync::mpsc::Receiver<Command>>>;
+
+/// After a startup failure: report it, then only answer `Quit`.
+fn fail_and_answer_quit(core: &Core, commands: &SharedCommands, details: String) {
+    core.error(startup_error(details));
+    let rx = commands.lock().unwrap_or_else(|e| e.into_inner());
+    while let Ok(cmd) = rx.recv() {
+        if matches!(cmd, Command::Quit { .. }) {
+            core.emit(Event::QuitReady);
+            return;
+        }
+    }
+}
+
 fn run_thread(
     core: Arc<Core>,
     commands: std::sync::mpsc::Receiver<Command>,
+    devices_rx: tokio::sync::mpsc::UnboundedReceiver<state::DevMsg>,
     settings_warning: Option<String>,
 ) {
+    let commands: SharedCommands = Arc::new(Mutex::new(commands));
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("aemu-core-rt")
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => {
-            core.error(uerr(
-                "The app couldn't start its background service",
-                "Restart the app.",
-                e.to_string(),
-            ));
-            return;
-        }
+        Err(e) => return fail_and_answer_quit(&core, &commands, e.to_string()),
     };
-    rt.block_on(run(core, commands, settings_warning));
+    // Forward the UI's blocking channel into the runtime. A plain thread, so
+    // a UI that keeps its sender open never blocks runtime shutdown.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let shared = commands.clone();
+    let forwarder = std::thread::Builder::new()
+        .name("aemu-core-commands".into())
+        .spawn(move || {
+            let commands = shared.lock().unwrap_or_else(|e| e.into_inner());
+            while let Ok(cmd) = commands.recv() {
+                if tx.send(cmd).is_err() {
+                    break;
+                }
+            }
+        });
+    if let Err(e) = forwarder {
+        return fail_and_answer_quit(&core, &commands, e.to_string());
+    }
+    rt.block_on(run(core, rx, devices_rx, settings_warning));
     // Don't hang on a stuck task at quit.
     rt.shutdown_timeout(Duration::from_secs(5));
 }
 
 async fn run(
     core: Arc<Core>,
-    commands: std::sync::mpsc::Receiver<Command>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
+    devices_rx: tokio::sync::mpsc::UnboundedReceiver<state::DevMsg>,
     settings_warning: Option<String>,
 ) {
+    tokio::spawn(state::devices_worker(core.clone(), devices_rx));
     if let Err(e) = core.paths.ensure_dirs() {
         core.error(uerr(
             "Couldn't create the app's data folder",
@@ -255,8 +306,8 @@ async fn run(
     }
     if let Some(w) = settings_warning {
         core.error(uerr(
-            "The settings file couldn't be read",
-            "Default settings are used for now.",
+            "Some settings couldn't be used",
+            "Default values are used for them.",
             w,
         ));
     }
@@ -265,31 +316,11 @@ async fn run(
     components::emit_view(&core).await;
     tokio::spawn(components::check_accel(core.clone()));
 
-    // Forward the UI's blocking channel into the runtime. A plain thread, so
-    // a UI that keeps its sender open never blocks runtime shutdown.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let forwarder = std::thread::Builder::new()
-        .name("aemu-core-commands".into())
-        .spawn(move || {
-            while let Ok(cmd) = commands.recv() {
-                if tx.send(cmd).is_err() {
-                    break;
-                }
-            }
-        });
-    if let Err(e) = forwarder {
-        core.error(uerr(
-            "The app couldn't start its background service",
-            "Restart the app.",
-            e.to_string(),
-        ));
-        return;
-    }
-
     loop {
         match rx.recv().await {
             Some(Command::Quit { stop_devices }) => {
                 supervisor::quit(&core, stop_devices).await;
+                core.flush_devices().await;
                 core.emit(Event::QuitReady);
                 return;
             }

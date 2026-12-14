@@ -27,6 +27,9 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Path dependencies between our own crates have no version; allowed because
+# every crate is `publish = false`.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

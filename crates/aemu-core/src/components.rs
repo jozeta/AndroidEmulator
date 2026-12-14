@@ -39,28 +39,28 @@ pub(crate) async fn view(core: &SharedCore) -> ComponentsView {
 
     let mut images: Vec<ImageChoice> = vec![];
     for kind in [DeviceKind::PlayStore, DeviceKind::Research] {
-        let tablet_tag = format!("{}_tablet", kind.tag_id());
-        for (tag, tablet_image) in [(kind.tag_id(), false), (tablet_tag.as_str(), true)] {
-            for p in m.system_images(tag, channel) {
-                if images.iter().any(|i| i.package_path == p.path) {
-                    continue;
-                }
-                let Some(sys) = &p.sys_img else { continue };
-                let is_installed = installed.iter().any(|c| c.path == p.path);
-                if !is_installed {
-                    add_licenses(&p.path);
-                }
-                images.push(ImageChoice {
-                    kind,
-                    api_level: sys.api_level.clone(),
-                    android_version: android_version_name(&sys.api_level),
-                    package_path: p.path.clone(),
-                    installed: is_installed,
-                    size: p.archive_for(&core.host).map_or(0, |a| a.size),
-                    channel: p.channel,
-                    tablet_image,
-                });
+        for p in m.system_images(kind.tag_id(), channel) {
+            let Some(sys) = &p.sys_img else { continue };
+            if !is_base_image(&p.path, &sys.api_level, &sys.tags, kind.tag_id())
+                || images.iter().any(|i| i.package_path == p.path)
+            {
+                continue;
             }
+            let is_installed = installed.iter().any(|c| c.path == p.path);
+            if !is_installed {
+                add_licenses(&p.path);
+            }
+            images.push(ImageChoice {
+                kind,
+                api_level: sys.api_level.clone(),
+                android_version: android_version_name(&sys.api_level),
+                package_path: p.path.clone(),
+                installed: is_installed,
+                size: p.archive_for(&core.host).map_or(0, |a| a.size),
+                channel: p.channel,
+                // Tablets come from device profiles; no tablet images in M1.
+                tablet_image: false,
+            });
         }
     }
 
@@ -71,6 +71,19 @@ pub(crate) async fn view(core: &SharedCore) -> ComponentsView {
         updates,
         images,
     }
+}
+
+/// The plain image of a kind: `system-images;android-<api>;<tag>;<abi>` with
+/// only that tag. Variants (16 KB page size `*_ps16k`, extension-SDK
+/// `android-<api>-extNN`, extra tags such as `ai_glasses_compatible`) are not
+/// offered in M1.
+fn is_base_image(path: &str, api_level: &str, tags: &[String], tag: &str) -> bool {
+    let seg: Vec<&str> = path.split(';').collect();
+    seg.len() == 4
+        && seg[1] == format!("android-{api_level}")
+        && seg[2] == tag
+        && !tags.is_empty()
+        && tags.iter().all(|t| t == tag)
 }
 
 pub(crate) async fn emit_view(core: &SharedCore) {
@@ -191,5 +204,61 @@ pub(crate) async fn check_accel(core: SharedCore) {
         }
         Ok(Err(e)) => tracing::warn!("could not run the acceleration check: {e}"),
         Err(_) => tracing::warn!("the acceleration check timed out"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_base_image;
+
+    #[test]
+    fn only_plain_images_count() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let g = "google_apis";
+        assert!(is_base_image(
+            "system-images;android-36;google_apis;arm64-v8a",
+            "36",
+            &t(&[g]),
+            g
+        ));
+        assert!(is_base_image(
+            "system-images;android-36.1;google_apis;arm64-v8a",
+            "36.1",
+            &t(&[g]),
+            g
+        ));
+        // 16 KB page size variant: other path segment and an extra tag.
+        assert!(!is_base_image(
+            "system-images;android-36;google_apis_ps16k;arm64-v8a",
+            "36",
+            &t(&[g, "page_size_16kb"]),
+            g
+        ));
+        assert!(!is_base_image(
+            "system-images;android-36;google_apis;arm64-v8a",
+            "36",
+            &t(&[g, "ai_glasses_compatible"]),
+            g
+        ));
+        // Extension-SDK variant.
+        assert!(!is_base_image(
+            "system-images;android-36-ext18;google_apis;arm64-v8a",
+            "36x",
+            &t(&[g]),
+            g
+        ));
+        // Play Store image when Research is asked for.
+        assert!(!is_base_image(
+            "system-images;android-36;google_apis_playstore;arm64-v8a",
+            "36",
+            &t(&[g]),
+            g
+        ));
+        assert!(!is_base_image(
+            "system-images;android-36;google_apis;arm64-v8a",
+            "36",
+            &[],
+            g
+        ));
     }
 }

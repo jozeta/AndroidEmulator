@@ -2,17 +2,12 @@
 
 use crate::discovery::scan_entries;
 use crate::{DiscoveryInfo, LaunchOptions};
-use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
-use tokio::task::JoinHandle;
 
-const TAIL_LINES: usize = 50;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const TERM_GRACE: Duration = Duration::from_secs(5);
 /// Discovery files may carry coarse timestamps; allow this much slack.
@@ -55,10 +50,9 @@ pub enum EmuError {
     InvalidArgument(String),
 }
 
-type Tail = Arc<Mutex<VecDeque<String>>>;
-
-/// A running emulator launcher process. Output (stdout and stderr) goes into a
-/// ring buffer of the last 50 lines. Must be spawned inside a tokio runtime.
+/// A running emulator launcher process. Its stdout and stderr go straight into
+/// a per-launch log file (no pipes, so a detached emulator survives this app
+/// quitting). Must be spawned inside a tokio runtime.
 pub struct EmulatorProcess {
     child: Child,
     pid: u32,
@@ -67,8 +61,7 @@ pub struct EmulatorProcess {
     console_port: u16,
     grpc_port: u16,
     spawned_at: SystemTime,
-    tail: Tail,
-    readers: Vec<JoinHandle<()>>,
+    log: PathBuf,
     /// Set once `kill` has confirmed that no process of the group is left, so
     /// the group id is never signalled again after it could have been reused.
     #[cfg(unix)]
@@ -120,17 +113,25 @@ mod job {
         }
 
         /// Lets the processes outlive the handle: clears kill-on-close, then
-        /// closes the handle (on drop).
+        /// closes the handle. If that fails the handle is kept open instead
+        /// (closing it would kill the emulator now); the OS closes it, and
+        /// stops the emulator, when this app exits.
         pub fn release(self) {
             // SAFETY: the handle is valid until drop; `info` outlives the call.
-            unsafe {
+            let ok = unsafe {
                 let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
                 SetInformationJobObject(
                     self.0,
                     JobObjectExtendedLimitInformation,
                     std::ptr::from_ref(&info).cast(),
                     std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                tracing::warn!(
+                    "could not release the emulator's job object; it stops when the app exits"
                 );
+                std::mem::forget(self);
             }
         }
 
@@ -152,60 +153,35 @@ mod job {
     }
 }
 
-fn pump<R: AsyncRead + Unpin + Send + 'static>(stream: R, tail: Tail) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stream);
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_until(b'\n', &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-                    let mut q = tail.lock().unwrap_or_else(|e| e.into_inner());
-                    if q.len() == TAIL_LINES {
-                        q.pop_front();
-                    }
-                    q.push_back(line);
-                }
-            }
-        }
-    })
-}
-
 impl EmulatorProcess {
     /// Starts `emulator_bin` with `opts` and `env` added to the environment.
     /// `avd_home` is the folder the emulator's AVD must live in for
-    /// `wait_ready` to accept its discovery file.
+    /// `wait_ready` to accept its discovery file. Output goes to a new file
+    /// `<log_dir>/emulator-<avd id>-<time>.log` (the 10 newest per device are kept).
     pub fn spawn(
         emulator_bin: &Path,
         opts: &LaunchOptions,
         env: &[(OsString, OsString)],
         avd_home: &Path,
+        log_dir: &Path,
     ) -> Result<EmulatorProcess, EmuError> {
+        let (log, out) = crate::log::create(log_dir, &opts.avd_id).map_err(EmuError::Spawn)?;
+        let err = out.try_clone().map_err(EmuError::Spawn)?;
         let mut cmd = Command::new(emulator_bin);
         cmd.args(opts.args())
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
             .kill_on_drop(true);
         // Own process group so `kill` reaches the qemu children as well.
         #[cfg(unix)]
         cmd.process_group(0);
         let spawned_at = SystemTime::now();
-        let mut child = cmd.spawn().map_err(EmuError::Spawn)?;
+        let child = cmd.spawn().map_err(EmuError::Spawn)?;
         let pid = child.id().ok_or_else(|| {
             EmuError::Spawn(std::io::Error::other("the emulator exited immediately"))
         })?;
-        let tail: Tail = Arc::default();
-        let mut readers = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            readers.push(pump(out, tail.clone()));
-        }
-        if let Some(err) = child.stderr.take() {
-            readers.push(pump(err, tail.clone()));
-        }
         #[cfg(windows)]
         let job = child
             .raw_handle()
@@ -222,8 +198,7 @@ impl EmulatorProcess {
             console_port: opts.console_port,
             grpc_port: opts.grpc_port,
             spawned_at,
-            tail,
-            readers,
+            log,
             #[cfg(unix)]
             group_gone: false,
             #[cfg(windows)]
@@ -235,10 +210,14 @@ impl EmulatorProcess {
         Some(self.pid)
     }
 
-    /// The last captured output lines, oldest first.
+    /// The last output lines (at most 50), oldest first, from the log file.
     pub fn output_tail(&self) -> String {
-        let q = self.tail.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter().cloned().collect::<Vec<_>>().join("\n")
+        crate::log::tail(&self.log)
+    }
+
+    /// The log file of this launch.
+    pub fn log_path(&self) -> &Path {
+        &self.log
     }
 
     /// Waits for the emulator to publish its discovery file. The launcher may
@@ -258,11 +237,6 @@ impl EmulatorProcess {
             .unwrap_or(self.spawned_at);
         loop {
             if let Ok(Some(status)) = self.child.try_wait() {
-                // Let the readers drain the pipes, but do not hang on
-                // grandchildren that keep them open.
-                for r in self.readers.drain(..) {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), r).await;
-                }
                 return Err(EmuError::ExitedEarly {
                     code: status.code(),
                     stderr_tail: self.output_tail(),
@@ -351,7 +325,7 @@ impl EmulatorProcess {
 
     /// Leaves the emulator running after this handle is gone (quitting the app
     /// without stopping devices): nothing is signalled now or later. Its output
-    /// pipes close when this app exits, so later output is lost.
+    /// keeps going to the log file.
     pub fn detach(mut self) {
         #[cfg(windows)]
         if let Some(job) = self.job.take() {

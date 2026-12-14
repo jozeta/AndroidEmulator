@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod grpc;
 pub mod input;
 pub mod launch;
+pub mod log;
 pub mod ports;
 pub mod process;
 pub mod secret;

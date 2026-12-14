@@ -13,7 +13,7 @@
 
 use crate::Event;
 use crate::devices::find_avd;
-use crate::state::{Live, SharedCore, is_active, uerr};
+use crate::state::{Live, SharedCore, busy, is_active, uerr};
 use aemu_adb::{Adb, serial_for_console_port};
 use aemu_avd::touch_last_used;
 use aemu_emulator::{
@@ -98,6 +98,9 @@ pub(crate) fn start_device(
     let avd = find_avd(core, id)?;
     let (tx, rx) = unbounded_channel();
     {
+        if core.is_busy(id) {
+            return Err(busy(&avd.display_name));
+        }
         let mut live = core.live();
         if live.get(id).is_some_and(|l| is_active(&l.state)) {
             return Err(uerr(
@@ -169,14 +172,19 @@ async fn run_spawned(
         wipe_data: false,
     };
     let env = emulator_env(&core.paths, core.settings.adb_port);
-    let mut proc =
-        match EmulatorProcess::spawn(&core.emulator_bin(), &opts, &env, &core.paths.avd_home) {
-            Ok(p) => p,
-            Err(e) => {
-                fail(&core, &id, "Couldn't start", cant_start(e.to_string()));
-                return;
-            }
-        };
+    let mut proc = match EmulatorProcess::spawn(
+        &core.emulator_bin(),
+        &opts,
+        &env,
+        &core.paths.avd_home,
+        &core.paths.logs,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            fail(&core, &id, "Couldn't start", cant_start(e.to_string()));
+            return;
+        }
+    };
     let deadline = Instant::now() + core.knobs.boot_timeout;
 
     // Starting: wait for the discovery file.
@@ -409,11 +417,16 @@ async fn run_attached(
             }
             Step::Ctl(Some(Ctl::Stop(done))) => {
                 let stopped = stop_attached(&core, &id, pid, client.as_ref()).await;
+                // Update the state before acknowledging, so a waiting restart
+                // sees the device stopped.
+                if stopped {
+                    finish_stopped(&core, &id);
+                }
                 if let Some(d) = done {
                     let _ = d.send(());
                 }
                 if stopped {
-                    return finish_stopped(&core, &id);
+                    return;
                 }
             }
             Step::Ctl(Some(Ctl::Detach(ack))) => {
@@ -480,7 +493,8 @@ async fn stop_attached(
     false
 }
 
-/// Sends a stop request to a device's supervisor. A failed device is cleared.
+/// Sends a stop request to a device's supervisor. A failed device is
+/// cleared; a device that is already stopping is left alone.
 pub(crate) fn request_stop(core: &SharedCore, id: &str) -> Option<oneshot::Receiver<()>> {
     let ctl = {
         let mut live = core.live();
@@ -489,6 +503,7 @@ pub(crate) fn request_stop(core: &SharedCore, id: &str) -> Option<oneshot::Recei
                 live.remove(id);
                 None
             }
+            Some(l) if l.state == RunState::Stopping => return None,
             Some(l) => l.ctl.clone(),
             None => return None,
         }
@@ -508,8 +523,11 @@ pub(crate) async fn restart(core: SharedCore, id: String) -> Result<(), UserErro
         let _ = done.await;
     }
     if is_active(&core.state_of(&id)) {
-        // The stop did not work (already reported).
-        return Ok(());
+        return Err(uerr(
+            format!("Couldn't restart {}", core.name_of(&id)),
+            "It is still running. Try again when it has stopped.",
+            "the device did not stop",
+        ));
     }
     start_device(&core, &id, false, None)
 }
@@ -548,7 +566,9 @@ pub(crate) async fn quit(core: &SharedCore, stop_devices: bool) {
     for token in core.installs().values() {
         token.cancel();
     }
-    if let Some(adb) = core.adb.lock().await.take()
+    // Only a server this app started is stopped; another program's server on
+    // the same port is left alone.
+    if let Some((adb, true)) = core.adb.lock().await.take()
         && let Err(e) = adb.kill_server().await
     {
         tracing::warn!("could not stop the adb server: {e}");
@@ -617,6 +637,8 @@ pub(crate) fn open_stream(
     height: u32,
 ) -> Result<(), UserError> {
     let client = core.client(id)?;
+    // A new stream starts from a clean slot; frames of the old one are dropped.
+    let generation = core.frames.begin(id);
     let task = {
         let core = core.clone();
         let id = id.to_string();
@@ -635,7 +657,7 @@ pub(crate) fn open_stream(
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(frame) => {
-                        if core.frames.put(&id, frame) {
+                        if core.frames.put(&id, generation, frame) {
                             core.emit(Event::FrameReady(id.clone()));
                         }
                     }

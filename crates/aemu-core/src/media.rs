@@ -76,11 +76,16 @@ pub(crate) async fn screenshot(core: SharedCore, id: String) -> Result<(), UserE
     Ok(())
 }
 
-/// A whitespace-free folder for the console to record into (the console
-/// command can't carry spaces): `<temp>/aemu-rec-<pid>`.
-fn staging_dir() -> Result<PathBuf, UserError> {
-    let dir = std::env::temp_dir().join(format!("aemu-rec-{}", std::process::id()));
-    let text = dir.to_string_lossy();
+/// A fresh, private, whitespace-free folder for the console to record into
+/// (the console command can't carry spaces): `<temp>/aemu-rec-XXXXXX`,
+/// created new (never an existing folder or link) and removed when dropped.
+fn staging_dir() -> Result<tempfile::TempDir, UserError> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("aemu-rec-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let dir = builder.tempdir().map_err(save_error)?;
+    let text = dir.path().to_string_lossy();
     if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(uerr(
             "Can't record on this computer",
@@ -89,11 +94,6 @@ fn staging_dir() -> Result<PathBuf, UserError> {
             format!("temporary folder: {text}"),
         ));
     }
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(&dir).map_err(save_error)?;
     Ok(dir)
 }
 
@@ -132,7 +132,8 @@ pub(crate) async fn start_recording(core: SharedCore, id: String) -> Result<(), 
             "",
         ));
     }
-    let file = free_path(&staging_dir()?, &format!("{id}-{}", timestamp()), "webm");
+    let dir = staging_dir()?;
+    let file = free_path(dir.path(), &format!("{id}-{}", timestamp()), "webm");
     let mut c = console(&core, port).await?;
     c.start_recording(&file).await.map_err(|e| {
         uerr(
@@ -142,7 +143,7 @@ pub(crate) async fn start_recording(core: SharedCore, id: String) -> Result<(), 
         )
     })?;
     if let Some(l) = core.live().get_mut(&id) {
-        l.recording = Some(Recording { staging: file });
+        l.recording = Some(Recording { _dir: dir, file });
     }
     core.emit_devices();
     Ok(())
@@ -152,11 +153,9 @@ pub(crate) async fn stop_recording(core: SharedCore, id: String) -> Result<(), U
     let (port, _) = console_port(&core, &id)?;
     let staging = core
         .live()
-        .get_mut(&id)
-        .and_then(|l| l.recording.take())
-        .map(|r| r.staging)
+        .get(&id)
+        .and_then(|l| l.recording.as_ref().map(|r| r.file.clone()))
         .ok_or_else(|| uerr("Not recording", "", ""))?;
-    core.emit_devices();
     let mut c = console(&core, port).await?;
     c.stop_recording().await.map_err(|e| {
         uerr(
@@ -165,15 +164,30 @@ pub(crate) async fn stop_recording(core: SharedCore, id: String) -> Result<(), U
             e.to_string(),
         )
     })?;
+    // Stopped: from here on the recording belongs to this task; its staging
+    // folder is removed when `rec` is dropped.
+    let rec = core
+        .live()
+        .get_mut(&id)
+        .and_then(|l| l.recording.take())
+        .ok_or_else(|| uerr("Not recording", "", ""))?;
+    core.emit_devices();
     wait_for_file(&staging).await?;
     let dir = output_dir(&core);
-    std::fs::create_dir_all(&dir).map_err(save_error)?;
     let name = staging
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| id.clone());
-    let target = free_path(&dir, &name, "webm");
-    move_file(&staging, &target).map_err(save_error)?;
+    let target = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        let target = free_path(&dir, &name, "webm");
+        move_file(&rec.file, &target)?;
+        drop(rec);
+        Ok::<_, std::io::Error>(target)
+    })
+    .await
+    .map_err(save_error)?
+    .map_err(save_error)?;
     core.emit(Event::Saved {
         what: "Recording".into(),
         path: target,
@@ -186,7 +200,10 @@ async fn wait_for_file(path: &Path) -> Result<(), UserError> {
     let deadline = tokio::time::Instant::now() + RECORDING_FLUSH;
     let mut last = None;
     loop {
-        let size = std::fs::metadata(path).ok().map(|m| m.len());
+        let size = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
         if size.is_some_and(|s| s > 0) && size == last {
             return Ok(());
         }
@@ -205,13 +222,44 @@ async fn wait_for_file(path: &Path) -> Result<(), UserError> {
     }
 }
 
-/// Rename, or copy and remove when the folders are on different volumes.
+/// Moves a regular file (never a symlink): rename, or copy and remove when
+/// the folders are on different volumes. The copy opens the source without
+/// following links and never overwrites the target.
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(from)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", from.display()),
+        ));
+    }
     if std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    std::fs::copy(from, to)?;
+    if let Err(e) = copy_no_follow(from, to) {
+        let _ = std::fs::remove_file(to);
+        return Err(e);
+    }
     std::fs::remove_file(from)
+}
+
+fn copy_no_follow(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
+    let mut src = open.open(from)?;
+    if !src.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.sync_all()
 }
 
 #[cfg(test)]
@@ -236,6 +284,51 @@ mod tests {
             free_path(dir.path(), "x", "png"),
             dir.path().join("x-2.png")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_file_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, b"s").unwrap();
+        let link = dir.path().join("rec.webm");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(move_file(&link, &dir.path().join("out1")).is_err());
+        assert!(copy_no_follow(&link, &dir.path().join("out2")).is_err());
+        assert!(!dir.path().join("out1").exists() && !dir.path().join("out2").exists());
+        assert!(secret.exists() && link.exists());
+    }
+
+    #[test]
+    fn copy_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, b"new").unwrap();
+        std::fs::write(&b, b"old").unwrap();
+        assert!(copy_no_follow(&a, &b).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"old");
+        std::fs::remove_file(&b).unwrap();
+        copy_no_follow(&a, &b).unwrap();
+        assert_eq!(std::fs::read(&b).unwrap(), b"new");
+    }
+
+    #[test]
+    fn staging_dirs_are_fresh_private_and_removed() {
+        let a = staging_dir().unwrap();
+        let b = staging_dir().unwrap();
+        assert_ne!(a.path(), b.path());
+        let name = a.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("aemu-rec-"), "{name}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(a.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let path = a.path().to_path_buf();
+        drop(a);
+        assert!(!path.exists());
     }
 
     #[test]

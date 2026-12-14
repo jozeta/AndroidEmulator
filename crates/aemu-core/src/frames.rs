@@ -4,15 +4,24 @@
 //! may fall behind). The stream task stores each frame here, replacing the
 //! previous one, and sends `Event::FrameReady(id)` only when the UI has read
 //! the frame before; so at most one `FrameReady` per device is pending.
+//!
+//! **UI contract:** call [`FrameStore::latest`] for every `FrameReady(id)`
+//! received. Until it does, no further `FrameReady` for that device is sent.
+//!
+//! Each stream registers with [`FrameStore::begin`] and gets a generation;
+//! frames from an older generation (a replaced or aborted stream, or a device
+//! that has stopped) are dropped.
 
 use aemu_emulator::Frame;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 struct Slot {
+    generation: u64,
     seq: u64,
-    frame: Arc<Frame>,
-    /// The UI has not read this frame yet (a `FrameReady` is pending).
+    frame: Option<Arc<Frame>>,
+    /// The UI has not read the current frame yet (a `FrameReady` is pending).
     unread: bool,
 }
 
@@ -20,6 +29,7 @@ struct Slot {
 #[derive(Clone, Default)]
 pub struct FrameStore {
     inner: Arc<Mutex<HashMap<String, Slot>>>,
+    generations: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for FrameStore {
@@ -38,38 +48,43 @@ impl FrameStore {
     pub fn latest(&self, id: &str) -> Option<(u64, Arc<Frame>)> {
         let mut map = self.lock();
         let slot = map.get_mut(id)?;
+        let frame = slot.frame.clone()?;
         slot.unread = false;
-        Some((slot.seq, slot.frame.clone()))
+        Some((slot.seq, frame))
     }
 
-    /// Stores a frame. Returns true if the UI should be told (`FrameReady`),
-    /// i.e. no notification for this device is still pending.
-    pub(crate) fn put(&self, id: &str, frame: Frame) -> bool {
+    /// Starts a new stream for `id`: forgets any old frame and returns the
+    /// generation the stream must pass to [`put`](Self::put).
+    pub(crate) fn begin(&self, id: &str) -> u64 {
+        let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
+        self.lock().insert(
+            id.to_string(),
+            Slot {
+                generation,
+                seq: 0,
+                frame: None,
+                unread: false,
+            },
+        );
+        generation
+    }
+
+    /// Stores a frame of stream `generation`. Returns true if the UI should be
+    /// told (`FrameReady`), i.e. no notification for this device is pending.
+    /// Frames of a stream that is no longer current are dropped.
+    pub(crate) fn put(&self, id: &str, generation: u64, frame: Frame) -> bool {
         let mut map = self.lock();
-        let frame = Arc::new(frame);
-        match map.get_mut(id) {
-            Some(slot) => {
-                slot.seq += 1;
-                slot.frame = frame;
-                let notify = !slot.unread;
-                slot.unread = true;
-                notify
-            }
-            None => {
-                map.insert(
-                    id.to_string(),
-                    Slot {
-                        seq: 1,
-                        frame,
-                        unread: true,
-                    },
-                );
-                true
-            }
-        }
+        let Some(slot) = map.get_mut(id).filter(|s| s.generation == generation) else {
+            return false;
+        };
+        slot.seq += 1;
+        slot.frame = Some(Arc::new(frame));
+        let notify = !slot.unread;
+        slot.unread = true;
+        notify
     }
 
-    /// Forgets the device's frame (stream closed or device stopped).
+    /// Forgets the device's frame and stream (closed or device stopped).
     pub(crate) fn remove(&self, id: &str) {
         self.lock().remove(id);
     }
@@ -87,16 +102,39 @@ mod tests {
     fn notifies_once_until_read() {
         let s = FrameStore::default();
         assert!(s.latest("a").is_none());
-        assert!(s.put("a", frame(1)));
-        assert!(!s.put("a", frame(2)));
-        assert!(!s.put("a", frame(3)));
+        let g = s.begin("a");
+        assert!(s.latest("a").is_none());
+        assert!(s.put("a", g, frame(1)));
+        assert!(!s.put("a", g, frame(2)));
+        assert!(!s.put("a", g, frame(3)));
         let (seq, f) = s.latest("a").unwrap();
         assert_eq!((seq, f.seq), (3, 3));
-        assert!(s.put("a", frame(4)));
+        assert!(s.put("a", g, frame(4)));
         // Another device has its own slot.
-        assert!(s.put("b", frame(1)));
+        let gb = s.begin("b");
+        assert!(s.put("b", gb, frame(1)));
         s.remove("a");
         assert!(s.latest("a").is_none());
         assert!(s.latest("b").is_some());
+    }
+
+    #[test]
+    fn a_new_stream_resets_the_slot_and_drops_old_frames() {
+        let s = FrameStore::default();
+        let old = s.begin("a");
+        assert!(s.put("a", old, frame(1)));
+        // Never read; the stream is reopened.
+        let new = s.begin("a");
+        assert!(s.latest("a").is_none());
+        assert!(!s.put("a", old, frame(2)), "an old stream's frame was kept");
+        assert!(
+            s.put("a", new, frame(1)),
+            "the new stream was not announced"
+        );
+        assert_eq!(s.latest("a").unwrap().0, 1);
+        // After the device stopped, a late frame is dropped.
+        s.remove("a");
+        assert!(!s.put("a", new, frame(2)));
+        assert!(s.latest("a").is_none());
     }
 }

@@ -49,6 +49,7 @@ mod unix {
                 &opts(),
                 &emulator_env(&self.paths, 5137),
                 &self.paths.avd_home,
+                &self.paths.logs,
             )
             .unwrap()
         }
@@ -252,6 +253,54 @@ wait"#
     }
 
     #[tokio::test]
+    async fn output_goes_to_a_private_log_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let mut p = f.spawn("echo to-stdout\necho to-stderr >&2\nexit 2");
+        let err = p
+            .wait_ready(std::slice::from_ref(&f.run), Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EmuError::ExitedEarly { .. }));
+        let log = p.log_path().to_path_buf();
+        assert!(log.starts_with(&f.paths.logs), "{log:?}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            text.contains("to-stdout") && text.contains("to-stderr"),
+            "{text}"
+        );
+        assert_eq!(p.output_tail(), "to-stdout\nto-stderr");
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// The real situation at quit: the runtime (and with it any pipe readers)
+    /// is gone, and the emulator writes again afterwards.
+    #[test]
+    fn detached_emulator_survives_writing_after_the_runtime_is_gone() {
+        let f = fixture();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let p = rt.block_on(async {
+            f.spawn("echo before\nsleep 1\necho after\necho after-err >&2\nexec sleep 60")
+        });
+        let pid = p.pid().unwrap();
+        let log = p.log_path().to_path_buf();
+        p.detach();
+        drop(rt);
+        std::thread::sleep(Duration::from_millis(2000));
+        let alive = pid_alive(pid);
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status();
+        assert!(alive, "the detached emulator died after writing");
+        assert!(
+            text.contains("after") && text.contains("after-err"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn dropping_the_process_kills_its_children() {
         let f = fixture();
         let pidfile = f.tmp.path().join("gc.pid");
@@ -282,9 +331,14 @@ mod windows {
             tmp.path(),
             "echo ERROR requires hardware acceleration! 1>&2\r\nexit /b 1",
         );
-        let mut p =
-            EmulatorProcess::spawn(&bin, &opts(), &emulator_env(&paths, 5137), &paths.avd_home)
-                .unwrap();
+        let mut p = EmulatorProcess::spawn(
+            &bin,
+            &opts(),
+            &emulator_env(&paths, 5137),
+            &paths.avd_home,
+            &paths.logs,
+        )
+        .unwrap();
         let err = p
             .wait_ready(&[tmp.path().join("run")], Duration::from_secs(10))
             .await
@@ -306,9 +360,14 @@ mod windows {
         let tmp = tempfile::tempdir().unwrap();
         let paths = AppPaths::from_root(tmp.path().join("root"));
         let bin = script(tmp.path(), "ping -n 60 127.0.0.1 >nul");
-        let mut p =
-            EmulatorProcess::spawn(&bin, &opts(), &emulator_env(&paths, 5137), &paths.avd_home)
-                .unwrap();
+        let mut p = EmulatorProcess::spawn(
+            &bin,
+            &opts(),
+            &emulator_env(&paths, 5137),
+            &paths.avd_home,
+            &paths.logs,
+        )
+        .unwrap();
         let err = p
             .wait_ready(&[tmp.path().join("run")], Duration::from_millis(500))
             .await

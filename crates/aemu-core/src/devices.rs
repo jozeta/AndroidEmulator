@@ -2,25 +2,34 @@
 //! snapshot removal while stopped).
 
 use crate::DeviceSummary;
-use crate::state::{Core, is_active, uerr};
+use crate::state::{BusyGuard, Core, SharedCore, busy, is_active, uerr};
 use aemu_avd::{
     Avd, AvdError, AvdSpec, android_version_name, clone_avd, create_avd, delete_avd, dir_size,
     is_locked, list_avds, list_snapshots, update_hardware,
 };
 use aemu_emulator::RunState;
 use aemu_sdk::UserError;
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Run state and recording flag of each device with an emulator process.
+pub(crate) type LiveStates = HashMap<String, (RunState, bool)>;
 
 const LOCKED_TITLE: &str = "This device's files are still in use";
 const LOCKED_NEXT: &str = "If no emulator is running, wait a moment and try again.";
 
-/// Every device with its current state, sorted by display name.
-pub(crate) fn summaries(core: &Core) -> Vec<DeviceSummary> {
-    let states: std::collections::HashMap<String, (RunState, bool)> = core
-        .live()
+/// A snapshot of the runtime states (cheap; taken in order of changes).
+pub(crate) fn live_states(core: &Core) -> LiveStates {
+    core.live()
         .iter()
         .map(|(id, l)| (id.clone(), (l.state.clone(), l.recording.is_some())))
-        .collect();
-    list_avds(&core.paths.avd_home)
+        .collect()
+}
+
+/// Every device with its state, sorted by display name. Reads the disk
+/// (sizes, snapshots), so it runs on a blocking thread.
+pub(crate) fn summaries(avd_home: &Path, states: &LiveStates) -> Vec<DeviceSummary> {
+    list_avds(avd_home)
         .into_iter()
         .map(|a| {
             let (state, recording) = states
@@ -60,8 +69,12 @@ pub(crate) fn find_avd(core: &Core, id: &str) -> Result<Avd, UserError> {
         })
 }
 
-/// Refuses while the device runs (per our supervisor) or its files are locked.
+/// Refuses while the device runs (per our supervisor), its files are being
+/// copied or deleted, or they are locked.
 fn ensure_stopped(core: &Core, avd: &Avd, verb: &str) -> Result<(), UserError> {
+    if core.is_busy(&avd.id) {
+        return Err(busy(&avd.display_name));
+    }
     if is_active(&core.state_of(&avd.id)) {
         return Err(uerr(
             format!("Stop the device to {verb} it"),
@@ -134,29 +147,66 @@ pub(crate) fn edit(
     Ok(())
 }
 
-pub(crate) fn clone(core: &Core, id: &str, new_name: &str) -> Result<(), UserError> {
+/// Runs a slow file operation on a blocking thread, holding the device's busy
+/// mark until it is done, then reports its error or refreshes the list.
+fn in_background(
+    core: &SharedCore,
+    guard: BusyGuard,
+    work: impl FnOnce() -> Result<(), UserError> + Send + 'static,
+) {
+    let core = core.clone();
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| {
+            Err(uerr(
+                "Something went wrong",
+                "Try again; see Details for the technical cause.",
+                e.to_string(),
+            ))
+        });
+        drop(guard);
+        if let Err(e) = result {
+            core.error(e);
+        }
+        core.emit_devices();
+    });
+}
+
+/// Checks now, copies in the background. The source is busy meanwhile.
+pub(crate) fn clone(core: &SharedCore, id: &str, new_name: &str) -> Result<(), UserError> {
     let avd = find_avd(core, id)?;
     ensure_stopped(core, &avd, "clone")?;
-    clone_avd(&core.paths.avd_home, &avd, new_name)
-        .map_err(|e| avd_error(e, "Couldn't clone the device"))?;
-    core.emit_devices();
+    let guard = core.mark_busy(id).ok_or_else(|| busy(&avd.display_name))?;
+    let (home, name) = (core.paths.avd_home.clone(), new_name.to_string());
+    in_background(core, guard, move || {
+        clone_avd(&home, &avd, &name)
+            .map(|_| ())
+            .map_err(|e| avd_error(e, "Couldn't clone the device"))
+    });
     Ok(())
 }
 
-pub(crate) fn delete(core: &Core, id: &str) -> Result<(), UserError> {
+/// Checks now, deletes in the background. The device is busy meanwhile.
+pub(crate) fn delete(core: &SharedCore, id: &str) -> Result<(), UserError> {
     let avd = find_avd(core, id)?;
     ensure_stopped(core, &avd, "delete")?;
-    delete_avd(&core.paths.avd_home, &avd)
-        .map_err(|e| avd_error(e, "Couldn't delete the device"))?;
+    let guard = core.mark_busy(id).ok_or_else(|| busy(&avd.display_name))?;
     core.live().remove(id);
     core.frames.remove(id);
-    core.emit_devices();
+    let home = core.paths.avd_home.clone();
+    in_background(core, guard, move || {
+        delete_avd(&home, &avd).map_err(|e| avd_error(e, "Couldn't delete the device"))
+    });
     Ok(())
 }
 
-/// Deletes a snapshot of a stopped device from disk. Only names that
-/// `list_snapshots` reports (real folders under `snapshots/`) are accepted.
-pub(crate) fn delete_snapshot_files(core: &Core, id: &str, name: &str) -> Result<(), UserError> {
+/// Deletes a snapshot of a stopped device from disk (in the background).
+/// Only names that `list_snapshots` reports (real folders under `snapshots/`)
+/// are accepted.
+pub(crate) fn delete_snapshot_files(
+    core: &SharedCore,
+    id: &str,
+    name: &str,
+) -> Result<(), UserError> {
     let avd = find_avd(core, id)?;
     ensure_stopped(core, &avd, "change")?;
     if !list_snapshots(&avd).iter().any(|s| s.name == name) {
@@ -166,13 +216,16 @@ pub(crate) fn delete_snapshot_files(core: &Core, id: &str, name: &str) -> Result
             format!("no snapshot named {name:?}"),
         ));
     }
-    std::fs::remove_dir_all(avd.dir.join("snapshots").join(name)).map_err(|e| {
-        uerr(
-            "Couldn't delete the snapshot",
-            "Try again; see Details for the technical cause.",
-            e.to_string(),
-        )
-    })?;
-    core.emit_devices();
+    let guard = core.mark_busy(id).ok_or_else(|| busy(&avd.display_name))?;
+    let dir = avd.dir.join("snapshots").join(name);
+    in_background(core, guard, move || {
+        std::fs::remove_dir_all(dir).map_err(|e| {
+            uerr(
+                "Couldn't delete the snapshot",
+                "Try again; see Details for the technical cause.",
+                e.to_string(),
+            )
+        })
+    });
     Ok(())
 }

@@ -7,10 +7,12 @@ use std::path::Path;
 
 /// Default port of the private adb server.
 pub const DEFAULT_ADB_PORT: u16 = 5137;
+/// The user's normal adb server (Android Studio's); never ours.
+const USER_ADB_PORT: u16 = 5037;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Port of the private adb server (default 5137).
+    /// Port of the private adb server (default 5137; never 5037 or below 1024).
     pub adb_port: u16,
     /// Newest release channel offered for components (default stable).
     pub channel: Channel,
@@ -80,17 +82,25 @@ impl Settings {
             }
         };
         let defaults = Settings::default();
-        let mut warning = None;
+        let mut warnings: Vec<String> = vec![];
         let channel = match file.channel.as_deref() {
             None => defaults.channel,
             Some(name) => channel_from(name).unwrap_or_else(|| {
-                warning = Some(format!("unknown channel {name:?}; using stable"));
+                warnings.push(format!("unknown channel {name:?}; using stable"));
                 defaults.channel
             }),
         };
         let adb_port = match file.adb_port {
-            Some(0) => {
-                warning = Some("adb_port 0 is not a usable port; using 5137".into());
+            Some(p) if p == USER_ADB_PORT => {
+                warnings.push(format!(
+                    "adb_port {p} is the normal adb server's port; using {DEFAULT_ADB_PORT}"
+                ));
+                defaults.adb_port
+            }
+            Some(p) if p < 1024 => {
+                warnings.push(format!(
+                    "adb_port {p} is a reserved port; using {DEFAULT_ADB_PORT}"
+                ));
                 defaults.adb_port
             }
             Some(p) => p,
@@ -103,10 +113,12 @@ impl Settings {
                 .stop_devices_on_quit
                 .unwrap_or(defaults.stop_devices_on_quit),
         };
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         (settings, warning)
     }
 
-    /// Writes the settings (creating the parent folder).
+    /// Writes the settings atomically (temporary file, then rename),
+    /// creating the parent folder.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let file = SettingsFile {
             adb_port: Some(self.adb_port),
@@ -117,6 +129,12 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, text)
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = std::path::PathBuf::from(tmp);
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
     }
 }

@@ -59,10 +59,13 @@ impl Emitter {
     }
 }
 
-/// A screen recording in progress: the console writes to `staging`, which is
+/// A screen recording in progress: the console writes to `file` inside the
+/// private staging folder `dir` (removed when this is dropped); the file is
 /// moved into the Pictures folder when the recording stops.
 pub(crate) struct Recording {
-    pub staging: PathBuf,
+    /// Held only so the folder lives as long as the recording.
+    pub _dir: tempfile::TempDir,
+    pub file: PathBuf,
 }
 
 /// Runtime state of a device that has (or had) an emulator process.
@@ -154,8 +157,13 @@ pub(crate) struct Core {
     pub live: Mutex<HashMap<String, Live>>,
     pub components: tokio::sync::RwLock<ComponentManager>,
     pub installs: Mutex<HashMap<String, CancellationToken>>,
-    /// The private adb server, once started.
-    pub adb: tokio::sync::Mutex<Option<Adb>>,
+    /// The private adb server once in use, and whether this app started it
+    /// (only then is it stopped at quit).
+    pub adb: tokio::sync::Mutex<Option<(Adb, bool)>>,
+    /// Requests for the device-list worker (see [`devices_worker`]).
+    pub devices_tx: UnboundedSender<DevMsg>,
+    /// Devices whose files are being copied or deleted.
+    pub busy: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Core {
@@ -176,6 +184,22 @@ impl Core {
         self.installs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn is_busy(&self, id: &str) -> bool {
+        self.busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
+    /// Marks a device busy; `None` if it already is.
+    pub(crate) fn mark_busy(self: &Arc<Self>, id: &str) -> Option<BusyGuard> {
+        let mut set = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(id.to_string()).then(|| BusyGuard {
+            core: self.clone(),
+            id: id.to_string(),
+        })
+    }
+
     pub(crate) fn state_of(&self, id: &str) -> RunState {
         self.live()
             .get(id)
@@ -190,9 +214,20 @@ impl Core {
         self.emit_devices();
     }
 
-    /// Sends the current device list.
+    /// Sends the device list with the current states. The states are taken
+    /// now (so every change is reported, in order); the disk part is read by
+    /// the device-list worker on a blocking thread.
     pub(crate) fn emit_devices(&self) {
-        self.emit(Event::Devices(crate::devices::summaries(self)));
+        let states = crate::devices::live_states(self);
+        let _ = self.devices_tx.send(DevMsg::List(states));
+    }
+
+    /// Waits until every device list requested so far has been sent.
+    pub(crate) async fn flush_devices(&self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.devices_tx.send(DevMsg::Flush(tx)).is_ok() {
+            let _ = rx.await;
+        }
     }
 
     /// The display name of a device for messages (falls back to the id).
@@ -254,14 +289,16 @@ impl Core {
     /// and retried on the next call.
     pub(crate) async fn ensure_adb(&self) -> Option<Adb> {
         let mut guard = self.adb.lock().await;
-        if let Some(adb) = guard.as_ref() {
+        if let Some((adb, _)) = guard.as_ref() {
             return Some(adb.clone());
         }
         let port = self.settings.adb_port;
+        // Something already listens on the port: an adb server we didn't start.
+        let ours = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok();
         let adb = Adb::new(self.adb_bin(), port, emulator_env(&self.paths, port));
         match adb.start_server().await {
             Ok(()) => {
-                *guard = Some(adb.clone());
+                *guard = Some((adb.clone(), ours));
                 Some(adb)
             }
             Err(e) => {
@@ -277,6 +314,30 @@ impl Core {
     }
 }
 
+/// Clears a device's busy mark when dropped.
+pub(crate) struct BusyGuard {
+    core: Arc<Core>,
+    id: String,
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.core
+            .busy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+pub(crate) fn busy(name: &str) -> UserError {
+    uerr(
+        format!("{name} is busy"),
+        "Its files are being copied or deleted. Try again in a moment.",
+        "",
+    )
+}
+
 pub(crate) fn not_running(id: &str) -> UserError {
     uerr(
         format!("{id} isn't running"),
@@ -286,3 +347,31 @@ pub(crate) fn not_running(id: &str) -> UserError {
 }
 
 pub(crate) type SharedCore = Arc<Core>;
+
+pub(crate) enum DevMsg {
+    List(crate::devices::LiveStates),
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+/// Builds and sends device lists one after the other, off the async workers.
+pub(crate) async fn devices_worker(
+    core: SharedCore,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<DevMsg>,
+) {
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            DevMsg::List(states) => {
+                let home = core.paths.avd_home.clone();
+                match tokio::task::spawn_blocking(move || crate::devices::summaries(&home, &states))
+                    .await
+                {
+                    Ok(list) => core.emit(Event::Devices(list)),
+                    Err(e) => tracing::warn!("could not list devices: {e}"),
+                }
+            }
+            DevMsg::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
