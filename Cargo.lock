@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "aemu-adb"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "aemu-avd"
 version = "0.1.0"
 dependencies = [

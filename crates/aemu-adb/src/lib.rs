@@ -1,0 +1,581 @@
+//! Wrapper around the downloaded `adb` binary, run against a private adb server
+//! on its own loopback port (never the user's default server on 5037).
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const START_SERVER_TIMEOUT: Duration = Duration::from_secs(20);
+/// Captured stdout and stderr are each capped at this many bytes.
+const OUTPUT_CAP: usize = 1024 * 1024;
+const STDERR_IN_ERROR_CAP: usize = 2048;
+/// How long to keep draining pipes after adb exited (a daemonised server may
+/// keep them open).
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
+const MAX_SERIAL_LEN: usize = 64;
+
+/// Errors from running adb.
+#[derive(Debug, thiserror::Error)]
+pub enum AdbError {
+    /// The adb binary could not be started.
+    #[error("could not start adb: {0}")]
+    Spawn(#[source] std::io::Error),
+    /// adb did not finish in time.
+    #[error("adb timed out")]
+    Timeout,
+    /// adb exited with a non-zero status.
+    #[error("adb failed (exit code {code:?}): {stderr}")]
+    Failed {
+        /// Exit code, if the process exited normally.
+        code: Option<i32>,
+        /// Trimmed stderr (at most 2 KiB).
+        stderr: String,
+    },
+    /// The device serial has an unsafe or malformed form.
+    #[error("invalid device serial")]
+    InvalidSerial,
+}
+
+/// A handle to the private adb server.
+#[derive(Debug, Clone)]
+pub struct Adb {
+    bin: PathBuf,
+    port: u16,
+    env: Vec<(OsString, OsString)>,
+    timeout: Duration,
+}
+
+/// Serial of an emulator whose console port is `port`.
+pub fn serial_for_console_port(port: u16) -> String {
+    format!("emulator-{port}")
+}
+
+/// Environment line for the user's own tools to reach the private server.
+pub fn tools_env_line(port: u16) -> String {
+    format!("ADB_SERVER_SOCKET=tcp:127.0.0.1:{port}")
+}
+
+/// Quote one argument for the device's `sh`: `adb shell` joins its arguments
+/// with spaces and the device shell re-parses them, so each one is wrapped in
+/// single quotes (`'` becomes `'\''`).
+fn device_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for c in arg.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Serials go into argv after `-s`: reject anything that could be an option or
+/// carry odd characters.
+fn validate_serial(serial: &str) -> Result<(), AdbError> {
+    let ok = !serial.is_empty()
+        && serial.len() <= MAX_SERIAL_LEN
+        && !serial.starts_with('-')
+        && serial
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':'));
+    if ok {
+        Ok(())
+    } else {
+        Err(AdbError::InvalidSerial)
+    }
+}
+
+fn parse_devices(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("* ") && !l.starts_with("List of devices"))
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let serial = parts.next()?;
+            let state = parts.next()?;
+            Some((serial.to_owned(), state.to_owned()))
+        })
+        .collect()
+}
+
+/// Reads a pipe to the end, keeping at most `OUTPUT_CAP` bytes.
+#[derive(Default)]
+struct Capture {
+    buf: Vec<u8>,
+    truncated: bool,
+}
+
+impl Capture {
+    async fn drain<R: AsyncRead + Unpin>(&mut self, mut reader: R) {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = OUTPUT_CAP - self.buf.len();
+                    if n > room {
+                        self.truncated = true;
+                    }
+                    self.buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
+    }
+
+    /// Lossy text (device output is untrusted), with a note if it was cut.
+    fn text(&self) -> String {
+        let mut s = String::from_utf8_lossy(&self.buf).into_owned();
+        if self.truncated {
+            s.push_str("\n[output truncated]");
+        }
+        s
+    }
+}
+
+struct Exec {
+    code: Option<i32>,
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+impl Exec {
+    fn into_stdout(self) -> Result<String, AdbError> {
+        if self.success {
+            Ok(self.stdout)
+        } else {
+            Err(self.into_failed())
+        }
+    }
+
+    fn into_failed(self) -> AdbError {
+        AdbError::Failed {
+            code: self.code,
+            stderr: trim_to(self.stderr.trim(), STDERR_IN_ERROR_CAP),
+        }
+    }
+}
+
+fn trim_to(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+impl Adb {
+    /// `bin` is the exact adb path (no PATH lookup); `env` is passed to every
+    /// invocation (`ANDROID_USER_HOME` etc. come from the caller).
+    pub fn new(bin: PathBuf, port: u16, env: Vec<(OsString, OsString)>) -> Self {
+        Self {
+            bin,
+            port,
+            env,
+            timeout: DEFAULT_TIMEOUT,
+        }
+    }
+
+    /// Override the per-invocation timeout (default 30 s).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Run adb with `-P <port>` and `args`, bounded by `timeout`. Never passes
+    /// `-a`, so the server stays on loopback.
+    async fn exec(&self, args: &[OsString], timeout: Duration) -> Result<Exec, AdbError> {
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("-P")
+            .arg(self.port.to_string())
+            .args(args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(AdbError::Spawn)?;
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(AdbError::Spawn(std::io::Error::other("no pipes")));
+        };
+        let mut out = Capture::default();
+        let mut err = Capture::default();
+        let run = async {
+            let readers = async {
+                tokio::join!(out.drain(stdout), err.drain(stderr));
+            };
+            tokio::pin!(readers);
+            let mut readers_done = false;
+            let status = tokio::select! {
+                s = child.wait() => s,
+                () = &mut readers => {
+                    readers_done = true;
+                    child.wait().await
+                }
+            };
+            if !readers_done {
+                // adb forks a daemon that may hold the pipes open: don't wait for EOF forever.
+                let _ = tokio::time::timeout(DRAIN_GRACE, &mut readers).await;
+            }
+            status
+        };
+        let status = match tokio::time::timeout(timeout, run).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(e)) => return Err(AdbError::Spawn(e)),
+            Err(_) => return Err(AdbError::Timeout),
+        };
+        Ok(Exec {
+            code: status.code(),
+            success: status.success(),
+            stdout: out.text(),
+            stderr: err.text(),
+        })
+    }
+
+    async fn run(&self, args: &[&str], timeout: Duration) -> Result<String, AdbError> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        self.exec(&args, timeout).await?.into_stdout()
+    }
+
+    /// Start the private server.
+    pub async fn start_server(&self) -> Result<(), AdbError> {
+        self.run(&["start-server"], START_SERVER_TIMEOUT).await?;
+        Ok(())
+    }
+
+    /// Stop the private server.
+    pub async fn kill_server(&self) -> Result<(), AdbError> {
+        self.run(&["kill-server"], self.timeout).await?;
+        Ok(())
+    }
+
+    /// List `(serial, state)` pairs.
+    pub async fn devices(&self) -> Result<Vec<(String, String)>, AdbError> {
+        Ok(parse_devices(&self.run(&["devices"], self.timeout).await?))
+    }
+
+    /// Run a command on the device. Every argument is single-quoted for the
+    /// device shell and passed as its own host argv entry.
+    pub async fn shell(&self, serial: &str, args: &[&str]) -> Result<String, AdbError> {
+        validate_serial(serial)?;
+        let mut argv: Vec<OsString> = vec!["-s".into(), serial.into(), "shell".into()];
+        argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
+        self.exec(&argv, self.timeout).await?.into_stdout()
+    }
+
+    /// Wait until `sys.boot_completed` is `1` (polled every second).
+    pub async fn wait_boot_completed(
+        &self,
+        serial: &str,
+        timeout: Duration,
+    ) -> Result<(), AdbError> {
+        validate_serial(serial)?;
+        let poll = async {
+            loop {
+                // Errors are expected while the device is still coming up.
+                if let Ok(v) = self.shell(serial, &["getprop", "sys.boot_completed"]).await
+                    && v.trim() == "1"
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::time::timeout(timeout, poll)
+            .await
+            .map_err(|_| AdbError::Timeout)
+    }
+
+    /// Open the Android settings screen.
+    pub async fn open_android_settings(&self, serial: &str) -> Result<(), AdbError> {
+        self.shell(serial, &["am", "start", "-a", "android.settings.SETTINGS"])
+            .await?;
+        Ok(())
+    }
+
+    /// Power the device off.
+    pub async fn reboot_poweroff(&self, serial: &str) -> Result<(), AdbError> {
+        self.shell(serial, &["reboot", "-p"]).await?;
+        Ok(())
+    }
+
+    /// Restart adbd as root. `Ok(false)` on production builds.
+    pub async fn root(&self, serial: &str) -> Result<bool, AdbError> {
+        validate_serial(serial)?;
+        let argv: Vec<OsString> = vec!["-s".into(), serial.into(), "root".into()];
+        let exec = self.exec(&argv, self.timeout).await?;
+        let text = format!("{}\n{}", exec.stdout, exec.stderr);
+        if text.contains("adbd cannot run as root in production builds") {
+            Ok(false)
+        } else if exec.success
+            && (text.contains("restarting adbd as root")
+                || text.contains("adbd is already running as root"))
+        {
+            Ok(true)
+        } else if exec.success {
+            Err(AdbError::Failed {
+                code: exec.code,
+                stderr: trim_to(text.trim(), STDERR_IN_ERROR_CAP),
+            })
+        } else {
+            Err(exec.into_failed())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    mod fake {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        /// Fake adb: logs one argv entry per line to `$ADB_LOG`, then runs `body`.
+        pub fn make(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
+            let bin = dir.join("adb");
+            let log = dir.join("argv.log");
+            let script = format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$ADB_LOG\"; done\n{body}\n"
+            );
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (bin, log)
+        }
+
+        pub fn adb(dir: &Path, body: &str, port: u16) -> (Adb, PathBuf) {
+            let (bin, log) = make(dir, body);
+            let env = vec![("ADB_LOG".into(), log.clone().into_os_string())];
+            (Adb::new(bin, port, env), log)
+        }
+
+        pub fn argv(log: &Path) -> Vec<String> {
+            std::fs::read_to_string(log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn parses_devices_output() {
+        let out = "List of devices attached\nemulator-5554\tdevice\n\n";
+        assert_eq!(
+            parse_devices(out),
+            vec![("emulator-5554".to_owned(), "device".to_owned())]
+        );
+    }
+
+    #[test]
+    fn parse_devices_skips_noise() {
+        let out = "* daemon not running; starting now at tcp:127.0.0.1:5137\n* daemon started successfully\nList of devices attached\nemulator-5554\toffline\nbroken\n\nemulator-5556 unauthorized\n";
+        assert_eq!(
+            parse_devices(out),
+            vec![
+                ("emulator-5554".to_owned(), "offline".to_owned()),
+                ("emulator-5556".to_owned(), "unauthorized".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn tools_env_line_format() {
+        assert_eq!(tools_env_line(5137), "ADB_SERVER_SOCKET=tcp:127.0.0.1:5137");
+        assert_eq!(serial_for_console_port(5554), "emulator-5554");
+    }
+
+    #[test]
+    fn device_quote() {
+        assert_eq!(super::device_quote("abc"), "'abc'");
+        assert_eq!(super::device_quote(""), "''");
+        assert_eq!(super::device_quote("it's"), "'it'\\''s'");
+        assert_eq!(super::device_quote("; rm -rf /"), "'; rm -rf /'");
+    }
+
+    #[test]
+    fn serial_validation() {
+        for ok in ["emulator-5554", "192.168.0.1:5555", "AB12_x.y"] {
+            assert!(validate_serial(ok).is_ok(), "{ok}");
+        }
+        let long = "a".repeat(65);
+        for bad in ["", "-s", "a b", "a;b", "a\nb", "é", long.as_str()] {
+            assert!(
+                matches!(validate_serial(bad), Err(AdbError::InvalidSerial)),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_serial_never_spawns() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, log) = fake::adb(dir.path(), "", 5137);
+        let err = adb.shell("-e", &["id"]).await.unwrap_err();
+        assert!(matches!(err, AdbError::InvalidSerial));
+        assert!(fake::argv(&log).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_passes_args_without_host_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, log) = fake::adb(dir.path(), "echo ok", 5137);
+        let out = adb
+            .shell("emulator-5554", &["echo", "; rm -rf /"])
+            .await
+            .unwrap();
+        assert_eq!(out.trim(), "ok");
+        let argv = fake::argv(&log);
+        assert_eq!(
+            argv,
+            vec![
+                "-P",
+                "5137",
+                "-s",
+                "emulator-5554",
+                "shell",
+                "'echo'",
+                "'; rm -rf /'"
+            ]
+        );
+        assert_eq!(argv.iter().filter(|a| a.contains("rm -rf")).count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uses_private_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, log) = fake::adb(dir.path(), "", 5137);
+        adb.start_server().await.unwrap();
+        adb.kill_server().await.unwrap();
+        let argv = fake::argv(&log);
+        assert_eq!(
+            argv,
+            vec!["-P", "5137", "start-server", "-P", "5137", "kill-server"]
+        );
+        assert!(!argv.iter().any(|a| a == "-a"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn devices_runs_and_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "printf 'List of devices attached\\nemulator-5554\\tdevice\\n\\n'";
+        let (adb, _) = fake::adb(dir.path(), body, 5137);
+        assert_eq!(
+            adb.devices().await.unwrap(),
+            vec![("emulator-5554".to_owned(), "device".to_owned())]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failure_carries_code_and_trimmed_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "head -c 5000 /dev/zero | tr '\\0' 'x' >&2; exit 3";
+        let (adb, _) = fake::adb(dir.path(), body, 5137);
+        match adb.shell("emulator-5554", &["id"]).await.unwrap_err() {
+            AdbError::Failed { code, stderr } => {
+                assert_eq!(code, Some(3));
+                assert_eq!(stderr.len(), STDERR_IN_ERROR_CAP);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn times_out_and_kills() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = fake::adb(dir.path(), "exec sleep 10", 5137);
+        let adb = adb.with_timeout(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        assert!(matches!(adb.devices().await, Err(AdbError::Timeout)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "head -c 3000000 /dev/zero | tr '\\0' 'x'";
+        let (adb, _) = fake::adb(dir.path(), body, 5137);
+        let out = adb.shell("emulator-5554", &["cat"]).await.unwrap();
+        assert!(out.len() < OUTPUT_CAP + 100);
+        assert!(out.contains("truncated"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn root_outcomes() {
+        for (body, expected) in [
+            ("echo 'restarting adbd as root'", true),
+            ("echo 'adbd is already running as root'", true),
+            ("echo 'adbd cannot run as root in production builds'", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (adb, _) = fake::adb(dir.path(), body, 5137);
+            assert_eq!(adb.root("emulator-5554").await.unwrap(), expected, "{body}");
+        }
+        // Some adb versions print the production-build message on stderr with exit 1.
+        let dir = tempfile::tempdir().unwrap();
+        let body = "echo 'adbd cannot run as root in production builds' >&2; exit 1";
+        let (adb, _) = fake::adb(dir.path(), body, 5137);
+        assert!(!adb.root("emulator-5554").await.unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = fake::adb(dir.path(), "echo 'something else'", 5137);
+        assert!(matches!(
+            adb.root("emulator-5554").await,
+            Err(AdbError::Failed { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_boot_completed_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("count");
+        let body = format!(
+            "echo x >> '{c}'; if [ \"$(wc -l < '{c}')\" -ge 2 ]; then echo 1; else echo 0; fi",
+            c = counter.display()
+        );
+        let (adb, _) = fake::adb(dir.path(), &body, 5137);
+        adb.wait_boot_completed("emulator-5554", Duration::from_secs(10))
+            .await
+            .unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let (adb, _) = fake::adb(dir2.path(), "echo 0", 5137);
+        assert!(matches!(
+            adb.wait_boot_completed("emulator-5554", Duration::from_millis(300))
+                .await,
+            Err(AdbError::Timeout)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn settings_and_poweroff_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, log) = fake::adb(dir.path(), "", 5137);
+        adb.open_android_settings("emulator-5554").await.unwrap();
+        adb.reboot_poweroff("emulator-5554").await.unwrap();
+        let argv = fake::argv(&log).join(" ");
+        assert!(argv.contains("'am' 'start' '-a' 'android.settings.SETTINGS'"));
+        assert!(argv.contains("'reboot' '-p'"));
+    }
+}
