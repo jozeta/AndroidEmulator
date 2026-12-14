@@ -49,10 +49,78 @@ pub struct EmulatorProcess {
     child: Child,
     pid: u32,
     avd_id: String,
-    avd_home: Option<PathBuf>,
+    avd_home: PathBuf,
+    console_port: u16,
+    grpc_port: u16,
     spawned_at: SystemTime,
     tail: Tail,
     readers: Vec<JoinHandle<()>>,
+    /// Set once `kill` has confirmed that no process of the group is left, so
+    /// the group id is never signalled again after it could have been reused.
+    #[cfg(unix)]
+    group_gone: bool,
+    #[cfg(windows)]
+    job: Option<job::Job>,
+}
+
+/// Windows: a job object that kills everything the launcher spawned.
+#[cfg(windows)]
+mod job {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    pub struct Job(HANDLE);
+
+    // SAFETY: a job handle can be used and closed from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        /// A job that terminates all its processes when the handle closes,
+        /// with `process` assigned to it.
+        pub fn with_process(process: HANDLE) -> Option<Job> {
+            // SAFETY: plain Win32 calls on handles we own; `info` outlives the call.
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if h.is_null() {
+                    return None;
+                }
+                let job = Job(h);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    h,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 || AssignProcessToJobObject(h, process) == 0 {
+                    return None;
+                }
+                Some(job)
+            }
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: the handle is valid until drop.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closing the handle we created; this also kills the job.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 fn pump<R: AsyncRead + Unpin + Send + 'static>(stream: R, tail: Tail) -> JoinHandle<()> {
@@ -78,12 +146,13 @@ fn pump<R: AsyncRead + Unpin + Send + 'static>(stream: R, tail: Tail) -> JoinHan
 
 impl EmulatorProcess {
     /// Starts `emulator_bin` with `opts` and `env` added to the environment.
-    /// The directory in `ANDROID_AVD_HOME` (from `env`) is the one the
-    /// emulator's AVD must live in for `wait_ready` to accept it.
+    /// `avd_home` is the folder the emulator's AVD must live in for
+    /// `wait_ready` to accept its discovery file.
     pub fn spawn(
         emulator_bin: &Path,
         opts: &LaunchOptions,
         env: &[(OsString, OsString)],
+        avd_home: &Path,
     ) -> Result<EmulatorProcess, EmuError> {
         let mut cmd = Command::new(emulator_bin);
         cmd.args(opts.args())
@@ -108,18 +177,28 @@ impl EmulatorProcess {
         if let Some(err) = child.stderr.take() {
             readers.push(pump(err, tail.clone()));
         }
-        let avd_home = env
-            .iter()
-            .find(|(k, _)| k == "ANDROID_AVD_HOME")
-            .map(|(_, v)| PathBuf::from(v));
+        #[cfg(windows)]
+        let job = child
+            .raw_handle()
+            .and_then(|h| job::Job::with_process(h as _));
+        #[cfg(windows)]
+        if job.is_none() {
+            tracing::warn!(pid, "could not put the emulator in a job object");
+        }
         Ok(EmulatorProcess {
             child,
             pid,
             avd_id: opts.avd_id.clone(),
-            avd_home,
+            avd_home: avd_home.to_path_buf(),
+            console_port: opts.console_port,
+            grpc_port: opts.grpc_port,
             spawned_at,
             tail,
             readers,
+            #[cfg(unix)]
+            group_gone: false,
+            #[cfg(windows)]
+            job,
         })
     }
 
@@ -135,8 +214,9 @@ impl EmulatorProcess {
 
     /// Waits for the emulator to publish its discovery file. The launcher may
     /// start qemu under a different pid, so the file is matched on the AVD id,
-    /// an AVD folder inside our AVD home and a creation time after the spawn;
-    /// the returned info carries the pid of the process that wrote it.
+    /// an AVD folder inside our AVD home, our console and gRPC ports and a
+    /// modification time after the spawn; the returned info carries the pid of
+    /// the process that wrote it.
     pub async fn wait_ready(
         &mut self,
         discovery_dirs: &[PathBuf],
@@ -159,14 +239,16 @@ impl EmulatorProcess {
                     stderr_tail: self.output_tail(),
                 });
             }
-            if let Some(home) = &self.avd_home {
-                let found = scan_entries(discovery_dirs, home).into_iter().find(|e| {
+            let found = scan_entries(discovery_dirs, &self.avd_home)
+                .into_iter()
+                .find(|e| {
                     e.info.avd_id.as_deref() == Some(self.avd_id.as_str())
+                        && e.info.grpc_port == Some(self.grpc_port)
+                        && e.info.console_port == Some(self.console_port)
                         && e.modified.is_some_and(|m| m >= not_before)
                 });
-                if let Some(e) = found {
-                    return Ok(e.info);
-                }
+            if let Some(e) = found {
+                return Ok(e.info);
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(EmuError::Timeout);
@@ -175,12 +257,10 @@ impl EmulatorProcess {
         }
     }
 
-    /// Stops the emulator: SIGTERM to the whole process group, SIGKILL after
-    /// 5 seconds (Windows: terminate the process).
+    /// Stops the emulator and everything it started: SIGTERM to the whole
+    /// process group (also when the launcher already exited, qemu may still
+    /// run), SIGKILL after 5 seconds. Windows: terminate the job object.
     pub async fn kill(&mut self) {
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            return;
-        }
         #[cfg(unix)]
         {
             self.signal_group(libc::SIGTERM);
@@ -192,9 +272,21 @@ impl EmulatorProcess {
                 self.signal_group(libc::SIGKILL);
                 let _ = self.child.wait().await;
             }
+            // The launcher is gone; give the rest of the group the same grace.
+            let deadline = tokio::time::Instant::now() + TERM_GRACE;
+            while self.group_alive() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if self.group_alive() {
+                self.signal_group(libc::SIGKILL);
+            }
+            self.group_gone = true;
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
+            if let Some(job) = &self.job {
+                job.terminate();
+            }
             let _ = self.child.start_kill();
             if tokio::time::timeout(TERM_GRACE, self.child.wait())
                 .await
@@ -207,11 +299,24 @@ impl EmulatorProcess {
 
     #[cfg(unix)]
     fn signal_group(&self, sig: i32) {
+        if self.group_gone {
+            return;
+        }
         if let Ok(pgid) = i32::try_from(self.pid) {
-            // SAFETY: plain signal delivery to the process group we created.
+            // SAFETY: plain signal delivery to the process group we created;
+            // ESRCH (nothing left) is fine.
             unsafe {
                 libc::kill(-pgid, sig);
             }
+        }
+    }
+
+    #[cfg(unix)]
+    fn group_alive(&self) -> bool {
+        match i32::try_from(self.pid) {
+            // SAFETY: signal 0 only checks that the group exists.
+            Ok(pgid) if !self.group_gone => unsafe { libc::kill(-pgid, 0) == 0 },
+            _ => false,
         }
     }
 
@@ -221,5 +326,14 @@ impl EmulatorProcess {
             Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
             _ => None,
         }
+    }
+}
+
+impl Drop for EmulatorProcess {
+    fn drop(&mut self) {
+        // kill_on_drop only reaches the launcher; take its children with it.
+        // (Windows: dropping the job object does that.)
+        #[cfg(unix)]
+        self.signal_group(libc::SIGKILL);
     }
 }

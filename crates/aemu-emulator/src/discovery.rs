@@ -100,14 +100,35 @@ fn pid_from_name(name: &str) -> Option<u32> {
         .ok()
 }
 
+/// Unix: owned by the current user and not writable by group or others, so a
+/// file planted in a shared temp folder is never trusted.
+#[cfg(unix)]
+fn trusted(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    meta.uid() == euid && meta.mode() & 0o022 == 0
+}
+
+#[cfg(not(unix))]
+fn trusted(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// Reads every `pid_<pid>.ini` in `dirs` whose pid is alive and whose `avd.dir`
-/// is a direct child of `our_avd_home` (both canonicalised).
+/// is a direct child of `our_avd_home` (both canonicalised). On unix, folders
+/// and files that are not owned by us, are group/world-writable, or (files)
+/// are symlinks are skipped. The pids found here are only ever probed for
+/// liveness, never signalled.
 pub(crate) fn scan_entries(dirs: &[PathBuf], our_avd_home: &Path) -> Vec<Entry> {
     let Ok(home) = std::fs::canonicalize(our_avd_home) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for dir in dirs {
+        if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && trusted(&m)) {
+            continue;
+        }
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -116,7 +137,11 @@ pub(crate) fn scan_entries(dirs: &[PathBuf], our_avd_home: &Path) -> Vec<Entry> 
             let Some(pid) = name.to_str().and_then(pid_from_name) else {
                 continue;
             };
-            let Ok(text) = std::fs::read_to_string(ent.path()) else {
+            let path = ent.path();
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && trusted(&m)) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
             let info = parse_discovery(&text, pid);
@@ -141,7 +166,8 @@ pub fn scan_running(dirs: &[PathBuf], our_avd_home: &Path) -> Vec<DiscoveryInfo>
         .collect()
 }
 
-/// Whether a process with this pid exists.
+/// Whether a process of ours with this pid exists (a pid we may not signal,
+/// EPERM, belongs to someone else and counts as not alive).
 #[cfg(unix)]
 pub fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
@@ -151,8 +177,7 @@ pub fn pid_alive(pid: u32) -> bool {
         return false;
     }
     // SAFETY: signal 0 only checks that the process exists.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    unsafe { libc::kill(pid, 0) == 0 }
 }
 
 /// Whether a process with this pid exists and has not exited.
@@ -255,7 +280,17 @@ mod tests {
         // alive but not a direct child of the avd home
         w(&format!("pid_{parent}.ini"), &mine.join("sub"));
         std::fs::write(run.join("junk.txt"), "x").unwrap();
+        // a symlinked discovery file is never trusted
+        let real = tmp.path().join("real.ini");
+        std::fs::write(&real, format!("avd.id=A\navd.dir={}\n", mine.display())).unwrap();
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::os::unix::fs::symlink(&real, run.join(format!("pid_{}.ini", sleeper.id()))).unwrap();
         let found = scan_running(&[run, tmp.path().join("missing")], &home);
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].pid, me);
     }

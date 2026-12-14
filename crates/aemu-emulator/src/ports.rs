@@ -11,14 +11,17 @@ fn is_free(port: u16) -> bool {
 }
 
 /// First even console port in 5554..=5682 where the console and adb (console+1)
-/// ports are free, with the gRPC port at the same offset from 8554.
+/// ports and the gRPC port (same offset from 8554) are free and not in `in_use`.
+///
+/// The ports are only bind-tested, so another program can still take one before
+/// the emulator does. That surfaces as `EmuError::ExitedEarly`; the caller
+/// retries with the failed console port added to `in_use`.
 pub fn pick_ports(in_use: &[u16]) -> Option<(u16, u16)> {
-    (FIRST_CONSOLE..=LAST_CONSOLE)
-        .step_by(2)
-        .find(|&c| {
-            !in_use.contains(&c) && !in_use.contains(&(c + 1)) && is_free(c) && is_free(c + 1)
-        })
-        .map(|c| (c, FIRST_GRPC + (c - FIRST_CONSOLE)))
+    (FIRST_CONSOLE..=LAST_CONSOLE).step_by(2).find_map(|c| {
+        let g = FIRST_GRPC + (c - FIRST_CONSOLE);
+        let ports = [c, c + 1, g];
+        (!ports.iter().any(|p| in_use.contains(p) || !is_free(*p))).then_some((c, g))
+    })
 }
 
 #[cfg(test)]
@@ -34,6 +37,18 @@ mod tests {
         let (c2, _) = pick_ports(&[c]).expect("another pair");
         assert_ne!(c, c2);
         assert!(c2 > c);
+    }
+
+    #[test]
+    fn pick_ports_skips_busy_or_reserved_grpc_port() {
+        let (c, _) = pick_ports(&[]).expect("a free pair");
+        let g = FIRST_GRPC + (c - FIRST_CONSOLE);
+        // in_use covers the gRPC port
+        assert_ne!(pick_ports(&[g]).map(|p| p.0), Some(c));
+        // a listener holds the gRPC port
+        if let Ok(_l) = TcpListener::bind(("127.0.0.1", g)) {
+            assert_ne!(pick_ports(&[]).map(|p| p.0), Some(c));
+        }
     }
 
     #[test]
