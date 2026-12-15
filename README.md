@@ -109,6 +109,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Component channel (`channel`) | `stable` | Newest release channel offered for components: `stable`, `beta`, `dev`, `canary`. Applies at once. |
 | adb port (`adb_port`) | `0` (automatic) | Port of the app's private adb server. Automatic picks a free loopback port every time the app starts it; "Use with my tools" shows the one in use. A port you set is only a preference: if something already answers on it, another free port is used, since the app never uses a server it didn't start. 5037 (your normal adb) and ports below 1024 are rejected. Applies the next time the app starts. |
 | Stop devices when the app quits (`stop_devices_on_quit`) | `true` | Stops all of this app's running devices when you quit, also those still running from an earlier session. Off: they keep running and the app finds them again at its next start. |
+| Saved log queries (`saved_filters`) | none | Named Logcat queries (at most 50; name up to 40 characters, query up to 500). Saved and deleted from the Logcat tab's **Saved** menu, not in the dialog; the file is readable only by you. |
 | Developer panel width (`panel_width`) | `440` | Set by dragging the window edge while the panel is open, not in the dialog. 320 to 1000 points, the same for all devices. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
@@ -159,6 +160,33 @@ chip with the package name appears next to the tabs (the x clears it; hover show
 and the Files tab gains two quick links, This app's data (`/data/data/<package>`; on a Play Store
 device it opens only for debuggable apps) and This app's storage (`/sdcard/Android/data/<package>`).
 The context belongs to that device window and is cleared when the device stops.
+
+**Filter the log.** In the Logcat tab type a query in the field under the level; the words are
+separated by spaces and all must match. Examples:
+
+- `tag:Notes -message:noise level:warn` warnings and worse from tags containing "notes", leaving
+  out lines whose message has "noise".
+- `age:5m is:crash` crashes from the last five minutes, each with its whole stack trace.
+- `package:com.example.notes` one app's lines (the app picker sets this for you; with an app
+  context set, `package:mine` is that app, and the tab is scoped to it unless the query names a
+  package). The app of a line comes from the log itself (the `Start proc` and `has died` lines), so a
+  new process is followed from its first line and a reused process id doesn't show up as the old app.
+- `message~:"timeout|refused"` a regular expression (case-insensitive; add `(?-i)` for case).
+
+Keys: `tag`, `message` (`tag~:` and `message~:` take a regular expression), `level` (`v d i w e f`
+or a name; that level and above), `age` (`30s`, `5m`, `2h`, `1d`, measured against the newest line),
+`package`, `pid`, `tid` and `is:` (`crash`, `anr`, `stacktrace`, `marker`). A leading `-` leaves
+matching lines out; quotes keep a value together. A bad token turns into a red hint under the field
+and the rest of the query still applies; a query is at most 500 characters. **Saved** lists your saved
+queries (click one to use it, `x` deletes it after a confirmation), has a name field with **Save
+query** for the current query and a **Syntax** entry that shows a short help of these keys; saved queries are kept
+for all devices. Process starts and ends that `system_server` logged show as a row of their own
+(`PROCESS STARTED com.example.notes (4021)`) above the log line; these rows are not log text and
+are not in a saved file. Crashes and ANRs get a coloured bar on the left and a **Crash** or **ANR**
+badge on their first row, with the stack lines dimmer; **Previous crash** and **Next crash** jump
+between them (from the selected row, or to the newest when none is selected). Process and ANR
+lines that did not come from `system_server` (the app asks the device for its process id when the
+stream starts) are dimmed and count for nothing, since any app can write such a line.
 
 **Start and stop.** Use Start in the library; the device window opens when Android is running (or
 click Open on a running device). Stop shuts down cleanly, and Restart is a button next to it. Edit, Clone and Delete are
@@ -268,10 +296,10 @@ width; long messages scroll sideways, or tick **Wrap** to wrap them (up to five 
 draws the newest 500 lines). Hover a row for the whole line. The log streams while the panel is
 open (on any tab). When you close the panel and open it again, or the stream ends, the same log
 goes on from its newest line with a "reconnected" marker, so what you were reading stays. Pick a
-level (named, that level and above), and narrow the lines by **App** (part of the package name, in
-any case; the **Apps** menu lists the apps that have written to the log), **Tag** and **Text**
-(case-insensitive; text also matches the tag). Lines of an app that has just started wait up to two
-seconds for its name, so the first lines of a launch are not lost to the App filter. Errors and
+level (named, that level and above) and type a query in the field under it (see **Filter the log**
+below); the app picker next to it adds `package:` for one app. Lines of an app that has just
+started wait up to two seconds for its name, so the first lines of a launch are not lost to a
+package filter. Errors and
 fatals are red, warnings amber. **Pause** stops the list (new lines are still collected and the
 header counts them) and **Resume** adds them. **Clear** asks whether to clear the device's log too:
 **Clear both** empties this view and the device's log (`logcat -c`, so the lines don't come back

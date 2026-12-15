@@ -771,6 +771,11 @@ impl DeviceWindow {
         lock(&self.state).closed
     }
 
+    /// The saved log queries, for the Logcat tab's menu.
+    pub fn set_saved_filters(&self, filters: &[aemu_core::SavedFilter]) {
+        lock(&self.state).tools.set_saved_filters(filters);
+    }
+
     /// A developer tool's answer for this device.
     pub fn apply_tool(&self, update: ToolUpdate) {
         lock(&self.state).tools.apply(update);

@@ -12,10 +12,8 @@ use egui::{Button, ComboBox, Id, ScrollArea, TextEdit, Ui};
 /// Characters of the package name shown in the chip.
 const CHIP_LIMIT: usize = 40;
 /// Rows the picker shows at most; the search narrows the rest.
-#[allow(dead_code)]
 const PICKER_ROWS: usize = 200;
 /// What the picker shows when no app is chosen.
-#[allow(dead_code)]
 const ANY_APP: &str = "All apps";
 
 /// The app the tabs are scoped to.
@@ -45,9 +43,8 @@ impl Tools {
         }
     }
 
-    /// Whether the context changed since the last call; each tab drains this
-    /// once per frame.
-    #[allow(dead_code)]
+    /// Whether the context changed since the last call; the panel drains this
+    /// once per frame and tells the tabs.
     pub fn take_context_change(&mut self) -> bool {
         std::mem::take(&mut self.context_changed)
     }
@@ -89,19 +86,18 @@ pub fn context_chip(ui: &mut Ui, tools: &mut Tools) {
     }
 }
 
-// TODO: drop the dead_code allows once Logcat (Task 6) and Processes use the picker.
-#[allow(dead_code)]
 /// The packages whose name contains `query` (case-insensitive); all of them
-/// for an empty query.
+/// for an empty query. Names come from the device: one that isn't a valid
+/// package name is left out.
 pub fn filter_packages<'a>(packages: &'a [String], query: &str) -> Vec<&'a String> {
     let query = query.trim().to_lowercase();
     packages
         .iter()
+        .filter(|p| valid_package_name(p))
         .filter(|p| query.is_empty() || p.to_lowercase().contains(&query))
         .collect()
 }
 
-#[allow(dead_code)]
 /// A searchable choice of one package; `None` is "All apps". Returns whether
 /// the choice changed.
 pub fn package_picker(
@@ -117,7 +113,7 @@ pub fn package_picker(
         .map(|p| truncate(p, CHIP_LIMIT))
         .unwrap_or_else(|| ANY_APP.to_owned());
     let mut changed = false;
-    ComboBox::from_id_salt(id)
+    let combo = ComboBox::from_id_salt(id)
         .selected_text(selected)
         .show_ui(ui, |ui| {
             let mut query: String = ui.data_mut(|d| d.get_temp(search_id).unwrap_or_default());
@@ -147,6 +143,10 @@ pub fn package_picker(
                 }
             });
         });
+    // A closed picker starts the next time with an empty search.
+    if combo.inner.is_none() {
+        ui.data_mut(|d| d.remove_temp::<String>(search_id));
+    }
     changed
 }
 
@@ -269,5 +269,40 @@ mod tests {
         assert!(links.iter().all(|l| l.2.is_none()));
         let play = context_links("com.example.app", DeviceKind::PlayStore);
         assert!(play[0].2.is_some() && play[1].2.is_none());
+    }
+
+    #[test]
+    fn picker_leaves_out_names_that_are_not_package_names() {
+        let all = vec![
+            "com.example.notes".to_string(),
+            "evil name;rm".to_string(),
+            "nodots".to_string(),
+        ];
+        assert_eq!(names(&filter_packages(&all, "")), ["com.example.notes"]);
+        assert!(filter_packages(&all, "evil").is_empty());
+    }
+
+    #[test]
+    fn a_closed_picker_forgets_its_search() {
+        let ctx = egui::Context::default();
+        let search_id = Id::unique(("picker-test", 1)).with("search");
+        ctx.data_mut(|d| d.insert_temp(search_id, "not".to_string()));
+        let packages = vec!["com.example.notes".to_string()];
+        let mut current = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            package_picker(ui, ("picker-test", 1), &packages, &mut current);
+        });
+        output.textures_delta.clear();
+        assert_eq!(ctx.data_mut(|d| d.get_temp::<String>(search_id)), None);
+    }
+
+    #[test]
+    fn a_device_reset_clears_the_context() {
+        let mut t = Tools::default();
+        t.set_context("com.example.app");
+        t.take_context_change();
+        t.device_reset();
+        assert!(t.context.is_none());
+        assert!(t.take_context_change());
     }
 }

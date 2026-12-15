@@ -238,6 +238,11 @@ impl App {
             );
             self.panel_width_loaded = true;
         }
+        if let Some(settings) = &self.state.settings {
+            for window in self.windows.values() {
+                window.set_saved_filters(&settings.saved_filters);
+            }
+        }
         let (repaint, orphans) = hand_off_window_events(
             &self.core.frames,
             &mut self.state.window_events,

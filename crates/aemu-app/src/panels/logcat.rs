@@ -1,345 +1,38 @@
-//! The Logcat tab: the device's log with level, package, tag and text
-//! filters, pause, clear and save. Log lines are untrusted device text: their
-//! tags and messages are made plain when they arrive (see
-//! [`super::text::sanitize`]) and shown as single-line labels only. The
-//! buffer keeps the newest
-//! [`LOG_MAX_LINES`] lines (the core's event channel is unbounded, so this
-//! is the bound), and the filtered view is kept up to date incrementally so
-//! a full buffer stays cheap to filter.
+//! The Logcat tab: the device's log with a level and a query (see
+//! [`super::logquery_bar`]), process markers, crash grouping, pause, clear and
+//! save. The lines are kept by [`super::logbuffer`]; log text is untrusted and
+//! shown as single-line plain labels only.
 
 use super::listnav::ListNav;
-use super::text::sanitize;
+use super::logbuffer::{GroupKind, LogBuffer, MARKER_TAG, RowLook, Shown};
+use super::logquery_bar::{ActiveFilter, BarState};
 use super::{Busy, focus_ring};
 use crate::theme;
 use crate::widgets::{muted, truncate};
-use aemu_core::{Command, LogLevel, LogLine, ToolCommand, UserError, format_threadtime};
-use egui::{ComboBox, RichText, ScrollArea, Sense, TextEdit, Ui, vec2};
-use std::collections::{BTreeSet, VecDeque};
+use aemu_core::{
+    Command, LogLevel, LogLine, SavedFilter, ToolCommand, UserError, format_threadtime,
+};
+use egui::{RichText, ScrollArea, Sense, Ui, vec2};
 
-/// The tag of the lines the tab adds itself ("reconnected"); they always show.
-pub const MARKER_TAG: &str = "·";
 /// Most lines drawn while wrapping (rows then differ in height).
 const WRAP_ROWS: usize = 500;
 /// Most lines of a wrapped message.
 const WRAP_LINES: usize = 5;
-/// Most app names offered by the picker.
-const MAX_SEEN: usize = 200;
-
-/// The most lines kept (live, and again while paused).
-pub const LOG_MAX_LINES: usize = 20_000;
-/// The longest process name kept (names come from the device).
-const PROCESS_LIMIT: usize = 200;
-/// How long a reconnected log skips lines it already has: the replay comes in
-/// the first moments, so a clock that went back can't hide lines for long.
-const REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 /// Characters of a line shown in a row (the hover text shows more).
 const ROW_LIMIT: usize = 400;
 const HOVER_LIMIT: usize = 4_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogFilter {
-    pub min_level: LogLevel,
-    pub package: String,
-    pub tag: String,
-    pub text: String,
-}
-
-impl Default for LogFilter {
-    fn default() -> Self {
-        LogFilter {
-            min_level: LogLevel::Verbose,
-            package: String::new(),
-            tag: String::new(),
-            text: String::new(),
-        }
-    }
-}
-
-/// Whether `hay` contains `needle`, ignoring case. An empty needle matches.
-fn contains_ci(hay: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.is_ascii() {
-        let n = needle.as_bytes();
-        return hay
-            .as_bytes()
-            .windows(n.len())
-            .any(|w| w.eq_ignore_ascii_case(n));
-    }
-    hay.to_lowercase().contains(&needle.to_lowercase())
-}
-
-impl LogFilter {
-    pub fn matches(&self, l: &LogLine) -> bool {
-        if l.tag == MARKER_TAG {
-            return true;
-        }
-        l.level >= self.min_level
-            && self.package_matches(l)
-            && contains_ci(&l.tag, &self.tag)
-            && (contains_ci(&l.message, &self.text) || contains_ci(&l.tag, &self.text))
-    }
-
-    fn package_matches(&self, l: &LogLine) -> bool {
-        if self.package.is_empty() {
-            return true;
-        }
-        l.process
-            .as_deref()
-            .is_some_and(|p| contains_ci(p, self.package.trim()))
-    }
-}
-
-/// The log lines of a device: the live queue, the lines held back while
-/// paused, and the filtered view of the live queue.
-#[derive(Debug, Default)]
-pub struct LogBuffer {
-    live: VecDeque<LogLine>,
-    held: VecDeque<LogLine>,
-    paused: bool,
-    /// Lines dropped because the buffer was full (live or held), since the
-    /// last clear; a line is counted once, when it falls off a queue.
-    pub dropped: u64,
-    /// The filter the cached indices belong to, and the indices.
-    cache: Option<(LogFilter, Vec<usize>)>,
-    /// The apps (packages) lines were seen from, for the picker.
-    seen: BTreeSet<String>,
-    /// After a reconnect: the time the log continues from and the lines of
-    /// that very time already in the buffer, so a line that comes again isn't
-    /// shown twice; and when the skipping began (it is given up after
-    /// [`REPLAY_WINDOW`]).
-    skip: Option<(String, Vec<LogLine>, std::time::Instant)>,
-    /// The device was reset: the next reconnect skips nothing (its clock may
-    /// have gone back, so old times say nothing).
-    no_skip_next: bool,
-}
-
-/// `l` with its tag and message made plain.
-fn plain(mut l: LogLine) -> LogLine {
-    l.tag = sanitize(std::mem::take(&mut l.tag));
-    l.message = sanitize(std::mem::take(&mut l.message));
-    l.process = l
-        .process
-        .take()
-        .map(|p| truncate(&sanitize(p), PROCESS_LIMIT));
-    l
-}
-
-impl LogBuffer {
-    /// Adds lines from the device, made plain once, here.
-    pub fn push(&mut self, lines: Vec<LogLine>) {
-        let mut lines: Vec<LogLine> = lines.into_iter().map(plain).collect();
-        self.drop_replayed(&mut lines);
-        for l in &lines {
-            if let Some(p) = l.process.as_deref()
-                && self.seen.len() < MAX_SEEN
-            {
-                self.seen
-                    .insert(p.split(':').next().unwrap_or(p).to_string());
-            }
-        }
-        if self.paused {
-            self.held.extend(lines);
-            let over = self.held.len().saturating_sub(LOG_MAX_LINES);
-            self.held.drain(..over);
-            self.dropped += over as u64;
-        } else {
-            self.append_live(lines);
-        }
-    }
-
-    /// The time of the newest line (what a reconnect continues from).
-    pub fn last_time(&self) -> Option<String> {
-        self.held
-            .back()
-            .or(self.live.iter().rev().find(|l| l.tag != MARKER_TAG))
-            .map(|l| l.time.clone())
-    }
-
-    /// The apps lines were seen from, sorted.
-    pub fn apps_seen(&self) -> Vec<String> {
-        self.seen.iter().cloned().collect()
-    }
-
-    /// The log continues from the time of its newest line: lines before it,
-    /// and those of that time already shown, are dropped when they arrive
-    /// again. Adds a marker line saying so.
-    pub fn reconnecting(&mut self) {
-        let Some(time) = self.last_time() else {
-            return;
-        };
-        let same: Vec<LogLine> = self
-            .live
-            .iter()
-            .chain(self.held.iter())
-            .filter(|l| l.time == time && l.tag != MARKER_TAG)
-            .cloned()
-            .collect();
-        self.skip = if std::mem::take(&mut self.no_skip_next) {
-            None
-        } else {
-            Some((time.clone(), same, std::time::Instant::now()))
-        };
-        let marker = LogLine {
-            time,
-            pid: 0,
-            tid: 0,
-            level: LogLevel::Info,
-            tag: MARKER_TAG.into(),
-            message: "— reconnected —".into(),
-            process: None,
-        };
-        // Added after the skip is set up, and not counted as a seen line.
-        let marker = vec![marker];
-        if self.paused {
-            self.held.extend(marker);
-        } else {
-            self.append_live(marker);
-        }
-    }
-
-    /// The device was reset (a snapshot was loaded): its clock may have gone
-    /// back, so nothing is skipped as a replay any more.
-    pub fn device_reset(&mut self) {
-        self.skip = None;
-        self.no_skip_next = true;
-    }
-
-    fn drop_replayed(&mut self, lines: &mut Vec<LogLine>) {
-        self.drop_replayed_at(lines, std::time::Instant::now());
-    }
-
-    fn drop_replayed_at(&mut self, lines: &mut Vec<LogLine>, now: std::time::Instant) {
-        let Some((time, same, since)) = &self.skip else {
-            return;
-        };
-        if now.saturating_duration_since(*since) >= REPLAY_WINDOW {
-            self.skip = None;
-            return;
-        }
-        // Log times sort as text within a year.
-        lines.retain(|l| {
-            l.time.as_str() > time.as_str()
-                || (l.time == *time
-                    && !same
-                        .iter()
-                        .any(|s| s.pid == l.pid && s.tid == l.tid && s.message == l.message))
-        });
-        if lines.iter().any(|l| l.time.as_str() > time.as_str()) {
-            self.skip = None;
-        }
-    }
-
-    fn append_live(&mut self, lines: Vec<LogLine>) {
-        let before = self.live.len();
-        self.live.extend(lines);
-        let over = self.live.len().saturating_sub(LOG_MAX_LINES);
-        self.live.drain(..over);
-        self.dropped += over as u64;
-        if let Some((filter, indices)) = &mut self.cache {
-            // Indices shift down by what fell off the front; the new lines
-            // start where the old ones ended.
-            indices.retain(|i| *i >= over);
-            for i in indices.iter_mut() {
-                *i -= over;
-            }
-            let from = before.saturating_sub(over);
-            let new = self.live.iter().enumerate().skip(from);
-            indices.extend(new.filter(|(_, l)| filter.matches(l)).map(|(i, _)| i));
-        }
-    }
-
-    pub fn set_paused(&mut self, paused: bool) {
-        if self.paused == paused {
-            return;
-        }
-        self.paused = paused;
-        if !paused {
-            let held: Vec<LogLine> = self.held.drain(..).collect();
-            self.append_live(held);
-        }
-    }
-
-    pub fn paused(&self) -> bool {
-        self.paused
-    }
-
-    /// Lines collected while paused.
-    pub fn held(&self) -> usize {
-        self.held.len()
-    }
-
-    pub fn len(&self) -> usize {
-        self.live.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.live.is_empty()
-    }
-
-    pub fn line(&self, index: usize) -> Option<&LogLine> {
-        self.live.get(index)
-    }
-
-    /// Brings the filtered view up to date for `f`: kept while the filter
-    /// is the same and extended as lines arrive, so this is cheap to call
-    /// every frame.
-    pub fn ensure_filtered(&mut self, f: &LogFilter) {
-        let stale = self.cache.as_ref().is_none_or(|(cached, _)| cached != f);
-        if stale {
-            let indices = (0..self.live.len())
-                .filter(|i| f.matches(&self.live[*i]))
-                .collect();
-            self.cache = Some((f.clone(), indices));
-        }
-    }
-
-    /// The indices into the live queue of the lines the last
-    /// [`ensure_filtered`](Self::ensure_filtered) filter matches.
-    pub fn filtered_indices(&self) -> &[usize] {
-        self.cache.as_ref().map_or(&[], |(_, v)| v.as_slice())
-    }
-
-    /// [`ensure_filtered`](Self::ensure_filtered), then the indices.
-    pub fn filtered(&mut self, f: &LogFilter) -> &[usize] {
-        self.ensure_filtered(f);
-        self.filtered_indices()
-    }
-
-    /// The size in bytes of [`export_text`](Self::export_text) for `f`,
-    /// without building it.
-    pub fn export_len(&self, f: &LogFilter) -> usize {
-        self.live
-            .iter()
-            .filter(|l| f.matches(l))
-            .map(|l| format_threadtime(l).len() + 1)
-            .sum()
-    }
-
-    /// The lines matching `f` as `logcat -v threadtime` text.
-    pub fn export_text(&self, f: &LogFilter) -> String {
-        let mut text = String::new();
-        for l in self.live.iter().filter(|l| f.matches(l)) {
-            text.push_str(&format_threadtime(l));
-            text.push('\n');
-        }
-        text
-    }
-
-    pub fn clear(&mut self) {
-        self.live.clear();
-        self.held.clear();
-        self.dropped = 0;
-        self.cache = None;
-        self.skip = None;
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct LogcatView {
     pub buffer: LogBuffer,
-    pub filter: LogFilter,
+    /// The level and query, compiled.
+    pub active: ActiveFilter,
+    /// The saved queries (the core's; the window hands them over).
+    pub saved: Vec<SavedFilter>,
+    /// The app the tabs are scoped to, set by the panel each frame.
+    pub context: Option<String>,
+    /// What the query bar remembers (name being typed, help, confirmations).
+    pub bar: BarState,
     /// A `StartLogcat` was sent and the stream hasn't ended.
     pub running: bool,
     /// The stream ended while the device runs.
@@ -432,7 +125,14 @@ impl LogcatView {
 
     /// Whether Save has lines to write.
     pub fn can_save(&mut self) -> bool {
-        !self.buffer.filtered(&self.filter).is_empty()
+        self.refresh_filter();
+        !self.buffer.filtered(&self.active).is_empty()
+    }
+
+    /// The app context changed (or was cleared): a selected row is a row of
+    /// the old view.
+    pub fn context_changed(&mut self) {
+        self.nav.selected = None;
     }
 
     /// Asks the core to write the filtered lines to a file.
@@ -446,18 +146,19 @@ impl LogcatView {
         if !self.can_save() {
             return;
         }
-        let size = self.buffer.export_len(&self.filter);
+        let size = self.buffer.export_len(&self.active);
         if size > limit {
             self.save_error = Some(aemu_core::log_too_big(size));
             return;
         }
         self.save_error = None;
-        let text = self.buffer.export_text(&self.filter);
+        let text = self.buffer.export_text(&self.active);
         out.push(tool(id, ToolCommand::SaveLog(text)));
     }
 
     pub fn ui(&mut self, ui: &mut Ui, id: &str, busy: &Busy, out: &mut Vec<Command>) {
-        self.buffer.ensure_filtered(&self.filter);
+        self.refresh_filter();
+        self.buffer.ensure_filtered(&self.active);
         self.toolbar(ui, id, busy, out);
         ui.add_space(2.0);
         let header = if self.buffer.paused() {
@@ -493,15 +194,14 @@ impl LogcatView {
             muted(ui, "Waiting for log lines…");
             return;
         }
-        self.buffer.ensure_filtered(&self.filter);
-        let total = self.buffer.filtered_indices().len();
+        self.refresh_filter();
+        self.buffer.ensure_filtered(&self.active);
+        let total = self.buffer.shown().len();
         if total == 0 {
             muted(ui, "No lines match the filters.");
             return;
         }
-        let keys_before = self.nav.selected;
         ui.input_mut(|i| self.nav.take_keys(i, total, 12));
-        let _ = keys_before;
         let list_rect = ui.available_rect_before_wrap();
         if self.wrap {
             self.wrapped_list(ui, total);
@@ -518,7 +218,7 @@ impl LogcatView {
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         let row_height = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().item_spacing.y;
         let buffer = &self.buffer;
-        let indices = buffer.filtered_indices();
+        let shown = buffer.shown();
         let (selected, keyboard) = (self.nav.selected, self.nav.focused);
         let mut clicked = None;
         let area = self.nav.scroll(
@@ -527,17 +227,17 @@ impl LogcatView {
                 .stick_to_bottom(true),
             row_height,
         );
-        let shown = area.show_rows(ui, row_height, total, |ui, range| {
+        let output = area.show_rows(ui, row_height, total, |ui, range| {
             for row in range {
-                let Some(l) = indices.get(row).and_then(|&i| buffer.line(i)) else {
+                let Some(s) = shown.get(row) else {
                     continue;
                 };
-                if log_row(ui, l, &p, selected == Some(row), keyboard, false) {
+                if draw_row(ui, buffer, s, &p, selected == Some(row), keyboard, false) {
                     clicked = Some(row);
                 }
             }
         });
-        self.nav.seen(&shown);
+        self.nav.seen(&output);
         if let Some(row) = clicked {
             self.nav.click(row);
         }
@@ -548,7 +248,7 @@ impl LogcatView {
     fn wrapped_list(&mut self, ui: &mut Ui, total: usize) {
         let p = theme::palette_of(ui);
         let buffer = &self.buffer;
-        let indices = buffer.filtered_indices();
+        let shown = buffer.shown();
         let first = total.saturating_sub(WRAP_ROWS);
         let (selected, keyboard) = (self.nav.selected, self.nav.focused);
         if first > 0 {
@@ -560,10 +260,10 @@ impl LogcatView {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for row in first..total {
-                    let Some(l) = indices.get(row).and_then(|&i| buffer.line(i)) else {
+                    let Some(s) = shown.get(row) else {
                         continue;
                     };
-                    if log_row(ui, l, &p, selected == Some(row), keyboard, true) {
+                    if draw_row(ui, buffer, s, &p, selected == Some(row), keyboard, true) {
                         clicked = Some(row);
                     }
                 }
@@ -574,37 +274,7 @@ impl LogcatView {
     }
 
     fn toolbar(&mut self, ui: &mut Ui, id: &str, busy: &Busy, out: &mut Vec<Command>) {
-        ui.horizontal_wrapped(|ui| {
-            ComboBox::from_id_salt(("logcat-level", id))
-                .width(84.0)
-                .selected_text(level_name(self.filter.min_level))
-                .show_ui(ui, |ui| {
-                    for level in LEVELS {
-                        ui.selectable_value(&mut self.filter.min_level, level, level_name(level));
-                    }
-                })
-                .response
-                .on_hover_text("Show this level and above");
-            field(ui, &mut self.filter.package, "App", 110.0);
-            let seen = self.buffer.apps_seen();
-            ui.add_enabled_ui(!seen.is_empty(), |ui| {
-                ui.menu_button("Apps", |ui| {
-                    ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for app in &seen {
-                            if ui.button(truncate(app, 60)).clicked() {
-                                self.filter.package.clone_from(app);
-                                ui.close();
-                            }
-                        }
-                    });
-                })
-                .response
-                .on_hover_text("Pick an app that has written to the log")
-                .on_disabled_hover_text("No app has written to the log yet");
-            });
-            field(ui, &mut self.filter.tag, "Tag", 90.0);
-            field(ui, &mut self.filter.text, "Text", 110.0);
-        });
+        self.query_bar(ui, id, out);
         ui.horizontal_wrapped(|ui| {
             let label = if self.buffer.paused() {
                 "Resume"
@@ -677,11 +347,62 @@ fn clock(time: &str) -> &str {
     t.split_once('.').map_or(t, |(secs, _)| secs)
 }
 
+/// Draws list row `s`: a log line, or the marker above a process start or
+/// end. True when it was clicked.
+fn draw_row(
+    ui: &mut Ui,
+    buffer: &LogBuffer,
+    s: &Shown,
+    p: &theme::Palette,
+    selected: bool,
+    keyboard: bool,
+    wrap: bool,
+) -> bool {
+    if let Some(text) = buffer.marker_text(s) {
+        return process_row(ui, &text, p, selected, keyboard);
+    }
+    let Some(l) = buffer.line(s.index) else {
+        return false;
+    };
+    log_row(ui, l, buffer.look(s.index), p, selected, keyboard, wrap)
+}
+
+/// The row that says a process started or ended: text of ours, not the log's.
+fn process_row(
+    ui: &mut Ui,
+    text: &str,
+    p: &theme::Palette,
+    selected: bool,
+    keyboard: bool,
+) -> bool {
+    let background = ui.painter().add(egui::Shape::Noop);
+    let row = ui.horizontal_top(|ui| {
+        ui.label(
+            RichText::new(truncate(text, ROW_LIMIT))
+                .monospace()
+                .strong()
+                .color(p.accent),
+        );
+    });
+    let mut rect = row.response.rect;
+    rect.max.x = rect.max.x.max(ui.clip_rect().max.x);
+    let response = ui.interact(rect, row.response.id.with("click"), Sense::click());
+    let fill = if selected {
+        p.accent.gamma_multiply(if keyboard { 0.35 } else { 0.18 })
+    } else {
+        p.elevated.gamma_multiply(0.6)
+    };
+    ui.painter()
+        .set(background, egui::Shape::rect_filled(rect, 2.0, fill));
+    response.clicked()
+}
+
 /// One log row: time, a coloured level badge, the tag and the message. True
 /// when it was clicked. The hover text has the whole line.
 fn log_row(
     ui: &mut Ui,
     l: &LogLine,
+    look: RowLook,
     p: &theme::Palette,
     selected: bool,
     keyboard: bool,
@@ -693,7 +414,9 @@ fn log_row(
     let (time_w, level_w, tag_w, message_w) = column_widths(view, char_width);
     let background = ui.painter().add(egui::Shape::Noop);
     let marker = l.tag == MARKER_TAG;
+    let dim = look.stack || look.unverified;
     let message_color = match l.level {
+        _ if dim => p.muted,
         LogLevel::Error | LogLevel::Fatal => p.bad_text,
         LogLevel::Warn => p.warn_text,
         _ => p.text,
@@ -709,12 +432,31 @@ fn log_row(
         });
         fixed(ui, level_w, |ui| level_badge(ui, l.level, p));
         fixed(ui, tag_w, |ui| {
-            ui.add(egui::Label::new(RichText::new(truncate(&l.tag, 60)).monospace()).truncate());
+            let tag = RichText::new(truncate(&l.tag, 60)).monospace();
+            let tag = if dim { tag.color(p.muted) } else { tag };
+            ui.add(egui::Label::new(tag).truncate());
         });
+        if look.opener
+            && let Some(kind) = look.group
+        {
+            let (name, color) = match kind {
+                GroupKind::Crash => ("Crash", p.bad),
+                GroupKind::Anr => ("ANR", p.warn),
+            };
+            ui.label(
+                RichText::new(name)
+                    .small()
+                    .strong()
+                    .color(p.on_accent)
+                    .background_color(color),
+            );
+        }
         let text = RichText::new(truncate(&l.message, ROW_LIMIT))
             .monospace()
             .color(message_color);
-        let text = if l.level == LogLevel::Fatal || l.message.starts_with("FATAL EXCEPTION") {
+        let text = if look.stack || look.unverified {
+            text
+        } else if l.level == LogLevel::Fatal || l.message.starts_with("FATAL EXCEPTION") {
             text.strong()
         } else {
             text
@@ -754,9 +496,27 @@ fn log_row(
             egui::Shape::rect_filled(rect, 2.0, p.elevated.gamma_multiply(0.6)),
         );
     }
+    // The bar that ties the lines of one crash or ANR together.
+    if let Some(kind) = look.group {
+        let color = match kind {
+            GroupKind::Crash => p.bad,
+            GroupKind::Anr => p.warn,
+        };
+        let bar = egui::Rect::from_min_max(
+            rect.left_top(),
+            egui::pos2(rect.left() + 3.0, rect.bottom()),
+        );
+        ui.painter().rect_filled(bar, 1.0, color);
+    }
     // The longer text is only built while the pointer is on the row.
     response.clone().on_hover_ui(|ui| {
         ui.label(truncate(&format_threadtime(l), HOVER_LIMIT));
+        if look.unverified {
+            ui.label(
+                RichText::new("Not from system_server, so not counted as a process event")
+                    .color(p.muted),
+            );
+        }
     });
     response.clicked()
 }
@@ -790,7 +550,7 @@ fn level_badge(ui: &mut Ui, level: LogLevel, p: &theme::Palette) {
     response.on_hover_text(level_name(level));
 }
 
-fn level_name(level: LogLevel) -> &'static str {
+pub(super) fn level_name(level: LogLevel) -> &'static str {
     match level {
         LogLevel::Verbose => "Verbose",
         LogLevel::Debug => "Debug",
@@ -801,7 +561,7 @@ fn level_name(level: LogLevel) -> &'static str {
     }
 }
 
-const LEVELS: [LogLevel; 6] = [
+pub(super) const LEVELS: [LogLevel; 6] = [
     LogLevel::Verbose,
     LogLevel::Debug,
     LogLevel::Info,
@@ -817,18 +577,11 @@ fn tool(id: &str, cmd: ToolCommand) -> Command {
     }
 }
 
-fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) {
-    ui.add(
-        TextEdit::singleline(text)
-            .hint_text(hint)
-            .char_limit(255)
-            .desired_width(width),
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panels::logbuffer::{LOG_MAX_LINES, PROCESS_LIMIT, REPLAY_WINDOW};
+    use crate::panels::logquery_bar::{package_token, set_package_token};
     use aemu_core::UserError;
 
     fn line(n: usize) -> LogLine {
@@ -919,39 +672,417 @@ mod tests {
             .collect()
     }
 
-    fn count(f: &LogFilter) -> usize {
-        fixture().iter().filter(|l| f.matches(l)).count()
+    fn af(text: &str) -> ActiveFilter {
+        let mut a = ActiveFilter::default();
+        a.filter.query_text = text.into();
+        a.refresh(None);
+        a
+    }
+
+    fn af_in(text: &str, context: &str) -> ActiveFilter {
+        let mut a = af(text);
+        a.refresh(Some(context));
+        a
+    }
+
+    /// The messages of the lines `a` shows.
+    fn shown(b: &mut LogBuffer, a: &ActiveFilter) -> Vec<String> {
+        b.filtered(a)
+            .to_vec()
+            .into_iter()
+            .filter_map(|i| b.line(i))
+            .map(|l| l.message.clone())
+            .collect()
+    }
+
+    const SYS: u32 = 1830;
+
+    fn from(pid: u32, tag: &str, message: &str) -> LogLine {
+        LogLine {
+            time: "12-15 10:00:00.000".into(),
+            pid,
+            tid: pid,
+            level: LogLevel::Error,
+            tag: tag.into(),
+            message: message.into(),
+            process: None,
+        }
+    }
+
+    fn start_proc(pid: u32, package: &str) -> LogLine {
+        from(
+            SYS,
+            "ActivityManager",
+            &format!("Start proc {pid}:{package}/u0a190 for top-activity {{x/y}}"),
+        )
+    }
+
+    fn died(pid: u32, package: &str) -> LogLine {
+        from(
+            SYS,
+            "ActivityManager",
+            &format!("Process {package} (pid {pid}) has died: fg TOP"),
+        )
+    }
+
+    fn system_buffer() -> LogBuffer {
+        let mut b = LogBuffer::default();
+        b.set_system_pid(Some(SYS));
+        b
+    }
+
+    fn crash_lines(pid: u32, tag: &str) -> Vec<LogLine> {
+        vec![
+            from(
+                pid,
+                "AndroidRuntime",
+                &format!("FATAL EXCEPTION: main {tag}"),
+            ),
+            from(pid, "AndroidRuntime", &format!("\tat a.B.c({tag})")),
+            from(pid, "AndroidRuntime", &format!("\tat d.E.f({tag})")),
+        ]
     }
 
     #[test]
-    fn filter_by_level_package_tag_and_text() {
-        let f = |min_level, package: &str, tag: &str, text: &str| LogFilter {
-            min_level,
-            package: package.into(),
-            tag: tag.into(),
-            text: text.into(),
-        };
-        assert_eq!(count(&LogFilter::default()), 5);
-        assert_eq!(count(&f(LogLevel::Warn, "", "", "")), 3);
-        // Part of the package name, in any case; its processes too.
-        let pkg = f(LogLevel::Verbose, "COM.example.NOTES", "", "");
-        let hits: Vec<_> = fixture().into_iter().filter(|l| pkg.matches(l)).collect();
-        let procs: Vec<_> = hits.iter().filter_map(|l| l.process.as_deref()).collect();
+    fn query_text_filters_the_incremental_view() {
+        let mut b = LogBuffer::default();
+        b.push(fixture());
+        assert_eq!(b.filtered(&ActiveFilter::default()).len(), 5);
+        let sync = af("tag:notes level:warn");
+        assert_eq!(shown(&mut b, &sync), ["retrying the sync"]);
+        // Lines that arrive later are filtered as they come.
+        b.push(vec![
+            from(1, "NotesApp", "late"),
+            from(1, "Other", "no"),
+            from(1, "NotesSync", "later"),
+        ]);
+        assert_eq!(shown(&mut b, &sync), ["retrying the sync", "late", "later"]);
+        // A new text is a new view; a bare word also looks at the tag.
+        assert_eq!(shown(&mut b, &af("sigabrt")), ["Fatal signal 6 (SIGABRT)"]);
+        assert_eq!(shown(&mut b, &af("libc")), ["Fatal signal 6 (SIGABRT)"]);
+        assert!(shown(&mut b, &af("nomatch")).is_empty());
+    }
+
+    #[test]
+    fn the_level_combo_and_the_query_both_apply() {
+        let mut b = LogBuffer::default();
+        b.push(fixture());
+        let mut a = af("notes");
+        a.filter.min_level = LogLevel::Warn;
+        assert_eq!(shown(&mut b, &a), ["retrying the sync"]);
+    }
+
+    #[test]
+    fn a_bad_token_is_reported_and_the_rest_applies() {
+        let mut b = LogBuffer::default();
+        b.push(fixture());
+        let a = af("level:error tag~:(");
+        assert_eq!(a.errors().len(), 1, "{:?}", a.errors());
+        assert_eq!(shown(&mut b, &a).len(), 2);
+    }
+
+    #[test]
+    fn package_mine_follows_pid_after_start_proc() {
+        let mut b = system_buffer();
+        b.push(vec![
+            from(4021, "T", "before"),
+            start_proc(4021, "com.example.notes"),
+            from(4021, "T", "after"),
+            from(5000, "T", "other"),
+        ]);
+        // The core named none of these lines (process is None): the log's own
+        // Start proc line is what ties the pid to the app.
+        let ctx = af_in("", "com.example.notes");
+        assert_eq!(shown(&mut b, &ctx), ["after"]);
+        assert_eq!(shown(&mut b, &af("package:com.example.notes")), ["after"]);
         assert_eq!(
-            procs,
+            shown(&mut b, &af_in("package:mine", "com.example.notes")),
+            ["after"]
+        );
+    }
+
+    #[test]
+    fn a_line_the_core_named_belongs_to_that_app_until_the_log_says_otherwise() {
+        let mut b = LogBuffer::default();
+        b.push(fixture());
+        let notes = af("package:com.example.notes");
+        // The app and its service process; not the lookalike name.
+        assert_eq!(shown(&mut b, &notes), ["Started", "retrying the sync"]);
+    }
+
+    #[test]
+    fn pid_reuse_hides_the_old_package() {
+        let mut b = system_buffer();
+        b.push(vec![
+            start_proc(4021, "com.example.notes"),
+            from(4021, "T", "n1"),
+            died(4021, "com.example.notes"),
+            start_proc(4021, "com.other.app"),
+            from(4021, "T", "o1"),
+        ]);
+        let notes = af("package:com.example.notes");
+        assert_eq!(shown(&mut b, &notes), ["n1"]);
+        assert_eq!(shown(&mut b, &af("package:com.other.app")), ["o1"]);
+        // Filtering again from scratch gives the same answer: a line keeps
+        // the app it had when it arrived.
+        shown(&mut b, &af("zzz"));
+        assert_eq!(shown(&mut b, &notes), ["n1"]);
+    }
+
+    #[test]
+    fn marker_rows_are_drawn_between_lines() {
+        let mut b = system_buffer();
+        b.push(vec![
+            from(4021, "T", "a"),
+            start_proc(4021, "com.example.notes"),
+            from(4021, "T", "b"),
+            died(4021, "com.example.notes"),
+        ]);
+        let all = ActiveFilter::default();
+        b.ensure_filtered(&all);
+        let rows: Vec<String> = b
+            .shown()
+            .iter()
+            .map(|s| match b.marker_text(s) {
+                Some(t) => format!("# {t}"),
+                None => b
+                    .line(s.index)
+                    .map(|l| l.message.clone())
+                    .unwrap_or_default(),
+            })
+            .collect();
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        assert_eq!(rows[0], "a");
+        assert_eq!(rows[1], "# PROCESS STARTED com.example.notes (4021)");
+        assert!(rows[2].starts_with("Start proc"));
+        assert_eq!(rows[3], "b");
+        assert_eq!(rows[4], "# PROCESS ENDED com.example.notes (4021)");
+        // They are not log text: a saved log has the device's lines only.
+        let text = b.export_text(&all);
+        assert!(!text.contains("PROCESS STARTED"), "{text}");
+        assert_eq!(text.lines().count(), 4);
+        // The count of lines is of lines, not rows.
+        assert_eq!(b.filtered_indices().len(), 4);
+    }
+
+    #[test]
+    fn process_lines_not_from_system_server_get_no_marker_and_are_dimmed() {
+        let mut b = LogBuffer::default();
+        // The pid is not known yet, and nobody forges their way in either.
+        b.push(vec![start_proc(4021, "com.example.notes")]);
+        let all = ActiveFilter::default();
+        b.ensure_filtered(&all);
+        assert_eq!(b.shown().len(), 1, "no synthetic row");
+        assert!(!b.annotation(0).is_some_and(|a| a.verified));
+        let mut b = system_buffer();
+        b.push(vec![from(
+            4021,
+            "ActivityManager",
+            "Start proc 9:com.fake/u0 for x",
+        )]);
+        b.ensure_filtered(&all);
+        assert_eq!(b.shown().len(), 1);
+        assert!(!b.annotation(0).is_some_and(|a| a.verified));
+    }
+
+    #[test]
+    fn is_anr_needs_a_verified_line() {
+        let mut b = LogBuffer::default();
+        b.push(vec![from(
+            4021,
+            "ActivityManager",
+            "ANR in com.example.notes",
+        )]);
+        assert!(shown(&mut b, &af("is:anr")).is_empty());
+        let mut b = system_buffer();
+        b.push(vec![from(
+            SYS,
+            "ActivityManager",
+            "ANR in com.example.notes",
+        )]);
+        assert_eq!(shown(&mut b, &af("is:anr")).len(), 1);
+    }
+
+    #[test]
+    fn is_crash_shows_whole_stack_groups() {
+        let mut b = system_buffer();
+        b.push(vec![from(300, "Other", "before")]);
+        b.push(crash_lines(4021, "one"));
+        b.push(vec![from(300, "Other", "between")]);
+        b.push(crash_lines(4022, "two"));
+        let crash = shown(&mut b, &af("is:crash"));
+        assert_eq!(crash.len(), 6, "{crash:?}");
+        assert!(crash[0].starts_with("FATAL") && crash[2].contains("(one)"));
+        assert!(crash[3].starts_with("FATAL") && crash[5].contains("(two)"));
+        // The stack lines alone.
+        assert_eq!(shown(&mut b, &af("is:stacktrace")).len(), 4);
+        // Not asking for crashes: groups don't pull their lines in.
+        assert_eq!(
+            shown(&mut b, &af("tag:AndroidRuntime message:FATAL")).len(),
+            2
+        );
+        // Lines that come later, in the same group, are shown too.
+        let view = af("is:crash");
+        b.filtered(&view);
+        b.push(vec![from(4022, "AndroidRuntime", "\tat g.H.i(two)")]);
+        assert_eq!(shown(&mut b, &view).len(), 7);
+    }
+
+    #[test]
+    fn next_crash_button_jumps_between_groups() {
+        let mut b = system_buffer();
+        b.push(vec![from(300, "Other", "x")]);
+        b.push(crash_lines(4021, "one"));
+        b.push(vec![from(300, "Other", "y")]);
+        b.push(crash_lines(4022, "two"));
+        b.push(vec![from(300, "Other", "z")]);
+        b.ensure_filtered(&ActiveFilter::default());
+        assert_eq!(b.jump_crash(0, true), Some(1));
+        assert_eq!(b.jump_crash(1, true), Some(5));
+        assert_eq!(b.jump_crash(5, true), None);
+        assert_eq!(b.jump_crash(5, false), Some(1));
+        assert_eq!(b.jump_crash(1, false), None);
+        assert_eq!(b.jump_crash(3, false), Some(1), "from inside a stack");
+        assert_eq!(b.row_of(5), Some(5), "no marker rows before it");
+    }
+
+    #[test]
+    fn crash_jumps_stay_within_the_filtered_lines() {
+        let mut b = system_buffer();
+        b.push(crash_lines(4021, "one"));
+        b.push(crash_lines(4022, "two"));
+        b.ensure_filtered(&af("tag:nothing"));
+        assert_eq!(b.jump_crash(0, true), None);
+    }
+
+    #[test]
+    fn rows_know_which_kind_of_group_they_are_in() {
+        let mut b = system_buffer();
+        b.push(crash_lines(4021, "one"));
+        b.push(vec![
+            from(SYS, "ActivityManager", "ANR in com.example.notes"),
+            from(SYS, "ActivityManager", "  PID: 4021"),
+        ]);
+        let kinds: Vec<Option<GroupKind>> = (0..5).map(|i| b.look(i).group).collect();
+        assert_eq!(
+            kinds,
             [
-                "com.example.notes",
-                "com.example.notes:sync",
-                "com.example.notesapp",
-                "com.example.notesapp"
+                Some(GroupKind::Crash),
+                Some(GroupKind::Crash),
+                Some(GroupKind::Crash),
+                Some(GroupKind::Anr),
+                Some(GroupKind::Anr)
             ]
         );
-        assert_eq!(count(&f(LogLevel::Verbose, "sync", "", "")), 1);
-        assert_eq!(count(&f(LogLevel::Verbose, "", "notes", "")), 2);
-        assert_eq!(count(&f(LogLevel::Verbose, "", "", "sigabrt")), 1);
-        // The text also matches the tag.
-        assert_eq!(count(&f(LogLevel::Verbose, "", "", "libc")), 1);
-        assert_eq!(count(&f(LogLevel::Verbose, "", "", "nomatch")), 0);
+    }
+
+    #[test]
+    fn age_follows_the_newest_line() {
+        let mut b = LogBuffer::default();
+        b.push(vec![
+            line_at(0, "12-15 10:00:00.000"),
+            line_at(1, "12-15 10:07:00.000"),
+        ]);
+        let a = af("age:5m");
+        assert_eq!(shown(&mut b, &a), ["line 1"]);
+        b.push(vec![line_at(2, "12-15 10:20:00.000")]);
+        assert_eq!(shown(&mut b, &a), ["line 2"]);
+    }
+
+    #[test]
+    fn context_change_reapplies_the_filter() {
+        let mut b = LogBuffer::default();
+        b.push(fixture());
+        let mut a = ActiveFilter::default();
+        assert_eq!(b.filtered(&a).len(), 5);
+        a.refresh(Some("com.example.notes"));
+        assert_eq!(b.filtered(&a).len(), 2);
+        a.refresh(Some("com.example.notesapp"));
+        assert_eq!(b.filtered(&a).len(), 2);
+        a.refresh(None);
+        assert_eq!(b.filtered(&a).len(), 5);
+        // An explicit package: in the query wins over the context.
+        let both = af_in("package:com.example.notes", "com.example.notesapp");
+        assert_eq!(shown(&mut b, &both), ["Started", "retrying the sync"]);
+    }
+
+    #[test]
+    fn the_query_is_parsed_when_its_text_or_context_changes_only() {
+        let mut a = af("tag:x");
+        let before = a.parses();
+        a.refresh(None);
+        a.refresh(None);
+        assert_eq!(a.parses(), before);
+        a.filter.query_text = "tag:y".into();
+        a.refresh(None);
+        assert_eq!(a.parses(), before + 1);
+        a.refresh(Some("com.a.b"));
+        assert_eq!(a.parses(), before + 2);
+    }
+
+    #[test]
+    fn saved_filter_roundtrip_applies_its_query() {
+        let mut v = LogcatView::default();
+        v.buffer.push(fixture());
+        v.active.filter.query_text = "  tag:Notes level:warn ".into();
+        let mut out = vec![];
+        assert!(v.save_filter("Warnings", &mut out));
+        let [Command::SaveFilter(f)] = out.as_slice() else {
+            panic!("{out:?}");
+        };
+        assert_eq!(
+            (f.name.as_str(), f.query.as_str()),
+            ("Warnings", "tag:Notes level:warn")
+        );
+        // Applying one (from the Saved menu) sets the field and the view.
+        v.apply_saved(&aemu_core::SavedFilter {
+            name: "Errors".into(),
+            query: "level:error".into(),
+        });
+        assert_eq!(v.active.filter.query_text, "level:error");
+        v.refresh_filter();
+        assert_eq!(v.buffer.filtered(&v.active).len(), 2);
+        // Nothing to save without a query or a name.
+        let mut out = vec![];
+        v.active.filter.query_text = "   ".into();
+        assert!(!v.save_filter("Empty", &mut out));
+        v.active.filter.query_text = "x".into();
+        assert!(!v.save_filter("  ", &mut out));
+        assert!(out.is_empty());
+        v.delete_filter("Warnings", &mut out);
+        assert!(matches!(out.as_slice(), [Command::DeleteFilter(n)] if n == "Warnings"));
+    }
+
+    #[test]
+    fn the_package_picker_edits_the_package_token_of_the_query() {
+        assert_eq!(
+            set_package_token("tag:x", Some("com.a.b")),
+            "tag:x package:com.a.b"
+        );
+        assert_eq!(
+            set_package_token("package:old.name tag:x", Some("com.a.b")),
+            "tag:x package:com.a.b"
+        );
+        assert_eq!(set_package_token("package:old.name tag:x", None), "tag:x");
+        assert_eq!(set_package_token("", Some("com.a.b")), "package:com.a.b");
+        assert_eq!(
+            package_token("tag:x package:com.a.b"),
+            Some("com.a.b".to_string())
+        );
+        assert_eq!(package_token("package:mine"), None);
+        assert_eq!(package_token("tag:x"), None);
+        assert_eq!(package_token("-package:com.a.b"), None);
+    }
+
+    #[test]
+    fn the_system_pid_arrives_with_the_stream_start() {
+        let mut t = crate::panels::Tools::default();
+        t.apply(aemu_core::ToolUpdate::SystemPid(Some(SYS)));
+        t.apply(aemu_core::ToolUpdate::Logcat(vec![start_proc(
+            4021,
+            "com.example.notes",
+        )]));
+        assert!(t.logcat.buffer.annotation(0).is_some_and(|a| a.verified));
     }
 
     #[test]
@@ -961,7 +1092,7 @@ mod tests {
         assert_eq!(b.len(), LOG_MAX_LINES);
         assert_eq!(b.line(0).map(|l| l.message.as_str()), Some("line 5000"));
         assert_eq!(b.dropped, 5_000);
-        let all = LogFilter::default();
+        let all = ActiveFilter::default();
         let before = b.filtered(&all).to_vec();
         b.set_paused(true);
         assert!(b.paused());
@@ -979,6 +1110,28 @@ mod tests {
     }
 
     #[test]
+    fn ring_buffer_drops_annotations_with_lines() {
+        let mut b = system_buffer();
+        b.push(crash_lines(4021, "old"));
+        b.push(lines(0..LOG_MAX_LINES + 5));
+        assert_eq!(b.len(), LOG_MAX_LINES);
+        // Every line still has its own annotation, and the oldest crash's
+        // went with its lines: nothing at the front is left of the group.
+        for i in 0..b.len() {
+            assert!(b.annotation(i).is_some(), "{i}");
+        }
+        assert!(b.annotation(b.len()).is_none());
+        assert!(b.annotation(0).is_some_and(|a| a.group.is_none()));
+        // Also while paused: held lines carry theirs into the live queue.
+        b.set_paused(true);
+        b.push(crash_lines(4022, "new"));
+        b.set_paused(false);
+        let last = b.len() - 3;
+        assert!(b.annotation(last).is_some_and(|a| a.group.is_some()));
+        assert!(b.annotation(last - 1).is_some_and(|a| a.group.is_none()));
+    }
+
+    #[test]
     fn a_flood_while_paused_is_bounded_too() {
         let mut b = LogBuffer::default();
         b.set_paused(true);
@@ -989,21 +1142,18 @@ mod tests {
     #[test]
     fn filtered_cache_follows_pushes() {
         let mut b = LogBuffer::default();
-        let all = LogFilter::default();
+        let all = ActiveFilter::default();
         b.push(lines(0..2));
         assert_eq!(b.filtered(&all).len(), 2);
         b.push(lines(2..3));
         assert_eq!(b.filtered(&all).len(), 3);
         // The incremental view, kept through drops, equals a fresh filter.
-        let only = LogFilter {
-            text: "line 1".into(),
-            ..Default::default()
-        };
+        let only = af("\"line 1\"");
         assert_eq!(b.filtered(&only), [1]);
         b.push(lines(3..LOG_MAX_LINES + 7));
         let kept = b.filtered(&only).to_vec();
         let fresh: Vec<usize> = (0..b.len())
-            .filter(|i| only.matches(b.line(*i).expect("line")))
+            .filter(|i| b.line(*i).expect("line").message.contains("line 1"))
             .collect();
         assert_eq!(kept, fresh);
         assert!(!kept.is_empty());
@@ -1013,18 +1163,15 @@ mod tests {
     fn export_text_round_trips() {
         let mut b = LogBuffer::default();
         b.push(fixture());
-        assert_eq!(b.export_text(&LogFilter::default()), NOTES);
-        let fatal = LogFilter {
-            min_level: LogLevel::Fatal,
-            ..Default::default()
-        };
+        assert_eq!(b.export_text(&ActiveFilter::default()), NOTES);
+        let fatal = af("level:fatal");
         assert_eq!(
             b.export_text(&fatal),
             "12-15 10:00:04.000  2000  2000 F libc: Fatal signal 6 (SIGABRT)\n"
         );
         b.clear();
         assert_eq!((b.len(), b.dropped), (0, 0));
-        assert_eq!(b.export_text(&LogFilter::default()), "");
+        assert_eq!(b.export_text(&ActiveFilter::default()), "");
     }
 
     fn kinds(out: &[Command]) -> Vec<&'static str> {
@@ -1184,11 +1331,8 @@ mod tests {
         let mut b = LogBuffer::default();
         b.push(lines(0..1));
         b.reconnecting();
-        let f = LogFilter {
-            text: "no such text".into(),
-            min_level: LogLevel::Fatal,
-            ..Default::default()
-        };
+        let mut f = af("no such text");
+        f.filter.min_level = LogLevel::Fatal;
         assert_eq!(b.filtered(&f).len(), 1);
     }
 
@@ -1311,14 +1455,14 @@ mod tests {
         v.save("d", &mut out);
         assert!(out.is_empty(), "nothing to save");
         v.buffer.push(fixture());
-        v.filter.min_level = LogLevel::Error;
+        v.active.filter.min_level = LogLevel::Error;
         v.save("d", &mut out);
         let [ToolCommand::SaveLog(text)] = commands(&out).as_slice() else {
             panic!("{out:?}");
         };
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains("FATAL EXCEPTION") && text.contains("SIGABRT"));
-        v.filter.text = "nomatch".into();
+        v.active.filter.query_text = "nomatch".into();
         assert!(!v.can_save());
     }
 }

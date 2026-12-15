@@ -16,7 +16,9 @@ pub mod files;
 pub mod keys;
 pub mod lines;
 pub mod listnav;
+pub mod logbuffer;
 pub mod logcat;
+pub mod logquery_bar;
 pub mod processes;
 pub mod shell;
 pub mod terminal;
@@ -297,6 +299,13 @@ impl Tools {
         self.files.nav.release();
     }
 
+    /// The saved log queries (the core's); the Logcat tab lists them.
+    pub fn set_saved_filters(&mut self, filters: &[aemu_core::SavedFilter]) {
+        if self.logcat.saved != filters {
+            self.logcat.saved = filters.to_vec();
+        }
+    }
+
     /// Folds in a tool's answer for this device.
     pub fn apply(&mut self, update: ToolUpdate) {
         match update {
@@ -319,7 +328,7 @@ impl Tools {
             ToolUpdate::Done(text) => self.set_notice(Message::info(text)),
             ToolUpdate::Apps(apps) => self.apps.set_apps(apps),
             ToolUpdate::Logcat(lines) => self.logcat.buffer.push(lines),
-            ToolUpdate::SystemPid(_) => {}
+            ToolUpdate::SystemPid(pid) => self.logcat.buffer.set_system_pid(pid),
             ToolUpdate::LogcatEnded => self.logcat.stream_ended(),
             ToolUpdate::LogcatFailed(e) => self.logcat.failed(&e),
             ToolUpdate::Processes(list) => self.processes.set_list(list),
@@ -382,6 +391,8 @@ impl Tools {
     /// adbd restarted (a snapshot was loaded): the tab that shows asks again
     /// (Apps, Processes, Files) or reconnects (Logcat).
     pub fn device_reset(&mut self) {
+        // The snapshot may not have the app the context names.
+        self.clear_context();
         self.apps.stale |= self.apps.loaded;
         self.processes.refresh_now();
         self.files.reload();
@@ -609,6 +620,12 @@ impl Tools {
         let focus_input = std::mem::take(&mut self.focus_input);
         let busy = self.busy.clone();
         self.files.app_context = self.context_package().map(str::to_owned);
+        if self.logcat.context.as_deref() != self.context_package() {
+            self.logcat.context = self.context_package().map(str::to_owned);
+        }
+        if self.take_context_change() {
+            self.logcat.context_changed();
+        }
         // The strips float over the bottom of the panel; the tab ends above
         // them, so they never cover its last rows (nothing above moves).
         // The terminal's are not: its grid would change with them, so they
@@ -907,6 +924,46 @@ mod tests {
                 "{name}: the contents end at {bottom}, the panel at {area}"
             );
         }
+    }
+
+    #[test]
+    fn the_query_bar_compiles_the_text_and_the_list_draws_markers_and_crashes() {
+        use aemu_core::{LogLevel, LogLine};
+        let line = |pid: u32, tag: &str, message: &str| LogLine {
+            time: "12-15 10:00:00.000".into(),
+            pid,
+            tid: pid,
+            level: LogLevel::Error,
+            tag: tag.into(),
+            message: message.into(),
+            process: None,
+        };
+        let (tools, (bottom, area)) = drawn(
+            |t| {
+                t.apply(ToolUpdate::SystemPid(Some(1830)));
+                t.apply(ToolUpdate::Logcat(vec![
+                    line(
+                        1830,
+                        "ActivityManager",
+                        "Start proc 4021:com.example.notes/u0a1 for x",
+                    ),
+                    line(4021, "AndroidRuntime", "FATAL EXCEPTION: main"),
+                    line(4021, "AndroidRuntime", "\tat a.B.c(B.java:1)"),
+                    line(1830, "ActivityManager", "ANR in com.example.notes"),
+                ]));
+                t.logcat.active.filter.query_text = "level:bogus".into();
+                t.logcat.bar.syntax = true;
+            },
+            PanelKind::Logcat,
+        );
+        assert_eq!(
+            tools.logcat.active.errors().len(),
+            1,
+            "the bad token is reported"
+        );
+        // One marker row above the start line, then the four lines.
+        assert_eq!(tools.logcat.buffer.shown().len(), 5);
+        assert!((area - bottom).abs() <= 1.0, "{bottom} {area}");
     }
 
     #[test]
