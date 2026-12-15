@@ -343,11 +343,12 @@ pub(super) async fn pull_private(
     // it at the end, what arrived is an error message, not the file.
     let marker = fresh_marker();
     t.adb
-        .exec_out_to_file(
+        .exec_out_to_file_counted(
             &t.serial,
             &["sh", "-c", FILE_CAT_SCRIPT, remote, &marker],
             &part,
             TransferLimits::DEFAULT,
+            &t.progress,
         )
         .await
         .map_err(|e| pull_error("the file", &e))?;
@@ -451,11 +452,12 @@ pub(crate) async fn pull_folder(
     let _cleanup = RemoveOnDrop::new(&tmp);
     let archive = tmp.join("folder.tar");
     t.adb
-        .exec_out_to_file(
+        .exec_out_to_file_counted(
             &t.serial,
             &folder_tar_args(parent, &operand),
             &archive,
             TransferLimits::DEFAULT,
+            &t.progress,
         )
         .await
         .map_err(|e| pull_error("the folder", &e))?;

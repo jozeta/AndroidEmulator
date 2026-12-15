@@ -11,13 +11,13 @@ package:/data/app/~~Qm9v==/com.example.notes-8mX3==/base.apk
 package:/data/app/~~Qm9v==/com.example.notes-8mX3==/split_config.arm64_v8a.apk
 ";
 
-pub const PS_A: &str = "  PID  PPID USER           NAME
-    1     0 root           init
-  412     1 root           zygote64
- 1830   412 system         system_server
- 4021   412 u0_a190        com.example.notes
- 4100   412 u0_a190        com.example.notes:sync
- 4377     1 shell          adbd
+pub const PS_A: &str = "  PID  PPID USER           S NAME
+    1     0 root           S init
+  412     1 root           S zygote64
+ 1830   412 system         S system_server
+ 4021   412 u0_a190        R com.example.notes
+ 4100   412 u0_a190        S com.example.notes:sync
+ 4377     1 shell          S adbd
 ";
 
 pub const LS_LA_SDCARD: &str = "\
@@ -57,7 +57,7 @@ mod tests {
 
     #[test]
     fn leading_whitespace_is_kept() {
-        assert!(PS_A.starts_with("  PID  PPID USER           NAME\n    1     0 root"));
+        assert!(PS_A.starts_with("  PID  PPID USER           S NAME\n    1     0 root"));
         assert!(LS_LA_SDCARD.starts_with("total 52\n"));
         assert!(LS_LA_SDCARD.contains("\ndrwx--x--x  4 root"));
         assert!(LOGCAT_THREADTIME.starts_with("--------- beginning of main\n12-15"));

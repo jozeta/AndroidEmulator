@@ -18,6 +18,8 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub ppid: u32,
     pub user: String,
+    /// The state letter of `ps` (R running, S sleeping, ...).
+    pub state: String,
     pub name: String,
 }
 
@@ -180,13 +182,14 @@ pub fn parse_apk_paths(out: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parses `ps -A -o PID,PPID,USER,NAME` output.
+/// Parses `ps -A -o PID,PPID,USER,S,NAME` output.
 pub fn parse_ps(out: &str) -> Vec<ProcessInfo> {
     out.lines()
         .filter_map(|l| {
             let (pid, r) = next_field(l)?;
             let (ppid, r) = next_field(r)?;
-            let (user, name) = next_field(r)?;
+            let (user, r) = next_field(r)?;
+            let (state, name) = next_field(r)?;
             let name = name.trim();
             if name.is_empty() {
                 return None;
@@ -195,6 +198,7 @@ pub fn parse_ps(out: &str) -> Vec<ProcessInfo> {
                 pid: pid.parse().ok()?,
                 ppid: ppid.parse().ok()?,
                 user: cap(user),
+                state: cap(state),
                 name: cap(name),
             })
         })
@@ -345,7 +349,7 @@ mod tests {
     #[test]
     fn device_strings_are_plain_when_they_arrive() {
         // Process names and users.
-        let ps = parse_ps("  12   1 ro\x1bot  evil\u{202e}gpj\x07 \n");
+        let ps = parse_ps("  12   1 ro\x1bot S evil\u{202e}gpj\x07 \n");
         assert_eq!(ps.len(), 1, "{ps:?}");
         assert_eq!(ps[0].user, "ro\u{241b}ot");
         assert_eq!(ps[0].name, "evilgpj\u{2407}");
@@ -464,6 +468,7 @@ mod tests {
         let n = p.iter().find(|x| x.pid == 4021).expect("4021");
         assert_eq!(n.ppid, 412);
         assert_eq!(n.user, "u0_a190");
+        assert_eq!(n.state, "R");
         assert_eq!(n.name, "com.example.notes");
         assert!(parse_ps("garbage\n").is_empty());
     }

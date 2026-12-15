@@ -18,7 +18,9 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// How often the process names are refreshed.
-const NAMES_EVERY: Duration = Duration::from_secs(2);
+const NAMES_EVERY: Duration = Duration::from_secs(1);
+/// The least time between two reads of the names triggered by unknown pids.
+const REFRESH_MIN: Duration = Duration::from_millis(300);
 /// The biggest log that is saved to a file (the UI checks it too, before it
 /// builds the text).
 pub const MAX_SAVED_LOG_BYTES: usize = 64 * 1024 * 1024;
@@ -33,9 +35,14 @@ pub fn log_too_big(bytes: usize) -> UserError {
 }
 
 /// Starts logcat for the start command that got `epoch` (see `Live`).
-pub(crate) async fn start(core: &SharedCore, id: &str, epoch: u64) -> Result<(), UserError> {
+pub(crate) async fn start(
+    core: &SharedCore,
+    id: &str,
+    epoch: u64,
+    since: Option<&str>,
+) -> Result<(), UserError> {
     let t = target(core, id).await?;
-    let stream = t.adb.logcat(&t.serial).await.map_err(|e| {
+    let stream = t.adb.logcat_since(&t.serial, since).await.map_err(|e| {
         uerr(
             "Couldn't start logcat",
             "Try again in a moment.",
@@ -83,6 +90,74 @@ pub(crate) async fn start(core: &SharedCore, id: &str, epoch: u64) -> Result<(),
 
 type Names = HashMap<u32, String>;
 
+/// Lines of a pid that has no name yet wait this long for one.
+const NAME_WAIT: Duration = Duration::from_secs(2);
+/// The most lines waiting for a name (the oldest go out unnamed beyond it).
+const MAX_WAITING: usize = 5_000;
+
+/// Gives lines the process name of their pid. A line whose pid isn't known
+/// yet (an app that just started) waits, in order with the lines behind it,
+/// for up to [`NAME_WAIT`] and is checked again whenever the names change,
+/// instead of going out unnamed (which would hide it from a package filter).
+pub(crate) struct Resolver {
+    names: Names,
+    waiting: std::collections::VecDeque<(Instant, aemu_adb::LogLine)>,
+}
+
+impl Resolver {
+    pub(crate) fn new(names: Names) -> Self {
+        Self {
+            names,
+            waiting: Default::default(),
+        }
+    }
+
+    /// Takes a line; returns the lines now ready, oldest first.
+    pub(crate) fn push(
+        &mut self,
+        mut line: aemu_adb::LogLine,
+        now: Instant,
+    ) -> Vec<aemu_adb::LogLine> {
+        if self.waiting.is_empty()
+            && let Some(n) = self.names.get(&line.pid)
+        {
+            line.process = Some(n.clone());
+            return vec![line];
+        }
+        self.waiting.push_back((now, line));
+        self.release(now)
+    }
+
+    /// New names arrived.
+    pub(crate) fn set_names(&mut self, names: Names, now: Instant) -> Vec<aemu_adb::LogLine> {
+        self.names = names;
+        self.release(now)
+    }
+
+    /// Lines that waited long enough go out, named or not.
+    pub(crate) fn release(&mut self, now: Instant) -> Vec<aemu_adb::LogLine> {
+        let mut ready = vec![];
+        while let Some((since, line)) = self.waiting.front() {
+            let known = self.names.contains_key(&line.pid);
+            let old = now.duration_since(*since) >= NAME_WAIT || self.waiting.len() > MAX_WAITING;
+            if !(known || old) {
+                break;
+            }
+            let Some((_, mut line)) = self.waiting.pop_front() else {
+                break;
+            };
+            line.process = self.names.get(&line.pid).cloned();
+            ready.push(line);
+        }
+        ready
+    }
+
+    /// Whether lines wait for a name, so the names should be read again now.
+    pub(crate) fn waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+}
+
 fn names_of(list: Vec<ProcessInfo>) -> Names {
     list.into_iter().map(|p| (p.pid, p.name)).collect()
 }
@@ -100,11 +175,13 @@ async fn stream_task(
     }
     let me = tokio::task::id();
     // The first lines are the backlog: have the names ready for them.
-    let mut names = adb
-        .processes(&serial)
-        .await
-        .map(names_of)
-        .unwrap_or_default();
+    let mut resolver = Resolver::new(
+        adb.processes(&serial)
+            .await
+            .map(names_of)
+            .unwrap_or_default(),
+    );
+    let mut last_refresh = Instant::now();
     let mut every = tokio::time::interval_at(Instant::now() + NAMES_EVERY, NAMES_EVERY);
     every.set_missed_tick_behavior(MissedTickBehavior::Delay);
     type Refresh<'a> =
@@ -119,10 +196,17 @@ async fn stream_task(
                 let Some(line) = line else { break };
                 // Banners ("--------- beginning of main") and anything else
                 // that isn't a threadtime line are dropped.
-                if let Some(mut parsed) = parse_threadtime(&line) {
-                    parsed.process = names.get(&parsed.pid).cloned();
-                    if let Some(full) = batch.push(parsed) {
-                        flow.logcat(&core, &id, full, false);
+                if let Some(parsed) = parse_threadtime(&line) {
+                    for ready in resolver.push(parsed, Instant::now()) {
+                        if let Some(full) = batch.push(ready) {
+                            flow.logcat(&core, &id, full, false);
+                        }
+                    }
+                    // A pid nobody knows yet: read the names again soon,
+                    // not at the next tick.
+                    if resolver.waiting() && refresh.is_none() && last_refresh.elapsed() >= REFRESH_MIN {
+                        refresh = Some(Box::pin(adb.processes(&serial)));
+                        last_refresh = Instant::now();
                     }
                 }
             }
@@ -131,6 +215,14 @@ async fn stream_task(
             }
             _ = every.tick(), if refresh.is_none() => {
                 refresh = Some(Box::pin(adb.processes(&serial)));
+                last_refresh = Instant::now();
+            }
+            () = tokio::time::sleep(Duration::from_millis(250)), if resolver.waiting() => {
+                for ready in resolver.release(Instant::now()) {
+                    if let Some(full) = batch.push(ready) {
+                        flow.logcat(&core, &id, full, false);
+                    }
+                }
             }
             result = async {
                 match refresh.as_mut() {
@@ -140,11 +232,21 @@ async fn stream_task(
             }, if refresh.is_some() => {
                 refresh = None;
                 match result {
-                    Ok(list) => names = names_of(list),
+                    Ok(list) => {
+                        for ready in resolver.set_names(names_of(list), Instant::now()) {
+                            if let Some(full) = batch.push(ready) {
+                                flow.logcat(&core, &id, full, false);
+                            }
+                        }
+                    }
                     Err(e) => tracing::debug!("could not refresh process names: {e}"),
                 }
             }
         }
+    }
+    // The stream ended: lines still waiting go out unnamed.
+    for ready in resolver.release(Instant::now() + NAME_WAIT) {
+        let _ = batch.push(ready);
     }
     flow.logcat(&core, &id, batch.take(), true);
     // Only a stream that is still the registered one reports its end: one
@@ -155,6 +257,19 @@ async fn stream_task(
     if current {
         emit(&core, &id, ToolUpdate::LogcatEnded);
     }
+}
+
+/// Empties the device's log buffers.
+pub(crate) async fn clear(core: &SharedCore, id: &str) -> Result<ToolUpdate, UserError> {
+    let t = target(core, id).await?;
+    t.adb.clear_logcat(&t.serial).await.map_err(|e| {
+        uerr(
+            "Couldn't clear the device's log",
+            "Try again in a moment.",
+            e.to_string(),
+        )
+    })?;
+    Ok(ToolUpdate::Done("Cleared the device's log".into()))
 }
 
 /// Writes `text` to a new file in the exports folder. Needs no running device.
@@ -190,4 +305,66 @@ pub(crate) async fn save(
         what: "Logcat".into(),
         path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aemu_adb::{LogLevel, LogLine};
+
+    fn line(pid: u32) -> LogLine {
+        LogLine {
+            time: "12-15 10:00:00.000".into(),
+            pid,
+            tid: pid,
+            level: LogLevel::Info,
+            tag: "T".into(),
+            message: format!("from {pid}"),
+            process: None,
+        }
+    }
+
+    fn names(list: &[(u32, &str)]) -> Names {
+        list.iter().map(|(p, n)| (*p, (*n).to_string())).collect()
+    }
+
+    fn pids(lines: &[LogLine]) -> Vec<u32> {
+        lines.iter().map(|l| l.pid).collect()
+    }
+
+    #[test]
+    fn a_known_pid_goes_straight_through_named() {
+        let mut r = Resolver::new(names(&[(10, "com.a.b")]));
+        let out = r.push(line(10), Instant::now());
+        assert_eq!(out[0].process.as_deref(), Some("com.a.b"));
+        assert!(!r.waiting());
+    }
+
+    #[test]
+    fn a_line_of_a_new_pid_waits_for_its_name_and_keeps_its_order() {
+        let t0 = Instant::now();
+        let mut r = Resolver::new(names(&[(10, "com.a.b")]));
+        assert!(r.push(line(20), t0).is_empty(), "held");
+        // A known pid behind it waits too: the order stays.
+        assert!(r.push(line(10), t0).is_empty());
+        assert!(r.waiting());
+        let out = r.set_names(names(&[(10, "com.a.b"), (20, "com.new")]), t0);
+        assert_eq!(pids(&out), [20, 10]);
+        assert_eq!(out[0].process.as_deref(), Some("com.new"));
+        assert!(!r.waiting());
+    }
+
+    #[test]
+    fn a_line_nobody_names_goes_out_unnamed_after_the_wait() {
+        let t0 = Instant::now();
+        let mut r = Resolver::new(Names::new());
+        assert!(r.push(line(7), t0).is_empty());
+        assert!(
+            r.release(t0 + NAME_WAIT - Duration::from_millis(1))
+                .is_empty()
+        );
+        let out = r.release(t0 + NAME_WAIT);
+        assert_eq!(pids(&out), [7]);
+        assert_eq!(out[0].process, None);
+    }
 }

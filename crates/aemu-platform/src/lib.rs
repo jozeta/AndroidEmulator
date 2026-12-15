@@ -15,6 +15,7 @@ pub use disk::free_space;
 pub use host::{Host, HostArch, HostOs};
 pub use instance::{InstanceLock, acquire_instance_lock};
 pub use paths::{AppPaths, PlatformError};
+pub use process::reveal_in_file_manager;
 pub use time::local_offset_secs;
 
 /// Application version, read from the repository `VERSION` file.

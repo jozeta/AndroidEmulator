@@ -40,6 +40,20 @@ impl TransferLimits {
     };
 }
 
+/// What stopping a process came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillOutcome {
+    /// It ended after SIGTERM.
+    Stopped,
+    /// It ignored SIGTERM and ended after SIGKILL.
+    Forced,
+    /// It is still there after SIGKILL.
+    StillRunning,
+}
+
+/// The longest wait for a process after SIGKILL.
+const KILL_RECHECK: Duration = Duration::from_secs(1);
+
 /// How often a running transfer's size and the free disk space are checked.
 const WATCH_EVERY: Duration = Duration::from_millis(250);
 
@@ -269,17 +283,58 @@ impl Adb {
     /// Running processes (`ps -A`), at most 5 000.
     pub async fn processes(&self, serial: &str) -> Result<Vec<ProcessInfo>, AdbError> {
         let out = self
-            .shell(serial, &["ps", "-A", "-o", "PID,PPID,USER,NAME"])
+            .shell(serial, &["ps", "-A", "-o", "PID,PPID,USER,S,NAME"])
             .await?;
         let mut v = parse_ps(&out);
         v.truncate(MAX_ITEMS);
         Ok(v)
     }
 
-    /// `kill <pid>`.
-    pub async fn kill_process(&self, serial: &str, pid: u32) -> Result<(), AdbError> {
-        self.shell(serial, &["kill", &pid.to_string()]).await?;
+    /// Empties the device's log buffers (`logcat -c`).
+    pub async fn clear_logcat(&self, serial: &str) -> Result<(), AdbError> {
+        validate_serial(serial)?;
+        let argv = os(&["-s", serial, "logcat", "-c"]);
+        self.exec(&argv, self.timeout).await?.into_stdout()?;
         Ok(())
+    }
+
+    /// `kill <pid>` (SIGTERM), then `kill -9` if the process is still there
+    /// after `grace`, and says what happened.
+    pub async fn terminate_process(
+        &self,
+        serial: &str,
+        pid: u32,
+        grace: Duration,
+    ) -> Result<KillOutcome, AdbError> {
+        let pid = pid.to_string();
+        self.shell(serial, &["kill", &pid]).await?;
+        if !self.alive_within(serial, &pid, grace).await {
+            return Ok(KillOutcome::Stopped);
+        }
+        self.shell(serial, &["kill", "-9", &pid]).await?;
+        if self
+            .alive_within(serial, &pid, grace.min(KILL_RECHECK))
+            .await
+        {
+            Ok(KillOutcome::StillRunning)
+        } else {
+            Ok(KillOutcome::Forced)
+        }
+    }
+
+    /// Whether the process is still alive after up to `wait`, checked every
+    /// 250 ms (`kill -0` fails once it is gone).
+    async fn alive_within(&self, serial: &str, pid: &str, wait: Duration) -> bool {
+        let end = tokio::time::Instant::now() + wait;
+        loop {
+            if self.shell(serial, &["kill", "-0", pid]).await.is_err() {
+                return false;
+            }
+            if tokio::time::Instant::now() >= end {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(250).min(wait)).await;
+        }
     }
 
     /// Restart adbd as root and check it. `Ok(false)` on production builds.
@@ -313,6 +368,21 @@ impl Adb {
         dest: &Path,
         limits: TransferLimits,
     ) -> Result<u64, AdbError> {
+        let unseen = std::sync::atomic::AtomicU64::new(0);
+        self.exec_out_to_file_counted(serial, args, dest, limits, &unseen)
+            .await
+    }
+
+    /// [`exec_out_to_file`](Self::exec_out_to_file) that adds every byte it
+    /// writes to `counter` as it goes, for a progress display.
+    pub async fn exec_out_to_file_counted(
+        &self,
+        serial: &str,
+        args: &[&str],
+        dest: &Path,
+        limits: TransferLimits,
+        counter: &std::sync::atomic::AtomicU64,
+    ) -> Result<u64, AdbError> {
         validate_serial(serial)?;
         let mut open = tokio::fs::OpenOptions::new();
         open.write(true).create_new(true);
@@ -323,7 +393,7 @@ impl Adb {
         let mut guard = RemoveOnDrop::new(dest);
         let mut argv = os(&["-s", serial, "exec-out"]);
         argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
-        let run = self.stream_to(&argv, file, dest, limits);
+        let run = self.stream_to(&argv, file, dest, limits, counter);
         let result = match tokio::time::timeout(TRANSFER_TIMEOUT, run).await {
             Ok(r) => r,
             Err(_) => Err(AdbError::Timeout),
@@ -340,6 +410,7 @@ impl Adb {
         mut file: tokio::fs::File,
         dest: &Path,
         limits: TransferLimits,
+        counter: &std::sync::atomic::AtomicU64,
     ) -> Result<u64, AdbError> {
         let mut child = self.command(argv).spawn().map_err(AdbError::Spawn)?;
         let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -366,6 +437,7 @@ impl Adb {
                         break;
                     }
                     total += n as u64;
+                    counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     if total > limits.max_bytes {
                         let _ = child.kill().await;
                         return Err(AdbError::TooLarge {
@@ -561,6 +633,58 @@ mod tests {
             Err(AdbError::InvalidPackage)
         ));
         assert!(argv(&log).is_empty());
+    }
+
+    const ALIVE: &str = "*\"'kill' '-0' '42'\"*";
+
+    #[tokio::test]
+    async fn a_process_that_ends_after_sigterm_is_stopped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok(ALIVE, "").exit(1)]);
+        let out = adb
+            .terminate_process(S, 42, Duration::from_millis(300))
+            .await;
+        assert_eq!(out.expect("kill"), KillOutcome::Stopped);
+        assert!(
+            !argv(&log).iter().any(|a| a.contains("-9")),
+            "{:?}",
+            argv(&log)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_process_that_ignores_sigterm_gets_sigkill() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Alive until the -9 arrives.
+        let flag = tmp.path().join("killed");
+        let rules = [
+            AdbRule::ok("*\"'kill' '-9' '42'\"*", "").then(&format!("touch '{}'", flag.display())),
+            AdbRule::ok(ALIVE, "").then(&format!("[ -e '{}' ] && exit 1", flag.display())),
+        ];
+        let (adb, log) = adb_with(tmp.path(), &rules);
+        let out = adb
+            .terminate_process(S, 42, Duration::from_millis(300))
+            .await;
+        assert_eq!(out.expect("kill"), KillOutcome::Forced);
+        assert!(argv(&log).iter().any(|a| a.contains("-9")));
+    }
+
+    #[tokio::test]
+    async fn a_process_that_survives_sigkill_is_reported() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok(ALIVE, "")]);
+        let out = adb
+            .terminate_process(S, 42, Duration::from_millis(300))
+            .await;
+        assert_eq!(out.expect("kill"), KillOutcome::StillRunning);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_log_runs_logcat_c() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        adb.clear_logcat(S).await.expect("clear");
+        assert_eq!(argv(&log), ["-P", "5137", "-s", S, "logcat", "-c"]);
     }
 
     #[tokio::test]
@@ -766,6 +890,18 @@ mod tests {
         let err = adb.exec_out_to_file(S, &["x"], &dest, cap(4_000_000)).await;
         assert!(matches!(err, Err(AdbError::Io(_))));
         assert!(dest.exists());
+    }
+
+    #[tokio::test]
+    async fn exec_out_counts_the_bytes_it_writes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*exec-out*", &"x".repeat(5000))]);
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let dest = tmp.path().join("o");
+        adb.exec_out_to_file_counted(S, &["x"], &dest, cap(1_000_000), &counter)
+            .await
+            .expect("copy");
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 5000);
     }
 
     #[tokio::test]

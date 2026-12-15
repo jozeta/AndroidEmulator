@@ -124,6 +124,15 @@ pub(crate) struct Live {
     pub shell_epoch: u64,
     /// The adb tab's command that is running (at most one per device).
     pub adb_cmd: Option<AdbCmdHandle>,
+    /// The file transfers (pull, push, export) that run, by epoch.
+    pub transfers: std::collections::HashMap<u64, TransferHandle>,
+}
+
+/// A running transfer: the way to cancel it and the key of the action for
+/// the UI.
+pub(crate) struct TransferHandle {
+    pub task: Option<AbortHandle>,
+    pub key: String,
 }
 
 /// A command of the adb tab that runs: the task that owns the adb child
@@ -165,6 +174,7 @@ impl Live {
             logcat_epoch: next_epoch(),
             shell_epoch: next_epoch(),
             adb_cmd: None,
+            transfers: Default::default(),
         }
     }
 
@@ -221,6 +231,11 @@ impl Live {
     /// Drops everything that talks to the emulator.
     pub(crate) fn disconnect(&mut self) {
         self.stop_tools();
+        for (_, t) in self.transfers.drain() {
+            if let Some(task) = t.task {
+                task.abort();
+            }
+        }
         self.ctl = None;
         self.client = None;
         self.input = None;

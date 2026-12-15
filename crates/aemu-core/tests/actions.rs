@@ -1,0 +1,123 @@
+//! Action bookkeeping of the developer tools through the core against a
+//! scripted fake adb: the end of each action, transfer progress and cancel,
+//! clearing the device log and continuing a log from a time.
+#![cfg(unix)]
+
+mod common;
+
+use aemu_core::*;
+use aemu_testkit::fixtures::LOGCAT_THREADTIME;
+use aemu_testkit::scripts::{AdbRule, argv};
+use common::Harness;
+
+/// Any answer of a command (not the bookkeeping that follows it).
+fn any_update(u: &ToolUpdate) -> bool {
+    !matches!(
+        u,
+        ToolUpdate::ActionEnded(_) | ToolUpdate::Progress { .. } | ToolUpdate::DeviceReset
+    )
+}
+
+fn tool(h: &Harness, id: &str, cmd: ToolCommand) {
+    h.send(Command::Tool {
+        id: id.to_string(),
+        cmd,
+    });
+}
+
+fn log_text(h: &Harness) -> String {
+    argv(&h.adb_log).join(" ")
+}
+
+fn ended(key: &'static str) -> impl Fn(&ToolUpdate) -> bool {
+    move |u| matches!(u, ToolUpdate::ActionEnded(k) if k == key)
+}
+
+fn cat_pk() -> AdbRule {
+    AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "PK\u{3}\u{4}")
+        .then(r#"for a; do :; done; eval "printf %s $a""#)
+}
+
+#[test]
+fn an_action_ends_with_its_key_after_its_answer_and_after_a_failure() {
+    let mut h = Harness::new();
+    h.with_adb(&[cat_pk()]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::Pull("/sdcard/a.txt".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::Saved { .. }), "{u:?}");
+    h.wait_tool(&id, ended("pull:/sdcard/a.txt"));
+    // A refused path ends the action too.
+    tool(&h, &id, ToolCommand::Pull("relative".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
+    h.wait_tool(&id, ended("pull:relative"));
+    h.quit(true);
+}
+
+#[test]
+fn a_transfer_reports_its_bytes_and_can_be_cancelled() {
+    let mut h = Harness::new();
+    // 5000 bytes, then the device stalls.
+    h.with_adb(&[AdbRule::ok("*exec-out*", &"x".repeat(5000)).then("sleep 30")]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::Pull("/sdcard/big.bin".into()));
+    let u = h.wait_tool(&id, |u| {
+        matches!(u, ToolUpdate::Progress { key, bytes }
+            if key == "pull:/sdcard/big.bin" && *bytes >= 5000)
+    });
+    assert!(matches!(u, ToolUpdate::Progress { .. }));
+    tool(&h, &id, ToolCommand::CancelTransfer);
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::Done(m) if m == "Cancelled"),
+        "{u:?}"
+    );
+    h.wait_tool(&id, ended("pull:/sdcard/big.bin"));
+    // Nothing is left in the exports folder.
+    let dir = h.exports().join("AndroidEmulator");
+    // (the aborted task drops its temporary folder a moment later)
+    let count = || std::fs::read_dir(&dir).map(|r| r.count()).unwrap_or(0);
+    for _ in 0..40 {
+        if count() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(count(), 0, "{dir:?}");
+    h.quit(true);
+}
+
+#[test]
+fn clearing_the_log_runs_logcat_c_on_the_device() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ClearLogcat);
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::Done(_)), "{u:?}");
+    assert!(log_text(&h).contains("logcat -c"), "{}", log_text(&h));
+    h.wait_tool(&id, ended("clear-log"));
+    h.quit(true);
+}
+
+#[test]
+fn logcat_can_continue_from_a_time() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*logcat*", LOGCAT_THREADTIME)]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::StartLogcatSince("12-15 10:00:01.123".into()),
+    );
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::Logcat(_)));
+    assert!(
+        log_text(&h).contains("logcat -v threadtime -T 12-15 10:00:01.123"),
+        "{}",
+        log_text(&h)
+    );
+    tool(&h, &id, ToolCommand::StartLogcatSince("--help".into()));
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::LogcatFailed(_)));
+    h.quit(true);
+}

@@ -25,8 +25,12 @@ fn done_or_failed(u: &ToolUpdate) -> bool {
     matches!(u, ToolUpdate::Done(_) | ToolUpdate::Failed(_))
 }
 
-fn any_update(_: &ToolUpdate) -> bool {
-    true
+/// Any answer of a command (not the bookkeeping that follows it).
+fn any_update(u: &ToolUpdate) -> bool {
+    !matches!(
+        u,
+        ToolUpdate::ActionEnded(_) | ToolUpdate::Progress { .. } | ToolUpdate::DeviceReset
+    )
 }
 
 fn tool(h: &Harness, id: &str, cmd: ToolCommand) {
@@ -1098,7 +1102,10 @@ fn kill_process_needs_a_research_device() {
     h.quit(true);
 
     let mut h = Harness::new();
-    h.with_adb(&[AdbRule::ok(PS_RULE, PS_A)]);
+    h.with_adb(&[
+        AdbRule::ok("*\"'kill' '-0' '4021'\"*", "").exit(1),
+        AdbRule::ok(PS_RULE, PS_A),
+    ]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::KillProcess(1));
     let u = h.wait_tool(&id, any_update);
@@ -1116,6 +1123,26 @@ fn kill_process_needs_a_research_device() {
     assert!(log_text(&h).contains("'kill' '4021'"), "{}", log_text(&h));
     let u = h.wait_tool(&id, any_update);
     assert!(matches!(u, ToolUpdate::Processes(_)), "{u:?}");
+    h.quit(true);
+}
+
+#[test]
+fn a_process_that_will_not_die_is_reported_not_called_stopped() {
+    let mut h = Harness::new();
+    // `kill -0` always succeeds: the process never goes away.
+    h.with_adb(&[AdbRule::ok(PS_RULE, PS_A)]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::KillProcess(4021));
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        failed_text(&u).contains("Process 4021 didn't stop"),
+        "{u:?}"
+    );
+    let log = log_text(&h);
+    assert!(
+        log.contains("'kill' '4021'") && log.contains("'kill' '-9' '4021'"),
+        "{log}"
+    );
     h.quit(true);
 }
 

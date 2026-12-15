@@ -236,7 +236,13 @@ pub(crate) async fn export_app_data(
         let dest = exports.join(candidate(&name, n));
         match t
             .adb
-            .exec_out_to_file(&t.serial, &args, &dest, TransferLimits::DEFAULT)
+            .exec_out_to_file_counted(
+                &t.serial,
+                &args,
+                &dest,
+                TransferLimits::DEFAULT,
+                &t.progress,
+            )
             .await
         {
             Ok(_) => break dest,

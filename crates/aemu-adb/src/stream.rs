@@ -232,10 +232,27 @@ impl Adb {
 
     /// `adb -s <serial> logcat -v threadtime -T 2000`, line by line.
     pub async fn logcat(&self, serial: &str) -> Result<LineStream, AdbError> {
+        self.logcat_since(serial, None).await
+    }
+
+    /// [`logcat`](Self::logcat), but starting at the log time `since`
+    /// (`MM-DD HH:MM:SS.mmm`, as in a log line) instead of the last 2000 lines.
+    pub async fn logcat_since(
+        &self,
+        serial: &str,
+        since: Option<&str>,
+    ) -> Result<LineStream, AdbError> {
         validate_serial(serial)?;
-        let args = ["-s", serial, "logcat", "-v", "threadtime", "-T", "2000"];
-        self.spawn_lines(args.iter().map(OsString::from).collect(), false)
-            .await
+        let mut args: Vec<OsString> = ["-s", serial, "logcat", "-v", "threadtime", "-T"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        match since {
+            Some(t) if valid_log_time(t) => args.push(t.into()),
+            Some(_) => return Err(AdbError::InvalidArgument),
+            None => args.push("2000".into()),
+        }
+        self.spawn_lines(args, false).await
     }
 
     /// An interactive device shell (`adb -s <serial> shell -T`) with stdin.
@@ -245,6 +262,19 @@ impl Adb {
         self.spawn_lines(args.iter().map(OsString::from).collect(), true)
             .await
     }
+}
+
+/// Whether `t` looks like a logcat time, `MM-DD HH:MM:SS.mmm`: only digits
+/// and the separators, so it can't be taken for an option.
+pub fn valid_log_time(t: &str) -> bool {
+    t.len() == 18
+        && t.bytes().enumerate().all(|(i, b)| match i {
+            2 => b == b'-',
+            5 => b == b' ',
+            8 | 11 => b == b':',
+            14 => b == b'.',
+            _ => b.is_ascii_digit(),
+        })
 }
 
 #[cfg(all(test, unix))]
@@ -309,6 +339,39 @@ mod tests {
         let (adb, _) = adb(dir.path(), "printf 'tail'");
         let mut s = adb.spawn_lines(vec![], false).await.unwrap();
         assert_eq!(all(&mut s).await, ["tail"]);
+    }
+
+    #[test]
+    fn only_log_times_are_accepted() {
+        assert!(valid_log_time("12-15 10:00:01.123"));
+        for bad in [
+            "",
+            "-x",
+            "12-15 10:00:01",
+            "12-15 10:00:01.12x",
+            "12-15 10:00:01.1234",
+        ] {
+            assert!(!valid_log_time(bad), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn logcat_since_starts_at_that_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, log) = adb(dir.path(), "");
+        let mut s = adb
+            .logcat_since("emulator-5554", Some("12-15 10:00:01.123"))
+            .await
+            .unwrap();
+        assert_eq!(all(&mut s).await, Vec::<String>::new());
+        assert_eq!(
+            aemu_testkit::scripts::argv(&log).join(" "),
+            "-P 5137 -s emulator-5554 logcat -v threadtime -T 12-15 10:00:01.123"
+        );
+        assert!(matches!(
+            adb.logcat_since("emulator-5554", Some("--help")).await,
+            Err(AdbError::InvalidArgument)
+        ));
     }
 
     #[tokio::test]

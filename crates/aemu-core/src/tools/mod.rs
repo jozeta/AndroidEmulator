@@ -125,6 +125,45 @@ pub enum ToolCommand {
     AdbStop,
     SaveLog(String),
     CloseAll,
+    /// Like `StartLogcat`, but only the lines from this log time on
+    /// (`MM-DD HH:MM:SS.mmm`), to continue a log after a reconnect.
+    StartLogcatSince(String),
+    /// Empties the device's log buffers (`logcat -c`).
+    ClearLogcat,
+    /// Cancels the running pulls, pushes and exports.
+    CancelTransfer,
+}
+
+impl ToolCommand {
+    /// What the UI calls this action while it runs (its button shows busy
+    /// and the same action isn't started twice), or `None` for commands that
+    /// have no such state. `ToolUpdate::ActionEnded` carries the same key.
+    pub fn action_key(&self) -> Option<String> {
+        Some(match self {
+            ToolCommand::App { package, .. } => format!("app:{package}"),
+            ToolCommand::ExportApk(p) => format!("export-apk:{p}"),
+            ToolCommand::ExportAppData(p) => format!("export-data:{p}"),
+            ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => format!("pull:{path}"),
+            ToolCommand::Push { .. } => "push".to_string(),
+            ToolCommand::KillProcess(pid) => format!("kill:{pid}"),
+            ToolCommand::InstallApk(_) => "install".to_string(),
+            ToolCommand::SaveLog(_) => "save-log".to_string(),
+            ToolCommand::ClearLogcat => "clear-log".to_string(),
+            _ => return None,
+        })
+    }
+
+    /// Whether this is a file transfer (one at a time, with progress and Cancel).
+    fn is_transfer(&self) -> bool {
+        matches!(
+            self,
+            ToolCommand::Pull(_)
+                | ToolCommand::PullFolder(_)
+                | ToolCommand::Push { .. }
+                | ToolCommand::ExportApk(_)
+                | ToolCommand::ExportAppData(_)
+        )
+    }
 }
 
 /// How a command of the adb tab ended.
@@ -174,6 +213,18 @@ pub enum ToolUpdate {
         what: String,
         path: PathBuf,
     },
+    /// The action with this key (see `ToolCommand::action_key`) is over,
+    /// whatever its other updates said.
+    ActionEnded(String),
+    /// Bytes copied so far by the running transfer.
+    Progress {
+        /// The action's key (see `ToolCommand::action_key`).
+        key: String,
+        bytes: u64,
+    },
+    /// adbd restarted (a snapshot was loaded): what the tabs show may be out
+    /// of date and streams were ended.
+    DeviceReset,
     Done(String),
     /// A command failed, or the device had an error of its own (Rotate,
     /// input, its screen): shown as the device window's notice.
@@ -195,6 +246,11 @@ pub enum ToolUpdate {
     },
 }
 
+tokio::task_local! {
+    /// The byte counter of the transfer a task runs (see `Target::progress`).
+    static PROGRESS: std::sync::Arc<std::sync::atomic::AtomicU64>;
+}
+
 /// A running device as the tools reach it.
 pub(crate) struct Target {
     pub adb: Adb,
@@ -204,6 +260,8 @@ pub(crate) struct Target {
     pub root: bool,
     /// The adbd generation the target was taken in (see `Live`).
     pub generation: u64,
+    /// Bytes copied so far by the transfer this target is for.
+    pub progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The adb binary and serial of running device `id`, and its adbd generation:
@@ -248,12 +306,14 @@ pub(crate) async fn target(core: &SharedCore, id: &str) -> Result<Target, UserEr
         DeviceKind::PlayStore => false,
         DeviceKind::Research => ensure_rooted(core, &adb, id, &serial, generation).await?,
     };
+    let progress = PROGRESS.try_with(Clone::clone).unwrap_or_default();
     Ok(Target {
         adb,
         serial,
         kind,
         root,
         generation,
+        progress,
     })
 }
 
@@ -326,6 +386,7 @@ pub(crate) fn adbd_restarted(core: &SharedCore, id: &str) {
     let Some((logcat, shell)) = ended else {
         return;
     };
+    emit(core, id, ToolUpdate::DeviceReset);
     if logcat {
         emit(core, id, ToolUpdate::LogcatEnded);
     }
@@ -368,7 +429,7 @@ impl Ticket {
 pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     let mut ticket = Ticket::default();
     match &cmd {
-        ToolCommand::StartLogcat => {
+        ToolCommand::StartLogcat | ToolCommand::StartLogcatSince(_) => {
             if let Some(l) = core.live().get_mut(&id) {
                 l.logcat_epoch = next_epoch();
                 ticket.epoch = l.logcat_epoch;
@@ -390,6 +451,23 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     ToolCommand::CloseShell => l.stop_shell(),
                     _ => l.stop_tools(),
                 }
+            }
+            return;
+        }
+        ToolCommand::CancelTransfer => {
+            let cancelled: Vec<_> = core
+                .live()
+                .get_mut(&id)
+                .map(|l| l.transfers.drain().map(|(_, t)| t).collect())
+                .unwrap_or_default();
+            if !cancelled.is_empty() {
+                emit(core, &id, ToolUpdate::Done("Cancelled".into()));
+            }
+            for t in cancelled {
+                if let Some(task) = t.task {
+                    task.abort();
+                }
+                emit(core, &id, ToolUpdate::ActionEnded(t.key));
             }
             return;
         }
@@ -426,7 +504,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     }
     let core = core.clone();
     let lists_apps = matches!(cmd, ToolCommand::ListApps { .. });
-    let starts_logcat = matches!(cmd, ToolCommand::StartLogcat);
+    let starts_logcat = matches!(
+        cmd,
+        ToolCommand::StartLogcat | ToolCommand::StartLogcatSince(_)
+    );
     let lists_processes = matches!(cmd, ToolCommand::ListProcesses);
     let opens_shell = matches!(cmd, ToolCommand::OpenShell);
     let listed_path = match &cmd {
@@ -435,16 +516,55 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     };
     let adb = ticket.adb();
     let is_adb = adb.is_some();
+    let action_key = cmd.action_key();
+    // A transfer is registered before it starts; its byte counter reaches the
+    // adb call through `PROGRESS`.
+    let transfer = if cmd.is_transfer() {
+        let epoch = next_epoch();
+        let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let key = action_key.clone().unwrap_or_default();
+        match core.live().get_mut(&id) {
+            Some(l) => {
+                l.transfers
+                    .insert(epoch, crate::state::TransferHandle { task: None, key });
+            }
+            None => return,
+        }
+        Some((epoch, bytes))
+    } else {
+        None
+    };
+    let needs_go = is_adb || transfer.is_some();
     // An adb tab command waits for the go-ahead, so that it cannot end before
     // it is registered (and then leave a stale registration behind).
     let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let transfer_in_task = transfer.clone();
     let task = tokio::spawn({
         let (core, id) = (core.clone(), id.clone());
+        let transfer = transfer_in_task;
         async move {
-            if is_adb && go_rx.await.is_err() {
+            if needs_go && go_rx.await.is_err() {
                 return;
             }
-            let updates = match run(&core, &id, cmd, ticket).await {
+            let ticks = transfer.as_ref().map(|(_, bytes)| bytes.clone());
+            let counter = ticks.clone().unwrap_or_default();
+            let work = PROGRESS.scope(counter, run(&core, &id, cmd, ticket));
+            tokio::pin!(work);
+            let mut every = tokio::time::interval(Duration::from_millis(500));
+            let result = loop {
+                tokio::select! {
+                    r = &mut work => break r,
+                    _ = every.tick(), if ticks.is_some() => {
+                        if let Some(b) = &ticks {
+                            emit(&core, &id, ToolUpdate::Progress {
+                                key: action_key.clone().unwrap_or_default(),
+                                bytes: b.load(std::sync::atomic::Ordering::Relaxed),
+                            });
+                        }
+                    }
+                }
+            };
+            let updates = match result {
                 Ok(u) => u,
                 Err(e) if is_adb => vec![ToolUpdate::AdbFailed(e)],
                 Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
@@ -456,11 +576,38 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     None => ToolUpdate::Failed(e),
                 }],
             };
+            // The slot is freed before the answer goes out (a cancel that
+            // came first already took it and said so).
+            let mut ended = true;
+            if let Some((epoch, _)) = &transfer {
+                let mut live = core.live();
+                let mine = live
+                    .get_mut(&id)
+                    .is_some_and(|l| l.transfers.remove(epoch).is_some());
+                if !mine {
+                    // Cancelled: the cancel already said so.
+                    ended = false;
+                }
+            }
             for update in updates {
                 emit(&core, &id, update);
             }
+            if ended && let Some(key) = action_key {
+                emit(&core, &id, ToolUpdate::ActionEnded(key));
+            }
         }
     });
+    if let Some((epoch, _)) = &transfer {
+        let mut live = core.live();
+        match live.get_mut(&id).and_then(|l| l.transfers.get_mut(epoch)) {
+            Some(t) => {
+                t.task = Some(task.abort_handle());
+                let _ = go_tx.send(());
+            }
+            None => task.abort(),
+        }
+        return;
+    }
     if let Some((epoch, stop)) = adb {
         let mut live = core.live();
         match live.get_mut(&id) {
@@ -499,7 +646,13 @@ async fn run(
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,
         ToolCommand::KillProcess(pid) => processes::kill(core, id, pid).await,
-        ToolCommand::StartLogcat => logcat::start(core, id, ticket.epoch).await.map(|()| vec![]),
+        ToolCommand::StartLogcat => logcat::start(core, id, ticket.epoch, None)
+            .await
+            .map(|()| vec![]),
+        ToolCommand::StartLogcatSince(since) => logcat::start(core, id, ticket.epoch, Some(&since))
+            .await
+            .map(|()| vec![]),
+        ToolCommand::ClearLogcat => one(logcat::clear(core, id).await),
         ToolCommand::OpenShell => match ticket.shell_input {
             Some(rx) => shell::open(core, id, ticket.epoch, rx)
                 .await
@@ -516,6 +669,7 @@ async fn run(
         | ToolCommand::StopLogcat
         | ToolCommand::CloseShell
         | ToolCommand::AdbStop
+        | ToolCommand::CancelTransfer
         | ToolCommand::CloseAll => Ok(vec![]),
     }
 }
@@ -531,6 +685,7 @@ mod tests {
             kind,
             root,
             generation: 0,
+            progress: Default::default(),
         }
     }
 

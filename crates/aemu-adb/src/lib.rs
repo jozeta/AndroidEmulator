@@ -69,6 +69,9 @@ pub enum AdbError {
     /// A remote path is empty, relative, too long or has control characters.
     #[error("invalid device path")]
     InvalidPath,
+    /// A log time is not `MM-DD HH:MM:SS.mmm`.
+    #[error("invalid log time")]
+    InvalidArgument,
     /// A package name does not look like an Android package name.
     #[error("invalid package name")]
     InvalidPackage,
