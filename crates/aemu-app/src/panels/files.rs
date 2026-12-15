@@ -125,6 +125,8 @@ pub struct FilesView {
     how: Move,
     /// The list's keyboard use and selected row.
     pub nav: ListNav,
+    /// The Find section: files changed lately and the secret search.
+    pub find: super::find::FindView,
     /// The file on show instead of the list.
     pub viewer: Option<Viewer>,
     /// The folder `listing` is of.
@@ -301,6 +303,12 @@ impl FilesView {
         }
     }
 
+    /// Opens the file at the full device path `path` (a find result) in the
+    /// viewer.
+    pub fn open_found(&mut self, id: &str, path: &str, out: &mut Vec<Command>) {
+        self.viewer = Some(Viewer::open(id, path.to_owned(), out));
+    }
+
     /// A command failed: a file still being read won't arrive.
     pub fn viewer_failed(&mut self) {
         if let Some(v) = self.viewer.as_mut() {
@@ -462,6 +470,18 @@ impl FilesView {
         });
         if device == DeviceKind::PlayStore {
             muted(ui, PLAY_STORE_NOTE);
+        }
+        let access = super::find::find_access(
+            device,
+            &self.shown,
+            self.app_context.as_deref(),
+            self.app_debuggable,
+        );
+        let folder = self.listing.is_some().then(|| self.shown.clone());
+        let found = self.find.ui(ui, id, folder.as_deref(), access, busy, out);
+        if let Some(super::find::FindAction::Open(path)) = found {
+            self.open_found(id, &path, out);
+            return;
         }
         ui.add_space(4.0);
         if back {

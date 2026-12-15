@@ -10,7 +10,7 @@ use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::sync::OnceLock;
 
 /// Text beyond this many bytes is ignored by [`scan`] and [`has_secret`].
-const SCAN_LIMIT: usize = 4096;
+pub const SCAN_LIMIT: usize = 4096;
 /// At most this many hits are returned by one [`scan`].
 const MAX_HITS: usize = 16;
 /// Compiled-size limit per regex.

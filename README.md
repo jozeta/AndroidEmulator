@@ -398,6 +398,23 @@ control and direction characters are shown as symbols or dropped, XML entities a
 never expanded, lines longer than 4000 characters are cut, a text view keeps the first 100,000 lines
 and a preference table the first 5000 entries.
 
+**Find recent changes and secrets.** The **Find** section of the Files tab works on the folder on
+show (open a folder first). **Modified in the last** lists the files under it that changed in the
+last 5 minutes, 1 hour or 1 day, or in the number of minutes you type (1 to 10,080, one week), newest
+first with time, size and full path; click a row to read the file in the viewer. **Search for
+secrets** looks through every text file under the folder with the same rules the Logcat highlighter
+uses (tokens, password and key assignments, AWS and Google keys, private key blocks, email
+addresses): the device's `grep` pre-filters and the app checks each hit again, so a line the exact
+rules refuse is dropped, and a line longer than 4 KiB that the device matched is shown as "Likely
+secret". Each finding shows the rule, the path and line number and, below, the line cut to 120
+characters around the match: the secret itself, shown only in this list (it is never put in a
+notice, a hover text, a log or a file), and kept only in memory until you press **Clear results**
+or the device stops. A search is bounded: at most 2,000 findings and 1 MiB of device output, it
+stops after 60 seconds, and **Stop** ends it earlier; the summary says when a limit was reached,
+and "Some files couldn't be read" when the device refused some. On Play Store devices both tools
+work only where the Files tab can read: shared storage, and a debuggable app's data folder (they
+are disabled, with the reason as hover text, for an app that isn't debuggable).
+
 **Manage files.** The **...** button on a file's row opens a menu with Open, Rename, Delete, Pull and
 Copy path. **Rename...** turns the name into a field in its row: Enter confirms, Escape (or clicking
 elsewhere) cancels; a name with a `/`, a control character, `.` or `..`, or one longer than 255

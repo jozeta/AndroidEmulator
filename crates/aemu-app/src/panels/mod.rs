@@ -14,6 +14,7 @@ pub mod app_detail;
 pub mod apps;
 pub mod context;
 pub mod files;
+pub mod find;
 pub mod keys;
 pub mod lines;
 pub mod listnav;
@@ -349,6 +350,16 @@ impl Tools {
                 bytes,
                 truncated,
             } => self.files.viewer_content(&path, bytes, truncated),
+            ToolUpdate::Recent {
+                dir,
+                minutes,
+                listing,
+            } => self.files.find.set_recent(dir, minutes, listing),
+            ToolUpdate::SecretFindings {
+                dir,
+                findings,
+                truncated,
+            } => self.files.find.set_secrets(dir, findings, truncated),
             ToolUpdate::ItemResolved { path, resolved } => {
                 self.files.item_resolved(&path, &resolved)
             }

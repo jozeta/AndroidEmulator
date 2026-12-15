@@ -2753,3 +2753,227 @@ fn read_file_refuses_a_path_that_could_be_an_option() {
     assert!(!log_text(&h).contains("exec-out"));
     h.quit(true);
 }
+
+// ---- Files: recently modified, and the secret search ----
+
+fn grep_rule(out: &str) -> AdbRule {
+    AdbRule::ok("*exec-out*\"grep -rIniEH\"*", out)
+}
+
+/// Prints the marker (the argument after the folder `dir`) and then `status`
+/// like the device script does.
+fn marker_and_status(dir: &str, status: &str) -> String {
+    format!(
+        "prev=''; for a; do if [ \"$prev\" = \"'{dir}'\" ]; then m=$a; fi; prev=$a; done; eval \"printf %s $m\"; printf %s {status}"
+    )
+}
+
+fn search(h: &Harness, id: &str, dir: &str) {
+    tool(h, id, ToolCommand::SearchSecrets { dir: dir.into() });
+}
+
+#[test]
+fn search_confirms_hits_on_the_host_and_names_the_folder() {
+    use aemu_testkit::fixtures::GREP_SECRET_OUT;
+    let mut h = Harness::new();
+    h.with_adb(&[grep_rule(GREP_SECRET_OUT).then(&marker_and_status("/sdcard/Download", "0"))]);
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "/sdcard/Download");
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::SecretFindings {
+            dir,
+            findings,
+            truncated,
+        } => {
+            assert_eq!(dir, "/sdcard/Download");
+            // The device's lower-case AWS-looking line is not a finding.
+            assert_eq!(findings.len(), 3, "{findings:?}");
+            assert!(!truncated);
+        }
+        other => panic!("expected findings, got {other:?}"),
+    }
+    let log = log_text(&h);
+    assert!(log.contains("exec-out 'sh' '-c'"), "{log}");
+    assert!(log.contains("'/sdcard/Download'"), "{log}");
+    assert!(!log.contains("run-as"), "{log}");
+    h.quit(true);
+}
+
+#[test]
+fn empty_output_means_no_findings_not_an_error() {
+    let mut h = Harness::new();
+    // grep exits 1 when nothing matched; the script still prints the marker.
+    h.with_adb(&[grep_rule("").then(&marker_and_status("/sdcard", "1"))]);
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "/sdcard");
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::SecretFindings {
+            findings,
+            truncated,
+            ..
+        } => assert!(findings.is_empty() && !truncated),
+        other => panic!("expected findings, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn unreadable_files_make_a_note_but_not_a_failure() {
+    let mut h = Harness::new();
+    h.with_adb(
+        &[grep_rule("grep: /sdcard/Android/data: Permission denied\n")
+            .then(&marker_and_status("/sdcard", "2"))],
+    );
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "/sdcard");
+    assert!(matches!(
+        h.wait_tool(&id, any_update),
+        ToolUpdate::SecretFindings { .. }
+    ));
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Done(text) => assert!(text.contains("couldn't be read"), "{text}"),
+        other => panic!("expected a note, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn search_uses_run_as_on_play_store() {
+    let mut h = Harness::new();
+    h.with_adb(&[grep_rule("").then(&marker_and_status("/data/data/com.x/files", "1"))]);
+    let id = h.running(DeviceKind::PlayStore);
+    search(&h, &id, "/data/data/com.x/files");
+    assert!(matches!(
+        h.wait_tool(&id, any_update),
+        ToolUpdate::SecretFindings { .. }
+    ));
+    assert!(
+        log_text(&h).contains("exec-out 'run-as' 'com.x' 'sh' '-c'"),
+        "{}",
+        log_text(&h)
+    );
+    h.quit(true);
+}
+
+#[test]
+fn search_errors_do_not_echo_matches() {
+    let mut h = Harness::new();
+    // No marker: the script never ran to its end. The output holds a hit
+    // line (a secret) and then the device's error.
+    h.with_adb(&[grep_rule(
+        "/sdcard/a.txt:1:password=hunter2hunter2\ngrep: /sdcard/b: Permission denied\n",
+    )]);
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "/sdcard");
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Failed(e) => {
+            assert_eq!(e.details.trim(), "grep: /sdcard/b: Permission denied");
+            let all = format!("{e:?}");
+            assert!(!all.contains("hunter2"), "{all}");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn a_grep_that_failed_to_run_reports_its_status_and_not_the_hits() {
+    let mut h = Harness::new();
+    h.with_adb(&[grep_rule(
+        "/sdcard/a.txt:1:password=hunter2hunter2\nsh: grep: inaccessible or not found\n",
+    )
+    .then(&marker_and_status("/sdcard", "127"))]);
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "/sdcard");
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Failed(e) => {
+            assert!(e.details.contains("127"), "{e:?}");
+            assert!(e.details.contains("inaccessible or not found"), "{e:?}");
+            assert!(!format!("{e:?}").contains("hunter2"), "{e:?}");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn search_in_a_non_debuggable_app_says_so() {
+    let mut h = Harness::new();
+    h.with_adb(&[grep_rule("run-as: package not debuggable: com.x\n")]);
+    let id = h.running(DeviceKind::PlayStore);
+    search(&h, &id, "/data/data/com.x");
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Failed(e) => {
+            assert!(e.next_step.contains("Only debuggable apps"), "{e:?}");
+            assert!(e.details.contains("not debuggable"), "{e:?}");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn search_refuses_a_path_that_is_not_absolute_before_adb() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "-r");
+    assert!(matches!(
+        h.wait_tool(&id, any_update),
+        ToolUpdate::Failed(_)
+    ));
+    assert!(!log_text(&h).contains("exec-out"));
+    h.quit(true);
+}
+
+#[test]
+fn recent_files_come_with_full_paths_and_the_age_is_one_argument() {
+    use aemu_testkit::fixtures::FIND_RECENT_LS;
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"'find'\"*", FIND_RECENT_LS)]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::RecentFiles {
+            dir: "/sdcard".into(),
+            minutes: 60,
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Recent {
+            dir,
+            minutes,
+            listing,
+        } => {
+            assert_eq!((dir.as_str(), minutes), ("/sdcard", 60));
+            assert_eq!(listing.entries.len(), 4);
+            assert!(
+                listing
+                    .entries
+                    .iter()
+                    .any(|e| e.path == "/sdcard/My Documents/to do.txt")
+            );
+        }
+        other => panic!("expected recent files, got {other:?}"),
+    }
+    assert!(log_text(&h).contains("'-mmin' '-60' '-exec' 'ls'"));
+    // Outside 1..=10080 nothing runs.
+    let before = argv(&h.adb_log).len();
+    for minutes in [0, 10_081] {
+        tool(
+            &h,
+            &id,
+            ToolCommand::RecentFiles {
+                dir: "/sdcard".into(),
+                minutes,
+            },
+        );
+        assert!(matches!(
+            h.wait_tool(&id, any_update),
+            ToolUpdate::Failed(_)
+        ));
+    }
+    assert_eq!(argv(&h.adb_log).len(), before);
+    h.quit(true);
+}

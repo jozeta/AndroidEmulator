@@ -56,7 +56,7 @@ pub(crate) fn sweep_stale_pulls(dir: &Path, now: SystemTime, max_age: Duration) 
     }
 }
 
-fn bad_path() -> UserError {
+pub(super) fn bad_path() -> UserError {
     uerr(
         "That isn't a device path",
         "Use a full path such as /sdcard.",
@@ -379,7 +379,7 @@ pub(crate) async fn list(
 }
 
 /// What to do after a folder could not be opened.
-fn list_failure_next(kind: DeviceKind, path: &str) -> &'static str {
+pub(super) fn list_failure_next(kind: DeviceKind, path: &str) -> &'static str {
     match kind {
         DeviceKind::PlayStore
             if path.starts_with("/data/data/") || path.starts_with("/data/user/0/") =>
@@ -441,7 +441,7 @@ fn bad_name() -> UserError {
 }
 
 /// The last part of `path`, short and plain for a sentence.
-fn name_for_text(path: &str) -> String {
+pub(super) fn name_for_text(path: &str) -> String {
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let short: String = name.chars().take(60).collect();
     aemu_adb::sanitize_line(&short, false)

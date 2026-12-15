@@ -168,6 +168,27 @@ Packages:
     dataDir=/data/user/10/com.example.notes
 ";
 
+/// `find <dir> -type f -mmin -N -exec ls -labZ {} +` output: every row names
+/// the file by its full path, spaces escaped as `ls -b` prints them. Written
+/// from the toybox format, NOT captured from a device.
+pub const FIND_RECENT_LS: &str = "\
+-rw-rw----  1 u0_a181 media_rw u:object_r:sdcardfs:s0     18234 2026-12-15 10:02 /sdcard/Download/notes.txt
+-rw-rw----  1 u0_a181 media_rw u:object_r:sdcardfs:s0       412 2026-12-15 10:31 /sdcard/My\\ Documents/to\\ do.txt
+-rw-rw----  1 u0_a181 media_rw u:object_r:sdcardfs:s0        88 2026-12-15 10:45 /sdcard/Download/a:b.txt
+-rw-rw----  1 u0_a181 media_rw u:object_r:sdcardfs:s0         9 2026-12-15 10:50 /sdcard/Download/x\\101y.txt
+";
+
+/// What the device's `grep -rIniE ...` printed for a search, one
+/// `path:line:text` per hit: a plain hit, a path with a colon, a hit only the
+/// device's case-insensitive rules make (the host rules refuse it) and a
+/// binary-looking line.
+pub const GREP_SECRET_OUT: &str = concat!(
+    "/sdcard/Download/config.json:12:  \"password\": \"hunter2hunter2\",\n", // secret-scan:allow
+    "/sdcard/Download/a:b.txt:7:api_key=abcd1234efgh\n",                     // secret-scan:allow
+    "/sdcard/Download/log.txt:5:key akiaabcdefghijklmnop\n",                 // secret-scan:allow
+    "/sdcard/Download/blob.dat:9:\u{1}\u{2}\u{7f}token=abcdef123456\u{0}tail\n", // secret-scan:allow
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

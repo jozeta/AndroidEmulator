@@ -315,6 +315,71 @@ pub fn parse_ls_la(out: &str) -> Vec<FileEntry> {
     v
 }
 
+/// A file found by a search of a whole folder tree: the `ls` row, and the
+/// file's full path (a row's `name` is one path part, so a search result
+/// can't be a plain [`FileEntry`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentEntry {
+    /// The full device path, as the device printed it with `ls -b`'s
+    /// backslash escapes undone. Never draw it.
+    pub path: String,
+    /// The row. `name` is the last part of `path` only; `exact` is false
+    /// when the path holds an escape that isn't understood (the path could
+    /// be wrong, so the file must not be opened).
+    pub entry: FileEntry,
+}
+
+/// Undoes the `\ ` and `\\` escapes of `ls -b`; the second value says whether
+/// every backslash was one of those (otherwise the path is not certain).
+fn unescape_ls(s: &str) -> (String, bool) {
+    let mut out = String::with_capacity(s.len());
+    let mut certain = true;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(' ') => out.push(' '),
+            Some('\\') => out.push('\\'),
+            other => {
+                // Not understood: kept as printed, and the path is uncertain.
+                certain = false;
+                out.push('\\');
+                out.extend(other);
+            }
+        }
+    }
+    (out, certain)
+}
+
+/// Parses the output of `ls -lab` or `ls -labZ` over files named by their
+/// full paths (`find ... -exec ls -labZ {} +`): newest first, then by path.
+/// Rows whose name isn't an absolute path are left out.
+pub fn parse_recent_ls(out: &str) -> Vec<RecentEntry> {
+    let mut v: Vec<RecentEntry> = out
+        .lines()
+        .filter_map(parse_ls_line)
+        .filter_map(|mut entry| {
+            let (path, certain) = unescape_ls(&entry.name);
+            if !path.starts_with('/') {
+                return None;
+            }
+            let last = path.rsplit('/').next().unwrap_or("").to_owned();
+            entry.display_name = cap(&last);
+            entry.name = last;
+            entry.exact = entry.exact && certain;
+            Some(RecentEntry { path, entry })
+        })
+        .collect();
+    v.sort_by(|a, b| {
+        (std::cmp::Reverse(&a.entry.modified), &a.path)
+            .cmp(&(std::cmp::Reverse(&b.entry.modified), &b.path))
+    });
+    v
+}
+
 /// Parses one `logcat -v threadtime` line.
 pub fn parse_threadtime(line: &str) -> Option<LogLine> {
     let (date, r) = next_field(line)?;
@@ -446,6 +511,35 @@ mod tests {
         let ls = parse_ls_la(out);
         assert_eq!(ls.len(), 1, "{ls:?}");
         assert!(ls[0].name.starts_with("x\\n-rwxr"));
+    }
+
+    #[test]
+    fn recent_listing_parses_full_paths() {
+        let r = parse_recent_ls(FIND_RECENT_LS);
+        let paths: Vec<&str> = r.iter().map(|e| e.path.as_str()).collect();
+        // Newest first; `\ ` is a space again; a colon stays in the path.
+        assert_eq!(
+            paths,
+            [
+                "/sdcard/Download/x\\101y.txt",
+                "/sdcard/Download/a:b.txt",
+                "/sdcard/My Documents/to do.txt",
+                "/sdcard/Download/notes.txt",
+            ]
+        );
+        let todo = &r[2];
+        assert_eq!(todo.entry.name, "to do.txt");
+        assert!(!todo.entry.name.contains('/'));
+        assert!(todo.entry.exact);
+        assert_eq!(todo.entry.size, Some(412));
+        assert_eq!(
+            todo.entry.context.as_deref(),
+            Some("u:object_r:sdcardfs:s0")
+        );
+        // An escape that isn't understood makes the path uncertain.
+        assert!(!r[0].entry.exact, "{:?}", r[0]);
+        // Rows that don't name an absolute path are dropped.
+        assert!(parse_recent_ls("-rw-r--r-- 1 root root 3 2026-12-15 10:00 rel.txt\n").is_empty());
     }
 
     #[test]

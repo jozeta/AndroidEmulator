@@ -10,9 +10,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     Adb, AdbError, AppOpMode, Capture, DRAIN_GRACE, Exec, FileEntry, PackageInfo, ProcessInfo,
-    STDERR_IN_ERROR_CAP, device_quote, dropped_ls_rows, install_failure_reason, parse_apk_paths,
-    parse_ls_la, parse_package_list, parse_ps, trim_to, valid_app_op, valid_package_name,
-    valid_permission, validate_serial,
+    RecentEntry, STDERR_IN_ERROR_CAP, device_quote, dropped_ls_rows, install_failure_reason,
+    parse_apk_paths, parse_ls_la, parse_package_list, parse_ps, parse_recent_ls, trim_to,
+    valid_app_op, valid_package_name, valid_permission, validate_serial,
 };
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -106,6 +106,30 @@ pub struct DirListing {
     /// the expected ones); they are missing from `entries`.
     pub hidden: usize,
 }
+
+/// Files found by [`Adb::find_recent`], capped at 5 000.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentListing {
+    /// The files, newest first.
+    pub entries: Vec<RecentEntry>,
+    /// More files existed than were returned.
+    pub truncated: bool,
+    /// Rows that could not be read (see [`DirListing::hidden`]).
+    pub hidden: usize,
+}
+
+/// Most minutes back [`Adb::find_recent`] looks: one week.
+pub const MAX_RECENT_MINUTES: u32 = 10_080;
+
+/// The device script of [`Adb::grep_secrets`]: `$1` is the folder (after `--`
+/// it can't be an option), `$2` the marker, the rest are `grep`'s own
+/// arguments. The marker and `grep`'s exit status follow its output.
+const GREP_SCRIPT: &str = r#"d="$1"; m="$2"; shift 2; grep -rIniEH "$@" -- "$d"; printf %s "$m$?""#;
+
+/// Most output bytes of [`Adb::grep_secrets`] kept.
+pub const GREP_CAP: usize = 1024 * 1024;
+/// Longest [`Adb::grep_secrets`] runs.
+pub const GREP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Removes a partly written file when dropped, unless disarmed. It also runs
 /// when the future that owns it is cancelled.
@@ -641,6 +665,99 @@ impl Adb {
         })
     }
 
+    /// Files under `dir` changed in the last `minutes` (1 to 10 080): `find
+    /// <dir> -type f -mmin -<minutes> -exec ls -labZ {} +`, newest first,
+    /// capped at [`MAX_ITEMS`]. A partly unreadable tree still returns what
+    /// could be read.
+    pub async fn find_recent(
+        &self,
+        serial: &str,
+        prefix: &[String],
+        dir: &str,
+        minutes: u32,
+    ) -> Result<RecentListing, AdbError> {
+        validate_serial(serial)?;
+        validate_remote_path(dir)?;
+        if !(1..=MAX_RECENT_MINUTES).contains(&minutes) {
+            return Err(AdbError::InvalidArgument);
+        }
+        let prefix = checked_prefix(prefix)?;
+        let age = format!("-{minutes}");
+        let with_context = !self.no_context(serial);
+        let run = |flags: &'static str| {
+            let (prefix, age) = (&prefix, &age);
+            async move {
+                self.shell_with(
+                    serial,
+                    prefix,
+                    &[
+                        "find", dir, "-type", "f", "-mmin", age, "-exec", "ls", flags, "{}", "+",
+                    ],
+                )
+                .await
+            }
+        };
+        let mut exec = run(if with_context { "-labZ" } else { "-lab" }).await?;
+        // The same fallback as `list_dir`: an `ls` without `-Z`, or rows
+        // that can't be read with it, are tried again without.
+        if with_context
+            && ((!exec.success && ls_option_unknown(&exec)) || dropped_ls_rows(&exec.stdout) > 0)
+        {
+            self.remember_no_context(serial);
+            exec = run("-lab").await?;
+        }
+        let hidden = dropped_ls_rows(&exec.stdout);
+        let mut entries = parse_recent_ls(&exec.stdout);
+        if !exec.success && entries.is_empty() {
+            let reason = first_nonempty_line(&exec.stderr);
+            // `find` exits non-zero when part of the tree can't be read; with
+            // nothing found and no message there is nothing to report.
+            if !reason.is_empty() {
+                return Err(AdbError::DeviceRefused { reason });
+            }
+        }
+        let truncated = entries.len() > MAX_ITEMS;
+        entries.truncate(MAX_ITEMS);
+        Ok(RecentListing {
+            entries,
+            truncated,
+            hidden,
+        })
+    }
+
+    /// Searches the files under `dir` with the device's `grep` (`grep
+    /// -rIniEH <grep_args> -- <dir>`), keeping at most [`GREP_CAP`] bytes of
+    /// its output and stopping after [`GREP_TIMEOUT`]. Hits come as
+    /// `path:line:text`; error lines are mixed in (exec-out has one stream).
+    /// A device script prints `marker` and grep's exit status after the
+    /// output (`marker` is 1 to 64 letters and digits, new at every call): its
+    /// absence means the search itself didn't run (for example `run-as` was
+    /// refused) and what came is the error text. Callers pass
+    /// `secrets::grep_args()`; `prefix` is empty or `run-as <package>`.
+    pub async fn grep_secrets(
+        &self,
+        serial: &str,
+        prefix: &[String],
+        dir: &str,
+        grep_args: &[String],
+        marker: &str,
+    ) -> Result<CappedOutput, AdbError> {
+        validate_serial(serial)?;
+        validate_remote_path(dir)?;
+        let marker_ok = !marker.is_empty()
+            && marker.len() <= 64
+            && marker.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !marker_ok {
+            return Err(AdbError::InvalidArgument);
+        }
+        let prefix = checked_prefix(prefix)?;
+        let mut args: Vec<&str> = prefix.clone();
+        args.extend(["sh", "-c", GREP_SCRIPT, "sh", dir, marker]);
+        args.extend(grep_args.iter().map(String::as_str));
+        self.exec_out_bytes(serial, &args, GREP_CAP + marker.len() + 8, GREP_TIMEOUT)
+            .await
+    }
+
     /// Changes a device file or folder (see [`FsOp`]). The Rust side is the
     /// first gate: absolute plain paths in the user areas of
     /// [`protected_path`] and bare valid names. The change itself is one
@@ -1087,7 +1204,9 @@ pub fn first_line(path: &Path) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use aemu_testkit::fixtures::{INSTALL_NO_ABIS, INSTALL_SUCCESS, LS_LA_SDCARD, LS_LABZ_APPDATA};
+    use aemu_testkit::fixtures::{
+        FIND_RECENT_LS, INSTALL_NO_ABIS, INSTALL_SUCCESS, LS_LA_SDCARD, LS_LABZ_APPDATA,
+    };
     use aemu_testkit::scripts::{AdbRule, argv, scripted_adb};
 
     const S: &str = "emulator-5554";
@@ -1635,6 +1754,153 @@ mod tests {
             matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("Permission denied")),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn find_recent_argv_and_range() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*'find'*", FIND_RECENT_LS)]);
+        // Out of range, a relative or a control-character folder: refused
+        // before adb runs.
+        for (dir, minutes) in [
+            ("/sdcard", 0),
+            ("/sdcard", 10_081),
+            ("sdcard", 5),
+            ("/sd\ncard", 5),
+        ] {
+            assert!(
+                adb.find_recent(S, &[], dir, minutes).await.is_err(),
+                "{dir:?} {minutes}"
+            );
+        }
+        assert!(argv(&log).is_empty());
+        let l = adb.find_recent(S, &[], "/sdcard", 60).await.expect("ok");
+        assert_eq!(l.entries.len(), 4);
+        assert!(ends(
+            &argv(&log),
+            &[
+                "'find'",
+                "'/sdcard'",
+                "'-type'",
+                "'f'",
+                "'-mmin'",
+                "'-60'",
+                "'-exec'",
+                "'ls'",
+                "'-labZ'",
+                "'{}'",
+                "'+'"
+            ]
+        ));
+        // The limits themselves work, and a folder that looks like an option
+        // stays one argument.
+        adb.find_recent(S, &[], "/sdcard/-delete", 10_080)
+            .await
+            .expect("max");
+        let a = argv(&log);
+        assert!(a.iter().any(|x| x == "'/sdcard/-delete'"), "{a:?}");
+        assert!(a.iter().any(|x| x == "'-10080'"), "{a:?}");
+        adb.find_recent(S, &[], "/sdcard", 1).await.expect("min");
+    }
+
+    #[tokio::test]
+    async fn find_recent_uses_the_prefix_and_keeps_partial_output() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*'find'*", FIND_RECENT_LS)
+                .exit(1)
+                .then("echo 'find: /sdcard/x: Permission denied' >&2")],
+        );
+        let prefix = vec!["run-as".to_owned(), "com.x".to_owned()];
+        let l = adb
+            .find_recent(S, &prefix, "/data/data/com.x", 5)
+            .await
+            .expect("partial");
+        assert_eq!(l.entries.len(), 4);
+        let a = argv(&log);
+        let at = a.iter().position(|x| x == "'run-as'").expect("run-as");
+        assert_eq!(a[at + 1], "'com.x'");
+        assert_eq!(a[at + 2], "'find'");
+        // A prefix that isn't run-as <package> is refused.
+        let bad = vec!["su".to_owned(), "0".to_owned()];
+        assert!(adb.find_recent(S, &bad, "/sdcard", 5).await.is_err());
+
+        let tmp2 = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp2.path(),
+            &[AdbRule::ok("*'find'*", "")
+                .exit(1)
+                .then("echo 'find: /data: Permission denied' >&2")],
+        );
+        let err = adb
+            .find_recent(S, &[], "/data", 5)
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("Permission denied")),
+            "{err:?}"
+        );
+        // Nothing found and nothing wrong is an empty list.
+        let tmp3 = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(tmp3.path(), &[AdbRule::ok("*'find'*", "")]);
+        let l = adb.find_recent(S, &[], "/sdcard", 5).await.expect("empty");
+        assert!(l.entries.is_empty() && !l.truncated);
+    }
+
+    #[tokio::test]
+    async fn grep_secrets_is_one_script_with_every_value_one_argument() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*exec-out*", "out")]);
+        let args = vec!["-i".to_owned(), "-e".to_owned(), "a b;c".to_owned()];
+        let prefix = vec!["run-as".to_owned(), "com.x".to_owned()];
+        let out = adb
+            .grep_secrets(S, &prefix, "/data/data/com.x/-r", &args, "abc123")
+            .await
+            .expect("ran");
+        assert_eq!(out.bytes, b"out");
+        let a = argv(&log);
+        let at = a.iter().position(|x| x == "'run-as'").expect("run-as");
+        assert_eq!(&a[at..at + 4], ["'run-as'", "'com.x'", "'sh'", "'-c'"]);
+        assert!(a[at + 4].contains("grep -rIniEH"), "{a:?}");
+        assert!(a[at + 4].contains("-- \"$d\""), "{a:?}");
+        assert_eq!(
+            &a[at + 5..],
+            [
+                "'sh'",
+                "'/data/data/com.x/-r'",
+                "'abc123'",
+                "'-i'",
+                "'-e'",
+                "'a b;c'"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_secrets_refuses_bad_input_before_adb() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        let ok = vec!["-i".to_owned()];
+        for (dir, marker) in [
+            ("relative", "abc"),
+            ("/sdcard\n", "abc"),
+            ("/sdcard", ""),
+            ("/sdcard", "a b"),
+            ("/sdcard", "a';id;'"),
+        ] {
+            assert!(
+                adb.grep_secrets(S, &[], dir, &ok, marker).await.is_err(),
+                "{dir:?} {marker:?}"
+            );
+        }
+        let bad = vec!["su".to_owned()];
+        assert!(
+            adb.grep_secrets(S, &bad, "/sdcard", &ok, "abc")
+                .await
+                .is_err()
+        );
+        assert!(argv(&log).is_empty());
     }
 
     #[tokio::test]

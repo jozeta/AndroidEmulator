@@ -18,6 +18,8 @@ pub(crate) use files::{STALE_PULL_AGE, make_private, sweep_stale_pulls};
 pub use flow::Credit;
 mod logcat;
 mod processes;
+mod search;
+pub use search::{LIKELY_RULE, MAX_FINDINGS, SecretFinding, parse_grep_hits};
 mod shell;
 pub(crate) use shell::ShellMsg;
 mod untar;
@@ -80,8 +82,9 @@ impl<T> Batch<T> {
 
 pub use aemu_adb::{
     AppInfo, AppOp, AppOpMode, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
-    PackageInfo, PermKind, Permission, ProcessInfo, format_threadtime, protected_path, same_place,
-    valid_app_op, valid_entry_name, valid_package_name, valid_permission,
+    MAX_RECENT_MINUTES, PackageInfo, PermKind, Permission, ProcessInfo, RecentEntry, RecentListing,
+    format_threadtime, protected_path, same_place, valid_app_op, valid_entry_name,
+    valid_package_name, valid_permission,
 };
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 
@@ -170,6 +173,18 @@ pub enum ToolCommand {
     ReadFile {
         path: String,
     },
+    /// Lists the files under a folder changed in the last `minutes` (1 to
+    /// 10 080); answers `Recent`.
+    RecentFiles {
+        dir: String,
+        minutes: u32,
+    },
+    /// Searches the files under a folder for secrets (the shared rules of
+    /// `SECRET_RULES`); answers `SecretFindings`. It runs like a transfer:
+    /// `CancelTransfer` stops it.
+    SearchSecrets {
+        dir: String,
+    },
     Pull(String),
     /// Pull a folder: it comes as a tar stream that is extracted by our own
     /// code, which refuses unsafe names and skips links.
@@ -231,6 +246,8 @@ impl ToolCommand {
             ToolCommand::ExportAppData(p) => format!("export-data:{p}"),
             ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => format!("pull:{path}"),
             ToolCommand::Push { .. } => "push".to_string(),
+            ToolCommand::RecentFiles { .. } => "find-recent".to_string(),
+            ToolCommand::SearchSecrets { .. } => "find-secrets".to_string(),
             ToolCommand::KillProcess(pid) => format!("kill:{pid}"),
             ToolCommand::FileOp(op) => match op {
                 FileOpRequest::Delete(path) | FileOpRequest::Rename { path, .. } => {
@@ -253,7 +270,8 @@ impl ToolCommand {
         matches!(self, ToolCommand::PullFolder(_) | ToolCommand::Push { .. })
     }
 
-    /// Whether this is a file transfer (one at a time, with progress and Cancel).
+    /// Whether this is a long command that is registered like a file
+    /// transfer, so that `CancelTransfer` stops it (the secret search).
     fn is_transfer(&self) -> bool {
         matches!(
             self,
@@ -262,6 +280,7 @@ impl ToolCommand {
                 | ToolCommand::Push { .. }
                 | ToolCommand::ExportApk(_)
                 | ToolCommand::ExportAppData(_)
+                | ToolCommand::SearchSecrets { .. }
         )
     }
 }
@@ -300,6 +319,21 @@ pub enum ToolUpdate {
     FileContent {
         path: String,
         bytes: Vec<u8>,
+        truncated: bool,
+    },
+    /// The answer of `RecentFiles`: the files under `dir` changed in the
+    /// last `minutes`, newest first.
+    Recent {
+        dir: String,
+        minutes: u32,
+        listing: RecentListing,
+    },
+    /// The answer of `SearchSecrets`: what looks like a secret under `dir`,
+    /// in at most 2 000 lines; `truncated` says the search stopped at a
+    /// limit (findings or output size) and found more.
+    SecretFindings {
+        dir: String,
+        findings: Vec<SecretFinding>,
         truncated: bool,
     },
     /// The answer of `ResolveItem`: where `path` really is.
@@ -876,6 +910,10 @@ async fn run(
         ToolCommand::FileOp(op) => files::file_op(core, id, op).await,
         ToolCommand::ResolveItem(path) => files::resolve_item(core, id, &path).await,
         ToolCommand::ReadFile { path } => files::read_file(core, id, &path).await,
+        ToolCommand::RecentFiles { dir, minutes } => {
+            search::recent_files(core, id, &dir, minutes).await
+        }
+        ToolCommand::SearchSecrets { dir } => search::search_secrets(core, id, &dir).await,
         ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
         ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
