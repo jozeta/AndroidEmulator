@@ -170,6 +170,20 @@ fn pax_path(mut data: &[u8]) -> Result<Option<Vec<u8>>, UntarError> {
     Ok(path)
 }
 
+/// Whether an ancestor of `target` below `out` is something other than a
+/// folder (a file made earlier): Windows reports that as several different
+/// errors, so the reason is read from the disk, not from the error kind.
+fn parent_blocked(out: &Path, target: &Path) -> bool {
+    let mut dir = target.parent();
+    while let Some(d) = dir.filter(|d| *d != out && d.starts_with(out)) {
+        if std::fs::symlink_metadata(d).is_ok_and(|m| !m.is_dir()) {
+            return true;
+        }
+        dir = d.parent();
+    }
+    false
+}
+
 /// Extracts the tar at `archive` into the existing folder `out`. Every entry
 /// must be below `top` (the folder that was asked for); `limits` bounds the
 /// bytes written and the free space, `max_entries` the entry count. An
@@ -329,7 +343,7 @@ fn walk(
             if !parts.is_empty()
                 && let Err(e) = private_dirs(&target)
             {
-                if is_clash(&e) {
+                if is_clash(&e) || parent_blocked(out, &target) {
                     done.names_skipped += 1;
                     continue;
                 }
@@ -351,7 +365,7 @@ fn walk(
         let made = private_dirs(parent).and_then(|()| create_private_file(&target));
         let mut dest = match made {
             Ok(f) => f,
-            Err(e) if is_clash(&e) => {
+            Err(e) if is_clash(&e) || parent_blocked(out, &target) => {
                 done.names_skipped += 1;
                 continue;
             }
@@ -563,6 +577,15 @@ mod tests {
     }
 
     #[test]
+    fn superscript_device_names_are_mapped() {
+        let (_tmp, tar, out) =
+            setup(&[file("top/COM\u{b9}", b"1"), file("top/lpt\u{b2}.txt", b"2")]);
+        let r = extract_folder(&tar, "top", &out, BIG, 100).unwrap();
+        assert_eq!(r.files, 2);
+        assert_eq!(all(&out), ["COM_", "lpt_.txt"]);
+    }
+
+    #[test]
     fn the_top_name_must_be_a_folder() {
         let (_tmp, tar, out) = setup(&[file("top", b"data")]);
         let r = extract_folder(&tar, "top", &out, BIG, 100).unwrap();
@@ -722,6 +745,19 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, UntarError::DiskLow), "{err:?}");
         assert!(calls.get() >= 3);
+    }
+
+    #[test]
+    fn an_entry_below_a_file_is_a_clash_whatever_the_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path();
+        std::fs::write(out.join("same"), b"x").unwrap();
+        std::fs::create_dir(out.join("dir")).unwrap();
+        assert!(parent_blocked(out, &out.join("same/inner")));
+        assert!(parent_blocked(out, &out.join("same/deep/er/file")));
+        assert!(!parent_blocked(out, &out.join("dir/inner")));
+        assert!(!parent_blocked(out, &out.join("dir/new/inner")));
+        assert!(!parent_blocked(out, &out.join("fresh")));
     }
 
     #[test]

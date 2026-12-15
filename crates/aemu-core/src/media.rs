@@ -109,9 +109,14 @@ pub(crate) fn is_windows_device_name(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
     matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ["COM", "LPT"].iter().any(|p| {
-            upper
-                .strip_prefix(p)
-                .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+            upper.strip_prefix(p).is_some_and(|n| {
+                // The digits 1 to 9 and the superscripts ¹ ² ³ Windows also reserves.
+                let mut chars = n.chars();
+                matches!(
+                    (chars.next(), chars.next()),
+                    (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+                )
+            })
         })
 }
 
@@ -423,6 +428,19 @@ mod tests {
         assert_eq!(t.len(), 15, "{t}");
         assert_eq!(&t[8..9], "-");
         assert!(t.chars().filter(|c| *c != '-').all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn windows_superscript_device_names_get_a_prefix() {
+        // Windows treats COM¹, LPT² ... as the ports too.
+        for reserved in ["COM\u{b9}", "lpt\u{b2}", "Com\u{b3}", "LPT\u{b9}"] {
+            assert!(is_windows_device_name(reserved), "{reserved}");
+        }
+        for plain in ["COM\u{2074}", "COM", "COM\u{b9}\u{b9}", "XCOM\u{b9}"] {
+            assert!(!is_windows_device_name(plain), "{plain}");
+        }
+        // The file-name sanitiser already turns them into plain underscores.
+        assert_eq!(safe_file_name("COM\u{b9}"), "COM_");
     }
 
     #[test]
