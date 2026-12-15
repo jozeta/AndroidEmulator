@@ -186,8 +186,7 @@ screen and the toolbar, with one tab at a time: Apps, Logcat, Processes, Files a
 window widens by the panel's width and the phone keeps its size (if the wider window wouldn't fit
 90% of the monitor, the phone shrinks just enough); closing the panel restores the window. The
 panel shows while the device runs and reopens on its last tab. Tabs a device can't use are greyed
-out with the reason on hover (Shell needs a Research device). Processes, Files and Shell
-are being built and say "Not available yet."; results of tools (saved, installed, errors) show as
+out with the reason on hover (Shell needs a Research device). Results of tools (saved, installed, errors) show as
 a notice at the top of the panel. Errors stay until you dismiss them, other notices go after 6
 seconds. The keyboard stays with the device while the panel is open: Tab, Enter and the arrows go
 to Android, never to the panel's buttons. Click the filter to type in it; click the screen to type
@@ -224,6 +223,8 @@ copies the file or folder to `Downloads/AndroidEmulator` and the notice says whe
 copies files from your computer to the folder on show, and so does dropping files on the window
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
 Pulling a folder asks first, because its size isn't known. Lists show the first 5000 entries of a folder.
+
+**Root shell.** The Shell tab (Research devices only) is a root shell: every line you type runs as root on the device, so be careful. Type a command and press Enter; the line is echoed after a `#` and the output follows. It works one line at a time: `cd` carries over to the next line, but there is no Ctrl-C and programs that need a terminal (such as `top` or `vi`) won't work. Up and Down walk the last 100 lines. **Restart shell** ends the session (and any command still running in it) and opens a new one; **Clear** empties the output. The shell opens when you open the tab, stays open while the panel is open, and closes with the panel; opening the panel again starts a fresh session with empty output. The newest 2000 lines are kept, and escape sequences and other control characters in the output are shown as plain symbols, never interpreted. If the shell ends or can't open, the tab says so and **Reopen** tries again. Play Store devices can't run as root: use "Use with my tools" to get a normal `adb shell` from your own terminal.
 
 **Hide the library.** While a device window is open, closing the library window only hides it:
 the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)

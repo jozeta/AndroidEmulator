@@ -940,7 +940,10 @@ fn shell_needs_a_research_device() {
     let id = h.running(DeviceKind::PlayStore);
     tool(&h, &id, ToolCommand::OpenShell);
     let u = h.wait_tool(&id, any_update);
-    assert!(failed_text(&u).contains("Research device"), "{u:?}");
+    let ToolUpdate::ShellFailed(e) = &u else {
+        panic!("expected ShellFailed, got {u:?}");
+    };
+    assert!(e.next_step.contains("Research device"), "{u:?}");
     assert!(!log_text(&h).contains("shell -T"));
     h.quit(true);
 }

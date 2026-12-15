@@ -12,6 +12,7 @@ Milestone M2, developer tools:
 - Logcat tab: live device log with level, package, tag and text filters, pause and resume, clear, and save of the filtered lines to `Downloads/AndroidEmulator`; the newest 20 000 lines are kept.
 - Processes tab: the device's processes, refreshed every 3 seconds while it shows, with sort, filter, Stop app and Kill (confirmed; Research devices only).
 - Files tab: browse the device's folders with sizes, Pull to `Downloads/AndroidEmulator`, and Push by button or by dropping files while the tab shows.
+- Shell tab: a line-based root shell on Research devices (Up/Down history, Restart shell, Clear); it opens with the tab and closes with the panel.
 - Escape in a panel text field only leaves the field instead of also pressing Back on the device.
 - The toolbar's buttons and gaps get smaller in short (landscape) windows so every button fits.
 - "Use with my tools" now shows the copied line in a popup under the link, with a Copy again button.

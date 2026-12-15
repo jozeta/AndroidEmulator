@@ -564,6 +564,7 @@ pub fn banner_for(update: &ToolUpdate) -> Option<Message> {
         | ToolUpdate::AppsFailed(e)
         | ToolUpdate::LogcatFailed(e)
         | ToolUpdate::ProcessesFailed(e)
+        | ToolUpdate::ShellFailed(e)
         | ToolUpdate::FilesFailed { error: e, .. } => Some(Message::error(e.clone())),
         ToolUpdate::Saved { what, path } => Some(Message::info(saved_text(what, path))),
         ToolUpdate::Installed { file_name } => {
@@ -839,6 +840,7 @@ mod tests {
         for update in [
             ToolUpdate::LogcatFailed(err()),
             ToolUpdate::ProcessesFailed(err()),
+            ToolUpdate::ShellFailed(err()),
             ToolUpdate::FilesFailed {
                 path: "/sdcard".into(),
                 error: err(),

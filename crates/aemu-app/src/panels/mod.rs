@@ -11,11 +11,13 @@ pub mod apps;
 pub mod files;
 pub mod logcat;
 pub mod processes;
+pub mod shell;
 
 pub use apps::AppsView;
 pub use files::FilesView;
 pub use logcat::LogcatView;
 pub use processes::ProcessesView;
+pub use shell::ShellView;
 
 use crate::device_window::fit_window;
 use crate::pickers::Pick;
@@ -138,6 +140,7 @@ pub struct Tools {
     pub logcat: LogcatView,
     pub processes: ProcessesView,
     pub files: FilesView,
+    pub shell: ShellView,
     /// A file picker a tab asked for; the window opens it once its lock is
     /// released.
     pub pick: Option<Pick>,
@@ -154,6 +157,7 @@ impl Default for Tools {
             logcat: LogcatView::default(),
             processes: ProcessesView::default(),
             files: FilesView::default(),
+            shell: ShellView::default(),
             pick: None,
         }
     }
@@ -204,8 +208,18 @@ impl Tools {
                     self.set_notice(Message::error(error));
                 }
             }
-            // The shell tab comes later.
-            ToolUpdate::Shell(_) | ToolUpdate::ShellEnded => {}
+            // Output of a session that was closed may still arrive.
+            ToolUpdate::Shell(lines) => {
+                if self.shell.open {
+                    self.shell.push_output(lines);
+                }
+            }
+            ToolUpdate::ShellEnded => {
+                if self.shell.open {
+                    self.shell.session_ended();
+                }
+            }
+            ToolUpdate::ShellFailed(e) => self.shell.failed(&e),
         }
     }
 
@@ -221,9 +235,11 @@ impl Tools {
         self.notice.as_ref()
     }
 
-    /// The panel closed (or the window left it): the log stops streaming.
+    /// The panel closed (or the window left it): the log stops streaming and
+    /// the shell closes.
     pub fn panel_closed(&mut self, id: &str, out: &mut Vec<Command>) {
         self.logcat.panel_closed(id, out);
+        self.shell.panel_closed(id, out);
     }
 
     /// The device stopped: what the tabs showed is out of date.
@@ -232,6 +248,7 @@ impl Tools {
         self.logcat.device_stopped();
         self.processes.device_stopped();
         self.files.device_stopped();
+        self.shell.device_stopped();
     }
 
     pub fn dismiss_notice(&mut self) {
@@ -330,7 +347,7 @@ impl Tools {
             PanelKind::Logcat => self.logcat.ui(ui, id, out),
             PanelKind::Processes => self.processes.ui(ui, id, device, now, out),
             PanelKind::Files => self.files.ui(ui, id, device, &mut self.pick, out),
-            PanelKind::Shell => muted(ui, "Not available yet."),
+            PanelKind::Shell => self.shell.ui(ui, id, out),
         }
     }
 }
@@ -625,6 +642,29 @@ mod tests {
         assert_eq!(t.drop_folder().as_deref(), Some("/sdcard/x"));
         t.device_stopped();
         assert_eq!(t.drop_folder(), None);
+    }
+
+    #[test]
+    fn shell_updates_fill_end_and_fail_the_session() {
+        let mut t = Tools::default();
+        t.apply(ToolUpdate::Shell(vec!["late".into()]));
+        assert!(t.shell.output.is_empty(), "no session, no output");
+        t.shell.start("d", &mut vec![]);
+        t.apply(ToolUpdate::Shell(vec!["uid=0(root)".into()]));
+        assert_eq!(t.shell.output.len(), 1);
+        t.apply(ToolUpdate::ShellEnded);
+        assert!(t.shell.ended && !t.shell.open);
+        t.shell.start("d", &mut vec![]);
+        t.apply(ToolUpdate::ShellFailed(UserError {
+            title: "Can't open the shell".into(),
+            next_step: "Try again.".into(),
+            details: String::new(),
+        }));
+        assert!(t.shell.ended);
+        assert_eq!(
+            t.shell.failure.as_deref(),
+            Some("Can't open the shell Try again.")
+        );
     }
 
     #[test]

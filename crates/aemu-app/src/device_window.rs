@@ -3394,6 +3394,85 @@ mod tests {
     }
 
     #[test]
+    fn typing_in_the_shell_does_not_reach_the_device() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        w.open_panel(PanelKind::Shell);
+        let (opened, viewport) = pass_in(&ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let wide = inner_sizes(&viewport)[0];
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        let mut out = opened;
+        out.extend(at(vec![], 1.01));
+        out.extend(at(vec![], 1.02));
+        let opens = out
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Tool {
+                        cmd: aemu_core::ToolCommand::OpenShell,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(opens, 1, "{out:?}");
+        let field = ctx
+            .read_response(crate::panels::shell::input_id("d"))
+            .expect("input drawn")
+            .rect
+            .center();
+        at(vec![egui::Event::PointerMoved(field)], 1.1);
+        at(vec![click(field, true)], 1.11);
+        at(vec![click(field, false)], 1.12);
+        let out = at(vec![egui::Event::Text("x".into())], 1.13);
+        assert!(texts(&out).is_empty(), "typed into the field: {out:?}");
+        assert_eq!(lock(&w.state).tools.shell.input, "x");
+        let out = at(vec![key(egui::Key::Enter)], 1.2);
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Tool { cmd: aemu_core::ToolCommand::ShellLine(l), .. } if l == "x"
+            )),
+            "Enter sends the line: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "Enter stays in the field: {out:?}"
+        );
+        // The field keeps the keyboard for the next line.
+        let out = at(vec![egui::Event::Text("y".into())], 1.3);
+        assert!(texts(&out).is_empty(), "{out:?}");
+        assert_eq!(lock(&w.state).tools.shell.input, "y");
+    }
+
+    #[test]
+    fn closing_the_panel_closes_the_shell() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        w.open_panel(PanelKind::Shell);
+        let size = vec2(884.0, 800.0);
+        pass_in(&ctx, &w, vec![], 1.0, size, None);
+        assert!(lock(&w.state).tools.shell.open);
+        lock(&w.state).tools.panel = None;
+        let (out, _) = pass_in(&ctx, &w, vec![], 1.1, size, None);
+        let closes = out
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Tool {
+                        cmd: aemu_core::ToolCommand::CloseShell,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(closes, 1, "{out:?}");
+        assert!(!lock(&w.state).tools.shell.open);
+    }
+
+    #[test]
     fn the_notice_over_the_screen_lets_touches_through() {
         let ctx = Context::default();
         let w = running_window(&ctx);

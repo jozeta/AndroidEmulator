@@ -2,7 +2,7 @@
 //! later tasks) files, processes, logcat and a shell. The UI sends
 //! `Command::Tool { id, cmd }` and gets `Event::Tool { id, update }` back;
 //! every failure is a `ToolUpdate::Failed` (`AppsFailed` for `ListApps`, `LogcatFailed` for
-//! `StartLogcat`, `ProcessesFailed` for `ListProcesses`, `FilesFailed` for `ListFiles`),
+//! `StartLogcat`, `ProcessesFailed` for `ListProcesses`, `ShellFailed` for `OpenShell`, `FilesFailed` for `ListFiles`),
 //! never an `Event::Error`, so the tool's window can show it where it
 //! happened.
 
@@ -142,6 +142,8 @@ pub enum ToolUpdate {
     LogcatFailed(UserError),
     /// `ListProcesses` failed: the Processes tab stops waiting for a list.
     ProcessesFailed(UserError),
+    /// `OpenShell` failed: no session runs, and no `ShellEnded` will follow.
+    ShellFailed(UserError),
     /// `ListFiles` of `path` failed: the Files tab stops waiting for it.
     FilesFailed {
         path: String,
@@ -295,6 +297,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     let lists_apps = matches!(cmd, ToolCommand::ListApps { .. });
     let starts_logcat = matches!(cmd, ToolCommand::StartLogcat);
     let lists_processes = matches!(cmd, ToolCommand::ListProcesses);
+    let opens_shell = matches!(cmd, ToolCommand::OpenShell);
     let listed_path = match &cmd {
         ToolCommand::ListFiles(path) => Some(path.clone()),
         _ => None,
@@ -305,6 +308,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
             Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
             Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
+            Err(e) if opens_shell => vec![ToolUpdate::ShellFailed(e)],
             Err(e) => vec![match listed_path {
                 Some(path) => ToolUpdate::FilesFailed { path, error: e },
                 None => ToolUpdate::Failed(e),
