@@ -41,6 +41,8 @@ About before the first release.
   processes (`aemu-adb` `stream.rs`), and the Shell tab runs `adb shell -t -t` under a local PTY
   (`aemu-adb` `pty.rs`, `portable-pty`; adb only forwards a window size from a real tty) into a
   `vt100` screen in the app (`panels/terminal.rs`); no `adb_client` crate.
+- SQLite via rusqlite bundled, only in aemu-sqlite, read-only on a pulled copy (authorizer, time
+  limit, row and cell caps; the app reaches it only through aemu-core re-exports).
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
 - Signing/notarization set up in M1; CA private keys in the OS keystore.
 - Milestones: M1 emulator manager · M2 developer tools · M3a traffic + certificates (= v1.0) ·
@@ -80,6 +82,7 @@ crates/aemu-avd       device profiles, AVD .ini files, snapshots, clone/delete
 crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), logs; feature `test-fakes`
 crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell PTY session (`pty.rs`), install, logcat/adb streams, packages, processes, files; `tests/live_adb.rs` (ignored live check)
 crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `tools/` (apps, logcat, processes, files, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it)
+crates/aemu-sqlite    read-only, capped SQLite access to a pulled database copy (`Database`, `DbWorker` thread, CSV export)
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
 crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer tabs, `pickers.rs` file dialogs)
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)

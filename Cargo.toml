@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-testkit", "crates/aemu-app"]
+members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-sqlite", "crates/aemu-testkit", "crates/aemu-app"]
 
 [workspace.package]
 version = "0.2.0"
@@ -21,6 +21,10 @@ protoc-bin-vendored = "3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 quick-xml = "0.42"
 regex = "1"
+# Bundled SQLite (public domain) built from source; `hooks` gives the
+# authorizer and progress handler, `limits` gives sqlite3_limit. No
+# `load_extension` feature: extensions can never be loaded.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks", "limits"] }
 sha1 = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 serde = { version = "1", features = ["derive"] }

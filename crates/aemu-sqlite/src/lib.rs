@@ -1,0 +1,1149 @@
+//! Read-only, capped access to a SQLite database pulled from the device.
+//!
+//! The file is untrusted: it is opened read-only (on the private copy the
+//! caller pulled, never on the device), its header is checked first, and every
+//! connection is hardened before the first statement runs: `query_only`,
+//! `trusted_schema=OFF`, defensive mode, no ATTACH, triggers off, limits on
+//! SQL length, expression depth, columns and value size, temp data in memory
+//! under a heap limit, and a progress handler that stops a call after
+//! [`QUERY_TIMEOUT`]. User SQL runs under an authorizer that allows only
+//! reading (`SELECT`, column reads, functions other than the unsafe ones,
+//! recursive CTEs), and the prepared statement must be read-only. Cells and
+//! names are made plain text and capped before they leave the crate.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+mod csv;
+mod worker;
+
+pub use csv::to_csv;
+pub use worker::{DbReply, DbRequest, DbResponse, DbWorker};
+
+use std::fmt::Write as _;
+use std::io::Read as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, ErrorCode, InterruptHandle, OpenFlags, Statement};
+
+/// Time one call may run before it is stopped.
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Rows a query returns at most.
+pub const MAX_QUERY_ROWS: usize = 10_000;
+/// Rows a table page returns at most.
+pub const MAX_PAGE_ROWS: u32 = 1_000;
+/// Tables and views listed at most.
+pub const MAX_TABLES: usize = 1_000;
+/// Bytes of user SQL accepted.
+pub const MAX_SQL_LEN: usize = 10_000;
+/// Bytes of a text cell kept.
+pub const MAX_TEXT: usize = 4_096;
+/// Bytes of a blob shown as hex.
+pub const BLOB_PREVIEW: usize = 64;
+/// Bytes of cell text a whole result holds at most; the rest is cut (and the
+/// result marked truncated), so a wide result can't exhaust memory.
+pub const MAX_RESULT_BYTES: usize = 32 << 20;
+
+/// Columns listed per table, and columns a statement may have.
+const MAX_COLUMNS: usize = 1_000;
+/// Expression nesting a statement may have.
+const MAX_EXPR_DEPTH: i32 = 100;
+/// Largest string or blob SQLite will hold (a stored value or one a function
+/// such as `zeroblob` builds).
+const MAX_VALUE_LEN: i32 = 64 << 20;
+/// SQLite's heap, process-wide (only this crate uses SQLite): sorts and temp
+/// tables live in memory and fail cleanly past this instead of exhausting it.
+const HEAP_LIMIT: i64 = 512 << 20;
+/// Characters of a table or column name kept.
+const MAX_NAME: usize = 256;
+/// Characters of an error message kept.
+const MAX_MESSAGE: usize = 200;
+/// Virtual machine steps between two checks of the time limit.
+const PROGRESS_STEPS: i32 = 1_000;
+const MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Functions refused even in plain `SELECT`s: loading code, the FTS3
+/// tokenizer pointer interface, and the file functions of the sqlite3 shell
+/// (not built in here, refused in case they ever are).
+const UNSAFE_FUNCTIONS: &[&str] = &[
+    "load_extension",
+    "fts3_tokenizer",
+    "readfile",
+    "writefile",
+    "edit",
+];
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum SqlError {
+    #[error("Can't open the database: {0}")]
+    Open(String),
+    #[error("Not allowed: {0}")]
+    Denied(String),
+    #[error("The query took too long and was stopped.")]
+    Timeout,
+    #[error("{0}")]
+    Syntax(String),
+    #[error("The SQL is longer than 10 000 characters.")]
+    TooLong,
+    #[error("{0}")]
+    Other(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableKind {
+    Table,
+    View,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub decl_type: String,
+}
+
+/// A table or view. Names are plain text (see [`Database::page`] for how they
+/// are matched back to the real names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableInfo {
+    pub name: String,
+    pub kind: TableKind,
+    pub columns: Vec<ColumnInfo>,
+}
+
+/// One value, made plain and capped: text at most [`MAX_TEXT`] bytes (cut
+/// text ends with `…`), a blob as its length and the hex of its first
+/// [`BLOB_PREVIEW`] bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cell {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob { len: usize, preview: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Cell>>,
+    /// More rows existed than were returned (row cap, page size or
+    /// [`MAX_RESULT_BYTES`]).
+    pub truncated: bool,
+}
+
+/// State the authorizer and the progress handler share with the connection.
+struct Guard {
+    /// User SQL is checked; off only while our own schema statements run.
+    restricted: AtomicBool,
+    base: Instant,
+    /// Nanoseconds after `base` when the running call must stop; 0 = none.
+    deadline: AtomicU64,
+    timed_out: AtomicBool,
+}
+
+impl Guard {
+    fn past_deadline(&self) -> bool {
+        let deadline = self.deadline.load(Ordering::Relaxed);
+        if deadline != 0 && nanos_since(self.base) >= deadline {
+            self.timed_out.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+}
+
+fn nanos_since(base: Instant) -> u64 {
+    u64::try_from(base.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The authorizer's decision for user SQL.
+fn authorize(ctx: &AuthContext<'_>) -> Authorization {
+    match ctx.action {
+        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
+            Authorization::Allow
+        }
+        AuthAction::Function { function_name }
+            if !UNSAFE_FUNCTIONS
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(function_name)) =>
+        {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }
+}
+
+/// Why a call failed inside [`Database::run`].
+enum Fail {
+    Sqlite(rusqlite::Error),
+    Own(SqlError),
+}
+
+impl From<rusqlite::Error> for Fail {
+    fn from(e: rusqlite::Error) -> Self {
+        Fail::Sqlite(e)
+    }
+}
+
+/// A SQLite database opened read-only. Not `Sync`: use it from one thread
+/// ([`DbWorker`] runs one on its own thread).
+pub struct Database {
+    conn: Connection,
+    guard: Arc<Guard>,
+    timeout: Duration,
+}
+
+impl Database {
+    /// Opens the database at `path` (absolute; the caller's private copy) with
+    /// the [`QUERY_TIMEOUT`] limit.
+    pub fn open(path: &Path) -> Result<Database, SqlError> {
+        Self::open_with_timeout(path, QUERY_TIMEOUT)
+    }
+
+    /// As [`Database::open`] with another time limit per call.
+    pub fn open_with_timeout(path: &Path, timeout: Duration) -> Result<Database, SqlError> {
+        check_file(path)?;
+        // No SQLITE_OPEN_NOFOLLOW: it refuses a link anywhere in the path
+        // (macOS's /var is one); `check_file` refuses a link as the file.
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let open_err = |e: rusqlite::Error| SqlError::Open(plain_message(&e.to_string()));
+        let mut conn = Connection::open_with_flags(path, flags).map_err(open_err)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+            .map_err(open_err)?;
+        for (config, on) in [
+            (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
+            (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false),
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false),
+            (DbConfig::SQLITE_DBCONFIG_WRITABLE_SCHEMA, false),
+            (DbConfig::SQLITE_DBCONFIG_DQS_DML, false),
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, false),
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, false),
+        ] {
+            conn.set_db_config(config, on).map_err(open_err)?;
+        }
+        let guard = Arc::new(Guard {
+            restricted: AtomicBool::new(true),
+            base: Instant::now(),
+            deadline: AtomicU64::new(0),
+            timed_out: AtomicBool::new(false),
+        });
+        let g = Arc::clone(&guard);
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if g.restricted.load(Ordering::SeqCst) {
+                authorize(&ctx)
+            } else {
+                Authorization::Allow
+            }
+        }))
+        .map_err(open_err)?;
+        let g = Arc::clone(&guard);
+        conn.progress_handler(PROGRESS_STEPS, Some(move || g.past_deadline()))
+            .map_err(open_err)?;
+        let db = Database {
+            conn,
+            guard,
+            timeout,
+        };
+        let opened = db.run(false, |conn| {
+            for pragma in [
+                "PRAGMA query_only=ON",
+                "PRAGMA trusted_schema=OFF",
+                "PRAGMA cell_size_check=ON",
+                "PRAGMA temp_store=MEMORY",
+                "PRAGMA mmap_size=0",
+            ] {
+                run_pragma(conn, pragma)?;
+            }
+            run_pragma(conn, &format!("PRAGMA hard_heap_limit={HEAP_LIMIT}"))?;
+            // Reads the header and the whole schema now, so a damaged file
+            // fails here and not at the first query.
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+            Ok(())
+        });
+        opened.map_err(|e| match e {
+            SqlError::Open(m) | SqlError::Other(m) | SqlError::Syntax(m) | SqlError::Denied(m) => {
+                SqlError::Open(m)
+            }
+            SqlError::Timeout => SqlError::Open("reading the schema took too long".into()),
+            SqlError::TooLong => SqlError::Open("the schema is too large".into()),
+        })?;
+        // Limits that also bind the schema's own SQL are set once it is
+        // loaded, so a legitimate large schema still opens; they bind every
+        // statement run from now on.
+        for (limit, value) in [
+            (Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_LEN as i32),
+            (Limit::SQLITE_LIMIT_EXPR_DEPTH, MAX_EXPR_DEPTH),
+            (Limit::SQLITE_LIMIT_COLUMN, MAX_COLUMNS as i32),
+            (Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_LEN),
+        ] {
+            db.conn.set_limit(limit, value).map_err(open_err)?;
+        }
+        Ok(db)
+    }
+
+    /// Tables and views (at most [`MAX_TABLES`], by name) with their columns.
+    /// A view whose columns can't be worked out (it calls a refused
+    /// function, say) is listed without columns.
+    pub fn tables(&self) -> Result<Vec<TableInfo>, SqlError> {
+        // One time limit for the whole listing, not one per table.
+        self.run(false, |conn| {
+            let raw = raw_tables(conn)?;
+            let mut out = Vec::with_capacity(raw.len());
+            for (name, kind) in raw {
+                let columns = match raw_columns(conn, &name) {
+                    Ok(cols) => cols
+                        .into_iter()
+                        .map(|(name, decl_type)| ColumnInfo {
+                            name: plain_name(&name),
+                            decl_type: plain_name(&decl_type),
+                        })
+                        .collect(),
+                    Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => {
+                        return Err(e.into());
+                    }
+                    Err(_) => Vec::new(),
+                };
+                out.push(TableInfo {
+                    name: plain_name(&name),
+                    kind,
+                    columns,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// A page of `table`, optionally sorted by a column (`true` = descending).
+    /// `table` and the column are names as [`Database::tables`] lists them;
+    /// anything else is refused. At most [`MAX_PAGE_ROWS`] rows; `truncated`
+    /// says more rows follow.
+    pub fn page(
+        &self,
+        table: &str,
+        order: Option<(&str, bool)>,
+        offset: u64,
+        limit: u32,
+    ) -> Result<QueryResult, SqlError> {
+        let (raw, order_by) = self.run(false, |conn| {
+            let raw = find_table(conn, table)?;
+            let order_by = match order {
+                None => String::new(),
+                Some((column, desc)) => {
+                    let raw_col = raw_columns(conn, &raw)?
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .find(|name| plain_name(name) == column)
+                        .ok_or_else(|| {
+                            Fail::Own(SqlError::Other("No such column in this table.".into()))
+                        })?;
+                    let dir = if desc { "DESC" } else { "ASC" };
+                    format!(" ORDER BY {} {dir}", quote_ident(&raw_col))
+                }
+            };
+            Ok((raw, order_by))
+        })?;
+        let limit = limit.min(MAX_PAGE_ROWS) as usize;
+        let sql = format!(
+            "SELECT * FROM main.{}{order_by} LIMIT ?1 OFFSET ?2",
+            quote_ident(&raw)
+        );
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        self.run(true, |conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            // One row more than asked tells whether more follow.
+            let fetch = i64::try_from(limit + 1).unwrap_or(i64::MAX);
+            collect(&mut stmt, (fetch, offset), limit)
+        })
+    }
+
+    /// The number of rows of `table` (a name as [`Database::tables`] lists it).
+    pub fn count(&self, table: &str) -> Result<u64, SqlError> {
+        let raw = self.run(false, |conn| find_table(conn, table))?;
+        let sql = format!("SELECT count(*) FROM main.{}", quote_ident(&raw));
+        self.run(true, |conn| {
+            let n: i64 = conn.query_row(&sql, [], |row| row.get(0))?;
+            Ok(u64::try_from(n).unwrap_or(0))
+        })
+    }
+
+    /// Runs one read-only statement of user SQL: at most [`MAX_SQL_LEN`]
+    /// bytes, under the authorizer, the time limit and [`MAX_QUERY_ROWS`].
+    pub fn query(&self, sql: &str) -> Result<QueryResult, SqlError> {
+        if sql.len() > MAX_SQL_LEN {
+            return Err(SqlError::TooLong);
+        }
+        if sql.trim().is_empty() {
+            return Err(SqlError::Syntax("There is no SQL to run.".into()));
+        }
+        self.run(true, |conn| {
+            let mut stmt = conn.prepare(sql)?;
+            // The authorizer doesn't see every statement (VACUUM, a REINDEX
+            // with nothing to do): only a read-only statement that returns
+            // columns, that is a query, runs.
+            if !stmt.readonly() || stmt.column_count() == 0 {
+                return Err(Fail::Own(SqlError::Denied(
+                    "the database is opened read-only; only queries that read can run.".into(),
+                )));
+            }
+            collect(&mut stmt, [], MAX_QUERY_ROWS)
+        })
+    }
+
+    /// Stops the running statement from another thread.
+    pub(crate) fn interrupt_handle(&self) -> InterruptHandle {
+        self.conn.get_interrupt_handle()
+    }
+
+    /// Runs `f` with the time limit, and with the authorizer checking user
+    /// SQL when `restricted` (our own schema statements run unrestricted).
+    fn run<T>(
+        &self,
+        restricted: bool,
+        f: impl FnOnce(&Connection) -> Result<T, Fail>,
+    ) -> Result<T, SqlError> {
+        let limit = u64::try_from(self.timeout.as_nanos()).unwrap_or(u64::MAX);
+        let deadline = nanos_since(self.guard.base).saturating_add(limit).max(1);
+        self.guard.timed_out.store(false, Ordering::Relaxed);
+        self.guard.restricted.store(restricted, Ordering::SeqCst);
+        self.guard.deadline.store(deadline, Ordering::Relaxed);
+        let result = f(&self.conn);
+        self.guard.deadline.store(0, Ordering::Relaxed);
+        self.guard.restricted.store(true, Ordering::SeqCst);
+        result.map_err(|e| match e {
+            Fail::Own(e) => e,
+            Fail::Sqlite(e) => self.map_error(e),
+        })
+    }
+
+    fn map_error(&self, e: rusqlite::Error) -> SqlError {
+        let (code, message) = match &e {
+            rusqlite::Error::SqliteFailure(err, msg) => (
+                Some(err.code),
+                msg.clone().unwrap_or_else(|| err.to_string()),
+            ),
+            rusqlite::Error::SqlInputError { error, msg, .. } => (Some(error.code), msg.clone()),
+            rusqlite::Error::MultipleStatement => {
+                return SqlError::Syntax("Run one statement at a time.".into());
+            }
+            other => (None, other.to_string()),
+        };
+        let message = plain_message(&message);
+        match code {
+            Some(ErrorCode::OperationInterrupted) => {
+                if self.guard.timed_out.load(Ordering::Relaxed) {
+                    SqlError::Timeout
+                } else {
+                    SqlError::Other("The query was cancelled.".into())
+                }
+            }
+            Some(ErrorCode::AuthorizationForStatementDenied | ErrorCode::ReadOnly) => {
+                SqlError::Denied(message)
+            }
+            Some(ErrorCode::TooBig) if message.contains("statement too long") => SqlError::TooLong,
+            Some(ErrorCode::Unknown)
+                if message.starts_with("unsafe use of") || message.contains("not authorized") =>
+            {
+                SqlError::Denied(message)
+            }
+            Some(ErrorCode::Unknown) => SqlError::Syntax(message),
+            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => SqlError::Other(
+                plain_message(&format!("The database is damaged: {message}")),
+            ),
+            _ => SqlError::Other(message),
+        }
+    }
+}
+
+/// Real names and kinds of the tables and views, by name (our own statement:
+/// run it unrestricted).
+fn raw_tables(conn: &Connection) -> rusqlite::Result<Vec<(String, TableKind)>> {
+    let mut stmt = conn.prepare(
+        "SELECT name, type FROM main.sqlite_master
+         WHERE type IN ('table', 'view') AND typeof(name) = 'text'
+         ORDER BY name LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([MAX_TABLES as i64], |row| {
+        let kind: String = row.get(1)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            if kind == "view" {
+                TableKind::View
+            } else {
+                TableKind::Table
+            },
+        ))
+    })?;
+    rows.collect()
+}
+
+/// Real column names and declared types of a table or view (our own
+/// statement: run it unrestricted). Works them out without running a view.
+fn raw_columns(conn: &Connection, raw_table: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare("SELECT name, type FROM pragma_table_info(?1, 'main') LIMIT ?2")?;
+    let rows = stmt.query_map((raw_table, MAX_COLUMNS as i64), |row| {
+        Ok((text_of(row.get_ref(0)?), text_of(row.get_ref(1)?)))
+    })?;
+    rows.collect()
+}
+
+/// The real name of the table or view listed as `shown`; the first one wins
+/// when two names read the same once made plain.
+fn find_table(conn: &Connection, shown: &str) -> Result<String, Fail> {
+    raw_tables(conn)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .find(|name| plain_name(name) == shown)
+        .ok_or_else(|| Fail::Own(SqlError::Other("No such table or view.".into())))
+}
+
+/// Checks that `path` is an absolute path to a regular file that starts with
+/// the SQLite header. Absolute paths also keep SQLite (built with URI
+/// support) from reading a name as a `file:` URI.
+fn check_file(path: &Path) -> Result<(), SqlError> {
+    if !path.is_absolute() {
+        return Err(SqlError::Open("the path is not absolute.".into()));
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| SqlError::Open("the file can't be read.".into()))?;
+    if !meta.file_type().is_file() {
+        return Err(SqlError::Open("not a regular file.".into()));
+    }
+    if meta.len() == 0 {
+        return Err(SqlError::Open("the file is empty.".into()));
+    }
+    let mut header = [0u8; 100];
+    let read = std::fs::File::open(path)
+        .and_then(|f| f.take(100).read(&mut header))
+        .map_err(|_| SqlError::Open("the file can't be read.".into()))?;
+    if read < MAGIC.len() || &header[..MAGIC.len()] != MAGIC {
+        return Err(SqlError::Open(
+            "this is not a SQLite database (the file header doesn't match).".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Runs a pragma, ignoring any row it returns.
+fn run_pragma(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
+/// Reads at most `max_rows` rows (and [`MAX_RESULT_BYTES`] of cell text).
+fn collect<P: rusqlite::Params>(
+    stmt: &mut Statement<'_>,
+    params: P,
+    max_rows: usize,
+) -> Result<QueryResult, Fail> {
+    let columns: Vec<String> = stmt.column_names().map(plain_name).collect();
+    let width = columns.len();
+    let mut out = QueryResult {
+        columns,
+        ..QueryResult::default()
+    };
+    let mut bytes = 0usize;
+    let mut rows = stmt.query(params)?;
+    while let Some(row) = rows.next()? {
+        if out.rows.len() >= max_rows || bytes > MAX_RESULT_BYTES {
+            out.truncated = true;
+            break;
+        }
+        let mut cells = Vec::with_capacity(width);
+        for i in 0..width {
+            let cell = cell_of(row.get_ref(i)?);
+            bytes += match &cell {
+                Cell::Text(t) => t.len(),
+                Cell::Blob { preview, .. } => preview.len(),
+                _ => 8,
+            };
+            cells.push(cell);
+        }
+        out.rows.push(cells);
+    }
+    Ok(out)
+}
+
+fn cell_of(value: ValueRef<'_>) -> Cell {
+    match value {
+        ValueRef::Null => Cell::Null,
+        ValueRef::Integer(i) => Cell::Int(i),
+        ValueRef::Real(f) => Cell::Real(f),
+        ValueRef::Text(bytes) => Cell::Text(plain_bytes(bytes, MAX_TEXT, true)),
+        ValueRef::Blob(bytes) => {
+            let mut preview = String::with_capacity(BLOB_PREVIEW * 2);
+            for b in bytes.iter().take(BLOB_PREVIEW) {
+                let _ = write!(preview, "{b:02x}");
+            }
+            Cell::Blob {
+                len: bytes.len(),
+                preview,
+            }
+        }
+    }
+}
+
+/// A value as plain text whatever its type (for schema rows).
+fn text_of(value: ValueRef<'_>) -> String {
+    match value {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_TEXT)]).into_owned()
+        }
+        ValueRef::Integer(i) => i.to_string(),
+        ValueRef::Real(f) => f.to_string(),
+        ValueRef::Null => String::new(),
+    }
+}
+
+/// `name` as a double-quoted SQL identifier.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Characters that show nothing but change how text reads (the same set as
+/// aemu-adb's device-text rule): direction marks and overrides, zero-width
+/// characters, the byte order mark, soft hyphens, tag characters, invisible
+/// operators and the Unicode line and paragraph separators.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
+/// Untrusted text made plain: invisible format characters dropped, control
+/// characters shown as their control picture (tab, line feed and carriage
+/// return kept when `keep_breaks`), cut to at most `max` bytes with `…`.
+fn plain(text: &str, max: usize, keep_breaks: bool) -> String {
+    let mut out = String::with_capacity(text.len().min(max));
+    let mut cut = false;
+    for c in text.chars().filter(|c| !is_invisible_format(*c)) {
+        let c = match c {
+            '\t' | '\n' | '\r' if keep_breaks => c,
+            '\u{7f}' => '\u{2421}',
+            c if (c as u32) < 0x20 => char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}'),
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        };
+        if out.len() + c.len_utf8() > max {
+            cut = true;
+            break;
+        }
+        out.push(c);
+    }
+    if cut {
+        out.push('…');
+    }
+    out
+}
+
+/// Bytes of text (maybe not UTF-8) made plain; only the first `max` bytes are
+/// decoded, so a huge value costs no more than a small one.
+fn plain_bytes(bytes: &[u8], max: usize, keep_breaks: bool) -> String {
+    let mut end = bytes.len().min(max);
+    // Back off to a character boundary when the cut splits one.
+    if end < bytes.len() {
+        while end > 0 && bytes[end] & 0xc0 == 0x80 {
+            end -= 1;
+        }
+    }
+    let text = plain(&String::from_utf8_lossy(&bytes[..end]), max, keep_breaks);
+    if end < bytes.len() && !text.ends_with('…') {
+        text + "…"
+    } else {
+        text
+    }
+}
+
+fn plain_name(name: &str) -> String {
+    plain(name, MAX_NAME, false)
+}
+
+/// An error message as one plain line of at most [`MAX_MESSAGE`] characters.
+fn plain_message(message: &str) -> String {
+    let line = plain(message, message.len(), false);
+    if line.chars().count() <= MAX_MESSAGE {
+        return line;
+    }
+    let mut cut: String = line.chars().take(MAX_MESSAGE - 1).collect();
+    cut.push('…');
+    cut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    /// A database built with a separate, writable connection.
+    fn fixture(dir: &Path, sql: &str) -> PathBuf {
+        let path = dir.join("app.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(sql).unwrap();
+        drop(conn);
+        path
+    }
+
+    fn sample(dir: &Path) -> PathBuf {
+        fixture(
+            dir,
+            "CREATE TABLE t(a INTEGER, b TEXT);
+             INSERT INTO t VALUES (3,'c'),(1,'a'),(4,'d'),(2,'b');
+             CREATE VIEW v AS SELECT b FROM t WHERE a > 1;",
+        )
+    }
+
+    fn column(result: &QueryResult, col: usize) -> Vec<Cell> {
+        result.rows.iter().map(|r| r[col].clone()).collect()
+    }
+
+    const RUNAWAY: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 1000000000000) SELECT count(*) FROM c";
+
+    #[test]
+    fn limits_match_the_plan() {
+        assert_eq!(QUERY_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(MAX_QUERY_ROWS, 10_000);
+        assert_eq!(MAX_PAGE_ROWS, 1_000);
+        assert_eq!(MAX_TABLES, 1_000);
+        assert_eq!(MAX_SQL_LEN, 10_000);
+        assert_eq!(MAX_TEXT, 4_096);
+        assert_eq!(BLOB_PREVIEW, 64);
+    }
+
+    #[test]
+    fn tables_lists_tables_views_and_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        let col = |name: &str, decl_type: &str| ColumnInfo {
+            name: name.into(),
+            decl_type: decl_type.into(),
+        };
+        assert_eq!(
+            db.tables().unwrap(),
+            vec![
+                TableInfo {
+                    name: "t".into(),
+                    kind: TableKind::Table,
+                    columns: vec![col("a", "INTEGER"), col("b", "TEXT")],
+                },
+                TableInfo {
+                    name: "v".into(),
+                    kind: TableKind::View,
+                    columns: vec![col("b", "TEXT")],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn page_sorts_and_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        let page = db.page("t", Some(("a", true)), 1, 2).unwrap();
+        assert_eq!(page.columns, vec!["a", "b"]);
+        assert_eq!(column(&page, 0), vec![Cell::Int(3), Cell::Int(2)]);
+        assert!(page.truncated, "a row follows the page");
+        let last = db.page("t", Some(("a", false)), 2, 2).unwrap();
+        assert_eq!(
+            column(&last, 1),
+            vec![Cell::Text("c".into()), Cell::Text("d".into())]
+        );
+        assert!(!last.truncated);
+        assert_eq!(db.page("v", None, 0, 10).unwrap().rows.len(), 3);
+
+        let hostile = r#"a"; drop table t; --"#;
+        assert!(db.page("t", Some((hostile, false)), 0, 10).is_err());
+        assert!(db.page(hostile, None, 0, 10).is_err());
+        assert!(db.page("nope", None, 0, 10).is_err());
+        assert!(db.count(hostile).is_err());
+        assert_eq!(db.count("t").unwrap(), 4);
+    }
+
+    #[test]
+    fn page_limit_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE n(x);
+             WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 1500)
+             INSERT INTO n SELECT i FROM c;",
+        );
+        let db = Database::open(&path).unwrap();
+        let page = db.page("n", None, 0, 5_000).unwrap();
+        assert_eq!(page.rows.len(), MAX_PAGE_ROWS as usize);
+        assert!(page.truncated);
+    }
+
+    #[test]
+    fn query_runs_select() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        let r = db
+            .query("SELECT a, b, a * 1.5 AS r, NULL AS n FROM t WHERE a < 3 ORDER BY a")
+            .unwrap();
+        assert_eq!(r.columns, vec!["a", "b", "r", "n"]);
+        assert_eq!(
+            r.rows,
+            vec![
+                vec![
+                    Cell::Int(1),
+                    Cell::Text("a".into()),
+                    Cell::Real(1.5),
+                    Cell::Null
+                ],
+                vec![
+                    Cell::Int(2),
+                    Cell::Text("b".into()),
+                    Cell::Real(3.0),
+                    Cell::Null
+                ],
+            ]
+        );
+        assert!(!r.truncated);
+        // Recursive CTEs, functions and the schema table are allowed.
+        let r = db
+            .query(
+                "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<3)
+                 SELECT sum(i), upper('x') FROM c",
+            )
+            .unwrap();
+        assert_eq!(r.rows, vec![vec![Cell::Int(6), Cell::Text("X".into())]]);
+        assert!(db.query("SELECT name FROM sqlite_master").is_ok());
+    }
+
+    #[test]
+    fn syntax_errors_and_several_statements_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        assert!(matches!(db.query("SELEC 1"), Err(SqlError::Syntax(_))));
+        assert!(matches!(
+            db.query("SELECT * FROM nope"),
+            Err(SqlError::Syntax(_))
+        ));
+        assert!(db.query("SELECT 1; DROP TABLE t").is_err());
+        assert!(db.query("SELECT 1; SELECT 2").is_err());
+        assert!(db.query("").is_err());
+        assert_eq!(db.count("t").unwrap(), 4);
+    }
+
+    #[test]
+    fn sql_longer_than_the_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        let long = format!("SELECT '{}'", "x".repeat(MAX_SQL_LEN));
+        assert_eq!(db.query(&long), Err(SqlError::TooLong));
+        let deep = format!("SELECT {}1{}", "1+(".repeat(150), ")".repeat(150));
+        assert!(
+            db.query(&format!("SELECT {}1{}", "1+(".repeat(50), ")".repeat(50)))
+                .is_ok()
+        );
+        assert!(db.query(&deep).is_err(), "expression depth is limited");
+    }
+
+    #[test]
+    fn attach_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        let target = dir.path().join("x.db");
+        let sql = format!("ATTACH '{}' AS y", target.display());
+        let r = db.query(&sql);
+        assert!(matches!(r, Err(SqlError::Denied(_))), "{r:?}");
+        assert!(matches!(
+            db.query("ATTACH 'x.db' AS y"),
+            Err(SqlError::Denied(_))
+        ));
+        assert!(matches!(db.query("DETACH main"), Err(SqlError::Denied(_))));
+        assert!(!target.exists());
+        assert!(!Path::new("x.db").exists());
+    }
+
+    #[test]
+    fn pragma_and_writes_are_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        let out = dir.path().join("out.db");
+        for sql in [
+            "PRAGMA journal_mode=DELETE".to_string(),
+            "PRAGMA query_only=OFF".to_string(),
+            "PRAGMA table_info(t)".to_string(),
+            "INSERT INTO t VALUES (9,'z')".to_string(),
+            "UPDATE t SET a = 0".to_string(),
+            "DELETE FROM t".to_string(),
+            "CREATE TABLE z(a)".to_string(),
+            "CREATE TEMP TABLE z(a)".to_string(),
+            "CREATE VIRTUAL TABLE f USING fts5(a)".to_string(),
+            "DROP TABLE t".to_string(),
+            "VACUUM".to_string(),
+            format!("VACUUM INTO '{}'", out.display()),
+            "BEGIN".to_string(),
+            "ANALYZE".to_string(),
+            "REINDEX".to_string(),
+        ] {
+            let r = db.query(&sql);
+            assert!(matches!(r, Err(SqlError::Denied(_))), "{sql}: {r:?}");
+        }
+        assert!(!out.exists());
+        assert_eq!(db.count("t").unwrap(), 4);
+    }
+
+    #[test]
+    fn load_extension_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        for sql in [
+            "SELECT load_extension('/nonexistent/libx')",
+            "SELECT load_extension('/nonexistent/libx', 'init')",
+            "SELECT fts3_tokenizer('simple')",
+        ] {
+            let r = db.query(sql);
+            assert!(matches!(r, Err(SqlError::Denied(_))), "{sql}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn runaway_query_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample(dir.path());
+        let db = Database::open_with_timeout(&path, Duration::from_millis(300)).unwrap();
+        let start = Instant::now();
+        assert_eq!(db.query(RUNAWAY), Err(SqlError::Timeout));
+        assert!(start.elapsed() < Duration::from_secs(7));
+        // The connection is still usable afterwards.
+        assert_eq!(db.count("t").unwrap(), 4);
+    }
+
+    #[test]
+    fn an_expensive_view_times_out_when_paged_or_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            &format!("CREATE TABLE t(a); CREATE VIEW slow AS {RUNAWAY};"),
+        );
+        let db = Database::open_with_timeout(&path, Duration::from_millis(300)).unwrap();
+        assert_eq!(db.page("slow", None, 0, 10), Err(SqlError::Timeout));
+        assert_eq!(db.count("slow"), Err(SqlError::Timeout));
+        assert!(db.tables().is_ok(), "listing doesn't run the view");
+    }
+
+    #[test]
+    fn huge_values_are_refused_not_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        let r = db.query("SELECT zeroblob(1000000000)");
+        assert!(matches!(r, Err(SqlError::Other(_))), "{r:?}");
+        let r = db.query("SELECT length(printf('%.*c', 1000000000, 'x'))");
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    #[test]
+    fn a_forged_schema_entry_does_not_stop_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(a); INSERT INTO t VALUES (1);
+             PRAGMA writable_schema=ON;
+             INSERT INTO sqlite_master VALUES
+               ('table', 'vt', 'vt', 0, 'CREATE VIRTUAL TABLE vt USING nosuchmodule(a)');
+             PRAGMA writable_schema=OFF;",
+        );
+        let db = Database::open(&path).unwrap();
+        let tables = db.tables().unwrap();
+        let vt = tables.iter().find(|t| t.name == "vt").unwrap();
+        assert!(vt.columns.is_empty());
+        assert!(db.page("vt", None, 0, 10).is_err());
+        assert_eq!(db.count("t").unwrap(), 1);
+    }
+
+    #[test]
+    fn rows_are_capped_and_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE n(x);
+             WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 20000)
+             INSERT INTO n SELECT i FROM c;",
+        );
+        let db = Database::open(&path).unwrap();
+        let r = db.query("SELECT x FROM n").unwrap();
+        assert_eq!(r.rows.len(), MAX_QUERY_ROWS);
+        assert!(r.truncated);
+        let r = db.query("SELECT x FROM n LIMIT 10000").unwrap();
+        assert_eq!(r.rows.len(), MAX_QUERY_ROWS);
+        assert!(!r.truncated);
+    }
+
+    #[test]
+    fn text_and_blob_cells_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE c(t, b);
+             INSERT INTO c VALUES (replace(hex(zeroblob(5000)), '0', 'é'), zeroblob(1000));
+             INSERT INTO c VALUES ('a' || char(27) || '[31m' || char(8238) || 'b' || char(10) || 'c' || char(9) || 'd', x'00ff10');
+             INSERT INTO c VALUES (CAST(x'61ff62' AS TEXT), NULL);",
+        );
+        let db = Database::open(&path).unwrap();
+        let r = db.query("SELECT t, b FROM c").unwrap();
+        let Cell::Text(long) = &r.rows[0][0] else {
+            panic!("{:?}", r.rows[0][0])
+        };
+        assert!(long.ends_with('…'));
+        assert!(long.len() <= MAX_TEXT + '…'.len_utf8(), "{}", long.len());
+        assert!(long.trim_end_matches('…').chars().all(|c| c == 'é'));
+        assert_eq!(
+            r.rows[0][1],
+            Cell::Blob {
+                len: 1000,
+                preview: "00".repeat(BLOB_PREVIEW)
+            }
+        );
+        // Escape becomes a control picture, the direction override goes,
+        // line breaks and tabs stay (they are data, quoted in CSV).
+        assert_eq!(r.rows[1][0], Cell::Text("a\u{241b}[31mb\nc\td".into()));
+        assert_eq!(
+            r.rows[1][1],
+            Cell::Blob {
+                len: 3,
+                preview: "00ff10".into()
+            }
+        );
+        assert_eq!(r.rows[2][0], Cell::Text("a\u{fffd}b".into()));
+        // Column names are made plain as well.
+        let r = db.query("SELECT 1 AS \"x\u{202e}y\u{1b}\"").unwrap();
+        assert_eq!(r.columns, vec!["xy\u{241b}"]);
+    }
+
+    #[test]
+    fn corrupt_header_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let random = dir.path().join("random.db");
+        std::fs::write(&random, &bytes).unwrap();
+        assert!(matches!(Database::open(&random), Err(SqlError::Open(_))));
+
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(Database::open(&empty), Err(SqlError::Open(_))));
+
+        // A real header over garbage pages: an error, never a panic.
+        let mut damaged = b"SQLite format 3\0".to_vec();
+        damaged.extend_from_slice(&bytes);
+        let damaged_path = dir.path().join("damaged.db");
+        std::fs::write(&damaged_path, &damaged).unwrap();
+        if let Ok(db) = Database::open(&damaged_path) {
+            let _ = db.tables();
+            let _ = db.query("SELECT * FROM sqlite_master");
+        }
+
+        let missing = dir.path().join("missing.db");
+        assert!(matches!(Database::open(&missing), Err(SqlError::Open(_))));
+        assert!(!missing.exists(), "opening never creates a file");
+        assert!(matches!(
+            Database::open(Path::new("relative.db")),
+            Err(SqlError::Open(_))
+        ));
+    }
+
+    #[test]
+    fn hostile_view_cannot_call_unsafe_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(a);
+             INSERT INTO t VALUES (1);
+             CREATE VIEW evil AS SELECT load_extension('/nonexistent/libx') AS a FROM t;
+             CREATE VIEW tok AS SELECT fts3_tokenizer('simple') AS a FROM t;
+             CREATE VIEW rf AS SELECT readfile('/etc/passwd') AS a FROM t;
+             CREATE VIEW ok AS SELECT a FROM t;",
+        );
+        let db = Database::open(&path).unwrap();
+        let names: Vec<String> = db.tables().unwrap().into_iter().map(|t| t.name).collect();
+        assert!(names.contains(&"evil".to_string()), "{names:?}");
+        for view in ["evil", "tok"] {
+            let q = db.query(&format!("SELECT * FROM {view}"));
+            assert!(matches!(q, Err(SqlError::Denied(_))), "{view}: {q:?}");
+            let p = db.page(view, None, 0, 10);
+            assert!(matches!(p, Err(SqlError::Denied(_))), "{view} page: {p:?}");
+        }
+        // Not built into this SQLite: unknown, so an error either way.
+        assert!(db.query("SELECT * FROM rf").is_err());
+        assert!(db.page("rf", None, 0, 10).is_err());
+        assert_eq!(
+            db.query("SELECT * FROM ok").unwrap().rows,
+            vec![vec![Cell::Int(1)]]
+        );
+    }
+
+    #[test]
+    fn wal_rows_are_visible() {
+        let src = tempfile::tempdir().unwrap();
+        let path = src.path().join("w.db");
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t(a); INSERT INTO t VALUES (1),(2),(3);",
+            )
+            .unwrap();
+        let wal = src.path().join("w.db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+        // Copied together while the writer is still open (no checkpoint).
+        let copy = tempfile::tempdir().unwrap();
+        std::fs::copy(&path, copy.path().join("w.db")).unwrap();
+        std::fs::copy(&wal, copy.path().join("w.db-wal")).unwrap();
+        drop(writer);
+        let db = Database::open(&copy.path().join("w.db")).unwrap();
+        assert_eq!(db.count("t").unwrap(), 3);
+    }
+
+    #[test]
+    fn open_does_not_modify_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample(dir.path());
+        let before = std::fs::read(&path).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let db = Database::open(&path).unwrap();
+            db.tables().unwrap();
+            db.page("t", Some(("a", false)), 0, 10).unwrap();
+            db.query("SELECT * FROM v").unwrap();
+            let _ = db.query("INSERT INTO t VALUES (5,'e')");
+            let _ = db.query("VACUUM");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        assert!(!dir.path().join("app.db-journal").exists());
+    }
+
+    #[test]
+    fn error_messages_are_plain_and_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        let name = format!("{}\u{1b}[2J", "q".repeat(400));
+        let err = db.query(&format!("SELECT * FROM \"{name}\"")).unwrap_err();
+        let SqlError::Syntax(text) = err else {
+            panic!("{err:?}")
+        };
+        assert!(text.chars().count() <= 200, "{}", text.chars().count());
+        assert!(!text.contains('\u{1b}'));
+    }
+}
