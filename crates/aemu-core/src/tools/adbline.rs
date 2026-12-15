@@ -111,7 +111,7 @@ pub(crate) enum Part {
     /// Passed as it is.
     Lit(OsString),
     /// A new folder in the exports folder, named `name` (made unique when the
-    /// command is run): a pull or bugreport writes into it.
+    /// command is run): a bugreport writes into it.
     OutDir(String),
 }
 
@@ -253,23 +253,6 @@ pub(crate) fn plan(args: &[String], exports: &Path) -> Result<Plan, String> {
             }
             parts.push(Part::Lit(pos[pos.len() - 1].clone().into()));
         }
-        "pull" => {
-            let (opts, pos) = split_options(rest, &["-z"]);
-            if pos.is_empty() {
-                return Err("Use: pull <path on the device>".into());
-            }
-            parts.extend(lits(&opts));
-            // With a destination typed, only its last name is kept: the files
-            // always land in a new folder of the exports folder.
-            let (remotes, name) = if pos.len() >= 2 {
-                let dest = &pos[pos.len() - 1];
-                (&pos[..pos.len() - 1], dest_name(dest, exports)?)
-            } else {
-                (&pos[..], None)
-            };
-            parts.extend(lits(remotes));
-            parts.push(Part::OutDir(name.unwrap_or_else(|| "adb-pull".into())));
-        }
         "bugreport" => {
             if rest.iter().any(|a| a.starts_with('-')) || rest.len() > 1 {
                 return Err(
@@ -345,7 +328,14 @@ fn refused_command(cmd: &str) -> Option<String> {
             "{cmd} would wait for a device that may never come, so it isn't allowed here."
         ));
     }
-    let files = ["backup", "restore", "sideload", "sync", "keygen"];
+    // `adb pull` and `adb sync` create the names the device sends, so file
+    // copies from the device go through the Files tab, which checks every name.
+    if matches!(cmd, "pull" | "sync") {
+        return Some(
+            "Use the Files tab to copy files from the device (it checks every name).".into(),
+        );
+    }
+    let files = ["backup", "restore", "sideload", "keygen"];
     if files.contains(&cmd) {
         return Some(format!(
             "{cmd} reads or writes files outside the exports folder, so it isn't allowed here."
@@ -395,7 +385,7 @@ fn local_file(arg: &str, exports: &Path) -> Result<PathBuf, String> {
     Ok(exports.join(p))
 }
 
-/// The folder name for a typed destination of a pull or bugreport: its last
+/// The folder name for a typed destination of a bugreport: its last
 /// name, made safe; `None` for `.` (no name). A destination outside the
 /// exports folder is refused.
 fn dest_name(arg: &str, exports: &Path) -> Result<Option<String>, String> {
@@ -632,7 +622,6 @@ mod tests {
             "backup -f x.ab -all",
             "restore x.ab",
             "sideload x.zip",
-            "sync",
             "keygen k",
             "emu kill",
         ] {
@@ -710,46 +699,55 @@ mod tests {
     }
 
     #[test]
-    fn pull_and_bugreport_always_write_into_a_new_exports_folder() {
-        let p = plan_of("pull /sdcard/x.txt").unwrap();
-        assert_eq!(lits(&p), ["pull", "/sdcard/x.txt", "<out:adb-pull>"]);
-        // A typed destination only gives the folder its name.
-        let p = plan_of("pull /sdcard/x.txt mine").unwrap();
-        assert_eq!(lits(&p), ["pull", "/sdcard/x.txt", "<out:mine>"]);
-        let p = plan_of("pull -a /sdcard/a /sdcard/b ./out").unwrap();
-        assert_eq!(
-            lits(&p),
-            ["pull", "-a", "/sdcard/a", "/sdcard/b", "<out:out>"]
-        );
-        let p = plan_of("pull /sdcard/x /exports/inside").unwrap();
-        assert_eq!(lits(&p), ["pull", "/sdcard/x", "<out:inside>"]);
-        let p = plan_of("pull /sdcard/x .").unwrap();
-        assert_eq!(lits(&p), ["pull", "/sdcard/x", "<out:adb-pull>"]);
-        let p = plan_of("pull /sdcard/x \"..hidden:name\"").unwrap();
-        assert_eq!(lits(&p), ["pull", "/sdcard/x", "<out:hidden_name>"]);
-        for outside in ["/tmp/x", "../x", "a/../../x", "/exports/../etc"] {
-            let why = refused(&format!("pull /sdcard/x {outside}"));
-            assert!(why.contains("exports folder"), "{outside}: {why}");
+    fn pull_and_sync_are_refused_in_favour_of_the_files_tab() {
+        for line in [
+            "pull /sdcard/x.txt",
+            "pull -a /sdcard/a /sdcard/b ./out",
+            "adb pull /sdcard/x",
+            "pull",
+            "sync",
+            "sync system",
+        ] {
+            let why = refused(line);
+            assert!(
+                why.contains("Use the Files tab to copy files from the device"),
+                "{line}: {why}"
+            );
+            assert!(why.contains("checks every name"), "{line}: {why}");
         }
+    }
+
+    #[test]
+    fn bugreport_always_writes_into_a_new_exports_folder() {
         let p = plan_of("bugreport").unwrap();
         assert_eq!(lits(&p), ["bugreport", "<out:bugreport>"]);
         let p = plan_of("bugreport report1").unwrap();
         assert_eq!(lits(&p), ["bugreport", "<out:report1>"]);
+        let p = plan_of("bugreport .").unwrap();
+        assert_eq!(lits(&p), ["bugreport", "<out:bugreport>"]);
+        let p = plan_of("bugreport \"..hidden:name\"").unwrap();
+        assert_eq!(lits(&p), ["bugreport", "<out:hidden_name>"]);
+        for outside in ["/tmp/x", "../x", "a/../../x", "/exports/../etc"] {
+            let why = refused(&format!("bugreport {outside}"));
+            assert!(why.contains("exports folder"), "{outside}: {why}");
+        }
         assert!(refused("bugreport /etc/x").contains("exports folder"));
         assert!(refused("bugreport -x").contains("Use: bugreport"));
-        assert!(refused("pull").contains("Use: pull"));
     }
 
     #[test]
     fn output_folders_are_new_private_and_unique() {
         let tmp = tempfile::tempdir().unwrap();
-        let p = plan(&args("pull /sdcard/x"), tmp.path()).unwrap();
+        let p = plan(&args("bugreport"), tmp.path()).unwrap();
         let (a, out_a) = p.materialize(tmp.path()).unwrap();
         let (b, out_b) = p.materialize(tmp.path()).unwrap();
-        assert_eq!(out_a, [tmp.path().join("adb-pull")]);
-        assert_eq!(out_b, [tmp.path().join("adb-pull-2")]);
-        assert_eq!(a.last().unwrap(), tmp.path().join("adb-pull").as_os_str());
-        assert_eq!(b.last().unwrap(), tmp.path().join("adb-pull-2").as_os_str());
+        assert_eq!(out_a, [tmp.path().join("bugreport")]);
+        assert_eq!(out_b, [tmp.path().join("bugreport-2")]);
+        assert_eq!(a.last().unwrap(), tmp.path().join("bugreport").as_os_str());
+        assert_eq!(
+            b.last().unwrap(),
+            tmp.path().join("bugreport-2").as_os_str()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

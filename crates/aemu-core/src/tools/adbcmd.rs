@@ -108,7 +108,7 @@ async fn run_command(
     Ok(updates)
 }
 
-/// Removes the output folders that nothing was written to (a pull that
+/// Removes the output folders that nothing was written to (a command that
 /// failed); returns the others.
 fn keep_nonempty(outputs: &[PathBuf]) -> Vec<PathBuf> {
     outputs

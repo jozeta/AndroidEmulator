@@ -1606,13 +1606,22 @@ fn the_adb_tab_refuses_what_leaves_this_device_without_running_adb() {
         "shell",
         "logcat",
         "pull /sdcard/x /tmp/out",
+        "sync",
         "shell \"echo",
     ] {
         let (_, end) = adb_line(&mut h, &id, line);
         assert!(matches!(end, ToolUpdate::AdbFailed(_)), "{line}: {end:?}");
     }
     let text = log_text(&h);
-    for never in ["kill-server", "connect", "other", "logcat", "/tmp/out"] {
+    for never in [
+        "kill-server",
+        "connect",
+        "other",
+        "logcat",
+        "/tmp/out",
+        "pull",
+        "sync",
+    ] {
         assert!(!text.contains(never), "{never}: {text}");
     }
     h.quit(true);
@@ -1703,15 +1712,15 @@ fn closing_the_tools_ends_the_adb_command_silently() {
 }
 
 #[test]
-fn a_pull_lands_in_a_new_private_folder_of_the_exports_folder() {
+fn a_bugreport_lands_in_a_new_private_folder_of_the_exports_folder() {
     let mut h = Harness::new();
-    // A fake pull: writes a file with a name that tries to escape into the
-    // destination folder it was given (the last argument).
-    h.with_adb(&[AdbRule::ok("*\" pull \"*", "")
-        .then("for last; do :; done; echo data > \"$last/x.txt\"; echo '1 file pulled'")]);
+    // A fake bugreport: writes a file into the destination folder it was
+    // given (the last argument).
+    h.with_adb(&[AdbRule::ok("*bugreport*", "")
+        .then("for last; do :; done; echo data > \"$last/x.txt\"; echo 'done'")]);
     let id = h.running(DeviceKind::Research);
-    let (out, end) = adb_line(&mut h, &id, "pull /sdcard/x.txt mine");
-    assert_eq!(out, ["1 file pulled"]);
+    let (out, end) = adb_line(&mut h, &id, "bugreport mine");
+    assert_eq!(out, ["done"]);
     let ToolUpdate::AdbDone {
         exit: AdbExit::Code(0),
         saved,
@@ -1727,14 +1736,14 @@ fn a_pull_lands_in_a_new_private_folder_of_the_exports_folder() {
     assert_eq!(mode(&file), 0o600);
     assert_eq!(mode(&saved[0]), 0o700);
     // The same name again gets a new folder.
-    let (_, end) = adb_line(&mut h, &id, "pull /sdcard/x.txt mine");
+    let (_, end) = adb_line(&mut h, &id, "bugreport mine");
     let ToolUpdate::AdbDone { saved, .. } = end else {
         panic!("{end:?}");
     };
     assert_eq!(saved, [h.exports().join("AndroidEmulator").join("mine-2")]);
-    // A pull that wrote nothing leaves no empty folder behind.
-    h.with_adb(&[AdbRule::ok("*\" pull \"*", "").exit(1)]);
-    let (_, end) = adb_line(&mut h, &id, "pull /sdcard/none gone");
+    // A command that wrote nothing leaves no empty folder behind.
+    h.with_adb(&[AdbRule::ok("*bugreport*", "").exit(1)]);
+    let (_, end) = adb_line(&mut h, &id, "bugreport gone");
     let ToolUpdate::AdbDone {
         exit: AdbExit::Code(1),
         saved,
