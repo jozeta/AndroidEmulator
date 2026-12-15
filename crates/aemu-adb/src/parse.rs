@@ -319,6 +319,9 @@ mod tests {
         for ok in ["com.example.notes", "a.b_c", "A1.b"] {
             assert!(valid_package_name(ok), "{ok}");
         }
+        let exact = format!("{}.b", "a".repeat(253));
+        assert_eq!(exact.len(), 255);
+        assert!(valid_package_name(&exact));
         let long = format!("{}.b", "a".repeat(256));
         for bad in ["", "com", "com.x;rm", "-x.y", ".a.b", "a..b", "a.b ", &long] {
             assert!(!valid_package_name(bad), "{bad:?}");
@@ -410,11 +413,12 @@ mod tests {
 
     #[test]
     fn hostile_input_never_panics_and_is_capped() {
-        let huge = "é".repeat(MAX_LINE_BYTES);
+        // 1 ASCII byte + 3-byte chars: byte 4096 falls inside a char.
+        let huge = format!("a{}", "€".repeat(MAX_LINE_BYTES));
         let line = format!("-rw-r--r-- 1 a b 5 2026-12-15 10:02 {huge}");
-        for e in parse_ls_la(&line) {
-            assert!(e.name.len() <= MAX_LINE_BYTES);
-        }
+        let e = parse_ls_la(&line);
+        assert_eq!(e.len(), 1);
+        assert!(e[0].name.len() <= MAX_LINE_BYTES && e[0].name.len() > MAX_LINE_BYTES - 3);
         for s in ["", " ", "package:", "package:=", "1 2", "12-15", "x\0y\r\n"] {
             let _ = parse_package_list(s);
             let _ = parse_apk_paths(s);

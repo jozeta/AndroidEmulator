@@ -11,8 +11,7 @@ package:/data/app/~~Qm9v==/com.example.notes-8mX3==/base.apk
 package:/data/app/~~Qm9v==/com.example.notes-8mX3==/split_config.arm64_v8a.apk
 ";
 
-pub const PS_A: &str = "\
-  PID  PPID USER           NAME
+pub const PS_A: &str = "  PID  PPID USER           NAME
     1     0 root           init
   412     1 root           zygote64
  1830   412 system         system_server
@@ -51,3 +50,16 @@ pub const INSTALL_NO_ABIS: &str = "\
 Performing Streamed Install
 adb: failed to install /tmp/app.apk: Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries, res=-113]
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leading_whitespace_is_kept() {
+        assert!(PS_A.starts_with("  PID  PPID USER           NAME\n    1     0 root"));
+        assert!(LS_LA_SDCARD.starts_with("total 52\n"));
+        assert!(LS_LA_SDCARD.contains("\ndrwx--x--x  4 root"));
+        assert!(LOGCAT_THREADTIME.starts_with("--------- beginning of main\n12-15"));
+    }
+}

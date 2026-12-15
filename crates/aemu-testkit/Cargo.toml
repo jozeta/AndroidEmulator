@@ -12,5 +12,8 @@ futures = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

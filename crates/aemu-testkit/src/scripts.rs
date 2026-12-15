@@ -152,10 +152,10 @@ mod tests {
 
     #[test]
     fn scripted_adb_answers_by_argv() {
-        let dir = std::env::temp_dir().join(format!("aemu-scripted-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
         let (adb, log) = scripted_adb(
-            &dir,
+            dir,
             &[
                 AdbRule::ok("*\"'pm' 'list'\"*", PM_LIST_PACKAGES_F),
                 AdbRule::ok("*boom*", "").exit(3),
@@ -175,6 +175,26 @@ mod tests {
         let lines = argv(&log);
         assert_eq!(lines.len(), 4 + 1 + 1);
         assert_eq!(lines[3], "'pm' 'list' 'packages'");
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scripted_adb_output_is_verbatim_and_first_match_wins() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let hostile = "'; echo pwned #\n$(x) `y` \"z\" \\\n";
+        let marker = dir.join("then.marker");
+        let (adb, _log) = scripted_adb(
+            dir,
+            &[
+                AdbRule::ok("*first*", hostile)
+                    .exit(2)
+                    .then(&format!("touch '{}'", marker.display())),
+                AdbRule::ok("*first*", "second\n"),
+            ],
+        );
+        let out = Command::new(&adb).arg("first").output().expect("run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), hostile);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(marker.exists(), "then snippet ran");
     }
 }
