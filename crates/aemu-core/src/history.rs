@@ -172,29 +172,172 @@ fn refused(line: &str) -> bool {
     false
 }
 
-/// The device commands whose whole line is written (they only read, and
-/// every argument is a name or a value the user chose to look at).
+/// The adb commands a history line may start with (after an optional
+/// lower-case `adb`); any other first word is not written at all.
+const ADB_VERBS: [&str; 20] = [
+    "shell",
+    "exec-out",
+    "exec-in",
+    "devices",
+    "get-state",
+    "get-serialno",
+    "version",
+    "logcat",
+    "bugreport",
+    "install",
+    "install-multiple",
+    "uninstall",
+    "pull",
+    "push",
+    "forward",
+    "reverse",
+    "root",
+    "unroot",
+    "reboot",
+    "wait-for-device",
+];
+
+/// The adb commands whose plain arguments are written too.
+const SAFE_ADB_VERBS: [&str; 8] = [
+    "devices",
+    "get-state",
+    "get-serialno",
+    "version",
+    "logcat",
+    "root",
+    "unroot",
+    "reboot",
+];
+
+/// The device commands that may be named in a written line. A first word
+/// that isn't one of these (a password typed at a prompt, an assignment, a
+/// typo) is never written.
+const KNOWN_DEVICE_VERBS: [&str; 52] = [
+    "am",
+    "awk",
+    "cat",
+    "cd",
+    "chmod",
+    "chown",
+    "cmd",
+    "content",
+    "cp",
+    "date",
+    "df",
+    "dumpsys",
+    "echo",
+    "env",
+    "find",
+    "getprop",
+    "grep",
+    "head",
+    "id",
+    "ifconfig",
+    "input",
+    "ip",
+    "kill",
+    "locksettings",
+    "logcat",
+    "ls",
+    "mkdir",
+    "monkey",
+    "mv",
+    "netstat",
+    "pidof",
+    "pm",
+    "printenv",
+    "ps",
+    "rm",
+    "run-as",
+    "screencap",
+    "screenrecord",
+    "service",
+    "settings",
+    "setprop",
+    "sh",
+    "sleep",
+    "stat",
+    "su",
+    "tail",
+    "top",
+    "touch",
+    "uname",
+    "wc",
+    "whoami",
+    "wm",
+];
+
+/// Characters that make a line more than words: the shell could run
+/// something else, or read something else, on the device.
+const SHELL_META: &[char] = &[
+    ';', '&', '|', '<', '>', '$', '`', '(', ')', '{', '}', '*', '?', '!', '#', '\\', '\n', '\r',
+];
+
+/// A word that is only name-like characters (no quotes, spaces or shell
+/// syntax).
+fn plain_argument(w: &str) -> bool {
+    (1..=128).contains(&w.len())
+        && w.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/:,=+@%-".contains(&b))
+}
+
+/// Whether `words` (a device command) only reads: the verb is on the safe
+/// list.
 fn safe_device_command(words: &[String]) -> bool {
-    let w = |i: usize| words.get(i).map(|s| s.to_ascii_lowercase());
-    let Some(verb) = w(0) else {
-        return true;
-    };
-    match verb.as_str() {
-        "dumpsys" | "getprop" | "ps" | "ls" | "cat" | "logcat" | "id" | "whoami" | "uname"
-        | "df" | "top" => true,
-        "pm" => w(1).as_deref() == Some("list"),
-        "wm" => w(1).as_deref() == Some("size"),
-        "settings" => w(1).as_deref() == Some("get"),
-        "cmd" => w(1).as_deref() == Some("package") && w(2).as_deref() == Some("list"),
+    let w = |i: usize| words.get(i).map(String::as_str);
+    match w(0) {
+        Some(
+            "dumpsys" | "getprop" | "ps" | "ls" | "cat" | "logcat" | "id" | "whoami" | "uname"
+            | "df" | "top",
+        ) => true,
+        Some("pm") => w(1) == Some("list"),
+        Some("wm") => w(1) == Some("size"),
+        Some("settings") => w(1) == Some("get"),
+        Some("cmd") => w(1) == Some("package") && w(2) == Some("list"),
         _ => false,
     }
 }
 
-/// What of `line` may be written: nothing for a refused line (or one that
-/// can't be read as words); for `shell`, `exec-out` and `exec-in` only a
-/// short list of reading commands is written whole, any other device command
-/// as `<adb command> <verb> \u{2026}`; other adb commands whole. Memory keeps
-/// the full line either way.
+/// The command name at the start of `word`: its plain leading part, when
+/// nothing but shell syntax (`ls;`) follows it. `None` for an assignment
+/// (`A=S`), a substitution or an empty word.
+fn verb_of(word: &str) -> Option<&str> {
+    let end = word
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "._/-".contains(c)))
+        .unwrap_or(word.len());
+    let (verb, tail) = word.split_at(end);
+    let ok = !verb.is_empty()
+        && verb.len() <= 64
+        && tail.chars().next().is_none_or(|c| SHELL_META.contains(&c));
+    ok.then_some(verb)
+}
+
+/// What of a device command (`device`, typed as `raw`) may be written:
+/// the whole text when the verb only reads, every word is plain and the line
+/// has no shell syntax; otherwise `<lead><verb>` and an ellipsis when more
+/// was typed, where `lead` is what precedes it in the adb tab's line. Nothing
+/// when the verb isn't a known command (`None`): the caller decides what to
+/// write then.
+fn device_form(lead: &str, raw: &str, device: &[String], all_plain: bool) -> Option<String> {
+    let verb = verb_of(device.first()?)?;
+    if !KNOWN_DEVICE_VERBS.contains(&verb) {
+        return None;
+    }
+    if safe_device_command(device) && !raw.contains(SHELL_META) && all_plain {
+        Some(raw.to_string())
+    } else if device.len() == 1 && !raw.contains(SHELL_META) {
+        Some(format!("{lead}{verb}"))
+    } else {
+        Some(format!("{lead}{verb} \u{2026}"))
+    }
+}
+
+/// What of an adb tab `line` may be written, under one strict grammar:
+/// nothing unless it starts with an allowed adb command (and a lower-case
+/// optional `adb`); the whole line only for a reading command whose words
+/// are all plain and that has no shell syntax; otherwise the command (and the
+/// device command, if it is a known one) and an ellipsis. Memory keeps the
+/// full line either way.
 fn persist_form(line: &str) -> Option<String> {
     if refused(line) {
         return None;
@@ -205,39 +348,68 @@ fn persist_form(line: &str) -> Option<String> {
         return None;
     }
     let first = usize::from(words.first().is_some_and(|w| w == "adb"));
-    let Some(head) = words.get(first) else {
-        return Some(line.to_string());
-    };
-    let kind = head.to_ascii_lowercase();
-    if !matches!(kind.as_str(), "shell" | "exec-out" | "exec-in") {
-        return Some(line.to_string());
+    let verb = words.get(first).map(String::as_str)?;
+    if !ADB_VERBS.contains(&verb) {
+        return None;
     }
-    let mut i = first + 1;
-    if kind == "shell" {
-        while let Some(o) = words.get(i).map(String::as_str) {
-            match o {
-                "-e" => i += 2,
-                "-n" | "-T" | "-t" | "-tt" | "-x" => i += 1,
-                _ => break,
+    let lead = if first == 1 { "adb " } else { "" };
+    let rest = &words[first + 1..];
+    if matches!(verb, "shell" | "exec-out" | "exec-in") {
+        let mut i = 0;
+        if verb == "shell" {
+            while let Some(o) = rest.get(i).map(String::as_str) {
+                match o {
+                    "-e" => i += 2,
+                    "-n" | "-T" | "-t" | "-tt" | "-x" => i += 1,
+                    _ => break,
+                }
             }
         }
+        let device = rest.get(i..).unwrap_or(&[]);
+        if device.is_empty() {
+            return Some(format!("{lead}{verb}"));
+        }
+        let all_plain = rest.iter().all(|w| plain_argument(w));
+        let lead_device = format!("{lead}{verb} ");
+        return Some(
+            device_form(&lead_device, line.trim(), device, all_plain)
+                .unwrap_or_else(|| format!("{lead}{verb} \u{2026}")),
+        );
     }
-    let device = words.get(i..).unwrap_or(&[]);
-    if safe_device_command(device) {
-        return Some(line.to_string());
+    let whole = SAFE_ADB_VERBS.contains(&verb)
+        && !line.contains(SHELL_META)
+        && rest.iter().all(|w| plain_argument(w));
+    if whole {
+        Some(line.trim().to_string())
+    } else if rest.is_empty() {
+        Some(format!("{lead}{verb}"))
+    } else {
+        Some(format!("{lead}{verb} \u{2026}"))
     }
-    // The verb is unsafe, so there is one.
-    Some(format!("{head} {} \u{2026}", device.first()?))
 }
 
 /// What of `line` of a history of `kind` may be written (see [`persist_form`]).
-/// A Shell tab line is what follows `shell` in an adb tab line, so it goes
-/// through the same filter.
+/// A Shell tab line is a device command: the same rule applies to its words,
+/// with no adb prefix, and a first word that isn't a known command is never
+/// written.
 fn persist_line(kind: HistoryKind, line: &str) -> Option<String> {
     match kind {
         HistoryKind::Adb => persist_form(line),
-        HistoryKind::Shell => persist_form(&format!("shell {line}"))
-            .and_then(|l| l.strip_prefix("shell ").map(str::to_string)),
+        HistoryKind::Shell => {
+            if refused(line) {
+                return None;
+            }
+            let words = crate::tools::split_line(line).ok()?;
+            if refused(&words.join(" ")) {
+                return None;
+            }
+            device_form(
+                "",
+                line.trim(),
+                &words,
+                words.iter().all(|w| plain_argument(w)),
+            )
+        }
     }
 }
 
@@ -394,6 +566,16 @@ impl History {
 /// Every file is tried; the first failure (other than "not there") is
 /// returned.
 fn remove_files(path: &Path) -> std::io::Result<()> {
+    // Never delete through a link in place of the folder.
+    if let Some(dir) = path.parent() {
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) if !m.is_dir() => {
+                return Err(std::io::Error::other("the history path is not a folder"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => {}
+        }
+    }
     let mut first: Option<std::io::Error> = None;
     let mut note = |r: std::io::Result<()>| {
         if let Err(e) = r
@@ -561,81 +743,151 @@ mod tests {
         std::fs::read_to_string(file_of(dir)).unwrap_or_default()
     }
 
+    /// Adds `line` to a fresh history of `kind` and returns what was written.
+    fn written_for(kind: HistoryKind, line: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = History::open(dir.path(), kind);
+        h.add(line);
+        assert_eq!(h.lines().len(), 1, "memory keeps {line}");
+        let name = match kind {
+            HistoryKind::Adb => "adb.txt",
+            HistoryKind::Shell => "shell.txt",
+        };
+        std::fs::read_to_string(dir.path().join("history").join(name)).unwrap_or_default()
+    }
+
     #[test]
-    fn only_safe_device_commands_keep_their_arguments_in_the_file() {
-        let cases: [(&str, Option<&str>); 31] = [
-            // Safe verbs are written whole.
+    fn the_adb_tab_writes_whole_lines_only_for_plain_reading_commands() {
+        let e = "\u{2026}";
+        let cases: Vec<(&str, Option<String>)> = vec![
+            // Reading commands with plain arguments: whole.
             (
                 "shell pm list packages -f",
-                Some("shell pm list packages -f"),
+                Some("shell pm list packages -f".into()),
             ),
-            ("shell dumpsys battery", Some("shell dumpsys battery")),
-            ("shell getprop ro.x", Some("shell getprop ro.x")),
+            (
+                "shell dumpsys battery",
+                Some("shell dumpsys battery".into()),
+            ),
+            ("shell getprop ro.x", Some("shell getprop ro.x".into())),
             (
                 "shell settings get global x",
-                Some("shell settings get global x"),
+                Some("shell settings get global x".into()),
             ),
             (
                 "shell cmd package list packages",
-                Some("shell cmd package list packages"),
+                Some("shell cmd package list packages".into()),
             ),
-            ("shell wm size", Some("shell wm size")),
-            ("shell cat /sdcard/x", Some("shell cat /sdcard/x")),
-            ("devices", Some("devices")),
-            ("install a.apk", Some("install a.apk")),
-            // Everything else is cut to the verb.
-            ("shell input text hunter22", Some("shell input \u{2026}")),
-            ("exec-out input text x", Some("exec-out input \u{2026}")),
-            ("exec-in input text x", Some("exec-in input \u{2026}")),
-            ("shell input keyboard text x", Some("shell input \u{2026}")),
-            ("shell input -d 1 text x", Some("shell input \u{2026}")),
-            ("shell cmd input text x", Some("shell cmd \u{2026}")),
-            ("shell sh -c 'input text x'", Some("shell sh \u{2026}")),
-            ("SHELL INPUT TEXT X", Some("SHELL INPUT \u{2026}")),
-            ("shell -t input text X", Some("shell input \u{2026}")),
-            ("shell -n input text X", Some("shell input \u{2026}")),
-            ("shell -T input text X", Some("shell input \u{2026}")),
-            ("shell -x input text X", Some("shell input \u{2026}")),
-            ("shell -e ^ input text X", Some("shell input \u{2026}")),
-            ("shell su -c 'input text x'", Some("shell su \u{2026}")),
+            ("shell wm size", Some("shell wm size".into())),
+            ("shell cat /sdcard/x", Some("shell cat /sdcard/x".into())),
+            ("shell logcat -d -e X", Some("shell logcat -d -e X".into())),
+            ("devices", Some("devices".into())),
+            ("adb devices", Some("adb devices".into())),
+            ("logcat -d", Some("logcat -d".into())),
+            ("reboot recovery", Some("reboot recovery".into())),
+            // Other adb commands: the verb only.
+            ("install a.apk", Some(format!("install {e}"))),
+            ("push a /sdcard/", Some(format!("push {e}"))),
+            ("pull /sdcard/a", Some(format!("pull {e}"))),
+            ("forward tcp:80 tcp:81", Some(format!("forward {e}"))),
+            ("reverse tcp:80 tcp:81", Some(format!("reverse {e}"))),
             (
-                "shell /system/bin/input text x",
-                Some("shell /system/bin/input \u{2026}"),
+                "uninstall com.example.notes",
+                Some(format!("uninstall {e}")),
             ),
+            // Anything else on the device: the adb verb and the device verb.
+            (
+                "shell input text hunter22",
+                Some(format!("shell input {e}")),
+            ),
+            ("exec-out input text x", Some(format!("exec-out input {e}"))),
+            ("exec-in input text x", Some(format!("exec-in input {e}"))),
+            (
+                "shell input keyboard text x",
+                Some(format!("shell input {e}")),
+            ),
+            ("shell input -d 1 text x", Some(format!("shell input {e}"))),
+            ("shell cmd input text x", Some(format!("shell cmd {e}"))),
+            ("shell sh -c 'input text x'", Some(format!("shell sh {e}"))),
+            ("shell -t input text X", Some(format!("shell input {e}"))),
+            ("shell -n input text X", Some(format!("shell input {e}"))),
+            ("shell -T input text X", Some(format!("shell input {e}"))),
+            ("shell -x input text X", Some(format!("shell input {e}"))),
+            ("shell -e ^ input text X", Some(format!("shell input {e}"))),
+            ("shell su -c 'input text x'", Some(format!("shell su {e}"))),
+            ("shell /system/bin/input text x", Some(format!("shell {e}"))),
             (
                 "shell am start-activity -n a/.B --es k v",
-                Some("shell am \u{2026}"),
-            ),
-            (
-                // "start-foreground-service" is itself 24 key-like characters.
-                "shell am start-foreground-service -n a/.S",
-                None,
+                Some(format!("shell am {e}")),
             ),
             (
                 "shell am --user 0 start -n a/.B -d x",
-                Some("shell am \u{2026}"),
+                Some(format!("shell am {e}")),
             ),
             (
                 "shell settings --user 0 put global a b",
-                Some("shell settings \u{2026}"),
+                Some(format!("shell settings {e}")),
             ),
-            ("shell 'input' text x", Some("shell input \u{2026}")),
+            ("shell 'input' text x", Some(format!("shell input {e}"))),
             (
                 "shell content call --uri content://x --method m",
-                Some("shell content \u{2026}"),
+                Some(format!("shell content {e}")),
             ),
-            // An unbalanced quote can't be read, so it isn't written.
+            ("shell cat 'a b'", Some(format!("shell cat {e}"))),
+            // Metacharacters after a safe verb: the verb only.
+            ("shell ls; input text S", Some(format!("shell ls {e}"))),
+            ("shell ls $(cat /x)", Some(format!("shell ls {e}"))),
+            ("shell ls `id`", Some(format!("shell ls {e}"))),
+            (
+                "shell cat /x | input text S",
+                Some(format!("shell cat {e}")),
+            ),
+            ("shell ls > /sdcard/x", Some(format!("shell ls {e}"))),
+            ("shell ls & input text x", Some(format!("shell ls {e}"))),
+            // An escaped space makes one word that isn't a command name.
+            ("shell ls\\ -l", Some(format!("shell {e}"))),
+            ("shell ls {a,b}", Some(format!("shell ls {e}"))),
+            ("shell ls *", Some(format!("shell ls {e}"))),
+            ("shell ls #x", Some(format!("shell ls {e}"))),
+            // A verb that isn't a command we know, or has an assignment.
+            ("shell A=S ls", Some(format!("shell {e}"))),
+            ("shell hunter2", Some(format!("shell {e}"))),
+            // Not an adb command of ours, or not in plain lower case.
+            ("SHELL INPUT TEXT X", None),
+            ("ADB devices", None),
+            ("adb adb devices", None),
+            ("dvices", None),
+            ("hunter2", None),
             ("shell input text 'x", None),
         ];
-        let dir = tempfile::tempdir().unwrap();
         for (line, want) in cases {
-            let mut h = History::open(dir.path(), HistoryKind::Adb);
-            h.clear();
-            h.add(line);
-            let got = written(dir.path());
             let want = want.map(|w| format!("{w}\n")).unwrap_or_default();
-            assert_eq!(got, want, "{line}");
-            assert_eq!(h.lines().len(), 1, "memory keeps {line}");
+            assert_eq!(written_for(HistoryKind::Adb, line), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_shell_tab_follows_the_same_rule_without_a_prefix() {
+        let e = "\u{2026}";
+        let cases: Vec<(&str, Option<String>)> = vec![
+            ("ls -l /sdcard", Some("ls -l /sdcard".into())),
+            ("input text hunter22", Some(format!("input {e}"))),
+            ("ls; input text S", Some(format!("ls {e}"))),
+            ("ls $(cat /x)", Some(format!("ls {e}"))),
+            ("echo shell input text x", Some(format!("echo {e}"))),
+            ("settings put global a b", Some(format!("settings {e}"))),
+            // A bare word (a password typed at a prompt) or an assignment.
+            ("hunter2", None),
+            ("A=S ls", None),
+            ("S3cr3tValue", None),
+            // Secrets and requests for them.
+            ("setprop x password=hunter2", None),
+            ("locksettings set-pin 1234", None),
+            ("am start -n a/.B -e token xyz", None),
+        ];
+        for (line, want) in cases {
+            let want = want.map(|w| format!("{w}\n")).unwrap_or_default();
+            assert_eq!(written_for(HistoryKind::Shell, line), want, "{line}");
         }
     }
 
@@ -697,33 +949,15 @@ mod tests {
         assert_eq!(written(dir.path()), "shell cat AAAAAAAAAAAAAAAAAAAAAAA\n");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn shell_lines_are_filtered_like_the_adb_tabs_shell_lines() {
+    fn forgetting_does_not_follow_a_link_in_place_of_the_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("history").join("shell.txt");
-        let mut h = History::open(dir.path(), HistoryKind::Shell);
-        for line in [
-            "ls -l /sdcard",
-            "input text hunter22",
-            "setprop x password=hunter2",
-            "locksettings set-pin 1234",
-            "am start -n a/.B -e token xyz",
-            "settings put global a b",
-            "echo shell input text x",
-        ] {
-            h.add(line);
-        }
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(
-            text,
-            "ls -l /sdcard\ninput \u{2026}\nsettings \u{2026}\necho \u{2026}\n"
-        );
-        assert!(!text.contains("hunter2"));
-        assert_eq!(h.lines().len(), 7, "memory keeps every line");
-        assert!(
-            !dir.path().join("history").join("adb.txt").exists(),
-            "its own file"
-        );
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("adb.txt"), "keep\n").unwrap();
+        std::os::unix::fs::symlink(other.path(), dir.path().join("history")).unwrap();
+        assert!(History::forget(dir.path(), HistoryKind::Adb).is_err());
+        assert!(other.path().join("adb.txt").exists());
     }
 
     #[test]
@@ -797,7 +1031,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut h = History::open(dir.path(), HistoryKind::Adb);
         for i in 0..200 {
-            h.add(&format!("shell cat {i} {}", "x.".repeat(1500)));
+            h.add(&format!(
+                "shell cat {i} {}",
+                ("x.".repeat(60) + " ").repeat(25)
+            ));
         }
         let len = std::fs::metadata(file_of(dir.path())).unwrap().len() as usize;
         assert!(len <= MAX_FILE_BYTES, "{len}");
