@@ -208,9 +208,9 @@ installs only the APKs among them. The result shows at the top of the developer 
 the panel closed, as a slim strip over the top of the screen that touches pass through (its ×
 closes it): "Installed <file>", or the error from Android.
 
-**Developer tools.** The **Developer tools** button (⌘D, Ctrl+D) opens a side panel between the
-screen and the toolbar, with one tab at a time: Apps, Logcat, Processes, Files and Shell. The
-window widens by the panel's width and the phone keeps its size (if the wider window wouldn't fit
+**Developer tools.** The **Developer tools** button (⌘D, Ctrl+D) opens a side panel right of the
+toolbar, with one tab at a time: Apps, Logcat, Processes, Files and Shell. The window grows to
+the right by the panel's width and the phone stays where it is and keeps its size (if the wider window wouldn't fit
 90% of the monitor, the phone shrinks just enough); closing the panel restores the window. The
 panel shows while the device runs and reopens on its last tab. Tabs a device can't use are greyed
 out with the reason on hover (Shell needs a Research device). Results of tools (saved, installed, errors) show as

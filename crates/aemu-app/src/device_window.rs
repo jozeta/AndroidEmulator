@@ -528,6 +528,13 @@ pub struct WindowState {
     panel_shown: bool,
     /// The last widening for the panel, to undo it exactly on closing.
     widened: Option<Turn>,
+    /// The width of the screen and the toolbar while the window is sized
+    /// for the panel or narrowing after it: whatever is wider is the panel's
+    /// room on the right (blank until the window is wide enough for the
+    /// panel), so the screen never moves while the window resizes.
+    panel_left: Option<f32>,
+    /// The panel was drawn in the last pass.
+    panel_visible: bool,
     /// The pointer went down on the notice's close button: no touch until
     /// it is released.
     notice_press: bool,
@@ -600,6 +607,8 @@ impl DeviceWindow {
                 pending_pick: None,
                 panel_shown: false,
                 widened: None,
+                panel_left: None,
+                panel_visible: false,
                 notice_press: false,
                 text_was_focused: false,
             })),
@@ -813,31 +822,41 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         }
     });
 
-    Panel::right("toolbar")
-        .exact_size(TOOLBAR_WIDTH)
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(egui::Frame::new().fill(p.sidebar))
-        .show(ui, |ui| toolbar_ui(ui, id, st, out));
-    // After the toolbar, whose Developer tools button may have toggled it.
     let panel_was_shown = st.panel_shown;
     sync_panel(&ctx, st, running);
-    if panel_was_shown && !st.panel_shown {
-        st.tools.panel_closed(id, out);
-    }
-    if st.panel_shown {
+    // Declared first: the panel's room is the window's right edge, right of
+    // the toolbar. The panel shows only once the window is wide enough for
+    // it; until then (and while it narrows) the room is blank.
+    let room = panel_room(&ctx, st);
+    st.panel_visible = st.panel_shown && room >= PANEL_WIDTH - 0.5;
+    if room >= 1.0 {
         let kind = st.device.kind;
-        // Declared after the toolbar: it sits to the toolbar's left. Fixed
-        // width: the window, not the panel, changes size.
+        let visible = st.panel_visible;
         Panel::right("dev-panel")
-            .exact_size(PANEL_WIDTH)
+            .exact_size(room)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.bg)
                     .inner_margin(egui::Margin::same(10)),
             )
-            .show(ui, |ui| st.tools.ui(ui, id, kind, now, out));
+            .show(ui, |ui| {
+                if visible {
+                    st.tools.ui(ui, id, kind, now, out);
+                }
+            });
+    }
+    Panel::right("toolbar")
+        .exact_size(TOOLBAR_WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(p.sidebar))
+        .show(ui, |ui| toolbar_ui(ui, id, st, out));
+    // Again after the toolbar, whose Developer tools button may have
+    // toggled it.
+    sync_panel(&ctx, st, running);
+    if panel_was_shown && !st.panel_shown {
+        st.tools.panel_closed(id, out);
     }
     Panel::bottom("nav")
         .exact_size(NAV_BAR_HEIGHT)
@@ -859,7 +878,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
             }
         });
     st.text_was_focused = ctx.text_edit_focused();
-    if !st.panel_shown {
+    if !st.panel_visible {
         floating_notice(&ctx, id, st, now, &p);
     }
     if st.asking_close {
@@ -928,6 +947,9 @@ fn turn_window(ctx: &Context, st: &mut WindowState, landscape: bool) -> Vec2 {
         }
     };
     st.landscape = landscape;
+    if st.panel_left.is_some() {
+        st.panel_left = Some(left_of(size, st.panel_shown));
+    }
     ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
     size
 }
@@ -1028,7 +1050,29 @@ fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool) {
         }
     };
     st.panel_shown = want;
+    st.panel_left = Some(left_of(size, want));
+    // Only the size: the window keeps its left and top edges, so it grows
+    // and shrinks on the right.
     ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+}
+
+/// The width of the screen and the toolbar in a window of `size`.
+fn left_of(size: Vec2, panel_open: bool) -> f32 {
+    size.x - if panel_open { PANEL_WIDTH } else { 0.0 }
+}
+
+/// The width right of the toolbar kept for the panel: the window's width
+/// beyond the screen and the toolbar. Forgotten once the window has
+/// narrowed back after closing.
+fn panel_room(ctx: &Context, st: &mut WindowState) -> f32 {
+    let Some(left) = st.panel_left else {
+        return 0.0;
+    };
+    let room = ctx.content_rect().width() - left;
+    if !st.panel_shown && room < 1.0 {
+        st.panel_left = None;
+    }
+    room.max(0.0)
 }
 
 /// Files dropped on the window: APKs are installed (or, while the Files tab
@@ -1498,7 +1542,7 @@ fn notice_close_press(ctx: &Context, st: &mut WindowState) -> bool {
         )
     });
     if pressed
-        && !st.panel_shown
+        && !st.panel_visible
         && st.tools.notice(now).is_some()
         && pos.is_some_and(|p| notice_strip(strip_area(ctx, st)).1.contains(p))
     {
@@ -2988,8 +3032,11 @@ mod tests {
         let ctx = Context::default();
         let w = running_window(&ctx);
         w.open_panel(PanelKind::Apps);
-        let mut out = pass(&ctx, &w, vec![]);
-        out.extend(pass(&ctx, &w, vec![]));
+        let (mut out, viewport) = pass_in(&ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let wide = inner_sizes(&viewport)[0];
+        // The panel shows (and lists) once the window is wide enough.
+        out.extend(pass_in(&ctx, &w, vec![], 1.1, wide, None).0);
+        out.extend(pass_in(&ctx, &w, vec![], 1.2, wide, None).0);
         assert_eq!(list_apps_count(&out), 1, "{out:?}");
     }
 
@@ -3143,6 +3190,139 @@ mod tests {
         assert_eq!(inner_sizes(&viewport), [portrait]);
         pass_in(&ctx, &w, vec![], 2.3, portrait, monitor);
         assert_eq!(screen(&w).size(), before);
+    }
+
+    /// Where `text` is drawn, if it is.
+    fn text_rect(output: &egui::FullOutput, text: &str) -> Option<Rect> {
+        output.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    }
+
+    fn viewport_of(output: &egui::FullOutput) -> Vec<ViewportCommand> {
+        output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_panel_opens_to_the_right_and_never_covers_the_screen() {
+        let ctx = Context::default();
+        let monitor = Some(vec2(1600.0, 1000.0));
+        let w = DeviceWindow::new(device("d", RunState::Running), monitor);
+        let portrait = w.initial_size;
+        let screen = |w: &DeviceWindow| lock(&w.state).screen_area.expect("screen drawn");
+        let moved = |v: &[ViewportCommand]| {
+            v.iter()
+                .any(|c| matches!(c, ViewportCommand::OuterPosition(_)))
+        };
+        push(&w, 338, 750);
+        run_pass(&ctx, &w, vec![], 1.0, portrait, monitor);
+        let before = screen(&w);
+        let with_panel = vec2(portrait.x + crate::panels::PANEL_WIDTH, portrait.y);
+        // Opening asks for the wider window; until it arrives the screen
+        // stays where it is and the panel doesn't show.
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        let viewport = viewport_of(&output);
+        assert_eq!(inner_sizes(&viewport), [with_panel]);
+        assert!(!moved(&viewport), "{viewport:?}");
+        assert_eq!(screen(&w), before);
+        assert!(
+            text_rect(&output, "Logcat").is_none(),
+            "panel over the screen"
+        );
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.2, portrait, monitor);
+        assert_eq!(screen(&w), before);
+        assert!(
+            text_rect(&output, "Logcat").is_none(),
+            "panel over the screen"
+        );
+        // The width arrived: the panel shows right of the screen and the
+        // toolbar; the screen hasn't moved.
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.3, with_panel, monitor);
+        assert_eq!(screen(&w), before);
+        let tab = text_rect(&output, "Logcat").expect("the panel shows");
+        assert!(
+            tab.left() >= before.right() + TOOLBAR_WIDTH - 0.5,
+            "{tab:?} left of the toolbar ({before:?})"
+        );
+        // Closing hides the panel first, then narrows the window; the
+        // screen stays put throughout.
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.4,
+            with_panel,
+            monitor,
+        );
+        let viewport = viewport_of(&output);
+        assert_eq!(inner_sizes(&viewport), [portrait]);
+        assert!(!moved(&viewport), "{viewport:?}");
+        assert!(text_rect(&output, "Logcat").is_none());
+        assert_eq!(screen(&w), before);
+        run_pass(&ctx, &w, vec![], 1.5, portrait, monitor);
+        assert_eq!(screen(&w), before);
+    }
+
+    #[test]
+    fn the_panel_opens_to_the_right_in_landscape() {
+        let ctx = Context::default();
+        let monitor = Some(vec2(1600.0, 1000.0));
+        let w = DeviceWindow::new(device("d", RunState::Running), monitor);
+        let portrait = w.initial_size;
+        let screen = |w: &DeviceWindow| lock(&w.state).screen_area.expect("screen drawn");
+        push(&w, 338, 750);
+        run_pass(&ctx, &w, vec![], 1.0, portrait, monitor);
+        push(&w, 750, 338);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.1, portrait, monitor);
+        let landscape = inner_sizes(&viewport_of(&output))[0];
+        run_pass(&ctx, &w, vec![], 1.2, landscape, monitor);
+        let before = screen(&w);
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.3,
+            landscape,
+            monitor,
+        );
+        let wide = vec2(landscape.x + crate::panels::PANEL_WIDTH, landscape.y);
+        assert_eq!(inner_sizes(&viewport_of(&output)), [wide]);
+        assert_eq!(screen(&w), before);
+        assert!(
+            text_rect(&output, "Logcat").is_none(),
+            "panel over the screen"
+        );
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.4, wide, monitor);
+        assert_eq!(screen(&w), before);
+        let tab = text_rect(&output, "Logcat").expect("the panel shows");
+        assert!(
+            tab.left() >= before.right() + TOOLBAR_WIDTH - 0.5,
+            "{tab:?}"
+        );
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.5,
+            wide,
+            monitor,
+        );
+        assert_eq!(inner_sizes(&viewport_of(&output)), [landscape]);
+        assert_eq!(screen(&w), before);
+        run_pass(&ctx, &w, vec![], 1.6, landscape, monitor);
+        assert_eq!(screen(&w), before);
     }
 
     #[test]

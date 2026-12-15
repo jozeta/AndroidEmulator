@@ -8,7 +8,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 Developer tools:
 
-- Developer tools panel, opened beside the screen with the Developer tools button (⌘D / Ctrl+D); the window widens for it and the phone keeps its size. The keyboard stays with the device while it is open: Tab, Enter and Space never press the panel's buttons, and Escape in a panel text field only leaves the field.
+- Developer tools panel, opened right of the toolbar with the Developer tools button (⌘D / Ctrl+D); the window grows to the right for it and the phone stays where it is and keeps its size (the panel appears once the window is wide enough, and goes before the window narrows). The keyboard stays with the device while it is open: Tab, Enter and Space never press the panel's buttons, and Escape in a panel text field only leaves the field.
 - Apps tab: filter, show system apps, launch, stop and restart apps, and export an app's APK or data to `Downloads/AndroidEmulator`.
 - Install APKs by dropping them on a running device's window or with the Install APK button (⌘I / Ctrl+I); results and errors show in the developer panel, as a slim strip over the screen that touches pass through, or in the library if the window is closed.
 - Logcat tab: live device log with level, package, tag and text filters, pause and resume, clear, and save of the filtered lines to `Downloads/AndroidEmulator` (a log over 64 MiB is refused before it is built); the newest 20 000 lines are kept. Tags and messages are shown as plain text, like shell output.
