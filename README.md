@@ -32,8 +32,9 @@ implemented; the security toolbox below ("Planned features") comes in later mile
 - Trackpad scrolling, faster touch, a "Screen off" indicator after Power, and "Use with my tools"
   shows the copied line. The Medium Phone profile is gone (Pixel 9 covers it) and disk use is always
   shown.
-- Fixes: frames freezing after Rotate, landscape apps shown upside down, and a lost-recording
-  message when a device stopped while recording.
+- Fixes: frames freezing after Rotate, landscape apps shown upside down, a lost-recording message
+  when a device stopped while recording, root after loading a snapshot, and Rotate errors that were
+  hidden in the library (they now show in the device window).
 
 Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
@@ -48,8 +49,8 @@ Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
 | Milestone | Release | What you get |
 |---|---|---|
-| **M1 Emulator manager** | 1.0 | First-run setup (license, acceleration check, downloads), component manager, new-device wizard, device library, device windows with a small right-hand toolbar, snapshots, screenshots, screen recording |
-| **M2 Developer tools** | 1.0 | APK install by drag and drop, app launch/stop, Logcat with filters, process viewer, file browser, root shell, export APK and app data |
+| **M1 Emulator manager** | 0.1.0 | First-run setup (license, acceleration check, downloads), component manager, new-device wizard, device library, device windows with a small right-hand toolbar, snapshots, screenshots, screen recording |
+| **M2 Developer tools** | 0.2.0 | APK install by drag and drop, app launch/stop, Logcat with filters, process viewer, file browser, root shell, export APK and app data |
 | **M3a Traffic and certificates** | 1.0 | Built-in HTTPS proxy, CA identities (generate, install, verify, export, rotate, revoke), traffic list and request/response inspectors, filters, HAR and cURL export, packet capture |
 | **M3b Traffic power tools** | 1.1 | Replay, modify and resend, breakpoints, compare flows, WebSockets, HTTP/2 detail |
 | **M4 App analysis and Frida** | 1.2 | Manifest and permission analysis, package inspection, frida-server management, pinning bypass, API call recording |
@@ -132,7 +133,10 @@ time in the file name is UTC.
 `~/Downloads/AndroidEmulator`, Windows `%USERPROFILE%\Downloads\AndroidEmulator`), named
 `<package>-<YYYYMMDD-HHMMSS>.apk` (a folder of that name for apps split into several APKs) and
 `<package>-data-<YYYYMMDD-HHMMSS>.tar` (time in UTC); an existing file is never
-overwritten (a number is added). There is no setting for this folder yet.
+overwritten (a number is added). There is no setting for this folder yet. If the Downloads or
+Pictures folder can't be found, saving says so instead of writing somewhere else. Temporary `.pull`
+folders that an app killed during a pull left in `Downloads/AndroidEmulator` are removed at the
+next start once they are an hour old.
 
 **Planned for later milestones:** a proxy that listens on `127.0.0.1` only, with an optional upstream
 proxy (e.g. Burp).
@@ -153,7 +157,9 @@ in the device's menu and need the device stopped. Unavailable actions are
 greyed out with the reason.
 
 **Snapshots.** In the device window, Snapshots saves the current state under a name and restores
-or deletes a saved one. A stopped device can also boot into a snapshot from the library.
+or deletes a saved one. A stopped device can also boot into a snapshot from the library. A loaded
+snapshot brings its own adb daemon: the Logcat stream and the shell show that they ended (Restart
+and Reopen start them again), and a Research device is made root again before the next tool runs.
 
 **Screenshot and recording.** Toolbar Screenshot saves a PNG; Record starts a recording (a red REC
 shows) and a second click stops it. Files go to the Pictures folder described above.
@@ -164,26 +170,35 @@ Copy again button); paste it in your terminal and your own `adb`, Frida or objec
 devices without touching your normal adb server. If the app's adb server can't start, an error
 banner says why instead.
 
-**Use a device window.** Click and drag on the screen to touch; two-finger scrolling on the trackpad
-and the mouse wheel scroll the device. Type to enter text; Backspace,
-Enter, Tab, Escape and the arrow keys are passed on. The toolbar on the right has Library at the
-top, then Install APK and Developer tools; at the bottom, from top to bottom: Rotate; Screenshot
-and Record; Snapshots; Android settings and Power (gaps separate the groups). In a short window
-(a phone turned to landscape) the gaps and buttons get a little smaller so every button fits. The bar under the screen has Back, Home and Recents. Volume
-up and down have no buttons, only shortcuts. The window keeps the phone's size and can't be
-resized, so there are no black bars beside the screen. **Rotate** switches between portrait and
-landscape (never upside down): the emulator turns and Android turns with it, so apps and the home
-screen lay out in landscape (the app sets Android's rotation over its private adb; in landscape
-auto-rotate is off and Android is held in landscape, back in portrait Android gets its own
-settings again, so apps can choose their orientation). The window follows the device's picture:
-when landscape frames arrive it turns, keeping the phone's size (it only shrinks if the turned
-window wouldn't fit the monitor), and portrait frames turn it back to its old size. A device that
-is already in landscape when the app starts or attaches, or after a snapshot is loaded, stays in
-landscape: Android is set to match the emulator. If Android doesn't follow Rotate, a notice says
-so and the emulator still turns. Power turns the screen off as on a
-real phone; the device keeps running. The window then says "Screen off" (click it, or press the
-Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks
-whether to **Stop** the device or **Keep running in background**; open it again from the library.
+**Use a device window.** Click and drag on the screen to touch; two-finger scrolling on the
+trackpad and the mouse wheel scroll the device. Type to enter text; Backspace, Enter, Tab, Escape
+and the arrow keys are passed on. The window keeps the phone's size and can't be resized, so there
+are no black bars beside the screen.
+
+**Find the buttons.** The toolbar on the right has Library at the top, then Install APK and
+Developer tools; at the bottom, from top to bottom: Rotate; Screenshot and Record; Snapshots;
+Android settings and Power (gaps separate the groups). In a short window (a phone turned to
+landscape) the gaps and buttons get a little smaller so every button fits. The bar under the screen
+has Back, Home and Recents. Volume up and down have no buttons, only shortcuts.
+
+**Rotate.** Rotate switches between portrait and landscape (never upside down): the emulator turns
+and Android turns with it, so apps and the home screen lay out in landscape. The app sets Android's
+rotation over its private adb: in landscape auto-rotate is off and Android is held in landscape;
+back in portrait Android gets its own settings again, so apps can choose their orientation. Touches
+and keys keep going through while Android turns. The window follows the device's picture: when
+landscape frames arrive it turns, keeping the phone's size (it only shrinks if the turned window
+wouldn't fit the monitor), and portrait frames turn it back to its old size. A device that is
+already in landscape when the app starts or attaches, or after a snapshot is loaded, stays in
+landscape: Android is set to match the emulator. If Android doesn't follow Rotate, a notice in the
+device window says so (in the library if the window is closed) and the emulator still turns.
+Errors sending touches or keys show in the device window the same way.
+
+**Turn the screen off.** Power turns the screen off as on a real phone; the device keeps running.
+The window then says "Screen off" (click it, or press the Power shortcut, to wake it) and the
+library shows "Running · Screen off".
+
+**Close the window.** Closing the window asks whether to **Stop** the device or **Keep running in
+background**; open it again from the library.
 
 **Install an app.** Drop one or more `.apk` files anywhere on the window of a running device
 ("Drop to install" shows over the screen while you drag; drops wait while the close question is
@@ -200,9 +215,11 @@ window widens by the panel's width and the phone keeps its size (if the wider wi
 panel shows while the device runs and reopens on its last tab. Tabs a device can't use are greyed
 out with the reason on hover (Shell needs a Research device). Results of tools (saved, installed, errors) show as
 a notice at the top of the panel. Errors stay until you dismiss them, other notices go after 6
-seconds. The keyboard stays with the device while the panel is open: Tab, Enter and the arrows go
-to Android, never to the panel's buttons. Click the filter to type in it; click the screen to type
-on the device again.
+seconds. If the window was closed meanwhile, saved files, installs and failed commands show in the
+library instead; a tab's own failure (its list, log or shell) goes away with the window. The
+keyboard stays with the device while the panel is open: Tab, Enter and the arrows go to Android,
+never to the panel's buttons. Click the filter to type in it; click the screen to type on the device
+again.
 
 **Apps.** The Apps tab lists the installed apps: type in the filter to narrow the list by package
 name, tick **Show system apps** to include Android's own, and click **Refresh** after changes made
@@ -216,7 +233,10 @@ level and above), and narrow the lines by **Package** (the app and its processes
 **Text** (case-insensitive; text also matches the tag). Errors and fatals are red, warnings amber.
 **Pause** stops the list (new lines are still collected and the header counts them) and **Resume**
 adds them; **Clear** empties the list. **Save** writes the lines the filters show to
-`Downloads/AndroidEmulator`. The newest 20 000 lines are kept; the header says how many older ones
+`Downloads/AndroidEmulator` (at most 64 MiB: a bigger log is refused with a message, so narrow the
+filters or clear the log first). Tags and messages are shown as plain text: escape sequences and
+other control characters become visible symbols, and invisible text-direction characters are
+dropped. The newest 20 000 lines are kept; the header says how many older ones
 were dropped. If the stream ends or can't start, the tab says so and **Restart** starts it again. In a text
 field, Escape only leaves the field; the next Escape goes to the device as Back.
 
