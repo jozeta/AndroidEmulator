@@ -18,8 +18,18 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 /// How often the process names are refreshed.
 const NAMES_EVERY: Duration = Duration::from_secs(2);
-/// The biggest log that is saved to a file.
-const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
+/// The biggest log that is saved to a file (the UI checks it too, before it
+/// builds the text).
+pub const MAX_SAVED_LOG_BYTES: usize = 64 * 1024 * 1024;
+
+/// Why a log of `bytes` bytes isn't saved.
+pub fn log_too_big(bytes: usize) -> UserError {
+    uerr(
+        "The log is too big to save",
+        "Clear the log and save a smaller part.",
+        format!("{bytes} bytes"),
+    )
+}
 
 /// Starts logcat for the start command that got `epoch` (see `Live`).
 pub(crate) async fn start(core: &SharedCore, id: &str, epoch: u64) -> Result<(), UserError> {
@@ -155,12 +165,8 @@ pub(crate) async fn save(
             e,
         )
     };
-    if text.len() > MAX_SAVED_BYTES {
-        return Err(uerr(
-            "The log is too big to save",
-            "Clear the log and save a smaller part.",
-            format!("{} bytes", text.len()),
-        ));
+    if text.len() > MAX_SAVED_LOG_BYTES {
+        return Err(log_too_big(text.len()));
     }
     let dir = ensure_exports(core)?;
     let name = format!(

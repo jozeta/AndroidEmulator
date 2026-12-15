@@ -72,6 +72,7 @@ pub use aemu_adb::{
     DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS, PackageInfo, ProcessInfo,
     format_threadtime, valid_package_name,
 };
+pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 
 /// Shown where a root action is disabled on a Play Store device.
 pub const NO_ROOT: &str = "Play Store devices can't run as root. Use a Research device.";

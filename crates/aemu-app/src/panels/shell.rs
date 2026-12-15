@@ -4,6 +4,7 @@
 //! visible placeholders and never interpreted, and the buffer keeps the
 //! newest [`SHELL_MAX_LINES`] lines.
 
+use super::text::sanitize;
 use crate::theme;
 use crate::widgets::muted;
 use aemu_core::{Command, ToolCommand, UserError};
@@ -16,13 +17,11 @@ pub const SHELL_MAX_LINES: usize = 2_000;
 pub const SHELL_HISTORY: usize = 100;
 /// The longest line that can be typed (the core refuses more).
 pub const SHELL_INPUT_MAX: usize = 4_096;
-/// Characters of an output line kept; the rest is cut.
-const LINE_LIMIT: usize = 4_000;
 
-/// Shown under the header.
 /// Shown when a typed line holds a line break or NUL.
 pub const ONE_LINE: &str = "Enter one line; run several commands one after another.";
 
+/// Shown under the header.
 pub const SHELL_HINT: &str = "Root shell. Each line runs in one session; there's no Ctrl-C, so use Restart shell to stop a command that keeps running.";
 
 /// The id of the input field of device `device`'s Shell tab.
@@ -62,44 +61,6 @@ impl Row {
             Row::Echo(t) | Row::Out(t) => t,
         }
     }
-}
-
-/// A device output line as plain text: control characters (an escape
-/// sequence's ESC included) become their visible "control picture", text
-/// direction overrides are dropped, and a long line is cut.
-/// Characters that show nothing but change how text reads: direction marks and
-/// overrides, zero-width characters, the byte order mark.
-fn is_invisible_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200b}'..='\u{200f}'
-            | '\u{061c}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{feff}'
-    )
-}
-
-fn sanitize(line: String) -> String {
-    let plain = line
-        .chars()
-        .filter(|c| !is_invisible_format(*c))
-        .map(|c| match c {
-            '\t' => c,
-            '\u{7f}' => '\u{2421}',
-            c if c.is_control() && (c as u32) < 0x20 => {
-                char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}')
-            }
-            c if c.is_control() => '\u{fffd}',
-            c => c,
-        })
-        .take(LINE_LIMIT + 1);
-    let mut text: String = plain.collect();
-    if text.chars().count() > LINE_LIMIT {
-        text = text.chars().take(LINE_LIMIT).collect();
-        text.push('…');
-    }
-    text
 }
 
 impl ShellView {
@@ -248,7 +209,7 @@ impl ShellView {
         }
         let input_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let list_height = (ui.available_height() - input_height).max(40.0);
-        output_ui(ui, id, &self.output, list_height);
+        output_ui(ui, id, &self.output, list_height, None);
         self.input_row(ui, id, out);
     }
 
@@ -289,18 +250,22 @@ impl ShellView {
 
 /// The output rows: monospace, one line each, scrolling both ways (long lines
 /// are read by scrolling sideways) and sticking to the bottom. Only the rows
-/// on screen are built.
+/// on screen are built. `scroll_x` scrolls sideways to that offset (tests).
 fn output_ui(
     ui: &mut Ui,
     id: &str,
     output: &VecDeque<Row>,
     height: f32,
+    scroll_x: Option<f32>,
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
     let p = theme::palette_of(ui);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let row_height = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().item_spacing.y;
-    ScrollArea::both()
-        .id_salt(("shell-output", id))
+    let mut area = ScrollArea::both();
+    if let Some(x) = scroll_x {
+        area = area.horizontal_scroll_offset(x);
+    }
+    area.id_salt(("shell-output", id))
         .max_height(height)
         .auto_shrink([false, false])
         .stick_to_bottom(true)
@@ -422,7 +387,7 @@ mod tests {
         v.push_output(vec![
             "\u{1b}[31mred\u{1b}[0m\ttab\u{7}\u{202e}x\u{200e}\u{200b}\u{feff}\u{61c}\u{85}y"
                 .into(),
-            "a".repeat(LINE_LIMIT + 50),
+            "a".repeat(crate::panels::text::LINE_LIMIT + 50),
         ]);
         let first = v.output[0].text();
         assert!(
@@ -435,7 +400,7 @@ mod tests {
             "{first:?}"
         );
         assert!(!first.contains(['\u{202e}', '\u{200e}', '\u{200b}', '\u{feff}', '\u{61c}']));
-        assert!(v.output[1].text().chars().count() <= LINE_LIMIT + 1);
+        assert!(v.output[1].text().chars().count() <= crate::panels::text::LINE_LIMIT + 1);
     }
 
     #[test]
@@ -444,11 +409,27 @@ mod tests {
         v.push_output(vec!["x".repeat(1_000)]);
         let ctx = egui::Context::default();
         let mut content = 0.0;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            content = output_ui(ui, "d", &v.output, 200.0).content_size.x;
-        });
-        output.textures_delta.clear();
+        let mut offset = 0.0;
+        // In a 400 point wide window the first pass scrolls right and the
+        // second reads where it is. An area that only scrolls up and down
+        // stays at 0.
+        for scroll_x in [Some(300.0), None] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let o = output_ui(ui, "d", &v.output, 200.0, scroll_x);
+                content = o.content_size.x;
+                offset = o.state.clamped_offset().x;
+            });
+            output.textures_delta.clear();
+        }
         assert!(content > 1_000.0, "{content}");
+        assert!(offset > 0.0, "{offset}");
     }
 
     #[test]

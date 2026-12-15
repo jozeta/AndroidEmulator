@@ -697,8 +697,9 @@ impl DeviceWindow {
         ctx.show_viewport_deferred(self.viewport, builder, move |ui, _class| {
             let mut out = vec![];
             let pick = window_ui(ui, &id, &state, frames.as_deref(), &mut out);
-            // The native picker blocks until the user chooses; the lock is
-            // released, so the app keeps handing events to this window.
+            // The native picker is modal: it blocks the main thread, and with
+            // it every window's event loop, until the user chooses. The lock
+            // is released first, so nothing waits on this window's state.
             if let Some(pick) = pick {
                 out.extend(pickers::commands_for(&id, &pick, pickers::run_pick(&pick)));
             }

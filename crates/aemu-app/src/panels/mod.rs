@@ -12,6 +12,7 @@ pub mod files;
 pub mod logcat;
 pub mod processes;
 pub mod shell;
+pub mod text;
 
 pub use apps::AppsView;
 pub use files::FilesView;
@@ -352,6 +353,9 @@ impl Tools {
             PanelKind::Processes => self.processes.ui(ui, id, device, now, out),
             PanelKind::Files => self.files.ui(ui, id, device, &mut self.pick, out),
             PanelKind::Shell => self.shell.ui(ui, id, out),
+        }
+        if let Some(e) = self.logcat.save_error.take() {
+            self.set_notice(Message::error(e));
         }
     }
 }

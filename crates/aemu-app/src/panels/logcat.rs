@@ -1,10 +1,13 @@
 //! The Logcat tab: the device's log with level, package, tag and text
-//! filters, pause, clear and save. Log lines are untrusted device text: shown
-//! as plain, single-line labels only. The buffer keeps the newest
+//! filters, pause, clear and save. Log lines are untrusted device text: their
+//! tags and messages are made plain when they arrive (see
+//! [`super::text::sanitize`]) and shown as single-line labels only. The
+//! buffer keeps the newest
 //! [`LOG_MAX_LINES`] lines (the core's event channel is unbounded, so this
 //! is the bound), and the filtered view is kept up to date incrementally so
 //! a full buffer stays cheap to filter.
 
+use super::text::sanitize;
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{Command, LogLevel, LogLine, ToolCommand, UserError, format_threadtime};
@@ -85,8 +88,17 @@ pub struct LogBuffer {
     cache: Option<(LogFilter, Vec<usize>)>,
 }
 
+/// `l` with its tag and message made plain.
+fn plain(mut l: LogLine) -> LogLine {
+    l.tag = sanitize(std::mem::take(&mut l.tag));
+    l.message = sanitize(std::mem::take(&mut l.message));
+    l
+}
+
 impl LogBuffer {
+    /// Adds lines from the device, made plain once, here.
     pub fn push(&mut self, lines: Vec<LogLine>) {
+        let lines: Vec<LogLine> = lines.into_iter().map(plain).collect();
         if self.paused {
             self.held.extend(lines);
             let over = self.held.len().saturating_sub(LOG_MAX_LINES);
@@ -173,6 +185,16 @@ impl LogBuffer {
         self.filtered_indices()
     }
 
+    /// The size in bytes of [`export_text`](Self::export_text) for `f`,
+    /// without building it.
+    pub fn export_len(&self, f: &LogFilter) -> usize {
+        self.live
+            .iter()
+            .filter(|l| f.matches(l))
+            .map(|l| format_threadtime(l).len() + 1)
+            .sum()
+    }
+
     /// The lines matching `f` as `logcat -v threadtime` text.
     pub fn export_text(&self, f: &LogFilter) -> String {
         let mut text = String::new();
@@ -201,6 +223,8 @@ pub struct LogcatView {
     pub ended: bool,
     /// Why the stream couldn't start, if it couldn't.
     pub failure: Option<String>,
+    /// Why Save was refused; the panel shows it as a notice.
+    pub save_error: Option<UserError>,
 }
 
 impl LogcatView {
@@ -261,10 +285,23 @@ impl LogcatView {
 
     /// Asks the core to write the filtered lines to a file.
     pub fn save(&mut self, id: &str, out: &mut Vec<Command>) {
-        if self.can_save() {
-            let text = self.buffer.export_text(&self.filter);
-            out.push(tool(id, ToolCommand::SaveLog(text)));
+        self.save_within(id, out, aemu_core::MAX_SAVED_LOG_BYTES);
+    }
+
+    /// [`save`](Self::save) with a size limit of `limit` bytes: a bigger log
+    /// is refused (`save_error`) before its text is built.
+    fn save_within(&mut self, id: &str, out: &mut Vec<Command>, limit: usize) {
+        if !self.can_save() {
+            return;
         }
+        let size = self.buffer.export_len(&self.filter);
+        if size > limit {
+            self.save_error = Some(aemu_core::log_too_big(size));
+            return;
+        }
+        self.save_error = None;
+        let text = self.buffer.export_text(&self.filter);
+        out.push(tool(id, ToolCommand::SaveLog(text)));
     }
 
     pub fn ui(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
@@ -684,6 +721,49 @@ mod tests {
         v.panel_closed("d", &mut out);
         assert_eq!(kinds(&out), ["stop"]);
         assert!(!v.running && !v.ended);
+    }
+
+    #[test]
+    fn device_text_is_made_plain_when_it_arrives() {
+        let mut b = LogBuffer::default();
+        let mut l = line(0);
+        l.tag = "Ta\u{1b}[31mg\u{202e}".into();
+        l.message = "\u{1b}[2Jcleared\u{7}\u{200b} me\tnow".into();
+        b.push(vec![l]);
+        let got = b.line(0).expect("a line");
+        for text in [&got.tag, &got.message] {
+            assert!(
+                !text.chars().any(|c| c.is_control() && c != '\t'),
+                "{text:?}"
+            );
+            assert!(!text.contains(['\u{202e}', '\u{200b}']), "{text:?}");
+        }
+        assert!(got.message.contains("[2Jcleared"), "{:?}", got.message);
+        assert!(got.message.ends_with("me\tnow"), "{:?}", got.message);
+        // Lines held while paused are made plain too.
+        b.set_paused(true);
+        let mut l = line(1);
+        l.message = "\u{1b}x".into();
+        b.push(vec![l]);
+        b.set_paused(false);
+        assert_eq!(b.line(1).map(|l| l.message.as_str()), Some("\u{241b}x"));
+    }
+
+    #[test]
+    fn a_log_too_big_to_save_is_refused_before_it_is_built() {
+        let mut v = LogcatView::default();
+        v.buffer.push(fixture());
+        let size = NOTES.len();
+        let mut out = vec![];
+        v.save_within("d", &mut out, size - 1);
+        assert!(out.is_empty(), "nothing sent: {out:?}");
+        let e = v.save_error.take().expect("an error");
+        assert_eq!(e.title, aemu_core::log_too_big(size).title);
+        assert_eq!(e.details, format!("{size} bytes"));
+        // Exactly at the limit is fine.
+        v.save_within("d", &mut out, size);
+        assert!(v.save_error.is_none());
+        assert_eq!(commands(&out).len(), 1);
     }
 
     #[test]

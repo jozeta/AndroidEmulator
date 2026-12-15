@@ -30,8 +30,9 @@ pub use commands::Command;
 pub use frames::FrameStore;
 pub use settings::{DEFAULT_ADB_PORT, Settings};
 pub use tools::{
-    AppAction, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS, NO_ROOT, PackageInfo,
-    ProcessInfo, ToolCommand, ToolUpdate, format_threadtime, valid_package_name,
+    AppAction, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS, MAX_SAVED_LOG_BYTES,
+    NO_ROOT, PackageInfo, ProcessInfo, ToolCommand, ToolUpdate, format_threadtime, log_too_big,
+    valid_package_name,
 };
 
 use aemu_platform::Host;
