@@ -509,20 +509,22 @@ impl Adb {
             return Ok(());
         }
         Err(AdbError::DeviceRefused {
-            reason: last_message_line(&text),
+            reason: crate::sanitize_line(&last_message_line(&text), false),
         })
     }
 
     /// Whether `run-as <pkg>` works, which only a debuggable app allows: the
     /// device's own answer, unlike the flag text of `dumpsys package` (which
-    /// an app can forge). A failed run is `false`.
+    /// an app can forge). A failed `run-as` is `false`; adb itself failing
+    /// (`error: device offline`) is an error, not an answer.
     pub async fn is_debuggable(&self, serial: &str, pkg: &str) -> Result<bool, AdbError> {
         validate_serial(serial)?;
         validate_package(pkg)?;
-        Ok(self
-            .shell_exec(serial, &["run-as", pkg, "true"])
-            .await?
-            .success)
+        let exec = self.shell_exec(serial, &["run-as", pkg, "true"]).await?;
+        if !exec.success && exec.stderr.contains("error:") {
+            return Err(exec.into_failed());
+        }
+        Ok(exec.success)
     }
 
     /// `adb push <local> <remote_dir>`.
@@ -1226,6 +1228,38 @@ mod tests {
             &argv(&log),
             &["'cmd'", "'appops'", "'get'", "'com.example.notes'"]
         ));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reason_is_plain_text() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*\"'pm' 'revoke'\"*", "bad \u{202e}name\u{7}\n").exit(1)],
+        );
+        let err = adb
+            .set_permission(S, "com.example.notes", "android.permission.CAMERA", false)
+            .await
+            .expect_err("refused");
+        let AdbError::DeviceRefused { reason } = err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            !reason.contains('\u{202e}') && !reason.contains('\u{7}'),
+            "{reason:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_adb_failure_is_not_an_answer_about_debuggable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*run-as*", "")
+                .then("echo 'error: device offline' >&2")
+                .exit(1)],
+        );
+        assert!(adb.is_debuggable(S, "com.example.notes").await.is_err());
     }
 
     #[tokio::test]

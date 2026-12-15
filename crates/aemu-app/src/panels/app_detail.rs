@@ -79,6 +79,13 @@ pub fn can_change(p: &Permission) -> Result<(), &'static str> {
     }
 }
 
+/// Why the lists are read-only: a report that looks forged can't be trusted
+/// to say what a change would do.
+pub fn changes_blocked(info: &AppInfo) -> Option<&'static str> {
+    info.tampered
+        .then_some("This app's report looks forged, so changes are off")
+}
+
 /// The name without the `android.permission.` prefix.
 pub fn short_permission(name: &str) -> &str {
     name.strip_prefix("android.permission.").unwrap_or(name)
@@ -322,9 +329,13 @@ fn loaded(
             });
             muted(ui, "Opens the folder in the Files tab.");
         });
+    let blocked = changes_blocked(info);
+    if blocked.is_some() {
+        *pending = None;
+    }
     confirm_bar(ui, &info.package, pending, actions);
-    permissions_section(ui, &detail.permissions, pending);
-    ops_section(ui, &detail.ops, pending);
+    permissions_section(ui, &detail.permissions, pending, blocked);
+    ops_section(ui, &detail.ops, pending, blocked);
 }
 
 /// The yes/no line for the change waiting to be confirmed.
@@ -359,7 +370,12 @@ fn confirm_bar(
     }
 }
 
-fn permissions_section(ui: &mut Ui, permissions: &[Permission], pending: &mut Option<Pending>) {
+fn permissions_section(
+    ui: &mut Ui,
+    permissions: &[Permission],
+    pending: &mut Option<Pending>,
+    blocked: Option<&'static str>,
+) {
     CollapsingHeader::new(format!("Permissions ({})", permissions.len()))
         .default_open(false)
         .show(ui, |ui| {
@@ -369,7 +385,7 @@ fn permissions_section(ui: &mut Ui, permissions: &[Permission], pending: &mut Op
             for p in permissions {
                 ui.horizontal(|ui| {
                     let mut on = p.granted;
-                    let can = can_change(p);
+                    let can = blocked.map_or_else(|| can_change(p), Err);
                     let check = ui.add_enabled(can.is_ok(), Checkbox::new(&mut on, ""));
                     let check = match can {
                         Err(reason) => check.on_disabled_hover_text(reason),
@@ -391,7 +407,12 @@ fn permissions_section(ui: &mut Ui, permissions: &[Permission], pending: &mut Op
         });
 }
 
-fn ops_section(ui: &mut Ui, ops: &[AppOp], pending: &mut Option<Pending>) {
+fn ops_section(
+    ui: &mut Ui,
+    ops: &[AppOp],
+    pending: &mut Option<Pending>,
+    blocked: Option<&'static str>,
+) {
     CollapsingHeader::new(format!("App ops ({})", ops.len()))
         .default_open(false)
         .show(ui, |ui| {
@@ -401,7 +422,7 @@ fn ops_section(ui: &mut Ui, ops: &[AppOp], pending: &mut Option<Pending>) {
             for op in ops {
                 ui.horizontal(|ui| {
                     let current = AppOpMode::from_arg(&op.mode);
-                    let can = valid_app_op(&op.name);
+                    let can = valid_app_op(&op.name) && blocked.is_none();
                     let shown = truncate(&op.mode, 20);
                     ui.add_enabled_ui(can, |ui| {
                         ComboBox::from_id_salt(("op", &op.name))
@@ -561,6 +582,35 @@ mod tests {
         );
         let odd = perm("CAMERA;reboot", PermKind::Runtime);
         assert!(can_change(&odd).is_err());
+    }
+
+    #[test]
+    fn a_forged_report_makes_the_lists_read_only() {
+        let mut i = empty();
+        assert!(changes_blocked(&i).is_none());
+        i.tampered = true;
+        assert!(changes_blocked(&i).is_some());
+        // A question left open when the card turns out forged is dropped.
+        let ctx = egui::Context::default();
+        let detail = AppDetail {
+            info: i,
+            debuggable: None,
+            permissions: vec![perm("android.permission.CAMERA", PermKind::Runtime)],
+            ops: vec![],
+        };
+        let mut view = DetailView {
+            state: DetailState::Loaded(Box::new(detail)),
+            pending: Some(Pending::Permission {
+                name: "android.permission.CAMERA".into(),
+                grant: true,
+            }),
+            ..DetailView::new("com.example.notes")
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(ui_actions(ui, &mut view), DetailActions::default());
+        });
+        output.textures_delta.clear();
+        assert!(view.pending.is_none());
     }
 
     #[test]

@@ -129,6 +129,9 @@ pub fn parse_app_ops(out: &str) -> Vec<AppOp> {
         if !valid_app_op(name) {
             continue;
         }
+        if ops.iter().any(|o: &AppOp| o.name == name) {
+            continue;
+        }
         let mode = rest.split(';').next().unwrap_or("").trim();
         let mode = mode.split_whitespace().next().unwrap_or("");
         ops.push(AppOp {
@@ -162,9 +165,10 @@ fn scan_permissions(lines: &[&str]) -> (Vec<Permission>, bool) {
     let mut requested: Vec<String> = vec![];
     let mut states: Vec<Permission> = vec![];
     let mut seen = std::collections::HashSet::new();
-    let mut state = |t: &str, kind: PermKind, tampered: &mut bool| {
+    // A state line that isn't one (odd name, no `granted=`, a name given
+    // twice) is skipped: the first one wins, and it only changes what is shown.
+    let mut state = |t: &str, kind: PermKind| {
         let Some((name, rest)) = t.split_once(':') else {
-            *tampered = true;
             return;
         };
         let rest = rest.trim_start();
@@ -173,7 +177,6 @@ fn scan_permissions(lines: &[&str]) -> (Vec<Permission>, bool) {
             || !(granted || rest.starts_with("granted=false"))
             || !seen.insert(name.to_owned())
         {
-            *tampered = true;
             return;
         }
         if states.len() < MAX_PERMISSIONS {
@@ -211,18 +214,16 @@ fn scan_permissions(lines: &[&str]) -> (Vec<Permission>, bool) {
             }
             6 => match block {
                 Block::Requested => {
-                    if valid_permission(t) {
-                        if requested.len() < MAX_PERMISSIONS {
-                            requested.push(t.to_owned());
-                        }
-                    } else {
-                        tampered = true;
+                    // `name` or `name: restricted=true`; anything else is skipped.
+                    let name = t.split(':').next().unwrap_or("").trim();
+                    if valid_permission(name) && requested.len() < MAX_PERMISSIONS {
+                        requested.push(name.to_owned());
                     }
                 }
-                Block::Install => state(t, PermKind::Install, &mut tampered),
+                Block::Install => state(t, PermKind::Install),
                 _ => {}
             },
-            8 if matches!(block, Block::Runtime) => state(t, PermKind::Runtime, &mut tampered),
+            8 if matches!(block, Block::Runtime) => state(t, PermKind::Runtime),
             _ => {}
         }
     }
@@ -283,8 +284,9 @@ const FIELD_INDENT: usize = 4;
 /// runs to the first line that is not indented deeper.
 fn section<'a>(out: &'a str, package: &str) -> Option<(Vec<&'a str>, bool)> {
     let header = format!("Package [{package}]");
-    let blocks = out.lines().filter(|l| l.trim_end() == "Packages:").count();
-    let mut lines = out.lines().skip_while(|l| l.trim_end() != "Packages:");
+    let is_packages = |l: &&str| l.trim_end() == "Packages:" && !l.starts_with(' ');
+    let blocks = out.lines().filter(is_packages).count();
+    let mut lines = out.lines().skip_while(|l| !is_packages(l));
     lines.next()?;
     let block: Vec<&str> = lines
         .take_while(|l| l.trim().is_empty() || leading_spaces(l) > 0)
@@ -337,8 +339,23 @@ const KNOWN_KEYS: &[&str] = &[
     "installPermissionsFixed",
 ];
 
-/// The fields every real section has.
-const REQUIRED_KEYS: &[&str] = &["userId", "versionName", "flags"];
+/// The fields every real section has (`flags` or `pkgFlags` is also needed).
+const REQUIRED_KEYS: &[&str] = &["userId", "versionName"];
+
+/// Keys the card reads that the framework never prints right after
+/// `versionName`: one there is an app's line break in it.
+const NEVER_NEXT: &[&str] = &[
+    "userId",
+    "codePath",
+    "versionCode",
+    "dataDir",
+    "firstInstallTime",
+    "lastUpdateTime",
+    "installerPackageName",
+    "signatures",
+    "flags",
+    "pkgFlags",
+];
 
 fn num<T: std::str::FromStr>(v: &str) -> Option<T> {
     v.trim().parse().ok()
@@ -380,10 +397,10 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Option<AppInfo> {
     for raw in lines.iter().copied() {
         let field = leading_spaces(raw) == FIELD_INDENT;
         let raw_key = raw.trim().split_once('=').map(|(k, _)| k);
-        let known = field && raw_key.is_some_and(|k| KNOWN_KEYS.contains(&k));
-        // The framework prints the next field right after `versionName`: an
-        // app's own line breaks in it show up as anything else.
-        if after_version && !known {
+        // After `versionName` comes another `key=value` field of the
+        // framework's, never one the card reads: an app's own line breaks in
+        // the name show up as anything else. New fields are fine.
+        if after_version && !(field && raw_key.is_some_and(|k| !NEVER_NEXT.contains(&k))) {
             tampered = true;
         }
         after_version = field && raw_key == Some("versionName");
@@ -436,7 +453,8 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Option<AppInfo> {
             _ => {}
         }
     }
-    tampered |= !REQUIRED_KEYS.iter().all(|k| seen.contains(k));
+    tampered |= !REQUIRED_KEYS.iter().all(|k| seen.contains(k))
+        || !(seen.contains("flags") || seen.contains("pkgFlags"));
     info.tampered = tampered;
     Some(info)
 }
@@ -603,8 +621,11 @@ mod tests {
             "versionName=1.4.2\n    pkgFlags=[ SYSTEM ]\n    dataDir=/evil",
         );
         assert!(tampered(&forged));
-        let junk = DUMPSYS_PACKAGE_NOTES.replace("versionName=1.4.2", "versionName=1\n    evil=1");
+        let junk = DUMPSYS_PACKAGE_NOTES.replace("versionName=1.4.2", "versionName=1\n    evil");
         assert!(tampered(&junk));
+        let code =
+            DUMPSYS_PACKAGE_NOTES.replace("versionName=1.4.2", "versionName=1\n    codePath=/evil");
+        assert!(tampered(&code));
         let truncating = DUMPSYS_PACKAGE_NOTES.replace("versionName=1.4.2", "versionName=1\nx");
         assert!(tampered(&truncating));
     }
@@ -712,32 +733,89 @@ mod tests {
             ),
         );
         assert!(tampered(&forged));
-        // A state line inside the requested block.
+        // A state line inside the requested block is skipped, not trusted.
         let state = DUMPSYS_PACKAGE_NOTES.replace(
             last,
             &format!("{last}      android.permission.CAMERA: granted=true\n"),
         );
-        assert!(tampered(&state));
+        assert!(!tampered(&state));
+        let p = parse_permissions(&state, PKG);
+        assert!(find(&p, "CAMERA").granted && p.len() == 4);
         // A forged field line from a later permission name.
         let field =
             DUMPSYS_PACKAGE_NOTES.replace(last, &format!("{last}    pkgFlags=[ SYSTEM ]\n"));
         assert!(tampered(&field));
-        // A name that cannot be a permission, and a second state for one.
+        // A name that cannot be a permission, and a second state for one,
+        // are only skipped (the first state wins).
         let odd =
             DUMPSYS_PACKAGE_NOTES.replace("android.permission.INTERNET: granted", "a;b: granted");
-        assert!(tampered(&odd));
+        assert!(!tampered(&odd));
+        assert!(parse_permissions(&odd, PKG).iter().all(|p| p.name != "a;b"));
         let net = "      android.permission.INTERNET: granted=true\n";
         let dup = DUMPSYS_PACKAGE_NOTES.replace(
             net,
             &format!("{net}      android.permission.INTERNET: granted=false\n"),
         );
-        assert!(tampered(&dup));
+        assert!(!tampered(&dup));
+        assert!(find(&parse_permissions(&dup, PKG), "INTERNET").granted);
         // A second runtime block.
         let rt = DUMPSYS_PACKAGE_NOTES.replace(
             "      gids=[3003]\n",
             "      runtime permissions:\n      gids=[3003]\n",
         );
         assert!(tampered(&rt));
+    }
+
+    #[test]
+    fn requested_permissions_may_carry_a_suffix() {
+        let restricted = DUMPSYS_PACKAGE_NOTES.replace(
+            "      android.permission.READ_CONTACTS\n",
+            "      android.permission.READ_CONTACTS: restricted=true\n      weird line here\n",
+        );
+        assert!(!tampered(&restricted));
+        let p = parse_permissions(&restricted, PKG);
+        assert_eq!(p.len(), 4);
+        assert!(!find(&p, "READ_CONTACTS").granted);
+    }
+
+    #[test]
+    fn new_fields_and_either_flags_line_are_not_tampering() {
+        let new_key = DUMPSYS_PACKAGE_NOTES.replace(
+            "usesNonSdkApi=false",
+            "someNewField=1\n    usesNonSdkApi=false",
+        );
+        assert!(!tampered(&new_key));
+        let only_pkg_flags = DUMPSYS_PACKAGE_NOTES.replace(
+            "    flags=[ DEBUGGABLE HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP ]\n",
+            "",
+        );
+        assert!(!tampered(&only_pkg_flags));
+        let no_flags = only_pkg_flags.replace("    pkgFlags=", "    other=");
+        assert!(tampered(&no_flags));
+    }
+
+    #[test]
+    fn only_a_packages_line_at_column_zero_counts() {
+        let indented = DUMPSYS_PACKAGE_NOTES.replace(
+            "Activity Resolver Table:\n",
+            "Activity Resolver Table:\n  Packages:\n",
+        );
+        let i = parse_dumpsys_package(&indented, PKG).expect("section");
+        assert!(!i.tampered);
+        assert_eq!(i.uid, Some(10190));
+    }
+
+    #[test]
+    fn only_a_packages_line_at_column_zero_counts_in_the_count() {
+        let more = format!("{DUMPSYS_PACKAGE_NOTES}  Packages:\n");
+        assert!(!tampered(&more));
+    }
+
+    #[test]
+    fn app_ops_with_a_repeated_name_keep_the_first() {
+        let ops = parse_app_ops("CAMERA: allow\nCAMERA: deny\nMIC: ignore\n");
+        let got: Vec<(&str, &str)> = ops.iter().map(|o| (&*o.name, &*o.mode)).collect();
+        assert_eq!(got, [("CAMERA", "allow"), ("MIC", "ignore")]);
     }
 
     #[test]
