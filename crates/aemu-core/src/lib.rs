@@ -15,6 +15,7 @@ mod media;
 mod settings;
 mod state;
 mod supervisor;
+mod tools;
 
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
@@ -28,6 +29,10 @@ pub use aemu_sdk::{
 pub use commands::Command;
 pub use frames::FrameStore;
 pub use settings::{DEFAULT_ADB_PORT, Settings};
+pub use tools::{
+    AppAction, DirListing, FileEntry, FileKind, LogLevel, LogLine, NO_ROOT, PackageInfo,
+    ProcessInfo, ToolCommand, ToolUpdate, format_threadtime, valid_package_name,
+};
 
 use aemu_platform::Host;
 use aemu_sdk::{ComponentManager, GoogleRepoSource};
@@ -136,6 +141,11 @@ pub enum Event {
     },
     /// Text for the clipboard.
     Clipboard(String),
+    /// The answer to (or output of) a developer tool command for a device.
+    Tool {
+        id: String,
+        update: ToolUpdate,
+    },
     Error(UserError),
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
@@ -174,6 +184,9 @@ pub struct CoreOptions {
     /// How often a running device is asked whether its screen is on
     /// (default 2 s; tests make it shorter).
     pub screen_poll_interval: Duration,
+    /// Folder that gets an `AndroidEmulator` subfolder for exported APKs,
+    /// app data and logs (default: the user's Downloads folder).
+    pub exports_dir: Option<PathBuf>,
 }
 
 /// See [`CoreOptions::pick_ports`]: `in_use` -> `(console, grpc)`.
@@ -194,6 +207,7 @@ impl Default for CoreOptions {
             sources: None,
             pick_ports: None,
             screen_poll_interval: Duration::from_secs(2),
+            exports_dir: None,
         }
     }
 }
@@ -259,6 +273,7 @@ pub fn start_with(
         adb: tokio::sync::Mutex::new(None),
         devices_tx,
         busy: Mutex::default(),
+        root_lock: tokio::sync::Mutex::new(()),
     });
     let thread_core = core.clone();
     let thread = match std::thread::Builder::new()

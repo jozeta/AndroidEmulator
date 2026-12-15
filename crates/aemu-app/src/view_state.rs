@@ -277,6 +277,8 @@ impl ViewState {
             // The device list carries the screen state; windows and the
             // library read it from there.
             Event::ScreenOn { .. } => {}
+            // The tool windows (a later task) show these.
+            Event::Tool { .. } => {}
             Event::Saved { what, path } => {
                 self.push_message(Message::info(format!("{what} saved to {}", path.display())));
             }

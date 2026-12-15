@@ -87,6 +87,8 @@ pub(crate) struct Live {
     pub screen_on: Option<bool>,
     /// Asks the poll to look again soon (after a Power key).
     pub screen_nudge: Arc<tokio::sync::Notify>,
+    /// adbd was restarted as root (Research devices, on first tool use).
+    pub rooted: bool,
 }
 
 impl Live {
@@ -104,6 +106,7 @@ impl Live {
             screen_poll: None,
             screen_on: None,
             screen_nudge: Arc::default(),
+            rooted: false,
         }
     }
 
@@ -116,6 +119,7 @@ impl Live {
         self.grpc_port = None;
         self.recording = None;
         self.screen_on = None;
+        self.rooted = false;
         if let Some(s) = self.stream.take() {
             s.abort();
         }
@@ -138,6 +142,7 @@ pub(crate) struct Knobs {
     pub check_accel: bool,
     pub pick_ports: Option<crate::PortPicker>,
     pub screen_poll_interval: Duration,
+    pub exports_dir: Option<PathBuf>,
 }
 
 impl Knobs {
@@ -155,6 +160,7 @@ impl Knobs {
             check_accel: o.check_accel,
             pick_ports: o.pick_ports.take(),
             screen_poll_interval: o.screen_poll_interval,
+            exports_dir: o.exports_dir.clone(),
         }
     }
 }
@@ -180,6 +186,8 @@ pub(crate) struct Core {
     pub devices_tx: UnboundedSender<DevMsg>,
     /// Devices whose files are being copied or deleted.
     pub busy: Mutex<std::collections::HashSet<String>>,
+    /// Serialises `adb root` so concurrent tool commands ask only once.
+    pub root_lock: tokio::sync::Mutex<()>,
 }
 
 impl Core {

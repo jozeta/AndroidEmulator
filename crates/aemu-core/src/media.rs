@@ -38,7 +38,7 @@ fn output_dir(core: &SharedCore) -> PathBuf {
 
 /// A path in `dir` named `<stem>.<ext>` that does not exist yet (adds `-2`,
 /// `-3`, ... if needed).
-fn free_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+pub(crate) fn free_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let mut p = dir.join(format!("{stem}.{ext}"));
     let mut n = 2;
     while p.exists() {
@@ -46,6 +46,43 @@ fn free_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         n += 1;
     }
     p
+}
+
+/// A host file name made from untrusted text (a package name, a device file
+/// name): only letters, digits, `.`, `_`, `-` and spaces stay, everything
+/// else becomes `_`; no leading dots or spaces (hidden files, options), no
+/// trailing dots or spaces (Windows), at most 100 characters, never empty.
+#[allow(dead_code)] // used by the export tools of later tasks
+pub(crate) fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(100)
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "file".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// `<Downloads>/AndroidEmulator`: where exported APKs, app data and logs go.
+#[allow(dead_code)] // used by the export tools of later tasks
+pub(crate) fn exports_dir(core: &crate::state::Core) -> PathBuf {
+    let downloads = core.knobs.exports_dir.clone().unwrap_or_else(|| {
+        directories::UserDirs::new()
+            .and_then(|u| u.download_dir().map(Path::to_path_buf))
+            .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join("Downloads")))
+            .unwrap_or_else(|| PathBuf::from("Downloads"))
+    });
+    downloads.join("AndroidEmulator")
 }
 
 fn save_error(e: impl std::fmt::Display) -> UserError {
@@ -344,6 +381,18 @@ mod tests {
         assert_eq!(t.len(), 15, "{t}");
         assert_eq!(&t[8..9], "-");
         assert!(t.chars().filter(|c| *c != '-').all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn safe_file_names_are_plain() {
+        assert_eq!(safe_file_name("com.example.notes"), "com.example.notes");
+        assert_eq!(safe_file_name("../../etc/passwd"), "_.._etc_passwd");
+        assert_eq!(safe_file_name("..hidden"), "hidden");
+        assert_eq!(safe_file_name("a:b*c?.txt. "), "a_b_c_.txt");
+        assert_eq!(safe_file_name("..."), "file");
+        assert_eq!(safe_file_name(""), "file");
+        assert_eq!(safe_file_name("na\u{202e}me\n"), "na_me_");
+        assert_eq!(safe_file_name(&"x".repeat(300)).len(), 100);
     }
 
     #[test]

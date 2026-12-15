@@ -92,6 +92,12 @@ pub enum Command {
     /// (or an `Event::Error` if the values are refused). The channel and
     /// `stop_devices_on_quit` apply at once; the adb port after a restart.
     UpdateSettings(crate::Settings),
+    /// A developer tool command for a running device; answered with
+    /// `Event::Tool` (see [`crate::ToolCommand`]).
+    Tool {
+        id: String,
+        cmd: crate::ToolCommand,
+    },
     /// Run the hardware acceleration check again (answered with `Event::Accel`).
     CheckAccel,
     /// Stop (or detach from) devices as the setting says, stop adb, then
@@ -240,6 +246,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
                 }
             });
         }
+        Command::Tool { id, cmd } => crate::tools::handle(core, id, cmd),
         // Handled by the command loop.
         Command::Quit => {}
     }
