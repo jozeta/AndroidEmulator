@@ -90,11 +90,29 @@ const STACK_SIZE: usize = 8 << 20;
 /// Abandoned workers whose thread is still running, for the whole app.
 static ABANDONED: AtomicUsize = AtomicUsize::new(0);
 
-/// Settings a test can shorten.
+type OpenFn = Box<dyn FnOnce() -> Result<Database, SqlError> + Send>;
+type Handler = fn(&Database, DbRequest) -> DbResponse;
+
+/// Settings a test can shorten or replace.
 struct WorkerOptions {
     timeout: Duration,
     answer_deadline: Duration,
     abandoned: &'static AtomicUsize,
+    /// Opens the database instead of `Database::open_with_timeout`.
+    open: Option<OpenFn>,
+    handler: Handler,
+}
+
+impl WorkerOptions {
+    fn new(timeout: Duration, answer_deadline: Duration, abandoned: &'static AtomicUsize) -> Self {
+        WorkerOptions {
+            timeout,
+            answer_deadline,
+            abandoned,
+            open: None,
+            handler: handle,
+        }
+    }
 }
 
 /// What the worker thread and its handle share.
@@ -138,6 +156,24 @@ impl Drop for Finished {
     }
 }
 
+/// Marks the thread busy (opening the database or running a request) for
+/// the answer deadline, and clears the mark when the work ends, a panic
+/// included, so a dead thread is never taken for a stuck one.
+struct Busy<'a>(&'a Mutex<Option<Instant>>);
+
+impl<'a> Busy<'a> {
+    fn start(running: &'a Mutex<Option<Instant>>) -> Self {
+        *lock(running) = Some(Instant::now());
+        Busy(running)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        *lock(self.0) = None;
+    }
+}
+
 enum State {
     Running,
     /// The running request didn't answer in time; new requests are refused.
@@ -171,11 +207,7 @@ impl DbWorker {
     pub fn spawn(path: PathBuf) -> DbWorker {
         Self::spawn_with_options(
             path,
-            WorkerOptions {
-                timeout: QUERY_TIMEOUT,
-                answer_deadline: ANSWER_DEADLINE,
-                abandoned: &ABANDONED,
-            },
+            WorkerOptions::new(QUERY_TIMEOUT, ANSWER_DEADLINE, &ABANDONED),
         )
     }
 
@@ -196,17 +228,14 @@ impl DbWorker {
         } else {
             let thread_shared = Arc::clone(&shared);
             let timeout = options.timeout;
+            let open = options
+                .open
+                .unwrap_or_else(|| Box::new(move || Database::open_with_timeout(&path, timeout)));
+            let handler = options.handler;
             let started = std::thread::Builder::new()
                 .name("aemu-sqlite".into())
                 .stack_size(STACK_SIZE)
-                .spawn(move || {
-                    serve(
-                        || Database::open_with_timeout(&path, timeout),
-                        request_rx,
-                        out,
-                        thread_shared,
-                    )
-                });
+                .spawn(move || serve(open, handler, request_rx, out, thread_shared));
             match started {
                 Ok(_) => State::Running,
                 Err(_) => {
@@ -259,9 +288,22 @@ impl DbWorker {
         if !matches!(*state, State::Running) {
             return out;
         }
+        // Read before draining: the thread sets `finished` after its last
+        // send, so once it is seen, every answer is already in the channel.
+        let finished = self.shared.finished.load(Ordering::SeqCst);
         for response in self.responses.try_iter() {
             lock(&self.pending).retain(|(t, _)| *t != response.ticket);
             out.push(response);
+        }
+        // A thread that has ended (a panic, say) is not stuck: answer what it
+        // left unanswered, and never count it as given up.
+        if finished {
+            let stopped = SqlError::Other("The database worker has stopped.".into());
+            for (ticket, kind) in lock(&self.pending).drain(..) {
+                out.push(error_answer(ticket, kind, stopped.clone()));
+            }
+            *state = State::Refused(stopped);
+            return out;
         }
         let stuck = {
             let running = lock(&self.shared.running);
@@ -310,13 +352,18 @@ impl Drop for DbWorker {
 }
 
 fn serve(
-    open: impl FnOnce() -> Result<Database, SqlError>,
+    open: OpenFn,
+    handler: Handler,
     requests: mpsc::Receiver<DbRequest>,
     out: mpsc::Sender<DbResponse>,
     shared: Arc<Shared>,
 ) {
     let _finished = Finished(Arc::clone(&shared));
-    let db = open();
+    // A schema load that never ends is given up like a stuck request.
+    let db = {
+        let _busy = Busy::start(&shared.running);
+        open()
+    };
     if let Ok(db) = &db {
         *lock(&shared.interrupt) = Some(db.interrupt_handle());
         // Dropped before the first statement: a drop that raced the open
@@ -330,12 +377,13 @@ fn serve(
         if shared.closed.load(Ordering::SeqCst) {
             break;
         }
-        *lock(&shared.running) = Some(Instant::now());
-        let response = match &db {
-            Ok(db) => handle(db, req),
-            Err(e) => error_answer(req.ticket(), req.kind(), e.clone()),
+        let response = {
+            let _busy = Busy::start(&shared.running);
+            match &db {
+                Ok(db) => handler(db, req),
+                Err(e) => error_answer(req.ticket(), req.kind(), e.clone()),
+            }
         };
-        *lock(&shared.running) = None;
         if shared.closed.load(Ordering::SeqCst) || out.send(response).is_err() {
             break;
         }
@@ -556,11 +604,11 @@ mod tests {
         let abandoned = counter(0);
         let worker = DbWorker::spawn_with_options(
             path,
-            WorkerOptions {
-                timeout: Duration::from_millis(300),
-                answer_deadline: Duration::from_secs(1),
+            WorkerOptions::new(
+                Duration::from_millis(300),
+                Duration::from_secs(1),
                 abandoned,
-            },
+            ),
         );
         worker.send(DbRequest::Query {
             ticket: 5,
@@ -608,15 +656,80 @@ mod tests {
     }
 
     #[test]
+    fn a_handler_panic_never_consumes_an_abandoned_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let abandoned = counter(0);
+        let mut options = WorkerOptions::new(
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+            abandoned,
+        );
+        options.handler = |_, _| panic!("handler failed (deliberate, test)");
+        let worker = DbWorker::spawn_with_options(sample(dir.path()), options);
+        let done = worker.finished_flag();
+        worker.send(DbRequest::Tables { ticket: 1 });
+        // Well past the answer deadline, with the thread already gone.
+        let start = Instant::now();
+        while !done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let got = wait_for(&worker, 1, Duration::from_secs(2));
+        assert_eq!(abandoned.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(&got[..], [DbResponse { ticket: 1, reply: DbReply::Tables(Err(SqlError::Other(m))) }] if m != ABANDONED_MESSAGE),
+            "{got:?}"
+        );
+        assert!(worker.poll().is_empty());
+        assert_eq!(abandoned.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_stuck_open_is_abandoned_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample(dir.path());
+        let abandoned = counter(0);
+        let mut options = WorkerOptions::new(
+            Duration::from_millis(300),
+            Duration::from_millis(300),
+            abandoned,
+        );
+        options.open = Some(Box::new(move || {
+            std::thread::sleep(Duration::from_millis(2_000));
+            Database::open(&path)
+        }));
+        let worker = DbWorker::spawn_with_options(PathBuf::new(), options);
+        let done = worker.finished_flag();
+        worker.send(DbRequest::Tables { ticket: 1 });
+        let got = wait_for(&worker, 1, Duration::from_millis(1_200));
+        assert_eq!(
+            got,
+            vec![DbResponse {
+                ticket: 1,
+                reply: DbReply::Tables(Err(SqlError::Other(ABANDONED_MESSAGE.into())))
+            }]
+        );
+        assert_eq!(abandoned.load(Ordering::SeqCst), 1);
+        // Once the open returns the thread sees it was given up and ends,
+        // leaving the count.
+        let start = Instant::now();
+        while !done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done.load(Ordering::SeqCst));
+        assert_eq!(abandoned.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn too_many_abandoned_workers_refuse_to_open() {
         let dir = tempfile::tempdir().unwrap();
         let worker = DbWorker::spawn_with_options(
             sample(dir.path()),
-            WorkerOptions {
-                timeout: Duration::from_millis(300),
-                answer_deadline: Duration::from_secs(1),
-                abandoned: counter(MAX_ABANDONED),
-            },
+            WorkerOptions::new(
+                Duration::from_millis(300),
+                Duration::from_secs(1),
+                counter(MAX_ABANDONED),
+            ),
         );
         worker.send(DbRequest::Tables { ticket: 1 });
         let got = wait_for(&worker, 1, Duration::from_secs(2));
