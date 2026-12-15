@@ -43,20 +43,29 @@ impl TransferLimits {
 /// How often a running transfer's size and the free disk space are checked.
 const WATCH_EVERY: Duration = Duration::from_millis(250);
 
-/// Whether `written` bytes at `path` break `limits` (free space that can't be
-/// read doesn't stop the transfer).
-fn over_limits(path: &Path, written: u64, limits: TransferLimits) -> Result<(), AdbError> {
+/// Reads the free space of the volume holding a path.
+pub type FreeSpace<'a> = &'a dyn Fn(&Path) -> std::io::Result<u64>;
+
+/// Whether `written` bytes at `path` break `limits`.
+fn over_limits(
+    path: &Path,
+    written: u64,
+    limits: TransferLimits,
+    free: FreeSpace<'_>,
+) -> Result<(), AdbError> {
     if written > limits.max_bytes {
         return Err(AdbError::TooLarge {
             limit: limits.max_bytes,
         });
     }
-    if aemu_platform::free_space(path).is_ok_and(|free| free < limits.min_free) {
-        return Err(AdbError::DiskLow {
+    // A free space that can't be read counts as unsafe, not as plenty.
+    match free(path) {
+        Ok(free) if free >= limits.min_free => Ok(()),
+        Ok(_) => Err(AdbError::DiskLow {
             min_free: limits.min_free,
-        });
+        }),
+        Err(_) => Err(AdbError::FreeSpaceUnknown),
     }
-    Ok(())
 }
 
 /// A directory listing, capped at 5 000 entries.
@@ -346,7 +355,7 @@ impl Adb {
                     let n = tokio::select! {
                         n = stdout.read(&mut chunk) => n?,
                         _ = every.tick() => {
-                            if let Err(e) = over_limits(dest, total, limits) {
+                            if let Err(e) = over_limits(dest, total, limits, &aemu_platform::free_space) {
                                 let _ = child.kill().await;
                                 return Err(e);
                             }
@@ -572,6 +581,24 @@ mod tests {
                 "/tmp/in file",
                 "/sdcard/Download/"
             ]
+        );
+    }
+
+    #[test]
+    fn free_space_that_cannot_be_read_stops_the_transfer() {
+        let limits = TransferLimits {
+            max_bytes: 10,
+            min_free: 100,
+        };
+        let p = Path::new("/x");
+        let unknown = |_: &Path| Err(std::io::Error::other("no volume"));
+        let err = over_limits(p, 1, limits, &unknown).unwrap_err();
+        assert!(matches!(err, AdbError::FreeSpaceUnknown), "{err:?}");
+        assert!(over_limits(p, 1, limits, &|_: &Path| Ok(100)).is_ok());
+        let low = over_limits(p, 1, limits, &|_: &Path| Ok(99)).unwrap_err();
+        assert!(
+            matches!(low, AdbError::DiskLow { min_free: 100 }),
+            "{low:?}"
         );
     }
 

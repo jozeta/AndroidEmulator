@@ -168,6 +168,9 @@ pub(super) fn pull_error(what: &str, e: &AdbError) -> UserError {
     let next = match e {
         AdbError::TooLarge { .. } => "Pulls are limited to 2 GiB. Copy a smaller item.",
         AdbError::DiskLow { .. } => "Free some disk space and try again.",
+        AdbError::FreeSpaceUnknown => {
+            "The free disk space couldn't be read, so nothing was copied. Check the disk and try again."
+        }
         _ => "Check that the file still exists on the device and try again.",
     };
     uerr(format!("Couldn't save {what}"), next, e.to_string())
@@ -416,6 +419,11 @@ fn untar_error(e: &UntarError) -> UserError {
         ),
         UntarError::DiskLow => (
             "Free some disk space and try again.".to_owned(),
+            String::new(),
+        ),
+        UntarError::FreeSpaceUnknown => (
+            "The free disk space couldn't be read, so nothing was copied. Check the disk and try again."
+                .to_owned(),
             String::new(),
         ),
         UntarError::Unreadable(d) => (

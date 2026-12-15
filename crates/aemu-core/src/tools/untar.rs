@@ -36,6 +36,8 @@ pub(crate) enum UntarError {
     TooMany,
     /// The computer's free space fell below the minimum.
     DiskLow,
+    /// The computer's free space could not be read.
+    FreeSpaceUnknown,
     /// The archive isn't a readable tar.
     Unreadable(String),
     /// A local file operation failed.
@@ -180,16 +182,87 @@ pub(crate) fn extract_folder(
     limits: TransferLimits,
     max_entries: u64,
 ) -> Result<Extracted, UntarError> {
-    let mut done = Extracted::default();
-    let mut seen = 0u64;
-    match walk(archive, top, out, limits, max_entries, &mut done, &mut seen) {
-        Ok(()) => Ok(done),
-        Err(UntarError::Unreadable(_)) if seen > 0 => {
-            done.stopped_early = true;
-            Ok(done)
+    let env = Env {
+        free: &aemu_platform::free_space,
+        chunk: CHECK_EVERY,
+    };
+    extract_folder_with(archive, top, out, limits, max_entries, &env)
+}
+
+/// How many bytes of one file are copied between two looks at the free space.
+const CHECK_EVERY: u64 = 64 * 1024 * 1024;
+
+/// What the extraction asks of its surroundings (replaced in tests).
+pub(crate) struct Env<'a> {
+    /// Reads the free space of the volume holding a path.
+    pub free: aemu_adb::FreeSpace<'a>,
+    /// Bytes copied between two looks at the free space.
+    pub chunk: u64,
+}
+
+/// What the walk has done so far.
+#[derive(Default)]
+struct Progress {
+    done: Extracted,
+    /// Entries (other than name headers) read so far.
+    seen: u64,
+}
+
+pub(crate) fn extract_folder_with(
+    archive: &Path,
+    top: &str,
+    out: &Path,
+    limits: TransferLimits,
+    max_entries: u64,
+    env: &Env<'_>,
+) -> Result<Extracted, UntarError> {
+    let mut progress = Progress::default();
+    match walk(archive, top, out, limits, max_entries, env, &mut progress) {
+        Ok(()) => Ok(progress.done),
+        Err(UntarError::Unreadable(_)) if progress.seen > 0 => {
+            progress.done.stopped_early = true;
+            Ok(progress.done)
         }
         Err(e) => Err(e),
     }
+}
+
+/// Whether `size` more bytes would leave less than the floor free. A free
+/// space that can't be read counts as below it.
+fn check_room(
+    env: &Env<'_>,
+    out: &Path,
+    limits: TransferLimits,
+    size: u64,
+) -> Result<(), UntarError> {
+    match (env.free)(out) {
+        Ok(free) if free >= limits.min_free.saturating_add(size) => Ok(()),
+        Ok(_) => Err(UntarError::DiskLow),
+        Err(_) => Err(UntarError::FreeSpaceUnknown),
+    }
+}
+
+/// Copies exactly `size` bytes of `entry` to `dest`, looking at the free space
+/// before every `env.chunk` bytes. Returns the bytes copied.
+fn copy_checked<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    dest: &mut std::fs::File,
+    size: u64,
+    out: &Path,
+    limits: TransferLimits,
+    env: &Env<'_>,
+) -> Result<u64, UntarError> {
+    let mut copied = 0u64;
+    while copied < size {
+        check_room(env, out, limits, size - copied)?;
+        let step = (size - copied).min(env.chunk.max(1));
+        let n = std::io::copy(&mut entry.by_ref().take(step), dest).map_err(UntarError::Io)?;
+        copied += n;
+        if n < step {
+            break;
+        }
+    }
+    Ok(copied)
 }
 
 fn walk(
@@ -198,9 +271,10 @@ fn walk(
     out: &Path,
     limits: TransferLimits,
     max_entries: u64,
-    done: &mut Extracted,
-    seen: &mut u64,
+    env: &Env<'_>,
+    progress: &mut Progress,
 ) -> Result<(), UntarError> {
+    let Progress { done, seen } = progress;
     let unreadable = |e: std::io::Error| UntarError::Unreadable(e.to_string());
     let file = std::fs::File::open(archive).map_err(UntarError::Io)?;
     let mut tar = tar::Archive::new(file);
@@ -273,9 +347,7 @@ fn walk(
         if total > limits.max_bytes {
             return Err(UntarError::TooLarge);
         }
-        if aemu_platform::free_space(out).is_ok_and(|free| free < limits.min_free) {
-            return Err(UntarError::DiskLow);
-        }
+        check_room(env, out, limits, size)?;
         let made = private_dirs(parent).and_then(|()| create_private_file(&target));
         let mut dest = match made {
             Ok(f) => f,
@@ -285,8 +357,7 @@ fn walk(
             }
             Err(e) => return Err(UntarError::Io(e)),
         };
-        let copied =
-            std::io::copy(&mut entry.by_ref().take(size), &mut dest).map_err(UntarError::Io)?;
+        let copied = copy_checked(&mut entry, &mut dest, size, out, limits, env)?;
         if copied != size {
             drop(dest);
             let _ = std::fs::remove_file(&target);
@@ -602,6 +673,55 @@ mod tests {
         assert_eq!(r.files, 1);
         // The half-written file is removed.
         assert_eq!(all(&out), ["a"]);
+    }
+
+    fn with_free<'a>(free: aemu_adb::FreeSpace<'a>, chunk: u64) -> Env<'a> {
+        Env { free, chunk }
+    }
+
+    #[test]
+    fn a_file_needs_room_on_top_of_the_free_space_floor() {
+        let (_tmp, tar, out) = setup(&[file("top/a", &[1u8; 600])]);
+        let limits = TransferLimits {
+            max_bytes: u64::MAX,
+            min_free: 1000,
+        };
+        let tight = |_: &Path| Ok(1500);
+        let err = extract_folder_with(&tar, "top", &out, limits, 100, &with_free(&tight, 1 << 20))
+            .unwrap_err();
+        assert!(matches!(err, UntarError::DiskLow), "{err:?}");
+        let roomy = |_: &Path| Ok(1600);
+        let r = extract_folder_with(&tar, "top", &out, limits, 100, &with_free(&roomy, 1 << 20))
+            .unwrap();
+        assert_eq!(r.files, 1);
+    }
+
+    #[test]
+    fn free_space_that_cannot_be_read_stops_the_extraction() {
+        let (_tmp, tar, out) = setup(&[file("top/a", b"x")]);
+        let unknown = |_: &Path| Err(std::io::Error::other("no volume"));
+        let err = extract_folder_with(&tar, "top", &out, BIG, 100, &with_free(&unknown, 1 << 20))
+            .unwrap_err();
+        assert!(matches!(err, UntarError::FreeSpaceUnknown), "{err:?}");
+    }
+
+    #[test]
+    fn the_free_space_is_checked_again_while_a_big_file_is_copied() {
+        let (_tmp, tar, out) = setup(&[file("top/big", &[1u8; 3000])]);
+        let limits = TransferLimits {
+            max_bytes: u64::MAX,
+            min_free: 0,
+        };
+        // Plenty for the first looks, then the disk fills up.
+        let calls = std::cell::Cell::new(0u32);
+        let filling = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Ok(if calls.get() <= 2 { 10_000 } else { 100 })
+        };
+        let err = extract_folder_with(&tar, "top", &out, limits, 100, &with_free(&filling, 1000))
+            .unwrap_err();
+        assert!(matches!(err, UntarError::DiskLow), "{err:?}");
+        assert!(calls.get() >= 3);
     }
 
     #[test]

@@ -79,6 +79,10 @@ pub enum AdbError {
         /// The minimum free space in bytes.
         min_free: u64,
     },
+    /// The computer's free disk space could not be read, so a transfer can't
+    /// be shown to be safe.
+    #[error("the free disk space on this computer could not be read")]
+    FreeSpaceUnknown,
     /// A local file operation failed.
     #[error("file error: {0}")]
     Io(#[from] std::io::Error),
