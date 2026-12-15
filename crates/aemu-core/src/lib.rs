@@ -11,6 +11,7 @@ mod commands;
 mod components;
 mod devices;
 mod frames;
+mod logevents;
 mod logquery;
 mod media;
 mod secrets;
@@ -31,6 +32,7 @@ pub use aemu_sdk::{
 };
 pub use commands::Command;
 pub use frames::FrameStore;
+pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{IsKey, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError, parse_log_time_ms};
 pub use secrets::*;
 pub use settings::{

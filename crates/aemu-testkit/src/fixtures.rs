@@ -41,6 +41,25 @@ pub const LOGCAT_THREADTIME: &str = "\
 12-15 10:23:46.121  1830  2101 F libc    : Fatal signal 6 (SIGABRT)
 ";
 
+pub const LOGCAT_CRASH: &str = "\
+--------- beginning of main
+12-15 10:23:45.678  1830  1851 I ActivityManager: Start proc 4021:com.example.notes/u0a190 for pre-top-activity {com.example.notes/com.example.notes.MainActivity}
+12-15 10:23:45.912  4021  4021 D NotesApp: onCreate savedInstanceState=null
+12-15 10:23:46.001  4021  4033 W NotesApp: slow query took 812ms
+12-15 10:23:46.120  4021  4021 E AndroidRuntime: FATAL EXCEPTION: main
+12-15 10:23:46.121  4021  4021 E AndroidRuntime: Process: com.example.notes, PID: 4021
+12-15 10:23:46.122  4021  4021 E AndroidRuntime: java.lang.IllegalStateException: boom
+12-15 10:23:46.123  4021  4021 E AndroidRuntime: \tat com.example.notes.MainActivity.onCreate(MainActivity.java:42)
+12-15 10:23:46.200  1830  1851 I ActivityManager: Process com.example.notes (pid 4021) has died: fg TOP
+12-15 10:23:46.300  4099  4099 D NotesApp: next line of another pid
+12-15 10:23:47.000  1830  1860 E ActivityManager: ANR in com.example.notes (com.example.notes/.MainActivity)
+12-15 10:23:47.001  1830  1860 E ActivityManager: PID: 4021
+12-15 10:23:47.002  1830  1860 E ActivityManager: Reason: Input dispatching timed out
+12-15 10:23:48.000  4033  4033 F libc    : Fatal signal 11 (SIGSEGV), code 1 in tid 4033 (RenderThread)
+12-15 10:23:48.001  4033  4033 F DEBUG   : backtrace:
+12-15 10:23:48.002  4033  4033 F DEBUG   :       #00 pc 0000000000012345  /system/lib64/libc.so (abort+168)
+";
+
 pub const INSTALL_SUCCESS: &str = "\
 Performing Streamed Install
 Success
