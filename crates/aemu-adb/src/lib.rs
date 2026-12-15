@@ -2,7 +2,9 @@
 //! on its own loopback port (never the user's default server on 5037).
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod ops;
 mod parse;
+pub use ops::*;
 pub use parse::*;
 
 use std::ffi::OsString;
@@ -49,6 +51,27 @@ pub enum AdbError {
     /// The device serial has an unsafe or malformed form.
     #[error("invalid device serial")]
     InvalidSerial,
+    /// The device (or `pm`/`monkey`/`install`) refused the request.
+    #[error("the device refused: {reason}")]
+    DeviceRefused {
+        /// Short reason, from device output (untrusted, size-limited).
+        reason: String,
+    },
+    /// A remote path is empty, relative, too long or has control characters.
+    #[error("invalid device path")]
+    InvalidPath,
+    /// A package name does not look like an Android package name.
+    #[error("invalid package name")]
+    InvalidPackage,
+    /// More data than the allowed limit.
+    #[error("the output is larger than the limit of {limit} bytes")]
+    TooLarge {
+        /// The limit in bytes.
+        limit: u64,
+    },
+    /// A local file operation failed.
+    #[error("file error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// A handle to the private adb server.
