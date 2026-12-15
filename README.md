@@ -154,7 +154,8 @@ and Power (gaps separate the groups). The bar under the screen has Back, Home an
 up and down have no buttons, only shortcuts. The window keeps the phone's size and can't be
 resized, so there are no black bars beside the screen; rotating turns it (the phone keeps its
 size, and only shrinks if the turned window wouldn't fit the monitor), and rotating back restores
-it. Power turns the screen off as on a
+it. Until Android has turned, the last picture is dimmed with "Rotating…" and clicks wait; if the
+device doesn't turn within 3 seconds (an app that stays in portrait), the window turns back. Power turns the screen off as on a
 real phone; the device keeps running. The window then says "Screen off" (click it, or press the
 Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks
 whether to **Stop** the device or **Keep running in background**; open it again from the library.

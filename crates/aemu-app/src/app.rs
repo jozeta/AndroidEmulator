@@ -185,6 +185,16 @@ impl App {
         ) {
             ctx.request_repaint_of(viewport);
         }
+        // Library (⌘L) in a device window showed the library. Every
+        // window's flag is taken (no short-circuit).
+        let shown = self
+            .windows
+            .values()
+            .filter(|w| w.take_library_shown())
+            .count();
+        if shown > 0 {
+            self.library_hidden = false;
+        }
         let asked = self
             .windows
             .values()

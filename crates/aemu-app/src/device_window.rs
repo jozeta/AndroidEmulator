@@ -482,6 +482,9 @@ pub struct WindowState {
     toggle_snapshots: bool,
     /// ⌘/ was pressed: the app opens the Shortcuts window.
     shortcuts_requested: bool,
+    /// Library (⌘L) showed the library window (the app clears its hidden
+    /// flag).
+    library_shown: bool,
     /// The orientation the window is shaped for (true: landscape).
     landscape: bool,
     /// When the app sent Rotate; until the turned frames arrive (or
@@ -539,6 +542,7 @@ impl DeviceWindow {
                 snapshot_name: String::new(),
                 toggle_snapshots: false,
                 shortcuts_requested: false,
+                library_shown: false,
                 landscape,
                 rotating: None,
                 turned: None,
@@ -569,6 +573,11 @@ impl DeviceWindow {
         st.device = device.clone();
         st.failure_details = failure;
         true
+    }
+
+    /// Whether Library (⌘L) showed the library since the last call.
+    pub fn take_library_shown(&self) -> bool {
+        std::mem::take(&mut lock(&self.state).library_shown)
     }
 
     /// Whether ⌘/ was pressed since the last call.
@@ -661,6 +670,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // A touch can't stay down while the pointer is elsewhere.
     let pointer_blocked = popup_open || st.asking_close;
     upload_frame(&ctx, st, now);
+    rotation_deadline(&ctx, st, now);
 
     let running = st.device.state == RunState::Running;
     if !running {
@@ -748,6 +758,33 @@ fn upload_frame(ctx: &Context, st: &mut WindowState, now: f64) {
     }
 }
 
+/// A Rotate whose turned frames didn't come within [`ROTATE_WAIT`] (an app
+/// that keeps portrait, or a quiet screen): the window follows the last
+/// frame's orientation. Checked every pass, not only when frames arrive.
+fn rotation_deadline(ctx: &Context, st: &mut WindowState, now: f64) {
+    let Some(since) = st.rotating else {
+        return;
+    };
+    let left = ROTATE_WAIT - (now - since);
+    if left > 0.0 {
+        ctx.request_repaint_after(Duration::from_secs_f64(left));
+        return;
+    }
+    st.rotating = None;
+    if let Some((w, h)) = st.frame_size
+        && w != h
+        && (w > h) != st.landscape
+    {
+        turn_window(ctx, st, w > h);
+    }
+}
+
+/// The frame on screen is from before the window turned.
+fn frame_is_stale(st: &WindowState) -> bool {
+    st.frame_size
+        .is_some_and(|(w, h)| w != h && (w > h) != st.landscape)
+}
+
 /// The display size the window is shaped for.
 fn layout_display(st: &WindowState) -> (u32, u32) {
     turned_to(st.device.resolution, st.landscape)
@@ -820,6 +857,8 @@ fn run_tool(
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+            st.library_shown = true;
+            ctx.request_repaint_of(ViewportId::ROOT);
         }
         // A click toggles the popup itself (it is the popup's button).
         ToolAction::ToggleSnapshots => st.toggle_snapshots |= from_key,
@@ -1008,20 +1047,23 @@ fn screen_ui(
         ctx.request_repaint_after(Duration::from_secs_f64(RESIZE_SETTLE));
     }
 
+    // The emulator sends frames already turned with the device. A frame
+    // from before a turn (until the turned ones arrive) is shown dimmed as
+    // it is, with "Rotating…"; touches wait, as they would land in the wrong
+    // place. It is not turned by hand: which way the device turns is not
+    // known for sure here.
+    let stale = frame_is_stale(st);
     if let (Some(texture), Some(size)) = (&st.texture, st.frame_size) {
-        // The emulator sends frames already turned with the device. Only a
-        // frame from before a turn (until the turned ones arrive) is drawn
-        // turned a quarter clockwise into the new screen, as the phone
-        // itself would look.
-        let stale = size.0 != size.1 && (size.0 > size.1) != st.landscape;
-        if stale {
-            paint_screen(ui.painter(), texture.id(), fit_rect(area, display), true);
+        let tint = if stale {
+            Color32::from_gray(90)
         } else {
-            paint_screen(ui.painter(), texture.id(), fit_rect(area, size), false);
-        }
+            Color32::WHITE
+        };
+        paint_screen(ui.painter(), texture.id(), fit_rect(area, size), tint);
     }
 
     let screen_off = st.device.state == RunState::Running && st.device.screen_on == Some(false);
+    let pointer_blocked = pointer_blocked || stale;
     if pointer_blocked || screen_off {
         // A popup or the close dialog has the pointer, or the screen is off
         // and a click only wakes it: end any touch.
@@ -1056,35 +1098,33 @@ fn screen_ui(
 
     if screen_off {
         screen_off_overlay(ui, area);
+    } else if stale {
+        status_pill(ui, area, "Rotating…");
     } else if st.wait.waiting() {
-        waiting_overlay(ui, area);
+        status_pill(ui, area, "Waiting for the screen…");
     }
 }
 
-/// Draws the screen texture into `rect`, as is or turned a quarter clockwise.
-fn paint_screen(painter: &egui::Painter, texture: egui::TextureId, rect: Rect, turned: bool) {
+/// Draws the screen texture into `rect` with `tint` (white: as is).
+fn paint_screen(painter: &egui::Painter, texture: egui::TextureId, rect: Rect, tint: Color32) {
     let corners = [
         rect.left_top(),
         rect.right_top(),
         rect.right_bottom(),
         rect.left_bottom(),
     ];
-    let mut uvs = [
+    let uvs = [
         Pos2::new(0.0, 0.0),
         Pos2::new(1.0, 0.0),
         Pos2::new(1.0, 1.0),
         Pos2::new(0.0, 1.0),
     ];
-    if turned {
-        // The image's left edge becomes the top edge.
-        uvs.rotate_right(1);
-    }
     let mut mesh = egui::Mesh::with_texture(texture);
     for (pos, uv) in corners.into_iter().zip(uvs) {
         mesh.vertices.push(egui::epaint::Vertex {
             pos,
             uv,
-            color: Color32::WHITE,
+            color: tint,
         });
     }
     mesh.add_triangle(0, 1, 2);
@@ -1235,13 +1275,12 @@ fn screen_off_overlay(ui: &mut Ui, area: Rect) {
     painter.galley(hint_pos, hint, soft);
 }
 
-fn waiting_overlay(ui: &mut Ui, area: Rect) {
+/// A short status ("Waiting for the screen…") at the top of the screen.
+fn status_pill(ui: &mut Ui, area: Rect, text: &str) {
     let p = theme::palette_of(ui);
-    let galley = ui.painter().layout_no_wrap(
-        "Waiting for the screen…".into(),
-        egui::FontId::proportional(13.0),
-        p.text,
-    );
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.into(), egui::FontId::proportional(13.0), p.text);
     let pill = Rect::from_center_size(
         Pos2::new(area.center().x, area.top() + 28.0),
         galley.size() + vec2(24.0, 12.0),
@@ -1982,6 +2021,10 @@ mod tests {
             viewport.iter().any(|c| matches!(c, ViewportCommand::Focus)),
             "{viewport:?}"
         );
+        assert!(
+            w.take_library_shown(),
+            "the app learns the library is shown"
+        );
         // It also shows the library after closing it hid it.
         assert!(
             viewport
@@ -2170,6 +2213,156 @@ mod tests {
             ),
             "{out:?}"
         );
+    }
+
+    /// The screen mesh of the pass, if drawn.
+    fn screen_mesh(w: &DeviceWindow, output: &egui::FullOutput) -> Option<egui::Mesh> {
+        let texture = lock(&w.state).texture.as_ref()?.id();
+        output.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Mesh(m) if m.texture_id == texture => Some((**m).clone()),
+            _ => None,
+        })
+    }
+
+    fn shows_text(output: &egui::FullOutput, text: &str) -> bool {
+        output.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) => t.galley.text() == text,
+            _ => false,
+        })
+    }
+
+    /// Checks that `mesh` draws the image unturned into `rect`.
+    fn assert_unturned(mesh: &egui::Mesh, rect: Rect) {
+        let at = |corner: Pos2| {
+            mesh.vertices
+                .iter()
+                .find(|v| v.pos.distance(corner) < 0.6)
+                .map(|v| v.uv)
+        };
+        assert_eq!(at(rect.left_top()), Some(Pos2::new(0.0, 0.0)), "{mesh:?}");
+        assert_eq!(
+            at(rect.right_bottom()),
+            Some(Pos2::new(1.0, 1.0)),
+            "{mesh:?}"
+        );
+    }
+
+    #[test]
+    fn a_frame_from_before_the_turn_is_dimmed_not_turned_in_both_steps() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let portrait = vec2(444.0, 800.0);
+        // Portrait to landscape.
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::R, false),
+            1.0,
+            portrait,
+            None,
+        );
+        let landscape = inner_sizes(&viewport)[0];
+        push(&w, 342, 760);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.1, landscape, None);
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 342.0));
+        let mesh = screen_mesh(&w, &output).expect("drawn");
+        assert_unturned(&mesh, fit_rect(area, (342, 760)));
+        assert!(
+            mesh.vertices.iter().all(|v| v.color != Color32::WHITE),
+            "dimmed"
+        );
+        assert!(shows_text(&output, "Rotating…"));
+        // The turned frame: full brightness, no label.
+        push(&w, 760, 342);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.2, landscape, None);
+        let mesh = screen_mesh(&w, &output).expect("drawn");
+        assert!(mesh.vertices.iter().all(|v| v.color == Color32::WHITE));
+        assert!(!shows_text(&output, "Rotating…"));
+        // Landscape back to portrait.
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::R, false),
+            2.0,
+            landscape,
+            None,
+        );
+        assert_eq!(inner_sizes(&viewport), [portrait]);
+        push(&w, 760, 342);
+        let (_, output) = run_pass(&ctx, &w, vec![], 2.1, portrait, None);
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 760.0));
+        let mesh = screen_mesh(&w, &output).expect("drawn");
+        assert_unturned(&mesh, fit_rect(area, (760, 342)));
+        assert!(
+            mesh.vertices.iter().all(|v| v.color != Color32::WHITE),
+            "dimmed"
+        );
+        assert!(shows_text(&output, "Rotating…"));
+    }
+
+    #[test]
+    fn touches_and_scrolling_wait_while_the_screen_turns() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::R, false),
+            1.0,
+            vec2(444.0, 800.0),
+            None,
+        );
+        let landscape = inner_sizes(&viewport)[0];
+        push(&w, 342, 760);
+        let centre = Pos2::new(380.0, 171.0);
+        let mut out = vec![];
+        out.extend(
+            pass_in(
+                &ctx,
+                &w,
+                vec![egui::Event::PointerMoved(centre)],
+                1.1,
+                landscape,
+                None,
+            )
+            .0,
+        );
+        out.extend(pass_in(&ctx, &w, vec![click(centre, true)], 1.2, landscape, None).0);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 40.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::NONE,
+        };
+        out.extend(pass_in(&ctx, &w, vec![wheel], 1.3, landscape, None).0);
+        out.extend(pass_in(&ctx, &w, vec![], 1.4, landscape, None).0);
+        assert!(
+            !out.iter()
+                .any(|c| matches!(c, Command::Touch { .. } | Command::Scroll { .. })),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_rotate_with_no_frames_after_it_turns_back_after_the_wait() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let portrait = vec2(444.0, 800.0);
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::R, false),
+            1.0,
+            portrait,
+            None,
+        );
+        let landscape = inner_sizes(&viewport)[0];
+        // A quiet screen sends no frames.
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 2.0, landscape, None);
+        assert!(inner_sizes(&viewport).is_empty(), "{viewport:?}");
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 1.0 + ROTATE_WAIT + 0.1, landscape, None);
+        assert_eq!(inner_sizes(&viewport), [portrait]);
     }
 
     #[test]
