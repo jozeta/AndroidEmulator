@@ -578,9 +578,31 @@ fn app_detail_reads_the_info_card_from_dumpsys() {
         panic!("expected the detail");
     };
     assert_eq!(detail.info.version_name, "1.4.2");
-    assert!(detail.info.debuggable);
+    assert!(detail.info.debuggable && !detail.info.tampered);
+    assert_eq!(detail.debuggable, Some(true));
+    assert!(log_text(&h).contains("'run-as' 'com.example.notes' 'true'"));
     assert!(detail.permissions.is_empty() && detail.ops.is_empty());
     assert!(log_text(&h).contains("'dumpsys' 'package' 'com.example.notes'"));
+    h.quit(true);
+}
+
+#[test]
+fn a_forged_debuggable_flag_does_not_decide_debuggable() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok("*run-as*", "run-as: package not debuggable\n").exit(1),
+        AdbRule::ok(
+            "*exec-out*\"'dumpsys' 'package'\"*",
+            aemu_testkit::fixtures::DUMPSYS_PACKAGE_NOTES,
+        ),
+    ]);
+    let id = h.running(DeviceKind::PlayStore);
+    tool(&h, &id, ToolCommand::AppDetail("com.example.notes".into()));
+    let ToolUpdate::AppDetail(detail) = h.wait_tool(&id, any_update) else {
+        panic!("expected the detail");
+    };
+    assert!(detail.info.debuggable, "the dump says so");
+    assert_eq!(detail.debuggable, Some(false));
     h.quit(true);
 }
 

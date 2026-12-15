@@ -83,16 +83,28 @@ pub fn card_rows(info: &AppInfo) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// What the card says when the dump has extra lines.
+pub const TAMPERED: &str = "This app's report contains extra lines; values may be forged.";
+
 /// The chips under the title: label and what it means. Debuggable and
-/// allowBackup are the ones a researcher looks for.
-pub fn chips(info: &AppInfo) -> Vec<(&'static str, &'static str, ChipKind)> {
+/// allowBackup are the ones a researcher looks for. `debuggable` is the
+/// device's own answer (`run-as`); only when it is unknown is the dump's flag
+/// used, and not at all when the dump looks forged, in which case no flag of
+/// it is shown.
+pub fn chips(
+    info: &AppInfo,
+    debuggable: Option<bool>,
+) -> Vec<(&'static str, &'static str, ChipKind)> {
     let mut chips = vec![];
-    if info.debuggable {
+    if debuggable.unwrap_or(info.debuggable && !info.tampered) {
         chips.push((
             "Debuggable",
             "The app can be debugged and its data read with run-as",
             ChipKind::Risk,
         ));
+    }
+    if info.tampered {
+        return chips;
     }
     if info.allow_backup {
         chips.push((
@@ -137,8 +149,12 @@ fn chip(ui: &mut Ui, text: &str, hover: &str, kind: ChipKind) {
 }
 
 /// The Files links the Data section offers for the app.
-pub fn data_links(info: &AppInfo, device: DeviceKind) -> Vec<ContextLink> {
-    context_links(&info.package, device, Some(info.debuggable))
+pub fn data_links(
+    info: &AppInfo,
+    debuggable: Option<bool>,
+    device: DeviceKind,
+) -> Vec<ContextLink> {
+    context_links(&info.package, device, debuggable)
 }
 
 /// Draws the view; the caller acts on the returned [`DetailActions`].
@@ -174,16 +190,22 @@ pub fn ui(ui: &mut Ui, view: &DetailView, device: DeviceKind) -> DetailActions {
         DetailState::Loaded(detail) => {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| loaded(ui, &detail.info, device, &mut actions))
+                .show(ui, |ui| loaded(ui, detail, device, &mut actions))
                 .inner
         }
     }
     actions
 }
 
-fn loaded(ui: &mut Ui, info: &AppInfo, device: DeviceKind, actions: &mut DetailActions) {
+fn loaded(ui: &mut Ui, detail: &AppDetail, device: DeviceKind, actions: &mut DetailActions) {
+    let info = &detail.info;
+    if info.tampered {
+        let bad = palette_of(ui).bad;
+        ui.add(Label::new(RichText::new(TAMPERED).color(bad)).wrap());
+        ui.add_space(4.0);
+    }
     ui.horizontal_wrapped(|ui| {
-        for (text, hover, kind) in chips(info) {
+        for (text, hover, kind) in chips(info, detail.debuggable) {
             chip(ui, text, hover, kind);
         }
         if ui
@@ -211,7 +233,7 @@ fn loaded(ui: &mut Ui, info: &AppInfo, device: DeviceKind, actions: &mut DetailA
         .default_open(true)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for link in data_links(info, device) {
+                for link in data_links(info, detail.debuggable, device) {
                     let button = ui.add_enabled(link.enabled, Button::new(link.label));
                     let button = match (link.note, link.enabled) {
                         (Some(n), false) => button.on_disabled_hover_text(n),
@@ -249,6 +271,7 @@ mod tests {
             test_only: false,
             system: false,
             signing: String::new(),
+            tampered: false,
         }
     }
 
@@ -279,20 +302,30 @@ mod tests {
 
     #[test]
     fn debuggable_and_allow_backup_show_as_chips() {
-        assert!(chips(&empty()).is_empty());
+        assert!(chips(&empty(), None).is_empty());
         let mut i = empty();
         i.debuggable = true;
         i.allow_backup = true;
-        let names: Vec<&str> = chips(&i).iter().map(|c| c.0).collect();
+        let names: Vec<&str> = chips(&i, None).iter().map(|c| c.0).collect();
         assert_eq!(names, ["Debuggable", "allowBackup"]);
+        // The device's own answer wins over the dump's text.
+        let names: Vec<&str> = chips(&i, Some(false)).iter().map(|c| c.0).collect();
+        assert_eq!(names, ["allowBackup"]);
+        assert_eq!(chips(&empty(), Some(true))[0].0, "Debuggable");
+        // A dump that looks forged shows none of its own flags.
+        i.tampered = true;
+        assert!(chips(&i, None).is_empty());
+        assert_eq!(chips(&i, Some(true)).len(), 1);
     }
 
     #[test]
     fn the_data_link_follows_the_debuggable_flag_on_play_store() {
         let mut i = empty();
-        assert!(!data_links(&i, DeviceKind::PlayStore)[0].enabled);
+        assert!(!data_links(&i, Some(false), DeviceKind::PlayStore)[0].enabled);
+        // The dump's flag is not what decides: the run-as answer is.
         i.debuggable = true;
-        assert!(data_links(&i, DeviceKind::PlayStore)[0].enabled);
+        assert!(!data_links(&i, Some(false), DeviceKind::PlayStore)[0].enabled);
+        assert!(data_links(&i, Some(true), DeviceKind::PlayStore)[0].enabled);
     }
 
     #[test]
@@ -300,6 +333,7 @@ mod tests {
         let ctx = egui::Context::default();
         let detail = AppDetail {
             info: empty(),
+            debuggable: None,
             permissions: vec![],
             ops: vec![],
         };

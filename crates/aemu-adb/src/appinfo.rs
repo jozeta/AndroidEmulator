@@ -1,8 +1,10 @@
 //! The app info card: `dumpsys package <package>` read into [`AppInfo`].
 //! The output is written by the device (an app controls some of its values,
 //! such as `versionName`, and may embed line breaks in them), so the parser
-//! is total, every value is capped and plain text, and a field printed after
-//! `versionName` is read from its last line, the framework's own.
+//! is total, every value is capped and plain text, and it does not guess which
+//! of two competing lines is the framework's: output with a repeated field,
+//! an unexpected line after `versionName`, a missing core field or a second
+//! `Packages:` block or package header is marked [`AppInfo::tampered`].
 
 use crate::{MAX_LINE_BYTES, sanitize_line};
 
@@ -30,6 +32,9 @@ pub struct AppInfo {
     pub system: bool,
     /// The signing certificate digests as the dump prints them.
     pub signing: String,
+    /// The report has extra or repeated lines, so an app may have forged the
+    /// values above (the flags in particular); show them with a warning.
+    pub tampered: bool,
 }
 
 /// One permission of an app (filled in by the permissions task).
@@ -62,29 +67,70 @@ fn leading_spaces(line: &str) -> usize {
 const HEADER_INDENT: usize = 2;
 const FIELD_INDENT: usize = 4;
 
-/// The lines of the package's section of `dumpsys package` output. Only the
-/// top-level `Packages:` block is looked in (an app's own strings elsewhere,
-/// such as intent-filter names in the resolver tables, can't make a section),
-/// the header must be at the framework's indent, and the section runs to the
-/// first line that is not indented deeper. The first such section wins
-/// (another user's copy follows it).
-fn section<'a>(out: &'a str, package: &str) -> Option<Vec<&'a str>> {
+/// The lines of the package's section of `dumpsys package` output, and
+/// whether the output has more than one `Packages:` block or package header.
+/// Only the top-level `Packages:` block is looked in (an app's own strings
+/// elsewhere, such as intent-filter names in the resolver tables, can't make
+/// a section), the header must be at the framework's indent, and the section
+/// runs to the first line that is not indented deeper.
+fn section<'a>(out: &'a str, package: &str) -> Option<(Vec<&'a str>, bool)> {
     let header = format!("Package [{package}]");
+    let blocks = out.lines().filter(|l| l.trim_end() == "Packages:").count();
     let mut lines = out.lines().skip_while(|l| l.trim_end() != "Packages:");
     lines.next()?;
-    let block = lines.take_while(|l| l.trim().is_empty() || leading_spaces(l) > 0);
-    let mut block = block.skip_while(|l| {
-        !(leading_spaces(l) == HEADER_INDENT
+    let block: Vec<&str> = lines
+        .take_while(|l| l.trim().is_empty() || leading_spaces(l) > 0)
+        .collect();
+    let is_header = |l: &str| {
+        leading_spaces(l) == HEADER_INDENT
             && l.trim_start().starts_with(&header)
-            && l.trim_end().ends_with(':'))
-    });
-    block.next()?;
-    Some(
-        block
-            .take_while(|l| l.trim().is_empty() || leading_spaces(l) > HEADER_INDENT)
-            .collect(),
-    )
+            && l.trim_end().ends_with(':')
+    };
+    let first = block.iter().position(|l| is_header(l))?;
+    let headers = block.iter().filter(|l| is_header(l)).count();
+    let lines = block[first + 1..]
+        .iter()
+        .copied()
+        .take_while(|l| l.trim().is_empty() || leading_spaces(l) > HEADER_INDENT)
+        .collect();
+    Some((lines, blocks > 1 || headers > 1))
 }
+
+/// The field keys of a package section (indent 4) as the framework prints
+/// them; the line after `versionName` must be one of them.
+const KNOWN_KEYS: &[&str] = &[
+    "userId",
+    "pkg",
+    "codePath",
+    "resourcePath",
+    "legacyNativeLibraryDir",
+    "extractNativeLibs",
+    "primaryCpuAbi",
+    "secondaryCpuAbi",
+    "versionCode",
+    "minExtensionVersions",
+    "versionName",
+    "usesNonSdkApi",
+    "splits",
+    "apkSigningVersion",
+    "flags",
+    "privateFlags",
+    "pkgFlags",
+    "forceQueryable",
+    "queriesPackages",
+    "queriesIntents",
+    "dataDir",
+    "supportsScreens",
+    "timeStamp",
+    "lastUpdateTime",
+    "firstInstallTime",
+    "installerPackageName",
+    "signatures",
+    "installPermissionsFixed",
+];
+
+/// The fields every real section has.
+const REQUIRED_KEYS: &[&str] = &["userId", "versionName", "flags"];
 
 fn num<T: std::str::FromStr>(v: &str) -> Option<T> {
     v.trim().parse().ok()
@@ -97,7 +143,7 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Option<AppInfo> {
     while !out.is_char_boundary(end) {
         end -= 1;
     }
-    let lines = section(&out[..end], package)?;
+    let (lines, mut tampered) = section(&out[..end], package)?;
     let mut info = AppInfo {
         package: cap(package),
         version_name: String::new(),
@@ -115,26 +161,39 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Option<AppInfo> {
         test_only: false,
         system: false,
         signing: String::new(),
+        tampered: false,
     };
     // Only lines at the framework's field indent count, and the first line
     // of each field wins: text an app controls (permission names, library
     // names) comes later in the section or deeper, never first at that indent.
     let mut seen = std::collections::HashSet::new();
+    let mut after_version = false;
     for raw in lines {
-        if leading_spaces(raw) != FIELD_INDENT {
+        let field = leading_spaces(raw) == FIELD_INDENT;
+        let raw_key = raw.trim().split_once('=').map(|(k, _)| k);
+        let known = field && raw_key.is_some_and(|k| KNOWN_KEYS.contains(&k));
+        // The framework prints the next field right after `versionName`: an
+        // app's own line breaks in it show up as anything else.
+        if after_version && !known {
+            tampered = true;
+        }
+        after_version = field && raw_key == Some("versionName");
+        if !field {
             continue;
         }
         let line = raw.trim();
         let Some((key, v)) = line.split_once('=') else {
             continue;
         };
+        // A repeated field: one of the two is forged, and which is not known.
+        if KNOWN_KEYS.contains(&key) && !seen.insert(key) {
+            tampered = true;
+            continue;
+        }
         let key = match key {
             "flags" => "pkgFlags",
             k => k,
         };
-        if !seen.insert(key) {
-            continue;
-        }
         match key {
             "userId" => info.uid = num(v),
             "codePath" => info.code_path = cap(v),
@@ -168,6 +227,8 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Option<AppInfo> {
             _ => {}
         }
     }
+    tampered |= !REQUIRED_KEYS.iter().all(|k| seen.contains(k));
+    info.tampered = tampered;
     Some(info)
 }
 
@@ -315,5 +376,42 @@ mod tests {
                 .expect("section")
                 .debuggable
         );
+    }
+
+    fn tampered(out: &str) -> bool {
+        parse_dumpsys_package(out, PKG).expect("section").tampered
+    }
+
+    #[test]
+    fn the_real_fixture_is_not_tampered() {
+        assert!(!notes().tampered);
+    }
+
+    #[test]
+    fn line_breaks_in_version_name_mark_the_card_tampered() {
+        let forged = DUMPSYS_PACKAGE_NOTES.replace(
+            "versionName=1.4.2",
+            "versionName=1.4.2\n    pkgFlags=[ SYSTEM ]\n    dataDir=/evil",
+        );
+        assert!(tampered(&forged));
+        let junk = DUMPSYS_PACKAGE_NOTES.replace("versionName=1.4.2", "versionName=1\n    evil=1");
+        assert!(tampered(&junk));
+        let truncating = DUMPSYS_PACKAGE_NOTES.replace("versionName=1.4.2", "versionName=1\nx");
+        assert!(tampered(&truncating));
+    }
+
+    #[test]
+    fn a_repeated_field_or_a_later_forged_line_marks_it_tampered() {
+        let later =
+            DUMPSYS_PACKAGE_NOTES.replace("    User 0:", "    pkgFlags=[ SYSTEM ]\n    User 0:");
+        assert!(tampered(&later));
+    }
+
+    #[test]
+    fn a_second_packages_block_or_header_marks_it_tampered() {
+        let block = format!("{DUMPSYS_PACKAGE_NOTES}Packages:\n  Package [x] (y):\n    userId=1\n");
+        assert!(tampered(&block));
+        let two = parse_dumpsys_package(DUMPSYS_PACKAGE_TWO_USERS, PKG).expect("section");
+        assert!(two.tampered);
     }
 }

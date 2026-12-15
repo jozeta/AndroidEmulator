@@ -133,7 +133,9 @@ impl AppsView {
             // The oldest entry goes.
             known.remove(0);
         }
-        known.push((detail.info.package.clone(), detail.info.debuggable));
+        if let Some(d) = detail.debuggable {
+            known.push((detail.info.package.clone(), d));
+        }
         if let Some(view) = self.detail.as_mut()
             && view.package == detail.info.package
         {
@@ -532,10 +534,12 @@ mod tests {
             test_only: false,
             system: false,
             signing: String::new(),
+            tampered: false,
         };
         info.package = package.into();
         AppDetail {
             info,
+            debuggable: Some(debuggable),
             permissions: vec![],
             ops: vec![],
         }

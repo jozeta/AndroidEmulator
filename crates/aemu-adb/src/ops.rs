@@ -275,6 +275,18 @@ impl Adb {
         Ok(String::from_utf8_lossy(&out.bytes).into_owned())
     }
 
+    /// Whether `run-as <pkg>` works, which only a debuggable app allows: the
+    /// device's own answer, unlike the flag text of `dumpsys package` (which
+    /// an app can forge). A failed run is `false`.
+    pub async fn is_debuggable(&self, serial: &str, pkg: &str) -> Result<bool, AdbError> {
+        validate_serial(serial)?;
+        validate_package(pkg)?;
+        Ok(self
+            .shell_exec(serial, &["run-as", pkg, "true"])
+            .await?
+            .success)
+    }
+
     /// `adb push <local> <remote_dir>`.
     pub async fn push(&self, serial: &str, local: &Path, remote_dir: &str) -> Result<(), AdbError> {
         validate_serial(serial)?;
@@ -764,6 +776,27 @@ mod tests {
         assert!(ends(
             &argv(&log),
             &["'dumpsys'", "'package'", "'com.example.notes'"]
+        ));
+    }
+
+    #[tokio::test]
+    async fn debuggable_is_whether_run_as_works() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        assert!(adb.is_debuggable(S, "com.example.notes").await.expect("ok"));
+        assert!(ends(
+            &argv(&log),
+            &["'run-as'", "'com.example.notes'", "'true'"]
+        ));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*run-as*", "run-as: package not debuggable\n").exit(1)],
+        );
+        assert!(!adb.is_debuggable(S, "com.example.notes").await.expect("ok"));
+        assert!(matches!(
+            adb.is_debuggable(S, "x; sh").await,
+            Err(AdbError::InvalidPackage)
         ));
     }
 

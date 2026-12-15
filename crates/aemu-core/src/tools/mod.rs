@@ -92,6 +92,9 @@ pub const NO_ROOT: &str = "Play Store devices can't run as root. Use a Research 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppDetail {
     pub info: AppInfo,
+    /// Whether `run-as` works for the app (the device's own answer); `None`
+    /// when it could not be asked. The flag in `info` is display only.
+    pub debuggable: Option<bool>,
     pub permissions: Vec<Permission>,
     pub ops: Vec<AppOp>,
 }

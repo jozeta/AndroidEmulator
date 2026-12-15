@@ -124,8 +124,10 @@ pub(crate) async fn detail(
             "",
         )
     })?;
+    let debuggable = t.adb.is_debuggable(&t.serial, package).await.ok();
     Ok(ToolUpdate::AppDetail(Box::new(AppDetail {
         info,
+        debuggable,
         permissions: vec![],
         ops: vec![],
     })))
