@@ -17,6 +17,7 @@ Milestone M2, developer tools:
 - Power turns the screen off and the app now shows it: the window says "Screen off" (a click wakes it) and the library card shows "Running · Screen off".
 - Rotating the device keeps the phone's on-screen size and turns the window with it (shrinking only if it wouldn't fit the monitor); rotating back restores the window. The turned screen shows at once, without waiting for the window to settle.
 - The device window has the phone's size and can't be resized, so no black bars appear beside the screen.
+- Closing the library while a device window is open hides it instead of quitting; Library (⌘L) shows it again, and it returns when the last device window closes.
 - Stopping a recording while its device stops no longer reports a lost recording.
 - The emulator console token is only sent after checking that the device's emulator is still running on that port.
 

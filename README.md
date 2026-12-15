@@ -159,6 +159,12 @@ real phone; the device keeps running. The window then says "Screen off" (click i
 Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks
 whether to **Stop** the device or **Keep running in background**; open it again from the library.
 
+**Hide the library.** While a device window is open, closing the library window only hides it:
+the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)
+shows it again, and it comes back by itself when the last device window closes. With no device
+window open, closing the library quits the app (asking about running devices first). ⌘Q quits
+from any window.
+
 **Keyboard shortcuts.** Every button has a shortcut, shown in its tooltip. They use ⌘ on macOS and
 Ctrl on Windows, and never reach the device as typing.
 

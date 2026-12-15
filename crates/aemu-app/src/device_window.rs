@@ -816,6 +816,8 @@ fn run_tool(
             }
         }
         ToolAction::ShowLibrary => {
+            // Visible: closing the library may have hidden it.
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
         }
@@ -1978,6 +1980,13 @@ mod tests {
         assert!(out.is_empty(), "{out:?}");
         assert!(
             viewport.iter().any(|c| matches!(c, ViewportCommand::Focus)),
+            "{viewport:?}"
+        );
+        // It also shows the library after closing it hid it.
+        assert!(
+            viewport
+                .iter()
+                .any(|c| matches!(c, ViewportCommand::Visible(true))),
             "{viewport:?}"
         );
     }

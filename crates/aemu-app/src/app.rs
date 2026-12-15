@@ -84,6 +84,8 @@ pub struct App {
     windows: BTreeMap<String, DeviceWindow>,
     /// Devices started from the library; their windows open once they run.
     open_when_running: PendingOpens,
+    /// Closing the library hid it (device windows were open).
+    library_hidden: bool,
 }
 
 impl App {
@@ -100,6 +102,7 @@ impl App {
             wizard: None,
             windows: BTreeMap::new(),
             open_when_running: PendingOpens::default(),
+            library_hidden: false,
         };
         app.send(Command::RefreshComponents);
         app
@@ -257,9 +260,25 @@ impl App {
         if !ctx.input(|i| i.viewport().close_requested()) || self.state.quit.is_ready() {
             return;
         }
-        // Keep the window until the devices are handled.
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.request_quit(ctx);
+        match on_library_close(self.windows.len()) {
+            // The device windows keep running; Library (⌘L) shows it again.
+            CloseAction::Hide => {
+                self.library_hidden = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            // Keep the window until the devices are handled.
+            CloseAction::Quit => self.request_quit(ctx),
+        }
+    }
+
+    /// Shows the library again once its last device window is gone.
+    fn reveal_library_if_alone(&mut self, ctx: &egui::Context) {
+        if show_library_again(self.library_hidden, self.windows.len()) {
+            self.library_hidden = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
@@ -476,6 +495,31 @@ fn now_unix() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
+/// What closing the library window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    /// Hide it; the device windows keep running.
+    Hide,
+    /// Quit the app (asking about running devices first).
+    Quit,
+}
+
+/// Closing the library while device windows are open only hides it; with
+/// none open it quits as before.
+pub fn on_library_close(device_windows_open: usize) -> CloseAction {
+    if device_windows_open > 0 {
+        CloseAction::Hide
+    } else {
+        CloseAction::Quit
+    }
+}
+
+/// A hidden library comes back once no device window is left, so the app
+/// never runs without a visible window.
+pub fn show_library_again(hidden: bool, device_windows_open: usize) -> bool {
+    hidden && device_windows_open == 0
+}
+
 impl eframe::App for App {
     /// Runs before every `ui` pass and also while the main window is
     /// minimized or covered (when `ui` doesn't run), so core events and
@@ -484,6 +528,7 @@ impl eframe::App for App {
         self.drain_events(ctx);
         self.handle_close_request(ctx);
         self.sync_windows(ctx);
+        self.reveal_library_if_alone(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -579,6 +624,23 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_the_library_hides_it_while_device_windows_are_open() {
+        assert_eq!(on_library_close(0), CloseAction::Quit);
+        assert_eq!(on_library_close(1), CloseAction::Hide);
+        assert_eq!(on_library_close(3), CloseAction::Hide);
+    }
+
+    #[test]
+    fn a_hidden_library_comes_back_with_the_last_device_window() {
+        assert!(show_library_again(true, 0));
+        assert!(
+            !show_library_again(true, 1),
+            "a device window is still open"
+        );
+        assert!(!show_library_again(false, 0), "it is not hidden");
+    }
 
     fn pass(ctx: &egui::Context, events: Vec<egui::Event>, ui: impl FnMut(&mut Ui)) {
         let input = egui::RawInput {
