@@ -8,12 +8,17 @@
 //! [`window_size_with_panel`]).
 
 pub mod apps;
+pub mod files;
 pub mod logcat;
+pub mod processes;
 
 pub use apps::AppsView;
+pub use files::FilesView;
 pub use logcat::LogcatView;
+pub use processes::ProcessesView;
 
 use crate::device_window::fit_window;
+use crate::pickers::Pick;
 use crate::toolbar::{NAV_BAR_HEIGHT, TOOLBAR_WIDTH};
 use crate::widgets::{self, Message, MessageKind, muted};
 use aemu_core::{Command, DeviceKind, ToolUpdate, UserError};
@@ -131,6 +136,11 @@ pub struct Tools {
     pub notice_at: Option<f64>,
     pub apps: AppsView,
     pub logcat: LogcatView,
+    pub processes: ProcessesView,
+    pub files: FilesView,
+    /// A file picker a tab asked for; the window opens it once its lock is
+    /// released.
+    pub pick: Option<Pick>,
 }
 
 impl Default for Tools {
@@ -142,6 +152,9 @@ impl Default for Tools {
             notice_at: None,
             apps: AppsView::default(),
             logcat: LogcatView::default(),
+            processes: ProcessesView::default(),
+            files: FilesView::default(),
+            pick: None,
         }
     }
 }
@@ -180,11 +193,19 @@ impl Tools {
             ToolUpdate::Logcat(lines) => self.logcat.buffer.push(lines),
             ToolUpdate::LogcatEnded => self.logcat.stream_ended(),
             ToolUpdate::LogcatFailed(e) => self.logcat.failed(&e),
-            // The tabs that show these come later.
-            ToolUpdate::Files { .. }
-            | ToolUpdate::Processes(_)
-            | ToolUpdate::Shell(_)
-            | ToolUpdate::ShellEnded => {}
+            ToolUpdate::Processes(list) => self.processes.set_list(list),
+            ToolUpdate::ProcessesFailed(e) => {
+                self.processes.list_failed();
+                self.set_notice(Message::error(e));
+            }
+            ToolUpdate::Files { path, listing } => self.files.set_listing(&path, listing),
+            ToolUpdate::FilesFailed { path, error } => {
+                if self.files.list_failed(&path) {
+                    self.set_notice(Message::error(error));
+                }
+            }
+            // The shell tab comes later.
+            ToolUpdate::Shell(_) | ToolUpdate::ShellEnded => {}
         }
     }
 
@@ -209,6 +230,8 @@ impl Tools {
     pub fn device_stopped(&mut self) {
         self.apps.device_stopped();
         self.logcat.device_stopped();
+        self.processes.device_stopped();
+        self.files.device_stopped();
     }
 
     pub fn dismiss_notice(&mut self) {
@@ -231,9 +254,12 @@ impl Tools {
     }
 
     /// The device folder dropped files are copied to: the Files tab's folder
-    /// while it shows (the tab isn't there yet, so none).
+    /// while it shows.
     pub fn drop_folder(&self) -> Option<String> {
-        None
+        match self.panel {
+            Some(PanelKind::Files) => self.files.drop_folder(),
+            _ => None,
+        }
     }
 
     /// Draws the notice as a banner; returns whether one was drawn.
@@ -302,9 +328,9 @@ impl Tools {
         match kind {
             PanelKind::Apps => self.apps.ui(ui, id, device, out),
             PanelKind::Logcat => self.logcat.ui(ui, id, out),
-            PanelKind::Processes | PanelKind::Files | PanelKind::Shell => {
-                muted(ui, "Not available yet.");
-            }
+            PanelKind::Processes => self.processes.ui(ui, id, device, now, out),
+            PanelKind::Files => self.files.ui(ui, id, device, &mut self.pick, out),
+            PanelKind::Shell => muted(ui, "Not available yet."),
         }
     }
 }
@@ -509,6 +535,76 @@ mod tests {
         assert!(!t.apps.wants_list());
         t.device_stopped();
         assert!(t.apps.wants_list());
+    }
+
+    fn listing_of(n: usize) -> aemu_core::DirListing {
+        aemu_core::DirListing {
+            entries: (0..n)
+                .map(|i| aemu_core::FileEntry {
+                    name: format!("f{i}"),
+                    kind: aemu_core::FileKind::File,
+                    size: Some(1),
+                    mode: String::new(),
+                    owner: String::new(),
+                    group: String::new(),
+                    modified: String::new(),
+                    link_target: None,
+                })
+                .collect(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn stale_listing_is_ignored() {
+        let mut t = Tools::default();
+        t.files.go("d", "/sdcard".into(), &mut vec![]);
+        t.apply(ToolUpdate::Files {
+            path: "/sdcard".into(),
+            listing: listing_of(1),
+        });
+        t.apply(ToolUpdate::Files {
+            path: "/data".into(),
+            listing: listing_of(3),
+        });
+        assert_eq!(t.files.listing.as_ref().map(|l| l.entries.len()), Some(1));
+        assert_eq!(t.files.path, "/sdcard");
+    }
+
+    #[test]
+    fn failed_lists_stop_the_tabs_waiting() {
+        let mut t = Tools::default();
+        t.files.go("d", "/data".into(), &mut vec![]);
+        t.apply(ToolUpdate::FilesFailed {
+            path: "/other".into(),
+            error: error("old"),
+        });
+        assert!(t.files.loading, "an old failure changes nothing");
+        assert!(t.notice(0.0).is_none());
+        t.apply(ToolUpdate::FilesFailed {
+            path: "/data".into(),
+            error: error("Couldn't open /data"),
+        });
+        assert!(!t.files.loading);
+        assert_eq!(
+            t.notice(0.0).map(|m| m.title.as_str()),
+            Some("Couldn't open /data")
+        );
+        t.apply(ToolUpdate::ProcessesFailed(error("Couldn't list")));
+        assert!(t.processes.loaded && t.processes.failed);
+        t.apply(ToolUpdate::Processes(vec![]));
+        assert!(!t.processes.failed);
+    }
+
+    #[test]
+    fn files_dropped_go_to_the_folder_on_show() {
+        let mut t = Tools::default();
+        t.files.go("d", "/sdcard/x".into(), &mut vec![]);
+        assert_eq!(t.drop_folder(), None, "another tab shows");
+        t.open(PanelKind::Files);
+        assert_eq!(t.drop_folder().as_deref(), Some("/sdcard/x"));
+        t.device_stopped();
+        assert_eq!(t.drop_folder(), None);
     }
 
     #[test]

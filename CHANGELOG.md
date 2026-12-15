@@ -10,6 +10,8 @@ Milestone M2, developer tools:
 - Install APKs by dropping them on a running device's window or with the new Install APK button (⌘I / Ctrl+I); results and errors show in the developer panel or as a slim strip over the screen that touches pass through, or in the library if the window is closed.
 - The keyboard stays with the device while the developer panel is open: Tab, Enter and Space never move to or press the panel's buttons; click the filter to type in it and the screen to type on the device again.
 - Logcat tab: live device log with level, package, tag and text filters, pause and resume, clear, and save of the filtered lines to `Downloads/AndroidEmulator`; the newest 20 000 lines are kept.
+- Processes tab: the device's processes, refreshed every 3 seconds while it shows, with sort, filter, Stop app and Kill (confirmed; Research devices only).
+- Files tab: browse the device's folders with sizes, Pull to `Downloads/AndroidEmulator`, and Push by button or by dropping files while the tab shows.
 - Escape in a panel text field only leaves the field instead of also pressing Back on the device.
 - The toolbar's buttons and gaps get smaller in short (landscape) windows so every button fits.
 - "Use with my tools" now shows the copied line in a popup under the link, with a Copy again button.

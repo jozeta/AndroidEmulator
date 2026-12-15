@@ -324,6 +324,16 @@ fn tool_commands_need_a_running_device() {
     );
     let u = h.wait_tool(&id, any_update);
     assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
+    // The process and file lists are tagged too, so their tabs stop waiting.
+    tool(&h, &id, ToolCommand::ListProcesses);
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::ProcessesFailed(_)), "{u:?}");
+    tool(&h, &id, ToolCommand::ListFiles("/sdcard".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::FilesFailed { path, .. } if path == "/sdcard"),
+        "{u:?}"
+    );
     h.quit(true);
 }
 
@@ -488,9 +498,10 @@ fn a_refused_listing_explains_what_to_do() {
         h.with_adb(&[AdbRule::ok("*\"'ls'\"*", "").exit(1)]);
         let id = h.running(kind);
         tool(&h, &id, ToolCommand::ListFiles("/data".into()));
-        let ToolUpdate::Failed(e) = h.wait_tool(&id, any_update) else {
-            panic!("expected a failure");
+        let ToolUpdate::FilesFailed { path, error: e } = h.wait_tool(&id, any_update) else {
+            panic!("expected a failed listing");
         };
+        assert_eq!(path, "/data");
         assert_eq!(e.title, "Couldn't open /data");
         assert!(e.next_step.contains(part), "{e:?}");
         h.quit(true);
@@ -603,7 +614,10 @@ fn remote_paths_must_be_absolute_and_single_line() {
     ] {
         tool(&h, &id, cmd);
         let u = h.wait_tool(&id, any_update);
-        assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
+        assert!(
+            matches!(u, ToolUpdate::Failed(_) | ToolUpdate::FilesFailed { .. }),
+            "{u:?}"
+        );
     }
     let lines = argv(&h.adb_log);
     assert!(

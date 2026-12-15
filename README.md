@@ -209,6 +209,22 @@ adds them; **Clear** empties the list. **Save** writes the lines the filters sho
 were dropped. If the stream ends or can't start, the tab says so and **Restart** starts it again. In a text
 field, Escape only leaves the field; the next Escape goes to the device as Back.
 
+**Processes.** The Processes tab lists the device's processes (PID, user, name) and refreshes every
+3 seconds while the tab shows; **Refresh** asks at once, and if a refresh fails the list stops
+refreshing until you press it. Click PID, User or Name to sort, and filter by name, user or an exact
+pid. **Stop app** (on app processes) force-stops the app, like Stop in the Apps tab. **Kill** sends
+a kill signal to the process after you confirm; it needs root, so it works on Research devices only
+(on Play Store devices it is disabled, with the reason on hover).
+
+**Files.** The Files tab browses the device's folders. Research devices start at `/` (with root);
+Play Store devices start at `/sdcard` and can't read system folders. Type a folder in the path field
+and press Enter, or use **Up**, **Refresh** and a row's **Open** (folders and links). Each row shows
+the size and the modified time; check the size before you **Pull**, which has no size limit. Pull
+copies the file or folder to `Downloads/AndroidEmulator` and the notice says where. **Push files…**
+copies files from your computer to the folder on show, and so does dropping files on the window
+while Files shows (elsewhere only `.apk` files are installed). Press Refresh to see pushed files.
+Lists show the first 5000 entries of a folder.
+
 **Hide the library.** While a device window is open, closing the library window only hides it:
 the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)
 shows it again, and it comes back by itself when the last device window closes. With no device

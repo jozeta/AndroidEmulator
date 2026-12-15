@@ -734,7 +734,7 @@ fn window_ui(
         accept_frame(&mut st, frame);
     }
     draw(ui, id, &mut st, out);
-    st.pending_pick.take()
+    st.pending_pick.take().or_else(|| st.tools.pick.take())
 }
 
 fn close_window(ctx: &Context, st: &mut WindowState) {

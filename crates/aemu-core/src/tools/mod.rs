@@ -2,7 +2,7 @@
 //! later tasks) files, processes, logcat and a shell. The UI sends
 //! `Command::Tool { id, cmd }` and gets `Event::Tool { id, update }` back;
 //! every failure is a `ToolUpdate::Failed` (`AppsFailed` for `ListApps`, `LogcatFailed` for
-//! `StartLogcat`),
+//! `StartLogcat`, `ProcessesFailed` for `ListProcesses`, `FilesFailed` for `ListFiles`),
 //! never an `Event::Error`, so the tool's window can show it where it
 //! happened.
 
@@ -140,6 +140,13 @@ pub enum ToolUpdate {
     /// `StartLogcat` failed: no stream is running, and no `LogcatEnded`
     /// will follow.
     LogcatFailed(UserError),
+    /// `ListProcesses` failed: the Processes tab stops waiting for a list.
+    ProcessesFailed(UserError),
+    /// `ListFiles` of `path` failed: the Files tab stops waiting for it.
+    FilesFailed {
+        path: String,
+        error: UserError,
+    },
 }
 
 /// A running device as the tools reach it.
@@ -287,11 +294,21 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     let core = core.clone();
     let lists_apps = matches!(cmd, ToolCommand::ListApps { .. });
     let starts_logcat = matches!(cmd, ToolCommand::StartLogcat);
+    let lists_processes = matches!(cmd, ToolCommand::ListProcesses);
+    let listed_path = match &cmd {
+        ToolCommand::ListFiles(path) => Some(path.clone()),
+        _ => None,
+    };
     tokio::spawn(async move {
         let updates = match run(&core, &id, cmd, ticket).await {
             Ok(u) => u,
             Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
             Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
+            Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
+            Err(e) if listed_path.is_some() => vec![ToolUpdate::FilesFailed {
+                path: listed_path.unwrap_or_default(),
+                error: e,
+            }],
             Err(e) => vec![ToolUpdate::Failed(e)],
         };
         for update in updates {
