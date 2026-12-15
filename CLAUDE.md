@@ -10,17 +10,19 @@ toolbox for developers and security researchers. The approved design is
 `docs/superpowers/specs/2026-12-14-androidemulator-design.md`; read it before planning any work.
 The research behind it is in `reports/Android emulator wrapper research.md` (local, gitignored).
 
-Status: milestone M2 (developer tools, version 0.2.0) is implemented on branch
-`m2-developer-tools` and was reviewed per task; its live run on macOS (Research and Play Store
-devices, panels, screenshots) is still pending. Milestone M1 (emulator manager) is merged and passed
+Status: milestone M2b (researcher tools, version 0.3.0) is implemented on branch
+`m2b-researcher-tools` (on top of M2, developer tools, 0.2.0, branch `m2-developer-tools`) and was
+reviewed per task; the live run of M2 and M2b on macOS (Research and Play Store devices, panels,
+new screenshots) is still pending. Not pushed or merged yet. Milestone M1 (emulator manager) is merged and passed
 a live end-to-end run on macOS 2026-12-15 (emulator 37.3.10, Android 16 Research image: boot
 ~40 s, stream, touch, rotate, keys, snapshots, screenshot, recording, stop, quit; gRPC/console/adb
 on loopback only; `~/.android` untouched). Windows is untested. Automating the egui UI with macOS
 accessibility needs the app frontmost and CGEvent mouse-move + click.
 
-**Open release blocker:** third-party license notices (egui fonts OFL-1.1/Ubuntu-font-1.0 and all
-crate licenses) must ship with any distributed binary. Generate a notices file and link it from
-About before the first release.
+**Open release blockers:** (1) third-party license notices (egui fonts OFL-1.1/Ubuntu-font-1.0 and all
+crate licenses, now also `egui_extras`, `rusqlite` with bundled SQLite (public domain), `regex`,
+`flate2`, `quick-xml`) must ship with any distributed binary. Generate a notices file and link it from
+About before the first release. (2) Windows is untested.
 
 ## Decisions (don't reopen without the owner)
 
@@ -41,6 +43,10 @@ About before the first release.
   processes (`aemu-adb` `stream.rs`), and the Shell tab runs `adb shell -t -t` under a local PTY
   (`aemu-adb` `pty.rs`, `portable-pty`; adb only forwards a window size from a real tty) into a
   `vt100` screen in the app (`panels/terminal.rs`); no `adb_client` crate.
+- Secret rules live once in `aemu-core` `secrets.rs` (host regexes and the matching device `grep -E`
+  rules; matches are ranges, never text); command history (`history.rs`) is written only under one
+  strict fail-closed rule; app backups go through our own parser (`backup_format.rs`, never
+  `adb backup`, no restore); the clipboard uses the emulator's gRPC only.
 - SQLite via rusqlite bundled, only in aemu-sqlite, read-only on a pulled copy (authorizer, time
   limit, row and cell caps; the app reaches it only through aemu-core re-exports).
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
@@ -81,10 +87,10 @@ crates/aemu-sdk       component manager: repository XML, licenses, download, ver
 crates/aemu-avd       device profiles, AVD .ini files, snapshots, clone/delete
 crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), logs; feature `test-fakes`
 crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell PTY session (`pty.rs`), install, logcat/adb streams, packages, processes, files; `tests/live_adb.rs` (ignored live check)
-crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `tools/` (apps, logcat, processes, files, `dbcopy` private database copies, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it), `sqlite` re-exports for the UI
+crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `logquery` (Logcat query language), `logevents` (process and crash markers), `secrets` (shared secret rules), `history` (command history store), `backup_format` (backup header and inflation); `tools/` (apps, `backup`, logcat, processes, files, `dbcopy` private database copies, `search`, `access`, `clipboard`, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it), `sqlite` re-exports for the UI
 crates/aemu-sqlite    read-only, capped SQLite access to a pulled database copy (`Database`, `DbWorker` thread, CSV export)
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
-crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer tabs (`database.rs` the SQLite browser), `pickers.rs` file dialogs)
+crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer and researcher tabs (app detail, logcat and `logquery_bar.rs`, processes, files, `viewer.rs`, `find.rs`, `database.rs` the SQLite browser, shell and terminal, adb, `clipboard.rs`), `pickers.rs` file dialogs)
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)
 docs/superpowers/     design specs and implementation plans
 ```
@@ -110,7 +116,7 @@ CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 - Run `/security-review` on changes to certificates, proxy, downloads or parsers.
 - Keep CI (`.github/workflows/ci.yml`) green; record user-visible changes under "Unreleased" in
   `CHANGELOG.md`.
-- Version 0.2.0 (in `VERSION`). Show it in the app (library footer and About window, read from that
+- Version 0.3.0 (in `VERSION`). Show it in the app (library footer and About window, read from that
   file). Bump it on every push that changes the app (patch: fixes, minor: features, major: breaking
   changes), and in the same commit move "Unreleased" under the new version and update the README's
   version and "What's new". Also keep `version` in `[package.metadata.packager]` of

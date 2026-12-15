@@ -110,5 +110,10 @@ mod tests {
             readme.contains(&format!("**Version:** {version}")),
             "README.md does not show version {version}"
         );
+        let changelog = include_str!("../../../CHANGELOG.md");
+        assert!(
+            changelog.contains(&format!("\n## {version} (")),
+            "CHANGELOG.md has no section for version {version}"
+        );
     }
 }

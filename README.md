@@ -6,37 +6,40 @@ Android Studio, no Java), creates phone and tablet devices with or without Googl
 security toolbox: HTTPS interception with certificate management, a traffic inspector, packet
 capture, root shell, Frida and API call recording.
 
-**Version:** 0.2.0 · **Status:** milestones M1 (emulator manager) and M2 (developer tools) are
-implemented; the security toolbox below ("Planned features") comes in later milestones. Started
+**Version:** 0.3.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools) and M2b
+(researcher tools) are implemented; the security toolbox below ("Planned features") comes in later milestones. Started
 2026-12-14.
 
-> M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); M2's live
-> run on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
+> M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); the live
+> run of M2 and M2b on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
 
-### 0.2.0 (2026-12-15, milestone M2: developer tools)
+### 0.3.0 (2026-12-16, milestone M2b: researcher tools)
 
-- A developer panel beside the screen (⌘D / Ctrl+D) with **Apps** (launch, stop, restart, export
-  APK or data), **Logcat** (filters, pause, save), **Processes** (sort, filter, stop, kill),
-  **Files** (browse, pull, push by button or drop), **Shell** (a terminal: a root shell on Research devices, a shell-user shell on Play Store devices) and **adb** (run adb commands on the device).
-- Install APKs by dropping them on the device window or with Install APK (⌘I / Ctrl+I).
-- New toolbar: Library alone at the top, then Install APK and Developer tools; Rotate, Screenshot,
-  Record, Snapshots, Android settings and Power at the bottom; Back, Home and Recents in a bar under
-  the screen. Every button has a shortcut (Ctrl on Windows); ⌘/ lists them.
-- The device window always has the device's size, so no black bars; the developer panel widens it,
-  and while it is open you can drag the window's right edge (or the grip on the panel's left edge)
-  to make the panel wider or narrower. The width is remembered. On macOS the panel opens and closes
-  with the system's own window animation.
-- Rotate toggles portrait and landscape (never upside down) and Android follows, including the
-  home screen.
-- Closing the library while devices run hides it; Library (⌘L) brings it back.
-- Trackpad scrolling, faster touch, a "Screen off" indicator after Power, and "Use with my tools"
-  shows the copied line. The Medium Phone profile is gone (Pixel 9 covers it) and disk use is always
-  shown.
-- Fixes: frames freezing after Rotate, landscape apps shown upside down, a lost-recording message
-  when a device stopped while recording, root after loading a snapshot, and Rotate errors that were
-  hidden in the library (they now show in the device window).
+- **Logcat:** one query bar (`tag:Foo -message:noise level:warn age:5m is:crash`, regular
+  expressions, `package:mine`) with saved queries, process start and end markers, grouped crashes and
+  ANRs with Previous/Next crash, highlighted secrets with a count, a Buffers menu and copying of
+  selected lines.
+- **Apps:** a Details view per app (version, SDK levels, UID, installer, signing digest, debuggable
+  and allowBackup chips), runtime permissions you can grant and revoke, app ops with a mode menu,
+  **Back up data** (the app's own backup, unpacked safely into the exports folder) and
+  **Use as app context** to scope Logcat, Processes and Files to one app.
+- **Processes:** a table with CPU % and memory, a tree view, "This app only" and a detail pane (command
+  line, open ports and files) with Logcat for this PID, Stop app and Kill.
+- **Files:** a table with Mode, Owner, Group and SELinux label; delete, rename and new folder; a file
+  viewer (text, hex, XML, JSON, preferences); Find recent changes and secrets; and **Open as
+  database**, a read-only SQLite browser with SQL, sorting and CSV export.
+- **Shell:** up to four sessions per device, search (⌘F), Save transcript and a History menu.
+- **adb tab:** history, Tab completion, Presets, and a **Clipboard** section to read and set the
+  device clipboard.
+- New setting **Remember command history** (off by default).
+
+Known limits of this version: the signing digest is the one PackageManager reports, not a
+certificate hash; CPU % is an average since the process started; the database browser works on a
+copy of the file; the clipboard needs an image with the emulator's clipboard service; and backups on
+Android 12 and later leave out apps that aren't debuggable. New screenshots for these features are
+still to be added after the live run.
 
 Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
@@ -53,6 +56,7 @@ Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 |---|---|---|
 | **M1 Emulator manager** | 0.1.0 | First-run setup (license, acceleration check, downloads), component manager, new-device wizard, device library, device windows with a small right-hand toolbar, snapshots, screenshots, screen recording |
 | **M2 Developer tools** | 0.2.0 | APK install by drag and drop, app launch/stop, Logcat with filters, process viewer, file browser, shell on every device (root on Research), export APK and app data |
+| **M2b Researcher tools** | 0.3.0 | Logcat query bar with crash and secret detection, app details with permissions, app ops and backups, file viewer, secret search, SQLite browser, process details, Shell sessions with search, adb history and clipboard |
 | **M3a Traffic and certificates** | 1.0 | Built-in HTTPS proxy, CA identities (generate, install, verify, export, rotate, revoke), traffic list and request/response inspectors, filters, HAR and cURL export, packet capture |
 | **M3b Traffic power tools** | 1.1 | Replay, modify and resend, breakpoints, compare flows, WebSockets, HTTP/2 detail |
 | **M4 App analysis and Frida** | 1.2 | Manifest and permission analysis, package inspection, frida-server management, pinning bypass, API call recording |
@@ -722,6 +726,13 @@ saves it first; if that isn't possible, the app says so.
   with spaces; on Windows profiles whose name contains a space, set `TEMP` to a folder without
   spaces (macOS: `TMPDIR`). Screenshots are not affected.
 - **File names use UTC.** Screenshot, recording and export names carry the time in UTC, not local time.
+- **Signing digest.** The Details card shows the digest PackageManager reports, not a hash of the
+  signing certificate.
+- **CPU % is an average** since the process started, not the current load.
+- **Databases are copies.** The SQLite browser reads a copy taken when you open it; later changes on
+  the device don't show until you open it again.
+- **Clipboard depends on the image.** Without the emulator's clipboard service the section is off.
+- **Backups on Android 12 and later** leave out the data of apps that aren't debuggable.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
 
 ## Development
