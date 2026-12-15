@@ -1293,6 +1293,59 @@ fn processes_are_listed() {
 }
 
 #[test]
+fn process_detail_is_one_script_with_the_pid_and_a_marker_as_arguments() {
+    use aemu_testkit::fixtures::proc_detail_sh;
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*exec-out*\"'sh' '-c'\"*", "").then(&proc_detail_sh("ok"))]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ProcessDetail(4021));
+    let u = h.wait_tool(&id, any_update);
+    let ToolUpdate::ProcessDetail(d) = u else {
+        panic!("expected a detail, got {u:?}");
+    };
+    assert_eq!(d.pid, 4021);
+    assert!(d.cmdline.starts_with("com.example.notes:sync"), "{d:?}");
+    assert!(d.cmdline.contains("---status"), "a forged line stays text");
+    assert_eq!(d.uid, Some(10190));
+    assert_eq!(d.package.as_deref(), Some("com.example.notes"));
+    assert_eq!(d.parent, Some((300, "zygote64".to_owned())));
+    assert_eq!(d.ports.len(), 1, "{d:?}");
+    assert_eq!(d.ports[0].port, 8080);
+    assert_eq!(d.files, vec!["/dev/null".to_owned()]);
+    assert_eq!(d.root_only_note, None);
+    let log = log_text(&h);
+    assert!(log.contains("exec-out 'sh' '-c'"), "{log}");
+    assert!(log.contains("'4021'"), "{log}");
+    assert_eq!(log.matches("exec-out").count(), 1, "{log}");
+    h.quit(true);
+}
+
+#[test]
+fn process_detail_without_fd_access_says_so_and_a_bad_pid_is_refused() {
+    use aemu_testkit::fixtures::proc_detail_sh;
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*exec-out*\"'sh' '-c'\"*", "").then(&proc_detail_sh("denied"))]);
+    let id = h.running(DeviceKind::PlayStore);
+    tool(&h, &id, ToolCommand::ProcessDetail(4021));
+    let ToolUpdate::ProcessDetail(d) = h.wait_tool(&id, any_update) else {
+        panic!("expected a detail");
+    };
+    assert!(d.ports.is_empty() && d.files.is_empty());
+    assert!(d.root_only_note.is_some());
+    assert_eq!(d.uid, Some(10190));
+    for pid in [0, 4_194_305] {
+        tool(&h, &id, ToolCommand::ProcessDetail(pid));
+        let u = h.wait_tool(&id, any_update);
+        assert!(
+            matches!(&u, ToolUpdate::ProcessDetailFailed { pid: p, .. } if *p == pid),
+            "{u:?}"
+        );
+    }
+    assert_eq!(log_text(&h).matches("exec-out").count(), 1);
+    h.quit(true);
+}
+
+#[test]
 fn kill_process_needs_a_research_device() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok(PS_RULE, PS_A)]);

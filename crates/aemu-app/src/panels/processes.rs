@@ -8,9 +8,10 @@ use super::table::{self, Col, Spec, mono};
 use super::{Busy, focus_ring};
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    AppAction, Command, DeviceKind, NO_ROOT, ProcessInfo, ToolCommand, valid_package_name,
+    AppAction, Command, DeviceKind, NO_ROOT, ProcessDetail, ProcessInfo, ToolCommand,
+    valid_package_name,
 };
-use egui::{Button, Id, Label, RichText, TextEdit, Ui};
+use egui::{Button, Id, Label, RichText, TextEdit, Ui, vec2};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -29,6 +30,14 @@ const INDENT: f32 = 10.0;
 const MAX_INDENT: u16 = 6;
 /// Room of the tree triangle.
 const TRIANGLE: f32 = 14.0;
+/// The height of the detail pane in a tab `available` points high: nearly
+/// half, between 140 and 300, and never more than leaves the table 80.
+fn pane_height(available: f32) -> f32 {
+    (available * 0.45)
+        .clamp(140.0, 300.0)
+        .min((available - 90.0).max(0.0))
+}
+
 /// Shown on the disabled "This app only" box.
 pub const PICK_AN_APP: &str = "Pick an app first";
 
@@ -169,6 +178,14 @@ pub struct ProcessesView {
     pub confirm_kill: Option<(u32, String)>,
     /// An app waiting for the user to confirm Stop app.
     pub confirm_stop: Option<String>,
+    /// The process whose detail pane is open (Enter or a double click).
+    pub detail_for: Option<u32>,
+    /// What the device said about `detail_for`; `None` while it loads.
+    pub detail: Option<ProcessDetail>,
+    /// Reading `detail_for` failed.
+    pub detail_failed: bool,
+    /// The pane asked to see this process's log (the panel acts on it).
+    pub jump_to_log: Option<u32>,
     /// The list's keyboard use and selected row.
     pub nav: ListNav,
     /// The selected process (rows move; the pid stays).
@@ -187,6 +204,11 @@ pub struct ProcessesView {
     /// Where the action bar's buttons were drawn (tests click them).
     #[cfg(test)]
     pub bar: Vec<(&'static str, egui::Rect)>,
+    /// Where the detail pane and its buttons were drawn (tests click them).
+    #[cfg(test)]
+    pub pane: Option<egui::Rect>,
+    #[cfg(test)]
+    pub pane_buttons: Vec<(&'static str, egui::Rect)>,
 }
 
 /// What the rows on show were made from.
@@ -520,6 +542,8 @@ impl ProcessesView {
 
     /// Asks for the list again at the next pass (a snapshot was loaded).
     pub fn refresh_now(&mut self) {
+        // The pids of a pane belong to the device before the snapshot.
+        self.close_detail();
         self.last_request = None;
         self.failed = false;
         self.pending = false;
@@ -546,6 +570,40 @@ impl ProcessesView {
         self.pending = false;
         self.loaded = true;
         self.failed = true;
+    }
+
+    /// Opens the detail pane for `pid` and asks the device about it.
+    pub fn open_detail(&mut self, id: &str, pid: u32, out: &mut Vec<Command>) {
+        self.detail_for = Some(pid);
+        self.detail = None;
+        self.detail_failed = false;
+        out.push(Command::Tool {
+            id: id.to_string(),
+            cmd: ToolCommand::ProcessDetail(pid),
+        });
+    }
+
+    /// Closes the detail pane; an answer that comes later is ignored.
+    pub fn close_detail(&mut self) {
+        self.detail_for = None;
+        self.detail = None;
+        self.detail_failed = false;
+    }
+
+    /// The device's answer; ignored unless it is for the open pane.
+    pub fn set_detail(&mut self, detail: ProcessDetail) {
+        if self.detail_for == Some(detail.pid) {
+            self.detail_failed = false;
+            self.detail = Some(detail);
+        }
+    }
+
+    /// Reading process `pid` failed (ignored unless its pane is open).
+    pub fn detail_error(&mut self, pid: u32) {
+        if self.detail_for == Some(pid) {
+            self.detail = None;
+            self.detail_failed = true;
+        }
     }
 
     /// The device stopped: what was listed is gone.
@@ -748,7 +806,14 @@ impl ProcessesView {
             .selected_pid
             .and_then(|pid| self.shown.iter().position(|r| r.pid == pid));
         let before = self.nav.selected;
-        ui.input_mut(|i| self.nav.take_keys(i, total, 8));
+        // The first Escape closes the pane; the next gives the keyboard back.
+        if self.detail_for.is_some()
+            && self.nav.focused
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.close_detail();
+        }
+        let keys = ui.input_mut(|i| self.nav.take_keys(i, total, 8));
         if self.nav.selected != before {
             self.selected_pid = self.nav.selected.map(|i| self.shown[i].pid);
         }
@@ -782,15 +847,26 @@ impl ProcessesView {
         };
         let (list, shown) = (&self.list, &self.shown);
         let mut toggled = None;
-        let t = table::show(ui, &spec, &mut self.nav, |ui, row, col| {
-            let r = shown[row];
-            let Some(p) = index.get(&r.pid).map(|&i| &list[i]) else {
-                return;
-            };
-            if process_cell(ui, p, &r, tree, ProcSort::ALL[col]) {
-                toggled = Some(r.pid);
-            }
-        });
+        // The pane takes the bottom of the tab; the table keeps the rest.
+        let pane_height = self.detail_for.map(|_| pane_height(ui.available_height()));
+        let table_room = vec2(
+            ui.available_width(),
+            (ui.available_height() - pane_height.map_or(0.0, |h| h + ui.spacing().item_spacing.y))
+                .max(60.0),
+        );
+        let t = ui
+            .allocate_ui(table_room, |ui| {
+                table::show(ui, &spec, &mut self.nav, |ui, row, col| {
+                    let r = shown[row];
+                    let Some(p) = index.get(&r.pid).map(|&i| &list[i]) else {
+                        return;
+                    };
+                    if process_cell(ui, p, &r, tree, ProcSort::ALL[col]) {
+                        toggled = Some(r.pid);
+                    }
+                })
+            })
+            .inner;
         self.hovered = t.hovered;
         if let Some(pid) = toggled {
             self.toggle(pid);
@@ -802,11 +878,223 @@ impl ProcessesView {
             self.nav.click(row);
             self.selected_pid = self.shown.get(row).map(|r| r.pid);
         }
+        let open = if keys.activate {
+            self.selected_pid
+        } else {
+            t.double_clicked
+                .and_then(|row| self.shown.get(row).map(|r| r.pid))
+        };
         focus_ring(ui, t.rect, self.nav.focused);
         #[cfg(test)]
         {
             self.last_table = Some(t);
         }
+        if let Some(pid) = open {
+            self.selected_pid = Some(pid);
+            self.open_detail(id, pid, out);
+        }
+        if let Some(height) = pane_height {
+            self.detail_pane(ui, id, device, busy, height, out);
+        }
+    }
+
+    /// The pane under the table: what the open process has open, and the
+    /// buttons that act on it. Everything in it came from the device and is
+    /// plain text.
+    fn detail_pane(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        busy: &Busy,
+        height: f32,
+        out: &mut Vec<Command>,
+    ) {
+        let Some(pid) = self.detail_for else {
+            return;
+        };
+        #[cfg(test)]
+        self.pane_buttons.clear();
+        let palette = crate::theme::palette_of(ui);
+        let name = self
+            .list
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.name.clone());
+        let package = name.as_deref().and_then(app_package).map(str::to_owned);
+        let (mut jump, mut kill, mut stop, mut refresh, mut close) =
+            (false, false, None, false, false);
+        let margin = 8.0;
+        let width = ui.available_width();
+        let frame = egui::Frame::new()
+            .fill(palette.elevated)
+            .stroke(egui::Stroke::new(1.0, palette.border))
+            .corner_radius(8)
+            .inner_margin(margin)
+            .show(ui, |ui| {
+                ui.set_width(width - 2.0 * margin - 2.0);
+                ui.set_height(height - 2.0 * margin - 2.0);
+                let title = match &name {
+                    Some(n) => format!("Process {pid} · {}", truncate(n, NAME_LIMIT)),
+                    None => format!("Process {pid} (no longer listed)"),
+                };
+                ui.add(Label::new(RichText::new(title).strong()).truncate());
+                #[cfg(test)]
+                let mut buttons = Vec::new();
+                ui.horizontal_wrapped(|ui| {
+                    let b = ui
+                        .button("Logcat for this PID")
+                        .on_hover_text("Opens Logcat showing only this process's lines");
+                    #[cfg(test)]
+                    buttons.push(("Logcat for this PID", b.rect));
+                    jump = b.clicked();
+                    if let Some(p) = &package {
+                        let working = busy.is(&format!("app:{p}"));
+                        let b = ui
+                            .add_enabled(!working, Button::new("Stop app…"))
+                            .on_hover_text("Force-stops the whole app (asks first)");
+                        #[cfg(test)]
+                        buttons.push(("Stop app", b.rect));
+                        if b.clicked() {
+                            stop = Some(p.clone());
+                        }
+                    }
+                    let allowed = kill_availability(device).and_then(|()| {
+                        if can_kill(pid) {
+                            Ok(())
+                        } else {
+                            Err("This process can't be stopped.")
+                        }
+                    });
+                    let busy_kill = busy.is(&format!("kill:{pid}"));
+                    let b = ui.add_enabled(allowed.is_ok() && !busy_kill, Button::new("Kill…"));
+                    #[cfg(test)]
+                    buttons.push(("Kill", b.rect));
+                    match allowed {
+                        Err(reason) => {
+                            b.on_disabled_hover_text(reason);
+                        }
+                        Ok(()) => {
+                            kill = b.on_hover_text("Ends the process (asks first)").clicked();
+                        }
+                    }
+                    let b = ui.button("Refresh");
+                    #[cfg(test)]
+                    buttons.push(("Refresh", b.rect));
+                    refresh = b.clicked();
+                    let b = ui.button("Close").on_hover_text("Close the details (Esc)");
+                    #[cfg(test)]
+                    buttons.push(("Close", b.rect));
+                    close = b.clicked();
+                });
+                #[cfg(test)]
+                {
+                    self.pane_buttons = buttons;
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("process-detail", id))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.detail_body(ui));
+            });
+        #[cfg(test)]
+        {
+            self.pane = Some(frame.response.rect);
+        }
+        #[cfg(not(test))]
+        let _ = frame;
+        if kill {
+            self.confirm_stop = None;
+            self.confirm_kill = Some((pid, name.unwrap_or_default()));
+        }
+        if stop.is_some() {
+            self.confirm_kill = None;
+            self.confirm_stop = stop;
+        }
+        if jump {
+            self.jump_to_log = Some(pid);
+        }
+        if refresh {
+            self.open_detail(id, pid, out);
+        }
+        if close {
+            self.close_detail();
+        }
+    }
+
+    /// The fields of the open pane (or what it waits for).
+    fn detail_body(&self, ui: &mut Ui) {
+        if self.detail_failed {
+            muted(
+                ui,
+                "This process couldn't be read. It may have ended; press Refresh.",
+            );
+            return;
+        }
+        let Some(d) = &self.detail else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, "Reading the process…");
+            });
+            return;
+        };
+        let field = |ui: &mut Ui, label: &str, value: &str| {
+            ui.horizontal_wrapped(|ui| {
+                muted(ui, label);
+                ui.add(Label::new(mono(value)).wrap());
+            });
+        };
+        let none = "—";
+        field(
+            ui,
+            "Command line",
+            if d.cmdline.is_empty() {
+                none
+            } else {
+                &d.cmdline
+            },
+        );
+        let uid = d.uid.map_or_else(|| none.to_owned(), |u| u.to_string());
+        field(ui, "User ID", &uid);
+        field(ui, "Package", d.package.as_deref().unwrap_or(none));
+        let parent = d.parent.as_ref().map_or_else(
+            || none.to_owned(),
+            |(pid, name)| format!("{pid} · {}", if name.is_empty() { none } else { name }),
+        );
+        field(ui, "Parent", &parent);
+        if let Some(note) = &d.root_only_note {
+            let muted_color = crate::theme::palette_of(ui).muted;
+            ui.add(Label::new(RichText::new(note).color(muted_color)).wrap());
+            return;
+        }
+        egui::CollapsingHeader::new(format!("Open ports ({})", d.ports.len()))
+            .id_salt("detail-ports")
+            .default_open(true)
+            .show(ui, |ui| {
+                if d.ports.is_empty() {
+                    muted(ui, "No open sockets.");
+                }
+                for p in &d.ports {
+                    ui.add(
+                        Label::new(mono(format!(
+                            "{} {}:{} {}",
+                            p.proto, p.address, p.port, p.state
+                        )))
+                        .truncate(),
+                    );
+                }
+            });
+        egui::CollapsingHeader::new(format!("Open files ({})", d.files.len()))
+            .id_salt("detail-files")
+            .default_open(false)
+            .show(ui, |ui| {
+                if d.files.is_empty() {
+                    muted(ui, "No open files.");
+                }
+                for f in &d.files {
+                    ui.add(Label::new(mono(f)).truncate()).on_hover_text(f);
+                }
+            });
     }
 
     /// The selected process, if it is still listed.
@@ -1769,5 +2057,189 @@ mod tests {
         };
         pass(&ctx, &mut v, vec![down]);
         assert_eq!(v.selected_pid, Some(300));
+    }
+
+    fn press_key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn detail_of(pid: u32) -> ProcessDetail {
+        ProcessDetail {
+            pid,
+            cmdline: "com.example.notes".into(),
+            uid: Some(10190),
+            package: Some("com.example.notes".into()),
+            parent: Some((300, "zygote64".into())),
+            ports: vec![aemu_core::OpenPort {
+                proto: "tcp",
+                address: "127.0.0.1".into(),
+                port: 8080,
+                state: "LISTEN".into(),
+            }],
+            files: vec!["/dev/null".into()],
+            root_only_note: None,
+        }
+    }
+
+    fn detail_commands(out: &[Command]) -> Vec<u32> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Tool {
+                    cmd: ToolCommand::ProcessDetail(pid),
+                    ..
+                } => Some(*pid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A view with process 4021 selected, its detail pane open and answered.
+    fn with_pane(ctx: &egui::Context, width: f32) -> ProcessesView {
+        let mut v = loaded();
+        pass_at(ctx, &mut v, width, vec![]);
+        v.nav.focused = true;
+        v.selected_pid = Some(4021);
+        let out = pass_at(ctx, &mut v, width, vec![press_key(egui::Key::Enter)]);
+        assert_eq!(detail_commands(&out), [4021]);
+        v.set_detail(detail_of(4021));
+        for _ in 0..3 {
+            pass_at(ctx, &mut v, width, vec![]);
+        }
+        v
+    }
+
+    #[test]
+    fn enter_opens_the_detail_pane_and_escape_closes_it() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        pass(&ctx, &mut v, vec![]);
+        v.nav.focused = true;
+        v.selected_pid = Some(4021);
+        let out = pass(&ctx, &mut v, vec![press_key(egui::Key::Enter)]);
+        assert_eq!(detail_commands(&out), [4021]);
+        assert_eq!(v.detail_for, Some(4021));
+        assert!(v.detail.is_none(), "loading");
+        v.set_detail(detail_of(4021));
+        assert!(v.detail.is_some());
+        pass(&ctx, &mut v, vec![press_key(egui::Key::Escape)]);
+        assert_eq!(v.detail_for, None);
+        assert!(v.detail.is_none());
+        assert!(v.nav.focused, "the first Escape only closes the pane");
+        pass(&ctx, &mut v, vec![press_key(egui::Key::Escape)]);
+        assert!(!v.nav.focused, "the second gives the keyboard back");
+    }
+
+    #[test]
+    fn a_double_click_opens_the_pane_and_a_single_click_only_selects() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        let row = v
+            .last_table
+            .as_ref()
+            .expect("table")
+            .cells
+            .iter()
+            .find(|(r, c, _)| *r == 3 && *c == ProcSort::Pid.column())
+            .map(|(_, _, rect)| *rect)
+            .expect("row 3");
+        let [press, release] = click_at(row.center());
+        let mut out = pass(&ctx, &mut v, press.clone());
+        out.extend(pass(&ctx, &mut v, release.clone()));
+        assert!(detail_commands(&out).is_empty(), "{out:?}");
+        assert_eq!(v.detail_for, None);
+        assert!(v.selected_pid.is_some());
+        let pid = v.selected_pid.unwrap();
+        out.extend(pass(&ctx, &mut v, press));
+        out.extend(pass(&ctx, &mut v, release));
+        assert_eq!(detail_commands(&out), [pid], "{out:?}");
+        assert_eq!(v.detail_for, Some(pid));
+    }
+
+    #[test]
+    fn a_detail_for_another_process_or_after_closing_is_ignored() {
+        let mut v = loaded();
+        v.open_detail("d", 4021, &mut vec![]);
+        v.set_detail(detail_of(300));
+        assert!(v.detail.is_none(), "not the open process");
+        v.detail_error(300);
+        assert!(!v.detail_failed);
+        v.detail_error(4021);
+        assert!(v.detail_failed);
+        v.open_detail("d", 300, &mut vec![]);
+        assert!(
+            !v.detail_failed && v.detail.is_none(),
+            "a new open starts again"
+        );
+        v.close_detail();
+        v.set_detail(detail_of(300));
+        assert!(v.detail.is_none(), "a late answer after Close");
+    }
+
+    #[test]
+    fn the_panes_buttons_jump_to_the_log_and_ask_before_stopping() {
+        let ctx = egui::Context::default();
+        let mut v = with_pane(&ctx, 600.0);
+        let find = |v: &ProcessesView, name: &str| {
+            v.pane_buttons
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("{name} in {:?}", v.pane_buttons))
+        };
+        let kill = find(&v, "Kill");
+        click(&ctx, &mut v, kill.center());
+        assert_eq!(v.confirm_kill, Some((4021, "com.example.notes".into())));
+        pass(&ctx, &mut v, vec![]);
+        let stop = find(&v, "Stop app");
+        click(&ctx, &mut v, stop.center());
+        assert_eq!(v.confirm_stop.as_deref(), Some("com.example.notes"));
+        assert!(v.confirm_kill.is_none());
+        pass(&ctx, &mut v, vec![]);
+        let logcat = find(&v, "Logcat for this PID");
+        click(&ctx, &mut v, logcat.center());
+        assert_eq!(v.jump_to_log, Some(4021));
+        pass(&ctx, &mut v, vec![]);
+        let close = find(&v, "Close");
+        click(&ctx, &mut v, close.center());
+        assert_eq!(v.detail_for, None);
+    }
+
+    #[test]
+    fn the_pane_sits_under_the_table_and_fits_narrow_panels() {
+        for width in [300.0, 420.0, 700.0] {
+            let ctx = egui::Context::default();
+            let v = with_pane(&ctx, width);
+            let pane = v.pane.expect("a pane");
+            let t = v.last_table.as_ref().expect("a table");
+            assert!(
+                pane.left() >= -0.5 && pane.right() <= width + 0.5,
+                "{width}: {pane:?}"
+            );
+            assert!(pane.bottom() <= 500.5, "{width}: {pane:?}");
+            assert!(
+                t.rect.bottom() <= pane.top() + 0.5,
+                "{width}: table {:?} pane {pane:?}",
+                t.rect
+            );
+            assert!(
+                t.rect.right() <= width + 0.5,
+                "{width}: the table still fits"
+            );
+            for (name, r) in &v.pane_buttons {
+                assert!(
+                    r.left() >= -0.5 && r.right() <= width + 0.5,
+                    "{width}: {name} {r:?} outside the panel"
+                );
+            }
+        }
     }
 }

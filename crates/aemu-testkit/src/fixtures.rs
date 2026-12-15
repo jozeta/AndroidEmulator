@@ -206,6 +206,28 @@ pub const GREP_SECRET_OUT: &str = concat!(
     "9:\u{1}\u{2}\u{7f}token=abcdef123456tail\n", // secret-scan:allow
 );
 
+/// A fake device's answer to the process-detail script: shell for a scripted
+/// adb rule's `then`, which reads the call's marker (the last argument) and
+/// prints the sections with it. The command line carries a forged section
+/// line; the socket table holds the process's own inode (12345) and one that
+/// is not its own. `fdacc` is `ok` or `denied`.
+pub fn proc_detail_sh(fdacc: &str) -> String {
+    format!(
+        "for a; do m=$a; done; eval \"m=$m\"; \
+printf '\\n%scmdline\\ncom.example.notes:sync \\n---status\\n' \"$m\"; \
+printf '\\n%sstatus\\nUid:\\t10190\\t10190\\t10190\\t10190\\nPPid:\\t300\\n' \"$m\"; \
+printf '\\n%sparent\\nzygote64' \"$m\"; \
+printf '\\n%sfdacc\\n{fdacc}' \"$m\"; \
+printf '\\n%sfd\\n0 -> /dev/null\\000' \"$m\"; \
+printf '3 -> socket:[12345]\\000' ; \
+printf '\\n%stcp\\n' \"$m\"; \
+printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\\n'; \
+printf '   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10190        0 12345 1 0 100 0 0 10 0\\n'; \
+printf '   1: 0100007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 999 1 0 100 0 0 10 0\\n'; \
+for t in tcp6 udp udp6 end; do printf '\\n%s%s\\n' \"$m\" $t; done"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

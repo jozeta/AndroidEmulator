@@ -66,3 +66,34 @@ pub(crate) async fn kill(
     }
     Ok(updates)
 }
+
+/// What process `pid` has open (command line, owner, parent, sockets, files),
+/// from one device script. A device that doesn't let the shell read the
+/// process's files still answers, with a note.
+pub(crate) async fn detail(
+    core: &SharedCore,
+    id: &str,
+    pid: u32,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    if !(1..=aemu_adb::MAX_PID).contains(&pid) {
+        return Err(uerr(
+            "That process can't be looked at",
+            "Choose another process.",
+            "",
+        ));
+    }
+    let t = target(core, id).await?;
+    let marker = super::files::fresh_marker();
+    let detail = t
+        .adb
+        .process_detail(&t.serial, pid, &marker)
+        .await
+        .map_err(|e| {
+            uerr(
+                format!("Couldn't read process {pid}"),
+                "It may have ended already. Refresh the list.",
+                e.to_string(),
+            )
+        })?;
+    Ok(vec![ToolUpdate::ProcessDetail(Box::new(detail))])
+}

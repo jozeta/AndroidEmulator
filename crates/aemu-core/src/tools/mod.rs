@@ -82,9 +82,9 @@ impl<T> Batch<T> {
 
 pub use aemu_adb::{
     AppInfo, AppOp, AppOpMode, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
-    MAX_RECENT_MINUTES, PackageInfo, PermKind, Permission, ProcessInfo, RecentEntry, RecentListing,
-    format_threadtime, protected_path, same_place, valid_app_op, valid_entry_name,
-    valid_package_name, valid_permission,
+    MAX_RECENT_MINUTES, OpenPort, PackageInfo, PermKind, Permission, ProcessDetail, ProcessInfo,
+    RecentEntry, RecentListing, format_threadtime, protected_path, same_place, valid_app_op,
+    valid_entry_name, valid_package_name, valid_permission,
 };
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 
@@ -230,6 +230,8 @@ pub enum ToolCommand {
         remote_dir: String,
     },
     ListProcesses,
+    /// What one process has open (answered by `ProcessDetail`).
+    ProcessDetail(u32),
     KillProcess(u32),
     /// Starts the log stream. `buffers` are the log buffers to read (empty:
     /// main, system and crash).
@@ -388,6 +390,8 @@ pub enum ToolUpdate {
         resolved: String,
     },
     Processes(Vec<ProcessInfo>),
+    /// The answer of `ProcessDetail`.
+    ProcessDetail(Box<ProcessDetail>),
     Logcat(Vec<LogLine>),
     /// The pid of `system_server`, read from the device when a log stream
     /// starts (before its first line); `None` when it could not be told
@@ -466,6 +470,11 @@ pub enum ToolUpdate {
     LogcatFailed(UserError),
     /// `ListProcesses` failed: the Processes tab stops waiting for a list.
     ProcessesFailed(UserError),
+    /// `ProcessDetail` failed for `pid`.
+    ProcessDetailFailed {
+        pid: u32,
+        error: UserError,
+    },
     /// `OpenShell` failed: no session runs, and no `ShellEnded` will follow.
     ShellFailed(UserError),
     /// `ListFiles` of `path` failed: the Files tab stops waiting for it.
@@ -787,6 +796,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         _ => None,
     };
     let lists_processes = matches!(cmd, ToolCommand::ListProcesses);
+    let detail_pid = match &cmd {
+        ToolCommand::ProcessDetail(pid) => Some(*pid),
+        _ => None,
+    };
     let opens_shell = matches!(cmd, ToolCommand::OpenShell { .. });
     let listed_path = match &cmd {
         ToolCommand::ListFiles(path) => Some(path.clone()),
@@ -871,6 +884,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 }],
                 Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
                 Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
+                Err(error) if detail_pid.is_some() => vec![ToolUpdate::ProcessDetailFailed {
+                    pid: detail_pid.unwrap_or_default(),
+                    error,
+                }],
                 Err(e) if opens_shell => vec![ToolUpdate::ShellFailed(e)],
                 Err(error) if read_path.is_some() => vec![ToolUpdate::FileReadFailed {
                     path: read_path.unwrap_or_default(),
@@ -970,6 +987,7 @@ async fn run(
         ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,
+        ToolCommand::ProcessDetail(pid) => processes::detail(core, id, pid).await,
         ToolCommand::KillProcess(pid) => processes::kill(core, id, pid).await,
         ToolCommand::StartLogcat { buffers } => {
             logcat::start(core, id, ticket.epoch, None, &buffers)

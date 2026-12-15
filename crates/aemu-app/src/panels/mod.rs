@@ -278,6 +278,13 @@ impl Tools {
         self.last = kind;
     }
 
+    /// Shows the log of process `pid`: the Logcat query becomes `pid:<pid>`
+    /// and the Logcat tab opens.
+    pub fn open_logcat_for_pid(&mut self, pid: u32) {
+        self.logcat.set_query(&format!("pid:{pid}"));
+        self.open(PanelKind::Logcat);
+    }
+
     /// The user clicked the tab `kind`: opens it, and puts the keyboard in
     /// the input of the tabs that have one (a click on the tab is a move
     /// into the panel).
@@ -345,6 +352,14 @@ impl Tools {
             ToolUpdate::ProcessesFailed(e) => {
                 self.processes.list_failed();
                 self.set_notice(Message::error(e));
+            }
+            ToolUpdate::ProcessDetail(d) => self.processes.set_detail(*d),
+            ToolUpdate::ProcessDetailFailed { pid, error } => {
+                // An answer for a pane that was closed meanwhile is not news.
+                if self.processes.detail_for == Some(pid) {
+                    self.processes.detail_error(pid);
+                    self.set_notice(Message::error(error));
+                }
             }
             ToolUpdate::Files { path, listing } => self.files.set_listing(&path, listing),
             ToolUpdate::FileContent {
@@ -703,6 +718,9 @@ impl Tools {
         }
         self.apply_requested_context();
         self.apply_requested_folder(id, out);
+        if let Some(pid) = self.processes.jump_to_log.take() {
+            self.open_logcat_for_pid(pid);
+        }
         if self.shell.take_started() {
             self.dismiss_stall_notice();
         }
@@ -1548,6 +1566,24 @@ mod tests {
         assert!(t.processes.loaded && t.processes.failed);
         t.apply(ToolUpdate::Processes(vec![]));
         assert!(!t.processes.failed);
+    }
+
+    #[test]
+    fn jump_to_logcat_sets_the_pid_query_and_opens_the_tab() {
+        let mut t = Tools::default();
+        t.open(PanelKind::Processes);
+        t.processes.open_detail("d", 1, &mut vec![]);
+        t.logcat.set_query("level:error");
+        t.open_logcat_for_pid(4021);
+        assert_eq!(t.panel, Some(PanelKind::Logcat));
+        assert_eq!(t.last, PanelKind::Logcat);
+        assert_eq!(t.logcat.active.filter.query_text, "pid:4021");
+        assert!(t.logcat.query_errors().is_empty());
+        t.apply(ToolUpdate::ProcessDetailFailed {
+            pid: 1,
+            error: error("Couldn't read process 1"),
+        });
+        assert!(t.notice.is_some(), "a failed read is told");
     }
 
     #[test]

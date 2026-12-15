@@ -395,6 +395,20 @@ Research devices only (on Play Store devices it is disabled, with the reason on 
 and CPU columns need a `ps` that knows `RSS` and `%CPU`; an older one is asked for the other
 columns and those two show "—".
 
+**Process details.** Press Enter on the selected process, or double-click its row, to open a pane
+under the table (a single click only selects). It shows the process's **command line**, **user
+ID**, the **package** (for an app's uid whose process name is a package name), its **parent** (pid
+and name), its **open ports** (TCP and UDP sockets, IPv4 and IPv6, with the local address, port and
+state: LISTEN, ESTABLISHED or the state's number) and its **open files** (not sockets, pipes or
+anonymous inodes; at most 500, collapsed until you open them). The pane's buttons are **Logcat for
+this PID** (opens Logcat with the query `pid:<pid>`), **Stop app…** and **Kill…** (both still ask
+first), **Refresh** and **Close**; Escape closes the pane too (the next Escape gives the keyboard
+back). Everything comes from one read-only script over `/proc` on the device; the lists are
+capped and shown as plain text. The ports and files need root: on a Play Store device the pane
+still shows the command line, user ID, package and parent where the device lets the shell read
+them, with a note that the rest needs root. The pane opens for the process you chose; it doesn't
+follow the selection, and it closes when a snapshot is loaded.
+
 **Files.** The Files tab browses the device's folders in a table like the Processes one: **Name**
 (with a small glyph for a folder, file, link or other item; a link shows "→ target" dimmed when the
 device said where it points; hidden dot-files are slightly dimmed), **Size** (right-aligned, KB,
