@@ -307,11 +307,23 @@ fn tool_commands_need_a_running_device() {
             include_system: false,
         },
     );
+    // A failed app list is tagged, so the Apps tab knows its list won't come.
     let u = h.wait_tool(&id, any_update);
-    let ToolUpdate::Failed(e) = u else {
-        panic!("expected a failure, got {u:?}");
+    let ToolUpdate::AppsFailed(e) = u else {
+        panic!("expected a failed app list, got {u:?}");
     };
     assert!(e.title.contains("isn't running"), "{e:?}");
+    // Other commands still answer with a plain failure.
+    tool(
+        &h,
+        &id,
+        ToolCommand::App {
+            package: "com.example.notes".into(),
+            action: AppAction::Stop,
+        },
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
     h.quit(true);
 }
 

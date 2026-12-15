@@ -4,7 +4,12 @@
 
 use crate::widgets::{muted, truncate};
 use aemu_core::{AppAction, Command, DeviceKind, PackageInfo, ToolCommand};
-use egui::{Align, Label, Layout, ScrollArea, TextEdit, Ui};
+use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
+
+/// The id of the filter field of device `device`'s Apps tab.
+pub fn filter_id(device: &str) -> Id {
+    Id::unique(("apps-filter", device))
+}
 
 /// Characters of a package name shown in a row.
 const PACKAGE_LIMIT: usize = 80;
@@ -48,16 +53,21 @@ impl AppsView {
         self.loading = false;
     }
 
-    /// A tool command failed; if it was the list, stop waiting for it (the
-    /// Refresh button asks again).
+    /// The list failed (`ToolUpdate::AppsFailed`): stop waiting for it; the
+    /// Refresh button asks again.
     pub fn failed(&mut self) {
-        if self.loading {
-            self.loading = false;
-            self.loaded = true;
-        }
+        self.loading = false;
+        self.loaded = true;
     }
 
-    fn request(&mut self, id: &str, out: &mut Vec<Command>) {
+    /// The device stopped: the list is asked for again once it runs, and an
+    /// answer still on its way no longer counts as pending.
+    pub fn device_stopped(&mut self) {
+        self.stale |= self.loaded;
+        self.loading = false;
+    }
+
+    pub(crate) fn request(&mut self, id: &str, out: &mut Vec<Command>) {
         self.loading = true;
         out.push(Command::Tool {
             id: id.to_string(),
@@ -74,6 +84,7 @@ impl AppsView {
         ui.horizontal(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.filter)
+                    .id(filter_id(id))
                     .hint_text("Filter by package")
                     .char_limit(255)
                     .desired_width(170.0),

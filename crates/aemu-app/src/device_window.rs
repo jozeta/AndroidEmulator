@@ -46,8 +46,6 @@ const MAX_WIDTH_SHARE: f32 = 0.9;
 const MAX_HEIGHT_SHARE: f32 = 0.9;
 /// Screen height when the monitor size is unknown.
 const FALLBACK_SCREEN_HEIGHT: f32 = 900.0;
-/// The least window height; the toolbar fits it with its smallest buttons.
-const MIN_HEIGHT: f32 = 320.0;
 const MIN_SCREEN_WIDTH: f32 = 160.0;
 const NAME_LIMIT: usize = 60;
 const NAME_RULE: &str = "Use 1 to 40 letters, digits, - or _";
@@ -98,16 +96,25 @@ pub fn window_size_for(display: (u32, u32), monitor: Option<Vec2>) -> Vec2 {
         w = (max_w - TOOLBAR_WIDTH).max(MIN_SCREEN_WIDTH);
         h = w / aspect;
     }
+    // Never lower than the toolbar: a taller screen rather than bars.
+    let least = toolbar::min_toolbar_height() - NAV_BAR_HEIGHT;
+    if h < least {
+        h = least;
+        w = h * aspect;
+    }
     vec2(
         w.max(MIN_SCREEN_WIDTH).round() + TOOLBAR_WIDTH,
-        (h.round() + NAV_BAR_HEIGHT).max(MIN_HEIGHT),
+        (h.round() + NAV_BAR_HEIGHT).max(toolbar::min_toolbar_height()),
     )
 }
 
 /// Window inner size for a device screen of `screen` points plus `chrome`
 /// (the bars around it): if it doesn't fit 90% of the monitor, the screen
-/// shrinks just enough, keeping its aspect. Never grows the screen.
+/// shrinks just enough, keeping its aspect. A screen too low for the
+/// toolbar (a landscape phone on a small monitor) grows to its height, so
+/// there are never bars beside it.
 pub fn fit_window(screen: Vec2, chrome: Vec2, monitor: Option<Vec2>) -> Vec2 {
+    let least = toolbar::min_toolbar_height();
     let mut scale = 1.0f32;
     if let Some(m) = monitor.filter(|m| m.x > 0.0 && m.y > 0.0)
         && screen.x > 0.0
@@ -116,10 +123,13 @@ pub fn fit_window(screen: Vec2, chrome: Vec2, monitor: Option<Vec2>) -> Vec2 {
         let room = vec2(m.x * MAX_WIDTH_SHARE, m.y * MAX_HEIGHT_SHARE) - chrome;
         scale = scale.min(room.x / screen.x).min(room.y / screen.y).max(0.0);
     }
+    if screen.y > 0.0 && screen.y * scale + chrome.y < least {
+        scale = (least - chrome.y) / screen.y;
+    }
     let screen = screen * scale;
     vec2(
         (screen.x.round() + chrome.x).max(chrome.x + MIN_SCREEN_WIDTH),
-        (screen.y.round() + chrome.y).max(MIN_HEIGHT),
+        (screen.y.round() + chrome.y).max(least),
     )
 }
 
@@ -454,11 +464,12 @@ pub fn hand_off_window_events(
                 }
             }
             WindowEvent::Tool(id, update) => match windows.get(&id) {
-                Some(w) => {
+                // A window that is closing is dropped on the app's next pass.
+                Some(w) if !w.is_closed() => {
                     w.apply_tool(update);
                     repaint.push(w.viewport());
                 }
-                None => orphans.push(update),
+                _ => orphans.push(update),
             },
         }
     }
@@ -514,6 +525,9 @@ pub struct WindowState {
     panel_shown: bool,
     /// The last widening for the panel, to undo it exactly on closing.
     widened: Option<Turn>,
+    /// The pointer went down on the notice's close button: no touch until
+    /// it is released.
+    notice_press: bool,
 }
 
 /// A window size change made by a rotation or the panel.
@@ -570,6 +584,7 @@ impl DeviceWindow {
                 pending_pick: None,
                 panel_shown: false,
                 widened: None,
+                notice_press: false,
             })),
         }
     }
@@ -705,18 +720,23 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // Decided before any widget runs: Enter in the snapshot name field must
     // not also reach the device when the field loses focus this pass.
     let popup_open = egui::Popup::is_any_open(&ctx);
-    let keys_to_device = !ctx.text_edit_focused() && !popup_open && !st.asking_close;
+    let text_focused = ctx.text_edit_focused();
+    let keys_to_device = !text_focused && !popup_open && !st.asking_close;
+    let running = st.device.state == RunState::Running;
+    if running && !popup_open && !st.asking_close {
+        keep_keyboard_on_screen(&ctx, id, text_focused);
+    }
     // A touch can't stay down while the pointer is elsewhere.
-    let pointer_blocked = popup_open || st.asking_close;
+    let pointer_blocked = popup_open || st.asking_close || notice_close_press(&ctx, st);
     upload_frame(&ctx, id, st, out);
 
-    let running = st.device.state == RunState::Running;
     if !running {
         st.sizer.reset();
         st.wait.reset();
         // After a restart, don't show the previous run's last frame.
         st.frame_size = None;
         st.touch.release();
+        st.tools.device_stopped();
     }
     match shortcut {
         Some(ShortcutAction::Tool(tool)) if running || !toolbar::needs_running(tool) => {
@@ -784,7 +804,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
             }
         });
     if !st.panel_shown {
-        floating_notice(&ctx, id, st, now);
+        floating_notice(&ctx, id, st, now, &p);
     }
     if st.asking_close {
         close_dialog(&ctx, id, st, out);
@@ -908,13 +928,25 @@ fn run_tool(
     }
 }
 
-/// The device screen on display now, in points.
-fn current_screen(ctx: &Context, st: &WindowState) -> Vec2 {
-    let window = ctx.content_rect().size();
-    let area = st
-        .screen_area
-        .map_or(window - panels::chrome(st.panel_shown), |a| a.size());
-    fit_rect(Rect::from_min_size(Pos2::ZERO, area), layout_display(st)).size()
+/// The device screen at the phone's own scale (points per device pixel,
+/// taken once from the screen on display and kept, as rotation does), so
+/// opening and closing the panel never drifts or shrinks the phone.
+fn natural_screen(ctx: &Context, st: &mut WindowState) -> Vec2 {
+    let display = layout_display(st);
+    let scale = match st.scale {
+        Some(scale) => scale,
+        None => {
+            let window = ctx.content_rect().size();
+            let area = st
+                .screen_area
+                .map_or(window - panels::chrome(st.panel_shown), |a| a.size());
+            let screen = fit_rect(Rect::from_min_size(Pos2::ZERO, area), display);
+            let scale = screen.width() / display.0.max(1) as f32;
+            st.scale = Some(scale);
+            scale
+        }
+    };
+    vec2(display.0 as f32, display.1 as f32) * scale
 }
 
 /// Widens the window when the panel opens and narrows it when it closes
@@ -929,7 +961,7 @@ fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool) {
     let size = match st.widened.take() {
         Some(t) if !want && (window - t.to).length() < 1.0 => t.from,
         _ => {
-            let size = window_size_with_panel(current_screen(ctx, st), want, st.monitor);
+            let size = window_size_with_panel(natural_screen(ctx, st), want, st.monitor);
             if want {
                 st.widened = Some(Turn {
                     from: window,
@@ -953,7 +985,7 @@ fn handle_drop(ctx: &Context, id: &str, st: &mut WindowState, running: bool) -> 
             .map(|f| f.path().to_path_buf())
             .collect()
     });
-    if dropped.is_empty() {
+    if dropped.is_empty() || st.asking_close {
         return vec![];
     }
     if !running {
@@ -1113,8 +1145,16 @@ fn screen_ui(
 ) {
     let ctx = ui.ctx().clone();
     let area = ui.max_rect();
-    // Not focusable: keys go to the device, not to egui widgets.
-    let response = ui.allocate_rect(area, Sense::CLICK | Sense::DRAG);
+    // Owns the keyboard (see `keep_keyboard_on_screen`); a press on it takes
+    // the keyboard back from a text field in the panel.
+    let response = ui.interact(
+        area,
+        screen_id(id),
+        Sense::CLICK | Sense::DRAG | Sense::FOCUSABLE,
+    );
+    if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
+        ctx.memory_mut(|m| m.request_focus(screen_id(id)));
+    }
     let display = layout_display(st);
     st.screen_area = Some(area);
 
@@ -1151,7 +1191,12 @@ fn screen_ui(
         // The screen state lags the key by up to a poll: a second click in
         // that time would turn the screen off again.
         let settled = st.wake_sent_at.is_none_or(|t| now - t >= WAKE_COOLDOWN);
-        if screen_off && !pointer_blocked && settled && response.clicked() {
+        // A pointer click only: Enter on the focused screen goes to the device.
+        if screen_off
+            && !pointer_blocked
+            && settled
+            && response.clicked_by(egui::PointerButton::Primary)
+        {
             st.wake_sent_at = Some(now);
             out.push(Command::Key {
                 id: id.to_string(),
@@ -1347,20 +1392,110 @@ fn veil(ui: &mut Ui, area: Rect, title: &str, hint: &str) {
     painter.galley(hint_pos, hint, soft);
 }
 
-/// The developer tools' notice over the top of the screen while the panel
-/// is closed (an install by drop or from the toolbar reports here).
-fn floating_notice(ctx: &Context, id: &str, st: &mut WindowState, now: f64) {
-    if st.tools.notice.is_none() {
-        return;
+/// The id of the device screen, which owns the keyboard.
+pub fn screen_id(device: &str) -> Id {
+    Id::unique(("screen", device))
+}
+
+/// Height of the notice strip over the screen.
+const STRIP_HEIGHT: f32 = 26.0;
+
+/// The notice strip over the top of the screen `area`, and its close button.
+pub fn notice_strip(area: Rect) -> (Rect, Rect) {
+    let strip = Rect::from_min_size(area.left_top(), vec2(area.width(), STRIP_HEIGHT));
+    let close = Rect::from_min_max(
+        Pos2::new(strip.right() - STRIP_HEIGHT, strip.top()),
+        strip.right_bottom(),
+    );
+    (strip, close)
+}
+
+/// Where the notice strip goes while the panel is closed: over the top of
+/// the device picture.
+fn strip_area(ctx: &Context, st: &WindowState) -> Rect {
+    st.screen_area
+        .map_or_else(|| ctx.content_rect(), |a| fit_rect(a, layout_display(st)))
+}
+
+/// The keyboard belongs to the device screen: egui doesn't move the focus
+/// with Tab, the arrows or Escape (those keys go to the device), and only a
+/// text field the user clicked keeps it; a clicked button gives it back, so
+/// Enter and Space never press a panel button as well as reaching the device.
+fn keep_keyboard_on_screen(ctx: &Context, id: &str, text_focused: bool) {
+    ctx.memory_mut(|m| {
+        m.move_focus(egui::FocusDirection::None);
+        if !text_focused {
+            m.request_focus(screen_id(id));
+        }
+    });
+}
+
+/// A press on the notice strip's close button dismisses the notice; it and
+/// its release touch nothing. True while that press lasts.
+fn notice_close_press(ctx: &Context, st: &mut WindowState) -> bool {
+    let (pressed, down, pos, now) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos(),
+            i.time,
+        )
+    });
+    if pressed
+        && !st.panel_shown
+        && st.tools.notice(now).is_some()
+        && pos.is_some_and(|p| notice_strip(strip_area(ctx, st)).1.contains(p))
+    {
+        st.tools.dismiss_notice();
+        st.notice_press = true;
     }
-    let area = st.screen_area.unwrap_or_else(|| ctx.content_rect());
-    egui::Area::new(Id::unique(("tool-notice", id)))
-        .order(egui::Order::Foreground)
-        .fixed_pos(area.left_top() + vec2(8.0, 8.0))
-        .show(ctx, |ui| {
-            ui.set_width((area.width() - 16.0).max(120.0));
-            st.tools.notice_ui(ui, now);
-        });
+    let blocked = st.notice_press;
+    if !down && !pressed {
+        st.notice_press = false;
+    }
+    blocked
+}
+
+/// The developer tools' notice while the panel is closed (an install by drop
+/// or from the toolbar reports here): a slim strip painted over the top of
+/// the screen. It takes no input, so touches reach the device; only its
+/// close button (see `notice_close_press`) is not the device.
+fn floating_notice(ctx: &Context, id: &str, st: &mut WindowState, now: f64, p: &Palette) {
+    let Some(message) = st.tools.notice(now).cloned() else {
+        return;
+    };
+    st.tools.repaint_for_notice(ctx, now);
+    let (strip, close) = notice_strip(strip_area(ctx, st));
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        Id::unique(("tool-notice", id)),
+    ));
+    painter.rect_filled(strip, 0.0, p.elevated.gamma_multiply(0.94));
+    let color = match message.kind {
+        crate::widgets::MessageKind::Error => p.bad_text,
+        crate::widgets::MessageKind::Info => p.text,
+    };
+    let text = if message.next_step.is_empty() {
+        message.title.clone()
+    } else {
+        format!("{} {}", message.title, message.next_step)
+    };
+    let galley = painter.layout_no_wrap(
+        truncate(&text, 200),
+        egui::FontId::proportional(12.5),
+        color,
+    );
+    let text_clip = Rect::from_min_max(strip.min, Pos2::new(close.left(), strip.bottom()));
+    painter.with_clip_rect(text_clip).galley(
+        Pos2::new(strip.left() + 8.0, strip.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    let c = close.center();
+    let arm = 4.5;
+    let stroke = egui::Stroke::new(1.5, p.text);
+    painter.line_segment([c + vec2(-arm, -arm), c + vec2(arm, arm)], stroke);
+    painter.line_segment([c + vec2(-arm, arm), c + vec2(arm, -arm)], stroke);
 }
 
 /// A short status ("Waiting for the screen…") at the top of the screen.
@@ -1547,7 +1682,8 @@ mod tests {
         assert_eq!(s.x, 1440.0);
         assert_eq!(
             s.y,
-            MIN_HEIGHT.max(((1440.0 - TOOLBAR_WIDTH) / 2400.0 * 1080.0).round() + NAV_BAR_HEIGHT)
+            toolbar::min_toolbar_height()
+                .max(((1440.0 - TOOLBAR_WIDTH) / 2400.0 * 1080.0).round() + NAV_BAR_HEIGHT)
         );
         // Unknown monitor: a 900-point-high screen.
         assert_eq!(
@@ -2552,7 +2688,12 @@ mod tests {
             )),
             "{out:?}"
         );
-        assert!(ctx.memory(|m| m.focused()).is_none(), "nothing took focus");
+        // The screen owns the keyboard; no toolbar button took it.
+        let focused = ctx.memory(|m| m.focused());
+        assert!(
+            focused.is_none() || focused == Some(screen_id("d")),
+            "{focused:?}"
+        );
     }
 
     /// Presses at the centre and returns the touch commands of the press.
@@ -2928,8 +3069,9 @@ mod tests {
     fn toolbar_buttons_work_in_a_short_landscape_window() {
         let ctx = Context::default();
         let w = running_window(&ctx);
-        let size = vec2(600.0 + TOOLBAR_WIDTH, MIN_HEIGHT);
-        let bar = Rect::from_min_size(Pos2::new(600.0, 0.0), vec2(TOOLBAR_WIDTH, MIN_HEIGHT));
+        let low = toolbar::min_toolbar_height();
+        let size = vec2(600.0 + TOOLBAR_WIDTH, low);
+        let bar = Rect::from_min_size(Pos2::new(600.0, 0.0), vec2(TOOLBAR_WIDTH, low));
         let at = |tool: Tool| {
             toolbar::toolbar_layout(bar)
                 .into_iter()
@@ -2963,5 +3105,195 @@ mod tests {
             )),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_short_landscape_screen_grows_to_the_toolbar_instead_of_bars() {
+        let chrome = vec2(TOOLBAR_WIDTH, NAV_BAR_HEIGHT);
+        let low = toolbar::min_toolbar_height();
+        let s = fit_window(vec2(400.0, 180.0), chrome, None);
+        assert_eq!(s.y, low);
+        let screen = s - chrome;
+        assert!(
+            (screen.x / screen.y - 400.0 / 180.0).abs() < 0.02,
+            "{screen:?}"
+        );
+        // Tall enough already: unchanged.
+        assert_eq!(
+            fit_window(vec2(760.0, 342.0), chrome, None),
+            vec2(760.0, 342.0) + chrome
+        );
+    }
+
+    #[test]
+    fn updates_for_a_closing_window_become_banners() {
+        let mut windows = BTreeMap::new();
+        windows.insert(
+            "a".to_string(),
+            DeviceWindow::new(device("a", RunState::Running), None),
+        );
+        lock(&windows["a"].state).closed = true;
+        let mut events = vec![WindowEvent::Tool(
+            "a".into(),
+            ToolUpdate::Installed {
+                file_name: "x.apk".into(),
+            },
+        )];
+        let (repaint, orphans) =
+            hand_off_window_events(&FakeFrames::default(), &mut events, &windows);
+        assert!(repaint.is_empty());
+        assert!(matches!(orphans.as_slice(), [ToolUpdate::Installed { .. }]));
+    }
+
+    #[test]
+    fn drops_wait_while_the_close_dialog_is_open() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        lock(&w.state).asking_close = true;
+        let out = pass_raw(&ctx, &w, &["x.apk"]);
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Tool { .. })),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_capped_panel_cycle_gives_the_phone_its_size_back() {
+        let ctx = Context::default();
+        let monitor = Some(vec2(800.0, 900.0));
+        let w = DeviceWindow::new(device("d", RunState::Running), monitor);
+        let portrait = w.initial_size;
+        push(&w, 304, 675);
+        pass_in(&ctx, &w, vec![], 1.0, portrait, monitor);
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        let wide = inner_sizes(&viewport)[0];
+        // The system made the window a point wider than asked, so the
+        // widening can't simply be undone.
+        let given = wide + vec2(1.0, 0.0);
+        pass_in(&ctx, &w, vec![], 1.2, given, monitor);
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.3,
+            given,
+            monitor,
+        );
+        let back = inner_sizes(&viewport)[0];
+        assert!((back - portrait).length() < 1.0, "{back:?} vs {portrait:?}");
+    }
+
+    /// The window at its panel-open size, after one pass that opened it.
+    fn window_with_panel(ctx: &Context) -> (DeviceWindow, Vec2) {
+        let w = running_window(ctx);
+        w.open_panel(PanelKind::Apps);
+        let (_, viewport) = pass_in(ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let wide = inner_sizes(&viewport)[0];
+        pass_in(ctx, &w, vec![], 1.01, wide, None);
+        (w, wide)
+    }
+
+    fn texts(out: &[Command]) -> Vec<String> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_screen_keeps_the_keyboard_while_the_panel_is_open() {
+        let ctx = Context::default();
+        let (w, wide) = window_with_panel(&ctx);
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        let mut out = vec![];
+        for i in 0..5 {
+            out.extend(at(vec![key(egui::Key::Tab)], 1.1 + f64::from(i) * 0.01));
+        }
+        out.extend(at(vec![key(egui::Key::Enter)], 1.2));
+        out.extend(at(vec![key(egui::Key::Space)], 1.21));
+        out.extend(at(vec![egui::Event::Text("a".into())], 1.22));
+        assert_eq!(texts(&out), ["a"], "{out:?}");
+        let named = |k: &str| {
+            out.iter()
+                .filter(|c| matches!(c, Command::Key { key: KeyPress::Named(n), .. } if n == k))
+                .count()
+        };
+        assert_eq!((named("Tab"), named("Enter")), (5, 1), "{out:?}");
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Tool { .. })),
+            "a panel button was pressed: {out:?}"
+        );
+        let focused = ctx.memory(|m| m.focused());
+        assert!(
+            focused.is_none() || focused == Some(screen_id("d")),
+            "{focused:?}"
+        );
+        // Clicking the filter gives it the keyboard...
+        let filter = ctx
+            .read_response(crate::panels::apps::filter_id("d"))
+            .expect("filter drawn")
+            .rect
+            .center();
+        at(vec![egui::Event::PointerMoved(filter)], 1.3);
+        at(vec![click(filter, true)], 1.31);
+        at(vec![click(filter, false)], 1.32);
+        let out = at(vec![egui::Event::Text("x".into())], 1.33);
+        assert!(texts(&out).is_empty(), "{out:?}");
+        assert_eq!(lock(&w.state).tools.apps.filter, "x");
+        // ...and clicking the screen takes it back.
+        let screen = lock(&w.state).screen_area.expect("screen").center();
+        at(vec![egui::Event::PointerMoved(screen)], 1.4);
+        at(vec![click(screen, true)], 1.41);
+        at(vec![click(screen, false)], 1.42);
+        let out = at(vec![egui::Event::Text("y".into())], 1.43);
+        assert_eq!(texts(&out), ["y"], "{out:?}");
+        assert_eq!(lock(&w.state).tools.apps.filter, "x");
+    }
+
+    #[test]
+    fn the_notice_over_the_screen_lets_touches_through() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        lock(&w.state).tools.error("Couldn't install");
+        pass(&ctx, &w, vec![]);
+        let area = lock(&w.state).screen_area.expect("screen");
+        let (strip, close) = notice_strip(fit_rect(area, (360, 800)));
+        assert!(strip.height() <= 32.0 && close.width() <= 32.0);
+        // A touch inside the strip, away from its close button, reaches the device.
+        let inside = Pos2::new(strip.left() + 20.0, strip.center().y);
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(inside)]);
+        let out = pass(&ctx, &w, vec![click(inside, true)]);
+        assert!(
+            matches!(out.as_slice(), [Command::Touch { pressed: true, .. }]),
+            "{out:?}"
+        );
+        pass(&ctx, &w, vec![click(inside, false)]);
+        assert!(lock(&w.state).tools.notice.is_some());
+        // The close button dismisses it and touches nothing.
+        let x = close.center();
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(x)]);
+        let mut out = pass(&ctx, &w, vec![click(x, true)]);
+        out.extend(pass(&ctx, &w, vec![click(x, false)]));
+        assert!(out.is_empty(), "{out:?}");
+        assert!(lock(&w.state).tools.notice.is_none());
+    }
+
+    #[test]
+    fn a_stopped_device_marks_its_app_list_out_of_date() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        lock(&w.state).tools.apps.set_apps(vec![]);
+        w.update_device(&device("d", RunState::Stopped), None);
+        pass(&ctx, &w, vec![]);
+        assert!(lock(&w.state).tools.apps.stale);
     }
 }

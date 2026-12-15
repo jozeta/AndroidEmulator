@@ -529,7 +529,7 @@ fn now_unix() -> i64 {
 /// failures and saved or installed files; streamed output is dropped.
 pub fn banner_for(update: &ToolUpdate) -> Option<Message> {
     match update {
-        ToolUpdate::Failed(e) => Some(Message::error(e.clone())),
+        ToolUpdate::Failed(e) | ToolUpdate::AppsFailed(e) => Some(Message::error(e.clone())),
         ToolUpdate::Saved { what, path } => Some(Message::info(saved_text(what, path))),
         ToolUpdate::Installed { file_name } => {
             Some(Message::info(format!("Installed {file_name}")))

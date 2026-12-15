@@ -173,11 +173,13 @@ real phone; the device keeps running. The window then says "Screen off" (click i
 Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks
 whether to **Stop** the device or **Keep running in background**; open it again from the library.
 
-**Install an app.** Drop one or more `.apk` files on the device screen ("Drop to install" shows
-while you drag), or click **Install APK** in the toolbar (⌘I, Ctrl+I) and pick them. Only single
-`.apk` files install; split bundles (`.apks`, `.xapk`, `.aab`) don't. Dropping other files says so
-and installs only the APKs among them. The result shows as a notice over the top of the screen
-(or at the top of the developer panel): "Installed <file>", or the error from Android.
+**Install an app.** Drop one or more `.apk` files anywhere on the window of a running device
+("Drop to install" shows over the screen while you drag; drops wait while the close question is
+open), or click **Install APK** in the toolbar (⌘I, Ctrl+I) and pick them. Only single `.apk`
+files install; split bundles (`.apks`, `.xapk`, `.aab`) don't. Dropping other files says so and
+installs only the APKs among them. The result shows at the top of the developer panel, or, with
+the panel closed, as a slim strip over the top of the screen that touches pass through (its ×
+closes it): "Installed <file>", or the error from Android.
 
 **Developer tools.** The **Developer tools** button (⌘D, Ctrl+D) opens a side panel between the
 screen and the toolbar, with one tab at a time: Apps, Logcat, Processes, Files and Shell. The
@@ -187,7 +189,9 @@ panel shows while the device runs and reopens on its last tab. Tabs a device can
 out with the reason on hover (Shell needs a Research device). Logcat, Processes, Files and Shell
 are being built and say "Not available yet."; results of tools (saved, installed, errors) show as
 a notice at the top of the panel. Errors stay until you dismiss them, other notices go after 6
-seconds.
+seconds. The keyboard stays with the device while the panel is open: Tab, Enter and the arrows go
+to Android, never to the panel's buttons. Click the filter to type in it; click the screen to type
+on the device again.
 
 **Apps.** The Apps tab lists the installed apps: type in the filter to narrow the list by package
 name, tick **Show system apps** to include Android's own, and click **Refresh** after changes made

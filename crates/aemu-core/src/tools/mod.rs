@@ -1,8 +1,9 @@
 //! Developer tools on a running device: install apps, control apps, and (in
 //! later tasks) files, processes, logcat and a shell. The UI sends
 //! `Command::Tool { id, cmd }` and gets `Event::Tool { id, update }` back;
-//! every failure is a `ToolUpdate::Failed`, never an `Event::Error`, so the
-//! tool's window can show it where it happened.
+//! every failure is a `ToolUpdate::Failed` (`AppsFailed` for `ListApps`),
+//! never an `Event::Error`, so the tool's window can show it where it
+//! happened.
 
 mod apps;
 mod files;
@@ -113,17 +114,28 @@ pub enum ToolCommand {
 
 #[derive(Debug, Clone)]
 pub enum ToolUpdate {
-    Installed { file_name: String },
+    Installed {
+        file_name: String,
+    },
     Apps(Vec<PackageInfo>),
-    Files { path: String, listing: DirListing },
+    Files {
+        path: String,
+        listing: DirListing,
+    },
     Processes(Vec<ProcessInfo>),
     Logcat(Vec<LogLine>),
     LogcatEnded,
     Shell(Vec<String>),
     ShellEnded,
-    Saved { what: String, path: PathBuf },
+    Saved {
+        what: String,
+        path: PathBuf,
+    },
     Done(String),
     Failed(UserError),
+    /// `ListApps` failed (a plain `Failed` could answer any command; the
+    /// Apps tab must know its list won't come).
+    AppsFailed(UserError),
 }
 
 /// A running device as the tools reach it.
@@ -269,9 +281,11 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         _ => {}
     }
     let core = core.clone();
+    let lists_apps = matches!(cmd, ToolCommand::ListApps { .. });
     tokio::spawn(async move {
         let updates = match run(&core, &id, cmd, ticket).await {
             Ok(u) => u,
+            Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
             Err(e) => vec![ToolUpdate::Failed(e)],
         };
         for update in updates {

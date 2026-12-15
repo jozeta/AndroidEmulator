@@ -159,7 +159,8 @@ impl Tools {
     /// Folds in a tool's answer for this device.
     pub fn apply(&mut self, update: ToolUpdate) {
         match update {
-            ToolUpdate::Failed(e) => {
+            ToolUpdate::Failed(e) => self.set_notice(Message::error(e)),
+            ToolUpdate::AppsFailed(e) => {
                 self.apps.failed();
                 self.set_notice(Message::error(e));
             }
@@ -194,6 +195,11 @@ impl Tools {
         self.notice.as_ref()
     }
 
+    /// The device stopped: what the tabs showed is out of date.
+    pub fn device_stopped(&mut self) {
+        self.apps.device_stopped();
+    }
+
     pub fn dismiss_notice(&mut self) {
         self.notice = None;
         self.notice_at = None;
@@ -224,17 +230,21 @@ impl Tools {
         let Some(message) = self.notice(now).cloned() else {
             return false;
         };
-        if message.kind == MessageKind::Info
-            && let Some(at) = self.notice_at
-        {
-            let left = (NOTICE_SECONDS - (now - at)).max(0.0);
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64(left + 0.05));
-        }
+        self.repaint_for_notice(ui.ctx(), now);
         if widgets::banner(ui, &message) {
             self.dismiss_notice();
         }
         true
+    }
+
+    /// Asks for a pass when the info notice on screen expires.
+    pub fn repaint_for_notice(&self, ctx: &egui::Context, now: f64) {
+        if let (Some(m), Some(at)) = (&self.notice, self.notice_at)
+            && m.kind == MessageKind::Info
+        {
+            let left = (NOTICE_SECONDS - (now - at)).max(0.0);
+            ctx.request_repaint_after(Duration::from_secs_f64(left + 0.05));
+        }
     }
 
     /// The panel's contents: the tab row, the notice and the open tab.
@@ -451,6 +461,40 @@ mod tests {
             t.notice(0.0).map(|m| m.title.as_str()),
             Some("APK saved to /tmp/x.apk")
         );
+    }
+
+    fn error(title: &str) -> UserError {
+        UserError {
+            title: title.into(),
+            next_step: String::new(),
+            details: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_failed_app_list_stops_the_apps_tab_waiting() {
+        let mut t = Tools::default();
+        let mut out = vec![];
+        t.apps.request("d", &mut out);
+        // Another command failed meanwhile: the list may still come.
+        t.apply(ToolUpdate::Failed(error("Couldn't launch")));
+        assert!(t.apps.loading);
+        t.apply(ToolUpdate::AppsFailed(error("Couldn't list the apps")));
+        assert!(!t.apps.loading);
+        assert!(!t.apps.wants_list(), "no request loop after a failure");
+        assert_eq!(
+            t.notice(0.0).map(|m| m.title.as_str()),
+            Some("Couldn't list the apps")
+        );
+    }
+
+    #[test]
+    fn a_restarted_device_lists_its_apps_again() {
+        let mut t = Tools::default();
+        t.apps.set_apps(vec![]);
+        assert!(!t.apps.wants_list());
+        t.device_stopped();
+        assert!(t.apps.wants_list());
     }
 
     #[test]

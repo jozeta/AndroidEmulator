@@ -7,7 +7,8 @@ All notable changes to AndroidEmulator are listed here, newest first.
 Milestone M2, developer tools:
 
 - Developer tools panel with an Apps tab: filter, show system apps, launch, stop and restart apps, and export an app's APK or data to `Downloads/AndroidEmulator`. The panel opens beside the screen from the new Developer tools button (⌘D / Ctrl+D); the window widens for it and the phone keeps its size.
-- Install APKs by dropping them on the device screen or with the new Install APK button (⌘I / Ctrl+I); results and errors show as a notice in the device window, or in the library if the window is closed.
+- Install APKs by dropping them on a running device's window or with the new Install APK button (⌘I / Ctrl+I); results and errors show in the developer panel or as a slim strip over the screen that touches pass through, or in the library if the window is closed.
+- The keyboard stays with the device while the developer panel is open: Tab, Enter and Space never move to or press the panel's buttons; click the filter to type in it and the screen to type on the device again.
 - The toolbar's buttons and gaps get smaller in short (landscape) windows so every button fits.
 - "Use with my tools" now shows the copied line in a popup under the link, with a Copy again button.
 - A Shortcuts link beside it (and ⌘/ in any window) opens a window listing all keyboard shortcuts.

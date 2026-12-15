@@ -171,6 +171,15 @@ fn toolbar_counts() -> (f32, f32, f32) {
     )
 }
 
+/// The least height the toolbar fits in (smallest buttons and gaps); the
+/// device window is never lower.
+pub fn min_toolbar_height() -> f32 {
+    toolbar_height(ToolbarMetrics {
+        button: MIN_BUTTON_SIZE,
+        gap: MIN_GROUP_GAP,
+    })
+}
+
 /// The largest metrics that fit a toolbar of `height` points: full size if
 /// it fits, else smaller gaps first, then smaller buttons (never below
 /// [`MIN_BUTTON_SIZE`]).
