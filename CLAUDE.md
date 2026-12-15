@@ -37,8 +37,10 @@ About before the first release.
   `streamScreenshot` at display size. Several devices at once, one window each.
 - **Private adb server** (own port, own `ANDROID_USER_HOME`) plus a "Use with my tools" handoff.
 - M1 shells out to the downloaded `adb` binary on the private port (`-P <port>`) instead of using the
-  `adb_client` crate. M2 keeps the adb CLI: logcat and the root shell are streamed from `adb` child
-  processes (`aemu-adb` `stream.rs`); no `adb_client` crate.
+  `adb_client` crate. M2 keeps the adb CLI: logcat and the adb tab are streamed from `adb` child
+  processes (`aemu-adb` `stream.rs`), and the Shell tab runs `adb shell -t -t` under a local PTY
+  (`aemu-adb` `pty.rs`, `portable-pty`; adb only forwards a window size from a real tty) into a
+  `vt100` screen in the app (`panels/terminal.rs`); no `adb_client` crate.
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
 - Signing/notarization set up in M1; CA private keys in the OS keystore.
 - Milestones: M1 emulator manager · M2 developer tools · M3a traffic + certificates (= v1.0) ·
@@ -76,7 +78,7 @@ crates/aemu-platform  paths (AppPaths, AEMU_DATA_DIR), acceleration checks, proc
 crates/aemu-sdk       component manager: repository XML, licenses, download, verify, install/update
 crates/aemu-avd       device profiles, AVD .ini files, snapshots, clone/delete
 crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), logs; feature `test-fakes`
-crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell, install, logcat/shell streams, packages, processes, files; `tests/live_adb.rs` (ignored live check)
+crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell PTY session (`pty.rs`), install, logcat/adb streams, packages, processes, files; `tests/live_adb.rs` (ignored live check)
 crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `tools/` (apps, logcat, processes, files, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it)
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
 crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer tabs, `pickers.rs` file dialogs)

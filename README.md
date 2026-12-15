@@ -19,7 +19,7 @@ implemented; the security toolbox below ("Planned features") comes in later mile
 
 - A developer panel beside the screen (⌘D / Ctrl+D) with **Apps** (launch, stop, restart, export
   APK or data), **Logcat** (filters, pause, save), **Processes** (sort, filter, stop, kill),
-  **Files** (browse, pull, push by button or drop), **Shell** (a root shell on Research devices, a shell-user shell on Play Store devices) and **adb** (run adb commands on the device).
+  **Files** (browse, pull, push by button or drop), **Shell** (a terminal: a root shell on Research devices, a shell-user shell on Play Store devices) and **adb** (run adb commands on the device).
 - Install APKs by dropping them on the device window or with Install APK (⌘I / Ctrl+I).
 - New toolbar: Library alone at the top, then Install APK and Developer tools; Rotate, Screenshot,
   Record, Snapshots, Android settings and Power at the bottom; Back, Home and Recents in a bar under
@@ -161,7 +161,7 @@ greyed out with the reason.
 
 **Snapshots.** In the device window, Snapshots saves the current state under a name and restores
 or deletes a saved one. A stopped device can also boot into a snapshot from the library. A loaded
-snapshot brings its own adb daemon: the Logcat stream reconnects by itself with a marker, the shell shows that it ended (Reopen
+snapshot brings its own adb daemon: the Logcat stream reconnects by itself with a marker, the shell shows that it ended (Restart
 starts it again), the open tab's list is asked for again, and a Research device is made root again before the next tool runs.
 
 **Screenshot and recording.** Toolbar Screenshot saves a PNG; Record starts a recording (a red REC
@@ -303,23 +303,38 @@ copies files from your computer to the folder on show, and so does dropping file
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
 Pulling a folder asks first, because its size isn't known; it is copied as files and folders only (links are skipped and the notice says how many) and stops at 2 GiB or 100,000 items. If the copy ends early (for example the device couldn't read a file), what arrived is kept and the notice says "The copy stopped early". A single file is read as one stream, so a folder can't be pulled as a file. An item whose name can't be told apart from a link's target is greyed out. A pull also stops when the free disk space can't be read. Lists show the first 5000 entries of a folder.
 
-**Shell.** The Shell tab works on every device. On a Research device it is a root shell: every
-line you type runs as root, so be careful (the header says "Root shell" and the prompt is
-`root@device #`). On a Play Store device it is a normal `adb shell` as the shell user, with no
-root (the header says so and the prompt is `shell@device $`). When the session opens the app
-checks `id -u` once and shows what the session really is, so a Research shell that isn't root says
-so instead of claiming root. Type a command and press Enter; your line is echoed in colour
-after the prompt's `#` or `$` and the device's output follows in plain text. It works one line at a time: `cd`
-carries over to the next line, but there is no Ctrl-C and programs that need a terminal (such as
-`top` or `vi`) won't work. Up and Down walk the last 100 lines. Pasting several lines puts them in
-the field as one line, joined with spaces (nothing is run until you press Enter), and a line
-that holds a line break or a NUL character is refused with a message. Long output lines scroll
-sideways. **Restart shell** ends the session (and any command still running in it) and opens a
-new one; **Clear** empties the output. The shell opens when you open the tab, stays open while the
-panel is open, and closes with the panel; opening the panel again starts a fresh session with
-empty output. The newest 2000 lines are kept, and escape sequences, other control characters and
-invisible text-direction characters in the output are shown as plain symbols or dropped, never
-interpreted. If the shell ends or can't open, the tab says so and **Reopen** tries again.
+**Shell.** The Shell tab is a terminal on every device. On a Research device it is a root shell:
+everything you type runs as root, so be careful (the header says "Root shell"). On a Play Store
+device it is a normal `adb shell` as the shell user, with no root (the header says so). When the
+session opens the app checks `id -u` once and shows what the session really is, so a Research
+shell that isn't root says so instead of claiming root. Click the terminal and type: it behaves
+like a terminal window, with tab completion, command history of the device's shell, colours, and
+programs such as `top`, `vi`, `less` and `htop`. Keys go to the shell as an xterm would send them:
+Enter, Backspace, Tab, the arrows, Home and End, Page Up and Down, Delete, F1 to F12, Ctrl+letter
+(Ctrl-C interrupts a command, Ctrl-D ends the input, Ctrl-Z, Ctrl-L) and Escape. Escape stays in
+the terminal; to leave it click the device screen or a toolbar button. The app's own ⌘ shortcuts
+(⌘D, ⌘L, ...) keep working. ⌘C copies what you selected with the mouse, ⌘V pastes (in one piece,
+bracketed when the program asked for it; control characters in pasted text are dropped), and ⌘K
+clears the scrollback and asks the shell to redraw its prompt. The mouse wheel scrolls through the
+last 5000 lines (on the alternate screen of `less` or `vi` it sends the arrows instead); typing
+brings you back to the bottom. The grid fills the panel: dragging the panel wider or narrower
+changes the number of columns and rows, and the shell is told once the size has stayed the same
+for a moment, so full-screen programs redraw to fit. **Restart shell** ends the session (and
+anything still running in it) and opens a new one with an empty screen; **Clear** empties the
+scrollback. The shell opens when you open the tab, stays open while the panel is open, and
+closes with the panel. If the shell ends (for example you typed `exit`) or can't open, the tab
+says "Session ended" and **Restart** opens a new one.
+
+The device's output is never trusted. It can't write to your clipboard, set a window title, open
+links, change the size of the grid or draw pictures; those sequences are ignored. Only the three
+questions programs need (where the cursor is, whether the terminal is OK, and what kind of
+terminal it is) are answered, with fixed text and numbers from the app itself. Control characters
+and invisible text-direction characters are shown as plain symbols. A burst of output is read a
+frame at a time, and what the window can't keep up with is dropped with a note saying how many
+bytes. Colours are drawn on a fixed dark background whatever the theme; bold text is drawn
+brighter (the font has no bold). How it works: the adb client runs under a pseudo-terminal of the
+app's own, because adb only forwards the window size of a real terminal (`adb shell -t -t`); on
+Windows that is ConPTY, which is built in but hasn't been tried yet.
 
 **Run adb commands.** The **adb** tab (after Shell) runs the adb command you type on this device,
 the same as typing `adb ...` in a terminal but without one. Type the arguments (not `adb`
@@ -442,7 +457,7 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/panel-files.png" alt="Files panel" width="360"><br>Files: browse the device, pull and push files</td>
-    <td align="center"><img src="docs/screenshots/panel-shell.png" alt="Shell panel" width="360"><br>Shell: a root shell on Research devices, the shell user on Play Store devices</td>
+    <td align="center"><img src="docs/screenshots/panel-shell.png" alt="Shell panel" width="360"><br>Shell: a terminal, root on Research devices, the shell user on Play Store devices</td>
   </tr>
 </table>
 
