@@ -166,6 +166,10 @@ pub enum ToolCommand {
     /// on the device); answers `ItemResolved`, or a failure when the place is
     /// outside the app and user storage.
     ResolveItem(String),
+    /// Reads the first 4 MiB of a file for the viewer; answers `FileContent`.
+    ReadFile {
+        path: String,
+    },
     Pull(String),
     /// Pull a folder: it comes as a tar stream that is extracted by our own
     /// code, which refuses unsafe names and skips links.
@@ -290,6 +294,13 @@ pub enum ToolUpdate {
     FileOpDone {
         parent: String,
         summary: String,
+    },
+    /// The answer of `ReadFile`: the file's first bytes (at most 4 MiB);
+    /// `truncated` says the file is longer.
+    FileContent {
+        path: String,
+        bytes: Vec<u8>,
+        truncated: bool,
     },
     /// The answer of `ResolveItem`: where `path` really is.
     ItemResolved {
@@ -864,6 +875,7 @@ async fn run(
         ToolCommand::ListFiles(path) => files::list(core, id, &path).await,
         ToolCommand::FileOp(op) => files::file_op(core, id, op).await,
         ToolCommand::ResolveItem(path) => files::resolve_item(core, id, &path).await,
+        ToolCommand::ReadFile { path } => files::read_file(core, id, &path).await,
         ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
         ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,

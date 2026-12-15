@@ -291,7 +291,6 @@ pub(super) fn fresh_marker() -> String {
 
 /// The output without its trailing `marker`; `None` when it doesn't end with
 /// it (the device command failed and the output is its error text).
-#[allow(dead_code)] // used by the file viewer and search tasks
 pub(super) fn read_marked(mut out: Vec<u8>, marker: &str) -> Option<Vec<u8>> {
     if !out.ends_with(marker.as_bytes()) {
         return None;
@@ -554,6 +553,63 @@ pub(crate) async fn file_op(
             e.to_string(),
         )),
     }
+}
+
+/// How much of a file the viewer reads.
+pub(crate) const VIEW_CAP: usize = 4 * 1024 * 1024;
+/// The longest a read of the viewer's part of a file may take.
+const VIEW_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The device script that reads the start of a file: `$0` is the path (after
+/// `--` it can't be an option), `$1` the byte count, `$2` the marker printed
+/// only when `head` succeeded.
+const FILE_HEAD_SCRIPT: &str = r#"head -c "$1" -- "$0" && printf %s "$2""#;
+
+/// Reads the first [`VIEW_CAP`] bytes of `path` for the viewer, as the
+/// access that fits the path (`run-as` inside an app's data on Play Store).
+pub(crate) async fn read_file(
+    core: &SharedCore,
+    id: &str,
+    path: &str,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    validate_remote_path(path).map_err(|_| bad_path())?;
+    let t = target(core, id).await?;
+    let cap = VIEW_CAP.to_string();
+    let marker = fresh_marker();
+    let argv =
+        DataAccess::for_path(&t, path).wrap(&["sh", "-c", FILE_HEAD_SCRIPT, path, &cap, &marker]);
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let name = name_for_text(path);
+    let out = t
+        .adb
+        .exec_out_bytes(&t.serial, &args, VIEW_CAP + marker.len(), VIEW_TIMEOUT)
+        .await
+        .map_err(|e| {
+            uerr(
+                format!("Couldn't open {name}"),
+                "Try again in a moment.",
+                e.to_string(),
+            )
+        })?;
+    let Some(bytes) = read_marked(out.bytes.clone(), &marker) else {
+        // What came is the device's error message, not the file.
+        let head = &out.bytes[..out.bytes.len().min(400)];
+        let line = String::from_utf8_lossy(head)
+            .lines()
+            .next()
+            .map(|l| aemu_adb::sanitize_line(l, false))
+            .unwrap_or_default();
+        return Err(uerr(
+            format!("Couldn't open {name}"),
+            "The device couldn't read that file. Check that it exists, isn't a folder, and may be read.",
+            line,
+        ));
+    };
+    Ok(vec![ToolUpdate::FileContent {
+        path: path.to_owned(),
+        truncated: bytes.len() >= VIEW_CAP,
+        bytes,
+    }])
 }
 
 pub(crate) async fn pull(

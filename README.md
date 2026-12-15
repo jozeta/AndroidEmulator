@@ -384,6 +384,20 @@ copies files from your computer to the folder on show, and so does dropping file
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
 Pulling a folder asks first, because its size isn't known; it is copied as files and folders only (links are skipped and the notice says how many) and stops at 2 GiB or 100,000 items. If the copy ends early (for example the device couldn't read a file), what arrived is kept and the notice says "The copy stopped early". A single file is read as one stream, so a folder can't be pulled as a file. An item whose name can't be told apart from a link's target is greyed out. A pull also stops when the free disk space can't be read. Lists show the first 5000 entries of a folder.
 
+**View a file.** Double-click a file's row (or select it and press Enter, or choose **View** in its
+**...** menu) to read it in the Files tab; **Back** (or Escape) returns to the list. The viewer reads
+the first 4 MiB of the file on the device (with `run-as` inside a debuggable app's data on a Play
+Store device) and says "Showing the first 4 MiB" when the file is longer. It picks a view by the
+file's start and name: **Text** for UTF-8 text, **Hex** (offset, bytes and characters, 16 per row)
+for anything else, a file with a NUL byte in its first 8 KiB, or compiled Android XML; **Indented**
+for XML and JSON (two spaces; shown when the file is complete and well-formed, otherwise only
+**Source** is offered); and a **Table** (name, type, value) for a `shared_prefs` file. A SQLite file
+opens as hex, with an **Open as database** button for the database browser. **Copy all** copies the
+view on show as plain text (for hex, the first 64 KiB). Everything is plain text from the device:
+control and direction characters are shown as symbols or dropped, XML entities and DOCTYPEs are
+never expanded, lines longer than 4000 characters are cut, a text view keeps the first 100,000 lines
+and a preference table the first 5000 entries.
+
 **Manage files.** The **...** button on a file's row opens a menu with Open, Rename, Delete, Pull and
 Copy path. **Rename...** turns the name into a field in its row: Enter confirms, Escape (or clicking
 elsewhere) cancels; a name with a `/`, a control character, `.` or `..`, or one longer than 255

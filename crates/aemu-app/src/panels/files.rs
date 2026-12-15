@@ -3,6 +3,7 @@
 //! targets come from the device: plain, truncated labels only.
 
 use super::listnav::ListNav;
+use super::viewer::Viewer;
 use super::{Busy, focus_ring, list_row};
 use crate::model::format_bytes;
 use crate::pickers::Pick;
@@ -124,6 +125,8 @@ pub struct FilesView {
     how: Move,
     /// The list's keyboard use and selected row.
     pub nav: ListNav,
+    /// The file on show instead of the list.
+    pub viewer: Option<Viewer>,
     /// The folder `listing` is of.
     shown: String,
     /// The path field's text.
@@ -252,6 +255,7 @@ impl FilesView {
                 let path = join(&self.shown, &name);
                 self.go(id, path, out);
             }
+            RowAction::View(name) => self.view(id, &name, out),
             RowAction::Pull(name, FileKind::Dir) => self.confirm_pull = Some(name),
             RowAction::Pull(name, _) => out.push(Command::Tool {
                 id: id.to_string(),
@@ -282,6 +286,25 @@ impl FilesView {
                 }
             }
             RowAction::CopyPath(_) => {}
+        }
+    }
+
+    /// Opens the file `name` of the folder on show in the viewer.
+    pub fn view(&mut self, id: &str, name: &str, out: &mut Vec<Command>) {
+        self.viewer = Some(Viewer::open(id, join(&self.shown, name), out));
+    }
+
+    /// The first bytes of `path` arrived for the viewer.
+    pub fn viewer_content(&mut self, path: &str, bytes: Vec<u8>, truncated: bool) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.content(path, bytes, truncated);
+        }
+    }
+
+    /// A command failed: a file still being read won't arrive.
+    pub fn viewer_failed(&mut self) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.failed();
         }
     }
 
@@ -323,6 +346,12 @@ impl FilesView {
         {
             let path = self.shown.clone();
             self.go(id, path, out);
+        }
+        if let Some(viewer) = self.viewer.as_mut() {
+            if viewer.ui(ui) {
+                self.viewer = None;
+            }
+            return;
         }
         let mut target = None;
         let mut back = false;
@@ -581,10 +610,15 @@ impl FilesView {
         let mut action = None;
         if keys.activate
             && let Some(entry) = self.nav.selected.and_then(|i| listing.entries.get(i))
-            && matches!(entry.kind, FileKind::Dir | FileKind::Symlink)
             && is_usable(entry)
         {
-            action = Some(RowAction::Open(entry.name.clone()));
+            match entry.kind {
+                FileKind::Dir | FileKind::Symlink => {
+                    action = Some(RowAction::Open(entry.name.clone()));
+                }
+                FileKind::File => action = Some(RowAction::View(entry.name.clone())),
+                FileKind::Other => {}
+            }
         }
         let list_rect = ui.available_rect_before_wrap();
         let mut clicked = None;
@@ -612,11 +646,16 @@ impl FilesView {
                             clicked = Some(i);
                         }
                         // A double click anywhere on a folder's row opens it.
-                        if click.double
-                            && matches!(entry.kind, FileKind::Dir | FileKind::Symlink)
-                            && is_usable(entry)
-                        {
-                            row_action = Some(RowAction::Open(entry.name.clone()));
+                        if click.double && is_usable(entry) {
+                            match entry.kind {
+                                FileKind::Dir | FileKind::Symlink => {
+                                    row_action = Some(RowAction::Open(entry.name.clone()));
+                                }
+                                FileKind::File => {
+                                    row_action = Some(RowAction::View(entry.name.clone()));
+                                }
+                                FileKind::Other => {}
+                            }
                         }
                         if row_action.is_some() {
                             clicked = Some(i);
@@ -641,6 +680,8 @@ impl FilesView {
 
 enum RowAction {
     Open(String),
+    /// Show the file's contents.
+    View(String),
     Pull(String, FileKind),
     /// Start renaming (the inline field opens).
     Rename(String),
@@ -845,6 +886,10 @@ fn entry_row(
                 let opens = matches!(entry.kind, FileKind::Dir | FileKind::Symlink) && plain;
                 if opens && ui.button("Open").clicked() {
                     action = Some(RowAction::Open(entry.name.clone()));
+                    ui.close();
+                }
+                if entry.kind == FileKind::File && plain && ui.button("View").clicked() {
+                    action = Some(RowAction::View(entry.name.clone()));
                     ui.close();
                 }
                 let rename_button = ui.add_enabled(state.is_ok(), Button::new("Rename…"));

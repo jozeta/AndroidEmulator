@@ -24,6 +24,7 @@ pub mod processes;
 pub mod shell;
 pub mod terminal;
 pub mod text;
+pub mod viewer;
 
 pub use adb::AdbView;
 pub use apps::AppsView;
@@ -308,7 +309,10 @@ impl Tools {
     /// Folds in a tool's answer for this device.
     pub fn apply(&mut self, update: ToolUpdate) {
         match update {
-            ToolUpdate::Failed(e) => self.set_notice(Message::error(e)),
+            ToolUpdate::Failed(e) => {
+                self.files.viewer_failed();
+                self.set_notice(Message::error(e));
+            }
             ToolUpdate::AppsFailed(e) => {
                 self.apps.failed();
                 self.set_notice(Message::error(e));
@@ -340,6 +344,11 @@ impl Tools {
                 self.set_notice(Message::error(e));
             }
             ToolUpdate::Files { path, listing } => self.files.set_listing(&path, listing),
+            ToolUpdate::FileContent {
+                path,
+                bytes,
+                truncated,
+            } => self.files.viewer_content(&path, bytes, truncated),
             ToolUpdate::ItemResolved { path, resolved } => {
                 self.files.item_resolved(&path, &resolved)
             }
@@ -1426,6 +1435,53 @@ mod tests {
             truncated: false,
             hidden: 0,
         }
+    }
+
+    #[test]
+    fn viewing_a_file_asks_for_it_and_shows_what_arrives() {
+        let mut t = Tools::default();
+        t.files.go("d", "/sdcard".into(), &mut vec![]);
+        t.apply(ToolUpdate::Files {
+            path: "/sdcard".into(),
+            listing: listing_of(1),
+        });
+        let mut out = Vec::new();
+        t.files.view("d", "f0", &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool { cmd: aemu_core::ToolCommand::ReadFile { path }, .. }]
+                if path == "/sdcard/f0"
+        ));
+        t.apply(ToolUpdate::FileContent {
+            path: "/sdcard/f0".into(),
+            bytes: b"hello".to_vec(),
+            truncated: false,
+        });
+        let v = t.files.viewer.as_ref().expect("viewer open");
+        assert_eq!(v.kind(), Some(aemu_core::ViewKind::Text));
+    }
+
+    #[test]
+    fn a_failed_read_stops_the_viewer_waiting() {
+        let mut t = Tools::default();
+        t.files.go("d", "/sdcard".into(), &mut vec![]);
+        t.apply(ToolUpdate::Files {
+            path: "/sdcard".into(),
+            listing: listing_of(1),
+        });
+        t.files.view("d", "f0", &mut Vec::new());
+        t.apply(ToolUpdate::Failed(error("Couldn't open f0")));
+        t.apply(ToolUpdate::FileContent {
+            path: "/sdcard/f0".into(),
+            bytes: b"late".to_vec(),
+            truncated: false,
+        });
+        let v = t.files.viewer.as_ref().expect("viewer open");
+        assert!(v.kind().is_none(), "a late answer is ignored");
+        assert_eq!(
+            t.notice(0.0).map(|m| m.title.as_str()),
+            Some("Couldn't open f0")
+        );
     }
 
     #[test]

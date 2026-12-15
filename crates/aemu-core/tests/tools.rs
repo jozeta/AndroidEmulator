@@ -2648,3 +2648,108 @@ fn a_link_out_of_user_storage_is_refused_and_resolve_item_says_where_an_item_is(
     );
     h.quit(true);
 }
+
+fn head_script_rule(out: &str) -> AdbRule {
+    AdbRule::ok("*exec-out*\"'sh' '-c' 'head -c\"*", out)
+}
+
+/// Prints the marker (the last argument) like the real device script.
+const PRINT_MARKER: &str = r#"for a; do :; done; eval "printf %s $a""#;
+
+#[test]
+fn read_file_strips_the_marker_and_flags_truncation() {
+    let mut h = Harness::new();
+    // A file longer than the cap: the device's `head` stops at 4 MiB.
+    let big = "x".repeat(4 * 1024 * 1024);
+    h.with_adb(&[head_script_rule(&big).then(PRINT_MARKER)]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ReadFile {
+            path: "/sdcard/big.txt".into(),
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::FileContent {
+            path,
+            bytes,
+            truncated,
+        } => {
+            assert_eq!(path, "/sdcard/big.txt");
+            assert_eq!(bytes.len(), 4 * 1024 * 1024);
+            assert!(bytes.iter().all(|b| *b == b'x'), "no marker left in it");
+            assert!(truncated);
+        }
+        other => panic!("expected FileContent, got {other:?}"),
+    }
+    assert!(log_text(&h).contains("4194304"), "{}", log_text(&h));
+    h.quit(true);
+}
+
+#[test]
+fn read_file_of_a_small_file_is_whole_and_uses_run_as_on_play_store() {
+    let mut h = Harness::new();
+    h.with_adb(&[head_script_rule("hello").then(PRINT_MARKER)]);
+    let id = h.running(DeviceKind::PlayStore);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ReadFile {
+            path: "/data/data/com.x/files/a.txt".into(),
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::FileContent {
+            bytes, truncated, ..
+        } => {
+            assert_eq!(bytes, b"hello");
+            assert!(!truncated);
+        }
+        other => panic!("expected FileContent, got {other:?}"),
+    }
+    assert!(log_text(&h).contains("exec-out 'run-as' 'com.x' 'sh' '-c' 'head -c"));
+    h.quit(true);
+}
+
+#[test]
+fn read_file_error_text_is_not_content() {
+    let mut h = Harness::new();
+    // No marker at the end: what came is the device's error message.
+    h.with_adb(&[head_script_rule(
+        "head: /sdcard/x: No such file or directory\n",
+    )]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ReadFile {
+            path: "/sdcard/x".into(),
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Failed(e) => {
+            assert!(
+                e.next_step.contains("The device couldn't read that file"),
+                "{e:?}"
+            );
+            assert!(e.details.contains("No such file"), "{e:?}");
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn read_file_refuses_a_path_that_could_be_an_option() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ReadFile { path: "-x".into() });
+    assert!(matches!(
+        h.wait_tool(&id, any_update),
+        ToolUpdate::Failed(_)
+    ));
+    assert!(!log_text(&h).contains("exec-out"));
+    h.quit(true);
+}

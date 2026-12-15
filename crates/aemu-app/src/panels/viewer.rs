@@ -1,0 +1,502 @@
+//! The file viewer, a sub-view of the Files tab: the first 4 MiB of a file as
+//! text, hex, indented XML or JSON, or a shared preferences table. The file
+//! comes from the device: everything shown is plain text made by
+//! `aemu_core::view` (control characters visible, never interpreted).
+
+use crate::widgets::{muted, truncate};
+use aemu_core::{
+    Command, HexRow, MAX_PREF_ROWS, PrefEntry, ToolCommand, ViewKind, detect, hex_rows,
+    parse_shared_prefs, plain_lines, plain_text, pretty_json, pretty_xml,
+};
+use egui::{Button, Key, Label, RichText, ScrollArea, TextWrapMode, Ui};
+
+/// Most lines kept of a text view; the rest is left out.
+pub const MAX_LINES: usize = 100_000;
+/// Bytes of a hex dump put on the clipboard by Copy all.
+const COPY_HEX_BYTES: usize = 64 * 1024;
+/// Bytes per hex row.
+const HEX_WIDTH: usize = 16;
+/// Characters of a preference value shown in its cell.
+const CELL_LIMIT: usize = 300;
+
+/// How the file is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Indented XML or JSON.
+    Pretty,
+    /// The text as the file has it.
+    Raw,
+    Hex,
+    /// The `shared_prefs` table.
+    Table,
+}
+
+impl Mode {
+    fn label(self, kind: ViewKind) -> &'static str {
+        match (self, kind) {
+            (Mode::Pretty, _) => "Indented",
+            (Mode::Raw, ViewKind::Text) => "Text",
+            (Mode::Raw, _) => "Source",
+            (Mode::Hex, _) => "Hex",
+            (Mode::Table, _) => "Table",
+        }
+    }
+}
+
+/// What arrived for the file.
+#[derive(Debug)]
+struct Content {
+    bytes: Vec<u8>,
+    truncated: bool,
+    kind: ViewKind,
+    mode: Mode,
+    modes: Vec<Mode>,
+    raw: Vec<String>,
+    pretty: Option<Vec<String>>,
+    prefs: Option<Vec<PrefEntry>>,
+    /// Lines were left out ([`MAX_LINES`]).
+    lines_cut: bool,
+}
+
+impl Content {
+    fn build(path: &str, bytes: Vec<u8>, truncated: bool) -> Content {
+        let kind = detect(path, &bytes);
+        let binary = matches!(kind, ViewKind::Hex | ViewKind::Sqlite | ViewKind::BinaryXml);
+        let text = (!binary).then(|| String::from_utf8_lossy(&bytes).into_owned());
+        let lines_of = |s: &str| plain_lines(&plain_text(s.as_bytes()), MAX_LINES + 1);
+        let mut raw = text.as_deref().map(lines_of).unwrap_or_default();
+        let pretty_lines = text
+            .as_deref()
+            .and_then(|t| match kind {
+                ViewKind::Json => pretty_json(t),
+                ViewKind::Xml | ViewKind::Prefs => pretty_xml(t),
+                _ => None,
+            })
+            .map(|p| lines_of(&p));
+        let prefs = match (&text, kind) {
+            (Some(t), ViewKind::Prefs) => parse_shared_prefs(t).ok(),
+            _ => None,
+        };
+        let mut lines_cut = raw.len() > MAX_LINES;
+        raw.truncate(MAX_LINES);
+        let pretty = pretty_lines.map(|mut l| {
+            lines_cut |= l.len() > MAX_LINES;
+            l.truncate(MAX_LINES);
+            l
+        });
+        let mut modes = Vec::new();
+        if prefs.is_some() {
+            modes.push(Mode::Table);
+        }
+        if pretty.is_some() {
+            modes.push(Mode::Pretty);
+        }
+        if !binary {
+            modes.push(Mode::Raw);
+        }
+        modes.push(Mode::Hex);
+        Content {
+            mode: modes[0],
+            modes,
+            bytes,
+            truncated,
+            kind,
+            raw,
+            pretty,
+            prefs,
+            lines_cut,
+        }
+    }
+
+    /// The text Copy all puts on the clipboard for the mode on show.
+    fn copy_text(&self) -> String {
+        match self.mode {
+            Mode::Pretty => self.pretty.as_deref().unwrap_or_default().join("\n"),
+            Mode::Raw => self.raw.join("\n"),
+            Mode::Hex => {
+                let part = &self.bytes[..self.bytes.len().min(COPY_HEX_BYTES)];
+                hex_rows(part, 0, part.len() / HEX_WIDTH + 1)
+                    .iter()
+                    .map(hex_line)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            Mode::Table => self
+                .prefs
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|p| format!("{}\t{}\t{}", p.name, p.kind, p.value))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    fn lines(&self) -> &[String] {
+        match self.mode {
+            Mode::Pretty => self.pretty.as_deref().unwrap_or_default(),
+            _ => &self.raw,
+        }
+    }
+}
+
+fn hex_line(row: &HexRow) -> String {
+    format!("{:08x}  {}  {}", row.offset, row.hex, row.ascii)
+}
+
+#[derive(Debug)]
+enum State {
+    Loading,
+    Failed,
+    Ready(Box<Content>),
+}
+
+/// One open file.
+#[derive(Debug)]
+pub struct Viewer {
+    path: String,
+    state: State,
+    /// Set by "Open as database": the path of the SQLite file the database
+    /// browser should open (the panel takes it).
+    pub database_request: Option<String>,
+}
+
+impl Viewer {
+    /// Starts viewing `path`: asks the device for its first bytes.
+    pub fn open(id: &str, path: String, out: &mut Vec<Command>) -> Viewer {
+        out.push(Command::Tool {
+            id: id.to_string(),
+            cmd: ToolCommand::ReadFile { path: path.clone() },
+        });
+        Viewer {
+            path,
+            state: State::Loading,
+            database_request: None,
+        }
+    }
+
+    /// The file's bytes arrived (one for another file is out of date and
+    /// ignored).
+    pub fn content(&mut self, path: &str, bytes: Vec<u8>, truncated: bool) {
+        if path == self.path && matches!(self.state, State::Loading) {
+            self.state = State::Ready(Box::new(Content::build(path, bytes, truncated)));
+        }
+    }
+
+    /// Reading the file failed (the notice says why).
+    pub fn failed(&mut self) {
+        if matches!(self.state, State::Loading) {
+            self.state = State::Failed;
+        }
+    }
+
+    pub fn kind(&self) -> Option<ViewKind> {
+        match &self.state {
+            State::Ready(c) => Some(c.kind),
+            _ => None,
+        }
+    }
+
+    /// "Open as database": hands the file to the database browser.
+    pub fn open_as_database(&mut self) {
+        if self.kind() == Some(ViewKind::Sqlite) {
+            self.database_request = Some(self.path.clone());
+        }
+    }
+
+    /// Draws the viewer; returns whether the user went back to the list.
+    pub fn ui(&mut self, ui: &mut Ui) -> bool {
+        let mut back = ui.input(|i| i.key_pressed(Key::Escape));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Back").clicked() {
+                back = true;
+            }
+            ui.add(Label::new(RichText::new(truncate(&self.path, 80)).strong()).truncate());
+        });
+        match &mut self.state {
+            State::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    muted(ui, "Reading the file…");
+                });
+            }
+            State::Failed => muted(ui, "The file couldn't be opened."),
+            State::Ready(c) => {
+                let mut open_db = false;
+                ui.horizontal_wrapped(|ui| {
+                    for m in c.modes.clone() {
+                        ui.selectable_value(&mut c.mode, m, m.label(c.kind));
+                    }
+                    if ui.button("Copy all").clicked() {
+                        let text = c.copy_text();
+                        ui.ctx().copy_text(text);
+                    }
+                    if c.kind == ViewKind::Sqlite {
+                        open_db = ui
+                            .add(Button::new("Open as database"))
+                            .on_hover_text("Browse the tables of this SQLite file")
+                            .clicked();
+                    }
+                });
+                if self.database_request.is_some() {
+                    // Until the database browser exists, the request is only
+                    // noted.
+                    muted(ui, "The database browser isn't available yet.");
+                }
+                if c.truncated {
+                    muted(ui, "Showing the first 4 MiB");
+                }
+                if c.lines_cut && c.mode != Mode::Hex {
+                    muted(ui, format!("Showing the first {MAX_LINES} lines"));
+                }
+                match c.kind {
+                    ViewKind::BinaryXml => muted(ui, "Compiled Android XML, shown as hex."),
+                    ViewKind::Sqlite => muted(ui, "A SQLite database, shown as hex."),
+                    ViewKind::Prefs if c.prefs.is_none() => {
+                        muted(ui, "Couldn't read this as preferences.");
+                    }
+                    ViewKind::Json | ViewKind::Xml if c.pretty.is_none() => muted(
+                        ui,
+                        "Not shown indented: the file is cut or isn't well-formed.",
+                    ),
+                    _ => {}
+                }
+                draw(ui, c);
+                if open_db {
+                    self.open_as_database();
+                }
+            }
+        }
+        back
+    }
+}
+
+#[cfg(test)]
+impl Viewer {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn mode(&self) -> Option<Mode> {
+        match &self.state {
+            State::Ready(c) => Some(c.mode),
+            _ => None,
+        }
+    }
+
+    pub fn modes(&self) -> Vec<Mode> {
+        match &self.state {
+            State::Ready(c) => c.modes.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        if let State::Ready(c) = &mut self.state
+            && c.modes.contains(&mode)
+        {
+            c.mode = mode;
+        }
+    }
+}
+
+fn draw(ui: &mut Ui, c: &Content) {
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+    let area = ScrollArea::both().auto_shrink([false, false]);
+    match c.mode {
+        Mode::Hex => {
+            let rows = c.bytes.len().div_ceil(HEX_WIDTH);
+            area.id_salt("viewer-hex")
+                .show_rows(ui, row_height, rows, |ui, range| {
+                    for row in hex_rows(&c.bytes, range.start * HEX_WIDTH, range.len()) {
+                        mono(ui, hex_line(&row));
+                    }
+                });
+        }
+        Mode::Table => {
+            let prefs = c.prefs.as_deref().unwrap_or_default();
+            if prefs.len() >= MAX_PREF_ROWS {
+                muted(ui, format!("Showing the first {MAX_PREF_ROWS} entries"));
+            }
+            area.id_salt("viewer-table")
+                .show_rows(ui, row_height, prefs.len(), |ui, range| {
+                    for p in &prefs[range] {
+                        let line = format!(
+                            "{:<28} {:<8} {}",
+                            truncate(&p.name, 28),
+                            p.kind,
+                            truncate(&p.value.replace('\n', " "), CELL_LIMIT)
+                        );
+                        mono(ui, line);
+                    }
+                });
+        }
+        Mode::Pretty | Mode::Raw => {
+            let lines = c.lines();
+            area.id_salt(("viewer-text", c.mode as u8)).show_rows(
+                ui,
+                row_height,
+                lines.len(),
+                |ui, range| {
+                    for line in &lines[range] {
+                        mono(ui, line.clone());
+                    }
+                },
+            );
+        }
+    }
+}
+
+fn mono(ui: &mut Ui, text: String) {
+    ui.add(Label::new(RichText::new(text).monospace()).wrap_mode(TextWrapMode::Extend));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opened(path: &str) -> (Viewer, Vec<Command>) {
+        let mut out = Vec::new();
+        (Viewer::open("d", path.into(), &mut out), out)
+    }
+
+    #[test]
+    fn opening_asks_the_device_for_the_file() {
+        let (v, out) = opened("/sdcard/a.txt");
+        assert_eq!(v.path(), "/sdcard/a.txt");
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool { id, cmd: ToolCommand::ReadFile { path } }]
+                if id == "d" && path == "/sdcard/a.txt"
+        ));
+        assert!(v.kind().is_none());
+    }
+
+    #[test]
+    fn text_is_shown_as_text_and_can_switch_to_hex() {
+        let (mut v, _) = opened("/sdcard/a.txt");
+        v.content("/sdcard/a.txt", b"one\ntwo\x1b[0m\n".to_vec(), false);
+        assert_eq!(v.kind(), Some(ViewKind::Text));
+        assert_eq!(v.mode(), Some(Mode::Raw));
+        assert_eq!(v.modes(), [Mode::Raw, Mode::Hex]);
+        let State::Ready(c) = &v.state else {
+            panic!("ready")
+        };
+        assert_eq!(c.raw, ["one", "two\u{241b}[0m", ""]);
+        v.set_mode(Mode::Hex);
+        assert_eq!(v.mode(), Some(Mode::Hex));
+        v.set_mode(Mode::Table);
+        assert_eq!(v.mode(), Some(Mode::Hex), "a mode the file has none of");
+    }
+
+    #[test]
+    fn json_opens_indented_and_falls_back_to_the_source() {
+        let (mut v, _) = opened("/x/a.json");
+        v.content("/x/a.json", br#"{"a":[1,2]}"#.to_vec(), false);
+        assert_eq!(v.modes(), [Mode::Pretty, Mode::Raw, Mode::Hex]);
+        assert_eq!(v.mode(), Some(Mode::Pretty));
+        // Cut in the middle: no indented view.
+        let (mut v, _) = opened("/x/b.json");
+        v.content("/x/b.json", br#"{"a":[1,"#.to_vec(), true);
+        assert_eq!(v.modes(), [Mode::Raw, Mode::Hex]);
+        assert_eq!(v.mode(), Some(Mode::Raw));
+    }
+
+    #[test]
+    fn shared_prefs_open_as_a_table() {
+        let src = br#"<?xml version='1.0'?><map><int name="a" value="1"/></map>"#;
+        let (mut v, _) = opened("/data/data/p/shared_prefs/p.xml");
+        v.content("/data/data/p/shared_prefs/p.xml", src.to_vec(), false);
+        assert_eq!(v.kind(), Some(ViewKind::Prefs));
+        assert_eq!(v.mode(), Some(Mode::Table));
+        let State::Ready(c) = &v.state else {
+            panic!("ready")
+        };
+        assert_eq!(c.copy_text(), "a\tint\t1");
+    }
+
+    #[test]
+    fn binary_files_open_as_hex_and_sqlite_can_open_as_a_database() {
+        let (mut v, _) = opened("/x/a.db");
+        v.content("/x/a.db", b"SQLite format 3\0abc".to_vec(), false);
+        assert_eq!(v.kind(), Some(ViewKind::Sqlite));
+        assert_eq!(v.modes(), [Mode::Hex]);
+        v.open_as_database();
+        assert_eq!(v.database_request.as_deref(), Some("/x/a.db"));
+        // Other files never ask for the database browser.
+        let (mut t, _) = opened("/x/a.txt");
+        t.content("/x/a.txt", b"hi".to_vec(), false);
+        t.open_as_database();
+        assert!(t.database_request.is_none());
+    }
+
+    #[test]
+    fn hex_copy_is_a_dump_of_the_first_bytes() {
+        let (mut v, _) = opened("/x/a.bin");
+        v.content("/x/a.bin", vec![0u8; COPY_HEX_BYTES * 2], true);
+        let State::Ready(c) = &v.state else {
+            panic!("ready")
+        };
+        assert_eq!(c.copy_text().lines().count(), COPY_HEX_BYTES / HEX_WIDTH);
+        assert!(c.truncated);
+    }
+
+    #[test]
+    fn long_text_is_cut_at_the_line_limit() {
+        let (mut v, _) = opened("/x/a.txt");
+        v.content("/x/a.txt", "a\n".repeat(MAX_LINES + 5).into_bytes(), false);
+        let State::Ready(c) = &v.state else {
+            panic!("ready")
+        };
+        assert_eq!(c.raw.len(), MAX_LINES);
+        assert!(c.lines_cut);
+    }
+
+    #[test]
+    fn answers_for_another_file_or_after_a_failure_change_nothing() {
+        let (mut v, _) = opened("/x/a.txt");
+        v.content("/x/other.txt", b"no".to_vec(), false);
+        assert!(v.kind().is_none());
+        v.failed();
+        assert!(matches!(v.state, State::Failed));
+        v.content("/x/a.txt", b"late".to_vec(), false);
+        assert!(v.kind().is_none());
+    }
+
+    #[test]
+    fn every_state_draws() {
+        let ctx = egui::Context::default();
+        let run = |v: &mut Viewer| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                v.ui(ui);
+            })
+            .textures_delta
+            .clear();
+        };
+        let (mut v, _) = opened("/x/a.txt");
+        run(&mut v);
+        v.content("/x/a.txt", b"hello\n".to_vec(), true);
+        run(&mut v);
+        for m in [Mode::Hex, Mode::Raw] {
+            v.set_mode(m);
+            run(&mut v);
+        }
+        let (mut p, _) = opened("/x/p.xml");
+        p.content(
+            "/x/p.xml",
+            b"<map><int name='a' value='1'/></map>".to_vec(),
+            false,
+        );
+        run(&mut p);
+        let (mut f, _) = opened("/x/f");
+        f.failed();
+        run(&mut f);
+    }
+}

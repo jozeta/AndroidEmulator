@@ -19,6 +19,7 @@ mod settings;
 mod state;
 mod supervisor;
 mod tools;
+mod view;
 
 pub use aemu_adb::{LINE_LIMIT, LogBufferKind, sanitize_line};
 pub use aemu_avd::{
@@ -46,6 +47,7 @@ pub use tools::{
     log_too_big, protected_path, same_place, valid_app_op, valid_entry_name, valid_package_name,
     valid_permission,
 };
+pub use view::*;
 
 use aemu_platform::Host;
 use aemu_sdk::{ComponentManager, GoogleRepoSource};
