@@ -112,10 +112,10 @@ pub(crate) struct Live {
     pub logcat: Option<AbortHandle>,
     /// The open root shell session (at most one per device).
     pub shell: Option<ShellHandle>,
-    /// Input lines for the shell. Created when `OpenShell` arrives (commands
+    /// Input and resizes for the shell. Created when `OpenShell` arrives (commands
     /// arrive in order), so lines typed right after it queue in order; gone
     /// when the shell is closed, fails to open or ends.
-    pub shell_input: Option<UnboundedSender<String>>,
+    pub shell_input: Option<UnboundedSender<crate::tools::ShellMsg>>,
     /// Renewed (from [`next_epoch`]) by every start, stop and close of
     /// logcat / the shell, in command order. A start that finds another
     /// number when it registers was overtaken by a stop: it ends its stream

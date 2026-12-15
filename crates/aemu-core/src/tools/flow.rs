@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Lines of one stream that may wait for the UI at the same time.
 pub(crate) const MAX_IN_FLIGHT: usize = 20_000;
+/// Terminal output bytes that may wait for the UI at the same time.
+pub(crate) const MAX_BYTES_IN_FLIGHT: usize = 4 * 1024 * 1024;
 
 struct Release {
     counter: Arc<AtomicUsize>,
@@ -50,6 +52,11 @@ pub(crate) struct Flow {
 impl Flow {
     pub(crate) fn new() -> Self {
         Self::with_max(MAX_IN_FLIGHT)
+    }
+
+    /// The accounting of the terminal's byte stream (counted in bytes).
+    pub(crate) fn new_bytes() -> Self {
+        Self::with_max(MAX_BYTES_IN_FLIGHT)
     }
 
     fn with_max(max: usize) -> Self {
@@ -109,9 +116,42 @@ impl Flow {
         }
     }
 
-    /// Sends shell output lines (see the module docs).
-    pub(crate) fn shell(&mut self, core: &SharedCore, id: &str, lines: Vec<String>, last: bool) {
-        self.send(core, id, lines, last, shell_marker, ToolUpdate::Shell);
+    /// Sends terminal output bytes (see the module docs; the unit is a byte).
+    pub(crate) fn shell_bytes(&mut self, core: &SharedCore, id: &str, bytes: Vec<u8>, last: bool) {
+        if let Some((bytes, credit)) = self.admit_bytes(bytes, last) {
+            core.emit(Event::Tool {
+                id: id.to_owned(),
+                update: ToolUpdate::ShellData(bytes),
+                credit,
+            });
+        }
+    }
+
+    /// Like `admit`, for bytes: what was dropped before is announced by a
+    /// line of ours in front (a CAN ends any escape sequence the drop cut
+    /// short, and the colours are reset).
+    fn admit_bytes(&mut self, mut bytes: Vec<u8>, force: bool) -> Option<(Vec<u8>, Credit)> {
+        if bytes.is_empty() && self.dropped == 0 {
+            return None;
+        }
+        if !force && self.in_flight.load(Ordering::Relaxed) + bytes.len() > self.max {
+            self.dropped += bytes.len();
+            return None;
+        }
+        if self.dropped > 0 {
+            let note = format!("\x18\x1b[0m\r\n[{} bytes dropped]\r\n", self.dropped);
+            self.dropped = 0;
+            bytes.splice(0..0, note.into_bytes());
+        }
+        let n = bytes.len();
+        self.in_flight.fetch_add(n, Ordering::Relaxed);
+        let credit = Credit {
+            _release: Some(Arc::new(Release {
+                counter: Arc::clone(&self.in_flight),
+                lines: n,
+            })),
+        };
+        Some((bytes, credit))
     }
 
     /// Sends the output lines of an adb tab command (see the module docs).
@@ -187,6 +227,34 @@ mod tests {
         let (last, _c) = f.admit(Vec::new(), true, shell_marker).unwrap();
         assert_eq!(last, ["[3 lines dropped]"]);
         assert!(f.admit(Vec::new(), true, shell_marker).is_none());
+    }
+
+    #[test]
+    fn terminal_bytes_over_the_limit_are_dropped_and_counted_once() {
+        let mut f = Flow::with_max(100);
+        let (first, credit) = f.admit_bytes(vec![b'a'; 80], false).unwrap();
+        assert_eq!(first.len(), 80);
+        assert!(f.admit_bytes(vec![b'b'; 50], false).is_none());
+        drop(credit);
+        let (next, _c) = f.admit_bytes(vec![b'c'; 10], false).unwrap();
+        let text = String::from_utf8_lossy(&next).into_owned();
+        assert!(
+            text.starts_with("\x18\x1b[0m\r\n[50 bytes dropped]\r\n"),
+            "{text:?}"
+        );
+        assert!(text.ends_with("cccccccccc"));
+        let (again, _c2) = f.admit_bytes(vec![b'd'], false).unwrap();
+        assert_eq!(again, b"d", "no marker twice");
+    }
+
+    #[test]
+    fn the_last_terminal_update_is_sent_even_when_full() {
+        let mut f = Flow::with_max(4);
+        let (_, _held) = f.admit_bytes(vec![0; 4], false).unwrap();
+        assert!(f.admit_bytes(vec![0; 9], false).is_none());
+        let (last, _c) = f.admit_bytes(Vec::new(), true).unwrap();
+        assert!(String::from_utf8_lossy(&last).contains("[9 bytes dropped]"));
+        assert!(f.admit_bytes(Vec::new(), true).is_none());
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub use flow::Credit;
 mod logcat;
 mod processes;
 mod shell;
+pub(crate) use shell::ShellMsg;
 mod untar;
 
 use crate::state::{SharedCore, next_epoch, not_running, uerr};
@@ -32,7 +33,7 @@ use tokio::time::Instant;
 pub(crate) const LOG_BATCH_MAX: usize = 500;
 /// ...or whatever arrived within this time of the first pending line.
 pub(crate) const LOG_BATCH_WAIT: Duration = Duration::from_millis(100);
-/// The same limits for shell output.
+/// The same limits for the adb tab's output lines.
 pub(crate) const SHELL_BATCH_MAX: usize = 200;
 pub(crate) const SHELL_BATCH_WAIT: Duration = Duration::from_millis(50);
 
@@ -116,8 +117,18 @@ pub enum ToolCommand {
     KillProcess(u32),
     StartLogcat,
     StopLogcat,
-    OpenShell,
-    ShellLine(String),
+    /// Opens the terminal session at this size (rows, columns).
+    OpenShell {
+        rows: u16,
+        cols: u16,
+    },
+    /// Bytes typed into the terminal (at most 64 KiB per command).
+    ShellInput(Vec<u8>),
+    /// The terminal's grid changed size.
+    ShellResize {
+        rows: u16,
+        cols: u16,
+    },
     CloseShell,
     /// Run one line of the adb tab as `adb -s <this device> ...`.
     AdbRun(String),
@@ -191,7 +202,8 @@ pub enum ToolUpdate {
     Processes(Vec<ProcessInfo>),
     Logcat(Vec<LogLine>),
     LogcatEnded,
-    Shell(Vec<String>),
+    /// Terminal output bytes (raw: the UI's terminal parses them).
+    ShellData(Vec<u8>),
     /// The shell session is open; `root` says whether it really runs as
     /// root (`id -u` was checked once).
     ShellOpened {
@@ -412,7 +424,7 @@ struct Ticket {
     /// The logcat or shell epoch this start belongs to (see `Live`).
     epoch: u64,
     /// The input queue of a shell being opened.
-    shell_input: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    shell_input: Option<tokio::sync::mpsc::UnboundedReceiver<shell::ShellMsg>>,
     /// The adb tab command being started (see `Live::adb_cmd`).
     adb: Option<(u64, std::sync::Arc<tokio::sync::Notify>)>,
 }
@@ -435,7 +447,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 ticket.epoch = l.logcat_epoch;
             }
         }
-        ToolCommand::OpenShell => {
+        ToolCommand::OpenShell { .. } => {
             if let Some(l) = core.live().get_mut(&id) {
                 l.shell_epoch = next_epoch();
                 ticket.epoch = l.shell_epoch;
@@ -509,7 +521,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::StartLogcat | ToolCommand::StartLogcatSince(_)
     );
     let lists_processes = matches!(cmd, ToolCommand::ListProcesses);
-    let opens_shell = matches!(cmd, ToolCommand::OpenShell);
+    let opens_shell = matches!(cmd, ToolCommand::OpenShell { .. });
     let listed_path = match &cmd {
         ToolCommand::ListFiles(path) => Some(path.clone()),
         _ => None,
@@ -653,8 +665,8 @@ async fn run(
             .await
             .map(|()| vec![]),
         ToolCommand::ClearLogcat => one(logcat::clear(core, id).await),
-        ToolCommand::OpenShell => match ticket.shell_input {
-            Some(rx) => shell::open(core, id, ticket.epoch, rx)
+        ToolCommand::OpenShell { rows, cols } => match ticket.shell_input {
+            Some(rx) => shell::open(core, id, ticket.epoch, rx, (rows, cols))
                 .await
                 .map(|()| vec![]),
             None => Err(not_running(id)),
@@ -665,7 +677,8 @@ async fn run(
         },
         ToolCommand::SaveLog(text) => one(logcat::save(core, id, text).await),
         // Done in `handle`.
-        ToolCommand::ShellLine(_)
+        ToolCommand::ShellInput(_)
+        | ToolCommand::ShellResize { .. }
         | ToolCommand::StopLogcat
         | ToolCommand::CloseShell
         | ToolCommand::AdbStop

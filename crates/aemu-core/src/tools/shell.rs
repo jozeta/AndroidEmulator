@@ -1,30 +1,39 @@
-//! The shell session of a device: one `adb shell -T` per device, kept in
-//! `Live::shell`. A Research device's shell is a root shell; a Play Store
-//! device's runs as the shell user. It ends when the tool closes, the device
-//! stops or disconnects, or the app quits, and its adb child dies with it.
+//! The shell session of a device: one `adb shell -t -t` per device on a local
+//! pseudo-terminal (see `aemu_adb::PtySession`), kept in `Live::shell`. The
+//! bytes go to the UI's terminal unparsed. A Research device's shell is a
+//! root shell; a Play Store device's runs as the shell user. It ends when the
+//! tool closes, the device stops or disconnects, or the app quits, and its
+//! adb child dies with it.
 
 use super::flow::Flow;
-use super::{Batch, SHELL_BATCH_MAX, SHELL_BATCH_WAIT, ToolUpdate, device_reset, emit, target};
+use super::{ToolUpdate, device_reset, emit, target};
 use crate::state::{SharedCore, ShellHandle, not_running, uerr};
-use aemu_adb::LineStream;
+use aemu_adb::{MAX_WRITE, PtySession};
 use aemu_emulator::RunState;
 use aemu_sdk::UserError;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
 
-/// The longest line that can be typed into the shell.
-const MAX_LINE_CHARS: usize = 4096;
+/// What the UI sends into a session, in the order it was sent.
+#[derive(Debug)]
+pub(crate) enum ShellMsg {
+    Input(Vec<u8>),
+    Resize(u16, u16),
+}
+
+/// The most output bytes joined into one update.
+const COALESCE_MAX: usize = 64 * 1024;
 
 /// Opens the shell for the `OpenShell` command that got `epoch` and the input
-/// queue `input` (see `Live`). A failure drops the queue, so later lines are
-/// refused.
+/// queue `input` (see `Live`), at `size` (rows, columns). A failure drops the
+/// queue, so later input is refused.
 pub(crate) async fn open(
     core: &SharedCore,
     id: &str,
     epoch: u64,
-    input: mpsc::UnboundedReceiver<String>,
+    input: mpsc::UnboundedReceiver<ShellMsg>,
+    size: (u16, u16),
 ) -> Result<(), UserError> {
-    let result = open_session(core, id, epoch, input).await;
+    let result = open_session(core, id, epoch, input, size).await;
     if result.is_err()
         && let Some(l) = core.live().get_mut(id).filter(|l| l.shell_epoch == epoch)
     {
@@ -37,7 +46,8 @@ async fn open_session(
     core: &SharedCore,
     id: &str,
     epoch: u64,
-    input: mpsc::UnboundedReceiver<String>,
+    input: mpsc::UnboundedReceiver<ShellMsg>,
+    (rows, cols): (u16, u16),
 ) -> Result<(), UserError> {
     let t = target(core, id).await?;
     // What the session really is: the header says so, whatever was expected.
@@ -49,7 +59,7 @@ async fn open_session(
         )
     })?;
     let root = uid.trim() == "0";
-    let stream = t.adb.shell_session(&t.serial).await.map_err(|e| {
+    let stream = t.adb.shell_pty(&t.serial, rows, cols).await.map_err(|e| {
         uerr(
             "Couldn't open the shell",
             "Try again in a moment.",
@@ -98,69 +108,85 @@ async fn open_session(
     }
 }
 
-/// Queues one line of input for the shell (already opening or open). Runs in
-/// command order, so lines reach the shell in the order they were typed.
-pub(crate) fn queue(core: &SharedCore, id: &str, line: &str) -> Result<(), UserError> {
-    if line.chars().count() > MAX_LINE_CHARS || line.contains(['\n', '\r', '\0']) {
+/// Queues typed bytes for the shell (already opening or open). Runs in
+/// command order, so input reaches the shell in the order it was typed.
+pub(crate) fn queue_input(core: &SharedCore, id: &str, bytes: &[u8]) -> Result<(), UserError> {
+    if bytes.len() > MAX_WRITE {
         return Err(uerr(
-            "Enter one line of at most 4096 characters",
-            "Run several commands one after another.",
+            "That's too much to send at once",
+            "Send it in smaller parts.",
             "",
         ));
     }
     core.live()
         .get(id)
         .and_then(|l| l.shell_input.as_ref())
-        .and_then(|tx| tx.send(line.to_owned()).ok())
+        .and_then(|tx| tx.send(ShellMsg::Input(bytes.to_vec())).ok())
         .ok_or_else(|| uerr("The shell isn't open", "Open the shell first.", ""))
+}
+
+/// Queues a terminal resize, in order with the input. Nothing to do (and
+/// nothing to report) when no shell is open.
+pub(crate) fn queue_resize(core: &SharedCore, id: &str, rows: u16, cols: u16) {
+    if let Some(tx) = core.live().get(id).and_then(|l| l.shell_input.as_ref()) {
+        let _ = tx.send(ShellMsg::Resize(rows, cols));
+    }
 }
 
 async fn session_task(
     core: SharedCore,
     id: String,
-    mut stream: LineStream,
-    mut input: mpsc::UnboundedReceiver<String>,
+    mut stream: PtySession,
+    mut input: mpsc::UnboundedReceiver<ShellMsg>,
     go: oneshot::Receiver<()>,
 ) {
     if go.await.is_err() {
         return;
     }
     let me = tokio::task::id();
-    let mut batch = Batch::new(SHELL_BATCH_MAX, SHELL_BATCH_WAIT);
-    let mut flow = Flow::new();
+    let mut flow = Flow::new_bytes();
     let mut input_open = true;
     loop {
-        let due = batch.due().unwrap_or_else(Instant::now);
         tokio::select! {
-            line = stream.next_line() => {
-                let Some(line) = line else { break };
-                if let Some(full) = batch.push(line) {
-                    flow.shell(&core, &id, full, false);
+            chunk = stream.next_chunk() => {
+                let Some(mut bytes) = chunk else { break };
+                // Whatever else is already waiting goes in the same update.
+                while bytes.len() < COALESCE_MAX
+                    && let Some(more) = stream.try_chunk()
+                {
+                    bytes.extend_from_slice(&more);
                 }
+                flow.shell_bytes(&core, &id, bytes, false);
             }
-            () = tokio::time::sleep_until(due), if batch.due().is_some() => {
-                flow.shell(&core, &id, batch.take(), false);
-            }
-            line = input.recv(), if input_open => {
+            msg = input.recv(), if input_open => {
                 // The queue closing (a newer open replaced it) does not end
                 // the session; closing it is done by aborting the task.
-                let Some(line) = line else { input_open = false; continue };
-                // A write that times out kills the session.
-                if let Err(e) = stream.send_line(&line).await {
-                    tracing::debug!("the shell session ended: {e}");
-                    break;
+                let Some(msg) = msg else { input_open = false; continue };
+                match msg {
+                    ShellMsg::Input(bytes) => {
+                        // A write that times out kills the session.
+                        if let Err(e) = stream.write(&bytes).await {
+                            tracing::debug!("the shell session ended: {e}");
+                            break;
+                        }
+                    }
+                    ShellMsg::Resize(rows, cols) => {
+                        if let Err(e) = stream.resize(rows, cols) {
+                            tracing::debug!("the terminal couldn't be resized: {e}");
+                        }
+                    }
                 }
             }
         }
     }
     stream.kill().await;
-    flow.shell(&core, &id, batch.take(), true);
+    flow.shell_bytes(&core, &id, Vec::new(), true);
     // Only the registered session reports its end: one that was replaced or
     // closed stays silent.
     let current = core.live().get_mut(&id).is_some_and(|l| {
         let mine = l.shell.as_ref().is_some_and(|s| s.task.id() == me);
         if mine {
-            // The queue's receiver goes with this task, so later lines are refused.
+            // The queue's receiver goes with this task, so later input is refused.
             l.shell = None;
         }
         mine
