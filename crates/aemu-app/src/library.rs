@@ -13,7 +13,7 @@ use crate::widgets::{
 };
 use aemu_core::{AccelStatus, Command, DeviceKind, DeviceSummary, FormFactor, RunState};
 use egui::{Layout, RichText, ScrollArea, TextEdit, Ui};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 const EDIT_UNREADABLE: &str = "This device's hardware settings can't be read";
 const NAME_LIMIT: usize = 60;
@@ -24,7 +24,6 @@ pub struct LibraryView<'a> {
     pub accel: &'a AccelState,
     pub emulator_installed: bool,
     pub now_unix: i64,
-    pub disk_shown: &'a BTreeSet<String>,
     pub snapshot_names: &'a mut BTreeMap<String, String>,
 }
 
@@ -35,7 +34,6 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
         accel,
         emulator_installed,
         now_unix,
-        disk_shown,
         snapshot_names,
     } = v;
     ScrollArea::vertical()
@@ -71,7 +69,7 @@ pub fn show(ui: &mut Ui, v: LibraryView, actions: &mut Vec<Action>) {
             for d in devices {
                 ui.push_id(&d.id, |ui| {
                     let names = snapshot_names.entry(d.id.clone()).or_default();
-                    row(ui, d, now_unix, disk_shown.contains(&d.id), names, actions);
+                    row(ui, d, now_unix, names, actions);
                 });
             }
             ui.add_space(8.0);
@@ -109,7 +107,6 @@ fn row(
     ui: &mut Ui,
     d: &DeviceSummary,
     now_unix: i64,
-    disk_shown: bool,
     snapshot_name: &mut String,
     actions: &mut Vec<Action>,
 ) {
@@ -139,31 +136,32 @@ fn row(
                 d.resolution.1
             ),
         );
-        let mut line = format!(
-            "Last used: {}",
-            format_last_used(
-                d.last_used.as_deref(),
-                now_unix,
-                aemu_platform::local_offset_secs
-            )
-        );
-        if disk_shown {
-            line.push_str(&format!(" · Disk use: {}", format_bytes(d.disk_bytes)));
-        }
-        muted(ui, line);
+        muted(ui, activity_line(d, now_unix));
         if let RunState::Failed(msg) = &d.state {
             ui.label(RichText::new(format!("Failed: {}", truncate(msg, 300))).color(p.bad_text));
         }
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| buttons(ui, d, &a, disk_shown, snapshot_name, actions));
+        ui.horizontal_wrapped(|ui| buttons(ui, d, &a, snapshot_name, actions));
     });
+}
+
+/// The card's "Last used … · Disk use …" line.
+fn activity_line(d: &DeviceSummary, now_unix: i64) -> String {
+    format!(
+        "Last used: {} · Disk use: {}",
+        format_last_used(
+            d.last_used.as_deref(),
+            now_unix,
+            aemu_platform::local_offset_secs
+        ),
+        format_bytes(d.disk_bytes)
+    )
 }
 
 fn buttons(
     ui: &mut Ui,
     d: &DeviceSummary,
     a: &Actions,
-    disk_shown: bool,
     snapshot_name: &mut String,
     actions: &mut Vec<Action>,
 ) {
@@ -189,7 +187,7 @@ fn buttons(
     ui.menu_button("Snapshots ▾", |ui| {
         snapshots_menu(ui, d, a, snapshot_name, actions)
     });
-    ui.menu_button("⋯", |ui| more_menu(ui, d, a, disk_shown, actions))
+    ui.menu_button("⋯", |ui| more_menu(ui, d, a, actions))
         .response
         .on_hover_text("More actions");
 }
@@ -279,13 +277,7 @@ fn snapshots_menu(
     }
 }
 
-fn more_menu(
-    ui: &mut Ui,
-    d: &DeviceSummary,
-    a: &Actions,
-    disk_shown: bool,
-    actions: &mut Vec<Action>,
-) {
+fn more_menu(ui: &mut Ui, d: &DeviceSummary, a: &Actions, actions: &mut Vec<Action>) {
     ui.set_min_width(200.0);
     if menu_item(ui, "Open device settings", a.open_settings) {
         actions.push(Action::Send(Command::OpenAndroidSettings(d.id.clone())));
@@ -321,12 +313,34 @@ fn more_menu(
             command: Box::new(Command::DeleteDevice(d.id.clone())),
         }));
     }
-    let label = if disk_shown {
-        "Hide disk use"
-    } else {
-        "Show disk use"
-    };
-    if menu_item(ui, label, Ok(())) {
-        actions.push(Action::ToggleDiskUse(d.id.clone()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_use_is_always_shown() {
+        let d = DeviceSummary {
+            id: "d".into(),
+            display_name: "d".into(),
+            kind: DeviceKind::Research,
+            form_factor: FormFactor::Phone,
+            android_version: "16".into(),
+            api_level: "36".into(),
+            abi: "arm64-v8a".into(),
+            resolution: (1080, 2424),
+            state: RunState::Stopped,
+            last_used: None,
+            disk_bytes: 3 * 1024 * 1024 * 1024,
+            snapshots: vec![],
+            recording: false,
+            ram_mb: None,
+            cores: None,
+            storage_gb: None,
+            screen_on: None,
+        };
+        let line = activity_line(&d, 0);
+        assert!(line.contains("Disk use: 3"), "{line}");
     }
 }

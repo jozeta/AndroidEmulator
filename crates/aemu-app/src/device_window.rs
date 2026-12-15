@@ -448,6 +448,8 @@ pub struct WindowState {
     /// The Snapshots shortcut was pressed: toggle the popup when the button
     /// is drawn.
     toggle_snapshots: bool,
+    /// ⌘/ was pressed: the app opens the Shortcuts window.
+    shortcuts_requested: bool,
     /// The window should go away; the app drops it on its next pass.
     closed: bool,
 }
@@ -486,6 +488,7 @@ impl DeviceWindow {
                 wake_sent_at: None,
                 snapshot_name: String::new(),
                 toggle_snapshots: false,
+                shortcuts_requested: false,
                 closed: false,
             })),
         }
@@ -511,6 +514,11 @@ impl DeviceWindow {
         st.device = device.clone();
         st.failure_details = failure;
         true
+    }
+
+    /// Whether ⌘/ was pressed since the last call.
+    pub fn take_shortcuts_request(&self) -> bool {
+        std::mem::take(&mut lock(&self.state).shortcuts_requested)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -600,7 +608,10 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         Some(ShortcutAction::Tool(tool)) if running || !toolbar::needs_running(tool) => {
             run_tool(&ctx, id, st, tool, true, out);
         }
-        // ⌘/ (the Shortcuts window) does nothing until that window exists.
+        Some(ShortcutAction::ShowShortcuts) => {
+            st.shortcuts_requested = true;
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
         _ => {}
     }
 

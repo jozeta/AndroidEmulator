@@ -146,6 +146,8 @@ pub struct ViewState {
     /// just before the device list that shows it failed.
     last_error_details: Option<String>,
     pub quit: Quit,
+    /// The "Use with my tools" line the popup shows; `None` while closed.
+    pub tools_line: Option<String>,
     /// The license on screen and when it first appeared.
     license_shown: Option<(String, f64)>,
 }
@@ -169,6 +171,7 @@ impl ViewState {
             window_events: vec![],
             failure_details: BTreeMap::new(),
             last_error_details: None,
+            tools_line: None,
             quit: Quit::new(),
             license_shown: None,
         }
@@ -271,7 +274,10 @@ impl ViewState {
             Event::Saved { what, path } => {
                 self.push_message(Message::info(format!("{what} saved to {}", path.display())));
             }
-            Event::Clipboard(text) => return vec![Effect::Clipboard(text)],
+            Event::Clipboard(text) => {
+                self.tools_line = Some(text.clone());
+                return vec![Effect::Clipboard(text)];
+            }
             Event::Error(e) => {
                 self.last_error_details = Some(e.details.clone());
                 if self.accel == AccelState::Checking {
@@ -511,6 +517,16 @@ mod tests {
         );
         assert_eq!(s.apply(Event::QuitReady), vec![Effect::Close]);
         assert!(s.quit.is_ready());
+    }
+
+    #[test]
+    fn tools_link_shows_the_copied_line() {
+        let mut s = ViewState::new();
+        assert_eq!(s.tools_line, None);
+        let line = "ADB_SERVER_SOCKET=tcp:127.0.0.1:5137";
+        let effects = s.apply(Event::Clipboard(line.into()));
+        assert_eq!(effects, vec![Effect::Clipboard(line.into())]);
+        assert_eq!(s.tools_line.as_deref(), Some(line));
     }
 
     #[test]

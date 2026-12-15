@@ -75,6 +75,44 @@ fn text_for(s: &Shortcut, mac: bool) -> String {
     }
 }
 
+/// The rows of the Shortcuts window: what it does and its keys.
+pub fn shortcut_rows() -> Vec<(&'static str, String)> {
+    SHORTCUTS
+        .iter()
+        .map(|s| (s.label, shortcut_text(s)))
+        .collect()
+}
+
+/// The viewport of the Shortcuts window.
+pub fn viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("shortcuts")
+}
+
+/// Shows the Shortcuts window (its own window, so it stays in front of
+/// whichever window asked for it); true once the user closed it.
+pub fn show_window(ctx: &egui::Context) -> bool {
+    let builder = egui::ViewportBuilder::default()
+        .with_title("Keyboard shortcuts — AndroidEmulator")
+        .with_inner_size([340.0, 440.0])
+        .with_resizable(false);
+    ctx.show_viewport_immediate(viewport(), builder, |ui, _class| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.add_space(4.0);
+            egui::Grid::new("shortcut_rows")
+                .num_columns(2)
+                .spacing([24.0, 8.0])
+                .show(ui, |ui| {
+                    for (label, keys) in shortcut_rows() {
+                        ui.label(label);
+                        ui.label(egui::RichText::new(keys).monospace().strong());
+                        ui.end_row();
+                    }
+                });
+        });
+        ui.ctx().input(|i| i.viewport().close_requested())
+    })
+}
+
 /// The shortcut of a tool, if it has one.
 pub fn shortcut_for(tool: Tool) -> Option<&'static Shortcut> {
     SHORTCUTS
@@ -159,6 +197,16 @@ mod tests {
                 );
                 assert_ne!(a.action, b.action, "{} twice", a.label);
             }
+        }
+    }
+
+    #[test]
+    fn shortcuts_window_lists_every_shortcut() {
+        let rows = shortcut_rows();
+        assert_eq!(rows.len(), SHORTCUTS.len());
+        for (s, (label, keys)) in SHORTCUTS.iter().zip(&rows) {
+            assert_eq!(*label, s.label);
+            assert_eq!(*keys, shortcut_text(s));
         }
     }
 

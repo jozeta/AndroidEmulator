@@ -6,6 +6,16 @@ use aemu_core::Settings;
 use aemu_core::*;
 
 #[test]
+fn old_settings_with_disk_flag_still_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("settings.toml");
+    std::fs::write(&file, "adb_port = 7000\nshow_disk_use = true\n").unwrap();
+    let (s, warning) = Settings::load(&file);
+    assert_eq!(s.adb_port, 7000);
+    assert!(warning.is_none());
+}
+
+#[test]
 fn settings_defaults_and_roundtrip() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("sub").join("settings.toml");

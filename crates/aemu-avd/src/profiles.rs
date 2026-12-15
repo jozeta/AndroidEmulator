@@ -56,9 +56,15 @@ mod tests {
     #[test]
     fn builtin_profiles_include_phone_and_tablet() {
         let all = builtin_profiles();
-        assert_eq!(all.len(), 5);
+        assert_eq!(all.len(), 4);
         assert!(all.iter().any(|p| p.form_factor == FormFactor::Phone));
         assert!(all.iter().any(|p| p.form_factor == FormFactor::Tablet));
+    }
+
+    #[test]
+    fn profiles_have_no_medium_phone() {
+        assert!(builtin_profiles().iter().all(|p| p.id != "medium_phone"));
+        assert!(builtin_profiles().iter().any(|p| p.id == "pixel_9"));
     }
 
     #[test]
@@ -74,15 +80,6 @@ mod tests {
             );
             assert_eq!((x.storage_gb, x.cores), (8, 4), "{id}");
         };
-        check(
-            "medium_phone",
-            "Generic",
-            FormFactor::Phone,
-            1080,
-            2400,
-            420,
-            2048,
-        );
         check(
             "pixel_9",
             "Google",

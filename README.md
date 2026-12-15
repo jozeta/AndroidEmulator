@@ -19,7 +19,7 @@ toolbox below ("Planned features") comes in later milestones. Started 2026-12-14
 - First run: Android SDK license (accepted by an explicit click), hardware acceleration check, and
   verified downloads of the emulator and platform-tools.
 - New-device wizard with two kinds of device, Play Store and Research.
-- Device library: start, stop, restart, edit, clone, delete, snapshots, disk use.
+- Device library: start, stop, restart, edit, clone, delete, snapshots; every card shows its disk use.
 - Device window with a right-hand toolbar, touch and keyboard input, screenshots and recordings.
 - A private adb server, plus "Use with my tools" for your own terminal.
 
@@ -141,8 +141,10 @@ or deletes a saved one. A stopped device can also boot into a snapshot from the 
 shows) and a second click stops it. Files go to the Pictures folder described above.
 
 **Use with my tools.** Click "Use with my tools" in the library footer. It copies
-`ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`; set that in your terminal and your own `adb`, Frida or
-objection reach the app's devices without touching your normal adb server.
+`ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>` and shows it in a small popup under the link (with a
+Copy again button); paste it in your terminal and your own `adb`, Frida or objection reach the app's
+devices without touching your normal adb server. If the app's adb server can't start, an error
+banner says why instead.
 
 **Use a device window.** Click and drag on the screen to touch; two-finger scrolling on the trackpad
 and the mouse wheel scroll the device. Type to enter text; Backspace,
@@ -175,8 +177,8 @@ Ctrl on Windows, and never reach the device as typing.
 | Shortcuts | ⌘/ | Ctrl+/ |
 
 Holding a volume shortcut repeats it; the others act once per press. While a text field (such as
-a snapshot name) has the focus, the field keeps these keys. The Shortcuts window (⌘/) is not
-there yet.
+a snapshot name) has the focus, the field keeps these keys. The **Shortcuts** link in the library
+footer, next to "Use with my tools", and ⌘/ (Ctrl+/) in any window open a window listing them all.
 
 **Components.** The Components link in the footer shows what is installed, offers updates and
 installs; nothing replaces a component that a running device uses.

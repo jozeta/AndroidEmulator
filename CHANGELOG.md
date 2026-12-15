@@ -6,6 +6,10 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 Milestone M2, developer tools:
 
+- "Use with my tools" now shows the copied line in a popup under the link, with a Copy again button.
+- A Shortcuts link beside it (and ⌘/ in any window) opens a window listing all keyboard shortcuts.
+- Removed the Medium Phone profile (Pixel 9 covers it); existing devices keep working.
+- Device cards always show their disk use; the "Show/Hide disk use" menu item is gone.
 - Smoother touch input; faster development builds.
 - Two-finger trackpad scrolling and the mouse wheel scroll the device.
 - Reorganised device toolbar: Library at the top; Rotate, Screenshot and Record, Snapshots, Android settings and Power at the bottom. Back, Home and Recents moved to a new bar under the screen; the volume buttons are gone.

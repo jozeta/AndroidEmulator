@@ -1,16 +1,4 @@
 [[profile]]
-id = "medium_phone"
-name = "Medium Phone"
-manufacturer = "Generic"
-form_factor = "phone"
-width = 1080
-height = 2400
-density = 420
-ram_mb = 2048
-storage_gb = 8
-cores = 4
-
-[[profile]]
 id = "pixel_9"
 name = "Pixel 9"
 manufacturer = "Google"

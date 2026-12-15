@@ -7,6 +7,7 @@ use crate::dialogs::{self, SettingsDraft};
 use crate::first_run::{self, FirstRunView};
 use crate::library::{self, LibraryView};
 use crate::model::is_active;
+use crate::shortcuts::{self, ShortcutAction};
 use crate::theme;
 use crate::view_state::{Effect, ViewState};
 use crate::widgets;
@@ -14,7 +15,7 @@ use crate::wizard::{self, WizardState, WizardView};
 use aemu_core::{AppPaths, Command, ComponentsView, CoreHandle, Settings};
 use aemu_platform::Host;
 use egui::{CentralPanel, Frame, Id, Margin, Modal, Panel, RichText, Ui};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +34,8 @@ pub enum Action {
     OpenWizard,
     /// Open (or bring forward) a running device's window.
     OpenDevice(String),
-    ToggleDiskUse(String),
+    /// Open (or bring forward) the Shortcuts window.
+    ShowShortcuts,
     SaveSettings(Settings),
     /// Close the app (the user declined the license).
     Quit,
@@ -74,8 +76,8 @@ pub enum Dialog {
 pub struct App {
     core: CoreHandle,
     state: ViewState,
-    disk_shown: BTreeSet<String>,
     snapshot_names: BTreeMap<String, String>,
+    shortcuts_open: bool,
     dialog: Option<Dialog>,
     wizard: Option<WizardState>,
     /// Open device windows by device id.
@@ -92,8 +94,8 @@ impl App {
         let mut app = App {
             core,
             state: ViewState::new(),
-            disk_shown: BTreeSet::new(),
             snapshot_names: BTreeMap::new(),
+            shortcuts_open: false,
             dialog: None,
             wizard: None,
             windows: BTreeMap::new(),
@@ -180,6 +182,13 @@ impl App {
         ) {
             ctx.request_repaint_of(viewport);
         }
+        let asked = self
+            .windows
+            .values()
+            .any(DeviceWindow::take_shortcuts_request);
+        if asked {
+            self.open_shortcuts(ctx);
+        }
         let ready = self.open_when_running.take_ready(&self.state.devices);
         if !ready.is_empty() {
             // New windows appear in the next `ui` pass; ask for one even
@@ -212,10 +221,25 @@ impl App {
         });
     }
 
+    /// Opens the Shortcuts window, or brings it forward if it is open.
+    fn open_shortcuts(&mut self, ctx: &egui::Context) {
+        self.shortcuts_open = true;
+        // The window is declared in the next `ui` pass of the main window;
+        // ask for one even if it is minimized.
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::RequestPaintWhileHidden,
+        );
+        ctx.send_viewport_cmd_to(shortcuts::viewport(), egui::ViewportCommand::Focus);
+    }
+
     /// Declares the open windows; every `ui` pass must, or they close.
-    fn show_windows(&self, ctx: &egui::Context) {
+    fn show_windows(&mut self, ctx: &egui::Context) {
         for w in self.windows.values() {
             w.show(ctx, self.core.commands.clone());
+        }
+        if self.shortcuts_open && shortcuts::show_window(ctx) {
+            self.shortcuts_open = false;
         }
     }
 
@@ -268,11 +292,7 @@ impl App {
                 self.state.begin_accel_check();
                 self.send(Command::CheckAccel);
             }
-            Action::ToggleDiskUse(id) => {
-                if !self.disk_shown.remove(&id) {
-                    self.disk_shown.insert(id);
-                }
-            }
+            Action::ShowShortcuts => self.open_shortcuts(ctx),
             Action::SaveSettings(settings) => self.send(Command::UpdateSettings(settings)),
             Action::Quit => self.request_quit(ctx),
             Action::QuitAnyway => {
@@ -317,12 +337,26 @@ impl App {
                 )));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
+                let tools = ui
                     .link("Use with my tools")
-                    .on_hover_text("Copy the line that points your own adb at this app's server")
+                    .on_hover_text("Copy the line that points your own adb at this app's server");
+                if tools.clicked() {
+                    self.state.tools_line = None;
+                    actions.push(Action::Send(Command::CopyToolsEnv));
+                }
+                if ui
+                    .link("Shortcuts")
+                    .on_hover_text("Show the keyboard shortcuts")
                     .clicked()
                 {
-                    actions.push(Action::Send(Command::CopyToolsEnv));
+                    actions.push(Action::ShowShortcuts);
+                }
+                if let Some(line) = &self.state.tools_line {
+                    let mut open = true;
+                    tools_popup(&tools, line, &mut open);
+                    if !open {
+                        self.state.tools_line = None;
+                    }
                 }
             });
         });
@@ -402,6 +436,34 @@ impl App {
     }
 }
 
+/// The popup under "Use with my tools": the copied line and what to do with it.
+fn tools_popup(anchor: &egui::Response, line: &str, open: &mut bool) {
+    egui::Popup::from_response(anchor)
+        .open_bool(open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(380.0)
+        .show(|ui| {
+            ui.label(RichText::new("Copied to the clipboard").strong());
+            ui.add(
+                egui::Label::new(RichText::new(line).monospace())
+                    .wrap()
+                    .selectable(true),
+            );
+            widgets::muted(
+                ui,
+                "Paste it in a terminal, then adb, Frida and other tools see this app's devices.",
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Copy again").clicked() {
+                    ui.ctx().copy_text(line.to_string());
+                }
+                if ui.button("Close").clicked() {
+                    ui.close();
+                }
+            });
+        });
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -421,6 +483,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<Action> = vec![];
+        // ⌘/ opens the Shortcuts window from the main window too.
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if !typing && ctx.input(shortcuts::matched) == Some(ShortcutAction::ShowShortcuts) {
+            actions.push(Action::ShowShortcuts);
+        }
 
         let p = theme::palette_of(ui);
         Panel::bottom("footer")
@@ -487,7 +554,6 @@ impl eframe::App for App {
                             accel: &state.accel,
                             emulator_installed: state.emulator_installed(),
                             now_unix: now_unix(),
-                            disk_shown: &self.disk_shown,
                             snapshot_names: &mut self.snapshot_names,
                         },
                         &mut actions,
