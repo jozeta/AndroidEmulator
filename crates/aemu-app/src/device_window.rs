@@ -38,6 +38,20 @@ pub const RESIZE_SETTLE: f64 = 0.3;
 /// Seconds after a wake click during which more clicks on the "Screen off"
 /// overlay are ignored (the screen state catches up within a poll).
 const WAKE_COOLDOWN: f64 = 2.5;
+/// The panel counts as having its width when the window is at most this many
+/// points short of it (the system rounds window sizes).
+const PANEL_SLACK: f32 = 1.5;
+/// How long the panel takes to slide out or in.
+const PANEL_SLIDE_SECONDS: f64 = 0.18;
+/// How long a window gets to reach the panel's width before it is asked
+/// once more, and the panel then shows in whatever room there is.
+const PANEL_WAIT: f64 = 1.0;
+/// The least room (points) the panel is shown in while the window is
+/// narrower than asked.
+const PANEL_MIN_ROOM: f32 = 120.0;
+/// A window that has not changed width for this long after the panel closed
+/// has finished narrowing, whatever its width.
+const PANEL_CLOSE_SETTLE: f64 = 0.3;
 /// Share of the monitor height the screen gets when a window opens.
 const SCREEN_SHARE: f32 = 0.75;
 /// Share of the monitor width a window may take.
@@ -535,11 +549,34 @@ pub struct WindowState {
     panel_left: Option<f32>,
     /// The panel was drawn in the last pass.
     panel_visible: bool,
+    /// The panel's width was asked for (window time) and the size asked for;
+    /// cleared when the window has it.
+    panel_asked: Option<(f64, Vec2)>,
+    /// The window was asked again and still hasn't the full width: the
+    /// panel shows in the room there is.
+    panel_partial: bool,
+    /// The panel is sliding out or in: the window's width is animated.
+    panel_slide: Option<PanelSlide>,
+    /// How long a slide takes (0: the window jumps to its size at once).
+    slide_seconds: f64,
+    /// After the panel closed: the window's width in the last pass and since
+    /// when it has been the same (window time).
+    narrowing: Option<(f32, f64)>,
     /// The pointer went down on the notice's close button: no touch until
     /// it is released.
     notice_press: bool,
     /// A panel text field had the keyboard at the end of the last pass.
     text_was_focused: bool,
+}
+
+/// The window growing or shrinking in width for the panel; the height is
+/// the target's from the start.
+#[derive(Debug, Clone, Copy)]
+struct PanelSlide {
+    from: f32,
+    to: f32,
+    height: f32,
+    start: f64,
 }
 
 /// A window size change made by a rotation or the panel.
@@ -609,6 +646,11 @@ impl DeviceWindow {
                 widened: None,
                 panel_left: None,
                 panel_visible: false,
+                panel_asked: None,
+                panel_partial: false,
+                panel_slide: None,
+                slide_seconds: if cfg!(test) { 0.0 } else { PANEL_SLIDE_SECONDS },
+                narrowing: None,
                 notice_press: false,
                 text_was_focused: false,
             })),
@@ -660,6 +702,12 @@ impl DeviceWindow {
     /// A developer tool's answer for this device.
     pub fn apply_tool(&self, update: ToolUpdate) {
         lock(&self.state).tools.apply(update);
+    }
+
+    /// Makes the panel slide (tests run without it unless they ask).
+    #[cfg(test)]
+    pub fn slide_panel(&self) {
+        lock(&self.state).slide_seconds = PANEL_SLIDE_SECONDS;
     }
 
     /// Opens the developer panel on `kind` (the window widens on its next pass).
@@ -823,28 +871,45 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     });
 
     let panel_was_shown = st.panel_shown;
-    sync_panel(&ctx, st, running);
+    sync_panel(&ctx, st, running, now);
     // Declared first: the panel's room is the window's right edge, right of
     // the toolbar. The panel shows only once the window is wide enough for
-    // it; until then (and while it narrows) the room is blank.
-    let room = panel_room(&ctx, st);
-    st.panel_visible = st.panel_shown && room >= PANEL_WIDTH - 0.5;
+    // it (or, if it stays narrower, after being asked twice); until then
+    // (and while it narrows) the room is blank.
+    let room = panel_room(&ctx, st, now);
+    st.panel_visible = (st.panel_shown || st.panel_slide.is_some()) && room >= 1.0;
+    let squeeze = st.panel_shown && panel_fits(&ctx, st, room, now);
     if room >= 1.0 {
         let kind = st.device.kind;
-        let visible = st.panel_visible;
-        Panel::right("dev-panel")
+        let (visible, contents) = (st.panel_visible, st.panel_shown);
+        // The panel is laid out at its full width at a fixed place right of
+        // the toolbar and clipped to the room: it slides out as the window
+        // grows. Only a window that stays narrower than asked squeezes it.
+        let full = !squeeze;
+        // The panel only reserves its room (and fills it): the contents are
+        // drawn after it, so their layout never changes the room.
+        let panel_rect = Panel::right("dev-panel")
             .exact_size(room)
             .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.bg)
-                    .inner_margin(egui::Margin::same(10)),
-            )
-            .show(ui, |ui| {
-                if visible {
-                    st.tools.ui(ui, id, kind, now, out);
-                }
-            });
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.bg))
+            .show(ui, |ui| ui.set_min_size(ui.max_rect().size()))
+            .response
+            .rect;
+        if visible && contents {
+            let width = if full {
+                PANEL_WIDTH - 20.0
+            } else {
+                panel_rect.width() - 20.0
+            };
+            let inner = Rect::from_min_size(
+                panel_rect.min + vec2(10.0, 10.0),
+                vec2(width, panel_rect.height() - 20.0),
+            );
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+            child.set_clip_rect(panel_rect.intersect(ui.clip_rect()));
+            st.tools.ui(&mut child, id, kind, now, out);
+        }
     }
     Panel::right("toolbar")
         .exact_size(TOOLBAR_WIDTH)
@@ -854,7 +919,8 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         .show(ui, |ui| toolbar_ui(ui, id, st, out));
     // Again after the toolbar, whose Developer tools button may have
     // toggled it.
-    sync_panel(&ctx, st, running);
+    sync_panel(&ctx, st, running, now);
+    drive_slide(&ctx, st, now);
     if panel_was_shown && !st.panel_shown {
         st.tools.panel_closed(id, out);
     }
@@ -950,6 +1016,12 @@ fn turn_window(ctx: &Context, st: &mut WindowState, landscape: bool) -> Vec2 {
     if st.panel_left.is_some() {
         st.panel_left = Some(left_of(size, st.panel_shown));
     }
+    st.panel_slide = None;
+    if st.panel_shown {
+        // The window has to reach its new width: wait for it again.
+        st.panel_asked = Some((ctx.input(|i| i.time), size));
+        st.panel_partial = false;
+    }
     ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
     size
 }
@@ -1030,7 +1102,7 @@ fn natural_screen(ctx: &Context, st: &mut WindowState) -> Vec2 {
 /// Widens the window when the panel opens and narrows it when it closes
 /// (it shows only while the device runs), keeping the screen's size; the
 /// window can't be resized by hand. Closing undoes the opening exactly.
-fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool) {
+fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool, now: f64) {
     let want = running && st.tools.panel.is_some();
     if want == st.panel_shown {
         return;
@@ -1051,9 +1123,44 @@ fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool) {
     };
     st.panel_shown = want;
     st.panel_left = Some(left_of(size, want));
+    st.panel_partial = false;
+    st.narrowing = (!want).then_some((window.x, now));
     // Only the size: the window keeps its left and top edges, so it grows
     // and shrinks on the right.
-    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    if st.slide_seconds > 0.0 && ctx.global_style().animation_time > 0.0 {
+        st.panel_slide = Some(PanelSlide {
+            from: window.x,
+            to: size.x,
+            height: size.y,
+            start: now,
+        });
+        st.panel_asked = want.then_some((now + st.slide_seconds, size));
+    } else {
+        st.panel_slide = None;
+        st.panel_asked = want.then_some((now, size));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    }
+}
+
+/// Asks for the next width of a sliding window (ease-out), once per pass;
+/// the last one is the target. Repaints until it is reached.
+fn drive_slide(ctx: &Context, st: &mut WindowState, now: f64) {
+    let Some(slide) = st.panel_slide else {
+        return;
+    };
+    let t = ((now - slide.start) / st.slide_seconds).clamp(0.0, 1.0) as f32;
+    let x = if t >= 1.0 {
+        slide.to
+    } else {
+        // Whole points: a fractional window width would shift the screen's edge.
+        (slide.from + (slide.to - slide.from) * (1.0 - (1.0 - t).powi(3))).round()
+    };
+    ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(x, slide.height)));
+    if t >= 1.0 {
+        st.panel_slide = None;
+    } else {
+        ctx.request_repaint();
+    }
 }
 
 /// The width of the screen and the toolbar in a window of `size`.
@@ -1064,15 +1171,54 @@ fn left_of(size: Vec2, panel_open: bool) -> f32 {
 /// The width right of the toolbar kept for the panel: the window's width
 /// beyond the screen and the toolbar. Forgotten once the window has
 /// narrowed back after closing.
-fn panel_room(ctx: &Context, st: &mut WindowState) -> f32 {
+fn panel_room(ctx: &Context, st: &mut WindowState, now: f64) -> f32 {
     let Some(left) = st.panel_left else {
         return 0.0;
     };
-    let room = ctx.content_rect().width() - left;
-    if !st.panel_shown && room < 1.0 {
-        st.panel_left = None;
+    let width = ctx.content_rect().width();
+    let room = width - left;
+    if !st.panel_shown {
+        // Narrowing after closing: done once the window has the screen's
+        // width, or once it has stopped changing (the system may round the
+        // size and stop short).
+        let (last, since) = st.narrowing.get_or_insert((width, now));
+        if (width - *last).abs() > 0.01 {
+            *last = width;
+            *since = now;
+        }
+        if room < 1.0 || now - *since >= PANEL_CLOSE_SETTLE {
+            st.panel_left = None;
+            st.narrowing = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(PANEL_CLOSE_SETTLE));
+        }
     }
     room.max(0.0)
+}
+
+/// Whether the panel is squeezed into `room` points instead of being laid
+/// out at its full width and clipped: only for a window that stayed narrower
+/// than the panel's width after being asked a second time (a second after
+/// the first), and only if there is room enough to use. The window is asked
+/// again here. Never over the screen: the room is right of the toolbar.
+fn panel_fits(ctx: &Context, st: &mut WindowState, room: f32, now: f64) -> bool {
+    if room >= PANEL_WIDTH - PANEL_SLACK {
+        st.panel_asked = None;
+        st.panel_partial = false;
+        return false;
+    }
+    if st.panel_slide.is_none()
+        && let Some((at, size)) = st.panel_asked
+    {
+        if now - at >= PANEL_WAIT {
+            st.panel_asked = None;
+            st.panel_partial = true;
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(at + PANEL_WAIT - now));
+        }
+    }
+    st.panel_partial && room >= PANEL_MIN_ROOM
 }
 
 /// Files dropped on the window: APKs are installed (or, while the Files tab
@@ -3323,6 +3469,359 @@ mod tests {
         assert_eq!(screen(&w), before);
         run_pass(&ctx, &w, vec![], 1.6, landscape, monitor);
         assert_eq!(screen(&w), before);
+    }
+
+    /// A window with a portrait screen on a big monitor, the screen drawn:
+    /// the window, its portrait size, the size with the panel and the
+    /// screen's area.
+    fn panel_window(ctx: &Context) -> (DeviceWindow, Option<Vec2>, Vec2, Vec2, Rect) {
+        let monitor = Some(vec2(1600.0, 1000.0));
+        let w = DeviceWindow::new(device("d", RunState::Running), monitor);
+        let portrait = w.initial_size;
+        push(&w, 338, 750);
+        run_pass(ctx, &w, vec![], 1.0, portrait, monitor);
+        let before = lock(&w.state).screen_area.expect("screen drawn");
+        let wide = vec2(portrait.x + crate::panels::PANEL_WIDTH, portrait.y);
+        (w, monitor, portrait, wide, before)
+    }
+
+    #[test]
+    fn a_window_that_stays_narrow_gets_one_more_request_and_then_the_panel_at_its_room() {
+        let ctx = Context::default();
+        let (w, monitor, portrait, wide, before) = panel_window(&ctx);
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        assert_eq!(inner_sizes(&viewport_of(&output)), [wide]);
+        // The system gave 200 points of the 440 asked for. Within the first
+        // second the panel waits for the rest.
+        let part = vec2(portrait.x + 200.0, portrait.y);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.5, part, monitor);
+        assert!(inner_sizes(&viewport_of(&output)).is_empty());
+        // It shows at its full width, clipped to the room, right of the
+        // screen and the toolbar.
+        let tab = text_rect(&output, "Logcat").expect("the panel shows");
+        assert!(
+            tab.left() >= before.right() + TOOLBAR_WIDTH - 0.5,
+            "{tab:?}"
+        );
+        assert_eq!(lock(&w.state).screen_area, Some(before));
+        // About a second after opening, the width is asked for once more...
+        let (_, output) = run_pass(&ctx, &w, vec![], 2.2, part, monitor);
+        assert_eq!(inner_sizes(&viewport_of(&output)), [wide]);
+        // ...and the panel shows in the room there is, right of the screen
+        // and the toolbar, never over the screen.
+        let (_, output) = run_pass(&ctx, &w, vec![], 2.3, part, monitor);
+        assert!(inner_sizes(&viewport_of(&output)).is_empty(), "only once");
+        let tab = text_rect(&output, "Logcat").expect("the panel shows");
+        assert!(
+            tab.left() >= before.right() + TOOLBAR_WIDTH - 0.5,
+            "{tab:?}"
+        );
+        assert!(tab.right() <= part.x, "{tab:?}");
+        assert_eq!(lock(&w.state).screen_area, Some(before));
+        let (_, output) = run_pass(&ctx, &w, vec![], 5.0, part, monitor);
+        assert!(inner_sizes(&viewport_of(&output)).is_empty(), "still once");
+        // A window with no room at all keeps the panel blank.
+        let (w, monitor, portrait, _, _) = panel_window(&ctx);
+        run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        let (_, output) = run_pass(&ctx, &w, vec![], 3.0, portrait, monitor);
+        assert!(text_rect(&output, "Logcat").is_none());
+    }
+
+    #[test]
+    fn a_window_a_point_short_is_not_asked_again_but_two_points_short_is() {
+        let ctx = Context::default();
+        let (w, monitor, portrait, wide, _) = panel_window(&ctx);
+        run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        // Window sizes are rounded by the system: 1 point short counts as
+        // having the width.
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.2, wide - vec2(1.0, 0.0), monitor);
+        assert!(text_rect(&output, "Logcat").is_some());
+        let (_, output) = run_pass(&ctx, &w, vec![], 3.0, wide - vec2(1.0, 0.0), monitor);
+        assert!(inner_sizes(&viewport_of(&output)).is_empty());
+        // 2 points short is asked again after a second.
+        let (w, monitor, portrait, wide, _) = panel_window(&ctx);
+        run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        let (_, output) = run_pass(&ctx, &w, vec![], 3.0, wide - vec2(2.0, 0.0), monitor);
+        assert_eq!(inner_sizes(&viewport_of(&output)), [wide]);
+    }
+
+    #[test]
+    fn a_close_that_the_system_rounds_still_ends() {
+        let ctx = Context::default();
+        let (w, monitor, portrait, wide, _) = panel_window(&ctx);
+        run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        run_pass(&ctx, &w, vec![], 1.2, wide, monitor);
+        assert!(lock(&w.state).panel_visible);
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            2.0,
+            wide,
+            monitor,
+        );
+        assert_eq!(inner_sizes(&viewport_of(&output)), [portrait]);
+        // The system narrows the window to 3 points more than asked, and no
+        // further: the panel's room is gone anyway once the width settles.
+        let rounded = portrait + vec2(3.0, 0.0);
+        run_pass(&ctx, &w, vec![], 2.1, rounded, monitor);
+        assert!(lock(&w.state).panel_left.is_some(), "still narrowing");
+        run_pass(&ctx, &w, vec![], 2.2, rounded, monitor);
+        run_pass(&ctx, &w, vec![], 2.6, rounded, monitor);
+        assert!(
+            lock(&w.state).panel_left.is_none(),
+            "forgotten once it settled"
+        );
+        // The panel opens again as usual.
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            3.0,
+            rounded,
+            monitor,
+        );
+        assert_eq!(inner_sizes(&viewport_of(&output)), [wide]);
+        let (_, output) = run_pass(&ctx, &w, vec![], 3.1, wide, monitor);
+        assert!(text_rect(&output, "Logcat").is_some());
+    }
+
+    #[test]
+    fn rotating_with_the_panel_open_never_draws_it_over_the_screen() {
+        let ctx = Context::default();
+        let (w, monitor, portrait, wide, before) = panel_window(&ctx);
+        run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.2, wide, monitor);
+        assert!(text_rect(&output, "Logcat").is_some());
+        // The device turns: the window is asked to turn, with the panel's
+        // width on top.
+        push(&w, 750, 338);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.3, wide, monitor);
+        let landscape = inner_sizes(&viewport_of(&output))[0];
+        assert_eq!(
+            landscape,
+            vec2(
+                before.height() + TOOLBAR_WIDTH + crate::panels::PANEL_WIDTH,
+                before.width() + NAV_BAR_HEIGHT
+            )
+        );
+        // While the window still has its old size the panel doesn't show
+        // (its room would be under the wider screen).
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.4, wide, monitor);
+        let screen = lock(&w.state).screen_area.expect("screen drawn");
+        if let Some(tab) = text_rect(&output, "Logcat") {
+            assert!(
+                tab.left() >= screen.right() + TOOLBAR_WIDTH - 0.5,
+                "{tab:?}"
+            );
+        }
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.5, landscape, monitor);
+        let screen = lock(&w.state).screen_area.expect("screen drawn");
+        let tab = text_rect(&output, "Logcat").expect("the panel shows");
+        assert!(
+            tab.left() >= screen.right() + TOOLBAR_WIDTH - 0.5,
+            "{tab:?}"
+        );
+        // And back to portrait.
+        push(&w, 338, 750);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.6, landscape, monitor);
+        assert_eq!(inner_sizes(&viewport_of(&output)), [wide]);
+        // Until it narrows, the panel has more room than it needs; it still
+        // starts right of the screen and the toolbar.
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.7, landscape, monitor);
+        let tab = text_rect(&output, "Logcat").expect("the panel shows");
+        assert!(
+            tab.left() >= before.right() + TOOLBAR_WIDTH - 0.5,
+            "{tab:?}"
+        );
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.8, wide, monitor);
+        assert!(text_rect(&output, "Logcat").is_some());
+        assert_eq!(lock(&w.state).screen_area, Some(before));
+    }
+
+    /// Runs the open (or close) slide: every pass has the window at the
+    /// width asked for last (as a system that follows at once), from `t0` in
+    /// steps of 16 ms. Returns the widths asked for, the clip width of the
+    /// panel (its room) and the screen's rect at each pass.
+    fn slide_passes(
+        ctx: &Context,
+        w: &DeviceWindow,
+        monitor: Option<Vec2>,
+        start: Vec2,
+        t0: f64,
+    ) -> (Vec<f32>, Vec<f32>, Vec<Rect>) {
+        let (mut widths, mut rooms, mut screens) = (vec![], vec![], vec![]);
+        let mut window = start;
+        for i in 0..40 {
+            let (_, output) = run_pass(ctx, w, vec![], t0 + f64::from(i) * 0.016, window, monitor);
+            screens.push(lock(&w.state).screen_area.expect("screen drawn"));
+            let st = lock(&w.state);
+            rooms.push(st.panel_left.map_or(0.0, |l| (window.x - l).max(0.0)));
+            drop(st);
+            if let Some(size) = inner_sizes(&viewport_of(&output)).last() {
+                widths.push(size.x);
+                window = *size;
+            }
+            if lock(&w.state).panel_slide.is_none() && !widths.is_empty() {
+                break;
+            }
+        }
+        (widths, rooms, screens)
+    }
+
+    #[test]
+    fn the_panel_slides_out_and_in_without_moving_the_screen() {
+        let ctx = Context::default();
+        let (w, monitor, portrait, wide, before) = panel_window(&ctx);
+        w.slide_panel();
+        // Open.
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        let mut widths: Vec<f32> = inner_sizes(&viewport_of(&output))
+            .iter()
+            .map(|s| s.x)
+            .collect();
+        let (more, rooms, screens) =
+            slide_passes(&ctx, &w, monitor, vec2(widths[0], portrait.y), 1.116);
+        widths.extend(more);
+        assert!(
+            widths.len() >= 8,
+            "a smooth slide has many steps: {widths:?}"
+        );
+        assert!(
+            widths.windows(2).all(|p| p[1] >= p[0]),
+            "monotonic: {widths:?}"
+        );
+        assert_eq!(*widths.last().unwrap(), wide.x, "ends at the target");
+        assert!(
+            screens.iter().all(|s| *s == before),
+            "the screen never moves: {screens:?}"
+        );
+        assert!(rooms.windows(2).all(|p| p[1] >= p[0]));
+        assert!((*rooms.last().unwrap() - crate::panels::PANEL_WIDTH).abs() < 0.1);
+        // The panel is clipped to the room while it grows.
+        let mid = vec2(portrait.x + 150.0, portrait.y);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.5, mid, monitor);
+        assert_eq!(lock(&w.state).screen_area, Some(before));
+        let _ = output;
+        run_pass(&ctx, &w, vec![], 1.6, wide, monitor);
+        assert!(lock(&w.state).panel_visible);
+        // Close: the reverse, ending hidden at the closed width.
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            2.0,
+            wide,
+            monitor,
+        );
+        let mut widths: Vec<f32> = inner_sizes(&viewport_of(&output))
+            .iter()
+            .map(|s| s.x)
+            .collect();
+        let (more, _, screens) = slide_passes(&ctx, &w, monitor, vec2(widths[0], wide.y), 2.016);
+        widths.extend(more);
+        assert!(widths.len() >= 8, "{widths:?}");
+        assert!(
+            widths.windows(2).all(|p| p[1] <= p[0]),
+            "monotonic: {widths:?}"
+        );
+        assert_eq!(
+            *widths.last().unwrap(),
+            portrait.x,
+            "ends at the closed width"
+        );
+        assert!(
+            screens.iter().all(|s| *s == before),
+            "the screen never moves: {screens:?}"
+        );
+        run_pass(&ctx, &w, vec![], 3.0, portrait, monitor);
+        let st = lock(&w.state);
+        assert!(!st.panel_visible && !st.panel_shown && st.panel_slide.is_none());
+        assert_eq!(st.panel_left, None, "closed width reached: nothing is kept");
+    }
+
+    #[test]
+    fn a_window_that_does_not_follow_the_slide_ends_it_and_the_panel_takes_what_room_there_is() {
+        let ctx = Context::default();
+        let (w, monitor, portrait, wide, before) = panel_window(&ctx);
+        w.slide_panel();
+        run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        // The system never changes the width: the slide ends anyway, the
+        // screen stays, and the panel has no room to show in.
+        let mut last = None;
+        for i in 0..30 {
+            let (_, output) = run_pass(
+                &ctx,
+                &w,
+                vec![],
+                1.116 + f64::from(i) * 0.016,
+                portrait,
+                monitor,
+            );
+            if let Some(s) = inner_sizes(&viewport_of(&output)).last() {
+                last = Some(*s);
+            }
+            assert_eq!(lock(&w.state).screen_area, Some(before));
+        }
+        assert_eq!(last, Some(wide), "the target was asked for");
+        assert!(lock(&w.state).panel_slide.is_none());
+        assert!(!lock(&w.state).panel_visible);
     }
 
     #[test]
