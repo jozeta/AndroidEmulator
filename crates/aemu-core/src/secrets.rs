@@ -37,7 +37,7 @@ pub const SECRET_RULES: &[SecretRule] = &[
     SecretRule {
         id: "jwt",
         label: "JSON Web Token",
-        pattern: "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{4,}",
+        pattern: "eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]*",
         case_insensitive: false,
     },
     SecretRule {
@@ -49,13 +49,13 @@ pub const SECRET_RULES: &[SecretRule] = &[
     SecretRule {
         id: "password",
         label: "Password, key or token assignment",
-        pattern: "(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)[\"']?[[:space:]]*[:=][[:space:]]*[\"']?[^[:space:]\"',;&]{6,}",
+        pattern: "(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)[\"']?[[:space:]]*[:=][[:space:]]*[\"']?[^[:space:]\"',;&]{6,}",
         case_insensitive: true,
     },
     SecretRule {
         id: "aws-key",
         label: "AWS access key id",
-        pattern: "AKIA[0-9A-Z]{16}",
+        pattern: "(AKIA|ASIA)[0-9A-Z]{16}",
         case_insensitive: false,
     },
     SecretRule {
@@ -67,7 +67,7 @@ pub const SECRET_RULES: &[SecretRule] = &[
     SecretRule {
         id: "private-key",
         label: "Private key block",
-        pattern: "-----BEGIN ([A-Z]+ )*PRIVATE KEY-----",
+        pattern: "-----BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----",
         case_insensitive: false,
     },
     SecretRule {
@@ -125,7 +125,12 @@ fn bounded(text: &str) -> &str {
 }
 
 /// Every secret-looking range in the first 4 KiB of `text`: sorted by start,
-/// not overlapping (the earlier, then the longer, match wins), at most 16.
+/// not overlapping (hits that overlap are merged into their union and keep the
+/// first hit's rule), at most 16.
+///
+/// Only the first 4 KiB is checked. A hit that the device's `grep` reports
+/// beyond that and that this host re-check cannot confirm is "likely" a
+/// secret, not a false alarm.
 pub fn scan(text: &str) -> Vec<SecretHit> {
     let text = bounded(text);
     let c = compiled();
@@ -143,7 +148,8 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
     all.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
     let mut out: Vec<SecretHit> = Vec::new();
     for h in all {
-        if out.last().is_some_and(|l| h.start < l.end) {
+        if let Some(last) = out.last_mut().filter(|l| h.start < l.end) {
+            last.end = last.end.max(h.end);
             continue;
         }
         out.push(h);
@@ -154,13 +160,15 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
     out
 }
 
-/// Cheap check: does any rule match the first 4 KiB of `text`?
+/// Cheap check: does any rule match the first 4 KiB of `text`? (See [`scan`]
+/// for what lies beyond that.)
 pub fn has_secret(text: &str) -> bool {
     compiled().set.is_match(bounded(text))
 }
 
 /// Arguments for a device `grep -E`: `-i` once, then `-e <pattern>` per rule.
-/// The device only pre-filters; the host re-checks with [`scan`].
+/// The device only pre-filters; the host re-checks with [`scan`]. Callers
+/// must `device_quote` every argument and put `--` before the paths.
 pub fn grep_args() -> Vec<String> {
     let mut args = vec!["-i".to_string()];
     for r in SECRET_RULES {
@@ -220,6 +228,38 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_hits_merge_into_their_union() {
+        // The bearer rule ends before the email rule does; both start inside each other.
+        let t = "Bearer abcdef0123456789@example.com tail"; // secret-scan:allow
+        let hits = scan(t);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule, "bearer");
+        assert_eq!(
+            &t[hits[0].start..hits[0].end],
+            "Bearer abcdef0123456789@example.com"
+        ); // secret-scan:allow
+    }
+
+    #[test]
+    fn more_key_kinds_are_found() {
+        assert_eq!(rules_of("id ASIAABCDEFGHIJKLMNOP"), vec!["aws-key"]); // secret-scan:allow
+        assert_eq!(
+            rules_of("-----BEGIN PGP PRIVATE KEY BLOCK-----"), // secret-scan:allow
+            vec!["private-key"]
+        );
+        assert_eq!(
+            rules_of("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0."),
+            vec!["jwt"]
+        ); // secret-scan:allow
+    }
+
+    #[test]
+    fn a_path_in_pwd_is_not_a_secret() {
+        assert!(!has_secret("PWD=/data/local/tmp"));
+        assert!(!has_secret("pwd: /storage/emulated/0"));
+    }
+
+    #[test]
     fn plain_log_text_has_no_hits() {
         let t = "Start proc 4021:com.example.notes/u0a190";
         assert!(scan(t).is_empty());
@@ -245,6 +285,7 @@ mod tests {
     #[test]
     fn long_line_is_bounded() {
         let t = "a".repeat(1 << 20);
+        has_secret(""); // compile the rules before timing
         let t0 = Instant::now();
         assert!(scan(&t).is_empty());
         assert!(!has_secret(&t));
