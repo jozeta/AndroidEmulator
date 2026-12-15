@@ -193,7 +193,7 @@ impl FilesView {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     Label::new(format!(
-                        "Copy the whole folder {} to Downloads/AndroidEmulator? Its size is unknown.",
+                        "Copy the whole folder {} to Downloads/AndroidEmulator? Its size is unknown, and it stops at 2 GiB.",
                         truncate(&name, 40)
                     ))
                     .wrap(),
@@ -210,7 +210,7 @@ impl FilesView {
                 if yes {
                     out.push(Command::Tool {
                         id: id.to_string(),
-                        cmd: ToolCommand::Pull(join(&self.shown, &name)),
+                        cmd: ToolCommand::PullFolder(join(&self.shown, &name)),
                     });
                 }
             }

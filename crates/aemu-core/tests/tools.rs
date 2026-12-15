@@ -694,6 +694,53 @@ fn pull_saves_hostile_names_inside_the_exports_dir() {
 }
 
 #[test]
+fn pull_folder_extracts_with_our_own_code_and_skips_links() {
+    let mut h = Harness::new();
+    let src = h.tmp.path().join("fixture");
+    std::fs::create_dir_all(src.join("Pics/sub")).unwrap();
+    std::fs::write(src.join("Pics/a.txt"), "hello").unwrap();
+    std::fs::write(src.join("Pics/sub/b.txt"), "deep").unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", src.join("Pics/link")).unwrap();
+    h.with_adb(&[
+        AdbRule::ok("*exec-out*", "").then(&format!("tar -cf - -C '{}' Pics", src.display()))
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::PullFolder("/sdcard/Pics/".into()));
+    let dir = saved(h.wait_tool(&id, any_update), "Folder");
+    assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("Pics"));
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "hello");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sub/b.txt")).unwrap(),
+        "deep"
+    );
+    assert!(std::fs::symlink_metadata(dir.join("link")).is_err());
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Done(m) => assert!(m.contains("1 links skipped"), "{m}"),
+        other => panic!("expected the skipped note, got {other:?}"),
+    }
+    assert!(
+        log_text(&h).contains("exec-out 'tar' '-cf' '-' '-C' '/sdcard' 'Pics'"),
+        "{}",
+        log_text(&h)
+    );
+    // Only the folder is left in the exports folder (no temporary folders).
+    assert_eq!(names(&h.exports().join("AndroidEmulator")), ["Pics"]);
+    h.quit(true);
+}
+
+#[test]
+fn pull_folder_of_garbage_fails_and_leaves_nothing() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*exec-out*", "").then("head -c 4096 /dev/zero | tr '\\0' x")]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::PullFolder("/sdcard/Pics".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
+    assert!(names(&h.exports().join("AndroidEmulator")).is_empty());
+    h.quit(true);
+}
+
+#[test]
 fn push_copies_files_into_the_folder_and_relists() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok("*\"'ls'\"*", LS_LA_SDCARD)]);

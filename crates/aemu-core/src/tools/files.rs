@@ -2,6 +2,7 @@
 //! saving that exports share. Everything saved from device data is readable
 //! by the owner only (unix), because it can contain an app's private data.
 
+use super::untar::{self, UntarError};
 use super::{Target, ToolUpdate, target};
 use crate::media::{exports_dir, safe_file_name};
 use crate::state::{SharedCore, uerr};
@@ -312,6 +313,96 @@ pub(crate) async fn pull(
         what: "File".into(),
         path,
     }])
+}
+
+/// Pulls a folder as `tar` output through the capped exec-out path into a
+/// private temporary folder, extracts it with our own code (see `untar`) and
+/// publishes the result. Links and unsafe names are skipped and reported.
+pub(crate) async fn pull_folder(
+    core: &SharedCore,
+    id: &str,
+    remote: &str,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    validate_remote_path(remote).map_err(|_| bad_path())?;
+    let t = target(core, id).await?;
+    let exports = ensure_exports(core)?;
+    let trimmed = remote.trim_end_matches('/');
+    let (parent, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+    if name.is_empty() {
+        return Err(uerr(
+            "Choose a folder inside the device",
+            "The whole device can't be copied at once.",
+            "",
+        ));
+    }
+    let parent = if parent.is_empty() { "/" } else { parent };
+    let tmp = new_private_dir(&exports, PULL_TEMP).map_err(|e| save_error(&e))?;
+    let _cleanup = RemoveOnDrop::new(&tmp);
+    let archive = tmp.join("folder.tar");
+    t.adb
+        .exec_out_to_file(
+            &t.serial,
+            &["tar", "-cf", "-", "-C", parent, name],
+            &archive,
+            TransferLimits::DEFAULT,
+        )
+        .await
+        .map_err(|e| pull_error("the folder", &e))?;
+    let item = tmp.join("item");
+    create_private_dir(&item).map_err(|e| save_error(&e))?;
+    let (top, to) = (name.to_owned(), item.clone());
+    let extracted = tokio::task::spawn_blocking(move || {
+        let r = untar::extract_folder(
+            &archive,
+            &top,
+            &to,
+            TransferLimits::DEFAULT,
+            untar::MAX_ENTRIES,
+        );
+        let _ = std::fs::remove_file(&archive);
+        r
+    })
+    .await
+    .map_err(|e| save_error(&std::io::Error::other(e)))?
+    .map_err(|e| untar_error(&e))?;
+    let path = publish(&item, &exports, &safe_file_name(name)).map_err(|e| save_error(&e))?;
+    let mut out = vec![ToolUpdate::Saved {
+        what: "Folder".into(),
+        path,
+    }];
+    let (links, names) = (extracted.links_skipped, extracted.names_skipped);
+    if links + names > 0 {
+        out.push(ToolUpdate::Done(format!(
+            "{links} links skipped, {names} items skipped for unsafe or duplicate names"
+        )));
+    }
+    Ok(out)
+}
+
+fn untar_error(e: &UntarError) -> UserError {
+    let (next, details) = match e {
+        UntarError::TooLarge => (
+            "Folders are limited to 2 GiB. Copy a smaller folder.".to_owned(),
+            String::new(),
+        ),
+        UntarError::TooMany => (
+            "Folders are limited to 100,000 items. Copy a smaller folder.".to_owned(),
+            String::new(),
+        ),
+        UntarError::DiskLow => (
+            "Free some disk space and try again.".to_owned(),
+            String::new(),
+        ),
+        UntarError::Unreadable(d) => (
+            "The device sent something that isn't a folder. Try again.".to_owned(),
+            d.clone(),
+        ),
+        UntarError::Io(e) => (
+            "Check that your Downloads folder is writable.".to_owned(),
+            e.to_string(),
+        ),
+    };
+    uerr("Couldn't save the folder", next, details)
 }
 
 pub(crate) async fn push(

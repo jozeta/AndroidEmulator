@@ -254,7 +254,7 @@ the size and the modified time; a Pull stops with a message when it would write 
 copies the file or folder to `Downloads/AndroidEmulator` and the notice says where. **Push files…**
 copies files from your computer to the folder on show, and so does dropping files on the window
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
-Pulling a folder asks first, because its size isn't known. Lists show the first 5000 entries of a folder.
+Pulling a folder asks first, because its size isn't known; it is copied as files and folders only (links are skipped and the notice says how many) and stops at 2 GiB or 100,000 items. Lists show the first 5000 entries of a folder.
 
 **Root shell.** The Shell tab (Research devices only) is a root shell: every line you type runs as
 root on the device, so be careful. Type a command and press Enter; your line is echoed in colour

@@ -12,6 +12,7 @@ pub(crate) use files::{STALE_PULL_AGE, sweep_stale_pulls};
 mod logcat;
 mod processes;
 mod shell;
+mod untar;
 
 use crate::state::{SharedCore, next_epoch, not_running, uerr};
 use crate::{Event, devices};
@@ -100,6 +101,9 @@ pub enum ToolCommand {
     ExportAppData(String),
     ListFiles(String),
     Pull(String),
+    /// Pull a folder: it comes as a tar stream that is extracted by our own
+    /// code, which refuses unsafe names and skips links.
+    PullFolder(String),
     Push {
         local: Vec<PathBuf>,
         remote_dir: String,
@@ -387,6 +391,7 @@ async fn run(
         ToolCommand::ExportAppData(pkg) => one(apps::export_app_data(core, id, &pkg).await),
         ToolCommand::ListFiles(path) => files::list(core, id, &path).await,
         ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
+        ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,
         ToolCommand::KillProcess(pid) => processes::kill(core, id, pid).await,
