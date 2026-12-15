@@ -306,11 +306,16 @@ impl EmulatorController for Fake {
 
     async fn inject_wheel(
         &self,
-        _request: tonic::Request<tonic::Streaming<pb::WheelEvent>>,
+        request: tonic::Request<tonic::Streaming<pb::WheelEvent>>,
     ) -> Result<tonic::Response<()>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        let mut events = request.into_inner();
+        while let Some(w) = events.message().await? {
+            self.record(format!(
+                "inject_wheel dx={} dy={} display={}",
+                w.dx, w.dy, w.display
+            ));
+        }
+        Ok(Response::new(()))
     }
 
     async fn stream_input_event(

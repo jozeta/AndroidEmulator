@@ -160,6 +160,53 @@ impl StreamSizer {
     }
 }
 
+/// Wheel units one scrolled point is worth (120 units are one notch).
+const WHEEL_PER_POINT: f32 = 4.0;
+/// Largest wheel value in one event.
+const WHEEL_CAP: i32 = 1200;
+/// Scroll deltas are collected for this long (seconds) before one event is sent.
+const WHEEL_WINDOW: f64 = 0.016;
+
+/// Maps scrolled points (egui: positive y moves the content down, as the
+/// emulator's positive `dy` does) to wheel units, capped per event.
+pub fn wheel_units(points: Vec2) -> (i32, i32) {
+    let unit = |p: f32| ((p * WHEEL_PER_POINT).round() as i32).clamp(-WHEEL_CAP, WHEEL_CAP);
+    (unit(points.x), unit(points.y))
+}
+
+/// Collects scroll deltas and releases them as one wheel event per window.
+#[derive(Default)]
+pub struct WheelAccumulator {
+    sum: Vec2,
+    since: Option<f64>,
+}
+
+impl WheelAccumulator {
+    /// Adds this pass's delta; returns the wheel units once the window is over.
+    pub fn add(&mut self, delta: Vec2, now: f64) -> Option<(i32, i32)> {
+        if delta != Vec2::ZERO {
+            self.sum += delta;
+            self.since.get_or_insert(now);
+        }
+        let since = self.since?;
+        if now - since < WHEEL_WINDOW {
+            return None;
+        }
+        let units = wheel_units(self.sum);
+        self.clear();
+        (units != (0, 0)).then_some(units)
+    }
+
+    /// Something is collected and waiting for its window to end.
+    pub fn is_pending(&self) -> bool {
+        self.since.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// A touch to send, in device pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Touch {
@@ -379,6 +426,7 @@ pub struct WindowState {
     wait: ScreenWait,
     sizer: StreamSizer,
     touch: TouchTracker,
+    wheel: WheelAccumulator,
     asking_close: bool,
     snapshot_name: String,
     /// The frames are landscape (to resize the window when they turn).
@@ -417,6 +465,7 @@ impl DeviceWindow {
                 wait: ScreenWait::default(),
                 sizer: StreamSizer::default(),
                 touch: TouchTracker::default(),
+                wheel: WheelAccumulator::default(),
                 asking_close: false,
                 snapshot_name: String::new(),
                 landscape: None,
@@ -739,6 +788,7 @@ fn screen_ui(
     } else {
         pointer_input(&ctx, &response, area, display, id, st, out);
     }
+    scroll_input(&ctx, &response, pointer_blocked, now, id, st, out);
     if keys_to_device {
         keyboard_input(&ctx, id, out);
     }
@@ -795,6 +845,34 @@ fn pointer_input(
     }
     if !down && let Some(t) = st.touch.release() {
         out.push(t.command(id));
+    }
+}
+
+/// Two-finger scrolling and the mouse wheel over the screen scroll the device.
+fn scroll_input(
+    ctx: &Context,
+    response: &egui::Response,
+    pointer_blocked: bool,
+    now: f64,
+    id: &str,
+    st: &mut WindowState,
+    out: &mut Vec<Command>,
+) {
+    if pointer_blocked || !response.hovered() {
+        st.wheel.clear();
+        return;
+    }
+    let delta = ctx.input(|i| i.smooth_scroll_delta);
+    if let Some((dx, dy)) = st.wheel.add(delta, now) {
+        out.push(Command::Scroll {
+            id: id.to_string(),
+            dx,
+            dy,
+        });
+    }
+    if st.wheel.is_pending() {
+        // Flush the collected scroll even if no other event follows.
+        ctx.request_repaint_after(Duration::from_secs_f64(WHEEL_WINDOW));
     }
 }
 
@@ -1075,6 +1153,79 @@ mod tests {
             })
         );
         assert!(!t.is_down());
+    }
+
+    #[test]
+    fn wheel_deltas_are_accumulated() {
+        let mut w = WheelAccumulator::default();
+        for i in 0..10 {
+            assert_eq!(w.add(vec2(0.0, 0.5), 1.0 + f64::from(i) * 0.001), None);
+        }
+        assert!(w.is_pending());
+        // Once 16 ms have passed, one event carries the sum (5 points = 20 units).
+        assert_eq!(w.add(Vec2::ZERO, 1.016), Some((0, 20)));
+        assert!(!w.is_pending());
+        assert_eq!(w.add(Vec2::ZERO, 1.1), None);
+        // The next window starts with the next non-zero delta.
+        assert_eq!(w.add(vec2(-1.0, 0.0), 2.0), None);
+        assert_eq!(w.add(Vec2::ZERO, 2.02), Some((-4, 0)));
+    }
+
+    #[test]
+    fn scrolling_over_the_screen_sends_scroll_commands() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let centre = Pos2::new(200.0, 400.0);
+        let run = |events: Vec<egui::Event>, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(444.0, 800.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = vec![];
+            let mut output = ctx.run_ui(input, |ui| draw(ui, &w.id, &mut lock(&w.state), &mut out));
+            output.textures_delta.clear();
+            out
+        };
+        run(vec![egui::Event::PointerMoved(centre)], 1.0);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 40.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut sent = vec![];
+        sent.extend(run(vec![wheel], 1.0));
+        for step in 1..=10 {
+            sent.extend(run(vec![], 1.0 + f64::from(step) * 0.02));
+        }
+        let total: i32 = sent
+            .iter()
+            .map(|c| match c {
+                Command::Scroll { dx: 0, dy, .. } => *dy,
+                other => panic!("unexpected {other:?}"),
+            })
+            .sum();
+        assert!(total > 0, "{sent:?}");
+    }
+
+    #[test]
+    fn a_cleared_accumulator_sends_nothing() {
+        let mut w = WheelAccumulator::default();
+        w.add(vec2(0.0, 3.0), 1.0);
+        w.clear();
+        assert!(!w.is_pending());
+        assert_eq!(w.add(Vec2::ZERO, 2.0), None);
+    }
+
+    #[test]
+    fn wheel_units_cap_and_keep_the_sign() {
+        assert_eq!(wheel_units(vec2(0.5, -0.5)), (2, -2));
+        assert_eq!(wheel_units(vec2(10_000.0, -10_000.0)), (1200, -1200));
+        assert_eq!(wheel_units(Vec2::ZERO), (0, 0));
+        assert_eq!(wheel_units(vec2(0.1, -0.1)), (0, 0));
     }
 
     #[test]

@@ -144,7 +144,8 @@ shows) and a second click stops it. Files go to the Pictures folder described ab
 `ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`; set that in your terminal and your own `adb`, Frida or
 objection reach the app's devices without touching your normal adb server.
 
-**Use a device window.** Click and drag on the screen to touch, type to enter text; Backspace,
+**Use a device window.** Click and drag on the screen to touch; two-finger scrolling on the trackpad
+and the mouse wheel scroll the device. Type to enter text; Backspace,
 Enter, Tab, Escape and the arrow keys are passed on. The toolbar on the right has, top to bottom:
 Power, Volume up/down, Rotate, Back, Home, Recents, Screenshot, Record, Snapshots, Android settings
 and Library. Closing the window asks whether to **Stop** the device or **Keep running in

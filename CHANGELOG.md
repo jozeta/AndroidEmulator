@@ -7,6 +7,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 Milestone M2, developer tools:
 
 - Smoother touch input; faster development builds.
+- Two-finger trackpad scrolling and the mouse wheel scroll the device.
 - Stopping a recording while its device stops no longer reports a lost recording.
 - The emulator console token is only sent after checking that the device's emulator is still running on that port.
 

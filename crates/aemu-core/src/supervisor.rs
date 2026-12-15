@@ -62,7 +62,16 @@ pub(crate) enum Ctl {
 /// Input for a device, sent in order by its input task.
 pub(crate) enum Input {
     Key(KeyPress),
-    Touch { x: i32, y: i32, pressed: bool },
+    Touch {
+        x: i32,
+        y: i32,
+        pressed: bool,
+    },
+    /// A scroll in wheel units (120 per notch).
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
     Text(String),
     Rotate,
 }
@@ -700,6 +709,7 @@ async fn input_task(
         let result = match input {
             Input::Key(k) => client.send_key(k).await,
             Input::Touch { x, y, pressed } => client.send_touch(x, y, pressed).await,
+            Input::Wheel { dx, dy } => client.send_wheel(dx, dy).await,
             Input::Text(t) => client.send_text(&t).await,
             Input::Rotate => {
                 let next = orientation.next_clockwise();

@@ -147,3 +147,14 @@ async fn empty_token_is_refused() {
         Err(EmuError::InvalidArgument(_))
     ));
 }
+
+#[tokio::test]
+async fn send_wheel_reaches_the_server() {
+    let (port, fake, _task) = start(TOKEN).await;
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    c.send_wheel(-30, 240).await.unwrap();
+    assert_eq!(
+        fake.calls(),
+        vec!["inject_wheel dx=-30 dy=240 display=0".to_string()]
+    );
+}

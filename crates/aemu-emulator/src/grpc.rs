@@ -227,6 +227,15 @@ impl EmulatorClient {
         Ok(())
     }
 
+    /// Scrolls with one wheel event: 120 is one notch, positive `dy` moves the
+    /// content down (scrolls up).
+    pub async fn send_wheel(&self, dx: i32, dy: i32) -> Result<(), EmuError> {
+        let event = pb::WheelEvent { dx, dy, display: 0 };
+        let mut c = self.controller.clone();
+        call(CALL_TIMEOUT, c.inject_wheel(futures::stream::iter([event]))).await?;
+        Ok(())
+    }
+
     /// Presses and releases a key.
     pub async fn send_key(&self, key: KeyPress) -> Result<(), EmuError> {
         let event = pb::KeyboardEvent {

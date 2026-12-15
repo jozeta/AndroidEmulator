@@ -1382,6 +1382,73 @@ mod unix {
     }
 
     #[test]
+    fn scroll_command_becomes_a_wheel_event() {
+        let (mut h, id, fake) = slow_touch_device();
+        h.send(Command::Scroll {
+            id: id.clone(),
+            dx: 0,
+            dy: 240,
+        });
+        let deadline = Instant::now() + WAIT;
+        while !fake
+            .calls()
+            .contains(&"inject_wheel dx=0 dy=240 display=0".to_string())
+        {
+            assert!(Instant::now() < deadline, "no wheel: {:?}", fake.calls());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.quit(true);
+    }
+
+    #[test]
+    fn a_wheel_event_is_a_barrier_between_touch_moves() {
+        let (mut h, id, fake) = slow_touch_device();
+        let touch = |x: i32, pressed: bool| Command::Touch {
+            id: id.clone(),
+            x,
+            y: 7,
+            pressed,
+        };
+        h.send(touch(0, true));
+        for x in 1..=20 {
+            h.send(touch(x, true));
+        }
+        h.send(Command::Scroll {
+            id: id.clone(),
+            dx: 0,
+            dy: 120,
+        });
+        for x in 21..=40 {
+            h.send(touch(x, true));
+        }
+        h.send(touch(40, false));
+        wait_for_release(&fake);
+        let calls = fake.calls();
+        let wheel = calls
+            .iter()
+            .position(|c| c.starts_with("inject_wheel"))
+            .expect("the wheel event was dropped");
+        // Only moves sent before the wheel event (x <= 20) may come before it.
+        let x_of = |c: &String| -> Option<i32> {
+            c.strip_prefix("send_touch ")?
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()
+        };
+        assert!(
+            calls[..wheel].iter().filter_map(x_of).all(|x| x <= 20),
+            "{calls:?}"
+        );
+        assert!(
+            calls[wheel..]
+                .iter()
+                .any(|c| c.starts_with("send_touch 40"))
+        );
+        h.quit(true);
+    }
+
+    #[test]
     fn a_tap_is_never_coalesced() {
         let (mut h, id, fake) = slow_touch_device();
         for pressed in [true, false] {

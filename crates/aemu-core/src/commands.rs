@@ -68,6 +68,12 @@ pub enum Command {
         y: i32,
         pressed: bool,
     },
+    /// Scroll in wheel units (120 per notch); positive `dy` scrolls up.
+    Scroll {
+        id: String,
+        dx: i32,
+        dy: i32,
+    },
     Text {
         id: String,
         text: String,
@@ -209,6 +215,9 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::Key { id, key } => supervisor::send_input(core, &id, Input::Key(key))?,
         Command::Touch { id, x, y, pressed } => {
             supervisor::send_input(core, &id, Input::Touch { x, y, pressed })?;
+        }
+        Command::Scroll { id, dx, dy } => {
+            supervisor::send_input(core, &id, Input::Wheel { dx, dy })?;
         }
         Command::Text { id, text } => supervisor::send_input(core, &id, Input::Text(text))?,
         Command::OpenStream { id, width, height } => {
