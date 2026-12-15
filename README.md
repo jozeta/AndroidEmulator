@@ -254,7 +254,7 @@ the size and the modified time; a Pull stops with a message when it would write 
 copies the file or folder to `Downloads/AndroidEmulator` and the notice says where. **Push files…**
 copies files from your computer to the folder on show, and so does dropping files on the window
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
-Pulling a folder asks first, because its size isn't known; it is copied as files and folders only (links are skipped and the notice says how many) and stops at 2 GiB or 100,000 items. Lists show the first 5000 entries of a folder.
+Pulling a folder asks first, because its size isn't known; it is copied as files and folders only (links are skipped and the notice says how many) and stops at 2 GiB or 100,000 items. If the copy ends early (for example the device couldn't read a file), what arrived is kept and the notice says "The copy stopped early". A single file is read as one stream, so a folder can't be pulled as a file. An item whose name can't be told apart from a link's target is greyed out. A pull also stops when the free disk space can't be read. Lists show the first 5000 entries of a folder.
 
 **Shell.** The Shell tab works on every device. On a Research device it is a root shell: every
 line you type runs as root, so be careful (the header says "Root shell" and the prompt is
@@ -284,7 +284,6 @@ itself, though it is accepted) and press Enter, for example:
 | `install app.apk` | Installs `Downloads/AndroidEmulator/app.apk` (or any absolute path) |
 | `shell dumpsys battery` | Runs one command on the device |
 | `logcat -d` | Prints the log as it is now and ends |
-| `pull /sdcard/Download/x.txt` | Saves the file in a new folder of `Downloads/AndroidEmulator` |
 | `push notes.txt /sdcard/` | Copies a file to the device |
 | `forward tcp:8080 tcp:8080` | Forwards a port on this computer (127.0.0.1 only) to the device |
 | `bugreport` | Saves a bug report in a new folder of `Downloads/AndroidEmulator` |
@@ -297,15 +296,17 @@ device and on the app's own adb server, so these are refused, each with a one-li
 own options before the command (`-s`, `-t`, `-d`, `-e`, `-P`, `-H`, `-L`, `-a`), commands about the
 server or other devices (`kill-server`, `start-server`, `connect`, `disconnect`, `pair`, `reconnect`,
 `wait-for-*`, `host-*`, `usb`, `tcpip`, `mdns`), commands that read or write other files on your
-computer (`backup`, `restore`, `sideload`, `sync`, `keygen`, `emu`), `shell` without a command (use
+computer (`backup`, `restore`, `sideload`, `keygen`, `emu`), `pull` and `sync` (use the Files tab to
+copy files from the device: it checks every name), `shell` without a command (use
 the Shell tab) and `logcat` without `-d` (use the Logcat tab). `forward` and `reverse` accept
-only `tcp:<port>` or `localabstract:<name>` for the end on this computer. Remember that
+only `tcp:<port>` or `localabstract:<name>` for the end on this computer (`reverse` only
+`tcp:<port>`). A forward can be used by any program on this computer while it exists. Remember that
 `reverse tcp:9000 tcp:8000` lets apps on the device reach port 8000 on this computer.
 
 Relative file names (for `install` and `push`) start in `Downloads/AndroidEmulator`, and so do
-the destinations of `pull` and `bugreport`: whatever destination you type, only its last name is
-used, for a new private folder there (`adb-pull`, `bugreport` or your name, then `-2`, `-3`, ...)
-that adb writes into, and the tab says where it saved. A destination outside that folder is refused.
+the destination of `bugreport`: whatever destination you type, only its last name is
+used, for a new private folder there (`bugreport` or your name, then `-2`, `-3`, ...)
+that adb writes into (only regular files with plain names are kept), and the tab says where it saved. A destination outside that folder is refused.
 Absolute paths are allowed for the files you install or push, and `..` is not. Output (standard
 output and errors) is shown as plain text, the newest 2000 lines are kept, and the last line says
 how the command ended (`exit 0`, `exit 1`, `stopped`). One command runs at a time: **Stop** ends it,
