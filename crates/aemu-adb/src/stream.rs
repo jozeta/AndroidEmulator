@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
@@ -12,6 +13,7 @@ use tokio::task::JoinHandle;
 use crate::{Adb, AdbError, DRAIN_GRACE, MAX_LINE_BYTES, validate_serial};
 
 const CHANNEL_CAPACITY: usize = 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reads one line (without `\n` or a trailing `\r`), keeping at most `max`
 /// bytes in `buf`: the rest of a longer line is read and thrown away, and `…`
@@ -63,9 +65,18 @@ async fn read_capped_line<R: AsyncBufRead + Unpin>(
 async fn pump<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<String>) {
     let mut reader = BufReader::with_capacity(8192, reader);
     let mut buf = Vec::new();
-    while let Ok(Some(line)) = read_capped_line(&mut reader, &mut buf, MAX_LINE_BYTES).await {
-        if tx.send(line).await.is_err() {
-            break;
+    loop {
+        match read_capped_line(&mut reader, &mut buf, MAX_LINE_BYTES).await {
+            Ok(Some(line)) => {
+                if tx.send(line).await.is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                tracing::debug!("adb output reader stopped: {e}");
+                break;
+            }
         }
     }
 }
@@ -76,6 +87,7 @@ pub struct LineStream {
     rx: mpsc::Receiver<String>,
     stdin: Option<ChildStdin>,
     pid: Option<u32>,
+    write_timeout: Duration,
     /// Dropping this (or sending on it) makes the supervisor kill the child.
     kill_tx: Option<oneshot::Sender<()>>,
     supervisor: Option<JoinHandle<()>>,
@@ -88,24 +100,36 @@ impl LineStream {
     }
 
     /// Write `line` and a newline to the child's stdin (streams opened with
-    /// stdin only).
+    /// stdin only). The write is bounded by the write timeout (a child that
+    /// stops reading, for example because nobody drains the output, would
+    /// otherwise block it forever). On timeout the session is killed, so no
+    /// half-written line is left behind, and `AdbError::Timeout` is returned.
     pub async fn send_line(&mut self, line: &str) -> Result<(), AdbError> {
-        let stdin = self.stdin.as_mut().ok_or_else(|| {
-            AdbError::Io(std::io::Error::new(
+        let timeout = self.write_timeout;
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(AdbError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "the stream has no stdin",
-            ))
-        })?;
+            )));
+        };
         let mut data = Vec::with_capacity(line.len() + 1);
         data.extend_from_slice(line.as_bytes());
         data.push(b'\n');
-        stdin.write_all(&data).await?;
-        stdin.flush().await?;
-        Ok(())
+        let write = async {
+            stdin.write_all(&data).await?;
+            stdin.flush().await
+        };
+        match tokio::time::timeout(timeout, write).await {
+            Ok(r) => Ok(r?),
+            Err(_) => {
+                self.kill().await;
+                Err(AdbError::Timeout)
+            }
+        }
     }
 
-    /// Kill the child and wait until it is gone and the readers have stopped.
-    /// Never waits for a grandchild that kept a pipe open.
+    /// Kill the adb child (not anything it started) and wait until it is gone
+    /// and the readers have stopped. Never waits for a grandchild that kept a pipe open.
     pub async fn kill(&mut self) {
         self.stdin = None;
         if let Some(tx) = self.kill_tx.take() {
@@ -116,6 +140,11 @@ impl LineStream {
         }
         self.rx.close();
         while self.rx.try_recv().is_ok() {}
+    }
+
+    /// How long [`send_line`](Self::send_line) may take (default 5 s).
+    pub fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write_timeout = timeout;
     }
 
     /// Process id of the child, if it was known at spawn.
@@ -170,6 +199,7 @@ impl Adb {
             rx,
             stdin,
             pid,
+            write_timeout: WRITE_TIMEOUT,
             kill_tx: Some(kill_tx),
             supervisor: Some(supervisor),
         })
@@ -324,6 +354,66 @@ mod tests {
         let started = Instant::now();
         assert_eq!(all(&mut s).await, ["done"]);
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn send_line_to_a_child_that_never_reads_times_out_and_kills() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "exec sleep 600");
+        let mut s = adb.shell_session("emulator-5554").await.unwrap();
+        s.set_write_timeout(Duration::from_millis(300));
+        let big = "x".repeat(1024 * 1024);
+        let started = Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(5), s.send_line(&big))
+            .await
+            .expect("send_line hung");
+        assert!(matches!(r, Err(AdbError::Timeout)), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // The session is killed, not left with half a line written.
+        assert_eq!(s.next_line().await, None);
+        assert!(s.send_line("again").await.is_err());
+    }
+
+    fn pid_alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[tokio::test]
+    async fn dropping_the_stream_kills_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let body = format!("echo $$ > '{}'\necho up\nexec sleep 600", pidfile.display());
+        let (adb, _) = adb(dir.path(), &body);
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        assert_eq!(s.next_line().await.unwrap(), "up");
+        let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+        assert!(pid_alive(&pid));
+        drop(s);
+        let started = Instant::now();
+        while pid_alive(&pid) {
+            assert!(started.elapsed() < Duration::from_secs(2), "child survived");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flood_with_a_slow_consumer_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "yes line | head -n 100000");
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        let mut n = 0usize;
+        while let Some(l) = s.next_line().await {
+            assert_eq!(l, "line");
+            n += 1;
+            if n.is_multiple_of(10_000) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        assert_eq!(n, 100_000);
     }
 
     #[tokio::test]

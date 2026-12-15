@@ -9,6 +9,7 @@ publish.workspace = true
 aemu-platform = { path = "../aemu-platform" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 aemu-testkit = { path = "../aemu-testkit" }

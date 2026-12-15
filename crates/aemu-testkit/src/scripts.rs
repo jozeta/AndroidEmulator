@@ -8,11 +8,21 @@ use std::path::{Path, PathBuf};
 pub fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     #[cfg(unix)]
     {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
+        // Write under a temporary name, close, then rename into place: a
+        // thread forking elsewhere while the file was open for writing would
+        // otherwise make a quick exec fail with "text file busy" (ETXTBSY).
         let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write fake script");
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+        let tmp = dir.join(format!(".{name}.tmp"));
+        let mut f = std::fs::File::create(&tmp).expect("create fake script");
+        f.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .expect("write fake script");
+        f.sync_all().expect("sync fake script");
+        drop(f);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
             .expect("make fake script executable");
+        std::fs::rename(&tmp, &p).expect("move fake script into place");
         p
     }
     #[cfg(windows)]
