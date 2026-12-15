@@ -221,9 +221,11 @@ pub enum ToolUpdate {
         root: bool,
         epoch: u64,
     },
-    /// The shell stopped taking input: what was typed since is dropped, and
-    /// the session ends if it doesn't recover.
-    ShellStalled,
+    /// The shell of session `epoch` stopped taking input: what is typed
+    /// since is dropped, and the session ends if it doesn't recover.
+    ShellStalled {
+        epoch: u64,
+    },
     ShellEnded,
     /// Output lines of the adb tab's command (stdout and stderr).
     AdbOutput(Vec<String>),

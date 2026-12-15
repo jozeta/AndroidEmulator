@@ -175,7 +175,7 @@ async fn session_task(
                             Ok(WriteStatus::Stalled) => {
                                 if !stalled {
                                     stalled = true;
-                                    emit(&core, &id, ToolUpdate::ShellStalled);
+                                    emit(&core, &id, ToolUpdate::ShellStalled { epoch });
                                 }
                             }
                             Err(e) => {

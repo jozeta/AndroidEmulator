@@ -389,7 +389,10 @@ window open, closing the library quits the app (asking about running devices fir
 from any window.
 
 **Keyboard shortcuts.** Every button has a shortcut, shown in its tooltip. They use ⌘ on macOS and
-Ctrl on Windows, and never reach the device as typing.
+Ctrl on Windows, and never reach the device as typing. Exception on Windows and Linux: while the
+Shell tab's terminal has the keyboard, every Ctrl+letter goes to the shell (Ctrl+C copies when
+text is selected, otherwise it interrupts); use the toolbar buttons for app actions then, or click
+the device screen to give the keyboard back.
 
 | Action | macOS | Windows |
 |---|---|---|

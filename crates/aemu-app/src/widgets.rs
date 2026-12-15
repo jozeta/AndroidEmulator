@@ -178,6 +178,7 @@ pub struct StripAction {
     pub dismissed: bool,
     pub reveal: bool,
     pub cancel: bool,
+    pub restart: bool,
 }
 
 /// What the strip offers besides its text.
@@ -186,6 +187,8 @@ pub struct StripButtons {
     pub dismiss: bool,
     pub reveal: bool,
     pub cancel: bool,
+    /// "Restart shell" (the stalled-shell notice).
+    pub restart: bool,
 }
 
 /// The label of the button that shows a file in the system's file manager.
@@ -237,6 +240,9 @@ pub fn strip(
                     }
                     if buttons.reveal && button(ui, REVEAL_LABEL) {
                         action.reveal = true;
+                    }
+                    if buttons.restart && button(ui, "Restart shell") {
+                        action.restart = true;
                     }
                 });
             });

@@ -331,15 +331,15 @@ impl Tools {
                 }
             }
             ToolUpdate::ShellOpened { root, epoch } => {
-                if self.shell.open {
+                if self.shell.open && self.shell.is_new_session(epoch) {
                     self.shell.opened(root, epoch);
                 }
             }
-            ToolUpdate::ShellStalled => {
-                if self.shell.open {
+            ToolUpdate::ShellStalled { epoch } => {
+                if self.shell.open && self.shell.is_session(epoch) {
                     self.set_notice(Message::error(UserError {
                         title: shell::SHELL_STALLED.into(),
-                        next_step: "What you type is dropped. Restart the shell if it stays stuck."
+                        next_step: "Input typed from now on is dropped; the last chunk may still arrive. Restart the shell if it stays stuck."
                             .into(),
                         details: String::new(),
                     }));
@@ -445,28 +445,20 @@ impl Tools {
         }
     }
 
-    /// The strips over the panel's contents (nothing moves when they come and
-    /// go): the running transfer with its Cancel, and the notice of the open
-    /// tab. They sit over the bottom, `bottom_left` being where the contents
-    /// end; over the top, `top_left` being where they begin, when the tab
-    /// can't spare room at the bottom (the terminal's grid must not change).
-    /// `width` is the contents' width.
-    #[allow(clippy::too_many_arguments)]
+    /// The strips over the bottom of the panel's contents (nothing moves
+    /// when they come and go): the running transfer with its Cancel, and the
+    /// notice of the open tab. `bottom_left` is where the contents end,
+    /// `width` their width. (The Shell tab has a band of its own instead.)
     pub fn overlay(
         &mut self,
         ctx: &egui::Context,
         id: &str,
-        anchor: egui::Pos2,
-        at_top: bool,
+        bottom_left: egui::Pos2,
         width: f32,
         now: f64,
         out: &mut Vec<Command>,
     ) {
-        let (tab, panel) = (self.notice_tab, self.panel);
-        let message = self
-            .notice(now)
-            .filter(|_| tab.is_none() || tab == panel)
-            .cloned();
+        let message = self.notice_for_tab(now);
         let transfer = self.busy.transfer();
         if message.is_none() && transfer.is_none() {
             self.strip_height = 0.0;
@@ -475,12 +467,8 @@ impl Tools {
         self.repaint_for_notice(ctx, now);
         let shown = egui::Area::new(egui::Id::unique(("panel-strips", id)))
             .order(egui::Order::Foreground)
-            .fixed_pos(anchor)
-            .pivot(if at_top {
-                egui::Align2::LEFT_TOP
-            } else {
-                egui::Align2::LEFT_BOTTOM
-            })
+            .fixed_pos(bottom_left)
+            .pivot(egui::Align2::LEFT_BOTTOM)
             .interactable(true)
             .show(ctx, |ui| {
                 ui.set_width(width);
@@ -503,25 +491,8 @@ impl Tools {
                     ui.add_space(4.0);
                 }
                 if let Some(message) = message {
-                    let text = if message.next_step.is_empty() {
-                        message.title.clone()
-                    } else {
-                        format!("{} {}", message.title, message.next_step)
-                    };
-                    let buttons = widgets::StripButtons {
-                        dismiss: true,
-                        reveal: self.notice_path.is_some(),
-                        ..Default::default()
-                    };
-                    let action = widgets::strip(ui, &text, &message.details, message.kind, buttons);
-                    if action.reveal
-                        && let Some(path) = &self.notice_path
-                    {
-                        aemu_platform::reveal_in_file_manager(path);
-                    }
-                    if action.dismissed {
-                        self.dismiss_notice();
-                    }
+                    let action = draw_notice(ui, &message, self.notice_path.is_some());
+                    self.notice_action(action, id, out);
                 }
             });
         // The tab leaves this room free from the next pass on.
@@ -529,6 +500,29 @@ impl Tools {
         if (height - self.strip_height).abs() > 0.5 {
             self.strip_height = height;
             ctx.request_repaint();
+        }
+    }
+
+    /// The notice to show on the open tab, if it belongs to it.
+    fn notice_for_tab(&mut self, now: f64) -> Option<Message> {
+        let (tab, panel) = (self.notice_tab, self.panel);
+        self.notice(now)
+            .filter(|_| tab.is_none() || tab == panel)
+            .cloned()
+    }
+
+    /// What a click on the notice's strip asks for.
+    fn notice_action(&mut self, action: widgets::StripAction, id: &str, out: &mut Vec<Command>) {
+        if action.reveal
+            && let Some(path) = &self.notice_path
+        {
+            aemu_platform::reveal_in_file_manager(path);
+        }
+        if action.restart {
+            self.shell.restart(id, out);
+        }
+        if action.dismissed || action.restart {
+            self.dismiss_notice();
         }
     }
 
@@ -589,10 +583,18 @@ impl Tools {
         // float over the top of that tab instead (its header).
         let shell = kind == PanelKind::Shell;
         let mut room = ui.available_rect_before_wrap();
-        let top_left = room.left_top();
         if !shell {
             room.max.y = (room.max.y - self.strip_height).max(room.min.y + 40.0);
         }
+        // The terminal tab has a band of its own for the notice.
+        let band_action = std::cell::Cell::new(widgets::StripAction::default());
+        let band_message = if shell {
+            self.repaint_for_notice(ui.ctx(), now);
+            self.notice_for_tab(now)
+        } else {
+            None
+        };
+        let has_path = self.notice_path.is_some();
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
         {
             let ui = &mut body;
@@ -601,9 +603,19 @@ impl Tools {
                 PanelKind::Logcat => self.logcat.ui(ui, id, &busy, out),
                 PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
                 PanelKind::Files => self.files.ui(ui, id, device, &busy, &mut self.pick, out),
-                PanelKind::Shell => self.shell.ui(ui, id, device, focus_input, out),
+                PanelKind::Shell => {
+                    let mut band = |ui: &mut Ui| {
+                        if let Some(m) = &band_message {
+                            band_action.set(draw_notice(ui, m, has_path));
+                        }
+                    };
+                    self.shell.ui(ui, id, device, focus_input, &mut band, out);
+                }
                 PanelKind::Adb => self.adb.ui(ui, id, focus_input, out),
             }
+        }
+        if shell {
+            self.notice_action(band_action.get(), id, out);
         }
         ui.allocate_rect(body.min_rect(), egui::Sense::hover());
         for c in &out[first..] {
@@ -617,9 +629,26 @@ impl Tools {
             self.set_notice(Message::error(e));
         }
         let rect = ui.max_rect();
-        let anchor = if shell { top_left } else { rect.left_bottom() };
-        self.overlay(ui.ctx(), id, anchor, shell, rect.width(), now, out);
+        if !shell {
+            self.overlay(ui.ctx(), id, rect.left_bottom(), rect.width(), now, out);
+        }
     }
+}
+
+/// The strip of a notice, with the buttons it needs.
+fn draw_notice(ui: &mut Ui, message: &Message, has_path: bool) -> widgets::StripAction {
+    let text = if message.next_step.is_empty() {
+        message.title.clone()
+    } else {
+        format!("{} {}", message.title, message.next_step)
+    };
+    let buttons = widgets::StripButtons {
+        dismiss: true,
+        reveal: has_path,
+        restart: message.title == shell::SHELL_STALLED,
+        ..Default::default()
+    };
+    widgets::strip(ui, &text, &message.details, message.kind, buttons)
 }
 
 fn hash_of(salt: &impl std::hash::Hash) -> u64 {
@@ -882,6 +911,58 @@ mod tests {
             );
             assert_eq!(reach, plain.1, "{name}");
         }
+    }
+
+    #[test]
+    fn a_notice_in_the_shell_tab_covers_neither_the_buttons_nor_the_terminal() {
+        let ctx = egui::Context::default();
+        let mut tools = Tools::default();
+        tools.open(PanelKind::Shell);
+        let mut out = vec![];
+        for pass in 0..4 {
+            if pass == 1 {
+                tools.shell.start("d", &mut vec![]);
+                tools.apply(ToolUpdate::ShellOpened {
+                    root: true,
+                    epoch: 1,
+                });
+                tools.apply(ToolUpdate::ShellStalled { epoch: 1 });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(440.0, 1000.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let area = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(420.0, 900.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                tools.ui(&mut child, "d", DeviceKind::Research, 1.0, &mut out);
+            });
+            output.textures_delta.clear();
+        }
+        assert!(tools.notice.is_some());
+        // The button row ends above the notice band: nothing floats over it.
+        let y = tools.shell.buttons_bottom - 10.0;
+        let top = ctx.layer_id_at(egui::pos2(30.0, y)).map(|l| l.order);
+        assert_ne!(
+            top,
+            Some(egui::Order::Foreground),
+            "a strip covers the buttons"
+        );
+        // The notice's Restart shell button closes and reopens the session.
+        out.clear();
+        tools.notice_action(
+            widgets::StripAction {
+                restart: true,
+                ..Default::default()
+            },
+            "d",
+            &mut out,
+        );
+        assert!(tools.notice.is_none());
+        assert_eq!(out.len(), 2, "close and open: {out:?}");
     }
 
     #[test]
@@ -1395,13 +1476,43 @@ mod tests {
     #[test]
     fn a_stalled_shell_says_so_and_the_session_stays() {
         let mut t = Tools::default();
-        t.apply(ToolUpdate::ShellStalled);
+        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
         assert!(t.notice.is_none(), "no session, nothing to report");
         t.shell.start("d", &mut vec![]);
-        t.apply(ToolUpdate::ShellStalled);
+        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
+        assert!(t.notice.is_none(), "not this session's: none opened yet");
+        t.apply(ToolUpdate::ShellOpened {
+            root: true,
+            epoch: 2,
+        });
+        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
+        assert!(t.notice.is_none(), "an older session's");
+        t.apply(ToolUpdate::ShellStalled { epoch: 2 });
         let notice = t.notice.as_ref().expect("a notice");
         assert!(notice.title.contains("isn't reading input"), "{notice:?}");
         assert!(t.shell.open && !t.shell.ended);
+    }
+
+    #[test]
+    fn a_late_open_of_an_older_session_is_ignored() {
+        let mut t = Tools::default();
+        t.shell.start("d", &mut vec![]);
+        t.apply(ToolUpdate::ShellOpened {
+            root: true,
+            epoch: 6,
+        });
+        t.shell.restart("d", &mut vec![]);
+        // The older session's open arrives after the restart.
+        t.apply(ToolUpdate::ShellOpened {
+            root: false,
+            epoch: 5,
+        });
+        assert!(!t.shell.confirmed, "session 5 is not the one asked for");
+        t.apply(ToolUpdate::ShellOpened {
+            root: false,
+            epoch: 7,
+        });
+        assert!(t.shell.confirmed && t.shell.is_session(7));
     }
 
     #[test]

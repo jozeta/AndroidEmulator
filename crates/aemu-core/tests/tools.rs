@@ -1692,7 +1692,7 @@ fn a_shell_that_stops_reading_input_is_reported_and_the_session_stays() {
     for _ in 0..60 {
         tool(&h, &id, ToolCommand::ShellInput(vec![b'x'; 64 * 1024]));
     }
-    h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellStalled));
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellStalled { .. }));
     assert!(
         !h.seen.iter().any(|e| matches!(
             e,

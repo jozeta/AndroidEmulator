@@ -31,6 +31,9 @@ pub const USER_HEADER: &str =
 pub const NOT_ROOT_HEADER: &str =
     "Shell \u{2014} commands run as the shell user (this session isn't root)";
 
+/// The height kept under the buttons for a notice.
+pub const NOTICE_BAND: f32 = 40.0;
+
 /// The notice title when the shell stops taking input.
 pub const SHELL_STALLED: &str = "The shell isn't reading input.";
 
@@ -60,10 +63,14 @@ pub struct ShellView {
     /// Ctrl is also the command key (Windows and Linux): Ctrl+C, Ctrl+X and
     /// Ctrl+V arrive as copy, cut and paste events as well as keys.
     pub ctrl_is_command: bool,
+    /// Where the button rows end (the notice band starts), for tests.
+    pub(crate) buttons_bottom: f32,
     /// A button was used: the terminal takes the keyboard back on the next pass.
     refocus: bool,
     /// The session the core opened for this tab (until it says, none).
     epoch: Option<u64>,
+    /// The newest session number seen.
+    newest: u64,
     /// A size the shell hasn't been told yet, and since when (window time).
     resize_wanted: Option<(u16, u16, f64)>,
     /// Wheel movement not yet worth a row.
@@ -84,6 +91,13 @@ impl ShellView {
         self.plain_user = !root;
         self.confirmed = true;
         self.epoch = Some(epoch);
+        self.newest = self.newest.max(epoch);
+    }
+
+    /// Whether `epoch` is a session newer than any this tab has seen (the
+    /// core numbers them upwards; an older one's late news is not ours).
+    pub fn is_new_session(&self, epoch: u64) -> bool {
+        epoch > self.newest
     }
 
     /// Whether output of session `epoch` is this tab's (the one the core
@@ -321,6 +335,7 @@ impl ShellView {
         id: &str,
         device: DeviceKind,
         focus_input: bool,
+        band: &mut dyn FnMut(&mut Ui),
         out: &mut Vec<Command>,
     ) {
         self.expect(device);
@@ -348,6 +363,15 @@ impl ShellView {
                 }
             });
         }
+        self.buttons_bottom = ui.min_rect().bottom();
+        // A band of its own for notices: always there, so a notice never
+        // changes the grid and never covers the buttons above.
+        let band_rect = Rect::from_min_size(
+            ui.cursor().min,
+            Vec2::new(ui.available_width(), NOTICE_BAND),
+        );
+        ui.allocate_rect(band_rect, Sense::hover());
+        band(&mut ui.new_child(egui::UiBuilder::new().max_rect(band_rect)));
         ui.add_space(2.0);
         let font = egui::FontId::monospace(FONT_SIZE);
         let cell = ui.fonts_mut(|f| Vec2::new(f.glyph_width(&font, 'M'), f.row_height(&font)));
@@ -917,7 +941,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            v.ui(ui, "d", DeviceKind::Research, false, out);
+            v.ui(ui, "d", DeviceKind::Research, false, &mut |_| {}, out);
         });
         output.textures_delta.clear();
     }
