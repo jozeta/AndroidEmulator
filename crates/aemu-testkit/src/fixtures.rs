@@ -1,0 +1,53 @@
+//! Canned device output (as printed by Android 16 toybox and adb) for parser tests.
+
+pub const PM_LIST_PACKAGES_F: &str = "\
+package:/data/app/~~Qm9vYmFy0Xk3Tz1hZw==/com.example.notes-8mX3d2bQ9yT0lEJx3pF0nA==/base.apk=com.example.notes
+package:/system/priv-app/Settings/Settings.apk=com.android.settings
+package:/data/app/~~aGVsbG8=/org.example.weird=name-1/base.apk=org.example.weird
+";
+
+pub const PM_PATH_SPLIT: &str = "\
+package:/data/app/~~Qm9v==/com.example.notes-8mX3==/base.apk
+package:/data/app/~~Qm9v==/com.example.notes-8mX3==/split_config.arm64_v8a.apk
+";
+
+pub const PS_A: &str = "\
+  PID  PPID USER           NAME
+    1     0 root           init
+  412     1 root           zygote64
+ 1830   412 system         system_server
+ 4021   412 u0_a190        com.example.notes
+ 4100   412 u0_a190        com.example.notes:sync
+ 4377     1 shell          adbd
+";
+
+pub const LS_LA_SDCARD: &str = "\
+total 52
+drwxrws--- 10 u0_a181 media_rw  3452 2026-12-15 10:02 .
+drwx--x--x  4 root    root      4096 2026-12-15 09:58 ..
+drwxrws---  2 u0_a181 media_rw  3452 2026-12-15 09:59 Alarms
+drwxrws---  5 u0_a181 media_rw  3452 2026-12-15 09:59 Android
+drwxrws---  2 u0_a181 media_rw  3452 2026-12-15 10:01 My Documents
+-rw-rw----  1 u0_a181 media_rw 18234 2026-12-15 10:02 notes.txt
+lrwxrwxrwx  1 root    root        21 2026-12-15 09:58 sdcard -> /storage/self/primary
+crw-rw-rw-  1 root    root      1,   3 2026-12-15 09:58 null
+";
+
+pub const LOGCAT_THREADTIME: &str = "\
+--------- beginning of main
+12-15 10:23:45.678  1830  1851 I ActivityManager: Start proc 4021:com.example.notes/u0a190 for pre-top-activity {com.example.notes/com.example.notes.MainActivity}
+12-15 10:23:45.912  4021  4021 D NotesApp: onCreate savedInstanceState=null
+12-15 10:23:46.001  4021  4033 W NotesApp: slow query took 812ms
+12-15 10:23:46.120  4021  4021 E AndroidRuntime: FATAL EXCEPTION: main
+12-15 10:23:46.121  1830  2101 F libc    : Fatal signal 6 (SIGABRT)
+";
+
+pub const INSTALL_SUCCESS: &str = "\
+Performing Streamed Install
+Success
+";
+
+pub const INSTALL_NO_ABIS: &str = "\
+Performing Streamed Install
+adb: failed to install /tmp/app.apk: Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries, res=-113]
+";

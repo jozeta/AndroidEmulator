@@ -79,6 +79,62 @@ pub fn fake_adb(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
     (write_script(dir, "adb", &script), log)
 }
 
+/// One answer of [`scripted_adb`]: when the argv (joined with spaces) matches
+/// the shell glob `when`, print `stdout`, run `then`, and exit with `exit`.
+#[derive(Debug, Clone)]
+pub struct AdbRule {
+    pub when: String,
+    pub stdout: String,
+    pub exit: i32,
+    pub then: String,
+}
+
+impl AdbRule {
+    /// A rule that prints `stdout` and exits 0.
+    pub fn ok(when: &str, stdout: &str) -> Self {
+        Self {
+            when: when.to_owned(),
+            stdout: stdout.to_owned(),
+            exit: 0,
+            then: String::new(),
+        }
+    }
+
+    /// Exit with `code` instead of 0.
+    pub fn exit(mut self, code: i32) -> Self {
+        self.exit = code;
+        self
+    }
+
+    /// Run the shell snippet `shell` after printing the output.
+    pub fn then(mut self, shell: &str) -> Self {
+        self.then = shell.to_owned();
+        self
+    }
+}
+
+/// A fake adb that logs argv like [`fake_adb`], then answers by the first rule
+/// whose glob matches `"$*"`. Device-shell arguments arrive single-quoted, so
+/// a glob looks like `*"'pm' 'list' 'packages'"*`. No match: exit 0, no output.
+/// Returns `(binary, log)`.
+#[cfg(unix)]
+pub fn scripted_adb(dir: &Path, rules: &[AdbRule]) -> (PathBuf, PathBuf) {
+    let mut body = String::from("case \"$*\" in\n");
+    for (n, r) in rules.iter().enumerate() {
+        let out = dir.join(format!("rule-{n}.out"));
+        std::fs::write(&out, &r.stdout).expect("write fake adb output");
+        body.push_str(&format!(
+            "{})\n  cat '{}'\n  {}\n  exit {};;\n",
+            r.when,
+            out.display(),
+            r.then,
+            r.exit
+        ));
+    }
+    body.push_str("esac\nexit 0");
+    fake_adb(dir, &body)
+}
+
 /// The lines a fake adb logged (empty if it never ran).
 pub fn argv(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log)
@@ -86,4 +142,39 @@ pub fn argv(log: &Path) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::fixtures::PM_LIST_PACKAGES_F;
+    use std::process::Command;
+
+    #[test]
+    fn scripted_adb_answers_by_argv() {
+        let dir = std::env::temp_dir().join(format!("aemu-scripted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (adb, log) = scripted_adb(
+            &dir,
+            &[
+                AdbRule::ok("*\"'pm' 'list'\"*", PM_LIST_PACKAGES_F),
+                AdbRule::ok("*boom*", "").exit(3),
+            ],
+        );
+        let out = Command::new(&adb)
+            .args(["-s", "x", "shell", "'pm' 'list' 'packages'"])
+            .output()
+            .expect("run");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), PM_LIST_PACKAGES_F);
+        assert_eq!(out.status.code(), Some(0));
+        let other = Command::new(&adb).arg("devices").output().expect("run");
+        assert!(other.stdout.is_empty());
+        assert_eq!(other.status.code(), Some(0));
+        let bad = Command::new(&adb).arg("boom").output().expect("run");
+        assert_eq!(bad.status.code(), Some(3));
+        let lines = argv(&log);
+        assert_eq!(lines.len(), 4 + 1 + 1);
+        assert_eq!(lines[3], "'pm' 'list' 'packages'");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

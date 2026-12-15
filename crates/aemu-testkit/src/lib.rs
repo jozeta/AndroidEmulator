@@ -5,4 +5,5 @@
 
 pub mod fake_console;
 pub mod fake_grpc;
+pub mod fixtures;
 pub mod scripts;

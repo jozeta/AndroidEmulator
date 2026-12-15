@@ -2,6 +2,9 @@
 //! on its own loopback port (never the user's default server on 5037).
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod parse;
+pub use parse::*;
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;

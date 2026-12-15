@@ -1,0 +1,430 @@
+//! Parsers for untrusted device output (`pm`, `ps`, `ls -la`, logcat, install
+//! messages). Pure functions over `&str`: they never panic and cap every
+//! parsed string at [`MAX_LINE_BYTES`].
+
+/// Every parsed string is cut to at most this many bytes (on a char boundary).
+pub const MAX_LINE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageInfo {
+    pub package: String,
+    pub apk_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub user: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Dir,
+    File,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    pub name: String,
+    pub kind: FileKind,
+    pub size: Option<u64>,
+    pub mode: String,
+    pub owner: String,
+    pub group: String,
+    pub modified: String,
+    pub link_target: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Verbose,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+
+impl LogLevel {
+    pub fn from_char(c: char) -> Option<Self> {
+        Some(match c {
+            'V' => Self::Verbose,
+            'D' => Self::Debug,
+            'I' => Self::Info,
+            'W' => Self::Warn,
+            'E' => Self::Error,
+            'F' => Self::Fatal,
+            _ => return None,
+        })
+    }
+
+    pub fn as_char(self) -> char {
+        match self {
+            Self::Verbose => 'V',
+            Self::Debug => 'D',
+            Self::Info => 'I',
+            Self::Warn => 'W',
+            Self::Error => 'E',
+            Self::Fatal => 'F',
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub time: String,
+    pub pid: u32,
+    pub tid: u32,
+    pub level: LogLevel,
+    pub tag: String,
+    pub message: String,
+    pub process: Option<String>,
+}
+
+/// Whether `s` is a valid Android package name (see the global constraints).
+pub fn valid_package_name(s: &str) -> bool {
+    if s.len() > 255 {
+        return false;
+    }
+    let mut segments = s.split('.');
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    let mut chars = first.chars();
+    let head_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
+    if !head_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    let mut rest = 0;
+    for seg in segments {
+        rest += 1;
+        if seg.is_empty() || !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+    }
+    rest > 0
+}
+
+/// Cuts `s` to at most [`MAX_LINE_BYTES`] bytes on a char boundary.
+fn cap(s: &str) -> String {
+    cap_to(s, MAX_LINE_BYTES)
+}
+
+fn cap_to(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+/// Splits off the first whitespace-delimited field; the rest keeps its text
+/// after the separating whitespace.
+fn next_field(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    Some((&s[..end], s[end..].trim_start()))
+}
+
+/// Parses `pm list packages -f` output, sorted by package.
+pub fn parse_package_list(out: &str) -> Vec<PackageInfo> {
+    let mut v: Vec<PackageInfo> = out
+        .lines()
+        .filter_map(|l| {
+            let (path, pkg) = l.trim_end().strip_prefix("package:")?.rsplit_once('=')?;
+            valid_package_name(pkg).then(|| PackageInfo {
+                package: pkg.to_owned(),
+                apk_path: cap(path),
+            })
+        })
+        .collect();
+    v.sort_by(|a, b| a.package.cmp(&b.package));
+    v
+}
+
+/// Parses `pm path` output (`package:<abs path>` lines).
+pub fn parse_apk_paths(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| {
+            let p = l.trim_end().strip_prefix("package:")?;
+            p.starts_with('/').then(|| cap(p))
+        })
+        .collect()
+}
+
+/// Parses `ps -A -o PID,PPID,USER,NAME` output.
+pub fn parse_ps(out: &str) -> Vec<ProcessInfo> {
+    out.lines()
+        .filter_map(|l| {
+            let (pid, r) = next_field(l)?;
+            let (ppid, r) = next_field(r)?;
+            let (user, name) = next_field(r)?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(ProcessInfo {
+                pid: pid.parse().ok()?,
+                ppid: ppid.parse().ok()?,
+                user: cap(user),
+                name: cap(name),
+            })
+        })
+        .collect()
+}
+
+fn parse_ls_line(l: &str) -> Option<FileEntry> {
+    let (mode, r) = next_field(l)?;
+    let kind = match mode.chars().next()? {
+        'd' => FileKind::Dir,
+        '-' => FileKind::File,
+        'l' => FileKind::Symlink,
+        'c' | 'b' | 'p' | 's' => FileKind::Other,
+        _ => return None,
+    };
+    let (_links, r) = next_field(r)?;
+    let (owner, r) = next_field(r)?;
+    let (group, r) = next_field(r)?;
+    let (size, mut r) = next_field(r)?;
+    let size = if size.ends_with(',') {
+        // Device node: "major," then the minor number.
+        r = next_field(r)?.1;
+        None
+    } else {
+        Some(size.parse::<u64>().ok()?)
+    };
+    let (date, r) = next_field(r)?;
+    let (time, rest) = next_field(r)?;
+    let rest = rest.trim_end_matches(['\r', '\n']);
+    if rest.is_empty() {
+        return None;
+    }
+    let (name, link_target) = match (kind, rest.split_once(" -> ")) {
+        (FileKind::Symlink, Some((n, t))) => (n, Some(cap(t))),
+        _ => (rest, None),
+    };
+    if name == "." || name == ".." {
+        return None;
+    }
+    Some(FileEntry {
+        name: cap(name),
+        kind,
+        size,
+        mode: cap(mode),
+        owner: cap(owner),
+        group: cap(group),
+        modified: cap(&format!("{date} {time}")),
+        link_target,
+    })
+}
+
+/// Parses toybox `ls -la` output: directories first, then by name.
+pub fn parse_ls_la(out: &str) -> Vec<FileEntry> {
+    let mut v: Vec<FileEntry> = out.lines().filter_map(parse_ls_line).collect();
+    v.sort_by(|a, b| (a.kind != FileKind::Dir, &a.name).cmp(&(b.kind != FileKind::Dir, &b.name)));
+    v
+}
+
+/// Parses one `logcat -v threadtime` line.
+pub fn parse_threadtime(line: &str) -> Option<LogLine> {
+    let (date, r) = next_field(line)?;
+    let (clock, r) = next_field(r)?;
+    let (pid, r) = next_field(r)?;
+    let (tid, r) = next_field(r)?;
+    let (level, r) = next_field(r)?;
+    let mut lc = level.chars();
+    let level = LogLevel::from_char(lc.next()?)?;
+    if lc.next().is_some() {
+        return None;
+    }
+    let (tag, message) = r.split_once(':')?;
+    let message = message.strip_prefix(' ').unwrap_or(message);
+    let message = message.trim_end_matches(['\r', '\n']);
+    Some(LogLine {
+        time: cap(&format!("{date} {clock}")),
+        pid: pid.parse().ok()?,
+        tid: tid.parse().ok()?,
+        level,
+        tag: cap(tag.trim()),
+        message: cap(message),
+        process: None,
+    })
+}
+
+/// The inverse of [`parse_threadtime`].
+pub fn format_threadtime(l: &LogLine) -> String {
+    format!(
+        "{} {:>5} {:>5} {} {}: {}",
+        l.time,
+        l.pid,
+        l.tid,
+        l.level.as_char(),
+        l.tag,
+        l.message
+    )
+}
+
+/// A short reason for a failed `adb install` output.
+pub fn install_failure_reason(text: &str) -> String {
+    if let Some((_, after)) = text.split_once("Failure [") {
+        let end = after.find([':', ']']).unwrap_or(after.len());
+        let code = after[..end].trim();
+        if !code.is_empty() {
+            return cap_to(code, 200);
+        }
+    }
+    let last = text
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("");
+    cap_to(last, 200)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aemu_testkit::fixtures::*;
+
+    #[test]
+    fn packages_split_at_the_last_equals() {
+        let p = parse_package_list(PM_LIST_PACKAGES_F);
+        assert_eq!(p.len(), 3);
+        let weird = p
+            .iter()
+            .find(|x| x.package == "org.example.weird")
+            .expect("weird");
+        assert_eq!(
+            weird.apk_path,
+            "/data/app/~~aGVsbG8=/org.example.weird=name-1/base.apk"
+        );
+        let names: Vec<_> = p.iter().map(|x| x.package.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn package_names_are_validated() {
+        for ok in ["com.example.notes", "a.b_c", "A1.b"] {
+            assert!(valid_package_name(ok), "{ok}");
+        }
+        let long = format!("{}.b", "a".repeat(256));
+        for bad in ["", "com", "com.x;rm", "-x.y", ".a.b", "a..b", "a.b ", &long] {
+            assert!(!valid_package_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn apk_paths_parse() {
+        let p = parse_apk_paths(PM_PATH_SPLIT);
+        assert_eq!(p.len(), 2);
+        assert!(p[0].ends_with("base.apk"));
+        assert!(p[1].ends_with("split_config.arm64_v8a.apk"));
+    }
+
+    #[test]
+    fn ps_parses_rows_and_skips_header() {
+        let p = parse_ps(PS_A);
+        assert_eq!(p.len(), 6);
+        let n = p.iter().find(|x| x.pid == 4021).expect("4021");
+        assert_eq!(n.ppid, 412);
+        assert_eq!(n.user, "u0_a190");
+        assert_eq!(n.name, "com.example.notes");
+        assert!(parse_ps("garbage\n").is_empty());
+    }
+
+    #[test]
+    fn ls_handles_spaces_symlinks_and_devices() {
+        let e = parse_ls_la(LS_LA_SDCARD);
+        assert_eq!(e.len(), 6);
+        let first: Vec<_> = e[..3].iter().map(|x| (x.kind, x.name.as_str())).collect();
+        assert_eq!(
+            first,
+            [
+                (FileKind::Dir, "Alarms"),
+                (FileKind::Dir, "Android"),
+                (FileKind::Dir, "My Documents")
+            ]
+        );
+        let notes = e.iter().find(|x| x.name == "notes.txt").expect("notes");
+        assert_eq!(notes.kind, FileKind::File);
+        assert_eq!(notes.size, Some(18234));
+        assert_eq!(notes.modified, "2026-12-15 10:02");
+        let link = e.iter().find(|x| x.name == "sdcard").expect("sdcard");
+        assert_eq!(link.kind, FileKind::Symlink);
+        assert_eq!(link.link_target.as_deref(), Some("/storage/self/primary"));
+        let null = e.iter().find(|x| x.name == "null").expect("null");
+        assert_eq!(null.kind, FileKind::Other);
+        assert_eq!(null.size, None);
+    }
+
+    #[test]
+    fn logcat_threadtime_lines_parse() {
+        let lines: Vec<&str> = LOGCAT_THREADTIME.lines().collect();
+        let l = parse_threadtime(lines[1]).expect("line");
+        assert_eq!(l.time, "12-15 10:23:45.678");
+        assert_eq!((l.pid, l.tid), (1830, 1851));
+        assert_eq!(l.level, LogLevel::Info);
+        assert_eq!(l.tag, "ActivityManager");
+        assert!(l.message.starts_with("Start proc 4021"));
+        assert_eq!(l.process, None);
+        let libc = parse_threadtime(lines[5]).expect("libc");
+        assert_eq!(libc.tag, "libc");
+        assert_eq!(libc.level, LogLevel::Fatal);
+        assert!(parse_threadtime(lines[0]).is_none());
+        assert!(LogLevel::Verbose < LogLevel::Debug);
+        assert!(LogLevel::Debug < LogLevel::Info);
+        assert!(LogLevel::Info < LogLevel::Warn);
+        assert!(LogLevel::Warn < LogLevel::Error);
+        assert!(LogLevel::Error < LogLevel::Fatal);
+        for c in "VDIWEF".chars() {
+            assert_eq!(LogLevel::from_char(c).map(LogLevel::as_char), Some(c));
+        }
+        for i in [2, 3, 4] {
+            assert_eq!(
+                format_threadtime(&parse_threadtime(lines[i]).expect("p")),
+                lines[i]
+            );
+        }
+    }
+
+    #[test]
+    fn install_failure_reason_is_extracted() {
+        assert_eq!(
+            install_failure_reason(INSTALL_NO_ABIS),
+            "INSTALL_FAILED_NO_MATCHING_ABIS"
+        );
+        assert_eq!(install_failure_reason("boom\n"), "boom");
+    }
+
+    #[test]
+    fn hostile_input_never_panics_and_is_capped() {
+        let huge = "é".repeat(MAX_LINE_BYTES);
+        let line = format!("-rw-r--r-- 1 a b 5 2026-12-15 10:02 {huge}");
+        for e in parse_ls_la(&line) {
+            assert!(e.name.len() <= MAX_LINE_BYTES);
+        }
+        for s in ["", " ", "package:", "package:=", "1 2", "12-15", "x\0y\r\n"] {
+            let _ = parse_package_list(s);
+            let _ = parse_apk_paths(s);
+            let _ = parse_ps(s);
+            let _ = parse_ls_la(s);
+            let _ = parse_threadtime(s);
+            let _ = install_failure_reason(s);
+        }
+        let t = format!("12-15 10:23:45.678 1 2 I {huge}: {huge}");
+        let l = parse_threadtime(&t).expect("parse");
+        assert!(l.tag.len() <= MAX_LINE_BYTES && l.message.len() <= MAX_LINE_BYTES);
+    }
+}
