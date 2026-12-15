@@ -310,9 +310,10 @@ impl Tools {
     /// Folds in a tool's answer for this device.
     pub fn apply(&mut self, update: ToolUpdate) {
         match update {
-            ToolUpdate::Failed(e) => {
-                self.files.viewer_failed();
-                self.set_notice(Message::error(e));
+            ToolUpdate::Failed(e) => self.set_notice(Message::error(e)),
+            ToolUpdate::FileReadFailed { path, error } => {
+                self.files.viewer_failed(&path);
+                self.set_notice(Message::error(error));
             }
             ToolUpdate::AppsFailed(e) => {
                 self.apps.failed();
@@ -1468,7 +1469,8 @@ mod tests {
             bytes: b"hello".to_vec(),
             truncated: false,
         });
-        let v = t.files.viewer.as_ref().expect("viewer open");
+        let v = t.files.viewer.as_mut().expect("viewer open");
+        v.settle();
         assert_eq!(v.kind(), Some(aemu_core::ViewKind::Text));
     }
 
@@ -1481,13 +1483,23 @@ mod tests {
             listing: listing_of(1),
         });
         t.files.view("d", "f0", &mut Vec::new());
-        t.apply(ToolUpdate::Failed(error("Couldn't open f0")));
+        // Another command's failure, or another file's, doesn't end the wait.
+        t.apply(ToolUpdate::Failed(error("Couldn't install")));
+        t.apply(ToolUpdate::FileReadFailed {
+            path: "/sdcard/earlier".into(),
+            error: error("Couldn't open earlier"),
+        });
+        t.apply(ToolUpdate::FileReadFailed {
+            path: "/sdcard/f0".into(),
+            error: error("Couldn't open f0"),
+        });
         t.apply(ToolUpdate::FileContent {
             path: "/sdcard/f0".into(),
             bytes: b"late".to_vec(),
             truncated: false,
         });
-        let v = t.files.viewer.as_ref().expect("viewer open");
+        let v = t.files.viewer.as_mut().expect("viewer open");
+        v.settle();
         assert!(v.kind().is_none(), "a late answer is ignored");
         assert_eq!(
             t.notice(0.0).map(|m| m.title.as_str()),

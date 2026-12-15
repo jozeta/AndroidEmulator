@@ -2659,8 +2659,8 @@ const PRINT_MARKER: &str = r#"for a; do :; done; eval "printf %s $a""#;
 #[test]
 fn read_file_strips_the_marker_and_flags_truncation() {
     let mut h = Harness::new();
-    // A file longer than the cap: the device's `head` stops at 4 MiB.
-    let big = "x".repeat(4 * 1024 * 1024);
+    // A file longer than the cap: the device's `head` stops at 4 MiB + 1.
+    let big = "x".repeat(4 * 1024 * 1024 + 1);
     h.with_adb(&[head_script_rule(&big).then(PRINT_MARKER)]);
     let id = h.running(DeviceKind::Research);
     tool(
@@ -2683,7 +2683,7 @@ fn read_file_strips_the_marker_and_flags_truncation() {
         }
         other => panic!("expected FileContent, got {other:?}"),
     }
-    assert!(log_text(&h).contains("4194304"), "{}", log_text(&h));
+    assert!(log_text(&h).contains("4194305"), "{}", log_text(&h));
     h.quit(true);
 }
 
@@ -2728,7 +2728,8 @@ fn read_file_error_text_is_not_content() {
         },
     );
     match h.wait_tool(&id, any_update) {
-        ToolUpdate::Failed(e) => {
+        ToolUpdate::FileReadFailed { path, error: e } => {
+            assert_eq!(path, "/sdcard/x");
             assert!(
                 e.next_step.contains("The device couldn't read that file"),
                 "{e:?}"
@@ -2748,7 +2749,7 @@ fn read_file_refuses_a_path_that_could_be_an_option() {
     tool(&h, &id, ToolCommand::ReadFile { path: "-x".into() });
     assert!(matches!(
         h.wait_tool(&id, any_update),
-        ToolUpdate::Failed(_)
+        ToolUpdate::FileReadFailed { path, .. } if path == "-x"
     ));
     assert!(!log_text(&h).contains("exec-out"));
     h.quit(true);
@@ -2975,5 +2976,30 @@ fn recent_files_come_with_full_paths_and_the_age_is_one_argument() {
         ));
     }
     assert_eq!(argv(&h.adb_log).len(), before);
+    h.quit(true);
+}
+
+#[test]
+fn a_file_of_exactly_the_cap_is_not_flagged_truncated() {
+    let mut h = Harness::new();
+    let exact = "y".repeat(4 * 1024 * 1024);
+    h.with_adb(&[head_script_rule(&exact).then(PRINT_MARKER)]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ReadFile {
+            path: "/sdcard/exact".into(),
+        },
+    );
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::FileContent {
+            bytes, truncated, ..
+        } => {
+            assert_eq!(bytes.len(), 4 * 1024 * 1024);
+            assert!(!truncated);
+        }
+        other => panic!("expected FileContent, got {other:?}"),
+    }
     h.quit(true);
 }

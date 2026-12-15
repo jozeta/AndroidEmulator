@@ -5,8 +5,9 @@
 
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    Command, HexRow, MAX_PREF_ROWS, PrefEntry, ToolCommand, ViewKind, detect, hex_rows,
-    parse_shared_prefs, plain_lines, plain_text, pretty_json, pretty_xml,
+    Command, HexRow, MAX_PREF_ROWS, PrefEntry, ToolCommand, ViewKind, detect, first_lines,
+    hex_rows, parse_shared_prefs, parse_shared_prefs_partial, plain_lines, plain_text, pretty_json,
+    pretty_xml, sanitize_line,
 };
 use egui::{Button, Key, Label, RichText, ScrollArea, TextWrapMode, Ui};
 
@@ -54,6 +55,8 @@ struct Content {
     raw: Vec<String>,
     pretty: Option<Vec<String>>,
     prefs: Option<Vec<PrefEntry>>,
+    /// The preferences file was cut: the table has the entries before the cut.
+    prefs_cut: bool,
     /// Lines were left out ([`MAX_LINES`]).
     lines_cut: bool,
 }
@@ -63,7 +66,13 @@ impl Content {
         let kind = detect(path, &bytes);
         let binary = matches!(kind, ViewKind::Hex | ViewKind::Sqlite | ViewKind::BinaryXml);
         let text = (!binary).then(|| String::from_utf8_lossy(&bytes).into_owned());
-        let lines_of = |s: &str| plain_lines(&plain_text(s.as_bytes()), MAX_LINES + 1);
+        // Only the lines that are kept are made plain.
+        let lines_of = |s: &str| {
+            plain_lines(
+                &plain_text(first_lines(s, MAX_LINES + 1).as_bytes()),
+                MAX_LINES + 1,
+            )
+        };
         let mut raw = text.as_deref().map(lines_of).unwrap_or_default();
         let pretty_lines = text
             .as_deref()
@@ -73,9 +82,13 @@ impl Content {
                 _ => None,
             })
             .map(|p| lines_of(&p));
-        let prefs = match (&text, kind) {
-            (Some(t), ViewKind::Prefs) => parse_shared_prefs(t).ok(),
-            _ => None,
+        let (prefs, prefs_cut) = match (&text, kind) {
+            (Some(t), ViewKind::Prefs) if truncated => match parse_shared_prefs_partial(t) {
+                Ok((rows, cut)) => (Some(rows), cut),
+                Err(_) => (None, false),
+            },
+            (Some(t), ViewKind::Prefs) => (parse_shared_prefs(t).ok(), false),
+            _ => (None, false),
         };
         let mut lines_cut = raw.len() > MAX_LINES;
         raw.truncate(MAX_LINES);
@@ -104,6 +117,7 @@ impl Content {
             raw,
             pretty,
             prefs,
+            prefs_cut,
             lines_cut,
         }
     }
@@ -146,7 +160,10 @@ fn hex_line(row: &HexRow) -> String {
 
 #[derive(Debug)]
 enum State {
+    /// Waiting for the device.
     Loading,
+    /// The bytes are being made into views on another thread.
+    Building(std::sync::mpsc::Receiver<Content>),
     Failed,
     Ready(Box<Content>),
 }
@@ -179,15 +196,37 @@ impl Viewer {
     /// ignored).
     pub fn content(&mut self, path: &str, bytes: Vec<u8>, truncated: bool) {
         if path == self.path && matches!(self.state, State::Loading) {
-            self.state = State::Ready(Box::new(Content::build(path, bytes, truncated)));
+            // Up to 4 MiB of text is cleaned and indented: not on the thread
+            // that draws.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let path = path.to_owned();
+            std::thread::spawn(move || {
+                let _ = tx.send(Content::build(&path, bytes, truncated));
+            });
+            self.state = State::Building(rx);
         }
     }
 
-    /// Reading the file failed (the notice says why).
-    pub fn failed(&mut self) {
-        if matches!(self.state, State::Loading) {
+    /// Reading `path` failed (the notice says why); a failure of another
+    /// file, or one that comes after the file arrived, changes nothing.
+    pub fn failed(&mut self, path: &str) {
+        if path == self.path && matches!(self.state, State::Loading) {
             self.state = State::Failed;
         }
+    }
+
+    /// Takes the views once they are built. Returns whether it is still
+    /// waiting for them.
+    fn poll(&mut self) -> bool {
+        let State::Building(rx) = &self.state else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(c) => self.state = State::Ready(Box::new(c)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.state = State::Failed,
+        }
+        false
     }
 
     pub fn kind(&self) -> Option<ViewKind> {
@@ -207,14 +246,21 @@ impl Viewer {
     /// Draws the viewer; returns whether the user went back to the list.
     pub fn ui(&mut self, ui: &mut Ui) -> bool {
         let mut back = ui.input(|i| i.key_pressed(Key::Escape));
+        if self.poll() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Back").clicked() {
                 back = true;
             }
-            ui.add(Label::new(RichText::new(truncate(&self.path, 80)).strong()).truncate());
+            ui.add(
+                Label::new(RichText::new(sanitize_line(&truncate(&self.path, 80), false)).strong())
+                    .truncate(),
+            );
         });
         match &mut self.state {
-            State::Loading => {
+            State::Loading | State::Building(_) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     muted(ui, "Reading the file…");
@@ -246,6 +292,9 @@ impl Viewer {
                 if c.truncated {
                     muted(ui, "Showing the first 4 MiB");
                 }
+                if c.prefs_cut && c.mode == Mode::Table {
+                    muted(ui, "The file is cut: showing the entries before the cut");
+                }
                 if c.lines_cut && c.mode != Mode::Hex {
                     muted(ui, format!("Showing the first {MAX_LINES} lines"));
                 }
@@ -273,6 +322,15 @@ impl Viewer {
 
 #[cfg(test)]
 impl Viewer {
+    /// Waits for the views of the bytes that arrived.
+    pub fn settle(&mut self) {
+        let start = std::time::Instant::now();
+        while self.poll() {
+            assert!(start.elapsed().as_secs() < 20, "the views never came");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -376,6 +434,7 @@ mod tests {
     fn text_is_shown_as_text_and_can_switch_to_hex() {
         let (mut v, _) = opened("/sdcard/a.txt");
         v.content("/sdcard/a.txt", b"one\ntwo\x1b[0m\n".to_vec(), false);
+        v.settle();
         assert_eq!(v.kind(), Some(ViewKind::Text));
         assert_eq!(v.mode(), Some(Mode::Raw));
         assert_eq!(v.modes(), [Mode::Raw, Mode::Hex]);
@@ -393,11 +452,13 @@ mod tests {
     fn json_opens_indented_and_falls_back_to_the_source() {
         let (mut v, _) = opened("/x/a.json");
         v.content("/x/a.json", br#"{"a":[1,2]}"#.to_vec(), false);
+        v.settle();
         assert_eq!(v.modes(), [Mode::Pretty, Mode::Raw, Mode::Hex]);
         assert_eq!(v.mode(), Some(Mode::Pretty));
         // Cut in the middle: no indented view.
         let (mut v, _) = opened("/x/b.json");
         v.content("/x/b.json", br#"{"a":[1,"#.to_vec(), true);
+        v.settle();
         assert_eq!(v.modes(), [Mode::Raw, Mode::Hex]);
         assert_eq!(v.mode(), Some(Mode::Raw));
     }
@@ -407,6 +468,7 @@ mod tests {
         let src = br#"<?xml version='1.0'?><map><int name="a" value="1"/></map>"#;
         let (mut v, _) = opened("/data/data/p/shared_prefs/p.xml");
         v.content("/data/data/p/shared_prefs/p.xml", src.to_vec(), false);
+        v.settle();
         assert_eq!(v.kind(), Some(ViewKind::Prefs));
         assert_eq!(v.mode(), Some(Mode::Table));
         let State::Ready(c) = &v.state else {
@@ -419,6 +481,7 @@ mod tests {
     fn binary_files_open_as_hex_and_sqlite_can_open_as_a_database() {
         let (mut v, _) = opened("/x/a.db");
         v.content("/x/a.db", b"SQLite format 3\0abc".to_vec(), false);
+        v.settle();
         assert_eq!(v.kind(), Some(ViewKind::Sqlite));
         assert_eq!(v.modes(), [Mode::Hex]);
         v.open_as_database();
@@ -426,6 +489,7 @@ mod tests {
         // Other files never ask for the database browser.
         let (mut t, _) = opened("/x/a.txt");
         t.content("/x/a.txt", b"hi".to_vec(), false);
+        t.settle();
         t.open_as_database();
         assert!(t.database_request.is_none());
     }
@@ -434,6 +498,7 @@ mod tests {
     fn hex_copy_is_a_dump_of_the_first_bytes() {
         let (mut v, _) = opened("/x/a.bin");
         v.content("/x/a.bin", vec![0u8; COPY_HEX_BYTES * 2], true);
+        v.settle();
         let State::Ready(c) = &v.state else {
             panic!("ready")
         };
@@ -445,6 +510,7 @@ mod tests {
     fn long_text_is_cut_at_the_line_limit() {
         let (mut v, _) = opened("/x/a.txt");
         v.content("/x/a.txt", "a\n".repeat(MAX_LINES + 5).into_bytes(), false);
+        v.settle();
         let State::Ready(c) = &v.state else {
             panic!("ready")
         };
@@ -456,10 +522,12 @@ mod tests {
     fn answers_for_another_file_or_after_a_failure_change_nothing() {
         let (mut v, _) = opened("/x/a.txt");
         v.content("/x/other.txt", b"no".to_vec(), false);
+        v.settle();
         assert!(v.kind().is_none());
-        v.failed();
+        v.failed("/x/a.txt");
         assert!(matches!(v.state, State::Failed));
         v.content("/x/a.txt", b"late".to_vec(), false);
+        v.settle();
         assert!(v.kind().is_none());
     }
 
@@ -483,6 +551,7 @@ mod tests {
         let (mut v, _) = opened("/x/a.txt");
         run(&mut v);
         v.content("/x/a.txt", b"hello\n".to_vec(), true);
+        v.settle();
         run(&mut v);
         for m in [Mode::Hex, Mode::Raw] {
             v.set_mode(m);
@@ -494,9 +563,62 @@ mod tests {
             b"<map><int name='a' value='1'/></map>".to_vec(),
             false,
         );
+        p.settle();
         run(&mut p);
         let (mut f, _) = opened("/x/f");
-        f.failed();
+        f.failed("/x/f");
         run(&mut f);
+    }
+
+    #[test]
+    fn a_failure_of_another_file_or_a_late_one_changes_nothing() {
+        let (mut v, _) = opened("/x/a.txt");
+        v.failed("/x/earlier.txt");
+        assert!(matches!(v.state, State::Loading));
+        v.content("/x/a.txt", b"hi".to_vec(), false);
+        v.settle();
+        v.failed("/x/a.txt");
+        assert_eq!(v.kind(), Some(ViewKind::Text));
+        let (mut w, _) = opened("/x/a.txt");
+        w.failed("/x/a.txt");
+        assert!(matches!(w.state, State::Failed));
+    }
+
+    #[test]
+    fn the_views_are_built_off_the_calling_thread() {
+        let (mut v, _) = opened("/x/a.txt");
+        v.content("/x/a.txt", b"hi".to_vec(), false);
+        assert!(matches!(v.state, State::Building(_)), "not built inline");
+        v.settle();
+        assert!(matches!(v.state, State::Ready(_)));
+    }
+
+    #[test]
+    fn only_the_kept_lines_are_made_plain_and_the_label_is_plain() {
+        let (mut v, _) = opened("/x/a.txt");
+        let text = format!("{}tail\u{202e}\n", "a\n".repeat(MAX_LINES + 10));
+        v.content("/x/a.txt", text.into_bytes(), false);
+        v.settle();
+        let State::Ready(c) = &v.state else {
+            panic!("ready")
+        };
+        assert_eq!(c.raw.len(), MAX_LINES);
+        // Controls in the path never reach the label.
+        let label = sanitize_line(&truncate("/x/a\u{202e}\u{1b}b", 80), false);
+        assert_eq!(label, "/x/a\u{241b}b");
+    }
+
+    #[test]
+    fn a_cut_prefs_file_shows_a_partial_table() {
+        let src = b"<map><int name=\"a\" value=\"1\"/><string name=\"b\">tw";
+        let (mut v, _) = opened("/x/p.xml");
+        v.content("/x/p.xml", src.to_vec(), true);
+        v.settle();
+        let State::Ready(c) = &v.state else {
+            panic!("ready")
+        };
+        assert_eq!(c.mode, Mode::Table);
+        assert!(c.prefs_cut);
+        assert_eq!(c.prefs.as_ref().map(Vec::len), Some(1));
     }
 }

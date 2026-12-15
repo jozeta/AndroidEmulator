@@ -309,10 +309,10 @@ impl FilesView {
         self.viewer = Some(Viewer::open(id, path.to_owned(), out));
     }
 
-    /// A command failed: a file still being read won't arrive.
-    pub fn viewer_failed(&mut self) {
+    /// Reading `path` failed: the viewer waiting for it stops waiting.
+    pub fn viewer_failed(&mut self, path: &str) {
         if let Some(v) = self.viewer.as_mut() {
-            v.failed();
+            v.failed(path);
         }
     }
 

@@ -336,6 +336,12 @@ pub enum ToolUpdate {
         findings: Vec<SecretFinding>,
         truncated: bool,
     },
+    /// `ReadFile` of `path` failed. It carries the path so that the viewer
+    /// only takes a failure of the file it waits for.
+    FileReadFailed {
+        path: String,
+        error: UserError,
+    },
     /// The answer of `ResolveItem`: where `path` really is.
     ItemResolved {
         path: String,
@@ -752,6 +758,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::ListFiles(path) => Some(path.clone()),
         _ => None,
     };
+    let read_path = match &cmd {
+        ToolCommand::ReadFile { path } => Some(path.clone()),
+        _ => None,
+    };
     let adb = ticket.adb();
     let is_adb = adb.is_some();
     let action_key = cmd.action_key();
@@ -828,6 +838,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
                 Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
                 Err(e) if opens_shell => vec![ToolUpdate::ShellFailed(e)],
+                Err(error) if read_path.is_some() => vec![ToolUpdate::FileReadFailed {
+                    path: read_path.unwrap_or_default(),
+                    error,
+                }],
                 Err(e) => vec![match listed_path {
                     Some(path) => ToolUpdate::FilesFailed { path, error: e },
                     None => ToolUpdate::Failed(e),

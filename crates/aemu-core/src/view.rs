@@ -375,15 +375,21 @@ impl PrefReader {
             .ok_or_else(|| ViewError("Not a preferences file: unbalanced".into()))?;
         if self.depth == 2 && self.in_item {
             self.in_item = false;
-            self.items.push(std::mem::take(&mut self.buf));
+            self.items
+                .push(sanitize_line(&std::mem::take(&mut self.buf), false));
         } else if self.depth == 1
             && let Some(mut entry) = self.current.take()
         {
+            // Names and values come from the device: no line breaks, tabs,
+            // escapes or direction marks can get through to a row or a copy.
             if entry.kind == "set" {
                 entry.value = clip(self.items.join(", "));
             } else if entry.value.is_empty() {
-                entry.value = clip(std::mem::take(&mut self.buf));
+                entry.value = clip(sanitize_line(&std::mem::take(&mut self.buf), false));
+            } else {
+                entry.value = clip(sanitize_line(&entry.value, false));
             }
+            entry.name = sanitize_line(&entry.name, false);
             self.rows.push(entry);
         }
         Ok(())
@@ -394,16 +400,33 @@ impl PrefReader {
 /// value cut at [`MAX_PREF_VALUE`] characters. A set shows its items joined
 /// by `, `.
 pub fn parse_shared_prefs(text: &str) -> Result<Vec<PrefEntry>, ViewError> {
+    parse_prefs(text, false).map(|(rows, _)| rows)
+}
+
+/// Like [`parse_shared_prefs`] for a file that may be cut short (the viewer
+/// reads only the start of a big file): the complete entries before the cut,
+/// and whether the file was cut.
+pub fn parse_shared_prefs_partial(text: &str) -> Result<(Vec<PrefEntry>, bool), ViewError> {
+    parse_prefs(text, true)
+}
+
+fn parse_prefs(text: &str, partial: bool) -> Result<(Vec<PrefEntry>, bool), ViewError> {
     use quick_xml::events::Event;
     if text.len() > MAX_PRETTY_INPUT {
         return Err(ViewError("Not a preferences file: too large".into()));
     }
     let mut reader = quick_xml::Reader::from_str(text);
     let mut p = PrefReader::default();
+    let mut cut = false;
     loop {
-        let event = reader
-            .read_event()
-            .map_err(|e| ViewError(format!("Couldn't read the XML: {e}")))?;
+        let event = match reader.read_event() {
+            Ok(e) => e,
+            Err(_) if partial && p.saw_root => {
+                cut = true;
+                break;
+            }
+            Err(e) => return Err(ViewError(format!("Couldn't read the XML: {e}"))),
+        };
         match event {
             Event::Start(e) => p.open(&e)?,
             Event::Empty(e) => {
@@ -418,12 +441,31 @@ pub fn parse_shared_prefs(text: &str) -> Result<Vec<PrefEntry>, ViewError> {
             _ => {}
         }
     }
-    if !p.saw_root || p.depth != 0 {
+    if !p.saw_root {
         return Err(ViewError(
             "Not a preferences file: the file ends early".into(),
         ));
     }
-    Ok(p.rows)
+    if p.depth != 0 {
+        if !partial {
+            return Err(ViewError(
+                "Not a preferences file: the file ends early".into(),
+            ));
+        }
+        cut = true;
+    }
+    Ok((p.rows, cut))
+}
+
+/// The start of `text`, up to its `n`th line (without that line's end).
+pub fn first_lines(text: &str, n: usize) -> &str {
+    if n == 0 {
+        return "";
+    }
+    match text.match_indices('\n').nth(n - 1) {
+        Some((i, _)) => &text[..i],
+        None => text,
+    }
 }
 
 /// Up to `rows` rows of a hex dump starting at byte `offset` (rounded down to
@@ -709,5 +751,44 @@ mod tests {
         assert_eq!(lines.last().map(String::as_str), Some(""));
         assert_eq!(plain_lines("a\nb\nc", 2).len(), 2);
         assert!(plain_text(&[0xff; 100]).chars().all(|c| c == '\u{fffd}'));
+    }
+
+    #[test]
+    fn prefs_text_is_sanitized_so_it_cannot_forge_rows_or_columns() {
+        let src = "<map><string name=\"a&#10;b&#9;c&#x202E;d&#27;e\">v&#10;x&#9;y&#x202E;z&#27;</string>\
+<set name=\"s\"><string>i&#10;j&#x202E;</string></set></map>";
+        let rows = parse_shared_prefs(src).expect("prefs");
+        let all = format!(
+            "{}|{}|{}|{}",
+            rows[0].name, rows[0].value, rows[1].name, rows[1].value
+        );
+        for bad in ['\n', '\t', '\u{202e}', '\u{1b}'] {
+            assert!(!all.contains(bad), "{bad:?} in {all:?}");
+        }
+        assert_eq!(rows[0].name, "a\u{240a}b\u{2409}cd\u{241b}e");
+        assert_eq!(rows[0].value, "v\u{240a}x\u{2409}yz\u{241b}");
+        assert_eq!(rows[1].value, "i\u{240a}j");
+    }
+
+    #[test]
+    fn a_cut_prefs_file_gives_the_complete_rows_and_says_it_is_cut() {
+        let src = "<map><int name=\"a\" value=\"1\"/><string name=\"b\">two</string><string name=\"c\">thr";
+        assert!(parse_shared_prefs(src).is_err());
+        let (rows, cut) = parse_shared_prefs_partial(src).expect("partial");
+        assert!(cut);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        let (rows, cut) =
+            parse_shared_prefs_partial("<map><int name=\"a\" value=\"1\"/></map>").expect("whole");
+        assert!(!cut);
+        assert_eq!(rows.len(), 1);
+        assert!(parse_shared_prefs_partial("<other/>").is_err());
+    }
+
+    #[test]
+    fn first_lines_stops_at_the_nth_line() {
+        assert_eq!(first_lines("a\nb\nc\nd", 2), "a\nb");
+        assert_eq!(first_lines("a\nb", 5), "a\nb");
+        assert_eq!(first_lines("", 3), "");
     }
 }

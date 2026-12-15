@@ -574,7 +574,8 @@ pub(crate) async fn read_file(
 ) -> Result<Vec<ToolUpdate>, UserError> {
     validate_remote_path(path).map_err(|_| bad_path())?;
     let t = target(core, id).await?;
-    let cap = VIEW_CAP.to_string();
+    // One byte more than shown: a file of exactly the cap isn't "cut".
+    let cap = (VIEW_CAP + 1).to_string();
     let marker = fresh_marker();
     let argv =
         DataAccess::for_path(&t, path).wrap(&["sh", "-c", FILE_HEAD_SCRIPT, path, &cap, &marker]);
@@ -582,7 +583,7 @@ pub(crate) async fn read_file(
     let name = name_for_text(path);
     let out = t
         .adb
-        .exec_out_bytes(&t.serial, &args, VIEW_CAP + marker.len(), VIEW_TIMEOUT)
+        .exec_out_bytes(&t.serial, &args, VIEW_CAP + 1 + marker.len(), VIEW_TIMEOUT)
         .await
         .map_err(|e| {
             uerr(
@@ -591,7 +592,7 @@ pub(crate) async fn read_file(
                 e.to_string(),
             )
         })?;
-    let Some(bytes) = read_marked(out.bytes.clone(), &marker) else {
+    let Some(mut bytes) = read_marked(out.bytes.clone(), &marker) else {
         // What came is the device's error message, not the file.
         let head = &out.bytes[..out.bytes.len().min(400)];
         let line = String::from_utf8_lossy(head)
@@ -605,9 +606,11 @@ pub(crate) async fn read_file(
             line,
         ));
     };
+    let truncated = bytes.len() > VIEW_CAP;
+    bytes.truncate(VIEW_CAP);
     Ok(vec![ToolUpdate::FileContent {
         path: path.to_owned(),
-        truncated: bytes.len() >= VIEW_CAP,
+        truncated,
         bytes,
     }])
 }
