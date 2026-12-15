@@ -45,10 +45,10 @@ pub use settings::{
 pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, Credit, DB_COPY_CAP, DirListing,
     FileEntry, FileKind, FileOpRequest, LIKELY_RULE, LogLevel, LogLine, MAX_FINDINGS, MAX_ITEMS,
-    MAX_RECENT_MINUTES, MAX_SAVED_LOG_BYTES, MAX_SAVED_TEXT_BYTES, NO_ROOT, OpenPort, PackageInfo,
-    PermKind, Permission, ProcessDetail, ProcessInfo, RecentEntry, RecentListing, SCRIPT_CAP,
-    SEARCH_KEY, SecretFinding, ToolCommand, ToolUpdate, format_threadtime, log_too_big,
-    parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
+    MAX_RECENT_MINUTES, MAX_SAVED_LOG_BYTES, MAX_SAVED_TEXT_BYTES, MAX_SHELLS, NO_ROOT, OpenPort,
+    PackageInfo, PermKind, Permission, ProcessDetail, ProcessInfo, RecentEntry, RecentListing,
+    SCRIPT_CAP, SEARCH_KEY, SecretFinding, ShellId, ToolCommand, ToolUpdate, format_threadtime,
+    log_too_big, parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
     valid_package_name, valid_permission,
 };
 pub use view::*;

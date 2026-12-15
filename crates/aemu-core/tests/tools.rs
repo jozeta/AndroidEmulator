@@ -311,6 +311,7 @@ fn loading_a_snapshot_asks_for_root_again_and_ends_the_shell() {
         &a.h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -353,6 +354,7 @@ fn a_shell_or_logcat_that_got_root_before_a_snapshot_load_is_not_opened() {
         &a.h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -375,11 +377,13 @@ fn a_shell_or_logcat_that_got_root_before_a_snapshot_load_is_not_opened() {
         let u = a.h.wait_tool(&id, |u| {
             matches!(
                 u,
-                ToolUpdate::ShellFailed(_) | ToolUpdate::LogcatFailed(_) | ToolUpdate::Logcat(_)
+                ToolUpdate::ShellFailed { .. }
+                    | ToolUpdate::LogcatFailed(_)
+                    | ToolUpdate::Logcat(_)
             )
         });
         let e = match &u {
-            ToolUpdate::ShellFailed(e) => {
+            ToolUpdate::ShellFailed { error: e, .. } => {
                 shell = true;
                 e
             }
@@ -1520,6 +1524,7 @@ fn stopping_the_device_ends_its_streams() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -1574,6 +1579,7 @@ fn quitting_the_app_ends_streams_of_devices_left_running() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -1607,14 +1613,22 @@ fn shell_session_takes_bytes_and_streams_output() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
         },
     );
-    tool(&h, &id, ToolCommand::ShellInput(b"id\n".to_vec()));
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S0,
+            bytes: b"id\n".to_vec(),
+        },
+    );
     read_until(&mut h, &id, "out:id");
-    tool(&h, &id, ToolCommand::CloseShell);
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     h.quit(true);
 }
 
@@ -1629,6 +1643,7 @@ fn the_session_starts_at_the_asked_size_and_follows_resizes() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 30,
             cols: 100,
             request: 1,
@@ -1639,12 +1654,13 @@ fn the_session_starts_at_the_asked_size_and_follows_resizes() {
         &h,
         &id,
         ToolCommand::ShellResize {
+            session: S0,
             rows: 41,
             cols: 133,
         },
     );
     read_until(&mut h, &id, "size=41 133");
-    tool(&h, &id, ToolCommand::CloseShell);
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     h.quit(true);
 }
 
@@ -1657,14 +1673,22 @@ fn too_much_input_at_once_is_refused() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
         },
     );
-    tool(&h, &id, ToolCommand::ShellInput(vec![b'x'; 64 * 1024 + 1]));
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S0,
+            bytes: vec![b'x'; 64 * 1024 + 1],
+        },
+    );
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::Failed(_)));
-    tool(&h, &id, ToolCommand::CloseShell);
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     h.quit(true);
 }
 
@@ -1698,6 +1722,7 @@ fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -1715,7 +1740,14 @@ fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
     );
     // The UI has caught up (the events are gone): the next output carries
     // the marker for what was dropped.
-    tool(&h, &id, ToolCommand::ShellInput(b"x\n".to_vec()));
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S0,
+            bytes: b"x\n".to_vec(),
+        },
+    );
     let mut rest = String::new();
     let mut seen_q = first.iter().filter(|b| **b == b'q').count();
     while !rest.contains("got:x") {
@@ -1738,7 +1770,7 @@ fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
         TOTAL,
         "every byte is either shown or counted"
     );
-    tool(&h, &id, ToolCommand::CloseShell);
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     h.quit(true);
 }
 
@@ -1792,17 +1824,25 @@ fn a_play_store_device_gets_a_shell_without_root() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
         },
     );
-    tool(&h, &id, ToolCommand::ShellInput(b"id\n".to_vec()));
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S0,
+            bytes: b"id\n".to_vec(),
+        },
+    );
     assert!(!shell_opened_as(&mut h, &id), "the shell user is not root");
     read_until(&mut h, &id, "out:id");
     // Root was never asked for.
     assert_eq!(root_count(&h), 0, "{:?}", argv(&h.adb_log));
-    tool(&h, &id, ToolCommand::CloseShell);
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     h.quit(true);
 }
 
@@ -1815,13 +1855,14 @@ fn a_research_shell_says_whether_it_really_runs_as_root() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
         },
     );
     assert!(shell_opened_as(&mut h, &id));
-    tool(&h, &id, ToolCommand::CloseShell);
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     h.quit(true);
 }
 
@@ -1847,13 +1888,14 @@ fn a_research_shell_that_is_not_root_says_so() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
         },
     );
     assert!(!shell_opened_as(&mut h, &id));
-    tool(&h, &id, ToolCommand::CloseShell);
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     h.quit(true);
 }
 
@@ -1863,24 +1905,46 @@ fn shell_input_is_capped_per_write_and_needs_an_open_shell() {
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "")
         .then(r#"stty raw -echo; echo ready; echo "out:$(head -c 65536 | wc -c | tr -d ' ')""#)]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::ShellInput(b"id".to_vec()));
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S0,
+            bytes: b"id".to_vec(),
+        },
+    );
     let u = h.wait_tool(&id, any_update);
     assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
     tool(
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
         },
     );
-    tool(&h, &id, ToolCommand::ShellInput(vec![b'a'; 64 * 1024 + 1]));
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S0,
+            bytes: vec![b'a'; 64 * 1024 + 1],
+        },
+    );
     let u = h.wait_tool(&id, |u| matches!(u, ToolUpdate::Failed(_)));
     assert!(failed_text(&u).contains("too much"), "{u:?}");
     read_until(&mut h, &id, "ready");
     // A write at the limit is sent, and it is what the fake counts.
-    tool(&h, &id, ToolCommand::ShellInput(vec![b'a'; 64 * 1024]));
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S0,
+            bytes: vec![b'a'; 64 * 1024],
+        },
+    );
     read_until(&mut h, &id, "out:65536");
     h.quit(true);
 }
@@ -1946,7 +2010,10 @@ fn a_stop_right_after_start_logcat_leaves_no_process() {
 
 #[test]
 fn a_close_right_after_open_shell_leaves_no_process() {
-    for stop in [ToolCommand::CloseShell, ToolCommand::CloseAll] {
+    for stop in [
+        ToolCommand::CloseShell { session: S0 },
+        ToolCommand::CloseAll,
+    ] {
         let mut h = Harness::new();
         let pid_file = h.tmp.path().join("shell.pid");
         h.with_adb(&[shell_rule(&pid_file)]);
@@ -1955,6 +2022,7 @@ fn a_close_right_after_open_shell_leaves_no_process() {
             &h,
             &id,
             ToolCommand::OpenShell {
+                session: S0,
                 rows: 24,
                 cols: 80,
                 request: 1,
@@ -1962,7 +2030,14 @@ fn a_close_right_after_open_shell_leaves_no_process() {
         );
         tool(&h, &id, stop);
         assert_no_stream_left(&pid_file);
-        tool(&h, &id, ToolCommand::ShellInput(b"id\n".to_vec()));
+        tool(
+            &h,
+            &id,
+            ToolCommand::ShellInput {
+                session: S0,
+                bytes: b"id\n".to_vec(),
+            },
+        );
         let u = h.wait_tool(&id, any_update);
         assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
         h.quit(true);
@@ -1985,6 +2060,7 @@ fn stop_logcat_and_close_shell_end_their_processes() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -1995,7 +2071,7 @@ fn stop_logcat_and_close_shell_end_their_processes() {
     tool(&h, &id, ToolCommand::StopLogcat);
     wait_until_dead(&[logcat]);
     assert!(pid_alive(shell));
-    tool(&h, &id, ToolCommand::CloseShell);
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     wait_until_dead(&[shell]);
     h.quit(true);
 }
@@ -2009,13 +2085,21 @@ fn shell_input_typed_right_after_open_arrives_in_order() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
         },
     );
     for l in ["a\n", "b\n", "c\n"] {
-        tool(&h, &id, ToolCommand::ShellInput(l.as_bytes().to_vec()));
+        tool(
+            &h,
+            &id,
+            ToolCommand::ShellInput {
+                session: S0,
+                bytes: l.as_bytes().to_vec(),
+            },
+        );
     }
     let got = read_until(&mut h, &id, "out:c");
     let at = |m: &str| got.find(m).unwrap_or(usize::MAX);
@@ -2037,6 +2121,7 @@ fn shell_output_names_the_session_it_came_from() {
             &h,
             &id,
             ToolCommand::OpenShell {
+                session: S0,
                 rows: 24,
                 cols: 80,
                 request,
@@ -2051,7 +2136,14 @@ fn shell_output_names_the_session_it_came_from() {
             }
             _ => unreachable!(),
         };
-        tool(&h, &id, ToolCommand::ShellInput(b"x\n".to_vec()));
+        tool(
+            &h,
+            &id,
+            ToolCommand::ShellInput {
+                session: S0,
+                bytes: b"x\n".to_vec(),
+            },
+        );
         match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellData { .. })) {
             ToolUpdate::ShellData { epoch, .. } => {
                 assert_eq!(epoch, opened, "output carries its session's epoch");
@@ -2059,7 +2151,7 @@ fn shell_output_names_the_session_it_came_from() {
             _ => unreachable!(),
         }
         epochs.push(opened);
-        tool(&h, &id, ToolCommand::CloseShell);
+        tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     }
     assert!(epochs[1] > epochs[0], "{epochs:?}");
     assert!(epochs[0] > 0);
@@ -2077,6 +2169,7 @@ fn a_shell_that_stops_reading_input_is_reported_and_the_session_stays() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -2085,7 +2178,14 @@ fn a_shell_that_stops_reading_input_is_reported_and_the_session_stays() {
     read_until(&mut h, &id, "ready");
     // Nobody reads: the terminal's input buffer fills and a write stalls.
     for _ in 0..60 {
-        tool(&h, &id, ToolCommand::ShellInput(vec![b'x'; 64 * 1024]));
+        tool(
+            &h,
+            &id,
+            ToolCommand::ShellInput {
+                session: S0,
+                bytes: vec![b'x'; 64 * 1024],
+            },
+        );
     }
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellStalled { .. }));
     assert!(
@@ -2098,7 +2198,7 @@ fn a_shell_that_stops_reading_input_is_reported_and_the_session_stays() {
         )),
         "the session lives on"
     );
-    tool(&h, &id, ToolCommand::CloseShell);
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
     h.quit(true);
 }
 
@@ -2115,6 +2215,7 @@ fn quitting_ends_a_shell_client_that_ignores_the_hangup_before_it_returns() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -2135,6 +2236,7 @@ fn shell_end_is_reported_when_adb_exits() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -2145,12 +2247,226 @@ fn shell_end_is_reported_when_adb_exits() {
         _ => unreachable!(),
     };
     match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellEnded { .. })) {
-        ToolUpdate::ShellEnded { epoch } => assert_eq!(epoch, opened, "the end names its session"),
+        ToolUpdate::ShellEnded { epoch, .. } => {
+            assert_eq!(epoch, opened, "the end names its session")
+        }
         _ => unreachable!(),
     }
-    tool(&h, &id, ToolCommand::ShellInput(b"id\n".to_vec()));
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S0,
+            bytes: b"id\n".to_vec(),
+        },
+    );
     let u = h.wait_tool(&id, any_update);
     assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
+    h.quit(true);
+}
+
+const S0: ShellId = ShellId(0);
+const S1: ShellId = ShellId(1);
+
+fn open_shell(h: &Harness, id: &str, session: ShellId) {
+    tool(
+        h,
+        id,
+        ToolCommand::OpenShell {
+            session,
+            rows: 24,
+            cols: 80,
+            request: u64::from(session.0) + 1,
+        },
+    );
+}
+
+/// A shell rule whose every adb child writes its pid to `<dir>/<pid>.pid`.
+fn shells_rule(dir: &Path) -> AdbRule {
+    AdbRule::ok("*\"shell -t -t\"*", "").then(&format!(
+        "echo $$ > '{}'/$$.pid; exec sleep 600",
+        dir.display()
+    ))
+}
+
+/// Waits until `n` shell children have written their pids to `dir`; returns
+/// the ones not in `known`.
+fn new_shell_pids(dir: &Path, n: usize, known: &[i32]) -> Vec<i32> {
+    for _ in 0..200 {
+        let pids: Vec<i32> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .filter(|t| t.ends_with('\n'))
+            .filter_map(|t| t.trim().parse().ok())
+            .collect();
+        if pids.len() >= n {
+            return pids.into_iter().filter(|p| !known.contains(p)).collect();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{n} shells never started");
+}
+
+#[test]
+fn shell_ids_stop_at_the_session_limit() {
+    assert_eq!(MAX_SHELLS, 4);
+    assert_eq!(ShellId::new(0), Some(ShellId(0)));
+    assert_eq!(ShellId::new(3), Some(ShellId(3)));
+    assert_eq!(ShellId::new(4), None);
+}
+
+#[test]
+fn fifth_session_is_refused() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then(ECHO_LOOP)]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            session: ShellId(4),
+            rows: 24,
+            cols: 80,
+            request: 9,
+        },
+    );
+    match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellFailed { .. })) {
+        ToolUpdate::ShellFailed {
+            session,
+            request,
+            error,
+        } => {
+            assert_eq!((session, request), (ShellId(4), 9));
+            assert_eq!(error.title, "Close a session first");
+        }
+        _ => unreachable!(),
+    }
+    assert!(!log_text(&h).contains("shell -t -t"), "no adb child for it");
+    h.quit(true);
+}
+
+#[test]
+fn sessions_are_independent() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then(ECHO_LOOP)]);
+    let id = h.running(DeviceKind::Research);
+    open_shell(&h, &id, S0);
+    open_shell(&h, &id, S1);
+    let mut epochs = std::collections::HashMap::new();
+    while epochs.len() < 2 {
+        if let ToolUpdate::ShellOpened {
+            session,
+            epoch,
+            request,
+            ..
+        } = h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellOpened { .. }))
+        {
+            assert_eq!(request, u64::from(session.0) + 1, "its own open's answer");
+            epochs.insert(session, epoch);
+        }
+    }
+    assert_ne!(epochs[&S0], epochs[&S1], "epochs are per session");
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S1,
+            bytes: b"one\n".to_vec(),
+        },
+    );
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S0,
+            bytes: b"zero\n".to_vec(),
+        },
+    );
+    let mut got: std::collections::HashMap<ShellId, String> = Default::default();
+    while !(got.get(&S0).is_some_and(|t| t.contains("out:zero"))
+        && got.get(&S1).is_some_and(|t| t.contains("out:one")))
+    {
+        if let ToolUpdate::ShellData {
+            session,
+            epoch,
+            bytes,
+        } = h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellData { .. }))
+        {
+            assert_eq!(epoch, epochs[&session], "data names its session's epoch");
+            got.entry(session)
+                .or_default()
+                .push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    assert!(!got[&S0].contains("out:one"), "{:?}", got[&S0]);
+    assert!(!got[&S1].contains("out:zero"), "{:?}", got[&S1]);
+    // A resize of one session is not an error for the other.
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellResize {
+            session: S1,
+            rows: 30,
+            cols: 90,
+        },
+    );
+    h.quit(true);
+}
+
+#[test]
+fn closing_a_session_stops_only_its_adb_child() {
+    let mut h = Harness::new();
+    let dir = h.tmp.path().join("shells");
+    std::fs::create_dir_all(&dir).unwrap();
+    h.with_adb(&[shells_rule(&dir)]);
+    let id = h.running(DeviceKind::Research);
+    open_shell(&h, &id, S0);
+    let zero = new_shell_pids(&dir, 1, &[]);
+    open_shell(&h, &id, S1);
+    let one = new_shell_pids(&dir, 2, &zero);
+    assert_eq!((zero.len(), one.len()), (1, 1));
+    tool(&h, &id, ToolCommand::CloseShell { session: S1 });
+    wait_until_dead(&one);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(pid_alive(zero[0]), "session 0's child lives on");
+    // Session 1 takes no input now.
+    tool(
+        &h,
+        &id,
+        ToolCommand::ShellInput {
+            session: S1,
+            bytes: b"x\n".to_vec(),
+        },
+    );
+    let u = h.wait_tool(&id, |u| matches!(u, ToolUpdate::Failed(_)));
+    assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
+    assert!(!h.seen.iter().any(|e| matches!(
+        e,
+        Event::Tool {
+            update: ToolUpdate::ShellEnded { session: S0, .. },
+            ..
+        }
+    )));
+    tool(&h, &id, ToolCommand::CloseShell { session: S0 });
+    wait_until_dead(&zero);
+    h.quit(true);
+}
+
+#[test]
+fn device_stop_ends_all_sessions() {
+    let mut h = Harness::new();
+    let dir = h.tmp.path().join("shells");
+    std::fs::create_dir_all(&dir).unwrap();
+    h.with_adb(&[shells_rule(&dir)]);
+    let id = h.running(DeviceKind::Research);
+    for n in 0..4 {
+        open_shell(&h, &id, ShellId(n));
+    }
+    let pids = new_shell_pids(&dir, 4, &[]);
+    assert_eq!(pids.len(), 4);
+    h.send(Command::StopDevice(id.clone()));
+    wait_until_dead(&pids);
     h.quit(true);
 }
 
@@ -2406,6 +2722,7 @@ fn root_in_the_adb_tab_ends_the_shell_because_adbd_restarted() {
         &h,
         &id,
         ToolCommand::OpenShell {
+            session: S0,
             rows: 24,
             cols: 80,
             request: 1,
@@ -3599,5 +3916,47 @@ fn turning_remembering_off_deletes_the_saved_history() {
         |e| matches!(e, Event::Settings { settings, .. } if !settings.remember_history),
     );
     assert!(!file.exists(), "opting out deletes the file");
+    h.quit(true);
+}
+
+#[test]
+fn remembered_shell_history_has_its_own_file_and_opting_out_deletes_it() {
+    let mut h = Harness::new();
+    let id = h.create("Phone");
+    h.start(h.options("sleep 600 &\nwait"));
+    let on = Settings {
+        adb_port: h.adb_port,
+        remember_history: true,
+        ..Settings::default()
+    };
+    h.send(Command::UpdateSettings(on.clone()));
+    h.wait_for(
+        "settings",
+        |e| matches!(e, Event::Settings { settings, .. } if settings.remember_history),
+    );
+    for line in ["ls /sdcard", "setprop x password=hunter2", "id"] {
+        tool(
+            &h,
+            &id,
+            ToolCommand::ShellHistory(HistoryOp::Add(line.into())),
+        );
+    }
+    tool(&h, &id, ToolCommand::ShellHistory(HistoryOp::Load));
+    match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellHistory(_))) {
+        ToolUpdate::ShellHistory(lines) => assert_eq!(lines, ["ls /sdcard", "id"]),
+        _ => unreachable!(),
+    }
+    let file = h.paths.root.join("history").join("shell.txt");
+    assert!(file.exists());
+    assert!(!h.paths.root.join("history").join("adb.txt").exists());
+    h.send(Command::UpdateSettings(Settings {
+        remember_history: false,
+        ..on
+    }));
+    h.wait_for(
+        "settings",
+        |e| matches!(e, Event::Settings { settings, .. } if !settings.remember_history),
+    );
+    assert!(!file.exists(), "opting out deletes the shell history too");
     h.quit(true);
 }

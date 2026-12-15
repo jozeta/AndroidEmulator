@@ -1,18 +1,30 @@
-//! The Shell tab: a terminal on the device's shell (root on Research devices,
-//! the shell user on Play Store devices).
+//! The Shell tab: terminals on the device's shell (root on Research devices,
+//! the shell user on Play Store devices), up to [`MAX_SHELLS`] sessions in
+//! tabs of their own, each its own adb child, screen and search.
 //!
 //! The device's output is untrusted and goes to [`Terminal`], which decides
 //! what it may do (see its docs); the grid is drawn as text runs per row.
 //! While the terminal has the keyboard, keys go to the shell as the bytes an
-//! xterm would send, and nothing typed is interpreted here (only ⌘C, ⌘V and
-//! ⌘K are the app's).
+//! xterm would send, and nothing typed is interpreted here (only ⌘C, ⌘V, ⌘K
+//! and ⌘F, or Ctrl+Shift+F where Ctrl is the command key, are the app's).
+//!
+//! History: the line typed before Enter is followed from the keys (printable
+//! text, Backspace, Ctrl-U). It is kept only when nothing else was typed on
+//! it (arrows, Tab, Ctrl-R, Escape make it unknown), the screen isn't the
+//! alternate one, and the screen echoed it (a password typed with echo off
+//! is not shown, so it is never kept). The History menu pastes a line; it
+//! never runs one.
 
 use super::keys::{key_bytes, paste_bytes, text_bytes};
 use super::lines::tool;
-use super::terminal::{DEFAULT_BG, FRAME_BYTES, Terminal};
+use super::terminal::{
+    DEFAULT_BG, FRAME_BYTES, MAX_QUERY_CHARS, SearchState, Terminal, search_rows, transcript_text,
+};
 use crate::theme;
 use crate::widgets::muted;
-use aemu_core::{Command, DeviceKind, ToolCommand, UserError};
+use aemu_core::{
+    Command, DeviceKind, History, HistoryOp, MAX_SHELLS, ShellId, ToolCommand, UserError,
+};
 use egui::{Event, EventFilter, Id, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 /// The terminal's font size.
@@ -21,6 +33,11 @@ pub const FONT_SIZE: f32 = 12.5;
 const RESIZE_SETTLE: f64 = 0.12;
 /// The most bytes sent to the shell in one command.
 const SEND_CHUNK: usize = 16 * 1024;
+/// The longest line followed for the history (characters); a longer one is
+/// not kept.
+const MAX_TRACKED_CHARS: usize = 4096;
+/// The most history lines the menu lists (the newest).
+const HISTORY_MENU_LINES: usize = 100;
 
 /// The header of a root shell.
 pub const ROOT_HEADER: &str = "Root shell \u{2014} commands run as root";
@@ -43,15 +60,80 @@ pub const SHELL_STALLED: &str = "The shell isn't reading input.";
 /// Shown under the header.
 pub const SHELL_HINT: &str = "Click the terminal to type. Ctrl-C interrupts a command, and Escape goes to the shell; click the device screen to leave.";
 
+/// Why no session can be added.
+pub const TOO_MANY_SESSIONS: &str = "Close a session first";
+
 /// The id of device `device`'s terminal, which has the keyboard while it is
 /// focused.
 pub fn terminal_id(device: &str) -> Id {
     Id::unique(("shell-terminal", device))
 }
 
+/// The id of device `device`'s search field.
+pub fn search_id(device: &str) -> Id {
+    Id::unique(("shell-search", device))
+}
+
+/// A number for each open, never repeated, so a late answer to an open of a
+/// closed tab never matches a new tab that took its session.
+fn next_request() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The line being typed, followed from the bytes sent (see the module docs).
 #[derive(Debug, Default)]
-pub struct ShellView {
-    pub term: Terminal,
+struct LineTracker {
+    line: String,
+    /// Something was typed on this line that the tracker can't follow.
+    unknown: bool,
+}
+
+impl LineTracker {
+    /// Follows `bytes`; the lines Enter ended (unknown ones as `None`).
+    fn feed(&mut self, bytes: &[u8]) -> Vec<Option<String>> {
+        let mut ended = Vec::new();
+        for c in String::from_utf8_lossy(bytes).chars() {
+            match c {
+                '\r' | '\n' => {
+                    let line = std::mem::take(&mut self.line);
+                    let known = !std::mem::take(&mut self.unknown);
+                    ended.push(known.then_some(line));
+                }
+                // Backspace.
+                '\u{7f}' | '\u{8}' => {
+                    self.line.pop();
+                }
+                // Ctrl-U: the line is erased.
+                '\u{15}' => self.line.clear(),
+                // Ctrl-C: the line is abandoned.
+                '\u{3}' => {
+                    self.line.clear();
+                    self.unknown = false;
+                }
+                c if c.is_control() || c == '\u{fffd}' => self.unknown = true,
+                c => {
+                    if self.line.chars().count() >= MAX_TRACKED_CHARS {
+                        self.unknown = true;
+                    } else {
+                        self.line.push(c);
+                    }
+                }
+            }
+        }
+        ended
+    }
+}
+
+/// One shell session: its terminal, search and state.
+#[derive(Debug)]
+pub struct TerminalTab {
+    pub id: ShellId,
+    pub title: String,
+    pub terminal: Terminal,
+    pub search: SearchState,
+    /// The search bar shows.
+    pub searching: bool,
     /// An `OpenShell` was sent and the session hasn't ended.
     pub open: bool,
     /// The session ended (or couldn't start) while the device runs.
@@ -66,10 +148,6 @@ pub struct ShellView {
     /// Ctrl is also the command key (Windows and Linux): Ctrl+C, Ctrl+X and
     /// Ctrl+V arrive as copy, cut and paste events as well as keys.
     pub ctrl_is_command: bool,
-    /// Where the button rows end (the notice band starts), for tests.
-    pub(crate) buttons_bottom: f32,
-    /// A button was used: the terminal takes the keyboard back on the next pass.
-    refocus: bool,
     /// The session the core opened for this tab (until it says, none).
     epoch: Option<u64>,
     /// The number of the latest open this tab asked for; the core echoes it
@@ -79,11 +157,47 @@ pub struct ShellView {
     started: bool,
     /// A size the shell hasn't been told yet, and since when (window time).
     resize_wanted: Option<(u16, u16, f64)>,
-    /// Wheel movement not yet worth a row.
-    scroll_rest: f32,
+    /// A button was used: the terminal takes the keyboard back on the next pass.
+    refocus: bool,
+    /// ⌘F (Ctrl+Shift+F) was pressed in the terminal.
+    search_asked: bool,
+    /// The line being typed, and the complete ones not yet taken.
+    line: LineTracker,
+    typed: Vec<String>,
 }
 
-impl ShellView {
+impl Default for TerminalTab {
+    fn default() -> Self {
+        TerminalTab::new(ShellId(0))
+    }
+}
+
+impl TerminalTab {
+    /// A tab for session `id`, named by its number from 1.
+    pub fn new(id: ShellId) -> Self {
+        TerminalTab {
+            id,
+            title: (u16::from(id.0) + 1).to_string(),
+            terminal: Terminal::default(),
+            search: SearchState::default(),
+            searching: false,
+            open: false,
+            ended: false,
+            failure: None,
+            plain_user: false,
+            confirmed: false,
+            ctrl_is_command: false,
+            epoch: None,
+            request: 0,
+            started: false,
+            resize_wanted: None,
+            refocus: false,
+            search_asked: false,
+            line: LineTracker::default(),
+            typed: Vec::new(),
+        }
+    }
+
     /// Until the core says what the session is, it is what the device kind
     /// promises: root on a Research device, the shell user on a Play Store one.
     pub fn expect(&mut self, device: DeviceKind) {
@@ -152,32 +266,37 @@ impl ShellView {
         self.confirmed = false;
         self.epoch = None;
         self.resize_wanted = None;
+        self.line = LineTracker::default();
     }
 
-    /// The panel closed: the session closes (the screen is dropped when a
-    /// new one opens, see [`start`](Self::start)).
+    /// The panel or the tab closed: the session closes (the screen is
+    /// dropped when a new one opens, see [`start`](Self::start)).
     pub fn panel_closed(&mut self, id: &str, out: &mut Vec<Command>) {
         if self.open {
-            out.push(tool(id, ToolCommand::CloseShell));
+            out.push(tool(id, ToolCommand::CloseShell { session: self.id }));
         }
         self.device_stopped();
     }
 
     /// Opens a session with a fresh screen at the terminal's size.
     pub fn start(&mut self, id: &str, out: &mut Vec<Command>) {
-        let (rows, cols) = self.term.size();
-        self.term = Terminal::new(rows, cols);
+        let (rows, cols) = self.terminal.size();
+        self.terminal = Terminal::new(rows, cols);
+        self.search.hits.clear();
+        self.search.current = 0;
         self.open = true;
         self.ended = false;
         self.failure = None;
         self.confirmed = false;
         self.epoch = None;
-        self.request += 1;
+        self.request = next_request();
         self.started = true;
         self.resize_wanted = None;
+        self.line = LineTracker::default();
         out.push(tool(
             id,
             ToolCommand::OpenShell {
+                session: self.id,
                 rows,
                 cols,
                 request: self.request,
@@ -201,7 +320,7 @@ impl ShellView {
     /// Closes the session and opens a new one.
     pub fn restart(&mut self, id: &str, out: &mut Vec<Command>) {
         if self.open {
-            out.push(tool(id, ToolCommand::CloseShell));
+            out.push(tool(id, ToolCommand::CloseShell { session: self.id }));
         }
         self.start(id, out);
         self.refocus = true;
@@ -209,15 +328,16 @@ impl ShellView {
 
     /// Output bytes from the session.
     pub fn push_data(&mut self, bytes: Vec<u8>) {
-        self.term.feed(bytes);
+        self.terminal.feed(bytes);
     }
 
     /// Clears the scrollback, and asks the shell to redraw its prompt.
     pub fn clear(&mut self, id: &str, out: &mut Vec<Command>) {
-        self.term.clear_scrollback();
+        self.terminal.clear_scrollback();
+        self.search.hits.clear();
         self.refocus = true;
         if self.open {
-            out.push(send(id, vec![0x0c]));
+            out.push(send(id, self.id, vec![0x0c]));
         }
     }
 
@@ -225,8 +345,8 @@ impl ShellView {
     /// at once; the shell is told once the size has settled (a panel being
     /// dragged wider is many sizes).
     pub fn note_size(&mut self, id: &str, rows: u16, cols: u16, now: f64, out: &mut Vec<Command>) {
-        if (rows, cols) != self.term.size() {
-            self.term.resize(rows, cols);
+        if (rows, cols) != self.terminal.size() {
+            self.terminal.resize(rows, cols);
             self.resize_wanted = Some((rows, cols, now));
         }
         if let Some((r, c, since)) = self.resize_wanted
@@ -234,7 +354,14 @@ impl ShellView {
         {
             self.resize_wanted = None;
             if self.open {
-                out.push(tool(id, ToolCommand::ShellResize { rows: r, cols: c }));
+                out.push(tool(
+                    id,
+                    ToolCommand::ShellResize {
+                        session: self.id,
+                        rows: r,
+                        cols: c,
+                    },
+                ));
             }
         }
     }
@@ -262,13 +389,13 @@ impl ShellView {
             match event {
                 Event::Text(text) => self.type_bytes(id, text_bytes(text), out),
                 Event::Paste(text) => {
-                    let bytes = paste_bytes(text, self.term.bracketed_paste());
+                    let bytes = paste_bytes(text, self.terminal.bracketed_paste());
                     self.type_bytes(id, bytes, out);
                 }
                 Event::Copy if self.ctrl_is_command => {
                     self.ctrl_c(&mut interrupted, &mut copy, id, out);
                 }
-                Event::Copy => copy = copy.or_else(|| self.term.selected_text()),
+                Event::Copy => copy = copy.or_else(|| self.terminal.selected_text()),
                 Event::Cut if self.ctrl_is_command && !cancelled => {
                     cancelled = true;
                     self.type_bytes(id, vec![0x18], out);
@@ -281,11 +408,15 @@ impl ShellView {
                 } => {
                     if modifiers.mac_cmd && *key == egui::Key::K {
                         self.clear(id, out);
+                    } else if modifiers.mac_cmd && *key == egui::Key::F {
+                        self.search_asked = true;
                     } else if self.ctrl_is_command && modifiers.ctrl && !modifiers.alt {
                         match key {
+                            // Ctrl+Shift+F is the search (Ctrl+F stays the shell's).
+                            egui::Key::F if modifiers.shift => self.search_asked = true,
                             // Ctrl+Shift+C is copy only; Ctrl+C copies or interrupts.
                             egui::Key::C if modifiers.shift => {
-                                copy = copy.or_else(|| self.term.selected_text());
+                                copy = copy.or_else(|| self.terminal.selected_text());
                             }
                             egui::Key::C => self.ctrl_c(&mut interrupted, &mut copy, id, out),
                             egui::Key::X if !cancelled => {
@@ -318,40 +449,315 @@ impl ShellView {
         if std::mem::replace(done, true) {
             return;
         }
-        match self.term.selected_text() {
+        match self.terminal.selected_text() {
             Some(text) => *copy = copy.take().or(Some(text)),
             None => self.type_bytes(id, vec![3], out),
         }
     }
 
     fn type_key(&mut self, id: &str, key: egui::Key, m: egui::Modifiers, out: &mut Vec<Command>) {
-        if let Some(bytes) = key_bytes(key, m, self.term.app_cursor()) {
+        if let Some(bytes) = key_bytes(key, m, self.terminal.app_cursor()) {
             self.type_bytes(id, bytes, out);
         }
     }
 
     /// Typing goes to the end of the output; nothing is sent to a session
-    /// that isn't open.
+    /// that isn't open. A line it ends goes to the history if it can be
+    /// trusted to be what was typed (see the module docs).
     fn type_bytes(&mut self, id: &str, bytes: Vec<u8>, out: &mut Vec<Command>) {
         if bytes.is_empty() || !self.open {
             return;
         }
-        self.term.scroll_to_bottom();
-        self.term.selection = None;
-        for part in bytes.chunks(SEND_CHUNK) {
-            out.push(send(id, part.to_vec()));
+        self.terminal.scroll_to_bottom();
+        self.terminal.selection = None;
+        for line in self.line.feed(&bytes).into_iter().flatten() {
+            let line = line.trim();
+            if !line.is_empty()
+                && !self.terminal.alternate_screen()
+                && self
+                    .terminal
+                    .text_before_cursor()
+                    .trim_end()
+                    .ends_with(line)
+            {
+                self.typed.push(line.to_string());
+            }
         }
+        for part in bytes.chunks(SEND_CHUNK) {
+            out.push(send(id, self.id, part.to_vec()));
+        }
+    }
+
+    /// The lines typed since the last call that may go to the history.
+    pub fn take_typed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.typed)
+    }
+
+    /// Pastes `line` (from the history) at the prompt, without running it:
+    /// control characters are dropped, so it never holds an Enter.
+    pub fn paste_line(&mut self, id: &str, line: &str, out: &mut Vec<Command>) {
+        let plain: String = line.chars().filter(|c| !c.is_control()).collect();
+        let bytes = paste_bytes(&plain, self.terminal.bracketed_paste());
+        self.type_bytes(id, bytes, out);
+        self.refocus = true;
     }
 
     /// Parses what is waiting (up to the per-frame cap) and sends the answers
     /// to the shell's queries. True if more is waiting.
     pub fn pump(&mut self, id: &str, out: &mut Vec<Command>) -> bool {
-        let more = self.term.pump(FRAME_BYTES);
-        let replies = self.term.take_replies();
+        let more = self.terminal.pump(FRAME_BYTES);
+        let replies = self.terminal.take_replies();
         if self.open && !replies.is_empty() {
-            out.push(send(id, replies));
+            out.push(send(id, self.id, replies));
         }
         more
+    }
+
+    /// Opens the search bar.
+    pub fn open_search(&mut self) {
+        self.searching = true;
+    }
+
+    /// Closes the search bar; the terminal takes the keyboard back.
+    pub fn close_search(&mut self) {
+        self.searching = false;
+        self.search.hits.clear();
+        self.refocus = true;
+    }
+
+    /// The search text changed: finds it again and shows the newest hit.
+    pub fn search_changed(&mut self) {
+        self.refind();
+        self.search.current = self.search.hits.len().saturating_sub(1);
+        self.show_current_hit();
+    }
+
+    /// Shows the next hit (`forward`: further down the output), wrapping.
+    pub fn search_step(&mut self, forward: bool) {
+        // New output may have moved the lines: find them again first.
+        self.refind();
+        if self.search.step(forward).is_some() {
+            self.show_current_hit();
+        }
+    }
+
+    fn refind(&mut self) {
+        let rows = self.terminal.all_rows();
+        self.search.hits = search_rows(&rows, &self.search.query);
+        if self.search.current >= self.search.hits.len() {
+            self.search.current = 0;
+        }
+    }
+
+    fn show_current_hit(&mut self) {
+        if let Some((line, _)) = self.search.hits.get(self.search.current) {
+            self.terminal.scroll_to_line(*line);
+        }
+    }
+
+    /// The command that saves the scrollback and screen as a text file.
+    pub fn transcript_command(&mut self, id: &str) -> Command {
+        tool(
+            id,
+            ToolCommand::SaveText {
+                stem: "shell".into(),
+                ext: "txt".into(),
+                text: transcript_text(&mut self.terminal),
+            },
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct ShellView {
+    /// The sessions, in the order of their tabs (at least one).
+    pub sessions: Vec<TerminalTab>,
+    /// The tab that shows.
+    pub active: usize,
+    /// The lines typed in any session (the core keeps them in a file only
+    /// when "Remember command history" is on).
+    pub history: History,
+    /// The saved history was asked for (once).
+    history_requested: bool,
+    /// The session whose stall the notice tells of.
+    stalled: Option<ShellId>,
+    /// Where the button rows end (the notice band starts), for tests.
+    pub(crate) buttons_bottom: f32,
+    /// Wheel movement not yet worth a row.
+    scroll_rest: f32,
+    /// The search field takes the keyboard on the next pass.
+    focus_search: bool,
+}
+
+impl Default for ShellView {
+    fn default() -> Self {
+        ShellView {
+            sessions: vec![TerminalTab::new(ShellId(0))],
+            active: 0,
+            history: History::in_memory(),
+            history_requested: false,
+            stalled: None,
+            buttons_bottom: 0.0,
+            scroll_rest: 0.0,
+            focus_search: false,
+        }
+    }
+}
+
+impl ShellView {
+    /// The tab that shows.
+    pub fn active(&self) -> &TerminalTab {
+        let last = self.sessions.len().saturating_sub(1);
+        &self.sessions[self.active.min(last)]
+    }
+
+    pub fn active_mut(&mut self) -> &mut TerminalTab {
+        let last = self.sessions.len().saturating_sub(1);
+        &mut self.sessions[self.active.min(last)]
+    }
+
+    /// The tab of session `session`, if it is still open here.
+    pub fn tab_mut(&mut self, session: ShellId) -> Option<&mut TerminalTab> {
+        self.sessions.iter_mut().find(|t| t.id == session)
+    }
+
+    /// The tab of session `session` while it runs session `epoch` (output
+    /// of a closed, replaced or older session has none).
+    pub fn live_tab(&mut self, session: ShellId, epoch: u64) -> Option<&mut TerminalTab> {
+        self.tab_mut(session)
+            .filter(|t| t.open && t.is_session(epoch))
+    }
+
+    /// Whether another session can be added.
+    pub fn can_add(&self) -> bool {
+        self.sessions.len() < MAX_SHELLS
+    }
+
+    /// Adds a session tab (on the lowest free session number) and shows it;
+    /// its shell opens when it shows. Refused past [`MAX_SHELLS`].
+    pub fn add_session(&mut self) -> Result<ShellId, &'static str> {
+        let free = (0..MAX_SHELLS as u8)
+            .filter_map(ShellId::new)
+            .find(|s| self.sessions.iter().all(|t| t.id != *s));
+        match free {
+            Some(session) if self.can_add() => {
+                let mut tab = TerminalTab::new(session);
+                // The new screen starts at the size the others have.
+                let (rows, cols) = self.active().terminal.size();
+                tab.terminal.resize(rows, cols);
+                tab.refocus = true;
+                self.sessions.push(tab);
+                self.active = self.sessions.len() - 1;
+                Ok(session)
+            }
+            _ => Err(TOO_MANY_SESSIONS),
+        }
+    }
+
+    /// Closes the tab at `index` and its session (its adb child ends); the
+    /// last tab stays (Restart shell starts it again).
+    pub fn close_session(&mut self, index: usize, id: &str, out: &mut Vec<Command>) {
+        if self.sessions.len() <= 1 || index >= self.sessions.len() {
+            return;
+        }
+        let mut tab = self.sessions.remove(index);
+        tab.panel_closed(id, out);
+        if self.stalled == Some(tab.id) {
+            self.stalled = None;
+        }
+        if self.active > index || self.active >= self.sessions.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.active_mut().refocus = true;
+    }
+
+    /// Shows the tab at `index`.
+    pub fn select(&mut self, index: usize) {
+        if index < self.sessions.len() {
+            self.active = index;
+            self.active_mut().refocus = true;
+        }
+    }
+
+    /// Session `session` stopped taking input (the notice says so).
+    pub fn stalled(&mut self, session: ShellId) {
+        self.stalled = Some(session);
+    }
+
+    /// The notice's Restart: restarts the session that stalled.
+    pub fn restart_stalled(&mut self, id: &str, out: &mut Vec<Command>) {
+        let session = self.stalled.take().unwrap_or(self.active().id);
+        if let Some(tab) = self.tab_mut(session) {
+            tab.restart(id, out);
+        }
+    }
+
+    /// Whether a session was started (or restarted) since the last call.
+    pub fn take_started(&mut self) -> bool {
+        let mut any = false;
+        for t in &mut self.sessions {
+            any |= t.take_started();
+        }
+        any
+    }
+
+    /// The panel closed: every session closes.
+    pub fn panel_closed(&mut self, id: &str, out: &mut Vec<Command>) {
+        for t in &mut self.sessions {
+            t.panel_closed(id, out);
+        }
+        self.stalled = None;
+    }
+
+    /// The device stopped: every session ended with it.
+    pub fn device_stopped(&mut self) {
+        for t in &mut self.sessions {
+            t.device_stopped();
+        }
+        self.stalled = None;
+    }
+
+    /// Takes the typed lines of every session into the history (and offers
+    /// them to the core's).
+    pub fn collect_history(&mut self, id: &str, out: &mut Vec<Command>) {
+        for tab in &mut self.sessions {
+            for line in tab.take_typed() {
+                self.history.add(&line);
+                out.push(tool(id, ToolCommand::ShellHistory(HistoryOp::Add(line))));
+            }
+        }
+    }
+
+    /// Asks the core for the saved history, once.
+    pub fn request_history(&mut self, id: &str, out: &mut Vec<Command>) {
+        if !std::mem::replace(&mut self.history_requested, true) {
+            out.push(tool(id, ToolCommand::ShellHistory(HistoryOp::Load)));
+        }
+    }
+
+    /// The saved lines arrived: they go before what was typed meanwhile.
+    pub fn history_loaded(&mut self, saved: Vec<String>) {
+        let typed = self.history.lines().to_vec();
+        let mut merged = History::in_memory();
+        for l in saved.iter().chain(typed.iter()) {
+            merged.add(l);
+        }
+        self.history = merged;
+    }
+
+    /// Forgets the history here and in the core's file.
+    pub fn clear_history(&mut self, id: &str, out: &mut Vec<Command>) {
+        self.history.clear();
+        out.push(tool(id, ToolCommand::ShellHistory(HistoryOp::Clear)));
+    }
+
+    /// Takes ⌘F / Ctrl+Shift+F of the active terminal: the search opens.
+    fn take_search_request(&mut self) {
+        let tab = self.active_mut();
+        if std::mem::take(&mut tab.search_asked) {
+            tab.open_search();
+            self.focus_search = true;
+        }
     }
 
     pub fn ui(
@@ -363,28 +769,26 @@ impl ShellView {
         band: &mut dyn FnMut(&mut Ui),
         out: &mut Vec<Command>,
     ) {
-        self.expect(device);
+        self.request_history(id, out);
+        for t in &mut self.sessions {
+            t.expect(device);
+        }
+        self.tab_strip(ui, id, out);
         let p = theme::palette_of(ui);
-        let header = RichText::new(self.header(device)).strong();
-        ui.label(if self.plain_user {
+        let tab = self.active();
+        let header = RichText::new(tab.header(device)).strong();
+        ui.label(if tab.plain_user {
             header
         } else {
             header.color(p.bad_text)
         });
-        muted(ui, SHELL_HINT);
-        ui.horizontal(|ui| {
-            if ui.button("Restart shell").clicked() {
-                self.restart(id, out);
-            }
-            if ui.button("Clear").clicked() {
-                self.clear(id, out);
-            }
-        });
-        if self.ended {
+        self.hint_or_search(ui, id);
+        self.toolbar(ui, id, out);
+        if self.active().ended {
             ui.horizontal(|ui| {
-                ui.label(self.failure.as_deref().unwrap_or("Session ended."));
+                ui.label(self.active().failure.as_deref().unwrap_or("Session ended."));
                 if ui.button("Restart").clicked() {
-                    self.restart_ended(id, out);
+                    self.active_mut().restart_ended(id, out);
                 }
             });
         }
@@ -403,20 +807,225 @@ impl ShellView {
         let room = ui.available_size();
         let (rows, cols) = Terminal::fit(room.x, room.y, cell);
         let now = ui.input(|i| i.time);
+        let tab = self.active_mut();
         // The first pass sizes the screen before the session opens.
-        if !self.open && !self.ended {
-            self.term.resize(rows, cols);
+        if !tab.open && !tab.ended {
+            tab.terminal.resize(rows, cols);
         }
-        self.ensure_started(id, out);
-        self.note_size(id, rows, cols, now, out);
-        if self.resize_pending() {
+        tab.ensure_started(id, out);
+        // Every session follows the panel's size, and its output is parsed
+        // (and its queries answered) also while its tab is hidden.
+        let mut more = false;
+        let mut pending = false;
+        for t in &mut self.sessions {
+            if t.open || t.ended {
+                t.note_size(id, rows, cols, now, out);
+            }
+            pending |= t.resize_pending();
+            more |= t.pump(id, out);
+        }
+        if pending {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(RESIZE_SETTLE));
         }
-        if self.pump(id, out) {
+        if more {
             ui.ctx().request_repaint();
         }
         self.terminal_ui(ui, id, cell, room, focus_input, out);
+        self.take_search_request();
+        self.collect_history(id, out);
+    }
+
+    /// The session tabs ("1", "2", ...) with a close button each (while
+    /// there is more than one), and "+" for another session.
+    fn tab_strip(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        let mut select = None;
+        let mut close = None;
+        let mut add = false;
+        ui.horizontal(|ui| {
+            let several = self.sessions.len() > 1;
+            for (i, t) in self.sessions.iter().enumerate() {
+                let label = format!("Session {}", t.title);
+                if ui
+                    .selectable_label(i == self.active, &t.title)
+                    .on_hover_text(&label)
+                    .clicked()
+                {
+                    select = Some(i);
+                }
+                if several
+                    && ui
+                        .small_button("\u{d7}")
+                        .on_hover_text(format!("Close session {}", t.title))
+                        .clicked()
+                {
+                    close = Some(i);
+                }
+            }
+            let plus = ui.add_enabled(self.can_add(), egui::Button::new("+"));
+            let plus = if self.can_add() {
+                plus.on_hover_text("New session")
+            } else {
+                plus.on_disabled_hover_text(TOO_MANY_SESSIONS)
+            };
+            add = plus.clicked();
+        });
+        if let Some(i) = select {
+            self.select(i);
+        }
+        if let Some(i) = close {
+            self.close_session(i, id, out);
+        }
+        if add {
+            let _ = self.add_session();
+        }
+    }
+
+    /// One row of fixed height: the hint, or the search bar while it shows
+    /// (so opening the search never changes the grid's size).
+    fn hint_or_search(&mut self, ui: &mut Ui, id: &str) {
+        let height = ui.spacing().interact_size.y;
+        let size = Vec2::new(ui.available_width(), height);
+        let focus = std::mem::take(&mut self.focus_search);
+        ui.allocate_ui_with_layout(
+            size,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_size(size);
+                let tab = self.active_mut();
+                if !tab.searching {
+                    muted(ui, SHELL_HINT);
+                    return;
+                }
+                let field = egui::TextEdit::singleline(&mut tab.search.query)
+                    .id(search_id(id))
+                    .hint_text("Search the output")
+                    .char_limit(MAX_QUERY_CHARS)
+                    .desired_width((ui.available_width() - 220.0).max(80.0));
+                let r = ui.add(field);
+                if focus {
+                    r.request_focus();
+                }
+                if r.changed() {
+                    tab.search_changed();
+                }
+                let (enter, escape, shift) = ui.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::Enter),
+                        i.key_pressed(egui::Key::Escape),
+                        i.modifiers.shift,
+                    )
+                });
+                if r.lost_focus() && escape {
+                    // The terminal takes the keyboard back in this pass: the
+                    // Escape that closed the search is not its.
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    tab.close_search();
+                    return;
+                }
+                if r.lost_focus() && enter {
+                    tab.search_step(!shift);
+                    r.request_focus();
+                }
+                ui.label(tab.search.status());
+                let has = !tab.search.hits.is_empty();
+                if ui
+                    .add_enabled(has, egui::Button::new("\u{2191}"))
+                    .on_hover_text("Previous match (Shift+Enter)")
+                    .clicked()
+                {
+                    tab.search_step(false);
+                }
+                if ui
+                    .add_enabled(has, egui::Button::new("\u{2193}"))
+                    .on_hover_text("Next match (Enter)")
+                    .clicked()
+                {
+                    tab.search_step(true);
+                }
+                if ui
+                    .button("Done")
+                    .on_hover_text("Close the search (Escape)")
+                    .clicked()
+                {
+                    tab.close_search();
+                }
+            },
+        );
+    }
+
+    /// Restart shell, Clear, Search, Save transcript and History.
+    fn toolbar(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        ui.horizontal(|ui| {
+            if ui.button("Restart shell").clicked() {
+                self.active_mut().restart(id, out);
+            }
+            if ui.button("Clear").clicked() {
+                self.active_mut().clear(id, out);
+            }
+            let shortcut = if ui.ctx().os() == egui::os::OperatingSystem::Mac {
+                "\u{2318}F"
+            } else {
+                "Ctrl+Shift+F"
+            };
+            if ui
+                .button("Search")
+                .on_hover_text(format!("Search the output ({shortcut})"))
+                .clicked()
+            {
+                self.active_mut().open_search();
+                self.focus_search = true;
+            }
+            if ui
+                .button("Save transcript")
+                .on_hover_text("Save the output of this session as a text file")
+                .clicked()
+            {
+                let cmd = self.active_mut().transcript_command(id);
+                out.push(cmd);
+            }
+            self.history_menu(ui, id, out);
+        });
+    }
+
+    /// The History menu: a click pastes the line at the prompt (it never
+    /// runs it).
+    fn history_menu(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        let mut paste = None;
+        let mut forget = false;
+        ui.menu_button("History", |ui| {
+            let lines = self.history.lines();
+            if lines.is_empty() {
+                muted(ui, "No commands yet.");
+            }
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for line in lines.iter().rev().take(HISTORY_MENU_LINES) {
+                        let shown = aemu_core::sanitize_line(line, false);
+                        if ui.button(shown).clicked() {
+                            paste = Some(line.clone());
+                            ui.close();
+                        }
+                    }
+                });
+            ui.separator();
+            if ui
+                .add_enabled(!lines.is_empty(), egui::Button::new("Clear history"))
+                .clicked()
+            {
+                forget = true;
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Paste an earlier command (it isn't run)");
+        if let Some(line) = paste {
+            self.active_mut().paste_line(id, &line, out);
+        }
+        if forget {
+            self.clear_history(id, out);
+        }
     }
 
     fn terminal_ui(
@@ -432,8 +1041,9 @@ impl ShellView {
         let (rect, _) = ui.allocate_exact_size(room, Sense::hover());
         let tid = terminal_id(id);
         let response = ui.interact(rect, tid, Sense::click_and_drag().union(Sense::FOCUSABLE));
-        let refocus = std::mem::take(&mut self.refocus);
-        if (focus_input && self.open) || refocus || response.clicked() || response.drag_started() {
+        let tab = self.active_mut();
+        let refocus = std::mem::take(&mut tab.refocus);
+        if (focus_input && tab.open) || refocus || response.clicked() || response.drag_started() {
             ui.memory_mut(|m| m.request_focus(tid));
         }
         let focused = ui.memory(|m| m.has_focus(tid));
@@ -450,19 +1060,24 @@ impl ShellView {
                     },
                 );
             });
-            self.ctrl_is_command = ui.ctx().os() != egui::os::OperatingSystem::Mac;
+            let ctrl_is_command = ui.ctx().os() != egui::os::OperatingSystem::Mac;
+            for t in &mut self.sessions {
+                t.ctrl_is_command = ctrl_is_command;
+            }
             let events: Vec<Event> = ui.input_mut(|i| {
                 let is_mine = |e: &Event| match e {
                     Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
-                    // ⌘ keys are the app's, except ⌘K.
-                    Event::Key { key, modifiers, .. } => !modifiers.mac_cmd || *key == egui::Key::K,
+                    // ⌘ keys are the app's, except ⌘K and ⌘F.
+                    Event::Key { key, modifiers, .. } => {
+                        !modifiers.mac_cmd || matches!(key, egui::Key::K | egui::Key::F)
+                    }
                     _ => false,
                 };
                 let mine = i.events.iter().filter(|e| is_mine(e)).cloned().collect();
                 i.events.retain(|e| !is_mine(e));
                 mine
             });
-            if let Some(text) = self.handle_events(id, &events, out) {
+            if let Some(text) = self.active_mut().handle_events(id, &events, out) {
                 ui.ctx().copy_text(text);
             }
         }
@@ -481,7 +1096,9 @@ impl ShellView {
         id: &str,
         out: &mut Vec<Command>,
     ) {
-        let (rows, cols) = self.term.size();
+        let mut scroll_rest = self.scroll_rest;
+        let tab = self.active_mut();
+        let (rows, cols) = tab.terminal.size();
         let at = |pos: Pos2| -> (u16, u16) {
             let col = ((pos.x - rect.min.x) / cell.x)
                 .floor()
@@ -493,52 +1110,61 @@ impl ShellView {
         };
         if let Some(pos) = response.interact_pointer_pos() {
             if response.drag_started() || response.clicked() {
-                self.term.selection = None;
+                tab.terminal.selection = None;
             }
             if response.dragged() {
                 let head = at(pos);
                 let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                let anchor = self.term.selection.map_or_else(|| at(origin), |s| s.0);
-                self.term.selection = Some((anchor, head));
+                let anchor = tab.terminal.selection.map_or_else(|| at(origin), |s| s.0);
+                tab.terminal.selection = Some((anchor, head));
             }
         }
         if response.hovered() {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            self.scroll_rest += dy;
-            let rows_moved = (self.scroll_rest / cell.y).trunc() as i32;
+            scroll_rest += dy;
+            let rows_moved = (scroll_rest / cell.y).trunc() as i32;
             if rows_moved != 0 {
-                self.scroll_rest -= rows_moved as f32 * cell.y;
-                if self.term.alternate_screen() {
+                scroll_rest -= rows_moved as f32 * cell.y;
+                if tab.terminal.alternate_screen() {
                     let key = if rows_moved > 0 {
                         egui::Key::ArrowUp
                     } else {
                         egui::Key::ArrowDown
                     };
-                    if let Some(one) = key_bytes(key, egui::Modifiers::NONE, self.term.app_cursor())
+                    if let Some(one) =
+                        key_bytes(key, egui::Modifiers::NONE, tab.terminal.app_cursor())
                     {
                         let n = rows_moved.unsigned_abs().min(5) as usize;
-                        self.type_bytes(id, one.repeat(n), out);
+                        tab.type_bytes(id, one.repeat(n), out);
                     }
                 } else {
-                    self.term.scroll_by(rows_moved);
+                    tab.terminal.scroll_by(rows_moved);
                 }
             }
         }
+        self.scroll_rest = scroll_rest;
     }
 
     fn paint(&self, ui: &Ui, rect: Rect, cell: Vec2, focused: bool) {
         let painter = ui.painter_at(rect);
         let p = theme::palette_of(ui);
+        let tab = self.active();
+        let term = &tab.terminal;
         painter.rect_filled(rect, 4.0, DEFAULT_BG);
         let font = egui::FontId::monospace(FONT_SIZE);
-        let (rows, cols) = self.term.size();
-        let selected = self
-            .term
+        let (rows, cols) = term.size();
+        let selected = term
             .selection
             .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+        let top = term.top_line();
+        let hits = if tab.searching {
+            tab.search.hits.as_slice()
+        } else {
+            &[]
+        };
         for row in 0..rows {
             let y = rect.min.y + f32::from(row) * cell.y;
-            for run in self.term.row_runs(row) {
+            for run in term.row_runs(row) {
                 let x = rect.min.x + f32::from(run.col) * cell.x;
                 let width = f32::from(run.cells) * cell.x;
                 if let Some(bg) = run.bg {
@@ -570,6 +1196,30 @@ impl ShellView {
                 let galley = painter.layout_job(job);
                 painter.galley(Pos2::new(x, y), galley, run.fg);
             }
+            // Search hits on this row (character positions as columns).
+            let line = top + usize::from(row);
+            let first = hits.partition_point(|h| h.0 < line);
+            for (n, (_, range)) in hits[first..]
+                .iter()
+                .enumerate()
+                .take_while(|(_, h)| h.0 == line)
+            {
+                let current = first + n == tab.search.current;
+                let r = Rect::from_min_size(
+                    Pos2::new(rect.min.x + range.start as f32 * cell.x, y),
+                    Vec2::new(range.len() as f32 * cell.x, cell.y),
+                );
+                if current {
+                    painter.rect_stroke(
+                        r,
+                        1.0,
+                        Stroke::new(2.0, p.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    painter.rect_filled(r, 0.0, p.accent.gamma_multiply(0.25));
+                }
+            }
             if let Some((start, end)) = selected {
                 let from = if row == start.0 { start.1 } else { 0 };
                 let to = if row == end.0 { end.1 } else { cols - 1 };
@@ -582,7 +1232,7 @@ impl ShellView {
                 }
             }
         }
-        let screen = self.term.screen();
+        let screen = term.screen();
         if screen.scrollback() == 0 && !screen.hide_cursor() {
             let (row, col) = screen.cursor_position();
             let r = Rect::from_min_size(
@@ -592,7 +1242,7 @@ impl ShellView {
                 ),
                 cell,
             );
-            if focused && self.open {
+            if focused && tab.open {
                 painter.rect_filled(r, 0.0, p.accent.gamma_multiply(0.8));
             } else {
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
@@ -601,9 +1251,9 @@ impl ShellView {
     }
 }
 
-/// Bytes for the shell's input.
-fn send(id: &str, bytes: Vec<u8>) -> Command {
-    tool(id, ToolCommand::ShellInput(bytes))
+/// Bytes for the input of session `session`.
+fn send(id: &str, session: ShellId, bytes: Vec<u8>) -> Command {
+    tool(id, ToolCommand::ShellInput { session, bytes })
 }
 
 #[cfg(test)]
@@ -611,8 +1261,8 @@ mod tests {
     use super::*;
     use egui::{Key, Modifiers};
 
-    fn open_view() -> ShellView {
-        let mut v = ShellView::default();
+    fn open_view() -> TerminalTab {
+        let mut v = TerminalTab::default();
         v.start("d", &mut vec![]);
         v
     }
@@ -631,7 +1281,11 @@ mod tests {
         out.iter()
             .filter_map(|c| match c {
                 Command::Tool {
-                    cmd: ToolCommand::ShellInput(b),
+                    cmd:
+                        ToolCommand::ShellInput {
+                            session: _,
+                            bytes: b,
+                        },
                     ..
                 } => Some(b.clone()),
                 _ => None,
@@ -665,7 +1319,7 @@ mod tests {
         let mut out = vec![];
         v.handle_events("d", &[Event::Paste("a\nb".into())], &mut out);
         assert_eq!(sent(&out), b"a\rb");
-        v.term.process(b"\x1b[?2004h");
+        v.terminal.process(b"\x1b[?2004h");
         let mut out = vec![];
         v.handle_events("d", &[Event::Paste("x".into())], &mut out);
         assert_eq!(sent(&out), b"\x1b[200~x\x1b[201~");
@@ -679,7 +1333,11 @@ mod tests {
         assert!(out.len() >= 7);
         for c in &out {
             let Command::Tool {
-                cmd: ToolCommand::ShellInput(b),
+                cmd:
+                    ToolCommand::ShellInput {
+                        session: _,
+                        bytes: b,
+                    },
                 ..
             } = c
             else {
@@ -711,9 +1369,9 @@ mod tests {
     fn cmd_k_clears_the_scrollback_and_asks_for_a_new_prompt() {
         let mut v = open_view();
         for i in 0..100 {
-            v.term.process(format!("l{i}\r\n").as_bytes());
+            v.terminal.process(format!("l{i}\r\n").as_bytes());
         }
-        assert!(v.term.screen().scrollback_len() > 0);
+        assert!(v.terminal.screen().scrollback_len() > 0);
         let mut out = vec![];
         let cmd = Modifiers {
             mac_cmd: true,
@@ -721,7 +1379,7 @@ mod tests {
             ..Modifiers::NONE
         };
         v.handle_events("d", &[key(Key::K, cmd)], &mut out);
-        assert_eq!(v.term.screen().scrollback_len(), 0);
+        assert_eq!(v.terminal.screen().scrollback_len(), 0);
         assert_eq!(sent(&out), [0x0c]);
     }
 
@@ -733,17 +1391,17 @@ mod tests {
         }
     }
 
-    fn windows_view() -> ShellView {
+    fn windows_view() -> TerminalTab {
         let mut v = open_view();
         v.ctrl_is_command = true;
-        v.term.process(b"hello world");
+        v.terminal.process(b"hello world");
         v
     }
 
     #[test]
     fn ctrl_c_with_a_selection_copies_and_never_interrupts() {
         let mut v = windows_view();
-        v.term.selection = Some(((0, 0), (0, 4)));
+        v.terminal.selection = Some(((0, 0), (0, 4)));
         let mut out = vec![];
         // egui reports the press as a key and as a copy event.
         let copied = v.handle_events("d", &[key(Key::C, win_ctrl()), Event::Copy], &mut out);
@@ -784,7 +1442,7 @@ mod tests {
     #[test]
     fn on_a_mac_copy_and_cut_events_never_reach_the_shell() {
         let mut v = open_view();
-        v.term.process(b"hello");
+        v.terminal.process(b"hello");
         let mut out = vec![];
         assert_eq!(
             v.handle_events("d", &[Event::Copy, Event::Cut], &mut out),
@@ -799,10 +1457,10 @@ mod tests {
     #[test]
     fn copy_gives_the_selection() {
         let mut v = open_view();
-        v.term.process(b"hello world");
+        v.terminal.process(b"hello world");
         let mut out = vec![];
         assert_eq!(v.handle_events("d", &[Event::Copy], &mut out), None);
-        v.term.selection = Some(((0, 0), (0, 4)));
+        v.terminal.selection = Some(((0, 0), (0, 4)));
         assert_eq!(
             v.handle_events("d", &[Event::Copy], &mut out).as_deref(),
             Some("hello")
@@ -812,7 +1470,7 @@ mod tests {
 
     #[test]
     fn nothing_is_sent_to_a_session_that_isnt_open() {
-        let mut v = ShellView::default();
+        let mut v = TerminalTab::default();
         let mut out = vec![];
         v.handle_events(
             "d",
@@ -826,12 +1484,12 @@ mod tests {
     fn typing_follows_the_output_to_the_end() {
         let mut v = open_view();
         for i in 0..100 {
-            v.term.process(format!("l{i}\r\n").as_bytes());
+            v.terminal.process(format!("l{i}\r\n").as_bytes());
         }
-        v.term.scroll_by(10);
-        assert_eq!(v.term.screen().scrollback(), 10);
+        v.terminal.scroll_by(10);
+        assert_eq!(v.terminal.screen().scrollback(), 10);
         v.handle_events("d", &[Event::Text("x".into())], &mut vec![]);
-        assert_eq!(v.term.screen().scrollback(), 0);
+        assert_eq!(v.terminal.screen().scrollback(), 0);
     }
 
     #[test]
@@ -862,13 +1520,14 @@ mod tests {
         v.note_size("d", 31, 110, 1.05, &mut out);
         v.note_size("d", 32, 120, 1.1, &mut out);
         assert!(out.is_empty(), "{out:?}");
-        assert_eq!(v.term.size(), (32, 120), "the screen follows at once");
+        assert_eq!(v.terminal.size(), (32, 120), "the screen follows at once");
         assert!(v.resize_pending());
         v.note_size("d", 32, 120, 1.3, &mut out);
         assert!(matches!(
             out.as_slice(),
             [Command::Tool {
                 cmd: ToolCommand::ShellResize {
+                    session: _,
                     rows: 32,
                     cols: 120
                 },
@@ -882,14 +1541,15 @@ mod tests {
 
     #[test]
     fn the_session_opens_at_the_screens_size() {
-        let mut v = ShellView::default();
-        v.term.resize(33, 101);
+        let mut v = TerminalTab::default();
+        v.terminal.resize(33, 101);
         let mut out = vec![];
         v.ensure_started("d", &mut out);
         assert!(matches!(
             out.as_slice(),
             [Command::Tool {
                 cmd: ToolCommand::OpenShell {
+                    session: _,
                     rows: 33,
                     cols: 101,
                     ..
@@ -901,7 +1561,7 @@ mod tests {
 
     #[test]
     fn header_says_what_the_session_is() {
-        let mut v = ShellView::default();
+        let mut v = TerminalTab::default();
         v.expect(DeviceKind::Research);
         assert_eq!(v.header(DeviceKind::Research), ROOT_HEADER);
         v.expect(DeviceKind::PlayStore);
@@ -922,15 +1582,15 @@ mod tests {
 
     #[test]
     fn session_lifecycle_commands() {
-        let mut v = ShellView::default();
+        let mut v = TerminalTab::default();
         let mut out = vec![];
         v.ensure_started("d", &mut out);
         v.ensure_started("d", &mut out);
         assert_eq!(out.len(), 1, "opened once: {out:?}");
-        v.term.process(b"old");
+        v.terminal.process(b"old");
         v.restart("d", &mut out);
         assert!(
-            v.term.screen().contents().trim().is_empty(),
+            v.terminal.screen().contents().trim().is_empty(),
             "a fresh screen"
         );
         assert_eq!(out.len(), 3, "close and open: {out:?}");
@@ -946,7 +1606,7 @@ mod tests {
         assert!(matches!(
             out.as_slice(),
             [Command::Tool {
-                cmd: ToolCommand::CloseShell,
+                cmd: ToolCommand::CloseShell { session: _ },
                 ..
             }]
         ));
@@ -979,15 +1639,29 @@ mod tests {
         let mut out = vec![];
         run_ui(&mut v, &ctx, vec![], 1.0, &mut out);
         let Some(Command::Tool {
-            cmd: ToolCommand::OpenShell { rows, cols, .. },
+            cmd:
+                ToolCommand::OpenShell {
+                    session: _,
+                    rows,
+                    cols,
+                    ..
+                },
             ..
-        }) = out.first()
+        }) = out.iter().find(|c| {
+            matches!(
+                c,
+                Command::Tool {
+                    cmd: ToolCommand::OpenShell { .. },
+                    ..
+                }
+            )
+        })
         else {
             panic!("{out:?}")
         };
         assert!(*cols > 60 && *cols < 120, "{cols}");
         assert!(*rows > 10 && *rows < 40, "{rows}");
-        assert_eq!(v.term.size(), (*rows, *cols));
+        assert_eq!(v.active().terminal.size(), (*rows, *cols));
     }
 
     #[test]
@@ -1024,23 +1698,23 @@ mod tests {
         let has_focus = |ctx: &egui::Context| ctx.memory(|m| m.has_focus(terminal_id("d")));
         assert!(!has_focus(&ctx));
         // A click on a button takes the focus away from the terminal.
-        v.clear("d", &mut out);
+        v.active_mut().clear("d", &mut out);
         run_ui(&mut v, &ctx, vec![], 1.1, &mut out);
         assert!(has_focus(&ctx), "after Clear");
         ctx.memory_mut(|m| m.surrender_focus(terminal_id("d")));
         run_ui(&mut v, &ctx, vec![], 1.2, &mut out);
         assert!(!has_focus(&ctx), "only once");
-        v.restart("d", &mut out);
+        v.active_mut().restart("d", &mut out);
         run_ui(&mut v, &ctx, vec![], 1.3, &mut out);
         assert!(has_focus(&ctx), "after Restart shell");
         // The Restart of an ended session too.
         ctx.memory_mut(|m| m.surrender_focus(terminal_id("d")));
         run_ui(&mut v, &ctx, vec![], 1.4, &mut out);
-        v.session_ended();
-        v.restart_ended("d", &mut out);
+        v.active_mut().session_ended();
+        v.active_mut().restart_ended("d", &mut out);
         run_ui(&mut v, &ctx, vec![], 1.5, &mut out);
         assert!(has_focus(&ctx), "after Restart");
-        assert!(v.open);
+        assert!(v.active().open);
     }
 
     #[test]
@@ -1049,9 +1723,319 @@ mod tests {
         let mut v = ShellView::default();
         let mut out = vec![];
         run_ui(&mut v, &ctx, vec![], 1.0, &mut out);
-        v.push_data("\x1b[31;44mred\x1b[0m \u{202e}x\u{200b}日本\x1b]52;c;aGk=\x07\x1b[?1049h\x1b[7mhi\x1b[0m".as_bytes().to_vec());
+        v.active_mut().push_data("\x1b[31;44mred\x1b[0m \u{202e}x\u{200b}日本\x1b]52;c;aGk=\x07\x1b[?1049h\x1b[7mhi\x1b[0m".as_bytes().to_vec());
         run_ui(&mut v, &ctx, vec![], 1.1, &mut out);
-        let text = v.term.screen().contents();
+        let text = v.active().terminal.screen().contents();
         assert!(text.contains("hi"));
+    }
+
+    fn mac_cmd() -> Modifiers {
+        Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        }
+    }
+
+    #[test]
+    fn search_next_wraps_and_scrolls_the_hit_into_view() {
+        let mut v = open_view();
+        v.terminal.resize(10, 40);
+        for i in 0..200 {
+            let word = if i == 20 || i == 150 { " NEEDLE" } else { "" };
+            v.terminal.process(format!("Line {i}{word}\r\n").as_bytes());
+        }
+        v.open_search();
+        v.search.query = "needle".into();
+        v.search_changed();
+        assert_eq!(v.search.hits.len(), 2);
+        assert_eq!(v.search.current, 1, "the newest hit first");
+        let row_of = |v: &TerminalTab, line: usize| {
+            let top = v.terminal.top_line();
+            assert!(
+                top <= line && line < top + 10,
+                "line {line} not in view at {top}"
+            );
+            v.terminal
+                .row_runs((line - top) as u16)
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>()
+        };
+        let line = v.search.hits[1].0;
+        assert!(row_of(&v, line).starts_with("Line 150 NEEDLE"));
+        // Next from the last wraps to the first, and scrolls it into view.
+        v.search_step(true);
+        assert_eq!(v.search.current, 0);
+        let line = v.search.hits[0].0;
+        assert!(row_of(&v, line).starts_with("Line 20 NEEDLE"));
+        assert!(v.terminal.screen().scrollback() > 0);
+        // Previous from the first wraps to the last.
+        v.search_step(false);
+        assert_eq!(v.search.current, 1);
+        assert_eq!(v.search.status(), "2 of 2");
+        // Nothing found: nothing moves.
+        v.search.query = "absent".into();
+        v.search_changed();
+        assert!(v.search.hits.is_empty());
+        assert_eq!(v.search.status(), "No matches");
+        v.search_step(true);
+        // Closing the search gives the keyboard back to the terminal.
+        v.close_search();
+        assert!(!v.searching && v.refocus);
+    }
+
+    #[test]
+    fn transcript_saves_through_save_text() {
+        let mut v = open_view();
+        for i in 0..50 {
+            v.terminal
+                .process(format!("\x1b[32mline {i}\x1b[0m\r\n").as_bytes());
+        }
+        let Command::Tool {
+            cmd: ToolCommand::SaveText { stem, ext, text },
+            ..
+        } = v.transcript_command("d")
+        else {
+            panic!("expected SaveText");
+        };
+        assert_eq!((stem.as_str(), ext.as_str()), ("shell", "txt"));
+        assert!(text.starts_with("line 0\nline 1\n"), "{text:?}");
+        assert!(text.contains("line 49\n"));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn search_box_takes_cmd_f_without_sending_bytes_to_the_device() {
+        // In the terminal: ⌘F and Ctrl+Shift+F ask for the search, no bytes.
+        let mut v = open_view();
+        let mut out = vec![];
+        v.handle_events("d", &[key(Key::F, mac_cmd())], &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(std::mem::take(&mut v.search_asked));
+        let mut w = windows_view();
+        let ctrl_shift = Modifiers {
+            shift: true,
+            ..win_ctrl()
+        };
+        w.handle_events("d", &[key(Key::F, ctrl_shift)], &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(w.search_asked);
+        // Ctrl+F alone stays the shell's (readline: forward a character).
+        w.handle_events("d", &[key(Key::F, win_ctrl())], &mut out);
+        assert_eq!(sent(&out), [6]);
+        // Through the panel: ⌘F opens the bar, typing goes to the search
+        // field, Escape there closes it; nothing reaches the device.
+        let ctx = egui::Context::default();
+        let mut v = ShellView::default();
+        let mut out = vec![];
+        run_ui(&mut v, &ctx, vec![], 1.0, &mut out);
+        ctx.memory_mut(|m| m.request_focus(terminal_id("d")));
+        run_ui(&mut v, &ctx, vec![], 1.1, &mut out);
+        out.clear();
+        run_ui(&mut v, &ctx, vec![key(Key::F, mac_cmd())], 1.2, &mut out);
+        assert!(v.active().searching);
+        run_ui(&mut v, &ctx, vec![], 1.3, &mut out);
+        assert!(ctx.memory(|m| m.has_focus(search_id("d"))));
+        run_ui(&mut v, &ctx, vec![Event::Text("abc".into())], 1.4, &mut out);
+        assert_eq!(v.active().search.query, "abc");
+        run_ui(
+            &mut v,
+            &ctx,
+            vec![key(Key::Escape, Modifiers::NONE)],
+            1.5,
+            &mut out,
+        );
+        assert!(
+            !v.active().searching,
+            "Escape in the search field closes it"
+        );
+        assert!(sent(&out).is_empty(), "nothing went to the device: {out:?}");
+        run_ui(&mut v, &ctx, vec![], 1.6, &mut out);
+        assert!(
+            ctx.memory(|m| m.has_focus(terminal_id("d"))),
+            "the terminal has the keyboard again"
+        );
+    }
+
+    #[test]
+    fn typed_lines_reach_history_but_password_lines_do_not() {
+        let mut v = open_view();
+        let mut out = vec![];
+        // A command the shell echoes.
+        v.terminal.process(b"$ ");
+        v.handle_events("d", &[Event::Text("lx -l".into())], &mut out);
+        v.handle_events("d", &[key(Key::Backspace, Modifiers::NONE)], &mut out);
+        v.handle_events("d", &[key(Key::Backspace, Modifiers::NONE)], &mut out);
+        v.handle_events("d", &[key(Key::Backspace, Modifiers::NONE)], &mut out);
+        v.handle_events("d", &[key(Key::Backspace, Modifiers::NONE)], &mut out);
+        v.handle_events("d", &[Event::Text("s -l".into())], &mut out);
+        v.terminal.process(b"ls -l");
+        v.handle_events("d", &[key(Key::Enter, Modifiers::NONE)], &mut out);
+        assert_eq!(v.take_typed(), ["ls -l"]);
+        // A password at a prompt with echo off never shows, so it isn't kept.
+        v.terminal.process(b"\r\nPassword: ");
+        v.handle_events("d", &[Event::Text("hunter2".into())], &mut out);
+        v.handle_events("d", &[key(Key::Enter, Modifiers::NONE)], &mut out);
+        assert!(v.take_typed().is_empty());
+        // A line edited with keys the tracker can't follow isn't kept.
+        v.terminal.process(b"\r\n$ ");
+        v.handle_events("d", &[key(Key::ArrowUp, Modifiers::NONE)], &mut out);
+        v.terminal.process(b"ls -l");
+        v.handle_events("d", &[key(Key::Enter, Modifiers::NONE)], &mut out);
+        assert!(v.take_typed().is_empty());
+        // Nor one typed on the alternate screen (vi).
+        v.terminal.process(b"\x1b[?1049h:wq");
+        v.handle_events("d", &[Event::Text(":wq".into())], &mut out);
+        v.handle_events("d", &[key(Key::Enter, Modifiers::NONE)], &mut out);
+        assert!(v.take_typed().is_empty());
+        v.terminal.process(b"\x1b[?1049l");
+        // Ctrl-U erases what was typed.
+        v.terminal.process(b"\r\n$ ");
+        v.handle_events("d", &[Event::Text("rm x".into())], &mut out);
+        v.handle_events("d", &[key(Key::U, Modifiers::CTRL)], &mut out);
+        v.handle_events("d", &[Event::Text("id".into())], &mut out);
+        v.terminal.process(b"id");
+        v.handle_events("d", &[key(Key::Enter, Modifiers::NONE)], &mut out);
+        assert_eq!(v.take_typed(), ["id"]);
+        // The view takes the lines into its history and offers them to the
+        // core (which writes only lines without secrets).
+        let mut view = ShellView::default();
+        view.sessions[0] = v;
+        view.sessions[0].typed.push("ls -l".into());
+        let mut out = vec![];
+        view.collect_history("d", &mut out);
+        assert_eq!(view.history.lines(), ["ls -l"]);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool {
+                cmd: ToolCommand::ShellHistory(HistoryOp::Add(l)),
+                ..
+            }] if l == "ls -l"
+        ));
+    }
+
+    #[test]
+    fn a_history_line_is_pasted_and_never_run() {
+        let mut v = open_view();
+        let mut out = vec![];
+        v.paste_line("d", "ls -l\r\nreboot", &mut out);
+        assert_eq!(sent(&out), b"ls -lreboot");
+    }
+
+    #[test]
+    fn fifth_session_is_refused() {
+        let mut v = ShellView::default();
+        for n in 1..4u8 {
+            assert_eq!(v.add_session(), Ok(ShellId(n)));
+            assert_eq!(v.active, usize::from(n), "the new tab shows");
+        }
+        assert!(!v.can_add());
+        assert_eq!(v.add_session(), Err(TOO_MANY_SESSIONS));
+        assert_eq!(TOO_MANY_SESSIONS, "Close a session first");
+        assert_eq!(v.sessions.len(), 4);
+        let titles: Vec<&str> = v.sessions.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["1", "2", "3", "4"]);
+        // A closed session's number is free again.
+        v.close_session(1, "d", &mut vec![]);
+        assert_eq!(v.add_session(), Ok(ShellId(1)));
+    }
+
+    #[test]
+    fn closing_a_session_stops_only_its_adb_child() {
+        let mut v = ShellView::default();
+        v.add_session().unwrap();
+        v.add_session().unwrap();
+        let mut out = vec![];
+        for t in &mut v.sessions {
+            t.start("d", &mut out);
+        }
+        out.clear();
+        v.select(2);
+        v.close_session(1, "d", &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool {
+                cmd: ToolCommand::CloseShell {
+                    session: ShellId(1)
+                },
+                ..
+            }]
+        ));
+        let ids: Vec<ShellId> = v.sessions.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [ShellId(0), ShellId(2)]);
+        assert_eq!(v.active().id, ShellId(2), "the same tab still shows");
+        assert!(v.sessions.iter().all(|t| t.open));
+        // The last tab stays.
+        v.close_session(1, "d", &mut out);
+        v.close_session(0, "d", &mut out);
+        assert_eq!(v.sessions.len(), 1);
+    }
+
+    #[test]
+    fn device_stop_ends_all_sessions() {
+        let mut v = ShellView::default();
+        v.add_session().unwrap();
+        let mut out = vec![];
+        for t in &mut v.sessions {
+            t.start("d", &mut out);
+        }
+        out.clear();
+        v.panel_closed("d", &mut out);
+        let closed: Vec<ShellId> = out
+            .iter()
+            .filter_map(|c| match c {
+                Command::Tool {
+                    cmd: ToolCommand::CloseShell { session },
+                    ..
+                } => Some(*session),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, [ShellId(0), ShellId(1)]);
+        for t in &mut v.sessions {
+            t.start("d", &mut out);
+        }
+        v.device_stopped();
+        assert!(v.sessions.iter().all(|t| !t.open && !t.ended));
+    }
+
+    #[test]
+    fn each_session_opens_with_its_own_id_and_a_request_never_reused() {
+        let mut v = ShellView::default();
+        v.add_session().unwrap();
+        let mut out = vec![];
+        for t in &mut v.sessions {
+            t.start("d", &mut out);
+        }
+        let opens: Vec<(ShellId, u64)> = out
+            .iter()
+            .filter_map(|c| match c {
+                Command::Tool {
+                    cmd:
+                        ToolCommand::OpenShell {
+                            session, request, ..
+                        },
+                    ..
+                } => Some((*session, *request)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opens.len(), 2);
+        assert_eq!((opens[0].0, opens[1].0), (ShellId(0), ShellId(1)));
+        assert_ne!(opens[0].1, opens[1].1);
+        // Typing goes to the session of its tab.
+        let mut out = vec![];
+        v.sessions[1].handle_events("d", &[Event::Text("x".into())], &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool {
+                cmd: ToolCommand::ShellInput {
+                    session: ShellId(1),
+                    ..
+                },
+                ..
+            }]
+        ));
     }
 }

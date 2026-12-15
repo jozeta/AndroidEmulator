@@ -109,7 +109,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Component channel (`channel`) | `stable` | Newest release channel offered for components: `stable`, `beta`, `dev`, `canary`. Applies at once. |
 | adb port (`adb_port`) | `0` (automatic) | Port of the app's private adb server. Automatic picks a free loopback port every time the app starts it; "Use with my tools" shows the one in use. A port you set is only a preference: if something already answers on it, another free port is used, since the app never uses a server it didn't start. 5037 (your normal adb) and ports below 1024 are rejected. Applies the next time the app starts. |
 | Stop devices when the app quits (`stop_devices_on_quit`) | `true` | Stops all of this app's running devices when you quit, also those still running from an earlier session. Off: they keep running and the app finds them again at its next start. |
-| Remember adb command history (`remember_history`) | `false` | Keeps the adb tab's typed lines in `history/adb.txt` (owner-only; lines that look like secrets are never written) so they are there after a restart. Off: the history lives in memory only. |
+| Remember command history, adb and Shell tabs (`remember_history`) | `false` | Keeps the adb tab's typed lines in `history/adb.txt` and the Shell tab's in `history/shell.txt` (owner-only; lines that look like secrets are never written) so they are there after a restart. Off: the histories live in memory only, and turning it off deletes both files. |
 | Saved log queries (`saved_filters`) | none | Named Logcat queries (at most 50; name up to 40 characters, query up to 500). Saved and deleted from the Logcat tab's **Saved** menu, not in the dialog; the file is readable only by you. |
 | Developer panel width (`panel_width`) | `440` | Set by dragging the window edge while the panel is open, not in the dialog. 320 to 1000 points, the same for all devices. |
 
@@ -532,6 +532,34 @@ scrollback. The shell opens when you open the tab, stays open while the panel is
 closes with the panel. If the shell ends (for example you typed `exit`) or can't open, the tab
 says "Session ended" and **Restart** opens a new one.
 
+*Several sessions.* A small tab strip above the terminal holds the sessions ("1", "2", ...). **+**
+opens another one (up to 4 per device; with 4 open it is off and says "Close a session first"),
+and the **×** beside a session closes it and ends only its adb process. Each session has its own
+screen, scrollback, search and size, and its output keeps being read while another tab shows.
+Closing the panel or stopping the device ends them all.
+
+*Search the output.* **Search** in the toolbar, ⌘F on a Mac or Ctrl+Shift+F on Windows and Linux
+(Ctrl+F stays the shell's) while the terminal has the keyboard, shows a search field in place of the
+hint line, so the terminal keeps its size. Typing searches the scrollback and the screen, ignoring
+case, and shows the newest match; Enter or ↓ goes to the next one, Shift+Enter or ↑ to the one
+before, wrapping at either end, and the terminal scrolls the match into view (at most 5000
+matches are counted). Escape in the search field, or **Done**, closes it and gives the keyboard
+back to the terminal; this is the one place where Escape doesn't go to the shell.
+
+*Save a transcript.* **Save transcript** writes the session's scrollback and screen as plain text
+to `Downloads/AndroidEmulator` (`<device>-shell-<time>.txt`, readable only by you). Each row is one
+line without trailing spaces; colours, escape sequences and control or invisible characters are
+left out, the same as for copied text.
+
+*History.* The **History** menu lists the commands typed in the Shell tab (newest first); choosing
+one pastes it at the prompt without running it, and **Clear history** forgets them. A line is kept
+when you press Enter, only if it is certain what you typed: only text, Backspace and Ctrl-U were
+used on it (not the arrows, Tab, Ctrl-R or Escape), the screen isn't a full-screen program's, and
+the screen shows it (so a password typed where the shell doesn't echo is never kept). The shell's
+own history (Up arrow) is untouched. The list lives in memory unless **Remember command history**
+is on (see the adb tab below for how it is saved and which lines are never written; the Shell tab
+uses `history/shell.txt`).
+
 The device's output is never trusted. It can't write to your clipboard, set a window title, open
 links, change the size of the grid or draw pictures; those sequences are ignored. Only the three
 questions programs need (where the cursor is, whether the terminal is OK, and what kind of
@@ -600,7 +628,7 @@ you to finish. The ones that need an app use the app context (**Use as app conte
 and are off with "Pick an app first" without one. Presets are ordinary lines: the same checks as for
 typed text apply. **Clear history** forgets the lines.
 
-*Where the history lives.* In memory only, until you turn on **Remember adb command history** in
+*Where the history lives.* In memory only, until you turn on **Remember command history** in
 Settings (`remember_history`, off by default). Then the lines are kept in
 `history/adb.txt` in the data folder (readable only by you, at most 500 lines and 256 KiB; a damaged file is
 ignored) and come back at the next start; **Clear history** also deletes the file. Typed lines can hold

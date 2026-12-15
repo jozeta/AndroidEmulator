@@ -53,8 +53,8 @@ pub struct Settings {
     /// Named log queries (default none; at most 50). Edited from the log
     /// panel, not in the settings dialog, which must carry them through.
     pub saved_filters: Vec<SavedFilter>,
-    /// Keep the adb tab's command history in a file between runs (default
-    /// off: the history lives in memory only). Lines that look like secrets
+    /// Keep the adb and Shell tabs' command histories in files between runs
+    /// (default off: they live in memory only). Lines that look like secrets
     /// are never written.
     pub remember_history: bool,
 }

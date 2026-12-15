@@ -5260,7 +5260,7 @@ mod tests {
         out.iter()
             .filter_map(|c| match c {
                 Command::Tool {
-                    cmd: aemu_core::ToolCommand::ShellInput(b),
+                    cmd: aemu_core::ToolCommand::ShellInput { bytes: b, .. },
                     ..
                 } => Some(b.clone()),
                 _ => None,
@@ -5528,7 +5528,7 @@ mod tests {
         w.open_panel(PanelKind::Shell);
         let size = vec2(884.0, 800.0);
         pass_in(&ctx, &w, vec![], 1.0, size, None);
-        assert!(lock(&w.state).tools.shell.open);
+        assert!(lock(&w.state).tools.shell.active().open);
         lock(&w.state).tools.panel = None;
         let (out, _) = pass_in(&ctx, &w, vec![], 1.1, size, None);
         let closes = out
@@ -5537,14 +5537,14 @@ mod tests {
                 matches!(
                     c,
                     Command::Tool {
-                        cmd: aemu_core::ToolCommand::CloseShell,
+                        cmd: aemu_core::ToolCommand::CloseShell { .. },
                         ..
                     }
                 )
             })
             .count();
         assert_eq!(closes, 1, "{out:?}");
-        assert!(!lock(&w.state).tools.shell.open);
+        assert!(!lock(&w.state).tools.shell.active().open);
     }
 
     #[test]

@@ -317,6 +317,69 @@ impl Terminal {
         (!text.is_empty()).then_some(text)
     }
 
+    /// Every line, the scrollback's oldest first and the screen's last, as
+    /// the device wrote it (not yet sanitised). Line `n` of the result is
+    /// the one [`scroll_to_line`](Self::scroll_to_line) takes.
+    pub fn all_rows(&mut self) -> Vec<String> {
+        let (rows, cols) = self.size();
+        let rows = usize::from(rows);
+        let screen = self.parser.screen_mut();
+        let was = screen.scrollback();
+        let len = screen.scrollback_len();
+        let mut out = Vec::with_capacity(len + rows);
+        // A view `s` rows up shows lines `len - s ..`; step a screen at a time.
+        let mut s = len;
+        loop {
+            screen.set_scrollback(s);
+            for (r, text) in screen.rows(0, cols).enumerate() {
+                if len - s + r == out.len() {
+                    out.push(text);
+                }
+            }
+            if s == 0 {
+                break;
+            }
+            s = s.saturating_sub(rows);
+        }
+        screen.set_scrollback(was);
+        out
+    }
+
+    /// The line number (see [`all_rows`](Self::all_rows)) of the top row of
+    /// the view.
+    pub fn top_line(&self) -> usize {
+        let screen = self.screen();
+        screen.scrollback_len() - screen.scrollback()
+    }
+
+    /// Scrolls so that line `line` (see [`all_rows`](Self::all_rows)) is in
+    /// view, in the middle where the scrollback allows.
+    pub fn scroll_to_line(&mut self, line: usize) {
+        let (rows, _) = self.size();
+        let len = self.screen().scrollback_len();
+        let up = (len + usize::from(rows) / 2).saturating_sub(line).min(len);
+        // A line on the screen with the output in view needs no scrolling.
+        let up = if line >= len && line - len < usize::from(rows) {
+            0
+        } else {
+            up
+        };
+        self.parser.screen_mut().set_scrollback(up);
+        self.selection = None;
+    }
+
+    /// The text typed on the cursor's line so far (from the start of the
+    /// line, across rows it wrapped from, up to the cursor), sanitised.
+    pub fn text_before_cursor(&self) -> String {
+        let screen = self.screen();
+        let (row, col) = screen.cursor_position();
+        let mut start = row;
+        while start > 0 && screen.row_wrapped(start - 1) {
+            start -= 1;
+        }
+        copyable(&screen.contents_between(start, 0, row, col))
+    }
+
     /// The runs of viewport row `row` (see [`Run`]), left to right.
     pub fn row_runs(&self, row: u16) -> Vec<Run> {
         let screen = self.screen();
@@ -374,6 +437,113 @@ impl Terminal {
         }
         runs
     }
+}
+
+/// The most hits a search keeps.
+pub const MAX_SEARCH_HITS: usize = 5_000;
+/// The longest search text (characters).
+pub const MAX_QUERY_CHARS: usize = 256;
+/// The most bytes of a saved transcript (the oldest lines go first). The
+/// scrollback can't hold this much; it is a backstop.
+pub const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
+
+/// A search in a terminal's scrollback and screen: `hits` are (line, range
+/// of characters in that line), oldest line first; `current` is the one
+/// shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchState {
+    pub query: String,
+    pub hits: Vec<(usize, std::ops::Range<usize>)>,
+    pub current: usize,
+}
+
+impl SearchState {
+    /// Moves to the next hit (`forward`, down the output) or the one before,
+    /// wrapping at either end. The line of the hit, if there is one.
+    pub fn step(&mut self, forward: bool) -> Option<usize> {
+        let n = self.hits.len();
+        if n == 0 {
+            return None;
+        }
+        self.current = if forward {
+            (self.current + 1) % n
+        } else {
+            (self.current + n - 1) % n
+        };
+        self.hits.get(self.current).map(|h| h.0)
+    }
+
+    /// "3 of 12", "No matches", or nothing without a query.
+    pub fn status(&self) -> String {
+        match self.hits.len() {
+            _ if self.query.is_empty() => String::new(),
+            0 => "No matches".into(),
+            n if n >= MAX_SEARCH_HITS => format!("{} of {n}+", self.current + 1),
+            n => format!("{} of {n}", self.current + 1),
+        }
+    }
+}
+
+/// One character folded for a case-insensitive match (one character in,
+/// one out, so positions stay put).
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// The hits of `query` in `rows`, case-insensitive: (row, range of
+/// characters), in order, not overlapping, at most [`MAX_SEARCH_HITS`].
+/// An empty query finds nothing.
+pub fn search_rows(rows: &[String], query: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+    let needle: Vec<char> = query.chars().take(MAX_QUERY_CHARS).map(fold).collect();
+    let mut hits = Vec::new();
+    if needle.is_empty() {
+        return hits;
+    }
+    for (n, row) in rows.iter().enumerate() {
+        let hay: Vec<char> = row.chars().map(fold).collect();
+        let mut at = 0;
+        while at + needle.len() <= hay.len() {
+            if hay[at..at + needle.len()] == needle[..] {
+                hits.push((n, at..at + needle.len()));
+                if hits.len() >= MAX_SEARCH_HITS {
+                    return hits;
+                }
+                at += needle.len();
+            } else {
+                at += 1;
+            }
+        }
+    }
+    hits
+}
+
+/// The terminal's scrollback and screen as plain text: one line per row,
+/// right-trimmed, sanitised as copied text is (no escape sequences, control
+/// or invisible characters), at most [`MAX_TRANSCRIPT_BYTES`] (the newest
+/// lines kept). Trailing empty rows are left out.
+pub fn transcript_text(terminal: &mut Terminal) -> String {
+    let mut lines: Vec<String> = terminal
+        .all_rows()
+        .iter()
+        .map(|r| copyable(r.trim_end()).trim_end().to_string())
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let mut total = 0;
+    let mut keep = lines.len();
+    for (i, l) in lines.iter().enumerate().rev() {
+        total += l.len() + 1;
+        if total > MAX_TRANSCRIPT_BYTES {
+            break;
+        }
+        keep = i;
+    }
+    let mut text = lines[keep..].join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
 }
 
 /// Text as it may reach the clipboard: control and invisible characters
@@ -693,6 +863,87 @@ mod tests {
         );
         t.selection = None;
         assert_eq!(t.selected_text(), None);
+    }
+
+    /// A terminal of 10 rows with `n` numbered lines, most in the scrollback.
+    fn numbered(n: usize) -> Terminal {
+        let mut t = Terminal::new(10, 40);
+        for i in 0..n {
+            t.process(format!("Line {i} end\r\n").as_bytes());
+        }
+        t
+    }
+
+    #[test]
+    fn search_finds_all_hits_case_insensitively_across_scrollback_and_screen() {
+        let mut t = numbered(100);
+        t.process(b"LINE x line");
+        let rows = t.all_rows();
+        assert_eq!(rows.len(), t.screen().scrollback_len() + 10);
+        assert!(rows[0].starts_with("Line 0 end"), "{:?}", rows[0]);
+        let hits = search_rows(&rows, "lInE");
+        // 100 numbered lines, and two on the cursor's line (on the screen).
+        assert_eq!(hits.len(), 102);
+        assert_eq!(hits[0], (0, 0..4));
+        let last_row = rows.iter().rposition(|r| r.contains("LINE x")).unwrap();
+        assert!(last_row >= t.screen().scrollback_len(), "on the screen");
+        assert_eq!(hits[100], (last_row, 0..4));
+        assert_eq!(hits[101], (last_row, 7..11));
+        // Character positions, also after a wide or non-ASCII character.
+        let rows = vec!["é日x Ab".to_string()];
+        assert_eq!(search_rows(&rows, "ab"), [(0, 4..6)]);
+        assert!(search_rows(&rows, "").is_empty());
+        // Reading the scrollback leaves the view where it was.
+        t.scroll_by(5);
+        t.all_rows();
+        assert_eq!(t.screen().scrollback(), 5);
+    }
+
+    #[test]
+    fn search_is_capped() {
+        let rows = vec!["aaaa".repeat(1000); 10];
+        assert_eq!(search_rows(&rows, "a").len(), MAX_SEARCH_HITS);
+        // An overlong query is cut, not refused.
+        let long = "a".repeat(MAX_QUERY_CHARS * 4);
+        let rows = vec!["a".repeat(MAX_QUERY_CHARS)];
+        assert_eq!(search_rows(&rows, &long).len(), 1);
+    }
+
+    #[test]
+    fn a_line_scrolls_into_view() {
+        let mut t = numbered(100);
+        let rows = t.all_rows();
+        let line = rows.iter().position(|r| r.starts_with("Line 20 ")).unwrap();
+        t.scroll_to_line(line);
+        let top = t.top_line();
+        assert!(top <= line && line < top + 10, "{top} {line}");
+        assert!(row_text(&t, (line - top) as u16).starts_with("Line 20 "));
+        // A line on the screen keeps the output in view.
+        t.scroll_to_line(rows.len() - 1);
+        assert_eq!(t.screen().scrollback(), 0);
+    }
+
+    #[test]
+    fn transcript_has_no_escape_characters() {
+        let mut t = numbered(30);
+        t.process(
+            "\x1b[31mred\x1b[0m \u{202e}rtl\u{200b} \x1b]0;title\x07bell\x07 \x1b[1mbold   \r\n"
+                .as_bytes(),
+        );
+        let text = transcript_text(&mut t);
+        assert!(text.starts_with("Line 0 end\n"), "{text:?}");
+        assert!(text.contains("red rtl bell bold\n"), "{text:?}");
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert!(!text.contains(['\u{1b}', '\u{202e}', '\u{200b}']));
+        assert!(!text.contains("title"));
+        assert!(
+            text.lines().all(|l| l == l.trim_end()),
+            "rows are right-trimmed"
+        );
+        assert!(text.ends_with("bold\n"), "no trailing empty rows: {text:?}");
     }
 
     use std::alloc::{GlobalAlloc, Layout, System};

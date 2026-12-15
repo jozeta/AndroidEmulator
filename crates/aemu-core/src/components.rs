@@ -227,6 +227,7 @@ pub(crate) async fn update_settings(
         let root = core.paths.root.clone();
         let _ = tokio::task::spawn_blocking(move || {
             crate::History::forget(&root, crate::HistoryKind::Adb);
+            crate::History::forget(&root, crate::HistoryKind::Shell);
         })
         .await;
     }

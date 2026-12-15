@@ -110,18 +110,13 @@ pub(crate) struct Live {
     pub generation: u64,
     /// The live logcat stream task (at most one per device).
     pub logcat: Option<AbortHandle>,
-    /// The open root shell session (at most one per device).
-    pub shell: Option<ShellHandle>,
-    /// Input and resizes for the shell. Created when `OpenShell` arrives (commands
-    /// arrive in order), so lines typed right after it queue in order; gone
-    /// when the shell is closed, fails to open or ends.
-    pub shell_input: Option<UnboundedSender<crate::tools::ShellMsg>>,
-    /// Renewed (from [`next_epoch`]) by every start, stop and close of
-    /// logcat / the shell, in command order. A start that finds another
-    /// number when it registers was overtaken by a stop: it ends its stream
-    /// instead of keeping it.
+    /// The shell sessions, by [`crate::ShellId`] (each its own adb child).
+    pub shells: [ShellSlot; crate::MAX_SHELLS],
+    /// Renewed (from [`next_epoch`]) by every start and stop of logcat, in
+    /// command order. A start that finds another number when it registers
+    /// was overtaken by a stop: it ends its stream instead of keeping it.
+    /// Each shell session has its own (`ShellSlot::epoch`).
     pub logcat_epoch: u64,
-    pub shell_epoch: u64,
     /// The adb tab's command that is running (at most one per device).
     pub adb_cmd: Option<AdbCmdHandle>,
     /// The file transfers (pull, push, export) that run, by epoch.
@@ -159,6 +154,39 @@ pub(crate) struct ShellHandle {
     pub task: AbortHandle,
 }
 
+/// One shell session of a device.
+pub(crate) struct ShellSlot {
+    /// The open session (none while closed or still opening).
+    pub handle: Option<ShellHandle>,
+    /// Input and resizes for the session. Created when `OpenShell` arrives
+    /// (commands arrive in order), so lines typed right after it queue in
+    /// order; gone when the session is closed, fails to open or ends.
+    pub input: Option<UnboundedSender<crate::tools::ShellMsg>>,
+    /// Renewed (from [`next_epoch`]) by every open and close of this
+    /// session, in command order; an open that finds another number when it
+    /// registers was overtaken and ends its stream instead of keeping it.
+    pub epoch: u64,
+}
+
+impl ShellSlot {
+    fn new() -> Self {
+        ShellSlot {
+            handle: None,
+            input: None,
+            epoch: next_epoch(),
+        }
+    }
+
+    /// Ends the session (and its adb process), also one still opening.
+    fn stop(&mut self) {
+        self.epoch = next_epoch();
+        self.input = None;
+        if let Some(s) = self.handle.take() {
+            s.task.abort();
+        }
+    }
+}
+
 impl Live {
     pub(crate) fn new(state: RunState, display_name: String, ctl: UnboundedSender<Ctl>) -> Self {
         Live {
@@ -177,10 +205,8 @@ impl Live {
             rooted: false,
             generation: next_epoch(),
             logcat: None,
-            shell: None,
-            shell_input: None,
+            shells: std::array::from_fn(|_| ShellSlot::new()),
             logcat_epoch: next_epoch(),
-            shell_epoch: next_epoch(),
             adb_cmd: None,
             transfers: Default::default(),
             db_copies: Vec::new(),
@@ -202,12 +228,27 @@ impl Live {
         }
     }
 
-    /// Ends the shell (and its adb process), also one that is still opening.
-    pub(crate) fn stop_shell(&mut self) {
-        self.shell_epoch = next_epoch();
-        self.shell_input = None;
-        if let Some(s) = self.shell.take() {
-            s.task.abort();
+    /// The slot of shell session `session` (none past [`crate::MAX_SHELLS`]).
+    pub(crate) fn shell(&self, session: crate::ShellId) -> Option<&ShellSlot> {
+        self.shells.get(usize::from(session.0))
+    }
+
+    pub(crate) fn shell_mut(&mut self, session: crate::ShellId) -> Option<&mut ShellSlot> {
+        self.shells.get_mut(usize::from(session.0))
+    }
+
+    /// Ends shell session `session` (and only its adb process), also one
+    /// that is still opening.
+    pub(crate) fn stop_shell(&mut self, session: crate::ShellId) {
+        if let Some(slot) = self.shell_mut(session) {
+            slot.stop();
+        }
+    }
+
+    /// Ends every shell session.
+    pub(crate) fn stop_shells(&mut self) {
+        for slot in &mut self.shells {
+            slot.stop();
         }
     }
 
@@ -219,30 +260,34 @@ impl Live {
         }
     }
 
-    /// Ends logcat, the shell and the adb tab's command.
+    /// Ends logcat, the shell sessions and the adb tab's command.
     pub(crate) fn stop_tools(&mut self) {
         self.stop_logcat();
-        self.stop_shell();
+        self.stop_shells();
         self.stop_adb_cmd();
     }
 
     /// A snapshot was loaded: adbd runs as it was saved (often not as root)
     /// and the streams of the old adbd are gone, so root is asked for again
-    /// and a running logcat and shell are ended. Returns whether each was
-    /// running, so their ends can be reported. A start still on its way is
-    /// refused when it registers (its target is of the old generation).
-    pub(crate) fn adbd_restarted(&mut self) -> (bool, Option<u64>) {
+    /// and a running logcat and shell sessions are ended. Returns whether
+    /// logcat was running and the (session, epoch) of each open shell, so
+    /// their ends can be reported. A start still on its way is refused when
+    /// it registers (its target is of the old generation).
+    pub(crate) fn adbd_restarted(&mut self) -> (bool, Vec<(crate::ShellId, u64)>) {
         self.rooted = false;
         self.generation = next_epoch();
         let logcat = self.logcat.is_some();
-        let shell = self.shell.is_some().then_some(self.shell_epoch);
+        let mut shells = Vec::new();
+        for (n, slot) in (0u8..).zip(self.shells.iter_mut()) {
+            if slot.handle.is_some() {
+                shells.push((crate::ShellId(n), slot.epoch));
+                slot.stop();
+            }
+        }
         if logcat {
             self.stop_logcat();
         }
-        if shell.is_some() {
-            self.stop_shell();
-        }
-        (logcat, shell)
+        (logcat, shells)
     }
 
     /// Drops everything that talks to the emulator. Returns the database
@@ -325,7 +370,8 @@ pub(crate) struct Core {
     /// rewritten whole through one temporary name).
     pub history_write: tokio::sync::Mutex<()>,
     /// Command-history operations in the order they arrived.
-    pub history_queue: Mutex<std::collections::VecDeque<(String, crate::HistoryOp)>>,
+    pub history_queue:
+        Mutex<std::collections::VecDeque<(String, crate::HistoryKind, crate::HistoryOp)>>,
     /// The adb port setting this run started with (0: automatic), to tell
     /// whether a changed setting needs a restart.
     pub adb_port_setting: u16,
@@ -672,7 +718,8 @@ mod tests {
         // The device stopped; the next run gets a new entry.
         let next = Live::new(RunState::Starting, "Phone".into(), tx);
         assert!(next.logcat_epoch > first.logcat_epoch);
-        assert!(next.shell_epoch > first.shell_epoch);
+        let newest = first.shells.iter().map(|s| s.epoch).max().unwrap_or(0);
+        assert!(next.shells.iter().all(|s| s.epoch > newest));
     }
 
     #[test]

@@ -863,7 +863,11 @@ mod tests {
             ToolUpdate::AppsFailed(err()),
             ToolUpdate::LogcatFailed(err()),
             ToolUpdate::ProcessesFailed(err()),
-            ToolUpdate::ShellFailed(err()),
+            ToolUpdate::ShellFailed {
+                session: aemu_core::ShellId(0),
+                request: 1,
+                error: err(),
+            },
             ToolUpdate::FilesFailed {
                 path: "/sdcard".into(),
                 error: err(),

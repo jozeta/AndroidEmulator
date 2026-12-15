@@ -741,7 +741,11 @@ pub(crate) async fn quit(core: &SharedCore, stop_devices: bool) {
     let shells: Vec<tokio::task::AbortHandle> = core
         .live()
         .values()
-        .filter_map(|l| l.shell.as_ref().map(|s| s.task.clone()))
+        .flat_map(|l| {
+            l.shells
+                .iter()
+                .filter_map(|s| s.handle.as_ref().map(|h| h.task.clone()))
+        })
         .collect();
     for l in core.live().values_mut() {
         l.stop_tools();

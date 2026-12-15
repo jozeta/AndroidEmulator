@@ -400,23 +400,32 @@ impl Tools {
                 }
             }
             // Output of a session that was closed may still arrive.
-            ToolUpdate::ShellData { epoch, bytes } => {
-                // Only the session this tab asked for (Restart replaces it).
-                if self.shell.open && self.shell.is_session(epoch) {
-                    self.shell.push_data(bytes);
+            ToolUpdate::ShellData {
+                session,
+                epoch,
+                bytes,
+            } => {
+                // Only the session its tab asked for (Restart replaces it).
+                if let Some(tab) = self.shell.live_tab(session, epoch) {
+                    tab.push_data(bytes);
                 }
             }
             ToolUpdate::ShellOpened {
+                session,
                 root,
                 epoch,
                 request,
             } => {
-                if self.shell.open && self.shell.is_request(request) {
-                    self.shell.opened(root, epoch);
+                if let Some(tab) = self.shell.tab_mut(session)
+                    && tab.open
+                    && tab.is_request(request)
+                {
+                    tab.opened(root, epoch);
                 }
             }
-            ToolUpdate::ShellStalled { epoch } => {
-                if self.shell.open && self.shell.is_session(epoch) {
+            ToolUpdate::ShellStalled { session, epoch } => {
+                if self.shell.live_tab(session, epoch).is_some() {
+                    self.shell.stalled(session);
                     self.set_notice(Message::error(UserError {
                         title: shell::SHELL_STALLED.into(),
                         next_step: String::new(),
@@ -424,23 +433,31 @@ impl Tools {
                     }));
                 }
             }
-            ToolUpdate::ShellRecovered { epoch } => {
-                if self.shell.open && self.shell.is_session(epoch) {
+            ToolUpdate::ShellRecovered { session, epoch } => {
+                if self.shell.live_tab(session, epoch).is_some() {
                     self.dismiss_stall_notice();
                 }
             }
-            ToolUpdate::ShellEnded { epoch } => {
-                if self.shell.open && self.shell.is_session(epoch) {
-                    self.shell.session_ended();
+            ToolUpdate::ShellEnded { session, epoch } => {
+                if let Some(tab) = self.shell.live_tab(session, epoch) {
+                    tab.session_ended();
                 }
             }
             ToolUpdate::AdbOutput(lines) => self.adb.push_output(lines),
             ToolUpdate::AdbDone { exit, saved } => self.adb.done(exit, &saved),
             ToolUpdate::AdbFailed(e) => self.adb.failed(&e),
             ToolUpdate::AdbHistory(lines) => self.adb.history_loaded(lines),
-            ToolUpdate::ShellFailed(e) => {
-                if self.shell.open {
-                    self.shell.failed(&e);
+            ToolUpdate::ShellHistory(lines) => self.shell.history_loaded(lines),
+            ToolUpdate::ShellFailed {
+                session,
+                request,
+                error,
+            } => {
+                if let Some(tab) = self.shell.tab_mut(session)
+                    && tab.open
+                    && tab.is_request(request)
+                {
+                    tab.failed(&error);
                 }
             }
         }
@@ -619,7 +636,7 @@ impl Tools {
             aemu_platform::reveal_in_file_manager(path);
         }
         if action.restart {
-            self.shell.restart(id, out);
+            self.shell.restart_stalled(id, out);
         }
         if action.dismissed || action.restart {
             self.dismiss_notice();
@@ -970,11 +987,13 @@ mod tests {
                 PanelKind::Shell,
                 Box::new(|t| {
                     t.apply(ToolUpdate::ShellOpened {
+                        session: aemu_core::ShellId(0),
                         root: true,
                         epoch: 1,
-                        request: t.shell.request(),
+                        request: t.shell.active().request(),
                     });
                     t.apply(ToolUpdate::ShellData {
+                        session: aemu_core::ShellId(0),
                         epoch: 1,
                         bytes: b"a\r\nb".to_vec(),
                     });
@@ -1068,8 +1087,8 @@ mod tests {
         for (name, (tools, reach)) in [("info", info), ("error", error)] {
             assert!(tools.notice.is_some(), "{name}: the notice is showing");
             assert_eq!(
-                tools.shell.term.size(),
-                plain.0.shell.term.size(),
+                tools.shell.active().terminal.size(),
+                plain.0.shell.active().terminal.size(),
                 "{name}: a notice resized the terminal"
             );
             assert_eq!(reach, plain.1, "{name}");
@@ -1084,14 +1103,18 @@ mod tests {
         let mut out = vec![];
         for pass in 0..4 {
             if pass == 1 {
-                tools.shell.start("d", &mut vec![]);
-                tools.shell.take_started();
+                tools.shell.active_mut().start("d", &mut vec![]);
+                tools.shell.active_mut().take_started();
                 tools.apply(ToolUpdate::ShellOpened {
+                    session: aemu_core::ShellId(0),
                     root: true,
                     epoch: 1,
-                    request: tools.shell.request(),
+                    request: tools.shell.active().request(),
                 });
-                tools.apply(ToolUpdate::ShellStalled { epoch: 1 });
+                tools.apply(ToolUpdate::ShellStalled {
+                    session: aemu_core::ShellId(0),
+                    epoch: 1,
+                });
             }
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1636,32 +1659,52 @@ mod tests {
     fn shell_updates_fill_end_and_fail_the_session() {
         let mut t = Tools::default();
         let data = |epoch, text: &str| ToolUpdate::ShellData {
+            session: aemu_core::ShellId(0),
             epoch,
             bytes: text.as_bytes().to_vec(),
         };
         t.apply(data(1, "late"));
-        assert!(!t.shell.term.has_pending(), "no session, no output");
-        t.shell.start("d", &mut vec![]);
+        assert!(
+            !t.shell.active_mut().terminal.has_pending(),
+            "no session, no output"
+        );
+        t.shell.active_mut().start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: true,
             epoch: 1,
-            request: t.shell.request(),
+            request: t.shell.active().request(),
         });
         t.apply(data(1, "uid=0(root)"));
-        assert!(t.shell.term.has_pending());
-        t.apply(ToolUpdate::ShellEnded { epoch: 1 });
-        assert!(t.shell.ended && !t.shell.open);
-        t.apply(ToolUpdate::ShellFailed(error("late")));
-        assert!(t.shell.failure.is_none(), "no session, nothing to fail");
-        t.shell.start("d", &mut vec![]);
-        t.apply(ToolUpdate::ShellFailed(UserError {
-            title: "Can't open the shell".into(),
-            next_step: "Try again.".into(),
-            details: String::new(),
-        }));
-        assert!(t.shell.ended);
+        assert!(t.shell.active_mut().terminal.has_pending());
+        t.apply(ToolUpdate::ShellEnded {
+            session: aemu_core::ShellId(0),
+            epoch: 1,
+        });
+        assert!(t.shell.active_mut().ended && !t.shell.active_mut().open);
+        t.apply(ToolUpdate::ShellFailed {
+            session: aemu_core::ShellId(0),
+            request: 0,
+            error: error("late"),
+        });
+        assert!(
+            t.shell.active_mut().failure.is_none(),
+            "no session, nothing to fail"
+        );
+        t.shell.active_mut().start("d", &mut vec![]);
+        let request = t.shell.active().request();
+        t.apply(ToolUpdate::ShellFailed {
+            session: aemu_core::ShellId(0),
+            request,
+            error: UserError {
+                title: "Can't open the shell".into(),
+                next_step: "Try again.".into(),
+                details: String::new(),
+            },
+        });
+        assert!(t.shell.active_mut().ended);
         assert_eq!(
-            t.shell.failure.as_deref(),
+            t.shell.active_mut().failure.as_deref(),
             Some("Can't open the shell Try again.")
         );
     }
@@ -1670,46 +1713,132 @@ mod tests {
     fn the_shell_opened_update_sets_what_the_session_is() {
         let mut t = Tools::default();
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: false,
             epoch: 1,
-            request: t.shell.request(),
+            request: t.shell.active().request(),
         });
-        assert!(!t.shell.confirmed, "no session, nothing to confirm");
-        t.shell.start("d", &mut vec![]);
+        assert!(
+            !t.shell.active_mut().confirmed,
+            "no session, nothing to confirm"
+        );
+        t.shell.active_mut().start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: false,
             epoch: 1,
-            request: t.shell.request(),
+            request: t.shell.active().request(),
         });
-        assert!(t.shell.confirmed && t.shell.plain_user);
+        assert!(t.shell.active_mut().confirmed && t.shell.active_mut().plain_user);
+    }
+
+    #[test]
+    fn sessions_are_independent() {
+        use aemu_core::{ShellId, ToolCommand};
+        let mut t = Tools::default();
+        t.shell.add_session().unwrap();
+        for (n, epoch) in [(0u8, 10u64), (1, 11)] {
+            let tab = t.shell.tab_mut(ShellId(n)).unwrap();
+            tab.start("d", &mut vec![]);
+            let request = tab.request();
+            t.apply(ToolUpdate::ShellOpened {
+                session: ShellId(n),
+                root: true,
+                epoch,
+                request,
+            });
+        }
+        let data = |session, epoch, text: &str| ToolUpdate::ShellData {
+            session: ShellId(session),
+            epoch,
+            bytes: text.as_bytes().to_vec(),
+        };
+        // Output of session 1 reaches only its tab; with session 0's epoch
+        // (or any other) it reaches none.
+        t.apply(data(1, 11, "one"));
+        t.apply(data(1, 10, "forged"));
+        t.apply(data(0, 11, "forged"));
+        let text = |t: &mut Tools, n| {
+            let tab = t.shell.tab_mut(ShellId(n)).unwrap();
+            tab.pump("d", &mut vec![]);
+            tab.terminal.screen().contents()
+        };
+        assert!(text(&mut t, 1).starts_with("one"));
+        assert!(!text(&mut t, 1).contains("forged"));
+        assert!(text(&mut t, 0).trim().is_empty());
+        // The end of session 1 ends only its tab.
+        t.apply(ToolUpdate::ShellEnded {
+            session: ShellId(1),
+            epoch: 11,
+        });
+        assert!(t.shell.tab_mut(ShellId(1)).unwrap().ended);
+        assert!(t.shell.tab_mut(ShellId(0)).unwrap().open);
+        // A failure is its open's: another request's is ignored.
+        t.apply(ToolUpdate::ShellFailed {
+            session: ShellId(0),
+            request: 0,
+            error: error("late"),
+        });
+        assert!(t.shell.tab_mut(ShellId(0)).unwrap().open);
+        // The stall notice's Restart restarts the session that stalled.
+        t.apply(ToolUpdate::ShellStalled {
+            session: ShellId(0),
+            epoch: 10,
+        });
+        t.shell.select(1);
+        let mut out = vec![];
+        t.notice_action(
+            widgets::StripAction {
+                restart: true,
+                ..Default::default()
+            },
+            "d",
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Tool {
+                    cmd: ToolCommand::OpenShell {
+                        session: ShellId(0),
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "{out:?}"
+        );
     }
 
     #[test]
     fn output_of_an_older_session_is_ignored_after_a_restart() {
         let mut t = Tools::default();
         let data = |epoch, text: &str| ToolUpdate::ShellData {
+            session: aemu_core::ShellId(0),
             epoch,
             bytes: text.as_bytes().to_vec(),
         };
         let screen = |t: &mut Tools| {
-            t.shell.pump("d", &mut vec![]);
-            t.shell.term.screen().contents()
+            t.shell.active_mut().pump("d", &mut vec![]);
+            t.shell.active_mut().terminal.screen().contents()
         };
-        t.shell.start("d", &mut vec![]);
+        t.shell.active_mut().start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: true,
             epoch: 5,
-            request: t.shell.request(),
+            request: t.shell.active().request(),
         });
         t.apply(data(5, "first"));
         assert!(screen(&mut t).contains("first"));
         // Restart: the old session's last bytes arrive after the new open.
-        t.shell.restart("d", &mut vec![]);
+        t.shell.active_mut().restart("d", &mut vec![]);
         t.apply(data(5, "stale"));
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: true,
             epoch: 6,
-            request: t.shell.request(),
+            request: t.shell.active().request(),
         });
         t.apply(data(5, "stale"));
         t.apply(data(6, "fresh"));
@@ -1724,46 +1853,61 @@ mod tests {
     #[test]
     fn a_stalled_shell_says_so_and_the_session_stays() {
         let mut t = Tools::default();
-        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
+        t.apply(ToolUpdate::ShellStalled {
+            session: aemu_core::ShellId(0),
+            epoch: 1,
+        });
         assert!(t.notice.is_none(), "no session, nothing to report");
-        t.shell.start("d", &mut vec![]);
-        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
+        t.shell.active_mut().start("d", &mut vec![]);
+        t.apply(ToolUpdate::ShellStalled {
+            session: aemu_core::ShellId(0),
+            epoch: 1,
+        });
         assert!(t.notice.is_none(), "not this session's: none opened yet");
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: true,
             epoch: 2,
-            request: t.shell.request(),
+            request: t.shell.active().request(),
         });
-        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
+        t.apply(ToolUpdate::ShellStalled {
+            session: aemu_core::ShellId(0),
+            epoch: 1,
+        });
         assert!(t.notice.is_none(), "an older session's");
-        t.apply(ToolUpdate::ShellStalled { epoch: 2 });
+        t.apply(ToolUpdate::ShellStalled {
+            session: aemu_core::ShellId(0),
+            epoch: 2,
+        });
         let notice = t.notice.as_ref().expect("a notice");
         assert!(notice.title.contains("isn't reading input"), "{notice:?}");
-        assert!(t.shell.open && !t.shell.ended);
+        assert!(t.shell.active_mut().open && !t.shell.active_mut().ended);
     }
 
     #[test]
     fn a_late_open_of_an_older_request_is_ignored() {
         let mut t = Tools::default();
-        t.shell.start("d", &mut vec![]);
-        let first = t.shell.request();
-        t.shell.restart("d", &mut vec![]);
-        let second = t.shell.request();
+        t.shell.active_mut().start("d", &mut vec![]);
+        let first = t.shell.active().request();
+        t.shell.active_mut().restart("d", &mut vec![]);
+        let second = t.shell.active().request();
         assert_ne!(first, second);
         // The first open's answer arrives after the restart: not ours.
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: false,
             epoch: 9,
             request: first,
         });
-        assert!(!t.shell.confirmed && !t.shell.is_session(9));
+        assert!(!t.shell.active_mut().confirmed && !t.shell.active_mut().is_session(9));
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: false,
             epoch: 3,
             request: second,
         });
         assert!(
-            t.shell.confirmed && t.shell.is_session(3),
+            t.shell.active_mut().confirmed && t.shell.active_mut().is_session(3),
             "by request, not by size"
         );
     }
@@ -1771,46 +1915,70 @@ mod tests {
     #[test]
     fn the_end_of_an_older_session_does_not_end_the_new_one() {
         let mut t = Tools::default();
-        t.shell.start("d", &mut vec![]);
+        t.shell.active_mut().start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: true,
             epoch: 5,
-            request: t.shell.request(),
+            request: t.shell.active().request(),
         });
-        t.shell.restart("d", &mut vec![]);
+        t.shell.active_mut().restart("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: true,
             epoch: 6,
-            request: t.shell.request(),
+            request: t.shell.active().request(),
         });
-        t.apply(ToolUpdate::ShellEnded { epoch: 5 });
-        assert!(t.shell.open && !t.shell.ended, "session 6 lives");
-        t.apply(ToolUpdate::ShellEnded { epoch: 6 });
-        assert!(t.shell.ended);
+        t.apply(ToolUpdate::ShellEnded {
+            session: aemu_core::ShellId(0),
+            epoch: 5,
+        });
+        assert!(
+            t.shell.active_mut().open && !t.shell.active_mut().ended,
+            "session 6 lives"
+        );
+        t.apply(ToolUpdate::ShellEnded {
+            session: aemu_core::ShellId(0),
+            epoch: 6,
+        });
+        assert!(t.shell.active_mut().ended);
     }
 
     #[test]
     fn the_stall_notice_is_short_goes_with_a_restart_and_with_recovery() {
         let mut t = Tools::default();
-        t.shell.start("d", &mut vec![]);
+        t.shell.active_mut().start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened {
+            session: aemu_core::ShellId(0),
             root: true,
             epoch: 1,
-            request: t.shell.request(),
+            request: t.shell.active().request(),
         });
-        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
+        t.apply(ToolUpdate::ShellStalled {
+            session: aemu_core::ShellId(0),
+            epoch: 1,
+        });
         let n = t.notice.as_ref().expect("a notice");
         assert!(n.title.len() < 40 && n.next_step.is_empty(), "{n:?}");
         assert!(n.details.contains("Restart the shell if it stays stuck"));
-        t.apply(ToolUpdate::ShellRecovered { epoch: 2 });
+        t.apply(ToolUpdate::ShellRecovered {
+            session: aemu_core::ShellId(0),
+            epoch: 2,
+        });
         assert!(t.notice.is_some(), "another session's recovery");
-        t.apply(ToolUpdate::ShellRecovered { epoch: 1 });
+        t.apply(ToolUpdate::ShellRecovered {
+            session: aemu_core::ShellId(0),
+            epoch: 1,
+        });
         assert!(t.notice.is_none(), "the shell reads again");
         // A restart takes it away too, whichever button asked for it.
-        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
+        t.apply(ToolUpdate::ShellStalled {
+            session: aemu_core::ShellId(0),
+            epoch: 1,
+        });
         assert!(t.notice.is_some());
         t.open(PanelKind::Shell);
-        t.shell.restart("d", &mut vec![]);
+        t.shell.active_mut().restart("d", &mut vec![]);
         let ctx = egui::Context::default();
         let mut out = vec![];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {

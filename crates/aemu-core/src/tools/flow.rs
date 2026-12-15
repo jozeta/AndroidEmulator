@@ -121,6 +121,7 @@ impl Flow {
         &mut self,
         core: &SharedCore,
         id: &str,
+        session: crate::ShellId,
         epoch: u64,
         bytes: Vec<u8>,
         last: bool,
@@ -128,7 +129,11 @@ impl Flow {
         if let Some((bytes, credit)) = self.admit_bytes(bytes, last) {
             core.emit(Event::Tool {
                 id: id.to_owned(),
-                update: ToolUpdate::ShellData { epoch, bytes },
+                update: ToolUpdate::ShellData {
+                    session,
+                    epoch,
+                    bytes,
+                },
                 credit,
             });
         }

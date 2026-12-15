@@ -144,10 +144,13 @@ fn settings(
         &mut draft.stop_devices_on_quit,
         "Stop devices when the app quits",
     );
-    ui.checkbox(&mut draft.remember_history, "Remember adb command history");
+    ui.checkbox(
+        &mut draft.remember_history,
+        "Remember command history (adb and Shell tabs)",
+    );
     muted(
         ui,
-        "Off: the adb tab's history lives in memory only. On: it is kept in a private file in the app's data folder; lines that look like secrets are never written, and risky commands are cut to the command name. Turning this off deletes the saved file; Clear history in the adb tab does too.",
+        "Off: the adb and Shell tabs' histories live in memory only. On: they are kept in private files in the app's data folder; lines that look like secrets are never written, risky commands are cut to the command name, and a Shell line is only kept when the screen echoed it (a password typed with echo off never is). Turning this off deletes the saved files; Clear history in either tab deletes its own.",
     );
     muted(
         ui,

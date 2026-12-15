@@ -1,4 +1,4 @@
-//! The adb tab's command history. In memory by default; a history opened with
+//! The adb and Shell tabs' command histories. In memory by default; a history opened with
 //! [`History::open`] is also kept in `<data>/history/<kind>.txt` (owner-only).
 //! The core opens one only when the user turned "Remember command history" on.
 //!
@@ -41,14 +41,14 @@ pub enum HistoryOp {
     Clear,
 }
 
-/// Runs `op` in the background, one at a time.
-pub(crate) fn run(core: &crate::state::SharedCore, id: String, op: HistoryOp) {
+/// Runs `op` on the history of `kind` in the background, one at a time.
+pub(crate) fn run(core: &crate::state::SharedCore, id: String, kind: HistoryKind, op: HistoryOp) {
     // Queued here, in the order the commands arrive; the tasks below take
     // them in that order, one at a time.
     core.history_queue
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((id, op));
+        .push_back((id, kind, op));
     let core = core.clone();
     tokio::spawn(async move {
         let _writing = core.history_write.lock().await;
@@ -58,21 +58,21 @@ pub(crate) fn run(core: &crate::state::SharedCore, id: String, op: HistoryOp) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front();
-            let Some((id, op)) = next else {
+            let Some((id, kind, op)) = next else {
                 break;
             };
-            run_one(&core, id, op).await;
+            run_one(&core, id, kind, op).await;
         }
     });
 }
 
-async fn run_one(core: &crate::state::SharedCore, id: String, op: HistoryOp) {
+async fn run_one(core: &crate::state::SharedCore, id: String, kind: HistoryKind, op: HistoryOp) {
     {
         let remember = core.settings().remember_history;
         let root = core.paths.root.clone();
         let done = tokio::task::spawn_blocking(move || {
             let mut h = if remember || op == HistoryOp::Clear {
-                History::open(&root, HistoryKind::Adb)
+                History::open(&root, kind)
             } else {
                 History::in_memory()
             };
@@ -91,7 +91,11 @@ async fn run_one(core: &crate::state::SharedCore, id: String, op: HistoryOp) {
         .await;
         match done {
             Ok(Some(lines)) => {
-                crate::tools::emit(core, &id, crate::ToolUpdate::AdbHistory(lines));
+                let update = match kind {
+                    HistoryKind::Adb => crate::ToolUpdate::AdbHistory(lines),
+                    HistoryKind::Shell => crate::ToolUpdate::ShellHistory(lines),
+                };
+                crate::tools::emit(core, &id, update);
             }
             Ok(None) => {}
             Err(_) => tracing::warn!("the command history task failed"),
@@ -103,6 +107,7 @@ async fn run_one(core: &crate::state::SharedCore, id: String, op: HistoryOp) {
 pub struct History {
     lines: Vec<String>,
     path: Option<PathBuf>,
+    kind: HistoryKind,
 }
 
 /// `am` flags that carry extra data (values the secret rules can't see).
@@ -199,6 +204,17 @@ fn persist_form(line: &str) -> Option<String> {
     }
 }
 
+/// What of `line` of a history of `kind` may be written (see [`persist_form`]).
+/// A Shell tab line is what follows `shell` in an adb tab line, so it goes
+/// through the same filter.
+fn persist_line(kind: HistoryKind, line: &str) -> Option<String> {
+    match kind {
+        HistoryKind::Adb => persist_form(line),
+        HistoryKind::Shell => persist_form(&format!("shell {line}"))
+            .and_then(|l| l.strip_prefix("shell ").map(str::to_string)),
+    }
+}
+
 /// `line` trimmed and cut to [`MAX_LINE_BYTES`] on a character boundary.
 fn clean(line: &str) -> &str {
     let mut line = line.trim();
@@ -224,6 +240,7 @@ impl History {
         History {
             lines: vec![],
             path: None,
+            kind: HistoryKind::Adb,
         }
     }
 
@@ -235,6 +252,7 @@ impl History {
         History {
             lines: read_lines(&path),
             path: Some(path),
+            kind,
         }
     }
 
@@ -258,7 +276,7 @@ impl History {
         self.lines.push(line.to_string());
         let over = self.lines.len().saturating_sub(MAX_LINES);
         self.lines.drain(..over);
-        if persist_form(line).is_some() {
+        if persist_line(self.kind, line).is_some() {
             self.save();
         }
     }
@@ -295,7 +313,12 @@ impl History {
         }
         let mut kept: Vec<String> = vec![];
         let mut bytes = 0;
-        for l in self.lines.iter().rev().filter_map(|l| persist_form(l)) {
+        for l in self
+            .lines
+            .iter()
+            .rev()
+            .filter_map(|l| persist_line(self.kind, l))
+        {
             bytes += l.len() + 1;
             if bytes > MAX_FILE_BYTES {
                 break;
@@ -550,6 +573,35 @@ mod tests {
         assert_eq!(h.lines().len(), 15, "all stay in memory");
         h.add("shell echo AAAAAAAAAAAAAAAAAAAAAAA");
         assert_eq!(written(dir.path()), "shell echo AAAAAAAAAAAAAAAAAAAAAAA\n");
+    }
+
+    #[test]
+    fn shell_lines_are_filtered_like_the_adb_tabs_shell_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("history").join("shell.txt");
+        let mut h = History::open(dir.path(), HistoryKind::Shell);
+        for line in [
+            "ls -l /sdcard",
+            "input text hunter22",
+            "setprop x password=hunter2",
+            "locksettings set-pin 1234",
+            "am start -n a/.B -e token xyz",
+            "settings put global a b",
+            "echo shell input text x",
+        ] {
+            h.add(line);
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            text,
+            "ls -l /sdcard\ninput text\nsettings put\necho shell input text x\n"
+        );
+        assert!(!text.contains("hunter2"));
+        assert_eq!(h.lines().len(), 7, "memory keeps every line");
+        assert!(
+            !dir.path().join("history").join("adb.txt").exists(),
+            "its own file"
+        );
     }
 
     #[test]

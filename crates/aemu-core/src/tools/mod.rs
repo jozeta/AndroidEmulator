@@ -26,6 +26,7 @@ mod search;
 pub use search::{LIKELY_RULE, MAX_FINDINGS, SecretFinding, parse_grep_hits};
 mod shell;
 pub(crate) use shell::ShellMsg;
+pub use shell::{MAX_SHELLS, ShellId};
 mod untar;
 
 use crate::state::{SharedCore, next_epoch, not_running, uerr};
@@ -245,21 +246,35 @@ pub enum ToolCommand {
         buffers: Vec<aemu_adb::LogBufferKind>,
     },
     StopLogcat,
-    /// Opens the terminal session at this size (rows, columns). `request`
-    /// is the caller's own number for this open; `ShellOpened` echoes it.
+    /// Opens terminal session `session` at this size (rows, columns),
+    /// replacing whatever that session ran. `request` is the caller's own
+    /// number for this open; `ShellOpened` echoes it. At most
+    /// [`MAX_SHELLS`] sessions run per device (each its own adb child).
     OpenShell {
+        session: ShellId,
         rows: u16,
         cols: u16,
         request: u64,
     },
-    /// Bytes typed into the terminal (at most 64 KiB per command).
-    ShellInput(Vec<u8>),
-    /// The terminal's grid changed size.
+    /// Bytes typed into session `session` (at most 64 KiB per command).
+    ShellInput {
+        session: ShellId,
+        bytes: Vec<u8>,
+    },
+    /// The grid of session `session` changed size.
     ShellResize {
+        session: ShellId,
         rows: u16,
         cols: u16,
     },
-    CloseShell,
+    /// Ends session `session` (and only its adb child).
+    CloseShell {
+        session: ShellId,
+    },
+    /// The Shell tab's command history file (see [`crate::HistoryOp`]),
+    /// answered with `ShellHistory`; like `AdbHistory`, touched only when
+    /// "Remember command history" is on.
+    ShellHistory(crate::HistoryOp),
     /// Run one line of the adb tab as `adb -s <this device> ...`.
     AdbRun(String),
     /// Stop the adb tab's running command.
@@ -429,12 +444,14 @@ pub enum ToolUpdate {
     /// session `epoch` (the one `ShellOpened` named: output of an older
     /// session that arrives late is the UI's to ignore).
     ShellData {
+        session: ShellId,
         epoch: u64,
         bytes: Vec<u8>,
     },
     /// The shell session `epoch` is open (always before its first output);
     /// `root` says whether it really runs as root (`id -u` was checked once).
     ShellOpened {
+        session: ShellId,
         root: bool,
         epoch: u64,
         /// The `request` of the `OpenShell` this answers.
@@ -443,14 +460,17 @@ pub enum ToolUpdate {
     /// The shell of session `epoch` stopped taking input: what is typed
     /// since is dropped, and the session ends if it doesn't recover.
     ShellStalled {
+        session: ShellId,
         epoch: u64,
     },
     /// The shell of session `epoch` takes input again after a stall.
     ShellRecovered {
+        session: ShellId,
         epoch: u64,
     },
     /// The shell session `epoch` ended.
     ShellEnded {
+        session: ShellId,
         epoch: u64,
     },
     /// Output lines of the adb tab's command (stdout and stderr).
@@ -467,6 +487,8 @@ pub enum ToolUpdate {
     /// The answer of `AdbHistory(Load)`: the saved lines, oldest first
     /// (none while "Remember command history" is off).
     AdbHistory(Vec<String>),
+    /// The answer of `ShellHistory(Load)`, like `AdbHistory`.
+    ShellHistory(Vec<String>),
     Saved {
         what: String,
         path: PathBuf,
@@ -511,8 +533,13 @@ pub enum ToolUpdate {
         pid: u32,
         error: UserError,
     },
-    /// `OpenShell` failed: no session runs, and no `ShellEnded` will follow.
-    ShellFailed(UserError),
+    /// `OpenShell` of `session` failed: no session runs there, and no
+    /// `ShellEnded` will follow. `request` is the open's own number.
+    ShellFailed {
+        session: ShellId,
+        request: u64,
+        error: UserError,
+    },
     /// `ListFiles` of `path` failed: the Files tab stops waiting for it.
     FilesFailed {
         path: String,
@@ -707,8 +734,8 @@ pub(crate) fn adbd_restarted(core: &SharedCore, id: &str) {
     if logcat {
         emit(core, id, ToolUpdate::LogcatEnded);
     }
-    if let Some(epoch) = shell {
-        emit(core, id, ToolUpdate::ShellEnded { epoch });
+    for (session, epoch) in shell {
+        emit(core, id, ToolUpdate::ShellEnded { session, epoch });
     }
 }
 
@@ -752,23 +779,45 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 ticket.epoch = l.logcat_epoch;
             }
         }
-        ToolCommand::OpenShell { .. } => {
-            if let Some(l) = core.live().get_mut(&id) {
-                l.shell_epoch = next_epoch();
-                ticket.epoch = l.shell_epoch;
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                l.shell_input = Some(tx);
-                ticket.shell_input = Some(rx);
+        ToolCommand::OpenShell {
+            session, request, ..
+        } => {
+            let mut live = core.live();
+            match live.get_mut(&id).map(|l| l.shell_mut(*session)) {
+                Some(Some(slot)) => {
+                    slot.epoch = next_epoch();
+                    ticket.epoch = slot.epoch;
+                    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                    slot.input = Some(tx);
+                    ticket.shell_input = Some(rx);
+                }
+                // Past the session limit: refused before any adb runs.
+                Some(None) => {
+                    drop(live);
+                    let update = ToolUpdate::ShellFailed {
+                        session: *session,
+                        request: *request,
+                        error: shell::too_many(),
+                    };
+                    emit(core, &id, update);
+                    return;
+                }
+                None => {}
             }
         }
-        ToolCommand::StopLogcat | ToolCommand::CloseShell | ToolCommand::CloseAll => {
+        ToolCommand::CloseShell { session } => {
+            if let Some(l) = core.live().get_mut(&id) {
+                l.stop_shell(*session);
+            }
+            return;
+        }
+        ToolCommand::StopLogcat | ToolCommand::CloseAll => {
             // Database copies are deleted after the lock is let go.
             let mut copies = Vec::new();
             let mut copying = Vec::new();
             if let Some(l) = core.live().get_mut(&id) {
                 match cmd {
                     ToolCommand::StopLogcat => l.stop_logcat(),
-                    ToolCommand::CloseShell => l.stop_shell(),
                     _ => {
                         l.stop_tools();
                         copies = std::mem::take(&mut l.db_copies);
@@ -811,19 +860,27 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             cancel_registered(core, &id, |k| k == key, note);
             return;
         }
-        ToolCommand::ShellInput(bytes) => {
-            if let Err(e) = shell::queue_input(core, &id, bytes) {
+        ToolCommand::ShellInput { session, bytes } => {
+            if let Err(e) = shell::queue_input(core, &id, *session, bytes) {
                 emit(core, &id, ToolUpdate::Failed(e));
             }
             return;
         }
-        ToolCommand::ShellResize { rows, cols } => {
+        ToolCommand::ShellResize {
+            session,
+            rows,
+            cols,
+        } => {
             // A resize with no session open is nothing to report.
-            shell::queue_resize(core, &id, *rows, *cols);
+            shell::queue_resize(core, &id, *session, *rows, *cols);
             return;
         }
         ToolCommand::AdbHistory(op) => {
-            crate::history::run(core, id, op.clone());
+            crate::history::run(core, id, crate::HistoryKind::Adb, op.clone());
+            return;
+        }
+        ToolCommand::ShellHistory(op) => {
+            crate::history::run(core, id, crate::HistoryKind::Shell, op.clone());
             return;
         }
         ToolCommand::AdbStop => {
@@ -866,7 +923,12 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::ProcessDetail(pid) => Some(*pid),
         _ => None,
     };
-    let opens_shell = matches!(cmd, ToolCommand::OpenShell { .. });
+    let opens_shell = match &cmd {
+        ToolCommand::OpenShell {
+            session, request, ..
+        } => Some((*session, *request)),
+        _ => None,
+    };
     let listed_path = match &cmd {
         ToolCommand::ListFiles(path) => Some(path.clone()),
         _ => None,
@@ -954,7 +1016,14 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     pid: detail_pid.unwrap_or_default(),
                     error,
                 }],
-                Err(e) if opens_shell => vec![ToolUpdate::ShellFailed(e)],
+                Err(error) if opens_shell.is_some() => {
+                    let (session, request) = opens_shell.unwrap_or_default();
+                    vec![ToolUpdate::ShellFailed {
+                        session,
+                        request,
+                        error,
+                    }]
+                }
                 Err(error) if read_path.is_some() => vec![ToolUpdate::FileReadFailed {
                     path: read_path.unwrap_or_default(),
                     error,
@@ -1077,13 +1146,21 @@ async fn run(
         }
         ToolCommand::ClearLogcat => one(logcat::clear(core, id).await),
         ToolCommand::OpenShell {
+            session,
             rows,
             cols,
             request,
         } => match ticket.shell_input {
-            Some(rx) => shell::open(core, id, ticket.epoch, request, rx, (rows, cols))
-                .await
-                .map(|()| vec![]),
+            Some(rx) => {
+                let o = shell::Opening {
+                    session,
+                    epoch: ticket.epoch,
+                    request,
+                };
+                shell::open(core, id, o, rx, (rows, cols))
+                    .await
+                    .map(|()| vec![])
+            }
             None => Err(not_running(id)),
         },
         ToolCommand::AdbRun(line) => match ticket.adb {
@@ -1096,12 +1173,13 @@ async fn run(
         }
         ToolCommand::PullDatabase(remote) => dbcopy::pull_database(core, id, &remote).await,
         // Done in `handle`.
-        ToolCommand::ShellInput(_)
+        ToolCommand::ShellInput { .. }
         | ToolCommand::ShellResize { .. }
         | ToolCommand::StopLogcat
-        | ToolCommand::CloseShell
+        | ToolCommand::CloseShell { .. }
         | ToolCommand::AdbStop
         | ToolCommand::AdbHistory(_)
+        | ToolCommand::ShellHistory(_)
         | ToolCommand::CancelTransfer
         | ToolCommand::CancelAction(_)
         | ToolCommand::CloseDatabase(_)
