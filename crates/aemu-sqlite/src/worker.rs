@@ -1,12 +1,14 @@
 //! A database on its own thread, so the UI never waits for SQLite.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::time::{Duration, Instant};
 
 use rusqlite::InterruptHandle;
 
-use crate::{Database, QueryResult, SqlError, TableInfo};
+use crate::{Database, QUERY_TIMEOUT, QueryResult, SqlError, TableInfo};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DbRequest {
@@ -52,89 +54,239 @@ impl DbRequest {
             | DbRequest::Count { ticket, .. } => *ticket,
         }
     }
+
+    fn kind(&self) -> ReplyKind {
+        match self {
+            DbRequest::Tables { .. } => ReplyKind::Tables,
+            DbRequest::Page { .. } | DbRequest::Query { .. } => ReplyKind::Rows,
+            DbRequest::Count { .. } => ReplyKind::Count,
+        }
+    }
+}
+
+/// Which [`DbReply`] a request gets, so the handle can answer it itself.
+#[derive(Debug, Clone, Copy)]
+enum ReplyKind {
+    Tables,
+    Rows,
+    Count,
+}
+
+/// How long the handle waits for the running request's answer before giving
+/// the thread up: SQLite can't stop inside one long opcode (an `instr` over
+/// huge strings in a hostile view), so the time limit alone isn't enough.
+pub const ANSWER_DEADLINE: Duration = Duration::from_secs(2 * QUERY_TIMEOUT.as_secs() + 2);
+/// Workers that may be given up and still running at once; past that,
+/// opening another database is refused.
+pub const MAX_ABANDONED: usize = 2;
+/// The answer for the request that didn't stop in time (and the ones queued
+/// behind it).
+pub const ABANDONED_MESSAGE: &str = "The query didn't stop in time. It keeps running in the background until you close the database or the app.";
+const STOPPED_MESSAGE: &str = "This database stopped responding. Close it and open it again.";
+const TOO_MANY_MESSAGE: &str = "Two databases are still busy with queries that didn't stop. Restart the app to open another one.";
+/// Stack of the worker thread: SQLite's parser and deep schemas recurse.
+const STACK_SIZE: usize = 8 << 20;
+
+/// Abandoned workers whose thread is still running, for the whole app.
+static ABANDONED: AtomicUsize = AtomicUsize::new(0);
+
+/// Settings a test can shorten.
+struct WorkerOptions {
+    timeout: Duration,
+    answer_deadline: Duration,
+    abandoned: &'static AtomicUsize,
 }
 
 /// What the worker thread and its handle share.
 struct Shared {
     /// The open database's interrupt handle, while there is one.
     interrupt: Mutex<Option<InterruptHandle>>,
-    /// The handle was dropped: the thread stops before the next request.
+    /// When the request running now started.
+    running: Mutex<Option<Instant>>,
+    /// The handle was dropped or gave up: the thread stops before the next
+    /// request.
     closed: AtomicBool,
+    /// The handle gave the thread up; it leaves the abandoned count when it
+    /// ends.
+    abandoned: AtomicBool,
+    abandoned_count: &'static AtomicUsize,
     /// The thread has ended (and closed the database).
     finished: Arc<AtomicBool>,
 }
 
 impl Shared {
     fn interrupt(&self) {
-        let guard = self.interrupt.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(handle) = guard.as_ref() {
+        if let Some(handle) = lock(&self.interrupt).as_ref() {
             handle.interrupt();
         }
     }
 }
 
-/// Sets `finished` when the thread ends, however it ends.
-struct Finished(Arc<AtomicBool>);
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Marks the thread's end, however it ends.
+struct Finished(Arc<Shared>);
 
 impl Drop for Finished {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        if self.0.abandoned.load(Ordering::SeqCst) {
+            self.0.abandoned_count.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.0.finished.store(true, Ordering::SeqCst);
     }
 }
 
+enum State {
+    Running,
+    /// The running request didn't answer in time; new requests are refused.
+    Abandoned,
+    /// No thread: every request gets this error.
+    Refused(SqlError),
+}
+
 /// A [`Database`] on its own thread. Requests run in order; [`DbWorker::poll`]
-/// collects the answers without waiting. Dropping the handle stops the
+/// collects the answers without waiting. A request that doesn't answer within
+/// [`ANSWER_DEADLINE`] is answered with [`ABANDONED_MESSAGE`] and the worker
+/// is given up (its thread is never joined). Dropping the handle stops the
 /// running statement and ends the thread.
 pub struct DbWorker {
     requests: mpsc::Sender<DbRequest>,
     responses: mpsc::Receiver<DbResponse>,
-    /// Answers requests itself when the thread is gone (or never started).
-    fallback: mpsc::Sender<DbResponse>,
+    /// Answers the handle gives itself.
+    local: Mutex<Vec<DbResponse>>,
+    /// Requests sent to the thread and not answered yet.
+    pending: Mutex<VecDeque<(u64, ReplyKind)>>,
+    state: Mutex<State>,
+    answer_deadline: Duration,
     shared: Arc<Shared>,
 }
 
 impl DbWorker {
     /// Starts a thread that opens `path` (see [`Database::open`]); if that
-    /// fails, every request is answered with the open error.
+    /// fails, every request is answered with the open error. Refused (every
+    /// request answered with an error) while [`MAX_ABANDONED`] given-up
+    /// workers are still running.
     pub fn spawn(path: PathBuf) -> DbWorker {
-        Self::spawn_with(move || Database::open(&path))
+        Self::spawn_with_options(
+            path,
+            WorkerOptions {
+                timeout: QUERY_TIMEOUT,
+                answer_deadline: ANSWER_DEADLINE,
+                abandoned: &ABANDONED,
+            },
+        )
     }
 
-    fn spawn_with(open: impl FnOnce() -> Result<Database, SqlError> + Send + 'static) -> DbWorker {
+    fn spawn_with_options(path: PathBuf, options: WorkerOptions) -> DbWorker {
         let (requests, request_rx) = mpsc::channel::<DbRequest>();
-        let (fallback, responses) = mpsc::channel::<DbResponse>();
+        let (out, responses) = mpsc::channel::<DbResponse>();
         let shared = Arc::new(Shared {
             interrupt: Mutex::new(None),
+            running: Mutex::new(None),
             closed: AtomicBool::new(false),
+            abandoned: AtomicBool::new(false),
+            abandoned_count: options.abandoned,
             finished: Arc::new(AtomicBool::new(false)),
         });
-        let thread_shared = Arc::clone(&shared);
-        let out = fallback.clone();
-        let started = std::thread::Builder::new()
-            .name("aemu-sqlite".into())
-            .spawn(move || serve(open, request_rx, out, thread_shared));
-        if started.is_err() {
+        let state = if options.abandoned.load(Ordering::SeqCst) >= MAX_ABANDONED {
             shared.finished.store(true, Ordering::SeqCst);
-        }
+            State::Refused(SqlError::Open(TOO_MANY_MESSAGE.into()))
+        } else {
+            let thread_shared = Arc::clone(&shared);
+            let timeout = options.timeout;
+            let started = std::thread::Builder::new()
+                .name("aemu-sqlite".into())
+                .stack_size(STACK_SIZE)
+                .spawn(move || {
+                    serve(
+                        || Database::open_with_timeout(&path, timeout),
+                        request_rx,
+                        out,
+                        thread_shared,
+                    )
+                });
+            match started {
+                Ok(_) => State::Running,
+                Err(_) => {
+                    shared.finished.store(true, Ordering::SeqCst);
+                    State::Refused(SqlError::Other(
+                        "The database worker couldn't start.".into(),
+                    ))
+                }
+            }
+        };
         DbWorker {
             requests,
             responses,
-            fallback,
+            local: Mutex::new(Vec::new()),
+            pending: Mutex::new(VecDeque::new()),
+            state: Mutex::new(state),
+            answer_deadline: options.answer_deadline,
             shared,
         }
     }
 
     /// Queues a request; its answer carries the same ticket.
     pub fn send(&self, req: DbRequest) {
-        if let Err(mpsc::SendError(req)) = self.requests.send(req) {
-            let err = SqlError::Other("The database worker has stopped.".into());
-            let _ = self.fallback.send(answer_with_error(&req, err));
-        }
+        let refusal = match &*lock(&self.state) {
+            State::Running => {
+                lock(&self.pending).push_back((req.ticket(), req.kind()));
+                match self.requests.send(req) {
+                    Ok(()) => return,
+                    Err(mpsc::SendError(req)) => {
+                        lock(&self.pending).retain(|(t, _)| *t != req.ticket());
+                        (
+                            req,
+                            SqlError::Other("The database worker has stopped.".into()),
+                        )
+                    }
+                }
+            }
+            State::Abandoned => (req, SqlError::Other(STOPPED_MESSAGE.into())),
+            State::Refused(e) => (req, e.clone()),
+        };
+        let (req, err) = refusal;
+        lock(&self.local).push(error_answer(req.ticket(), req.kind(), err));
     }
 
-    /// Answers that have arrived since the last poll, in request order.
+    /// Answers that have arrived since the last poll, in request order. Also
+    /// gives the worker up when the running request is past the deadline.
     pub fn poll(&self) -> Vec<DbResponse> {
-        self.responses.try_iter().collect()
+        let mut out: Vec<DbResponse> = std::mem::take(&mut *lock(&self.local));
+        let mut state = lock(&self.state);
+        if !matches!(*state, State::Running) {
+            return out;
+        }
+        for response in self.responses.try_iter() {
+            lock(&self.pending).retain(|(t, _)| *t != response.ticket);
+            out.push(response);
+        }
+        let stuck = {
+            let running = lock(&self.shared.running);
+            // Marked while the thread is inside the request (it clears
+            // `running` under this lock), so it sees the mark when it ends.
+            let stuck = running.is_some_and(|start| start.elapsed() > self.answer_deadline);
+            if stuck {
+                self.shared.abandoned.store(true, Ordering::SeqCst);
+                self.shared.abandoned_count.fetch_add(1, Ordering::SeqCst);
+                self.shared.closed.store(true, Ordering::SeqCst);
+            }
+            stuck
+        };
+        if stuck {
+            *state = State::Abandoned;
+            self.shared.interrupt();
+            for (ticket, kind) in lock(&self.pending).drain(..) {
+                out.push(error_answer(
+                    ticket,
+                    kind,
+                    SqlError::Other(ABANDONED_MESSAGE.into()),
+                ));
+            }
+        }
+        out
     }
 
     /// Stops the statement that is running now (its answer is a "cancelled"
@@ -163,13 +315,14 @@ fn serve(
     out: mpsc::Sender<DbResponse>,
     shared: Arc<Shared>,
 ) {
-    let _finished = Finished(Arc::clone(&shared.finished));
+    let _finished = Finished(Arc::clone(&shared));
     let db = open();
     if let Ok(db) = &db {
-        *shared.interrupt.lock().unwrap_or_else(|e| e.into_inner()) = Some(db.interrupt_handle());
+        *lock(&shared.interrupt) = Some(db.interrupt_handle());
         // Dropped before the first statement: a drop that raced the open
         // would otherwise find no handle to interrupt.
         if shared.closed.load(Ordering::SeqCst) {
+            *lock(&shared.interrupt) = None;
             return;
         }
     }
@@ -177,16 +330,18 @@ fn serve(
         if shared.closed.load(Ordering::SeqCst) {
             break;
         }
+        *lock(&shared.running) = Some(Instant::now());
         let response = match &db {
             Ok(db) => handle(db, req),
-            Err(e) => answer_with_error(&req, e.clone()),
+            Err(e) => error_answer(req.ticket(), req.kind(), e.clone()),
         };
-        if out.send(response).is_err() {
+        *lock(&shared.running) = None;
+        if shared.closed.load(Ordering::SeqCst) || out.send(response).is_err() {
             break;
         }
     }
     // Forget the handle before the database closes.
-    *shared.interrupt.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *lock(&shared.interrupt) = None;
 }
 
 fn handle(db: &Database, req: DbRequest) -> DbResponse {
@@ -211,16 +366,13 @@ fn handle(db: &Database, req: DbRequest) -> DbResponse {
     DbResponse { ticket, reply }
 }
 
-fn answer_with_error(req: &DbRequest, err: SqlError) -> DbResponse {
-    let reply = match req {
-        DbRequest::Tables { .. } => DbReply::Tables(Err(err)),
-        DbRequest::Page { .. } | DbRequest::Query { .. } => DbReply::Rows(Err(err)),
-        DbRequest::Count { .. } => DbReply::Count(Err(err)),
+fn error_answer(ticket: u64, kind: ReplyKind, err: SqlError) -> DbResponse {
+    let reply = match kind {
+        ReplyKind::Tables => DbReply::Tables(Err(err)),
+        ReplyKind::Rows => DbReply::Rows(Err(err)),
+        ReplyKind::Count => DbReply::Count(Err(err)),
     };
-    DbResponse {
-        ticket: req.ticket(),
-        reply,
-    }
+    DbResponse { ticket, reply }
 }
 
 #[cfg(test)]
@@ -372,5 +524,111 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(done.load(Ordering::SeqCst));
+    }
+
+    fn counter(start: usize) -> &'static AtomicUsize {
+        Box::leak(Box::new(AtomicUsize::new(start)))
+    }
+
+    #[test]
+    fn answer_deadline_matches_the_ruling() {
+        assert_eq!(
+            ANSWER_DEADLINE,
+            2 * crate::QUERY_TIMEOUT + Duration::from_secs(2)
+        );
+        assert_eq!(MAX_ABANDONED, 2);
+    }
+
+    /// The reviewer's probe: one `instr` opcode over 1.6 M characters runs
+    /// about 11 s and never reaches the progress handler.
+    #[test]
+    fn a_query_that_does_not_stop_is_abandoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slow.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t(a); INSERT INTO t VALUES(1);
+             CREATE VIEW top AS SELECT instr(printf('%.*c', 1600000, 'a'),
+               printf('%.*c', 800000, 'a') || 'b') AS x FROM t;",
+        )
+        .unwrap();
+        drop(conn);
+        let abandoned = counter(0);
+        let worker = DbWorker::spawn_with_options(
+            path,
+            WorkerOptions {
+                timeout: Duration::from_millis(300),
+                answer_deadline: Duration::from_secs(1),
+                abandoned,
+            },
+        );
+        worker.send(DbRequest::Query {
+            ticket: 5,
+            sql: "SELECT * FROM top".into(),
+        });
+        worker.send(DbRequest::Count {
+            ticket: 6,
+            table: "t".into(),
+        });
+        let start = Instant::now();
+        let got = wait_for(&worker, 2, Duration::from_secs(5));
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        let gave_up = SqlError::Other(ABANDONED_MESSAGE.into());
+        assert_eq!(
+            got,
+            vec![
+                DbResponse {
+                    ticket: 5,
+                    reply: DbReply::Rows(Err(gave_up.clone()))
+                },
+                DbResponse {
+                    ticket: 6,
+                    reply: DbReply::Count(Err(gave_up))
+                },
+            ]
+        );
+        assert_eq!(abandoned.load(Ordering::SeqCst), 1);
+        // The database refuses new requests until it is opened again.
+        worker.send(DbRequest::Tables { ticket: 7 });
+        let got = wait_for(&worker, 1, Duration::from_secs(1));
+        assert!(
+            matches!(
+                &got[..],
+                [DbResponse {
+                    ticket: 7,
+                    reply: DbReply::Tables(Err(SqlError::Other(_)))
+                }]
+            ),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn too_many_abandoned_workers_refuse_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = DbWorker::spawn_with_options(
+            sample(dir.path()),
+            WorkerOptions {
+                timeout: Duration::from_millis(300),
+                answer_deadline: Duration::from_secs(1),
+                abandoned: counter(MAX_ABANDONED),
+            },
+        );
+        worker.send(DbRequest::Tables { ticket: 1 });
+        let got = wait_for(&worker, 1, Duration::from_secs(2));
+        assert!(
+            matches!(
+                &got[..],
+                [DbResponse {
+                    ticket: 1,
+                    reply: DbReply::Tables(Err(SqlError::Open(_)))
+                }]
+            ),
+            "{got:?}"
+        );
     }
 }

@@ -54,8 +54,9 @@ const MAX_COLUMNS: usize = 1_000;
 /// Expression nesting a statement may have.
 const MAX_EXPR_DEPTH: i32 = 100;
 /// Largest string or blob SQLite will hold (a stored value or one a function
-/// such as `zeroblob` builds).
-const MAX_VALUE_LEN: i32 = 64 << 20;
+/// such as `zeroblob` builds); a result holding a larger stored value fails
+/// with "too big to show".
+const MAX_VALUE_LEN: i32 = 16 << 20;
 /// SQLite's heap, process-wide (only this crate uses SQLite): sorts and temp
 /// tables live in memory and fail cleanly past this instead of exhausting it.
 const HEAP_LIMIT: i64 = 512 << 20;
@@ -167,6 +168,18 @@ fn authorize(ctx: &AuthContext<'_>) -> Authorization {
         AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
             Authorization::Allow
         }
+        // FTS3/4/5 and R-tree prepare their shadow-table statements (and
+        // FTS5 reads `PRAGMA data_version`) when a query first touches them.
+        // Preparing a write is harmless here: nothing can write (read-only
+        // open, query_only), and `Database::query` runs only statements that
+        // SQLite reports read-only, so the user's own INSERT stays refused.
+        AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. } => {
+            Authorization::Allow
+        }
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value: None,
+        } if pragma_name.eq_ignore_ascii_case("data_version") => Authorization::Allow,
         AuthAction::Function { function_name }
             if !UNSAFE_FUNCTIONS
                 .iter()
@@ -227,6 +240,7 @@ impl Database {
         ] {
             conn.set_db_config(config, on).map_err(open_err)?;
         }
+        disable_load_extension(&conn)?;
         let guard = Arc::new(Guard {
             restricted: AtomicBool::new(true),
             base: Instant::now(),
@@ -276,11 +290,19 @@ impl Database {
         // Limits that also bind the schema's own SQL are set once it is
         // loaded, so a legitimate large schema still opens; they bind every
         // statement run from now on.
+        // Several cap the work one opcode can do, which the progress handler
+        // can't interrupt (see `worker::ANSWER_DEADLINE` for the last layer).
         for (limit, value) in [
             (Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_LEN as i32),
             (Limit::SQLITE_LIMIT_EXPR_DEPTH, MAX_EXPR_DEPTH),
             (Limit::SQLITE_LIMIT_COLUMN, MAX_COLUMNS as i32),
             (Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_LEN),
+            (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 1_000),
+            (Limit::SQLITE_LIMIT_FUNCTION_ARG, 16),
+            (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 100),
+            (Limit::SQLITE_LIMIT_VDBE_OP, 250_000),
+            (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 1),
+            (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
         ] {
             db.conn.set_limit(limit, value).map_err(open_err)?;
         }
@@ -446,6 +468,9 @@ impl Database {
                 SqlError::Denied(message)
             }
             Some(ErrorCode::TooBig) if message.contains("statement too long") => SqlError::TooLong,
+            Some(ErrorCode::TooBig) => {
+                SqlError::Other("A value in the result is too big to show (over 16 MiB).".into())
+            }
             Some(ErrorCode::Unknown)
                 if message.starts_with("unsafe use of") || message.contains("not authorized") =>
             {
@@ -461,25 +486,31 @@ impl Database {
 }
 
 /// Real names and kinds of the tables and views, by name (our own statement:
-/// run it unrestricted).
+/// run it unrestricted). A name that isn't valid UTF-8 can't be named back
+/// in a request, so it is left out rather than failing the whole list.
 fn raw_tables(conn: &Connection) -> rusqlite::Result<Vec<(String, TableKind)>> {
     let mut stmt = conn.prepare(
-        "SELECT name, type FROM main.sqlite_master
+        "SELECT name, type = 'view' FROM main.sqlite_master
          WHERE type IN ('table', 'view') AND typeof(name) = 'text'
          ORDER BY name LIMIT ?1",
     )?;
-    let rows = stmt.query_map([MAX_TABLES as i64], |row| {
-        let kind: String = row.get(1)?;
-        Ok((
-            row.get::<_, String>(0)?,
-            if kind == "view" {
-                TableKind::View
-            } else {
-                TableKind::Table
-            },
-        ))
-    })?;
-    rows.collect()
+    let mut rows = stmt.query([MAX_TABLES as i64])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let ValueRef::Text(bytes) = row.get_ref(0)? else {
+            continue;
+        };
+        let Ok(name) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let kind = if row.get::<_, bool>(1)? {
+            TableKind::View
+        } else {
+            TableKind::Table
+        };
+        out.push((name.to_string(), kind));
+    }
+    Ok(out)
 }
 
 /// Real column names and declared types of a table or view (our own
@@ -517,6 +548,17 @@ fn check_file(path: &Path) -> Result<(), SqlError> {
     if meta.len() == 0 {
         return Err(SqlError::Open("the file is empty.".into()));
     }
+    // SQLite opens `<name>-wal` beside the file by itself: it must be a
+    // regular file too, never a link out of the private folder.
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if let Ok(wal_meta) = std::fs::symlink_metadata(&wal)
+        && !wal_meta.file_type().is_file()
+    {
+        return Err(SqlError::Open(
+            "the write-ahead log beside it is not a regular file.".into(),
+        ));
+    }
     let mut header = [0u8; 100];
     let read = std::fs::File::open(path)
         .and_then(|f| f.take(100).read(&mut header))
@@ -524,6 +566,30 @@ fn check_file(path: &Path) -> Result<(), SqlError> {
     if read < MAGIC.len() || &header[..MAGIC.len()] != MAGIC {
         return Err(SqlError::Open(
             "this is not a SQLite database (the file header doesn't match).".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Turns off the C-level extension loading switch (rusqlite has no setting
+/// for it, and this SQLite build compiles loading in). The SQL function
+/// `load_extension` is off too, and refused by the authorizer.
+fn disable_load_extension(conn: &Connection) -> Result<(), SqlError> {
+    use rusqlite::ffi;
+    let mut now: std::ffi::c_int = -1;
+    // SAFETY: `conn` is an open connection, so its handle is valid for the
+    // call; this option takes an int (0 = off) and an int* for the new value.
+    let rc = unsafe {
+        ffi::sqlite3_db_config(
+            conn.handle(),
+            ffi::SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
+            0 as std::ffi::c_int,
+            &mut now as *mut std::ffi::c_int,
+        )
+    };
+    if rc != ffi::SQLITE_OK || now != 0 {
+        return Err(SqlError::Open(
+            "extension loading could not be turned off.".into(),
         ));
     }
     Ok(())
@@ -1132,6 +1198,157 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
         assert!(!dir.path().join("app.db-journal").exists());
+    }
+
+    #[test]
+    fn fts_and_rtree_tables_are_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE VIRTUAL TABLE f4 USING fts4(body); INSERT INTO f4 VALUES('hello');
+             CREATE VIRTUAL TABLE f5 USING fts5(body); INSERT INTO f5 VALUES('hello');
+             CREATE VIRTUAL TABLE r USING rtree(id, a, b); INSERT INTO r VALUES(1, 0, 1);",
+        );
+        // A fresh connection, as the viewer has.
+        let db = Database::open(&path).unwrap();
+        for table in ["f4", "f5", "r"] {
+            let q = db.query(&format!("SELECT * FROM {table}"));
+            assert!(matches!(&q, Ok(r) if r.rows.len() == 1), "{table}: {q:?}");
+            let p = db.page(table, None, 0, 10);
+            assert!(
+                matches!(&p, Ok(r) if r.rows.len() == 1),
+                "{table} page: {p:?}"
+            );
+        }
+        let m = db
+            .query("SELECT body FROM f5 WHERE f5 MATCH 'hello'")
+            .unwrap();
+        assert_eq!(m.rows, vec![vec![Cell::Text("hello".into())]]);
+        for sql in [
+            "INSERT INTO f5 VALUES('x')",
+            "INSERT INTO f4 VALUES('x')",
+            "DELETE FROM r",
+            "UPDATE f5 SET body = 'y'",
+            "PRAGMA data_version=1",
+            "PRAGMA journal_mode",
+        ] {
+            let r = db.query(sql);
+            assert!(matches!(r, Err(SqlError::Denied(_))), "{sql}: {r:?}");
+        }
+        assert_eq!(db.count("f5").unwrap(), 1);
+    }
+
+    #[test]
+    fn layered_limits_are_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        for (limit, value) in [
+            (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 1_000),
+            (Limit::SQLITE_LIMIT_FUNCTION_ARG, 16),
+            (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 100),
+            (Limit::SQLITE_LIMIT_VDBE_OP, 250_000),
+            (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 1),
+            (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
+            (Limit::SQLITE_LIMIT_LENGTH, 16 << 20),
+            (Limit::SQLITE_LIMIT_ATTACHED, 0),
+        ] {
+            assert_eq!(db.conn.limit(limit).unwrap(), value, "{limit:?}");
+        }
+        let pattern = "%".repeat(1_001);
+        assert!(db.query(&format!("SELECT 'a' LIKE '{pattern}'")).is_err());
+        let args: Vec<String> = (0..17).map(|i| i.to_string()).collect();
+        assert!(
+            db.query(&format!("SELECT max({})", args.join(",")))
+                .is_err()
+        );
+        let compound: Vec<String> = (0..101).map(|i| format!("SELECT {i}")).collect();
+        assert!(db.query(&compound.join(" UNION ")).is_err());
+        assert!(db.query("SELECT zeroblob(20000000)").is_err());
+    }
+
+    #[test]
+    fn a_value_over_the_length_limit_is_too_big_to_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE big(b); INSERT INTO big VALUES (zeroblob(17000000));",
+        );
+        let db = Database::open(&path).unwrap();
+        let r = db.query("SELECT b FROM big");
+        assert!(
+            matches!(&r, Err(SqlError::Other(m)) if m.contains("too big to show")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn load_extension_switch_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&sample(dir.path())).unwrap();
+        let mut on: std::ffi::c_int = -1;
+        // SAFETY: a live handle; -1 only reads the setting into `on`.
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_db_config(
+                db.conn.handle(),
+                rusqlite::ffi::SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,
+                -1 as std::ffi::c_int,
+                &mut on as *mut std::ffi::c_int,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(on, 0);
+    }
+
+    #[test]
+    fn trusted_schema_refuses_unsafe_functions_in_the_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            // The writer refuses the unsafe function in a generated column
+            // too, so the schema entry is forged.
+            "CREATE TABLE g(a, b AS (abs(a)));
+             INSERT INTO g(a) VALUES (1);
+             PRAGMA writable_schema=ON;
+             UPDATE sqlite_master SET sql = 'CREATE TABLE g(a, b AS (fts3_tokenizer(''simple'')))'
+               WHERE name = 'g';
+             PRAGMA writable_schema=OFF;",
+        );
+        // With trusted_schema=OFF SQLite refuses the schema itself.
+        let r = Database::open(&path);
+        assert!(
+            matches!(&r, Err(SqlError::Open(m)) if m.contains("unsafe use of fts3_tokenizer")),
+            "{:?}",
+            r.err()
+        );
+    }
+
+    #[test]
+    fn names_that_are_not_utf8_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(
+            dir.path(),
+            "CREATE TABLE t(a);
+             PRAGMA writable_schema=ON;
+             INSERT INTO sqlite_master VALUES ('view', CAST(x'61ff' AS TEXT), CAST(x'61ff' AS TEXT), 0,
+               CAST(x'4352454154452056494557202261ff222041532053454c4543542031' AS TEXT));
+             PRAGMA writable_schema=OFF;",
+        );
+        let db = Database::open(&path).unwrap();
+        let names: Vec<String> = db.tables().unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, vec!["t"]);
+        assert_eq!(db.count("t").unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_wal_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample(dir.path());
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("other-wal");
+        std::fs::write(&target, b"").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("app.db-wal")).unwrap();
+        assert!(matches!(Database::open(&path), Err(SqlError::Open(_))));
     }
 
     #[test]

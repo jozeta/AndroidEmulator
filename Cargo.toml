@@ -22,8 +22,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 quick-xml = "0.42"
 regex = "1"
 # Bundled SQLite (public domain) built from source; `hooks` gives the
-# authorizer and progress handler, `limits` gives sqlite3_limit. No
-# `load_extension` feature: extensions can never be loaded.
+# authorizer and progress handler, `limits` gives sqlite3_limit. Without
+# rusqlite's `load_extension` feature there is no Rust API to load one, but the
+# bundled build still compiles loading in: aemu-sqlite switches it off on each
+# connection and its authorizer refuses the `load_extension` SQL function.
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks", "limits"] }
 sha1 = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate"] }
