@@ -394,8 +394,8 @@ user storage: shared storage (`/sdcard` and its real places under `/storage` and
 `/data/local/tmp` and an app's data folder (`/data/data/<package>`; on a Play Store device only
 for a debuggable app, through `run-as`), and never on those folders themselves. Everything else
 (system folders, `/data/system`, `/cache`, ...) is refused with "Outside app and user storage"; use
-the Shell tab for those. The folder is resolved on the device first, so a link that leads out of
-these places is refused too; the delete question names the link when the folder is reached through
+the Shell tab for those. The device itself checks the real folder (after following links) again
+before anything changes, so a link that leads out of these places is refused too; the delete question names the link when the folder is reached through
 one, and deleting a link says it removes the link, not its target. **Columns** shows each
 row's mode, owner and group, and SELinux label (blank when the device's `ls` can't print it; rows whose columns can't be read are counted in a notice). The list is read again
 after a change and the notice says what was done.
