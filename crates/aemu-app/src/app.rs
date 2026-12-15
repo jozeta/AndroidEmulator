@@ -14,11 +14,13 @@ use crate::view_state::{Effect, ViewState};
 use crate::widgets;
 use crate::widgets::Message;
 use crate::wizard::{self, WizardState, WizardView};
+use aemu_core::Event;
 use aemu_core::{AppPaths, Command, ComponentsView, CoreHandle, Settings, ToolCommand, ToolUpdate};
 use aemu_platform::Host;
 use egui::{CentralPanel, Frame, Id, Margin, Modal, Panel, RichText, Ui};
 use std::collections::BTreeMap;
-use std::sync::mpsc::TryRecvError;
+use std::collections::BTreeSet;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Events handled per frame; more means another frame right away.
@@ -95,13 +97,42 @@ pub struct App {
 /// `request_repaint` targets the viewport whose pass is running at that
 /// moment, so a wake-up during a device window's pass was lost and, with it,
 /// the frame store's one pending `FrameReady` (the window froze).
-/// A new frame wakes only its device's window, which fetches it itself (a
-/// hidden main window is repainted at most 10 times a second).
+/// A new frame also wakes its device's window, which fetches it itself (a
+/// hidden main window is repainted at most 10 times a second); the main
+/// window is woken for every event, so the queue never piles up.
 fn core_waker(ctx: egui::Context) -> aemu_core::Waker {
-    Box::new(move |frame_of| match frame_of {
-        Some(id) => ctx.request_repaint_of(crate::device_window::viewport_for(id)),
-        None => ctx.request_repaint_of(egui::ViewportId::ROOT),
+    Box::new(move |frame_of| {
+        if let Some(id) = frame_of {
+            ctx.request_repaint_of(crate::device_window::viewport_for(id));
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     })
+}
+
+/// Takes up to `max` events from the core, and whether more may be waiting
+/// (`Err` if the core is gone). A `FrameReady` for a device that already has
+/// one in the batch, with no other event after it, is dropped and not
+/// counted: the store keeps only the newest frame, so one read is enough.
+fn take_events(rx: &Receiver<Event>, max: usize) -> (Vec<Event>, Result<bool, ()>) {
+    let mut batch = Vec::new();
+    // Devices whose `FrameReady` in the batch nothing has followed yet.
+    let mut framed: BTreeSet<String> = BTreeSet::new();
+    while batch.len() < max {
+        match rx.try_recv() {
+            Ok(Event::FrameReady(id)) => {
+                if framed.insert(id.clone()) {
+                    batch.push(Event::FrameReady(id));
+                }
+            }
+            Ok(event) => {
+                framed.clear();
+                batch.push(event);
+            }
+            Err(TryRecvError::Empty) => return (batch, Ok(false)),
+            Err(TryRecvError::Disconnected) => return (batch, Err(())),
+        }
+    }
+    (batch, Ok(true))
 }
 
 impl App {
@@ -132,19 +163,11 @@ impl App {
 
     /// Takes up to [`EVENTS_PER_FRAME`] events from the core.
     fn drain_events(&mut self, ctx: &egui::Context) {
-        let mut batch = Vec::new();
-        while batch.len() < EVENTS_PER_FRAME {
-            match self.core.events.try_recv() {
-                Ok(event) => batch.push(event),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.state.core_disconnected();
-                    break;
-                }
-            }
-        }
-        if batch.len() == EVENTS_PER_FRAME {
-            ctx.request_repaint();
+        let (batch, more) = take_events(&self.core.events, EVENTS_PER_FRAME);
+        match more {
+            Ok(true) => ctx.request_repaint(),
+            Ok(false) => {}
+            Err(()) => self.state.core_disconnected(),
         }
         for effect in self.state.apply_batch(batch) {
             match effect {
@@ -686,12 +709,52 @@ mod tests {
     }
 
     #[test]
-    fn a_new_frame_wakes_its_device_window_directly() {
+    fn a_new_frame_wakes_its_device_window_and_the_main_window() {
         // The window fetches the frame itself, so a hidden main window
-        // (repainted at most 10 times a second) doesn't slow it down.
+        // (repainted at most 10 times a second) doesn't slow it down; the
+        // main window still drains the event queue.
         let (by_wake, device) = woken_during_a_device_pass(Some("d"));
-        assert_eq!(by_wake, vec![device]);
+        assert_eq!(by_wake, vec![device, egui::ViewportId::ROOT]);
         assert_ne!(device, egui::ViewportId::ROOT);
+    }
+
+    #[test]
+    fn one_main_window_pass_drains_a_backlog_of_frames() {
+        // Device windows read the frames between two main window passes,
+        // so one `FrameReady` per frame piles up in the queue.
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..(EVENTS_PER_FRAME * 4) {
+            tx.send(Event::FrameReady("d".into())).unwrap();
+        }
+        let (batch, more) = take_events(&rx, EVENTS_PER_FRAME);
+        assert!(matches!(batch.as_slice(), [Event::FrameReady(id)] if id == "d"));
+        assert_eq!(more, Ok(false));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn frames_are_merged_only_up_to_another_event() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for e in [
+            Event::FrameReady("a".into()),
+            Event::FrameReady("b".into()),
+            Event::FrameReady("a".into()),
+            Event::StreamEnded("a".into()),
+            Event::FrameReady("a".into()),
+            Event::FrameReady("a".into()),
+        ] {
+            tx.send(e).unwrap();
+        }
+        let (batch, _) = take_events(&rx, EVENTS_PER_FRAME);
+        let names: Vec<String> = batch
+            .iter()
+            .map(|e| match e {
+                Event::FrameReady(id) => format!("frame {id}"),
+                Event::StreamEnded(id) => format!("end {id}"),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(names, ["frame a", "frame b", "end a", "frame a"]);
     }
 
     /// The viewports `core_waker` asks to repaint for `frame_of`, called
