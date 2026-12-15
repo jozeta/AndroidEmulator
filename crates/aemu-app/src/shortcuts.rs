@@ -45,6 +45,8 @@ pub const SHORTCUTS: &[Shortcut] = &[
     tool(Tool::Snapshot, Key::S, true, "Snapshots"),
     tool(Tool::Settings, Key::A, true, "Android settings"),
     tool(Tool::Library, Key::L, false, "Library"),
+    tool(Tool::InstallApk, Key::I, false, "Install APK"),
+    tool(Tool::Tools, Key::D, false, "Developer tools"),
     Shortcut {
         action: ShortcutAction::ShowShortcuts,
         key: Key::Slash,
@@ -93,7 +95,7 @@ pub fn viewport() -> egui::ViewportId {
 pub fn show_window(ctx: &egui::Context) -> bool {
     let builder = egui::ViewportBuilder::default()
         .with_title("Keyboard shortcuts — AndroidEmulator")
-        .with_inner_size([340.0, 440.0])
+        .with_inner_size([340.0, 480.0])
         .with_resizable(false);
     ctx.show_viewport_immediate(viewport(), builder, |ui, _class| {
         egui::CentralPanel::default().show(ui, |ui| {
@@ -230,6 +232,8 @@ mod tests {
             ("Snapshots", "⌘⇧S"),
             ("Android settings", "⌘⇧A"),
             ("Library", "⌘L"),
+            ("Install APK", "⌘I"),
+            ("Developer tools", "⌘D"),
             ("Shortcuts", "⌘/"),
         ];
         let want: Vec<(&str, String)> = want.iter().map(|(l, t)| (*l, t.to_string())).collect();

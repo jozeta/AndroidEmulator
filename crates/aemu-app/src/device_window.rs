@@ -1,5 +1,6 @@
-//! One window per open device: the screen, a narrow toolbar on the right
-//! and mouse/keyboard input.
+//! One window per open device: the screen, a narrow toolbar on the right,
+//! the developer tools panel beside it when open, mouse/keyboard input and
+//! files dropped on the window.
 //!
 //! Each window is a deferred egui viewport. Its draw callback runs on its
 //! own schedule, so everything it needs lives in a [`WindowState`] behind a
@@ -8,20 +9,25 @@
 //! while the lock is held and sent after it is released.
 
 use crate::model::{format_bytes, is_active, valid_snapshot_name};
+use crate::panels::{self, PANEL_WIDTH, Tools, drop_commands, plan_drop, window_size_with_panel};
+use crate::pickers::{self, Pick};
 use crate::shortcuts::{self, ShortcutAction};
 use crate::theme::{self, Palette};
 use crate::toolbar::{
-    self, NAV_BAR, NAV_BAR_HEIGHT, Slot, TOOLBAR, TOOLBAR_WIDTH, Tool, ToolAction, ToolButton,
+    self, BUTTON_SIZE, NAV_BAR, NAV_BAR_HEIGHT, TOOLBAR_WIDTH, Tool, ToolAction, ToolButton,
 };
 use crate::view_state::WindowEvent;
 use crate::widgets::{muted, primary_button, state_color, truncate};
-use aemu_core::{Command, DeviceSummary, Frame, KeyPress, RunState, map_view_to_device};
+use aemu_core::{
+    Command, DeviceSummary, Frame, KeyPress, RunState, ToolUpdate, map_view_to_device,
+};
 use egui::{
     Button, CentralPanel, Color32, Context, Id, Modal, Panel, Pos2, Rect, RectAlign, RichText,
     Role, ScrollArea, Sense, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportBuilder,
     ViewportCommand, ViewportId, WidgetInfo, vec2,
 };
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -40,10 +46,9 @@ const MAX_WIDTH_SHARE: f32 = 0.9;
 const MAX_HEIGHT_SHARE: f32 = 0.9;
 /// Screen height when the monitor size is unknown.
 const FALLBACK_SCREEN_HEIGHT: f32 = 900.0;
-/// The toolbar's buttons need this much height.
+/// The least window height; the toolbar fits it with its smallest buttons.
 const MIN_HEIGHT: f32 = 320.0;
 const MIN_SCREEN_WIDTH: f32 = 160.0;
-const BUTTON_SIZE: f32 = 36.0;
 const NAME_LIMIT: usize = 60;
 const NAME_RULE: &str = "Use 1 to 40 letters, digits, - or _";
 const WAIT: &str = "Wait until the device has started";
@@ -109,7 +114,13 @@ pub const ROTATE_WAIT: f64 = 3.0;
 /// height at the same points per device pixel; only if that doesn't fit the
 /// monitor (90% of it) is it shrunk, just enough, keeping its aspect.
 pub fn rotated_window_size(current_screen: Vec2, chrome: Vec2, monitor: Option<Vec2>) -> Vec2 {
-    let screen = vec2(current_screen.y, current_screen.x);
+    fit_window(vec2(current_screen.y, current_screen.x), chrome, monitor)
+}
+
+/// Window inner size for a device screen of `screen` points plus `chrome`
+/// (the bars around it): if it doesn't fit 90% of the monitor, the screen
+/// shrinks just enough, keeping its aspect. Never grows the screen.
+pub fn fit_window(screen: Vec2, chrome: Vec2, monitor: Option<Vec2>) -> Vec2 {
     let mut scale = 1.0f32;
     if let Some(m) = monitor.filter(|m| m.x > 0.0 && m.y > 0.0)
         && screen.x > 0.0
@@ -120,7 +131,7 @@ pub fn rotated_window_size(current_screen: Vec2, chrome: Vec2, monitor: Option<V
     }
     let screen = screen * scale;
     vec2(
-        (screen.x.round() + chrome.x).max(TOOLBAR_WIDTH + MIN_SCREEN_WIDTH),
+        (screen.x.round() + chrome.x).max(chrome.x + MIN_SCREEN_WIDTH),
         (screen.y.round() + chrome.y).max(MIN_HEIGHT),
     )
 }
@@ -427,16 +438,18 @@ impl FrameSource for aemu_core::FrameStore {
     }
 }
 
-/// Applies the screen events to the open windows in the order they
+/// Applies the screen and tool events to the open windows in the order they
 /// arrived. Reads the frame of every announced device (the frame store's
 /// contract: otherwise no further `FrameReady` comes for it), whether or
-/// not its window is open. Returns the windows to repaint.
+/// not its window is open. Returns the windows to repaint and the tool
+/// updates of devices without an open window.
 pub fn hand_off_window_events(
     source: &impl FrameSource,
     events: &mut Vec<WindowEvent>,
     windows: &BTreeMap<String, DeviceWindow>,
-) -> Vec<ViewportId> {
+) -> (Vec<ViewportId>, Vec<ToolUpdate>) {
     let mut repaint = vec![];
+    let mut orphans = vec![];
     for event in std::mem::take(events) {
         match event {
             WindowEvent::Frame(id) => {
@@ -453,9 +466,16 @@ pub fn hand_off_window_events(
                     repaint.push(w.viewport());
                 }
             }
+            WindowEvent::Tool(id, update) => match windows.get(&id) {
+                Some(w) => {
+                    w.apply_tool(update);
+                    repaint.push(w.viewport());
+                }
+                None => orphans.push(update),
+            },
         }
     }
-    repaint
+    (repaint, orphans)
 }
 
 /// What one device window shows and remembers between passes.
@@ -497,9 +517,18 @@ pub struct WindowState {
     monitor: Option<Vec2>,
     /// The window should go away; the app drops it on its next pass.
     closed: bool,
+    /// The developer tools panel and its tabs.
+    tools: Tools,
+    /// A file picker to show once the window's lock is released.
+    pending_pick: Option<Pick>,
+    /// The window is sized for the developer panel (it shows while the panel
+    /// is open and the device runs).
+    panel_shown: bool,
+    /// The last widening for the panel, to undo it exactly on closing.
+    widened: Option<Turn>,
 }
 
-/// A window size change made by a rotation.
+/// A window size change made by a rotation or the panel.
 #[derive(Debug, Clone, Copy)]
 struct Turn {
     from: Vec2,
@@ -549,6 +578,10 @@ impl DeviceWindow {
                 screen_area: None,
                 monitor,
                 closed: false,
+                tools: Tools::default(),
+                pending_pick: None,
+                panel_shown: false,
+                widened: None,
             })),
         }
     }
@@ -589,6 +622,17 @@ impl DeviceWindow {
         lock(&self.state).closed
     }
 
+    /// A developer tool's answer for this device.
+    pub fn apply_tool(&self, update: ToolUpdate) {
+        lock(&self.state).tools.apply(update);
+    }
+
+    /// Opens the developer panel on `kind` (the window widens on its next pass).
+    #[cfg(test)]
+    pub fn open_panel(&self, kind: crate::panels::PanelKind) {
+        lock(&self.state).tools.open(kind);
+    }
+
     /// The core said the screen stream ended (it reopens it).
     pub fn stream_ended(&self) {
         let mut st = lock(&self.state);
@@ -612,6 +656,7 @@ impl DeviceWindow {
             .with_inner_size(self.initial_size)
             .with_resizable(false)
             .with_maximize_button(false)
+            .with_drag_and_drop(true)
     }
 
     /// Shows the window; call every pass of the root viewport while open.
@@ -624,9 +669,15 @@ impl DeviceWindow {
         let id = self.id.clone();
         ctx.show_viewport_deferred(self.viewport, builder, move |ui, _class| {
             let mut out = vec![];
-            {
+            let pick = {
                 let mut st = lock(&state);
                 draw(ui, &id, &mut st, &mut out);
+                st.pending_pick.take()
+            };
+            // The native picker blocks until the user chooses; the lock is
+            // released, so the app keeps handing events to this window.
+            if let Some(pick) = pick {
+                out.extend(pickers::commands_for(&id, &pick, pickers::run_pick(&pick)));
             }
             for command in out {
                 // A gone core is reported by the main window.
@@ -691,6 +742,19 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         }
         _ => {}
     }
+    out.extend(handle_drop(&ctx, id, st, running));
+    let drop_hint = (running && ctx.input(|i| !i.raw.hovered_files.is_empty())).then(|| {
+        match st.tools.drop_folder() {
+            Some(folder) => (
+                format!("Drop to copy to {}", truncate(&folder, 80)),
+                "The files are copied to the device.",
+            ),
+            None => (
+                "Drop to install".to_string(),
+                "Only .apk files are installed.",
+            ),
+        }
+    });
 
     Panel::right("toolbar")
         .exact_size(TOOLBAR_WIDTH)
@@ -698,6 +762,22 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         .show_separator_line(false)
         .frame(egui::Frame::new().fill(p.sidebar))
         .show(ui, |ui| toolbar_ui(ui, id, st, out));
+    // After the toolbar, whose Developer tools button may have toggled it.
+    sync_panel(&ctx, st, running);
+    if st.panel_shown {
+        let kind = st.device.kind;
+        // Declared after the toolbar: it sits to the toolbar's left. Fixed
+        // width: the window, not the panel, changes size.
+        Panel::right("dev-panel")
+            .exact_size(PANEL_WIDTH)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(egui::Margin::same(10)),
+            )
+            .show(ui, |ui| st.tools.ui(ui, id, kind, now, out));
+    }
     Panel::bottom("nav")
         .exact_size(NAV_BAR_HEIGHT)
         .resizable(false)
@@ -710,10 +790,16 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         .show(ui, |ui| {
             if running {
                 screen_ui(ui, id, st, now, keys_to_device, pointer_blocked, out);
+                if let (Some((title, hint)), Some(area)) = (&drop_hint, st.screen_area) {
+                    veil(ui, area, title, hint);
+                }
             } else {
                 status_ui(ui, id, st, &p, out);
             }
         });
+    if !st.panel_shown {
+        floating_notice(&ctx, id, st, now);
+    }
     if st.asking_close {
         close_dialog(&ctx, id, st, out);
     }
@@ -794,7 +880,7 @@ fn layout_display(st: &WindowState) -> (u32, u32) {
 /// device's on-screen size; turning back restores the previous size
 /// exactly. Returns the new size.
 fn turn_window(ctx: &Context, st: &mut WindowState, landscape: bool) -> Vec2 {
-    let chrome = vec2(TOOLBAR_WIDTH, NAV_BAR_HEIGHT);
+    let chrome = panels::chrome(st.panel_shown);
     let window = ctx.content_rect().size();
     let size = match st.turned.take() {
         Some(t) if (window - t.to).length() < 1.0 => t.from,
@@ -822,7 +908,7 @@ fn start_rotation(ctx: &Context, id: &str, st: &mut WindowState, out: &mut Vec<C
     let size = turn_window(ctx, st, landscape);
     st.rotating = Some(ctx.input(|i| i.time));
     let display = layout_display(st);
-    let area = Rect::from_min_size(Pos2::ZERO, size - vec2(TOOLBAR_WIDTH, NAV_BAR_HEIGHT));
+    let area = Rect::from_min_size(Pos2::ZERO, size - panels::chrome(st.panel_shown));
     let px = fit_rect(area, display).size() * ctx.pixels_per_point();
     if let Some((width, height)) = stream_size(px, display)
         && st.sizer.request_now((width, height))
@@ -862,38 +948,79 @@ fn run_tool(
         }
         // A click toggles the popup itself (it is the popup's button).
         ToolAction::ToggleSnapshots => st.toggle_snapshots |= from_key,
+        // The picker opens once the window's lock is released (`show`).
+        ToolAction::PickApks => st.pending_pick = Some(Pick::Apks),
+        ToolAction::TogglePanel => st.tools.toggle(),
     }
 }
 
-/// The toolbar: the `Top` buttons from the top, the `Bottom` stack at the
-/// bottom.
-fn toolbar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
-    let in_slot = |slot| TOOLBAR.iter().filter(move |b| b.slot == slot);
-    ui.add_space(6.0);
-    ui.vertical_centered(|ui| button_stack(ui, id, st, in_slot(Slot::Top), out));
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-        ui.add_space(6.0);
-        // Bottom-up layout: draw the stack from its last button.
-        button_stack(ui, id, st, in_slot(Slot::Bottom).rev(), out);
-    });
+/// The device screen on display now, in points.
+fn current_screen(ctx: &Context, st: &WindowState) -> Vec2 {
+    let window = ctx.content_rect().size();
+    let area = st
+        .screen_area
+        .map_or(window - panels::chrome(st.panel_shown), |a| a.size());
+    fit_rect(Rect::from_min_size(Pos2::ZERO, area), layout_display(st)).size()
 }
 
-/// Buttons one after the other, with a gap where the group changes.
-fn button_stack<'a>(
-    ui: &mut Ui,
-    id: &str,
-    st: &mut WindowState,
-    buttons: impl Iterator<Item = &'a ToolButton>,
-    out: &mut Vec<Command>,
-) {
-    ui.spacing_mut().item_spacing.y = 2.0;
-    let mut group = None;
-    for b in buttons {
-        if group.is_some_and(|g| g != b.group) {
-            ui.add_space(10.0);
+/// Widens the window when the panel opens and narrows it when it closes
+/// (it shows only while the device runs), keeping the screen's size; the
+/// window can't be resized by hand. Closing undoes the opening exactly.
+fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool) {
+    let want = running && st.tools.panel.is_some();
+    if want == st.panel_shown {
+        return;
+    }
+    let window = ctx.content_rect().size();
+    let size = match st.widened.take() {
+        Some(t) if !want && (window - t.to).length() < 1.0 => t.from,
+        _ => {
+            let size = window_size_with_panel(current_screen(ctx, st), want, st.monitor);
+            if want {
+                st.widened = Some(Turn {
+                    from: window,
+                    to: size,
+                });
+            }
+            size
         }
-        group = Some(b.group);
-        tool_button(ui, id, st, b, out);
+    };
+    st.panel_shown = want;
+    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+}
+
+/// Files dropped on the window: APKs are installed (or, while the Files tab
+/// shows, everything is copied to its folder); the rest gets a notice.
+fn handle_drop(ctx: &Context, id: &str, st: &mut WindowState, running: bool) -> Vec<Command> {
+    let dropped: Vec<PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .collect()
+    });
+    if dropped.is_empty() {
+        return vec![];
+    }
+    if !running {
+        st.tools.error(WAIT);
+        return vec![];
+    }
+    let folder = st.tools.drop_folder();
+    let (plan, message) = plan_drop(dropped, folder.is_some());
+    if let Some(message) = message {
+        st.tools.error(message);
+    }
+    plan.map_or_else(Vec::new, |plan| drop_commands(id, plan, folder))
+}
+
+/// The toolbar: the `Top` buttons from the top, the `Bottom` stack at the
+/// bottom, smaller in a short window so every button fits.
+fn toolbar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    for (b, rect) in toolbar::toolbar_layout(ui.max_rect()) {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            tool_button(ui, id, st, b, rect.width(), out);
+        });
     }
 }
 
@@ -910,7 +1037,7 @@ fn nav_bar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command
         |ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for b in NAV_BAR {
-                tool_button(ui, id, st, b, out);
+                tool_button(ui, id, st, b, BUTTON_SIZE, out);
             }
         },
     );
@@ -921,6 +1048,7 @@ fn tool_button(
     id: &str,
     st: &mut WindowState,
     b: &ToolButton,
+    size: f32,
     out: &mut Vec<Command>,
 ) {
     let p = theme::palette_of(ui);
@@ -935,14 +1063,20 @@ fn tool_button(
             b.tooltip
         },
     );
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(BUTTON_SIZE), Sense::CLICK);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::CLICK);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &tooltip));
     if enabled && (response.hovered() || response.has_focus()) {
         let fill = ui.style().interact(&response).bg_fill;
         ui.painter().rect_filled(rect, 8.0, fill);
     }
     let color = if enabled { p.text } else { p.muted };
-    toolbar::paint_icon(ui.painter(), rect.shrink(8.0), b.tool, color, recording);
+    toolbar::paint_icon(
+        ui.painter(),
+        rect.shrink(size * 8.0 / BUTTON_SIZE),
+        b.tool,
+        color,
+        recording,
+    );
     let response = if enabled {
         response.on_hover_text(tooltip)
     } else {
@@ -1097,7 +1231,7 @@ fn screen_ui(
     }
 
     if screen_off {
-        screen_off_overlay(ui, area);
+        veil(ui, area, "Screen off", &screen_off_hint());
     } else if stale {
         status_pill(ui, area, "Rotating…");
     } else if st.wait.waiting() {
@@ -1246,20 +1380,16 @@ pub fn screen_off_hint() -> String {
     format!("Click to wake it, or press {key}.")
 }
 
-/// Dims the screen and says it is off. The click that wakes it is handled
-/// with the screen's input.
-fn screen_off_overlay(ui: &mut Ui, area: Rect) {
+/// Dims the screen with a title and a hint over it ("Screen off", "Drop to
+/// install"). A click on the screen is handled with the screen's input.
+fn veil(ui: &mut Ui, area: Rect, title: &str, hint: &str) {
     // Light text on a dark veil, whatever the theme.
     let (strong, soft) = (Color32::WHITE, Color32::from_gray(210));
     let painter = ui.painter();
     painter.rect_filled(area, 0.0, Color32::BLACK.gamma_multiply(0.6));
-    let title = painter.layout_no_wrap(
-        "Screen off".into(),
-        egui::FontId::proportional(20.0),
-        strong,
-    );
+    let title = painter.layout_no_wrap(title.into(), egui::FontId::proportional(20.0), strong);
     let hint = painter.layout(
-        screen_off_hint(),
+        hint.to_string(),
         egui::FontId::proportional(13.0),
         soft,
         (area.width() - 32.0).max(40.0),
@@ -1273,6 +1403,22 @@ fn screen_off_overlay(ui: &mut Ui, area: Rect) {
     );
     painter.galley(title_pos, title, strong);
     painter.galley(hint_pos, hint, soft);
+}
+
+/// The developer tools' notice over the top of the screen while the panel
+/// is closed (an install by drop or from the toolbar reports here).
+fn floating_notice(ctx: &Context, id: &str, st: &mut WindowState, now: f64) {
+    if st.tools.notice.is_none() {
+        return;
+    }
+    let area = st.screen_area.unwrap_or_else(|| ctx.content_rect());
+    egui::Area::new(Id::unique(("tool-notice", id)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(area.left_top() + vec2(8.0, 8.0))
+        .show(ctx, |ui| {
+            ui.set_width((area.width() - 16.0).max(120.0));
+            st.tools.notice_ui(ui, now);
+        });
 }
 
 /// A short status ("Waiting for the screen…") at the top of the screen.
@@ -1381,7 +1527,8 @@ fn close_dialog(ctx: &Context, id: &str, st: &mut WindowState, out: &mut Vec<Com
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aemu_core::{DeviceKind, FormFactor};
+    use crate::panels::PanelKind;
+    use aemu_core::{DeviceKind, FormFactor, ToolCommand};
 
     #[test]
     fn key_mapping_basics() {
@@ -2698,7 +2845,8 @@ mod tests {
             WindowEvent::Frame("a".into()),
             WindowEvent::Frame("b".into()),
         ];
-        let repaint = hand_off_window_events(&frames, &mut events, &windows);
+        let (repaint, orphans) = hand_off_window_events(&frames, &mut events, &windows);
+        assert!(orphans.is_empty());
         assert!(events.is_empty());
         // "b" has no window, but its frame is still read (the store's contract).
         assert_eq!(*frames.asked.lock().unwrap(), ["a", "b"]);
@@ -2734,5 +2882,323 @@ mod tests {
             WindowEvent::StreamEnded("d".into()),
             WindowEvent::Frame("d".into()),
         ]));
+    }
+
+    #[test]
+    fn tool_updates_reach_their_window_or_come_back() {
+        let mut windows = BTreeMap::new();
+        windows.insert(
+            "a".to_string(),
+            DeviceWindow::new(device("a", RunState::Running), None),
+        );
+        let failed = |title: &str| {
+            ToolUpdate::Failed(aemu_core::UserError {
+                title: title.into(),
+                next_step: String::new(),
+                details: String::new(),
+            })
+        };
+        let mut events = vec![
+            WindowEvent::Tool("a".into(), failed("for a")),
+            WindowEvent::Tool("d".into(), failed("for d")),
+        ];
+        let (repaint, orphans) =
+            hand_off_window_events(&FakeFrames::default(), &mut events, &windows);
+        assert_eq!(repaint, [windows["a"].viewport()]);
+        assert!(
+            matches!(orphans.as_slice(), [ToolUpdate::Failed(e)] if e.title == "for d"),
+            "{orphans:?}"
+        );
+        let notice = lock(&windows["a"].state).tools.notice.clone();
+        assert_eq!(notice.map(|m| m.title), Some("for a".to_string()));
+    }
+
+    fn list_apps_count(out: &[Command]) -> usize {
+        out.iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Tool {
+                        cmd: ToolCommand::ListApps {
+                            include_system: false
+                        },
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn opening_the_apps_panel_lists_apps_once() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        w.open_panel(PanelKind::Apps);
+        let mut out = pass(&ctx, &w, vec![]);
+        out.extend(pass(&ctx, &w, vec![]));
+        assert_eq!(list_apps_count(&out), 1, "{out:?}");
+    }
+
+    #[test]
+    fn the_tools_shortcut_toggles_the_panel_and_install_asks_for_apks() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        pass(&ctx, &w, command_key(egui::Key::D, false));
+        assert_eq!(lock(&w.state).tools.panel, Some(PanelKind::Apps));
+        pass(&ctx, &w, command_key(egui::Key::D, false));
+        assert_eq!(lock(&w.state).tools.panel, None);
+        let out = pass(&ctx, &w, command_key(egui::Key::I, false));
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(lock(&w.state).pending_pick, Some(Pick::Apks));
+    }
+
+    /// A file dropped on the window in tests.
+    #[derive(Debug)]
+    struct FakeDrop(std::path::PathBuf);
+
+    impl egui::DroppedFile for FakeDrop {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("not read in tests".into())
+        }
+    }
+
+    /// One pass with `dropped` files dropped on the window.
+    fn pass_raw(ctx: &Context, w: &DeviceWindow, dropped: &[&str]) -> Vec<Command> {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(444.0, 800.0))),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        input.dropped_files = dropped
+            .iter()
+            .map(|p| Arc::new(FakeDrop(p.into())) as egui::DroppedFileHandle)
+            .collect();
+        input.viewports.entry(ViewportId::ROOT).or_default().focused = Some(true);
+        let mut out = vec![];
+        let mut output = ctx.run_ui(input, |ui| draw(ui, &w.id, &mut lock(&w.state), &mut out));
+        output.textures_delta.clear();
+        out
+    }
+
+    #[test]
+    fn dropping_an_apk_on_the_screen_installs_it() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let out = pass_raw(&ctx, &w, &["x.apk"]);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Tool { id, cmd: ToolCommand::InstallApk(p) }]
+                    if id == "d" && p == std::path::Path::new("x.apk")
+            ),
+            "{out:?}"
+        );
+        // Anything else is refused with a notice.
+        let out = pass_raw(&ctx, &w, &["notes.txt"]);
+        assert!(out.is_empty(), "{out:?}");
+        let notice = lock(&w.state).tools.notice.clone().expect("a notice");
+        assert_eq!(notice.title, crate::panels::ONLY_APKS);
+    }
+
+    #[test]
+    fn files_dragged_over_the_screen_show_drop_to_install() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(444.0, 800.0))),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        input.hovered_files = vec![egui::HoveredFile {
+            path: Some("x.apk".into()),
+            mime: String::new(),
+        }];
+        let mut out = vec![];
+        let mut output = ctx.run_ui(input, |ui| draw(ui, &w.id, &mut lock(&w.state), &mut out));
+        output.textures_delta.clear();
+        assert!(shows_text(&output, "Drop to install"));
+        assert!(out.is_empty(), "{out:?}");
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.1, vec2(444.0, 800.0), None);
+        assert!(!shows_text(&output, "Drop to install"));
+    }
+
+    #[test]
+    fn the_panel_widens_the_window_and_keeps_the_screen() {
+        let ctx = Context::default();
+        let monitor = Some(vec2(1600.0, 1000.0));
+        let w = DeviceWindow::new(device("d", RunState::Running), monitor);
+        let portrait = w.initial_size;
+        let screen = |w: &DeviceWindow| lock(&w.state).screen_area.expect("screen drawn");
+        let no_bars = |w: &DeviceWindow, display: (u32, u32)| {
+            let a = screen(w);
+            let fitted = fit_rect(a, display);
+            assert!(
+                (fitted.width() - a.width()).abs() < 1.0
+                    && (fitted.height() - a.height()).abs() < 1.0,
+                "bars beside the screen: {a:?} shows {fitted:?}"
+            );
+        };
+        push(&w, 338, 750);
+        pass_in(&ctx, &w, vec![], 1.0, portrait, monitor);
+        let before = screen(&w).size();
+        // Open: wider by the panel, the screen unchanged.
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        let with_panel = vec2(portrait.x + crate::panels::PANEL_WIDTH, portrait.y);
+        assert_eq!(inner_sizes(&viewport), [with_panel]);
+        pass_in(&ctx, &w, vec![], 1.2, with_panel, monitor);
+        assert_eq!(screen(&w).size(), before);
+        no_bars(&w, (1080, 2400));
+        // Rotate with the panel open: the turned screen has no bars either.
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::R, false),
+            1.3,
+            with_panel,
+            monitor,
+        );
+        let landscape = inner_sizes(&viewport)[0];
+        assert_eq!(
+            landscape,
+            vec2(
+                before.y + TOOLBAR_WIDTH + crate::panels::PANEL_WIDTH,
+                before.x + NAV_BAR_HEIGHT
+            )
+        );
+        push(&w, 750, 338);
+        pass_in(&ctx, &w, vec![], 1.4, landscape, monitor);
+        no_bars(&w, (2400, 1080));
+        // Rotating back and closing the panel restore the window exactly.
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::R, false),
+            2.0,
+            landscape,
+            monitor,
+        );
+        assert_eq!(inner_sizes(&viewport), [with_panel]);
+        push(&w, 338, 750);
+        pass_in(&ctx, &w, vec![], 2.1, with_panel, monitor);
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            2.2,
+            with_panel,
+            monitor,
+        );
+        assert_eq!(inner_sizes(&viewport), [portrait]);
+        pass_in(&ctx, &w, vec![], 2.3, portrait, monitor);
+        assert_eq!(screen(&w).size(), before);
+    }
+
+    #[test]
+    fn the_panel_on_a_small_monitor_shrinks_the_screen_without_bars() {
+        let ctx = Context::default();
+        let monitor = Some(vec2(800.0, 900.0));
+        let w = DeviceWindow::new(device("d", RunState::Running), monitor);
+        let portrait = w.initial_size;
+        push(&w, 304, 675);
+        pass_in(&ctx, &w, vec![], 1.0, portrait, monitor);
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        let wide = inner_sizes(&viewport)[0];
+        assert_eq!(wide.x, 720.0, "90% of the monitor");
+        assert!(wide.y < portrait.y, "the screen shrank: {wide:?}");
+        pass_in(&ctx, &w, vec![], 1.2, wide, monitor);
+        let a = lock(&w.state).screen_area.expect("screen drawn");
+        assert!(
+            (a.width() / a.height() - 1080.0 / 2400.0).abs() < 0.005,
+            "{a:?}"
+        );
+        // Closing restores the window it had.
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.3,
+            wide,
+            monitor,
+        );
+        assert_eq!(inner_sizes(&viewport), [portrait]);
+    }
+
+    #[test]
+    fn the_panel_closes_with_the_device() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let portrait = vec2(444.0, 800.0);
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.0,
+            portrait,
+            None,
+        );
+        let wide = inner_sizes(&viewport)[0];
+        pass_in(&ctx, &w, vec![], 1.1, wide, None);
+        w.update_device(&device("d", RunState::Stopped), None);
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 1.2, wide, None);
+        assert_eq!(inner_sizes(&viewport), [portrait]);
+    }
+
+    #[test]
+    fn toolbar_buttons_work_in_a_short_landscape_window() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let size = vec2(600.0 + TOOLBAR_WIDTH, MIN_HEIGHT);
+        let bar = Rect::from_min_size(Pos2::new(600.0, 0.0), vec2(TOOLBAR_WIDTH, MIN_HEIGHT));
+        let at = |tool: Tool| {
+            toolbar::toolbar_layout(bar)
+                .into_iter()
+                .find(|(b, _)| b.tool == tool)
+                .map(|(_, r)| r.center())
+                .expect("on the toolbar")
+        };
+        let click_at = |pos: Pos2, time: f64| {
+            pass_in(
+                &ctx,
+                &w,
+                vec![egui::Event::PointerMoved(pos)],
+                time,
+                size,
+                None,
+            );
+            pass_in(&ctx, &w, vec![click(pos, true)], time + 0.01, size, None);
+            pass_in(&ctx, &w, vec![click(pos, false)], time + 0.02, size, None).0
+        };
+        click_at(at(Tool::Tools), 1.0);
+        assert_eq!(lock(&w.state).tools.panel, Some(PanelKind::Apps));
+        lock(&w.state).tools.panel = None;
+        let out = click_at(at(Tool::Power), 2.0);
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Key {
+                    key: KeyPress::Power,
+                    ..
+                }
+            )),
+            "{out:?}"
+        );
     }
 }

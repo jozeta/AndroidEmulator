@@ -5,7 +5,7 @@ use crate::first_run::Progress;
 use crate::widgets::Message;
 use aemu_core::{
     AccelStatus, ComponentEvent, ComponentsView, DeviceSummary, Event, RunState, Settings,
-    UserError,
+    ToolUpdate, UserError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -112,12 +112,14 @@ pub enum Effect {
 }
 
 /// Something a device window must hear about, kept in arrival order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum WindowEvent {
     /// A frame waits in the core's frame store for this device.
     Frame(String),
     /// The device's screen stream ended.
     StreamEnded(String),
+    /// A developer tool's answer for this device.
+    Tool(String, ToolUpdate),
 }
 
 pub struct ViewState {
@@ -277,10 +279,13 @@ impl ViewState {
             // The device list carries the screen state; windows and the
             // library read it from there.
             Event::ScreenOn { .. } => {}
-            // The tool windows (a later task) show these.
-            Event::Tool { .. } => {}
+            // The device's window gets it; without a window it may become a
+            // banner (`app::banner_for`).
+            Event::Tool { id, update } => {
+                self.window_events.push(WindowEvent::Tool(id, update));
+            }
             Event::Saved { what, path } => {
-                self.push_message(Message::info(format!("{what} saved to {}", path.display())));
+                self.push_message(Message::info(crate::panels::saved_text(&what, &path)));
             }
             Event::Clipboard(text) => {
                 self.tools_line = Some(text.clone());
@@ -459,13 +464,31 @@ mod tests {
             s.apply(e);
         }
         assert_eq!(
-            s.window_events,
-            vec![
-                WindowEvent::Frame("a".into()),
-                WindowEvent::StreamEnded("a".into()),
-                WindowEvent::Frame("b".into()),
-            ]
+            format!("{:?}", s.window_events),
+            format!(
+                "{:?}",
+                [
+                    WindowEvent::Frame("a".into()),
+                    WindowEvent::StreamEnded("a".into()),
+                    WindowEvent::Frame("b".into()),
+                ]
+            )
         );
+    }
+
+    #[test]
+    fn tool_updates_go_to_the_windows_in_order() {
+        let mut s = ViewState::new();
+        s.apply(Event::FrameReady("a".into()));
+        s.apply(Event::Tool {
+            id: "a".into(),
+            update: ToolUpdate::Done("Stopped com.example.notes".into()),
+        });
+        assert!(matches!(
+            s.window_events.as_slice(),
+            [WindowEvent::Frame(_), WindowEvent::Tool(id, ToolUpdate::Done(_))] if id == "a"
+        ));
+        assert!(s.messages.is_empty(), "not a library banner by itself");
     }
 
     #[test]

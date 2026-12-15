@@ -7,12 +7,14 @@ use crate::dialogs::{self, SettingsDraft};
 use crate::first_run::{self, FirstRunView};
 use crate::library::{self, LibraryView};
 use crate::model::is_active;
+use crate::panels::saved_text;
 use crate::shortcuts::{self, ShortcutAction};
 use crate::theme;
 use crate::view_state::{Effect, ViewState};
 use crate::widgets;
+use crate::widgets::Message;
 use crate::wizard::{self, WizardState, WizardView};
-use aemu_core::{AppPaths, Command, ComponentsView, CoreHandle, Settings};
+use aemu_core::{AppPaths, Command, ComponentsView, CoreHandle, Settings, ToolCommand, ToolUpdate};
 use aemu_platform::Host;
 use egui::{CentralPanel, Frame, Id, Margin, Modal, Panel, RichText, Ui};
 use std::collections::BTreeMap;
@@ -178,12 +180,16 @@ impl App {
     /// windows of devices that started and drops closed windows. Runs in
     /// `logic`, so it also runs while the main window is hidden.
     fn sync_windows(&mut self, ctx: &egui::Context) {
-        for viewport in hand_off_window_events(
+        let (repaint, orphans) = hand_off_window_events(
             &self.core.frames,
             &mut self.state.window_events,
             &self.windows,
-        ) {
+        );
+        for viewport in repaint {
             ctx.request_repaint_of(viewport);
+        }
+        for message in orphans.iter().filter_map(banner_for) {
+            self.state.push_message(message);
         }
         // Library (⌘L) in a device window showed the library. Every
         // window's flag is taken (no short-circuit).
@@ -229,6 +235,11 @@ impl App {
             if !keep {
                 // A gone core is reported elsewhere.
                 let _ = commands.send(Command::CloseStream(id.clone()));
+                // Ends the window's logcat and shell sessions.
+                let _ = commands.send(Command::Tool {
+                    id: id.clone(),
+                    cmd: ToolCommand::CloseAll,
+                });
             }
             keep
         });
@@ -505,6 +516,19 @@ fn now_unix() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
+/// The library banner for a tool update whose device window isn't open:
+/// failures and saved or installed files; streamed output is dropped.
+pub fn banner_for(update: &ToolUpdate) -> Option<Message> {
+    match update {
+        ToolUpdate::Failed(e) => Some(Message::error(e.clone())),
+        ToolUpdate::Saved { what, path } => Some(Message::info(saved_text(what, path))),
+        ToolUpdate::Installed { file_name } => {
+            Some(Message::info(format!("Installed {file_name}")))
+        }
+        _ => None,
+    }
+}
+
 /// What closing the library window does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
@@ -650,6 +674,38 @@ mod tests {
             "a device window is still open"
         );
         assert!(!show_library_again(false, 0), "it is not hidden");
+    }
+
+    #[test]
+    fn tool_updates_without_a_window_become_banners() {
+        use crate::widgets::MessageKind;
+        let failed = ToolUpdate::Failed(aemu_core::UserError {
+            title: "Couldn't install".into(),
+            next_step: "Try again.".into(),
+            details: String::new(),
+        });
+        let m = banner_for(&failed).expect("a banner");
+        assert_eq!(m.kind, MessageKind::Error);
+        assert_eq!(m.title, "Couldn't install");
+        let saved = ToolUpdate::Saved {
+            what: "APK".into(),
+            path: std::path::PathBuf::from("/tmp/a.apk"),
+        };
+        let m = banner_for(&saved).expect("a banner");
+        assert_eq!(
+            (m.kind, m.title.as_str()),
+            (MessageKind::Info, "APK saved to /tmp/a.apk")
+        );
+        let installed = ToolUpdate::Installed {
+            file_name: "a.apk".into(),
+        };
+        assert_eq!(
+            banner_for(&installed).map(|m| m.title),
+            Some("Installed a.apk".to_string())
+        );
+        assert!(banner_for(&ToolUpdate::Logcat(vec![])).is_none());
+        assert!(banner_for(&ToolUpdate::Done("x".into())).is_none());
+        assert!(banner_for(&ToolUpdate::Apps(vec![])).is_none());
     }
 
     fn pass(ctx: &egui::Context, events: Vec<egui::Event>, ui: impl FnMut(&mut Ui)) {

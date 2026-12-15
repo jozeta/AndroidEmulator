@@ -116,6 +116,12 @@ reports to Google.
 `%USERPROFILE%\Pictures\AndroidEmulator`) as `<device>-<YYYYMMDD-HHMMSS>.png` / `.webm`. The
 time in the file name is UTC.
 
+**Exports:** exported APKs and app data go to `Downloads/AndroidEmulator` (macOS
+`~/Downloads/AndroidEmulator`, Windows `%USERPROFILE%\Downloads\AndroidEmulator`), named
+`<package>-<YYYYMMDD-HHMMSS>.apk` (a folder of that name for apps split into several APKs) and
+`<package>-data-<YYYYMMDD-HHMMSS>.tar` (time in UTC); an existing file is never
+overwritten (a number is added). There is no setting for this folder yet.
+
 **Planned for later milestones:** a proxy that listens on `127.0.0.1` only, with an optional upstream
 proxy (e.g. Burp).
 
@@ -149,8 +155,9 @@ banner says why instead.
 **Use a device window.** Click and drag on the screen to touch; two-finger scrolling on the trackpad
 and the mouse wheel scroll the device. Type to enter text; Backspace,
 Enter, Tab, Escape and the arrow keys are passed on. The toolbar on the right has Library at the
-top; at the bottom, from top to bottom: Rotate; Screenshot and Record; Snapshots; Android settings
-and Power (gaps separate the groups). The bar under the screen has Back, Home and Recents. Volume
+top, then Install APK and Developer tools; at the bottom, from top to bottom: Rotate; Screenshot
+and Record; Snapshots; Android settings and Power (gaps separate the groups). In a short window
+(a phone turned to landscape) the gaps and buttons get a little smaller so every button fits. The bar under the screen has Back, Home and Recents. Volume
 up and down have no buttons, only shortcuts. The window keeps the phone's size and can't be
 resized, so there are no black bars beside the screen; rotating turns it (the phone keeps its
 size, and only shrinks if the turned window wouldn't fit the monitor), and rotating back restores
@@ -159,6 +166,29 @@ device doesn't turn within 3 seconds (an app that stays in portrait), the window
 real phone; the device keeps running. The window then says "Screen off" (click it, or press the
 Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks
 whether to **Stop** the device or **Keep running in background**; open it again from the library.
+
+**Install an app.** Drop one or more `.apk` files on the device screen ("Drop to install" shows
+while you drag), or click **Install APK** in the toolbar (⌘I, Ctrl+I) and pick them. Only single
+`.apk` files install; split bundles (`.apks`, `.xapk`, `.aab`) don't. Dropping other files says so
+and installs only the APKs among them. The result shows as a notice over the top of the screen
+(or at the top of the developer panel): "Installed <file>", or the error from Android.
+
+**Developer tools.** The **Developer tools** button (⌘D, Ctrl+D) opens a side panel between the
+screen and the toolbar, with one tab at a time: Apps, Logcat, Processes, Files and Shell. The
+window widens by the panel's width and the phone keeps its size (if the wider window wouldn't fit
+90% of the monitor, the phone shrinks just enough); closing the panel restores the window. The
+panel shows while the device runs and reopens on its last tab. Tabs a device can't use are greyed
+out with the reason on hover (Shell needs a Research device). Logcat, Processes, Files and Shell
+are being built and say "Not available yet."; results of tools (saved, installed, errors) show as
+a notice at the top of the panel. Errors stay until you dismiss them, other notices go after 6
+seconds.
+
+**Apps.** The Apps tab lists the installed apps: type in the filter to narrow the list by package
+name, tick **Show system apps** to include Android's own, and click **Refresh** after changes made
+elsewhere (the list refreshes by itself after an install). Each row has **Launch**, **Stop**
+(force-stop) and **Restart**, and a **…** menu with **Export APK** and **Export data**. Exports go
+to `Downloads/AndroidEmulator` (see Configuration). Export data saves the app's private folder as a
+`.tar`; on Play Store devices that works only for debuggable apps (no root).
 
 **Hide the library.** While a device window is open, closing the library window only hides it:
 the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)
@@ -183,6 +213,8 @@ Ctrl on Windows, and never reach the device as typing.
 | Snapshots | ⌘⇧S | Ctrl+Shift+S |
 | Android settings | ⌘⇧A | Ctrl+Shift+A |
 | Library | ⌘L | Ctrl+L |
+| Install APK | ⌘I | Ctrl+I |
+| Developer tools | ⌘D | Ctrl+D |
 | Shortcuts | ⌘/ | Ctrl+/ |
 
 Holding a volume shortcut repeats it; the others act once per press. While a text field (such as
@@ -200,7 +232,7 @@ saves it first; if that isn't possible, the app says so.
 - **Recording needs a temporary folder without spaces.** The emulator's recorder can't take a path
   with spaces; on Windows profiles whose name contains a space, set `TEMP` to a folder without
   spaces (macOS: `TMPDIR`). Screenshots are not affected.
-- **File names use UTC.** Screenshot and recording names carry the time in UTC, not local time.
+- **File names use UTC.** Screenshot, recording and export names carry the time in UTC, not local time.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
 
 ## Development

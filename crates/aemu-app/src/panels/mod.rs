@@ -1,0 +1,467 @@
+//! The developer tools panel on the right of a device window: one tab at a
+//! time (Apps, Logcat, Processes, Files, Shell), a notice for the last tool
+//! result, and the rules for files dropped on the window.
+//!
+//! The panel has a fixed width. The device window can't be resized by hand,
+//! so opening the panel widens the window by [`PANEL_WIDTH`] and closing it
+//! narrows it again; the device screen keeps its size (see
+//! [`window_size_with_panel`]).
+
+pub mod apps;
+
+pub use apps::AppsView;
+
+use crate::device_window::fit_window;
+use crate::toolbar::{NAV_BAR_HEIGHT, TOOLBAR_WIDTH};
+use crate::widgets::{self, Message, MessageKind, muted};
+use aemu_core::{Command, DeviceKind, ToolUpdate, UserError};
+use egui::{Button, Ui, Vec2, vec2};
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Width of the developer panel, in points.
+pub const PANEL_WIDTH: f32 = 440.0;
+/// Seconds an info notice stays; errors stay until dismissed.
+pub const NOTICE_SECONDS: f64 = 6.0;
+/// Shown when files other than APKs are dropped outside the Files tab.
+pub const ONLY_APKS: &str =
+    "Only .apk files can be installed. To copy other files, open Files and drop them there.";
+/// Why the Shell tab is disabled on Play Store devices.
+pub const SHELL_NEEDS_RESEARCH: &str =
+    "The root shell needs a Research device. Play Store devices can't run as root.";
+
+/// The panel's tabs, in tab order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelKind {
+    Apps,
+    Logcat,
+    Processes,
+    Files,
+    Shell,
+}
+
+impl PanelKind {
+    pub const ALL: [PanelKind; 5] = [
+        PanelKind::Apps,
+        PanelKind::Logcat,
+        PanelKind::Processes,
+        PanelKind::Files,
+        PanelKind::Shell,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PanelKind::Apps => "Apps",
+            PanelKind::Logcat => "Logcat",
+            PanelKind::Processes => "Processes",
+            PanelKind::Files => "Files",
+            PanelKind::Shell => "Shell",
+        }
+    }
+}
+
+/// Whether a tab works on this kind of device, or why not.
+pub fn panel_availability(kind: PanelKind, device: DeviceKind) -> Result<(), &'static str> {
+    match (kind, device) {
+        (PanelKind::Shell, DeviceKind::PlayStore) => Err(SHELL_NEEDS_RESEARCH),
+        _ => Ok(()),
+    }
+}
+
+/// Window inner size for a device screen of `screen` points with the panel
+/// open or closed: the screen plus the toolbar, the panel (if open) and the
+/// navigation bar. If that is wider or higher than 90% of the monitor, the
+/// screen shrinks just enough, keeping its aspect (no bars beside it).
+pub fn window_size_with_panel(screen: Vec2, open: bool, monitor: Option<Vec2>) -> Vec2 {
+    fit_window(screen, chrome(open), monitor)
+}
+
+/// The bars around the device screen: the toolbar and the panel (if open)
+/// beside it, the navigation bar under it.
+pub fn chrome(panel_open: bool) -> Vec2 {
+    let panel = if panel_open { PANEL_WIDTH } else { 0.0 };
+    vec2(TOOLBAR_WIDTH + panel, NAV_BAR_HEIGHT)
+}
+
+/// What to do with files dropped on the device window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropPlan {
+    Install(Vec<PathBuf>),
+    Push(Vec<PathBuf>),
+}
+
+/// Files dropped while the Files tab shows are copied to its folder; else
+/// `.apk` files are installed and anything else is refused with a message.
+pub fn plan_drop(
+    paths: Vec<PathBuf>,
+    files_tab_showing: bool,
+) -> (Option<DropPlan>, Option<&'static str>) {
+    if paths.is_empty() {
+        return (None, None);
+    }
+    if files_tab_showing {
+        return (Some(DropPlan::Push(paths)), None);
+    }
+    let total = paths.len();
+    let apks: Vec<PathBuf> = paths.into_iter().filter(|p| is_apk(p)).collect();
+    let message = (apks.len() < total).then_some(ONLY_APKS);
+    let plan = (!apks.is_empty()).then_some(DropPlan::Install(apks));
+    (plan, message)
+}
+
+fn is_apk(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+}
+
+/// A device window's developer tools: which tab is open, the last notice and
+/// the state of each tab.
+#[derive(Debug)]
+pub struct Tools {
+    /// The open tab; `None` while the panel is closed.
+    pub panel: Option<PanelKind>,
+    /// The tab the panel opens with next time.
+    pub last: PanelKind,
+    pub notice: Option<Message>,
+    /// When the notice was first on screen (window time); `None` until then,
+    /// so an info notice gets its full time even if it arrives while the
+    /// window isn't drawn.
+    pub notice_at: Option<f64>,
+    pub apps: AppsView,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Tools {
+            panel: None,
+            last: PanelKind::Apps,
+            notice: None,
+            notice_at: None,
+            apps: AppsView::default(),
+        }
+    }
+}
+
+impl Tools {
+    /// Opens the panel on its last tab, or closes it.
+    pub fn toggle(&mut self) {
+        self.panel = match self.panel {
+            Some(_) => None,
+            None => Some(self.last),
+        };
+    }
+
+    pub fn open(&mut self, kind: PanelKind) {
+        self.panel = Some(kind);
+        self.last = kind;
+    }
+
+    /// Folds in a tool's answer for this device.
+    pub fn apply(&mut self, update: ToolUpdate) {
+        match update {
+            ToolUpdate::Failed(e) => {
+                self.apps.failed();
+                self.set_notice(Message::error(e));
+            }
+            ToolUpdate::Installed { file_name } => {
+                self.apps.stale = true;
+                self.set_notice(Message::info(format!("Installed {file_name}")));
+            }
+            ToolUpdate::Saved { what, path } => {
+                self.set_notice(Message::info(saved_text(&what, &path)));
+            }
+            ToolUpdate::Done(text) => self.set_notice(Message::info(text)),
+            ToolUpdate::Apps(apps) => self.apps.set_apps(apps),
+            // The tabs that show these come later.
+            ToolUpdate::Files { .. }
+            | ToolUpdate::Processes(_)
+            | ToolUpdate::Logcat(_)
+            | ToolUpdate::LogcatEnded
+            | ToolUpdate::Shell(_)
+            | ToolUpdate::ShellEnded => {}
+        }
+    }
+
+    /// The notice to show at window time `now`; an info notice expires after
+    /// [`NOTICE_SECONDS`] on screen, an error stays until dismissed.
+    pub fn notice(&mut self, now: f64) -> Option<&Message> {
+        let kind = self.notice.as_ref()?.kind;
+        let at = *self.notice_at.get_or_insert(now);
+        if kind == MessageKind::Info && now - at >= NOTICE_SECONDS {
+            self.dismiss_notice();
+            return None;
+        }
+        self.notice.as_ref()
+    }
+
+    pub fn dismiss_notice(&mut self) {
+        self.notice = None;
+        self.notice_at = None;
+    }
+
+    /// A message of ours (not from the device) as an error notice.
+    pub fn error(&mut self, title: &str) {
+        self.set_notice(Message::error(UserError {
+            title: title.to_string(),
+            next_step: String::new(),
+            details: String::new(),
+        }));
+    }
+
+    fn set_notice(&mut self, message: Message) {
+        self.notice = Some(message);
+        self.notice_at = None;
+    }
+
+    /// The device folder dropped files are copied to: the Files tab's folder
+    /// while it shows (the tab isn't there yet, so none).
+    pub fn drop_folder(&self) -> Option<String> {
+        None
+    }
+
+    /// Draws the notice as a banner; returns whether one was drawn.
+    pub fn notice_ui(&mut self, ui: &mut Ui, now: f64) -> bool {
+        let Some(message) = self.notice(now).cloned() else {
+            return false;
+        };
+        if message.kind == MessageKind::Info
+            && let Some(at) = self.notice_at
+        {
+            let left = (NOTICE_SECONDS - (now - at)).max(0.0);
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(left + 0.05));
+        }
+        if widgets::banner(ui, &message) {
+            self.dismiss_notice();
+        }
+        true
+    }
+
+    /// The panel's contents: the tab row, the notice and the open tab.
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        now: f64,
+        out: &mut Vec<Command>,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            for kind in PanelKind::ALL {
+                let available = panel_availability(kind, device);
+                let response = ui.add_enabled(
+                    available.is_ok(),
+                    Button::selectable(self.panel == Some(kind), kind.label()),
+                );
+                match available {
+                    Err(reason) => {
+                        response.on_disabled_hover_text(reason);
+                    }
+                    Ok(()) => {
+                        if response.clicked() {
+                            self.open(kind);
+                        }
+                    }
+                }
+            }
+        });
+        ui.separator();
+        if self.notice_ui(ui, now) {
+            ui.add_space(6.0);
+        }
+        let Some(kind) = self.panel else {
+            return;
+        };
+        if let Err(reason) = panel_availability(kind, device) {
+            muted(ui, reason);
+            return;
+        }
+        match kind {
+            PanelKind::Apps => self.apps.ui(ui, id, device, out),
+            PanelKind::Logcat | PanelKind::Processes | PanelKind::Files | PanelKind::Shell => {
+                muted(ui, "Not available yet.");
+            }
+        }
+    }
+}
+
+/// "<what> saved to <path>", as the library says it for screenshots.
+pub fn saved_text(what: &str, path: &std::path::Path) -> String {
+    format!("{what} saved to {}", path.display())
+}
+
+/// The commands for a drop plan on device `id` (`folder`: where pushed
+/// files go).
+pub fn drop_commands(id: &str, plan: DropPlan, folder: Option<String>) -> Vec<Command> {
+    use aemu_core::ToolCommand;
+    let tool = |cmd| Command::Tool {
+        id: id.to_string(),
+        cmd,
+    };
+    match plan {
+        DropPlan::Install(paths) => paths
+            .into_iter()
+            .map(|p| tool(ToolCommand::InstallApk(p)))
+            .collect(),
+        DropPlan::Push(local) => match folder {
+            Some(remote_dir) => vec![tool(ToolCommand::Push { local, remote_dir })],
+            None => vec![],
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn panel_availability_by_kind() {
+        let shell = panel_availability(PanelKind::Shell, DeviceKind::PlayStore);
+        assert!(shell.is_err_and(|r| r.contains("Research device")));
+        for kind in PanelKind::ALL {
+            assert_eq!(panel_availability(kind, DeviceKind::Research), Ok(()));
+        }
+        for kind in [
+            PanelKind::Logcat,
+            PanelKind::Files,
+            PanelKind::Apps,
+            PanelKind::Processes,
+        ] {
+            assert_eq!(panel_availability(kind, DeviceKind::PlayStore), Ok(()));
+        }
+        let labels: Vec<&str> = PanelKind::ALL.iter().map(|k| k.label()).collect();
+        assert_eq!(labels, ["Apps", "Logcat", "Processes", "Files", "Shell"]);
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn drop_plan_cases() {
+        assert_eq!(
+            plan_drop(paths(&["a.apk", "B.APK"]), false),
+            (Some(DropPlan::Install(paths(&["a.apk", "B.APK"]))), None)
+        );
+        assert_eq!(
+            plan_drop(paths(&["a.apk", "b.txt"]), false),
+            (Some(DropPlan::Install(paths(&["a.apk"]))), Some(ONLY_APKS))
+        );
+        assert_eq!(plan_drop(paths(&["b.txt"]), false), (None, Some(ONLY_APKS)));
+        assert_eq!(
+            plan_drop(paths(&["a.apk", "b.txt"]), true),
+            (Some(DropPlan::Push(paths(&["a.apk", "b.txt"]))), None)
+        );
+        // A folder named like an APK, or no extension at all.
+        assert_eq!(plan_drop(paths(&["apk"]), false), (None, Some(ONLY_APKS)));
+        assert_eq!(plan_drop(vec![], false), (None, None));
+    }
+
+    #[test]
+    fn drop_commands_install_each_apk_and_push_once() {
+        let install = drop_commands("d", DropPlan::Install(paths(&["a.apk", "b.apk"])), None);
+        assert_eq!(install.len(), 2);
+        assert!(matches!(
+            &install[1],
+            Command::Tool { id, cmd: aemu_core::ToolCommand::InstallApk(p) }
+                if id == "d" && p == Path::new("b.apk")
+        ));
+        let push = drop_commands(
+            "d",
+            DropPlan::Push(paths(&["x", "y"])),
+            Some("/sdcard".into()),
+        );
+        assert!(matches!(
+            push.as_slice(),
+            [Command::Tool { cmd: aemu_core::ToolCommand::Push { local, remote_dir }, .. }]
+                if local.len() == 2 && remote_dir == "/sdcard"
+        ));
+        assert!(drop_commands("d", DropPlan::Push(paths(&["x"])), None).is_empty());
+    }
+
+    #[test]
+    fn panel_widens_window_and_stays_on_monitor() {
+        // A 400 x 760 screen: 444 x 800 without the panel, 884 x 800 with it.
+        let screen = vec2(400.0, 760.0);
+        assert_eq!(
+            window_size_with_panel(screen, true, None),
+            vec2(884.0, 800.0)
+        );
+        assert_eq!(
+            window_size_with_panel(screen, false, None),
+            vec2(444.0, 800.0)
+        );
+        let big = Some(vec2(2560.0, 1440.0));
+        assert_eq!(
+            window_size_with_panel(screen, true, big),
+            vec2(884.0, 800.0)
+        );
+        // An 800-point-wide monitor (90% = 720): the screen shrinks, aspect kept.
+        let s = window_size_with_panel(screen, true, Some(vec2(800.0, 900.0)));
+        assert_eq!(s.x, 720.0);
+        let shrunk = s - vec2(TOOLBAR_WIDTH + PANEL_WIDTH, NAV_BAR_HEIGHT);
+        assert!(
+            (shrunk.x / shrunk.y - 400.0 / 760.0).abs() < 0.01,
+            "{shrunk:?}"
+        );
+    }
+
+    fn info_update() -> ToolUpdate {
+        ToolUpdate::Done("Launched com.example.notes".into())
+    }
+
+    #[test]
+    fn a_failed_tool_update_shows_a_notice_until_dismissed() {
+        let mut t = Tools::default();
+        assert!(t.notice(0.0).is_none());
+        t.apply(ToolUpdate::Failed(UserError {
+            title: "Couldn't install".into(),
+            next_step: String::new(),
+            details: String::new(),
+        }));
+        assert_eq!(t.notice(0.0).map(|m| m.kind), Some(MessageKind::Error));
+        assert!(t.notice(100.0).is_some(), "errors stay");
+        t.dismiss_notice();
+        assert!(t.notice(100.0).is_none());
+        // Info notices go 6 s after they were first shown.
+        t.apply(info_update());
+        assert_eq!(t.notice(200.0).map(|m| m.kind), Some(MessageKind::Info));
+        assert!(t.notice(205.9).is_some());
+        assert!(t.notice(206.1).is_none());
+    }
+
+    #[test]
+    fn saved_and_installed_become_info_notices() {
+        let mut t = Tools::default();
+        t.apps.loaded = true;
+        t.apply(ToolUpdate::Installed {
+            file_name: "notes.apk".into(),
+        });
+        assert_eq!(
+            t.notice(0.0).map(|m| m.title.as_str()),
+            Some("Installed notes.apk")
+        );
+        assert!(t.apps.stale, "the app list is out of date");
+        t.apply(ToolUpdate::Saved {
+            what: "APK".into(),
+            path: PathBuf::from("/tmp/x.apk"),
+        });
+        assert_eq!(
+            t.notice(0.0).map(|m| m.title.as_str()),
+            Some("APK saved to /tmp/x.apk")
+        );
+    }
+
+    #[test]
+    fn toggling_reopens_the_last_tab() {
+        let mut t = Tools::default();
+        t.toggle();
+        assert_eq!(t.panel, Some(PanelKind::Apps));
+        t.open(PanelKind::Files);
+        t.toggle();
+        assert_eq!(t.panel, None);
+        t.toggle();
+        assert_eq!(t.panel, Some(PanelKind::Files));
+    }
+}

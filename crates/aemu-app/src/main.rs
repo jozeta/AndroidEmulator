@@ -13,6 +13,8 @@ mod first_run;
 mod library;
 mod logging;
 mod model;
+mod panels;
+mod pickers;
 mod shortcuts;
 mod theme;
 mod toolbar;

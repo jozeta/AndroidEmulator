@@ -10,6 +10,19 @@ use std::f32::consts::{PI, TAU};
 pub const TOOLBAR_WIDTH: f32 = 44.0;
 /// Height of the navigation bar under the screen, in points.
 pub const NAV_BAR_HEIGHT: f32 = 40.0;
+/// Size of a toolbar button when the window is tall enough (nav bar buttons
+/// always have it).
+pub const BUTTON_SIZE: f32 = 36.0;
+/// The smallest toolbar button a short (landscape) window shrinks to.
+pub const MIN_BUTTON_SIZE: f32 = 28.0;
+/// Gap between groups of buttons, and the least space between the top and
+/// bottom stacks.
+pub const GROUP_GAP: f32 = 10.0;
+pub const MIN_GROUP_GAP: f32 = 4.0;
+/// Space between buttons of one group.
+pub const BUTTON_SPACING: f32 = 2.0;
+/// Space above the top stack and below the bottom stack.
+pub const TOOLBAR_MARGIN: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -25,6 +38,8 @@ pub enum Tool {
     Snapshot,
     Settings,
     Library,
+    InstallApk,
+    Tools,
 }
 
 /// Where a toolbar button sits: from the top, or in the stack at the bottom.
@@ -56,17 +71,24 @@ const fn button(tool: Tool, tooltip: &'static str, slot: Slot, group: u8) -> Too
 /// button, only shortcuts.
 pub const TOOLBAR: &[ToolButton] = &[
     button(Tool::Library, "Library", Slot::Top, 0),
-    button(Tool::Rotate, "Rotate", Slot::Bottom, 1),
+    button(
+        Tool::InstallApk,
+        "Install APK (or drop an .apk on the screen)",
+        Slot::Top,
+        1,
+    ),
+    button(Tool::Tools, "Developer tools", Slot::Top, 1),
+    button(Tool::Rotate, "Rotate", Slot::Bottom, 2),
     button(
         Tool::Screenshot,
         "Screenshot (saved to Pictures)",
         Slot::Bottom,
-        2,
+        3,
     ),
-    button(Tool::Record, "Record the screen", Slot::Bottom, 2),
-    button(Tool::Snapshot, "Snapshots", Slot::Bottom, 3),
-    button(Tool::Settings, "Android settings", Slot::Bottom, 4),
-    button(Tool::Power, "Power", Slot::Bottom, 4),
+    button(Tool::Record, "Record the screen", Slot::Bottom, 3),
+    button(Tool::Snapshot, "Snapshots", Slot::Bottom, 4),
+    button(Tool::Settings, "Android settings", Slot::Bottom, 5),
+    button(Tool::Power, "Power", Slot::Bottom, 5),
 ];
 
 /// The navigation bar under the screen, left to right (Android's order).
@@ -85,6 +107,10 @@ pub enum ToolAction {
     Send(Command),
     ToggleSnapshots,
     ShowLibrary,
+    /// Open the file picker for APKs to install.
+    PickApks,
+    /// Open or close the developer tools panel.
+    TogglePanel,
 }
 
 /// The action of `tool` for device `id`; `recording` is whether a screen
@@ -111,7 +137,107 @@ pub fn action_for(tool: Tool, id: &str, recording: bool) -> ToolAction {
         Tool::Snapshot => ToolAction::ToggleSnapshots,
         Tool::Settings => ToolAction::Send(Command::OpenAndroidSettings(id)),
         Tool::Library => ToolAction::ShowLibrary,
+        Tool::InstallApk => ToolAction::PickApks,
+        Tool::Tools => ToolAction::TogglePanel,
     }
+}
+
+/// Button size and group gap of the toolbar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolbarMetrics {
+    pub button: f32,
+    pub gap: f32,
+}
+
+/// Height the toolbar needs with `m`: margins, buttons, the spacing inside
+/// groups and one gap per group change (the change from the top to the
+/// bottom stack is the least space between them).
+pub fn toolbar_height(m: ToolbarMetrics) -> f32 {
+    let (buttons, spacings, gaps) = toolbar_counts();
+    2.0 * TOOLBAR_MARGIN + buttons * m.button + spacings * BUTTON_SPACING + gaps * m.gap
+}
+
+/// Buttons, spacings inside groups and group changes of [`TOOLBAR`].
+fn toolbar_counts() -> (f32, f32, f32) {
+    let changes = TOOLBAR
+        .windows(2)
+        .filter(|w| w[0].group != w[1].group)
+        .count();
+    let n = TOOLBAR.len();
+    (
+        n as f32,
+        (n.saturating_sub(1) - changes) as f32,
+        changes as f32,
+    )
+}
+
+/// The largest metrics that fit a toolbar of `height` points: full size if
+/// it fits, else smaller gaps first, then smaller buttons (never below
+/// [`MIN_BUTTON_SIZE`]).
+pub fn toolbar_metrics(height: f32) -> ToolbarMetrics {
+    let (buttons, _, gaps) = toolbar_counts();
+    let full = ToolbarMetrics {
+        button: BUTTON_SIZE,
+        gap: GROUP_GAP,
+    };
+    if toolbar_height(full) <= height || gaps == 0.0 {
+        return full;
+    }
+    let no_gaps = toolbar_height(ToolbarMetrics {
+        button: BUTTON_SIZE,
+        gap: 0.0,
+    });
+    let gap = ((height - no_gaps) / gaps).floor().max(MIN_GROUP_GAP);
+    if gap <= GROUP_GAP && toolbar_height(ToolbarMetrics { gap, ..full }) <= height {
+        return ToolbarMetrics { gap, ..full };
+    }
+    let no_buttons = toolbar_height(ToolbarMetrics {
+        button: 0.0,
+        gap: MIN_GROUP_GAP,
+    });
+    ToolbarMetrics {
+        button: ((height - no_buttons) / buttons)
+            .floor()
+            .clamp(MIN_BUTTON_SIZE, BUTTON_SIZE),
+        gap: MIN_GROUP_GAP,
+    }
+}
+
+/// Where each toolbar button goes in a toolbar occupying `rect`: the `Top`
+/// buttons from the top, the `Bottom` stack from the bottom.
+pub fn toolbar_layout(rect: Rect) -> Vec<(&'static ToolButton, Rect)> {
+    let m = toolbar_metrics(rect.height());
+    let x = rect.center().x - m.button / 2.0;
+    // Space before a button: a gap where the group changes, else spacing.
+    let space = |prev: Option<u8>, group: u8| match prev {
+        None => 0.0,
+        Some(g) if g != group => m.gap,
+        Some(_) => BUTTON_SPACING,
+    };
+    let mut layout = vec![];
+    let (mut y, mut prev) = (rect.top() + TOOLBAR_MARGIN, None);
+    for b in TOOLBAR.iter().filter(|b| b.slot == Slot::Top) {
+        y += space(prev, b.group);
+        layout.push((
+            b,
+            Rect::from_min_size(Pos2::new(x, y), Vec2::splat(m.button)),
+        ));
+        y += m.button;
+        prev = Some(b.group);
+    }
+    let mut bottom = vec![];
+    let (mut y, mut prev) = (rect.bottom() - TOOLBAR_MARGIN, None);
+    for b in TOOLBAR.iter().filter(|b| b.slot == Slot::Bottom).rev() {
+        y -= space(prev, b.group);
+        bottom.push((
+            b,
+            Rect::from_min_size(Pos2::new(x, y - m.button), Vec2::splat(m.button)),
+        ));
+        y -= m.button;
+        prev = Some(b.group);
+    }
+    layout.extend(bottom.into_iter().rev());
+    layout
 }
 
 /// A button's tooltip with its shortcut, e.g. "Power (⌘P)".
@@ -256,6 +382,28 @@ pub fn paint_icon(painter: &Painter, rect: Rect, tool: Tool, color: Color32, rec
             painter.circle_stroke(c, 5.2 * s, stroke);
             painter.circle_stroke(c, 2.2 * s, stroke);
         }
+        Tool::InstallApk => {
+            // A down arrow into a tray.
+            painter.line_segment([p(0.0, -8.0), p(0.0, 2.0)], stroke);
+            painter.add(Shape::line(
+                vec![p(-4.0, -2.0), p(0.0, 2.5), p(4.0, -2.0)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![p(-8.0, 2.0), p(-8.0, 7.5), p(8.0, 7.5), p(8.0, 2.0)],
+                stroke,
+            ));
+        }
+        Tool::Tools => {
+            // A window with a filled side panel on the right.
+            let frame = Rect::from_min_max(p(-8.0, -7.0), p(8.0, 7.0));
+            painter.rect_stroke(frame, 1.5 * s, stroke, egui::StrokeKind::Middle);
+            painter.rect_filled(
+                Rect::from_min_max(p(2.5, -7.0), p(8.0, 7.0)),
+                1.5 * s,
+                color,
+            );
+        }
         Tool::Library => {
             for (x, y) in [(-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0), (4.0, 4.0)] {
                 painter.rect_stroke(
@@ -286,6 +434,81 @@ mod tests {
             );
         }
         assert!(!STOP_RECORDING.is_empty());
+        // Library, Install APK, Developer tools and the six bottom buttons.
+        assert_eq!(TOOLBAR.len(), 9);
+        assert_eq!(NAV_BAR.len(), 3);
+    }
+
+    #[test]
+    fn install_and_tools_buttons_map_to_their_actions() {
+        assert!(matches!(
+            action_for(Tool::InstallApk, "d", false),
+            ToolAction::PickApks
+        ));
+        assert!(matches!(
+            action_for(Tool::Tools, "d", false),
+            ToolAction::TogglePanel
+        ));
+        assert!(needs_running(Tool::InstallApk));
+        assert!(needs_running(Tool::Tools));
+    }
+
+    #[test]
+    fn the_toolbar_fits_every_window_height() {
+        let full = toolbar_metrics(1000.0);
+        assert_eq!(
+            full,
+            ToolbarMetrics {
+                button: BUTTON_SIZE,
+                gap: GROUP_GAP
+            }
+        );
+        // 6 + 9 x 36 + 3 x 2 (inside groups) + 5 x 10 (group changes) + 6.
+        assert_eq!(toolbar_height(full), 392.0);
+        // The device window is at least 320 points high.
+        for h in 320..=500 {
+            let h = h as f32;
+            let m = toolbar_metrics(h);
+            assert!(toolbar_height(m) <= h + 0.01, "{h}: {m:?}");
+            assert!(m.button >= MIN_BUTTON_SIZE && m.button <= BUTTON_SIZE);
+            assert!(m.gap >= MIN_GROUP_GAP && m.gap <= GROUP_GAP);
+        }
+        // A landscape phone (342-point screen + nav bar): full buttons,
+        // smaller gaps.
+        let m = toolbar_metrics(382.0);
+        assert_eq!(m.button, BUTTON_SIZE);
+        assert!(m.gap < GROUP_GAP, "{m:?}");
+    }
+
+    #[test]
+    fn toolbar_buttons_never_overlap_or_leave_the_toolbar() {
+        for h in [320.0, 344.0, 382.0, 800.0] {
+            let rect = Rect::from_min_size(Pos2::new(400.0, 0.0), vec2(TOOLBAR_WIDTH, h));
+            let layout = toolbar_layout(rect);
+            assert_eq!(layout.len(), TOOLBAR.len());
+            // Top to bottom in table order.
+            let tools: Vec<Tool> = layout.iter().map(|(b, _)| b.tool).collect();
+            let want: Vec<Tool> = TOOLBAR.iter().map(|b| b.tool).collect();
+            assert_eq!(tools, want);
+            for (b, r) in &layout {
+                assert!(rect.contains_rect(*r), "{h}: {:?} at {r:?}", b.tool);
+            }
+            for w in layout.windows(2) {
+                assert!(
+                    w[0].1.bottom() <= w[1].1.top(),
+                    "{h}: {:?} overlaps {:?}",
+                    w[0].0.tool,
+                    w[1].0.tool
+                );
+            }
+        }
+        // Full size: Power is the lowest button, 6 points above the bottom.
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(TOOLBAR_WIDTH, 800.0));
+        let layout = toolbar_layout(rect);
+        let (b, r) = layout.last().expect("buttons");
+        assert_eq!(b.tool, Tool::Power);
+        assert_eq!(r.bottom(), 794.0);
+        assert_eq!(r.height(), BUTTON_SIZE);
     }
 
     #[test]
@@ -298,7 +521,7 @@ mod tests {
             .filter(|b| b.slot == Slot::Top)
             .map(|b| b.tool)
             .collect();
-        assert_eq!(top, [Tool::Library]);
+        assert_eq!(top, [Tool::Library, Tool::InstallApk, Tool::Tools]);
         // The bottom stack, top to bottom; a new group number is a gap.
         let bottom: Vec<Vec<Tool>> = TOOLBAR
             .iter()
