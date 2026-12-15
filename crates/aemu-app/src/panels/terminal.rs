@@ -32,6 +32,8 @@ pub const FRAME_BYTES: usize = 256 * 1024;
 pub const PENDING_MAX: usize = 2 * 1024 * 1024;
 /// The most reply bytes kept per parse (answers to the device's queries).
 const REPLY_MAX: usize = 256;
+/// The most reply bytes sent per second over time, on top of [`REPLY_MAX`].
+pub const REPLY_RATE: usize = 1024;
 
 pub const DEFAULT_FG: Color32 = Color32::from_rgb(0xe4, 0xe6, 0xe8);
 pub const DEFAULT_BG: Color32 = Color32::from_rgb(0x0f, 0x12, 0x17);
@@ -57,14 +59,37 @@ const ANSI: [(u8, u8, u8); 16] = [
 
 /// Collects the answers the device's queries get (see the module docs). Every
 /// other callback keeps its default: it does nothing.
-#[derive(Default)]
 pub struct Responder {
     replies: Vec<u8>,
+    /// Reply bytes that may still be sent (refilled with time).
+    budget: f64,
+    seen: Option<std::time::Instant>,
+}
+
+impl Default for Responder {
+    fn default() -> Self {
+        Responder {
+            replies: Vec::new(),
+            budget: REPLY_RATE as f64,
+            seen: None,
+        }
+    }
 }
 
 impl Responder {
+    /// Time has come to `now`: the budget refills at [`REPLY_RATE`] bytes a
+    /// second, to at most one second's worth.
+    fn tick(&mut self, now: std::time::Instant) {
+        if let Some(before) = self.seen {
+            let secs = now.saturating_duration_since(before).as_secs_f64();
+            self.budget = (self.budget + secs * REPLY_RATE as f64).min(REPLY_RATE as f64);
+        }
+        self.seen = Some(now);
+    }
+
     fn reply(&mut self, bytes: &[u8]) {
-        if self.replies.len() + bytes.len() <= REPLY_MAX {
+        if self.replies.len() + bytes.len() <= REPLY_MAX && bytes.len() as f64 <= self.budget {
+            self.budget -= bytes.len() as f64;
             self.replies.extend_from_slice(bytes);
         }
     }
@@ -199,6 +224,7 @@ impl Terminal {
     /// Parses up to `budget` queued bytes; true if more are waiting.
     pub fn pump(&mut self, budget: usize) -> bool {
         let mut left = budget;
+        self.parser.callbacks_mut().tick(std::time::Instant::now());
         if self.skipped > 0 && left > 0 {
             let note = format!(
                 "\x18\x1b[0m\r\n[{} bytes skipped, the screen was too slow]\r\n",
@@ -226,6 +252,13 @@ impl Terminal {
     /// Parses `bytes` now, past the queue.
     #[cfg(test)]
     pub fn process(&mut self, bytes: &[u8]) {
+        self.parser.process(bytes);
+    }
+
+    /// Parses `bytes` now, at time `now` (for the answers' rate budget).
+    #[cfg(test)]
+    pub fn process_at(&mut self, bytes: &[u8], now: std::time::Instant) {
+        self.parser.callbacks_mut().tick(now);
         self.parser.process(bytes);
     }
 
@@ -540,6 +573,37 @@ mod tests {
         // title queries, window reports, secondary attributes.
         t.process(b"\x1b[>c\x1b[=c\x1b[18t\x1b[21t\x1b[?6n\x1b[1x\x1bZ\x1b]4;1;?\x07\x1b]10;?\x07\x1bP$qm\x1b\\");
         assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn answers_are_limited_to_a_budget_per_second() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut t = term(b"");
+        let mut sent = 0;
+        // 100 frames of queries within one instant.
+        for _ in 0..100 {
+            t.process_at(&b"\x1b[6n".repeat(100), t0);
+            sent += t.take_replies().len();
+        }
+        assert!(sent > 0, "queries are still answered");
+        assert!(sent <= REPLY_RATE, "{sent} bytes in one second");
+        // A second later there is budget again, but not more than a second's.
+        let later = t0 + Duration::from_secs(1);
+        let mut more = 0;
+        for _ in 0..100 {
+            t.process_at(&b"\x1b[6n".repeat(100), later);
+            more += t.take_replies().len();
+        }
+        assert!(more > 0 && more <= REPLY_RATE, "{more}");
+        // Quiet time doesn't pile up a bigger budget.
+        let much_later = later + Duration::from_secs(3600);
+        let mut burst = 0;
+        for _ in 0..100 {
+            t.process_at(&b"\x1b[6n".repeat(100), much_later);
+            burst += t.take_replies().len();
+        }
+        assert!(burst <= REPLY_RATE, "{burst}");
     }
 
     #[test]
