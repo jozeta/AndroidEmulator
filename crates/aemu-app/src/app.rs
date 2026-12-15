@@ -90,11 +90,20 @@ pub struct App {
     library_hidden: bool,
 }
 
+/// What the core calls (from its own threads) when it has new events. Always
+/// wakes the main window, whose `logic` drains them: a plain
+/// `request_repaint` targets the viewport whose pass is running at that
+/// moment, so a wake-up during a device window's pass was lost and, with it,
+/// the frame store's one pending `FrameReady` (the window froze).
+fn core_waker(ctx: egui::Context) -> Box<dyn Fn() + Send + Sync> {
+    Box::new(move || ctx.request_repaint_of(egui::ViewportId::ROOT))
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths) -> App {
         theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        let core = aemu_core::start(paths, Box::new(move || ctx.request_repaint()));
+        let core = aemu_core::start(paths, core_waker(ctx));
         let mut app = App {
             core,
             state: ViewState::new(),
@@ -658,6 +667,33 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_core_wakes_the_main_window_even_during_a_device_window_pass() {
+        // Events are drained only in the main window's `logic`. A wake-up
+        // that lands while a device window's pass runs must still repaint
+        // the main window: otherwise the frame store's pending `FrameReady`
+        // is never read and the device window freezes.
+        let ctx = egui::Context::default();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let seen = asked.clone();
+        ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.viewport_id));
+        let wake = core_waker(ctx.clone());
+        let device = egui::ViewportId::from_hash_of("device");
+        let mut input = egui::RawInput {
+            viewport_id: device,
+            ..Default::default()
+        };
+        input.viewports.insert(device, Default::default());
+        let mut by_wake = vec![];
+        let mut output = ctx.run_pass(input, |_| {
+            asked.lock().unwrap().clear();
+            wake();
+            by_wake = std::mem::take(&mut *asked.lock().unwrap());
+        });
+        output.textures_delta.clear();
+        assert_eq!(by_wake, vec![egui::ViewportId::ROOT]);
+    }
 
     #[test]
     fn closing_the_library_hides_it_while_device_windows_are_open() {
