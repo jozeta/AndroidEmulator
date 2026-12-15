@@ -447,6 +447,7 @@ mod tests {
     const BIG: TransferLimits = TransferLimits {
         max_bytes: 1 << 30,
         min_free: 0,
+        idle: None,
     };
 
     /// One raw ustar entry (the `tar` crate's builder refuses hostile names).
@@ -590,6 +591,7 @@ mod tests {
         let limits = TransferLimits {
             max_bytes: 1000,
             min_free: 0,
+            idle: None,
         };
         let err = extract_folder(&tar, "top", &out, limits, 100).unwrap_err();
         assert!(matches!(err, UntarError::TooLarge), "{err:?}");
@@ -614,6 +616,7 @@ mod tests {
         let limits = TransferLimits {
             max_bytes: u64::MAX,
             min_free: u64::MAX,
+            idle: None,
         };
         let err = extract_folder(&tar, "top", &out, limits, 100).unwrap_err();
         assert!(matches!(err, UntarError::DiskLow), "{err:?}");
@@ -803,6 +806,7 @@ mod tests {
         let limits = TransferLimits {
             max_bytes: u64::MAX,
             min_free: 1000,
+            idle: None,
         };
         let tight = |_: &Path| Ok(1500);
         let err = extract_folder_with(&tar, "top", &out, limits, 100, &with_free(&tight, 1 << 20))
@@ -829,6 +833,7 @@ mod tests {
         let limits = TransferLimits {
             max_bytes: u64::MAX,
             min_free: 0,
+            idle: None,
         };
         // Plenty for the first looks, then the disk fills up.
         let calls = std::cell::Cell::new(0u32);

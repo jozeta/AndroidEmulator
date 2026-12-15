@@ -465,10 +465,14 @@ Expand **SQL** to type one read-only statement (a `SELECT`, also with `WITH`) an
 Enter); **Stop** ends a slow query, and a query stops by itself after 5 seconds. Results are capped
 at 10,000 rows; writes, `ATTACH`, settings `PRAGMA`s and extensions are refused, and errors show as
 one line of text. **Export CSV** saves what the grid shows to `Downloads/AndroidEmulator` (no question asked; the
-notice has **Show in Finder**); text that starts with `=`, `+`, `-` or `@` gets a leading `'` so a
-spreadsheet shows it as text instead of running it. **Back** returns to the viewer and deletes the
-copy; copies are also deleted when the window closes or the device stops. Long text cells are cut to
-200 characters and blobs show their size and first 64 bytes as hex.
+notice has **Show in Finder**, **Show in Explorer** on Windows); text that starts with `=`, `+`, `-`,
+`@`, a tab or a carriage return gets a leading `'` so a spreadsheet shows it as text instead of
+running it, and text with a quote, comma, semicolon, tab or line break is quoted so a spreadsheet
+that splits on `;` or tabs keeps it in one cell. A table's row count shows `?` when it couldn't be
+counted (hover for why). A copy that gets no data from the device for 30 seconds is given up.
+**Back** returns to the viewer and deletes the copy; copies are also deleted when the window closes
+or the device stops. Long text cells are cut to 200 characters and blobs show their size and first
+64 bytes as hex.
 
 **Find recent changes and secrets.** The **Find** section of the Files tab works on the folder on
 show (open a folder first). **Modified in the last** lists the files under it that changed in the

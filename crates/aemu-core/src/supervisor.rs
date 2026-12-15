@@ -99,9 +99,12 @@ async fn or_ctl<T>(ctl: &mut UnboundedReceiver<Ctl>, fut: impl Future<Output = T
 
 /// Removes the device's runtime entry (it is stopped) and tells the UI.
 fn finish_stopped(core: &SharedCore, id: &str) {
-    let lost = core.live().remove(id).and_then(|mut l| {
+    // The entry leaves the map first, so its copies are deleted (with the
+    // rest of it) without the live lock.
+    let removed = core.live().remove(id);
+    let lost = removed.and_then(|mut l| {
         let lost = l.recording.is_some().then(|| l.display_name.clone());
-        l.disconnect();
+        drop(l.disconnect());
         lost
     });
     if let Some(name) = lost {
@@ -114,12 +117,20 @@ fn finish_stopped(core: &SharedCore, id: &str) {
 
 /// Marks the device failed, reports `err` and tells the UI.
 fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
-    let lost = core.live().get_mut(id).and_then(|l| {
-        let lost = l.recording.is_some().then(|| l.display_name.clone());
-        l.disconnect();
-        l.state = RunState::Failed(state_text.to_string());
-        lost
-    });
+    let (lost, copies) = {
+        let mut live = core.live();
+        match live.get_mut(id) {
+            Some(l) => {
+                let lost = l.recording.is_some().then(|| l.display_name.clone());
+                let copies = l.disconnect();
+                l.state = RunState::Failed(state_text.to_string());
+                (lost, copies)
+            }
+            None => (None, Vec::new()),
+        }
+    };
+    // Deleted after the lock is let go.
+    drop(copies);
     core.frames.remove(id);
     core.error(err);
     if let Some(name) = lost {

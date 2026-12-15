@@ -11,7 +11,7 @@ use super::table::{self, Col, Fit, Spec, mono};
 use crate::widgets::{muted, truncate};
 use aemu_core::sqlite::{
     Cell, DbReply, DbRequest, DbResponse, DbWorker, MAX_QUERY_ROWS, MAX_SQL_LEN, QueryResult,
-    TableInfo, TableKind, to_csv,
+    TableInfo, TableKind, csv_len, to_csv,
 };
 use aemu_core::{Command, MAX_SAVED_TEXT_BYTES, ToolCommand, sanitize_line};
 use egui::{
@@ -25,8 +25,15 @@ use std::time::Duration;
 /// Rows per page of a table.
 pub const PAGE_ROWS: u32 = 100;
 /// Said next to Export: what the CSV does to cells that look like formulas.
-pub const FORMULA_NOTE: &str =
-    "Cells that start with =, +, - or @ get a leading ' so a spreadsheet shows them as text.";
+pub const FORMULA_NOTE: &str = "Cells that start with =, +, -, @, a tab or a carriage return get a leading ' so a spreadsheet shows them as text, and cells with a quote, comma, semicolon, tab or line break are quoted so they stay one cell.";
+
+/// The hover text of Export CSV.
+pub fn export_hover() -> String {
+    format!(
+        "Saves what the grid shows to Downloads/AndroidEmulator (the notice has {}). {FORMULA_NOTE}",
+        crate::widgets::REVEAL_LABEL
+    )
+}
 /// Said in the SQL section.
 pub const READ_ONLY_NOTE: &str = "Read-only, runs on a copy";
 /// Why Export is off.
@@ -81,6 +88,8 @@ pub struct DbView {
     pub tables: Option<Vec<TableInfo>>,
     /// Row counts that have arrived, by table name.
     pub counts: HashMap<String, u64>,
+    /// Why a table's rows couldn't be counted (plain text), by table name.
+    count_errors: HashMap<String, String>,
     /// The selected table (an index into `tables`).
     pub selected: Option<usize>,
     /// The column the table is sorted by, and whether descending.
@@ -92,6 +101,8 @@ pub struct DbView {
     pub sql_text: String,
     /// What the grid shows.
     pub result: Option<QueryResult>,
+    /// The size of `result` as CSV, measured when it arrived.
+    pub csv_bytes: Option<usize>,
     pub showing: Showing,
     /// The last ticket handed out.
     ticket: u64,
@@ -126,12 +137,14 @@ impl DbView {
             worker,
             tables: None,
             counts: HashMap::new(),
+            count_errors: HashMap::new(),
             selected: None,
             order: None,
             order_name: None,
             page: 0,
             sql_text: String::new(),
             result: None,
+            csv_bytes: None,
             showing: Showing::Table,
             ticket: 0,
             waiting_tables: None,
@@ -147,6 +160,13 @@ impl DbView {
         db.worker.send(DbRequest::Tables { ticket });
         db.waiting_tables = Some(ticket);
         db
+    }
+
+    /// Shows `result`, measuring its CSV once (Export is decided from that
+    /// every frame; the text itself is built only on a click).
+    fn set_result(&mut self, result: Option<QueryResult>) {
+        self.csv_bytes = result.as_ref().map(csv_len);
+        self.result = result;
     }
 
     fn next_ticket(&mut self) -> u64 {
@@ -191,20 +211,26 @@ impl DbView {
                 self.nav.selected = None;
                 match answer {
                     Ok(result) => {
-                        self.result = Some(result);
+                        self.set_result(Some(result));
                         self.error = None;
                     }
                     Err(e) => {
-                        self.result = None;
+                        self.set_result(None);
                         self.error = Some(e.to_string());
                     }
                 }
             }
             DbReply::Count(answer) => {
-                if let Some(name) = self.waiting_counts.remove(&ticket)
-                    && let Ok(n) = answer
-                {
-                    self.counts.insert(name, n);
+                if let Some(name) = self.waiting_counts.remove(&ticket) {
+                    match answer {
+                        Ok(n) => {
+                            self.count_errors.remove(&name);
+                            self.counts.insert(name, n);
+                        }
+                        Err(e) => {
+                            self.count_errors.insert(name, e.to_string());
+                        }
+                    }
                 }
             }
             _ => {}
@@ -230,7 +256,7 @@ impl DbView {
         self.order_name = None;
         self.page = 0;
         self.showing = Showing::Table;
-        self.result = None;
+        self.set_result(None);
         let counted =
             self.counts.contains_key(&name) || self.waiting_counts.values().any(|n| *n == name);
         if !counted {
@@ -328,7 +354,7 @@ impl DbView {
         self.worker.send(DbRequest::Query { ticket, sql });
         self.waiting_rows = Some(ticket);
         self.showing = Showing::Query;
-        self.result = None;
+        self.set_result(None);
         self.error = None;
         self.order = None;
         self.order_name = None;
@@ -345,15 +371,34 @@ impl DbView {
         self.showing == Showing::Query && self.waiting_rows.is_some()
     }
 
-    /// The Export command, or why there is none.
-    pub fn export_command(&self) -> Result<ToolCommand, &'static str> {
-        let result = self.result.as_ref().ok_or(NO_RESULT)?;
-        let cmd = csv_save_command(result);
-        match &cmd {
-            ToolCommand::SaveText { text, .. } if text.len() > MAX_SAVED_TEXT_BYTES => {
+    /// Whether Export may be pressed, or why not. Cheap: it reads the size
+    /// measured when the result arrived and builds nothing.
+    pub fn export_ready(&self) -> Result<(), &'static str> {
+        match (&self.result, self.csv_bytes) {
+            (Some(_), Some(n)) if n > MAX_SAVED_TEXT_BYTES => {
                 Err("The result is too big to export (over 64 MiB).")
             }
-            _ => Ok(cmd),
+            (Some(_), Some(_)) => Ok(()),
+            _ => Err(NO_RESULT),
+        }
+    }
+
+    /// The Export command (the CSV is built here, on a click), or why there
+    /// is none.
+    pub fn export_command(&self) -> Result<ToolCommand, &'static str> {
+        self.export_ready()?;
+        self.result.as_ref().map(csv_save_command).ok_or(NO_RESULT)
+    }
+
+    /// What the table list shows beside `table`: its row count, `?` with
+    /// the reason when it couldn't be counted, or nothing yet.
+    pub fn count_text(&self, table: &str) -> (String, Option<String>) {
+        if let Some(n) = self.counts.get(table) {
+            (n.to_string(), None)
+        } else if let Some(e) = self.count_errors.get(table) {
+            ("?".into(), Some(format!("Couldn't count the rows: {e}")))
+        } else {
+            (String::new(), None)
         }
     }
 
@@ -468,16 +513,16 @@ impl DbView {
                     if t.kind == TableKind::View {
                         name.push_str(" (view)");
                     }
-                    let count = self
-                        .counts
-                        .get(&t.name)
-                        .map(|n| n.to_string())
-                        .unwrap_or_default();
+                    let (count, why) = self.count_text(&t.name);
                     let button = Button::selectable(self.selected == Some(i), name)
                         .right_text(RichText::new(count).weak())
                         .truncate()
                         .min_size(vec2(width, row_height));
-                    if ui.add(button).clicked() {
+                    let mut response = ui.add(button);
+                    if let Some(why) = why {
+                        response = response.on_hover_text(why);
+                    }
+                    if response.clicked() {
                         clicked = Some(i);
                     }
                 }
@@ -602,18 +647,16 @@ impl DbView {
                 muted(ui, text);
             }
         });
-        let export = self.export_command();
+        let ready = self.export_ready();
         let response = ui
-            .add_enabled(export.is_ok(), Button::new("Export CSV"))
-            .on_hover_text(format!(
-                "Saves what the grid shows to Downloads/AndroidEmulator. {FORMULA_NOTE}"
-            ));
-        let response = match &export {
-            Err(reason) => response.on_disabled_hover_text(*reason),
-            Ok(_) => response,
+            .add_enabled(ready.is_ok(), Button::new("Export CSV"))
+            .on_hover_text(export_hover());
+        let response = match ready {
+            Err(reason) => response.on_disabled_hover_text(reason),
+            Ok(()) => response,
         };
         if response.clicked()
-            && let Ok(cmd) = export
+            && let Ok(cmd) = self.export_command()
         {
             out.push(Command::Tool {
                 id: id.to_string(),
@@ -666,7 +709,7 @@ mod tests {
     use super::*;
     use crate::panels::FilesView;
     use crate::panels::table::testing::{click_at, input};
-    use aemu_core::sqlite::DbReply;
+    use aemu_core::sqlite::{DbReply, SqlError};
 
     /// The sample database (notes: 250 rows, tags: 3, the view recent) in a
     /// folder of its own.
@@ -900,12 +943,74 @@ mod tests {
         };
         assert_eq!((stem.as_str(), ext.as_str()), ("query", "csv"));
         assert_eq!(text, "title\r\nnote 006\r\n\"'=HYPERLINK(\"\"x\"\")\"\r\n");
-        assert!(FORMULA_NOTE.contains("=, +, - or @"));
+        // Every neutralised start and every quoted character is named.
+        for s in [
+            "=",
+            "+",
+            "-",
+            "@",
+            "tab",
+            "carriage return",
+            "semicolon",
+            "comma",
+        ] {
+            assert!(FORMULA_NOTE.contains(s), "{s}: {FORMULA_NOTE}");
+        }
         // An error leaves nothing to export.
         db.sql_text = "nonsense".into();
         db.run_sql();
         db.settle();
         assert!(db.export_command().is_err());
+        assert!(db.export_ready().is_err());
+    }
+
+    #[test]
+    fn the_export_size_is_measured_once_when_a_result_arrives() {
+        let (_dir, path) = sample();
+        let mut db = DbView::open("/x/sample.db".into(), path);
+        assert_eq!(db.csv_bytes, None, "nothing has arrived yet");
+        db.settle();
+        db.sql_text = "SELECT * FROM notes".into();
+        db.run_sql();
+        db.settle();
+        let result = db.result.clone().expect("a result");
+        assert_eq!(db.csv_bytes, Some(to_csv(&result).len()));
+        assert_eq!(db.export_ready(), Ok(()));
+        // Over the limit: Export is off, and says why, without building it.
+        db.csv_bytes = Some(MAX_SAVED_TEXT_BYTES + 1);
+        assert!(db.export_ready().is_err());
+        assert!(db.export_command().is_err());
+        // A new page measures again; going back to the list forgets it.
+        db.select_table(0);
+        assert_eq!(db.csv_bytes, None);
+        db.settle();
+        assert!(db.csv_bytes.is_some());
+    }
+
+    #[test]
+    fn a_count_that_fails_says_so_beside_the_table() {
+        let (_dir, mut db) = opened();
+        db.waiting_counts.insert(4242, "tags".into());
+        db.counts.remove("tags");
+        db.apply(DbResponse {
+            ticket: 4242,
+            reply: DbReply::Count(Err(SqlError::Timeout)),
+        });
+        assert_eq!(db.counts.get("tags"), None);
+        let (text, why) = db.count_text("tags");
+        assert_eq!(text, "?");
+        assert!(why.is_some_and(|w| w.contains("took too long")));
+        // A known count shows plainly.
+        db.counts.insert("notes".into(), 250);
+        assert_eq!(db.count_text("notes"), ("250".to_string(), None));
+        assert_eq!(db.count_text("unknown"), (String::new(), None));
+    }
+
+    #[test]
+    fn the_export_hover_names_this_systems_file_manager() {
+        let hover = export_hover();
+        assert!(hover.contains(crate::widgets::REVEAL_LABEL), "{hover}");
+        assert!(hover.contains(FORMULA_NOTE));
     }
 
     #[test]

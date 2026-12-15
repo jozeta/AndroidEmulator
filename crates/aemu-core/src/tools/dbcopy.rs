@@ -1,15 +1,14 @@
 //! The private copy a device database is opened from. The file (and its
-//! `-wal`, never the device's `-shm`) is read with `cat` through the access
-//! that fits the path, into a fresh folder `<data>/tmp/db-<random>/` that only
-//! the owner can read. The copy is what SQLite opens, read-only; the device's
+//! `-wal`, never the device's `-shm`) is read through the access that fits
+//! the path by one device script each, which checks that it is a regular
+//! file and `cat`s it in the same run, into a fresh folder
+//! `<data>/tmp/db-<random>/` that only the owner can read; a read that gets
+//! no data for [`DB_IDLE`] is given up. The copy is what SQLite opens, read-only; the device's
 //! file is never touched. Copies are dropped when the database closes, on
 //! `CloseAll`, when the device stops, and by a sweep at the next start.
 
 use super::access::DataAccess;
-use super::files::{
-    FILE_CAT_SCRIPT, bad_path, create_private_dir, fresh_marker, new_private_dir, read_marked,
-    strip_marker,
-};
+use super::files::{bad_path, create_private_dir, fresh_marker, new_private_dir, strip_marker};
 use super::{Target, ToolUpdate, target};
 use crate::media::safe_file_name;
 use crate::state::{SharedCore, not_running, uerr};
@@ -25,15 +24,22 @@ pub const DB_COPY_CAP: u64 = 256 * 1024 * 1024;
 pub(crate) const STALE_DB_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The copy folders are `db-<16 hex digits>` (`-2`, ... if taken).
 const DIR_PREFIX: &str = "db-";
-/// The longest the check before a copy may take.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// A copy that gets no data for this long is given up (a device or an app
+/// that holds the stream open without sending).
+const DB_IDLE: Duration = Duration::from_secs(30);
 
-/// The device script that says what is at the path before anything is
-/// copied: `$0` is the path, `$1` the marker. It prints `f` when the path is
-/// a regular file (else `x`), then what its `-wal` is: `n` none, `f` a
-/// regular file, `l` a link, `o` something else. The device's `-shm` is
-/// never looked at (SQLite makes its own beside the copy).
-const DB_CHECK_SCRIPT: &str = r#"if [ -f "$0" ]; then printf f; else printf x; fi; if [ -L "$0-wal" ]; then printf l; elif [ -f "$0-wal" ]; then printf f; elif [ -e "$0-wal" ]; then printf o; else printf n; fi; printf %s "$1""#;
+/// The device script that reads the database file, checking and reading in
+/// one go so nothing can change between the two: `$0` is the path, `$1` the
+/// marker printed after a successful `cat`, `$2` the one printed (alone)
+/// when the path isn't a regular file.
+const DB_MAIN_SCRIPT: &str =
+    r#"if [ -f "$0" ]; then cat -- "$0" && printf %s "$1"; else printf %s "$2"; fi"#;
+
+/// The device script that reads the `-wal` (`$0`, its full path): `$1` ends
+/// a successful `cat`, `$2` alone says it isn't a regular file (a link
+/// included), `$3` alone that there is none. The device's `-shm` is never
+/// read (SQLite makes its own beside the copy).
+const DB_WAL_SCRIPT: &str = r#"if [ -L "$0" ]; then printf %s "$2"; elif [ -f "$0" ]; then cat -- "$0" && printf %s "$1"; elif [ -e "$0" ]; then printf %s "$2"; else printf %s "$3"; fi"#;
 
 /// Said when the `-wal` isn't copied.
 const WAL_NOT_REGULAR: &str = "Opened without the database's -wal file: it isn't a regular file, so the latest changes may be missing.";
@@ -146,30 +152,53 @@ fn file_name_of(remote: &str) -> String {
     )
 }
 
-/// How one file's copy failed.
+/// How one file's copy ended, when it didn't succeed.
 enum Fetch {
     /// Over the room left: nothing is kept.
     TooBig,
+    /// The device said the path isn't a regular file.
+    NotRegular,
+    /// The device said there is no such file (asked only for the `-wal`).
+    Missing,
     Failed(UserError),
 }
 
-/// Copies `remote` into `dest` with `cat` (as `access`), at most `room`
-/// bytes. The marker after a successful `cat` must end the stream, or what
-/// came is the device's error text and `dest` is removed. Returns the size.
+/// Which file a fetch reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Main,
+    Wal,
+}
+
+/// Runs the part's script (see [`DB_MAIN_SCRIPT`], [`DB_WAL_SCRIPT`]) on `remote` as
+/// `access` into `dest`, at most `room` bytes, giving up after `idle`
+/// without data. The success marker must end the stream, or what came is
+/// the device's error text; a stream that is exactly one of the other
+/// markers is that answer. `dest` is removed unless the copy succeeded.
+/// Returns the size.
+#[allow(clippy::too_many_arguments)]
 async fn fetch(
     t: &Target,
     access: &DataAccess,
+    part: Part,
     remote: &str,
     dest: &Path,
     room: u64,
+    idle: Duration,
     name: &str,
 ) -> Result<u64, Fetch> {
-    let marker = fresh_marker();
-    let argv = access.wrap(&["sh", "-c", FILE_CAT_SCRIPT, remote, &marker]);
+    let (ok, not_regular, missing) = (fresh_marker(), fresh_marker(), fresh_marker());
+    let mut call = vec!["sh", "-c"];
+    match part {
+        Part::Main => call.extend([DB_MAIN_SCRIPT, remote, &ok, &not_regular]),
+        Part::Wal => call.extend([DB_WAL_SCRIPT, remote, &ok, &not_regular, &missing]),
+    }
+    let argv = access.wrap(&call);
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
     let limits = TransferLimits {
-        max_bytes: room.saturating_add(marker.len() as u64),
+        max_bytes: room.saturating_add(ok.len() as u64),
         min_free: TransferLimits::DEFAULT.min_free,
+        idle: Some(idle),
     };
     let written = t
         .adb
@@ -179,13 +208,28 @@ async fn fetch(
             AdbError::TooLarge { .. } => Fetch::TooBig,
             e => Fetch::Failed(copy_error(name, &e)),
         })?;
-    strip_marker(dest, &marker).map_err(|e| {
+    // The other answers are short: only a file of exactly that size is read.
+    let answer = |marker: &str| {
+        written == marker.len() as u64 && std::fs::read(dest).is_ok_and(|b| b == marker.as_bytes())
+    };
+    let other = if answer(&not_regular) {
+        Some(Fetch::NotRegular)
+    } else if part == Part::Wal && answer(&missing) {
+        Some(Fetch::Missing)
+    } else {
+        None
+    };
+    if let Some(other) = other {
+        let _ = std::fs::remove_file(dest);
+        return Err(other);
+    }
+    strip_marker(dest, &ok).map_err(|e| {
         Fetch::Failed(UserError {
             title: format!("Couldn't open {name} as a database"),
             ..e
         })
     })?;
-    Ok(written.saturating_sub(marker.len() as u64))
+    Ok(written.saturating_sub(ok.len() as u64))
 }
 
 fn copy_error(name: &str, e: &AdbError) -> UserError {
@@ -193,6 +237,9 @@ fn copy_error(name: &str, e: &AdbError) -> UserError {
         AdbError::DiskLow { .. } => "Free some disk space and try again.",
         AdbError::FreeSpaceUnknown => {
             "The free disk space couldn't be read, so nothing was copied. Check the disk and try again."
+        }
+        AdbError::Stalled => {
+            "The device stopped sending data, so the copy was given up. Try again, or restart the device."
         }
         _ => "Check that the file still exists on the device and try again.",
     };
@@ -203,58 +250,18 @@ fn copy_error(name: &str, e: &AdbError) -> UserError {
     )
 }
 
-/// Asks the device what `remote` and its `-wal` are: whether the path is a
-/// regular file, and the `-wal`'s letter (see [`DB_CHECK_SCRIPT`]).
-async fn check(
-    t: &Target,
-    access: &DataAccess,
-    remote: &str,
-    name: &str,
-) -> Result<(bool, u8), UserError> {
-    let marker = fresh_marker();
-    let argv = access.wrap(&["sh", "-c", DB_CHECK_SCRIPT, remote, &marker]);
-    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let failed = |details: String| {
-        uerr(
-            format!("Couldn't open {name} as a database"),
-            "Check that the file still exists on the device and may be read, then try again.",
-            details,
-        )
-    };
-    let out = t
-        .adb
-        .exec_out_bytes(&t.serial, &args, 2 + marker.len(), CHECK_TIMEOUT)
-        .await
-        .map_err(|e| failed(e.to_string()))?;
-    match read_marked(out.bytes, &marker).as_deref() {
-        Some(&[main, wal]) if matches!(main, b'f' | b'x') && b"nflo".contains(&wal) => {
-            Ok((main == b'f', wal))
-        }
-        // A refusal (`run-as` on an app that isn't debuggable) prints its
-        // error instead of the answer; none of it is shown.
-        _ => Err(failed(String::new())),
-    }
-}
-
 /// Copies `remote` (and its `-wal`) into a new private folder in `root`, at
-/// most `cap` bytes in all. Returns the copy and a note when the `-wal` was
-/// left out.
+/// most `cap` bytes in all, each read given up after `idle` without data.
+/// Returns the copy and a note when the `-wal` was left out.
 pub(crate) async fn copy_database(
     t: &Target,
     remote: &str,
     root: &Path,
     cap: u64,
+    idle: Duration,
 ) -> Result<(DbCopy, Option<String>), UserError> {
     let name = file_name_of(remote);
     let access = DataAccess::for_path(t, remote);
-    let (regular, wal) = check(t, &access, remote, &name).await?;
-    if !regular {
-        return Err(uerr(
-            format!("{name} can't be opened as a database"),
-            "Only a regular file can be opened as a database.",
-            "",
-        ));
-    }
     let save_failed = |e: std::io::Error| {
         uerr(
             "Couldn't make a private copy of the database",
@@ -274,31 +281,45 @@ pub(crate) async fn copy_database(
         file: dir.join(&name),
         dir,
     };
-    let size = match fetch(t, &access, remote, &copy.file, cap, &name).await {
+    let fetched = fetch(t, &access, Part::Main, remote, &copy.file, cap, idle, &name).await;
+    let size = match fetched {
         Ok(n) => n,
         Err(Fetch::TooBig) => return Err(too_big(cap)),
+        Err(Fetch::NotRegular | Fetch::Missing) => {
+            return Err(uerr(
+                format!("{name} can't be opened as a database"),
+                "Only a regular file can be opened as a database.",
+                "",
+            ));
+        }
         Err(Fetch::Failed(e)) => return Err(e),
     };
+    // Beside the copy under the same name, where SQLite looks for it.
+    let mut wal_name = copy.file.as_os_str().to_owned();
+    wal_name.push("-wal");
+    let wal_path = PathBuf::from(wal_name);
+    let room = cap.saturating_sub(size);
+    let remote_wal = format!("{remote}-wal");
+    let wal = fetch(
+        t,
+        &access,
+        Part::Wal,
+        &remote_wal,
+        &wal_path,
+        room,
+        idle,
+        &name,
+    )
+    .await;
     let note = match wal {
-        b'n' => None,
-        b'f' => {
-            // Beside the copy under the same name, where SQLite looks for it.
-            let mut wal_name = copy.file.as_os_str().to_owned();
-            wal_name.push("-wal");
-            let wal_path = PathBuf::from(wal_name);
-            let room = cap.saturating_sub(size);
-            let remote_wal = format!("{remote}-wal");
-            match fetch(t, &access, &remote_wal, &wal_path, room, &name).await {
-                Ok(_) => None,
-                // The file and its -wal together are over the limit.
-                Err(Fetch::TooBig) => return Err(too_big(cap)),
-                Err(Fetch::Failed(_)) => {
-                    let _ = std::fs::remove_file(&wal_path);
-                    Some(WAL_FAILED.to_owned())
-                }
-            }
+        Ok(_) | Err(Fetch::Missing) => None,
+        // The file and its -wal together are over the limit.
+        Err(Fetch::TooBig) => return Err(too_big(cap)),
+        Err(Fetch::NotRegular) => Some(WAL_NOT_REGULAR.to_owned()),
+        Err(Fetch::Failed(_)) => {
+            let _ = std::fs::remove_file(&wal_path);
+            Some(WAL_FAILED.to_owned())
         }
-        _ => Some(WAL_NOT_REGULAR.to_owned()),
     };
     Ok((copy, note))
 }
@@ -312,7 +333,7 @@ pub(crate) async fn pull_database(
     validate_remote_path(remote).map_err(|_| bad_path())?;
     let t = target(core, id).await?;
     let root = copies_dir(&core.paths.root);
-    let (copy, note) = copy_database(&t, remote, &root, DB_COPY_CAP).await?;
+    let (copy, note) = copy_database(&t, remote, &root, DB_COPY_CAP, DB_IDLE).await?;
     let local = copy.file().to_path_buf();
     // A device that stopped meanwhile keeps no copy: it is deleted here,
     // after the lock is let go.
@@ -345,16 +366,37 @@ mod tests {
     use aemu_avd::DeviceKind;
     use aemu_testkit::scripts::{AdbRule, argv, scripted_adb};
 
-    /// Prints the marker (the last argument) like the real device scripts.
-    const PRINT_MARKER: &str = r#"for a; do :; done; eval "printf %s $a""#;
-
-    fn check_rule(answer: &str) -> AdbRule {
-        AdbRule::ok("*exec-out*\"'sh' '-c' 'if [ -f\"*", answer).then(PRINT_MARKER)
+    /// Prints the argument `k` places from the end (0: the last), like the
+    /// device scripts print one of their markers.
+    fn print_arg(k: usize) -> String {
+        format!(r#"n=$(($# - {k})); eval "a=\${{$n}}"; eval "printf %s $a""#)
     }
 
-    fn cat_rule(glob: &str, shell: &str) -> AdbRule {
-        AdbRule::ok(glob, "").then(shell)
+    /// The main file's script: its markers are `ok` (1 from the end) and
+    /// `not a regular file` (last).
+    fn main_rule(shell: &str) -> AdbRule {
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'if [ -f\"*", "").then(shell)
     }
+
+    /// The `-wal`'s script: `ok` (2 from the end), `not a regular file` (1)
+    /// and `none` (last).
+    fn wal_rule(shell: &str) -> AdbRule {
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'if [ -L\"*", "").then(shell)
+    }
+
+    fn main_ok(body: &str) -> AdbRule {
+        main_rule(&format!("{body}; {}", print_arg(1)))
+    }
+
+    fn wal_ok(body: &str) -> AdbRule {
+        wal_rule(&format!("{body}; {}", print_arg(2)))
+    }
+
+    fn no_wal() -> AdbRule {
+        wal_rule(&print_arg(0))
+    }
+
+    const IDLE: Duration = Duration::from_secs(30);
 
     fn target_with(dir: &Path, rules: &[AdbRule]) -> (Target, PathBuf) {
         let (bin, log) = scripted_adb(dir, rules);
@@ -379,25 +421,24 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn exec_outs(log: &Path) -> usize {
+        argv(log).iter().filter(|a| *a == "exec-out").count()
+    }
+
     #[test]
     fn the_copy_limit_is_256_mib_and_named() {
         assert_eq!(DB_COPY_CAP, 256 * 1024 * 1024);
         let e = too_big(DB_COPY_CAP);
         assert!(e.next_step.contains("256 MiB"), "{e:?}");
+        assert_eq!(DB_IDLE, Duration::from_secs(30));
     }
 
     #[tokio::test]
     async fn oversize_copy_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("tmp");
-        let (t, _) = target_with(
-            tmp.path(),
-            &[
-                check_rule("fn"),
-                cat_rule("*\"'cat --\"*", "head -c 3145728 /dev/zero"),
-            ],
-        );
-        let e = copy_database(&t, "/sdcard/big.db", &root, 2 * 1024 * 1024)
+        let (t, _) = target_with(tmp.path(), &[main_rule("head -c 3145728 /dev/zero")]);
+        let e = copy_database(&t, "/sdcard/big.db", &root, 2 * 1024 * 1024, IDLE)
             .await
             .expect_err("over the limit");
         assert!(e.next_step.contains("2 MiB"), "{e:?}");
@@ -411,18 +452,11 @@ mod tests {
         let (t, log) = target_with(
             tmp.path(),
             &[
-                check_rule("ff"),
-                cat_rule(
-                    "*\"a.db-wal'\"*",
-                    &format!("head -c 1572864 /dev/zero; {PRINT_MARKER}"),
-                ),
-                cat_rule(
-                    "*\"'cat --\"*",
-                    &format!("head -c 1048576 /dev/zero; {PRINT_MARKER}"),
-                ),
+                wal_ok("head -c 1572864 /dev/zero"),
+                main_ok("head -c 1048576 /dev/zero"),
             ],
         );
-        let e = copy_database(&t, "/sdcard/a.db", &root, 2 * 1024 * 1024)
+        let e = copy_database(&t, "/sdcard/a.db", &root, 2 * 1024 * 1024, IDLE)
             .await
             .expect_err("db and wal together are over the limit");
         assert!(e.next_step.contains("2 MiB"), "{e:?}");
@@ -436,39 +470,46 @@ mod tests {
     async fn a_wal_that_is_not_a_regular_file_is_left_out_with_a_note() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("tmp");
-        let (t, log) = target_with(
+        let (t, _) = target_with(
             tmp.path(),
-            &[
-                check_rule("fl"),
-                cat_rule("*\"'cat --\"*", &format!("printf data; {PRINT_MARKER}")),
-            ],
+            &[wal_rule(&print_arg(1)), main_ok("printf data")],
         );
-        let (copy, note) = copy_database(&t, "/sdcard/a.db", &root, DB_COPY_CAP)
+        let (copy, note) = copy_database(&t, "/sdcard/a.db", &root, DB_COPY_CAP, IDLE)
             .await
             .expect("copied");
         assert_eq!(std::fs::read(copy.file()).unwrap(), b"data");
-        assert!(note.is_some_and(|n| n.contains("-wal")));
-        let wal = copy.file().with_file_name("a.db-wal");
-        assert!(!wal.exists());
-        assert!(!argv(&log).join(" ").contains("a.db-wal' "));
+        assert_eq!(note.as_deref(), Some(WAL_NOT_REGULAR));
+        assert!(!copy.file().with_file_name("a.db-wal").exists());
         let dir = copy.file().parent().unwrap().to_path_buf();
         drop(copy);
         assert!(!dir.exists(), "dropping the copy removes its folder");
     }
 
     #[tokio::test]
-    async fn the_wal_is_copied_beside_the_file_with_the_same_stem() {
+    async fn a_wal_that_fails_to_copy_is_left_out_with_a_note() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("tmp");
         let (t, _) = target_with(
             tmp.path(),
             &[
-                check_rule("ff"),
-                cat_rule("*\"a.db-wal'\"*", &format!("printf wal; {PRINT_MARKER}")),
-                cat_rule("*\"'cat --\"*", &format!("printf main; {PRINT_MARKER}")),
+                wal_rule("printf 'cat: Permission denied'"),
+                main_ok("printf data"),
             ],
         );
-        let (copy, note) = copy_database(&t, "/data/data/com.x/databases/a.db", &root, DB_COPY_CAP)
+        let (copy, note) = copy_database(&t, "/sdcard/a.db", &root, DB_COPY_CAP, IDLE)
+            .await
+            .expect("copied");
+        assert_eq!(note.as_deref(), Some(WAL_FAILED));
+        assert!(!copy.file().with_file_name("a.db-wal").exists());
+    }
+
+    #[tokio::test]
+    async fn each_file_is_checked_and_read_by_one_script() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, log) = target_with(tmp.path(), &[wal_ok("printf wal"), main_ok("printf main")]);
+        let remote = "/data/data/com.x/databases/a.db";
+        let (copy, note) = copy_database(&t, remote, &root, DB_COPY_CAP, IDLE)
             .await
             .expect("copied");
         assert_eq!(note, None);
@@ -476,19 +517,70 @@ mod tests {
         assert_eq!(std::fs::read(copy.file()).unwrap(), b"main");
         let wal = copy.file().with_file_name("a.db-wal");
         assert_eq!(std::fs::read(wal).unwrap(), b"wal");
+        // No separate check before the reads: one call per file.
+        assert_eq!(exec_outs(&log), 2, "{:?}", argv(&log));
     }
 
     #[tokio::test]
-    async fn a_path_that_is_not_a_regular_file_is_refused_before_any_copy() {
+    async fn no_wal_on_the_device_means_none_here() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("tmp");
-        let (t, log) = target_with(tmp.path(), &[check_rule("xn")]);
-        let e = copy_database(&t, "/sdcard/dir", &root, DB_COPY_CAP)
+        let (t, _) = target_with(tmp.path(), &[no_wal(), main_ok("printf main")]);
+        let (copy, note) = copy_database(&t, "/sdcard/a.db", &root, DB_COPY_CAP, IDLE)
+            .await
+            .expect("copied");
+        assert_eq!(note, None);
+        assert!(!copy.file().with_file_name("a.db-wal").exists());
+    }
+
+    #[tokio::test]
+    async fn a_path_that_is_not_a_regular_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, log) = target_with(tmp.path(), &[main_rule(&print_arg(0))]);
+        let e = copy_database(&t, "/sdcard/dir", &root, DB_COPY_CAP, IDLE)
             .await
             .expect_err("not a file");
         assert!(e.title.contains("dir"), "{e:?}");
-        assert!(!argv(&log).join(" ").contains("cat --"));
+        assert!(e.next_step.contains("regular file"), "{e:?}");
+        assert_eq!(exec_outs(&log), 1, "the -wal isn't asked for");
         assert_eq!(copy_dirs(&root), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_device_that_stops_sending_is_given_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tmp");
+        let (t, _) = target_with(tmp.path(), &[main_rule("printf SQLite; sleep 10")]);
+        let started = std::time::Instant::now();
+        let idle = Duration::from_millis(300);
+        let e = copy_database(&t, "/sdcard/a.db", &root, DB_COPY_CAP, idle)
+            .await
+            .expect_err("stalled");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(e.details.contains("stopped sending data"), "{e:?}");
+        assert_eq!(copy_dirs(&root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn disconnect_hands_the_copies_back_to_delete_outside_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("db-0123456789abcdef");
+        std::fs::create_dir(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut live = crate::state::Live::new(crate::RunState::Running, "Phone".into(), tx);
+        live.db_copies.push(DbCopy {
+            file: dir.join("a.db"),
+            dir: dir.clone(),
+        });
+        let copies = live.disconnect();
+        assert!(live.db_copies.is_empty());
+        assert!(
+            dir.exists(),
+            "nothing is deleted while the caller holds the lock"
+        );
+        drop(copies);
+        assert!(!dir.exists(), "dropping what came back deletes it");
     }
 
     #[test]

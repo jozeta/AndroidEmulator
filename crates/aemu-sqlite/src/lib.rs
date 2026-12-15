@@ -15,7 +15,7 @@
 mod csv;
 mod worker;
 
-pub use csv::to_csv;
+pub use csv::{csv_len, to_csv};
 pub use worker::{DbReply, DbRequest, DbResponse, DbWorker};
 
 use std::fmt::Write as _;

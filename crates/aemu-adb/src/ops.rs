@@ -43,6 +43,9 @@ pub struct TransferLimits {
     pub max_bytes: u64,
     /// The transfer stops when less than this is free on the volume.
     pub min_free: u64,
+    /// The transfer stops with `Stalled` when no byte arrives for this long
+    /// (`None`: no such limit, for streams that may pause, like a bug report).
+    pub idle: Option<Duration>,
 }
 
 impl TransferLimits {
@@ -50,6 +53,7 @@ impl TransferLimits {
     pub const DEFAULT: TransferLimits = TransferLimits {
         max_bytes: 2 * 1024 * 1024 * 1024,
         min_free: 1024 * 1024 * 1024,
+        idle: None,
     };
 }
 
@@ -1154,9 +1158,19 @@ impl Adb {
                 let mut total = 0u64;
                 let mut chunk = vec![0u8; 64 * 1024];
                 let mut every = tokio::time::interval(WATCH_EVERY);
+                // Far enough off to never fire when there is no idle limit.
+                let idle = limits
+                    .idle
+                    .unwrap_or(Duration::from_secs(365 * 24 * 60 * 60));
+                let mut last_byte = tokio::time::Instant::now();
                 loop {
+                    let stalled = tokio::time::sleep_until(last_byte + idle);
                     let n = tokio::select! {
                         n = stdout.read(&mut chunk) => n?,
+                        () = stalled => {
+                            let _ = child.kill().await;
+                            return Err(AdbError::Stalled);
+                        }
                         _ = every.tick() => {
                             if let Err(e) = over_limits(dest, total, limits, &aemu_platform::free_space) {
                                 let _ = child.kill().await;
@@ -1168,6 +1182,7 @@ impl Adb {
                     if n == 0 {
                         break;
                     }
+                    last_byte = tokio::time::Instant::now();
                     total += n as u64;
                     counter.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     if total > limits.max_bytes {
@@ -1256,7 +1271,40 @@ mod tests {
         TransferLimits {
             max_bytes,
             min_free: 0,
+            idle: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_transfer_that_stops_sending_is_ended_after_its_idle_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "start").then("sleep 5; printf end")],
+        );
+        let dest = tmp.path().join("out.bin");
+        let limits = TransferLimits {
+            idle: Some(Duration::from_millis(300)),
+            ..cap(1_000_000)
+        };
+        let started = std::time::Instant::now();
+        let err = adb
+            .exec_out_to_file(S, &["x"], &dest, limits)
+            .await
+            .expect_err("stalled");
+        assert!(matches!(err, AdbError::Stalled), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(3), "stopped early");
+        assert!(!dest.exists(), "the partial file is removed");
+        // Without an idle limit a pause is waited out.
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "a").then("sleep 0.5; printf b")],
+        );
+        let n = adb
+            .exec_out_to_file(S, &["x"], &dest, cap(100))
+            .await
+            .expect("a pause without a limit is fine");
+        assert_eq!(n, 2);
     }
 
     fn ends(a: &[String], tail: &[&str]) -> bool {
@@ -1707,6 +1755,7 @@ mod tests {
         let limits = TransferLimits {
             max_bytes: 10,
             min_free: 100,
+            idle: None,
         };
         let p = Path::new("/x");
         let unknown = |_: &Path| Err(std::io::Error::other("no volume"));
@@ -1731,6 +1780,7 @@ mod tests {
         let limits = TransferLimits {
             max_bytes: u64::MAX,
             min_free: u64::MAX,
+            idle: None,
         };
         let started = std::time::Instant::now();
         let err = adb.exec_out_to_file(S, &["x"], &dest, limits).await;

@@ -59,7 +59,7 @@ pub use view::*;
 pub mod sqlite {
     pub use aemu_sqlite::{
         BLOB_PREVIEW, Cell, ColumnInfo, DbReply, DbRequest, DbResponse, DbWorker, MAX_PAGE_ROWS,
-        MAX_QUERY_ROWS, MAX_SQL_LEN, QueryResult, SqlError, TableInfo, TableKind, to_csv,
+        MAX_QUERY_ROWS, MAX_SQL_LEN, QueryResult, SqlError, TableInfo, TableKind, csv_len, to_csv,
     };
 }
 

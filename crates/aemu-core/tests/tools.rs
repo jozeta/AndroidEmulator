@@ -3220,14 +3220,18 @@ fn an_adb_failure_in_a_search_shows_fixed_text() {
 
 // ---- Files: the database copy and saved text ----
 
-/// The device's answer to the database check: `main` is `f` for a regular
-/// file, `wal` one of `n` (none), `f`, `l` (link) or `o` (other).
-fn db_check_rule(answer: &str) -> AdbRule {
-    AdbRule::ok("*exec-out*\"'sh' '-c' 'if [ -f\"*", answer).then(PRINT_MARKER)
+/// The database file's read: `out` is what `cat` printed; follow it with
+/// [`DB_MAIN_OK`] for a read that succeeded.
+fn db_main_rule(out: &str) -> AdbRule {
+    AdbRule::ok("*exec-out*\"'sh' '-c' 'if [ -f\"*", out)
 }
 
-fn db_cat_rule(out: &str) -> AdbRule {
-    AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", out)
+/// Prints the main read's success marker (the next to last argument).
+const DB_MAIN_OK: &str = r#"n=$(($# - 1)); eval "a=\${$n}"; eval "printf %s $a""#;
+
+/// The `-wal`'s read when there is none: its last marker.
+fn db_no_wal() -> AdbRule {
+    AdbRule::ok("*exec-out*\"'sh' '-c' 'if [ -L\"*", "").then(PRINT_MARKER)
 }
 
 const SQLITE_HEAD: &str = "SQLite format 3\0rest of the file";
@@ -3247,10 +3251,7 @@ fn pull_db(h: &mut Harness, id: &str, remote: &str) -> ToolUpdate {
 fn pull_database_makes_a_private_copy_inside_the_data_dir() {
     use std::os::unix::fs::PermissionsExt;
     let mut h = Harness::new();
-    h.with_adb(&[
-        db_check_rule("fn"),
-        db_cat_rule(SQLITE_HEAD).then(PRINT_MARKER),
-    ]);
+    h.with_adb(&[db_no_wal(), db_main_rule(SQLITE_HEAD).then(DB_MAIN_OK)]);
     let id = h.running(DeviceKind::Research);
     let update = pull_db(&mut h, &id, "/data/data/com.x/databases/notes.db");
     let ToolUpdate::DatabaseCopy { remote, local } = update else {
@@ -3271,9 +3272,9 @@ fn pull_database_makes_a_private_copy_inside_the_data_dir() {
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(dir), 0o700);
     assert_eq!(mode(&local), 0o600);
-    // No -wal on the device: nothing else was read, and never a -shm.
+    // No -wal on the device: none here, and never a -shm.
+    assert!(!local.with_file_name("notes.db-wal").exists());
     let text = log_text(&h);
-    assert!(!text.contains("-wal'"), "{text}");
     assert!(!text.contains("-shm"), "{text}");
     h.quit(true);
 }
@@ -3281,10 +3282,7 @@ fn pull_database_makes_a_private_copy_inside_the_data_dir() {
 #[test]
 fn pull_database_uses_run_as_inside_app_data_on_play_store() {
     let mut h = Harness::new();
-    h.with_adb(&[
-        db_check_rule("fn"),
-        db_cat_rule(SQLITE_HEAD).then(PRINT_MARKER),
-    ]);
+    h.with_adb(&[db_no_wal(), db_main_rule(SQLITE_HEAD).then(DB_MAIN_OK)]);
     let id = h.running(DeviceKind::PlayStore);
     let update = pull_db(&mut h, &id, "/data/data/com.x/databases/a.db");
     assert!(
@@ -3293,7 +3291,7 @@ fn pull_database_uses_run_as_inside_app_data_on_play_store() {
     );
     let text = log_text(&h);
     assert!(
-        text.contains("exec-out 'run-as' 'com.x' 'sh' '-c' 'cat --"),
+        text.contains("exec-out 'run-as' 'com.x' 'sh' '-c' 'if [ -L"),
         "{text}"
     );
     assert!(
@@ -3308,8 +3306,8 @@ fn copy_failure_text_is_not_a_database() {
     let mut h = Harness::new();
     // No marker at the end: what came is the device's error message.
     h.with_adb(&[
-        db_check_rule("fn"),
-        db_cat_rule("cat: /sdcard/a.db: Permission denied\n"),
+        db_no_wal(),
+        db_main_rule("cat: /sdcard/a.db: Permission denied\n"),
     ]);
     let id = h.running(DeviceKind::Research);
     let update = pull_db(&mut h, &id, "/sdcard/a.db");
@@ -3336,10 +3334,7 @@ fn pull_database_refuses_a_path_that_could_be_an_option() {
 #[test]
 fn copies_are_deleted_when_the_device_stops() {
     let mut h = Harness::new();
-    h.with_adb(&[
-        db_check_rule("fn"),
-        db_cat_rule(SQLITE_HEAD).then(PRINT_MARKER),
-    ]);
+    h.with_adb(&[db_no_wal(), db_main_rule(SQLITE_HEAD).then(DB_MAIN_OK)]);
     let id = h.running(DeviceKind::Research);
     let ToolUpdate::DatabaseCopy { local, .. } = pull_db(&mut h, &id, "/sdcard/a.db") else {
         panic!("expected a copy");
@@ -3355,10 +3350,7 @@ fn copies_are_deleted_when_the_device_stops() {
 #[test]
 fn closing_a_database_or_the_window_deletes_its_copy_only() {
     let mut h = Harness::new();
-    h.with_adb(&[
-        db_check_rule("fn"),
-        db_cat_rule(SQLITE_HEAD).then(PRINT_MARKER),
-    ]);
+    h.with_adb(&[db_no_wal(), db_main_rule(SQLITE_HEAD).then(DB_MAIN_OK)]);
     let id = h.running(DeviceKind::Research);
     let ToolUpdate::DatabaseCopy { local: a, .. } = pull_db(&mut h, &id, "/sdcard/a.db") else {
         panic!("expected a copy");
@@ -3471,8 +3463,8 @@ fn save_text_names_are_sanitised() {
 fn closing_the_window_cancels_a_database_copy_in_progress() {
     let mut h = Harness::new();
     h.with_adb(&[
-        db_check_rule("fn"),
-        db_cat_rule(SQLITE_HEAD).then(&format!("sleep 2; {PRINT_MARKER}")),
+        db_no_wal(),
+        db_main_rule(SQLITE_HEAD).then(&format!("sleep 2; {DB_MAIN_OK}")),
     ]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::PullDatabase("/sdcard/a.db".into()));

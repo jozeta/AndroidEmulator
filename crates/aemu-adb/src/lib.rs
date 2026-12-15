@@ -109,6 +109,9 @@ pub enum AdbError {
     /// be shown to be safe.
     #[error("the free disk space on this computer could not be read")]
     FreeSpaceUnknown,
+    /// A transfer got no data for longer than its idle limit.
+    #[error("the device stopped sending data")]
+    Stalled,
     /// A local file operation failed.
     #[error("file error: {0}")]
     Io(#[from] std::io::Error),

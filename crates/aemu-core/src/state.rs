@@ -245,11 +245,13 @@ impl Live {
         (logcat, shell)
     }
 
-    /// Drops everything that talks to the emulator.
-    pub(crate) fn disconnect(&mut self) {
+    /// Drops everything that talks to the emulator. Returns the database
+    /// copies, which go with the device: the caller drops them (deleting
+    /// their folders) after letting go of the live lock.
+    #[must_use = "drop the copies after releasing the lock"]
+    pub(crate) fn disconnect(&mut self) -> Vec<crate::tools::DbCopy> {
         self.stop_tools();
-        // The device stopped: its database copies go.
-        self.db_copies.clear();
+        let copies = std::mem::take(&mut self.db_copies);
         for (_, t) in self.transfers.drain() {
             if let Some(task) = t.task {
                 task.abort();
@@ -269,6 +271,7 @@ impl Live {
         if let Some(s) = self.screen_poll.take() {
             s.abort();
         }
+        copies
     }
 }
 

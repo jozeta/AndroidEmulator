@@ -277,7 +277,7 @@ fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 
 /// The device script that reads one file: `$0` is the path (after `--` it
 /// can't be an option), `$1` the marker printed only when `cat` succeeded.
-pub(super) const FILE_CAT_SCRIPT: &str = r#"cat -- "$0" && printf %s "$1""#;
+const FILE_CAT_SCRIPT: &str = r#"cat -- "$0" && printf %s "$1""#;
 
 /// 16 hex digits, different at every call (seeded by the OS per process).
 pub(super) fn fresh_marker() -> String {
