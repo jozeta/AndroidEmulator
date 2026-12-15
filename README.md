@@ -543,13 +543,15 @@ Closing the panel or stopping the device ends them all.
 hint line, so the terminal keeps its size. Typing searches the scrollback and the screen, ignoring
 case, and shows the newest match; Enter or ↓ goes to the next one, Shift+Enter or ↑ to the one
 before, wrapping at either end, and the terminal scrolls the match into view (at most 5000
-matches are counted). Escape in the search field, or **Done**, closes it and gives the keyboard
+matches are counted; the search starts a moment after you stop typing, and a search that would
+take too long covers the newest output and says "Search stopped early"). Escape in the search field, or **Done**, closes it and gives the keyboard
 back to the terminal; this is the one place where Escape doesn't go to the shell.
 
 *Save a transcript.* **Save transcript** writes the session's scrollback and screen as plain text
 to `Downloads/AndroidEmulator` (`<device>-shell-<time>.txt`, readable only by you). Each row is one
 line without trailing spaces; colours, escape sequences and control or invisible characters are
-left out, the same as for copied text.
+left out, the same as for copied text. While a full-screen program such as `vi` shows, the button
+is off ("Leave the full-screen program to save the scrollback").
 
 *History.* The **History** menu lists the commands typed in the Shell tab (newest first); choosing
 one pastes it at the prompt without running it, and **Clear history** forgets them. A line is kept

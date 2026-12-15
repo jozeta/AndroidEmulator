@@ -18,7 +18,8 @@
 use super::keys::{key_bytes, paste_bytes, text_bytes};
 use super::lines::tool;
 use super::terminal::{
-    DEFAULT_BG, FRAME_BYTES, MAX_QUERY_CHARS, SearchState, Terminal, search_rows, transcript_text,
+    ContentKey, DEFAULT_BG, FRAME_BYTES, Line, MAX_QUERY_CHARS, SearchState, Terminal,
+    search_budgeted, transcript_text,
 };
 use crate::theme;
 use crate::widgets::muted;
@@ -55,7 +56,23 @@ pub const NOTICE_BAND: f32 = 40.0;
 pub const SHELL_STALLED_DETAILS: &str = "Input typed from now on is dropped; the last chunk you typed may still arrive. Restart the shell if it stays stuck.";
 
 /// The notice title when the shell stops taking input.
-pub const SHELL_STALLED: &str = "The shell isn't reading input.";
+/// The notice title when session `title` stops taking input.
+pub fn stall_title(title: &str) -> String {
+    format!("Shell {title} isn't reading input.")
+}
+
+/// Whether a notice title is a stall notice.
+pub fn is_stall_title(title: &str) -> bool {
+    title.starts_with("Shell ") && title.ends_with(" isn't reading input.")
+}
+
+/// Why there is no transcript while a full-screen program shows.
+pub const NO_TRANSCRIPT_ON_ALT: &str = "Leave the full-screen program to save the scrollback";
+
+/// How long the search waits after the last edit of its text (s).
+pub const SEARCH_DEBOUNCE: f64 = 0.15;
+/// How long the hits wait to be found again after new output (s).
+pub const SEARCH_REFRESH: f64 = 0.5;
 
 /// Shown under the header.
 pub const SHELL_HINT: &str = "Click the terminal to type. Ctrl-C interrupts a command, and Escape goes to the shell; click the device screen to leave.";
@@ -161,6 +178,16 @@ pub struct TerminalTab {
     refocus: bool,
     /// ⌘F (Ctrl+Shift+F) was pressed in the terminal.
     search_asked: bool,
+    /// The lines last read for a search, and what they were read from.
+    lines: Option<(ContentKey, Vec<Line>)>,
+    /// What the hits were found in.
+    hits_key: Option<ContentKey>,
+    /// When the edited search text is searched (window time).
+    search_due: Option<f64>,
+    /// When the hits are found again after new output (window time).
+    refresh_due: Option<f64>,
+    /// How often the lines were read (for tests).
+    walks: usize,
     /// The line being typed, and the complete ones not yet taken.
     line: LineTracker,
     typed: Vec<String>,
@@ -193,6 +220,11 @@ impl TerminalTab {
             resize_wanted: None,
             refocus: false,
             search_asked: false,
+            lines: None,
+            hits_key: None,
+            search_due: None,
+            refresh_due: None,
+            walks: 0,
             line: LineTracker::default(),
             typed: Vec::new(),
         }
@@ -502,15 +534,28 @@ impl TerminalTab {
         self.refocus = true;
     }
 
-    /// Parses what is waiting (up to the per-frame cap) and sends the answers
-    /// to the shell's queries. True if more is waiting.
-    pub fn pump(&mut self, id: &str, out: &mut Vec<Command>) -> bool {
-        let more = self.terminal.pump(FRAME_BYTES);
+    /// Parses up to `budget` waiting bytes and sends the answers to the
+    /// shell's queries. Returns the bytes parsed and whether more wait.
+    pub fn pump_budget(
+        &mut self,
+        id: &str,
+        budget: usize,
+        out: &mut Vec<Command>,
+    ) -> (usize, bool) {
+        let before = self.terminal.pending_len();
+        let more = self.terminal.pump(budget);
+        let used = before.saturating_sub(self.terminal.pending_len());
         let replies = self.terminal.take_replies();
         if self.open && !replies.is_empty() {
             out.push(send(id, self.id, replies));
         }
-        more
+        (used, more)
+    }
+
+    /// [`pump_budget`](Self::pump_budget) with a whole frame's budget.
+    #[cfg(test)]
+    pub fn pump(&mut self, id: &str, out: &mut Vec<Command>) -> bool {
+        self.pump_budget(id, FRAME_BYTES, out).1
     }
 
     /// Opens the search bar.
@@ -522,30 +567,100 @@ impl TerminalTab {
     pub fn close_search(&mut self) {
         self.searching = false;
         self.search.hits.clear();
+        self.search.stopped_early = false;
+        self.hits_key = None;
+        self.search_due = None;
+        self.refresh_due = None;
+        self.lines = None;
         self.refocus = true;
     }
 
-    /// The search text changed: finds it again and shows the newest hit.
+    /// The search text was edited at window time `now`: it is searched
+    /// once the typing has paused for [`SEARCH_DEBOUNCE`].
+    pub fn query_edited(&mut self, now: f64) {
+        self.search_due = Some(now + SEARCH_DEBOUNCE);
+    }
+
+    /// Runs a search that is due at window time `now`, and finds the hits
+    /// again a while after new output. True while one is waiting (ask for
+    /// a pass then).
+    pub fn search_tick(&mut self, now: f64) -> bool {
+        if let Some(due) = self.search_due {
+            if now < due {
+                return true;
+            }
+            self.search_changed();
+            return false;
+        }
+        let stale = self.searching
+            && !self.search.query.is_empty()
+            && self
+                .hits_key
+                .is_some_and(|k| k != self.terminal.content_key());
+        if !stale {
+            self.refresh_due = None;
+            return false;
+        }
+        let due = *self.refresh_due.get_or_insert(now + SEARCH_REFRESH);
+        if now < due {
+            return true;
+        }
+        self.refresh_due = None;
+        // The same hit stays current where it can; nothing scrolls.
+        self.refind();
+        false
+    }
+
+    /// Searches the text now and shows the newest hit.
     pub fn search_changed(&mut self) {
+        self.search_due = None;
         self.refind();
         self.search.current = self.search.hits.len().saturating_sub(1);
         self.show_current_hit();
     }
 
+    /// Enter in the search field: searches an edit still waiting, else
+    /// goes to the next (or, `forward` false, the previous) hit.
+    pub fn search_enter(&mut self, forward: bool) {
+        if self.search_due.is_some() {
+            self.search_changed();
+        } else {
+            self.search_step(forward);
+        }
+    }
+
     /// Shows the next hit (`forward`: further down the output), wrapping.
+    /// The lines are read again only when the output changed.
     pub fn search_step(&mut self, forward: bool) {
-        // New output may have moved the lines: find them again first.
-        self.refind();
+        if self.hits_key != Some(self.terminal.content_key()) {
+            self.refind();
+        }
         if self.search.step(forward).is_some() {
             self.show_current_hit();
         }
     }
 
+    /// Finds the hits in the lines (read again only when the output, size
+    /// or screen changed), as column ranges.
     fn refind(&mut self) {
-        let rows = self.terminal.all_rows();
-        self.search.hits = search_rows(&rows, &self.search.query);
+        let key = self.terminal.content_key();
+        if self.lines.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.lines = Some((key, self.terminal.all_lines()));
+            self.walks += 1;
+        }
+        let Some((_, lines)) = &self.lines else {
+            return;
+        };
+        let found = search_budgeted(lines, &self.search.query);
+        self.search.hits = found
+            .hits
+            .into_iter()
+            .filter_map(|(n, chars)| lines.get(n).map(|l| (n, l.columns(chars))))
+            .collect();
+        self.search.stopped_early = found.stopped_early;
+        self.hits_key = Some(key);
         if self.search.current >= self.search.hits.len() {
-            self.search.current = 0;
+            self.search.current = self.search.hits.len().saturating_sub(1);
         }
     }
 
@@ -555,16 +670,21 @@ impl TerminalTab {
         }
     }
 
-    /// The command that saves the scrollback and screen as a text file.
-    pub fn transcript_command(&mut self, id: &str) -> Command {
-        tool(
+    /// The command that saves the scrollback and screen as a text file;
+    /// refused while a full-screen program shows (its screen has no
+    /// scrollback).
+    pub fn transcript_command(&self, id: &str) -> Result<Command, &'static str> {
+        if self.terminal.alternate_screen() {
+            return Err(NO_TRANSCRIPT_ON_ALT);
+        }
+        Ok(tool(
             id,
             ToolCommand::SaveText {
                 stem: "shell".into(),
                 ext: "txt".into(),
-                text: transcript_text(&mut self.terminal),
+                text: transcript_text(&self.terminal),
             },
-        )
+        ))
     }
 }
 
@@ -679,9 +799,27 @@ impl ShellView {
         }
     }
 
-    /// Session `session` stopped taking input (the notice says so).
-    pub fn stalled(&mut self, session: ShellId) {
+    /// Session `session` stopped taking input: the notice's title, which
+    /// names its tab (none for a session without one).
+    pub fn stalled(&mut self, session: ShellId) -> Option<String> {
+        let title = stall_title(&self.tab_mut(session)?.title);
         self.stalled = Some(session);
+        Some(title)
+    }
+
+    /// Session `session` reads input again: true if its stall was the one
+    /// the notice tells of (which then goes).
+    pub fn recovered(&mut self, session: ShellId) -> bool {
+        let mine = self.stalled == Some(session);
+        if mine {
+            self.stalled = None;
+        }
+        mine
+    }
+
+    /// The session whose stall the notice tells of.
+    pub fn stalled_session(&self) -> Option<ShellId> {
+        self.stalled
     }
 
     /// The notice's Restart: restarts the session that stalled.
@@ -692,13 +830,40 @@ impl ShellView {
         }
     }
 
-    /// Whether a session was started (or restarted) since the last call.
+    /// Whether the stalled session was started again since the last call
+    /// (its stall is then over).
     pub fn take_started(&mut self) -> bool {
-        let mut any = false;
+        let mut restarted = false;
         for t in &mut self.sessions {
-            any |= t.take_started();
+            if t.take_started() && self.stalled == Some(t.id) {
+                restarted = true;
+            }
         }
-        any
+        if restarted {
+            self.stalled = None;
+        }
+        restarted
+    }
+
+    /// Parses waiting output within one frame's budget shared by all tabs,
+    /// the one that shows first. True if more is waiting anywhere.
+    pub fn pump_all(&mut self, id: &str, out: &mut Vec<Command>) -> bool {
+        let active = self.active.min(self.sessions.len().saturating_sub(1));
+        let order =
+            std::iter::once(active).chain((0..self.sessions.len()).filter(|i| *i != active));
+        let mut budget = FRAME_BYTES;
+        let mut more = false;
+        for i in order.collect::<Vec<_>>() {
+            let t = &mut self.sessions[i];
+            if budget == 0 {
+                more |= t.terminal.pending_len() > 0;
+                continue;
+            }
+            let (used, left) = t.pump_budget(id, budget, out);
+            budget = budget.saturating_sub(used);
+            more |= left;
+        }
+        more
     }
 
     /// The panel closed: every session closes.
@@ -815,14 +980,17 @@ impl ShellView {
         tab.ensure_started(id, out);
         // Every session follows the panel's size, and its output is parsed
         // (and its queries answered) also while its tab is hidden.
-        let mut more = false;
         let mut pending = false;
         for t in &mut self.sessions {
             if t.open || t.ended {
                 t.note_size(id, rows, cols, now, out);
             }
             pending |= t.resize_pending();
-            more |= t.pump(id, out);
+        }
+        let more = self.pump_all(id, out);
+        if self.active_mut().search_tick(now) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(SEARCH_DEBOUNCE));
         }
         if pending {
             ui.ctx()
@@ -907,7 +1075,7 @@ impl ShellView {
                     r.request_focus();
                 }
                 if r.changed() {
-                    tab.search_changed();
+                    tab.query_edited(ui.input(|i| i.time));
                 }
                 let (enter, escape, shift) = ui.input(|i| {
                     (
@@ -924,7 +1092,7 @@ impl ShellView {
                     return;
                 }
                 if r.lost_focus() && enter {
-                    tab.search_step(!shift);
+                    tab.search_enter(!shift);
                     r.request_focus();
                 }
                 ui.label(tab.search.status());
@@ -934,14 +1102,14 @@ impl ShellView {
                     .on_hover_text("Previous match (Shift+Enter)")
                     .clicked()
                 {
-                    tab.search_step(false);
+                    tab.search_enter(false);
                 }
                 if ui
                     .add_enabled(has, egui::Button::new("\u{2193}"))
                     .on_hover_text("Next match (Enter)")
                     .clicked()
                 {
-                    tab.search_step(true);
+                    tab.search_enter(true);
                 }
                 if ui
                     .button("Done")
@@ -976,12 +1144,17 @@ impl ShellView {
                 self.active_mut().open_search();
                 self.focus_search = true;
             }
-            if ui
-                .button("Save transcript")
-                .on_hover_text("Save the output of this session as a text file")
-                .clicked()
+            // Built only on a click (it reads the whole scrollback).
+            let alternate = self.active().terminal.alternate_screen();
+            let button = ui.add_enabled(!alternate, egui::Button::new("Save transcript"));
+            let button = if alternate {
+                button.on_disabled_hover_text(NO_TRANSCRIPT_ON_ALT)
+            } else {
+                button.on_hover_text("Save the output of this session as a text file")
+            };
+            if button.clicked()
+                && let Ok(cmd) = self.active().transcript_command(id)
             {
-                let cmd = self.active_mut().transcript_command(id);
                 out.push(cmd);
             }
             self.history_menu(ui, id, out);
@@ -1795,7 +1968,7 @@ mod tests {
         let Command::Tool {
             cmd: ToolCommand::SaveText { stem, ext, text },
             ..
-        } = v.transcript_command("d")
+        } = v.transcript_command("d").unwrap()
         else {
             panic!("expected SaveText");
         };
@@ -1803,6 +1976,63 @@ mod tests {
         assert!(text.starts_with("line 0\nline 1\n"), "{text:?}");
         assert!(text.contains("line 49\n"));
         assert!(!text.contains('\u{1b}'));
+        // On a full-screen program's screen there is no scrollback to save.
+        v.terminal.process(b"\x1b[?1049hvi");
+        assert_eq!(v.transcript_command("d").err(), Some(NO_TRANSCRIPT_ON_ALT));
+        assert_eq!(
+            NO_TRANSCRIPT_ON_ALT,
+            "Leave the full-screen program to save the scrollback"
+        );
+    }
+
+    #[test]
+    fn typing_a_search_is_debounced_and_next_uses_the_cache() {
+        let mut v = open_view();
+        v.terminal.resize(10, 40);
+        for i in 0..100 {
+            v.terminal.process(format!("row {i} ab\r\n").as_bytes());
+        }
+        v.open_search();
+        v.search.query = "ab".into();
+        v.query_edited(1.0);
+        assert!(v.search.hits.is_empty(), "not yet");
+        assert!(v.search_tick(1.1), "still waiting");
+        assert!(v.search.hits.is_empty());
+        assert!(!v.search_tick(1.0 + SEARCH_DEBOUNCE + 0.01));
+        assert_eq!(v.search.hits.len(), 100);
+        assert_eq!(v.walks, 1);
+        // Next and previous without new output don't read the rows again.
+        v.search_step(true);
+        v.search_step(false);
+        assert_eq!(v.walks, 1);
+        // New output: the hits are found again (once, after a pause).
+        v.terminal.process(b"one more ab\r\n");
+        v.search_tick(3.0);
+        v.search_tick(3.0 + SEARCH_REFRESH + 0.01);
+        assert_eq!(v.search.hits.len(), 101);
+        assert_eq!(v.walks, 2);
+        v.search_step(true);
+        assert_eq!(v.walks, 2);
+        // The hits are columns on the screen.
+        let (line, cols) = v.search.hits[0].clone();
+        let text = v.terminal.all_rows()[line].clone();
+        assert_eq!(&text[cols], "ab");
+    }
+
+    #[test]
+    fn one_parse_budget_is_shared_by_the_tabs_active_first() {
+        let mut v = ShellView::default();
+        v.add_session().unwrap();
+        for t in &mut v.sessions {
+            t.start("d", &mut vec![]);
+            t.push_data(vec![b'x'; FRAME_BYTES]);
+        }
+        // Tab 2 (index 1) shows: it is parsed first and takes the frame.
+        assert!(v.pump_all("d", &mut vec![]));
+        assert!(!v.sessions[1].terminal.has_pending());
+        assert!(v.sessions[0].terminal.has_pending());
+        assert!(!v.pump_all("d", &mut vec![]));
+        assert!(!v.sessions[0].terminal.has_pending());
     }
 
     #[test]

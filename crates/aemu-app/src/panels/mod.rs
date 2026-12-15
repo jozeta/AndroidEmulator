@@ -424,23 +424,28 @@ impl Tools {
                 }
             }
             ToolUpdate::ShellStalled { session, epoch } => {
-                if self.shell.live_tab(session, epoch).is_some() {
-                    self.shell.stalled(session);
+                if self.shell.live_tab(session, epoch).is_some()
+                    && let Some(title) = self.shell.stalled(session)
+                {
                     self.set_notice(Message::error(UserError {
-                        title: shell::SHELL_STALLED.into(),
+                        title,
                         next_step: String::new(),
                         details: shell::SHELL_STALLED_DETAILS.into(),
                     }));
                 }
             }
+            // Only the stalled session's recovery (or end) takes its notice.
             ToolUpdate::ShellRecovered { session, epoch } => {
-                if self.shell.live_tab(session, epoch).is_some() {
+                if self.shell.live_tab(session, epoch).is_some() && self.shell.recovered(session) {
                     self.dismiss_stall_notice();
                 }
             }
             ToolUpdate::ShellEnded { session, epoch } => {
                 if let Some(tab) = self.shell.live_tab(session, epoch) {
                     tab.session_ended();
+                    if self.shell.recovered(session) {
+                        self.dismiss_stall_notice();
+                    }
                 }
             }
             ToolUpdate::AdbOutput(lines) => self.adb.push_output(lines),
@@ -622,10 +627,24 @@ impl Tools {
         if self
             .notice
             .as_ref()
-            .is_some_and(|m| m.title == shell::SHELL_STALLED)
+            .is_some_and(|m| shell::is_stall_title(&m.title))
         {
             self.dismiss_notice();
         }
+    }
+
+    /// A stall notice whose session is no longer stalled (its tab closed) goes.
+    fn sync_stall_notice(&mut self) {
+        if self.shell.stalled_session().is_none() {
+            self.dismiss_stall_notice();
+        }
+    }
+
+    /// Closes the Shell tab's session tab at `index` (its adb child ends).
+    #[cfg(test)]
+    pub fn close_shell_session(&mut self, index: usize, id: &str, out: &mut Vec<Command>) {
+        self.shell.close_session(index, id, out);
+        self.sync_stall_notice();
     }
 
     /// What a click on the notice's strip asks for.
@@ -756,6 +775,7 @@ impl Tools {
         if self.shell.take_started() {
             self.dismiss_stall_notice();
         }
+        self.sync_stall_notice();
         ui.allocate_rect(body.min_rect(), egui::Sense::hover());
         for c in &out[first..] {
             if let Command::Tool { cmd, .. } = c
@@ -784,7 +804,7 @@ fn draw_notice(ui: &mut Ui, message: &Message, has_path: bool) -> widgets::Strip
     let buttons = widgets::StripButtons {
         dismiss: true,
         reveal: has_path,
-        restart: message.title == shell::SHELL_STALLED,
+        restart: shell::is_stall_title(&message.title),
         ..Default::default()
     };
     widgets::strip(ui, &text, &message.details, message.kind, buttons)
@@ -1942,6 +1962,50 @@ mod tests {
             epoch: 6,
         });
         assert!(t.shell.active_mut().ended);
+    }
+
+    #[test]
+    fn the_stall_notice_names_its_session_and_goes_with_its_recovery_only() {
+        use aemu_core::ShellId;
+        let mut t = Tools::default();
+        t.shell.add_session().unwrap();
+        for (n, epoch) in [(0u8, 10u64), (1, 11)] {
+            let tab = t.shell.tab_mut(ShellId(n)).unwrap();
+            tab.start("d", &mut vec![]);
+            let request = tab.request();
+            t.apply(ToolUpdate::ShellOpened {
+                session: ShellId(n),
+                root: true,
+                epoch,
+                request,
+            });
+        }
+        t.apply(ToolUpdate::ShellStalled {
+            session: ShellId(1),
+            epoch: 11,
+        });
+        let n = t.notice.as_ref().expect("a notice");
+        assert_eq!(n.title, "Shell 2 isn't reading input.");
+        assert!(shell::is_stall_title(&n.title));
+        // Session 1 (tab "1") recovering says nothing about tab "2".
+        t.apply(ToolUpdate::ShellRecovered {
+            session: ShellId(0),
+            epoch: 10,
+        });
+        assert!(t.notice.is_some(), "another session's recovery");
+        t.apply(ToolUpdate::ShellRecovered {
+            session: ShellId(1),
+            epoch: 11,
+        });
+        assert!(t.notice.is_none(), "its own recovery");
+        // Closing the stalled session's tab takes the notice too.
+        t.apply(ToolUpdate::ShellStalled {
+            session: ShellId(1),
+            epoch: 11,
+        });
+        assert!(t.notice.is_some());
+        t.close_shell_session(1, "d", &mut vec![]);
+        assert!(t.notice.is_none(), "its session is gone");
     }
 
     #[test]

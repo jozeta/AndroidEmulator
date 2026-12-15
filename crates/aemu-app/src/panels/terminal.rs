@@ -141,6 +141,8 @@ pub struct Terminal {
     pending: VecDeque<Vec<u8>>,
     pending_bytes: usize,
     skipped: usize,
+    /// Counts every change of the text (output parsed, a resize, a clear).
+    generation: u64,
     pub selection: Option<Selection>,
 }
 
@@ -173,6 +175,7 @@ impl Terminal {
             pending: VecDeque::new(),
             pending_bytes: 0,
             skipped: 0,
+            generation: 0,
             selection: None,
         }
     }
@@ -199,6 +202,7 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
+        self.generation += 1;
         self.parser
             .set_size(nz(rows, MIN_ROWS, MAX_ROWS), nz(cols, MIN_COLS, MAX_COLS));
         self.selection = None;
@@ -231,7 +235,7 @@ impl Terminal {
                 self.skipped
             );
             self.skipped = 0;
-            self.parser.process(note.as_bytes());
+            self.parse(note.as_bytes());
         }
         while left > 0 {
             let Some(mut chunk) = self.pending.pop_front() else {
@@ -244,7 +248,7 @@ impl Terminal {
             }
             left -= chunk.len();
             self.pending_bytes -= chunk.len();
-            self.parser.process(&chunk);
+            self.parse(&chunk);
         }
         !self.pending.is_empty()
     }
@@ -252,14 +256,14 @@ impl Terminal {
     /// Parses `bytes` now, past the queue.
     #[cfg(test)]
     pub fn process(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        self.parse(bytes);
     }
 
     /// Parses `bytes` now, at time `now` (for the answers' rate budget).
     #[cfg(test)]
     pub fn process_at(&mut self, bytes: &[u8], now: std::time::Instant) {
         self.parser.callbacks_mut().tick(now);
-        self.parser.process(bytes);
+        self.parse(bytes);
     }
 
     /// The answers to the queries seen since the last call.
@@ -297,6 +301,7 @@ impl Terminal {
     }
 
     pub fn clear_scrollback(&mut self) {
+        self.generation += 1;
         self.parser.screen_mut().clear_scrollback();
         self.selection = None;
     }
@@ -317,32 +322,56 @@ impl Terminal {
         (!text.is_empty()).then_some(text)
     }
 
+    fn parse(&mut self, bytes: &[u8]) {
+        self.generation += 1;
+        self.parser.process(bytes);
+    }
+
+    /// What the text depends on: when this is unchanged, so are
+    /// [`all_lines`](Self::all_lines).
+    pub fn content_key(&self) -> ContentKey {
+        ContentKey {
+            generation: self.generation,
+            size: self.size(),
+            alternate: self.alternate_screen(),
+        }
+    }
+
+    /// Bytes waiting to be parsed.
+    pub fn pending_len(&self) -> usize {
+        self.pending_bytes
+    }
+
     /// Every line, the scrollback's oldest first and the screen's last, as
-    /// the device wrote it (not yet sanitised). Line `n` of the result is
-    /// the one [`scroll_to_line`](Self::scroll_to_line) takes.
-    pub fn all_rows(&mut self) -> Vec<String> {
+    /// the device wrote it (not yet sanitised), with the column of each
+    /// character. Line `n` is the one [`scroll_to_line`](Self::scroll_to_line)
+    /// takes. Read from a copy of the screen, so the live grid (and its
+    /// memory) is left as it was.
+    pub fn all_lines(&self) -> Vec<Line> {
+        let mut screen = self.screen().clone();
         let (rows, cols) = self.size();
-        let rows = usize::from(rows);
-        let screen = self.parser.screen_mut();
-        let was = screen.scrollback();
         let len = screen.scrollback_len();
-        let mut out = Vec::with_capacity(len + rows);
+        let mut out = Vec::with_capacity(len + usize::from(rows));
         // A view `s` rows up shows lines `len - s ..`; step a screen at a time.
         let mut s = len;
         loop {
             screen.set_scrollback(s);
-            for (r, text) in screen.rows(0, cols).enumerate() {
-                if len - s + r == out.len() {
-                    out.push(text);
+            for r in 0..rows {
+                if len - s + usize::from(r) == out.len() {
+                    out.push(line_of(&screen, r, cols));
                 }
             }
             if s == 0 {
                 break;
             }
-            s = s.saturating_sub(rows);
+            s = s.saturating_sub(usize::from(rows));
         }
-        screen.set_scrollback(was);
         out
+    }
+
+    /// The text of [`all_lines`](Self::all_lines).
+    pub fn all_rows(&self) -> Vec<String> {
+        self.all_lines().into_iter().map(|l| l.text).collect()
     }
 
     /// The line number (see [`all_rows`](Self::all_rows)) of the top row of
@@ -369,15 +398,40 @@ impl Terminal {
     }
 
     /// The text typed on the cursor's line so far (from the start of the
-    /// line, across rows it wrapped from, up to the cursor), sanitised.
+    /// line, across rows it wrapped from, up to the cursor), sanitised. A
+    /// cell drawn in its own background colour (hidden text) is not text
+    /// the user can see, so it counts as a placeholder, never as an echo.
     pub fn text_before_cursor(&self) -> String {
         let screen = self.screen();
         let (row, col) = screen.cursor_position();
+        let (_, cols) = self.size();
         let mut start = row;
         while start > 0 && screen.row_wrapped(start - 1) {
             start -= 1;
         }
-        copyable(&screen.contents_between(start, 0, row, col))
+        let mut text = String::new();
+        for r in start..=row {
+            let end = if r == row { col } else { cols };
+            for c in 0..end {
+                let Some(cell) = screen.cell(r, c) else {
+                    break;
+                };
+                if cell.is_wide_continuation() {
+                    continue;
+                }
+                let fg = resolve(cell.fgcolor(), true, cell.bold());
+                let bg = resolve(cell.bgcolor(), false, false);
+                let contents = cell.contents();
+                if contents.is_empty() {
+                    text.push(' ');
+                } else if fg == bg || (cell.bold() && resolve(cell.fgcolor(), true, false) == bg) {
+                    text.push('\u{fffd}');
+                } else {
+                    text.push_str(contents);
+                }
+            }
+        }
+        copyable(&text)
     }
 
     /// The runs of viewport row `row` (see [`Run`]), left to right.
@@ -443,18 +497,87 @@ impl Terminal {
 pub const MAX_SEARCH_HITS: usize = 5_000;
 /// The longest search text (characters).
 pub const MAX_QUERY_CHARS: usize = 256;
+/// The most character comparisons one search may make (characters searched
+/// times the query's length); past it the search stops and says so.
+pub const SEARCH_WORK: usize = 50_000_000;
 /// The most bytes of a saved transcript (the oldest lines go first). The
 /// scrollback can't hold this much; it is a backstop.
 pub const MAX_TRANSCRIPT_BYTES: usize = 16 * 1024 * 1024;
 
+/// See [`Terminal::content_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentKey {
+    generation: u64,
+    size: (u16, u16),
+    alternate: bool,
+}
+
+/// One line of the terminal: its text and, for each character, the column
+/// it starts at and how many columns its cell covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Line {
+    pub text: String,
+    cells: Vec<(u16, u8)>,
+}
+
+impl AsRef<str> for Line {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl Line {
+    /// The columns the characters `chars` (of [`text`](Self::text)) cover.
+    pub fn columns(&self, chars: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let at = |i: usize| self.cells.get(i).copied();
+        let start = at(chars.start).map_or(0, |(c, _)| usize::from(c));
+        let end = chars
+            .clone()
+            .filter_map(at)
+            .map(|(c, w)| usize::from(c) + usize::from(w))
+            .max()
+            .unwrap_or(start);
+        start..end
+    }
+}
+
+/// Viewport row `row` of `screen` as a [`Line`]: a blank cell is a space,
+/// a wide character covers two columns, combining characters share their
+/// base's column.
+fn line_of(screen: &Screen, row: u16, cols: u16) -> Line {
+    let mut line = Line::default();
+    for col in 0..cols {
+        let Some(cell) = screen.cell(row, col) else {
+            break;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let width = if cell.is_wide() { 2 } else { 1 };
+        let contents = cell.contents();
+        if contents.is_empty() {
+            line.text.push(' ');
+            line.cells.push((col, width));
+        } else {
+            for c in contents.chars() {
+                line.text.push(c);
+                line.cells.push((col, width));
+            }
+        }
+    }
+    line
+}
+
 /// A search in a terminal's scrollback and screen: `hits` are (line, range
-/// of characters in that line), oldest line first; `current` is the one
-/// shown.
+/// of columns in that line), oldest line first; `current` is the one shown.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchState {
     pub query: String,
     pub hits: Vec<(usize, std::ops::Range<usize>)>,
     pub current: usize,
+    /// The search ran out of its budget (see [`SEARCH_WORK`]): older lines
+    /// weren't searched.
+    pub stopped_early: bool,
 }
 
 impl SearchState {
@@ -473,13 +596,19 @@ impl SearchState {
         self.hits.get(self.current).map(|h| h.0)
     }
 
-    /// "3 of 12", "No matches", or nothing without a query.
+    /// "3 of 12", "No matches", or nothing without a query; "Search
+    /// stopped early" is added when the budget ran out.
     pub fn status(&self) -> String {
-        match self.hits.len() {
-            _ if self.query.is_empty() => String::new(),
-            0 => "No matches".into(),
+        let found = match self.hits.len() {
+            _ if self.query.is_empty() => return String::new(),
+            0 => "No matches".to_string(),
             n if n >= MAX_SEARCH_HITS => format!("{} of {n}+", self.current + 1),
             n => format!("{} of {n}", self.current + 1),
+        };
+        if self.stopped_early {
+            format!("{found} (Search stopped early)")
+        } else {
+            found
         }
     }
 }
@@ -490,38 +619,102 @@ fn fold(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
+/// What [`search_budgeted`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    /// (row, range of characters), in order.
+    pub hits: Vec<(usize, std::ops::Range<usize>)>,
+    /// The work budget ran out before the oldest rows were searched.
+    pub stopped_early: bool,
+}
+
 /// The hits of `query` in `rows`, case-insensitive: (row, range of
-/// characters), in order, not overlapping, at most [`MAX_SEARCH_HITS`].
-/// An empty query finds nothing.
-pub fn search_rows(rows: &[String], query: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+/// characters), in order, not overlapping, at most [`MAX_SEARCH_HITS`] (the
+/// newest). An empty query finds nothing. The newest rows are searched
+/// first, and the search stops before it would make more than
+/// [`SEARCH_WORK`] comparisons; ASCII rows are compared byte-wise without
+/// folding.
+pub fn search_budgeted<S: AsRef<str>>(rows: &[S], query: &str) -> Found {
     let needle: Vec<char> = query.chars().take(MAX_QUERY_CHARS).map(fold).collect();
-    let mut hits = Vec::new();
+    let mut found = Found::default();
     if needle.is_empty() {
-        return hits;
+        return found;
     }
-    for (n, row) in rows.iter().enumerate() {
-        let hay: Vec<char> = row.chars().map(fold).collect();
-        let mut at = 0;
-        while at + needle.len() <= hay.len() {
-            if hay[at..at + needle.len()] == needle[..] {
-                hits.push((n, at..at + needle.len()));
-                if hits.len() >= MAX_SEARCH_HITS {
-                    return hits;
+    let ascii_needle: Option<Vec<u8>> = needle
+        .iter()
+        .all(char::is_ascii)
+        .then(|| needle.iter().map(|&c| c as u8).collect());
+    let m = needle.len();
+    let mut work = 0usize;
+    // Newest first; the hits are put in order at the end.
+    'rows: for (n, row) in rows.iter().enumerate().rev() {
+        let row = row.as_ref();
+        let ascii_row = row.is_ascii();
+        let len = if ascii_row {
+            row.len()
+        } else {
+            row.chars().count()
+        };
+        if len < m {
+            continue;
+        }
+        work += (len - m + 1) * m;
+        if work > SEARCH_WORK {
+            found.stopped_early = true;
+            break;
+        }
+        let mut row_hits = Vec::new();
+        match (&ascii_needle, ascii_row) {
+            (Some(needle), true) => {
+                let hay = row.as_bytes();
+                let mut at = 0;
+                while at + m <= hay.len() {
+                    if hay[at..at + m].eq_ignore_ascii_case(needle) {
+                        row_hits.push((n, at..at + m));
+                        at += m;
+                    } else {
+                        at += 1;
+                    }
                 }
-                at += needle.len();
-            } else {
-                at += 1;
+            }
+            // A query with non-ASCII letters can't match an ASCII row.
+            (None, true) => {}
+            _ => {
+                let hay: Vec<char> = row.chars().map(fold).collect();
+                let mut at = 0;
+                while at + m <= hay.len() {
+                    if hay[at..at + m] == needle[..] {
+                        row_hits.push((n, at..at + m));
+                        at += m;
+                    } else {
+                        at += 1;
+                    }
+                }
+            }
+        }
+        for h in row_hits.into_iter().rev() {
+            found.hits.push(h);
+            if found.hits.len() >= MAX_SEARCH_HITS {
+                break 'rows;
             }
         }
     }
-    hits
+    found.hits.reverse();
+    found
+}
+
+/// [`search_budgeted`]'s hits.
+#[cfg(test)]
+pub fn search_rows(rows: &[String], query: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+    search_budgeted(rows, query).hits
 }
 
 /// The terminal's scrollback and screen as plain text: one line per row,
 /// right-trimmed, sanitised as copied text is (no escape sequences, control
 /// or invisible characters), at most [`MAX_TRANSCRIPT_BYTES`] (the newest
-/// lines kept). Trailing empty rows are left out.
-pub fn transcript_text(terminal: &mut Terminal) -> String {
+/// lines kept). Trailing empty rows are left out. Read from a copy of the
+/// screen (see [`Terminal::all_lines`]).
+pub fn transcript_text(terminal: &Terminal) -> String {
     let mut lines: Vec<String> = terminal
         .all_rows()
         .iter()
@@ -910,6 +1103,73 @@ mod tests {
     }
 
     #[test]
+    fn a_near_miss_search_stops_within_its_budget() {
+        // Every position almost matches: the worst case for the search.
+        let rows = vec!["a".repeat(500); 5_200];
+        let query = format!("{}b", "a".repeat(MAX_QUERY_CHARS - 1));
+        let started = std::time::Instant::now();
+        let found = search_budgeted(&rows, &query);
+        assert!(found.hits.is_empty());
+        assert!(found.stopped_early, "the budget ran out");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // A search within the budget says nothing of the kind.
+        let found = search_budgeted(&rows[..10], "b");
+        assert!(!found.stopped_early);
+        // The newest rows are searched first when the budget runs out.
+        let mut rows = vec!["x".repeat(500); 5_200];
+        rows[5_199] = format!("{query}!");
+        let found = search_budgeted(&rows, &query);
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(found.hits[0].0, 5_199);
+    }
+
+    #[test]
+    fn hits_are_columns_also_after_wide_and_combining_characters() {
+        let t = term("日本 e\u{301}x ab".as_bytes());
+        let lines = t.all_lines();
+        let line = &lines[0];
+        let hits = search_rows(std::slice::from_ref(&line.text), "ab");
+        assert_eq!(hits.len(), 1);
+        // 日 0-1, 本 2-3, space 4, é 5, x 6, space 7, a 8, b 9.
+        assert_eq!(line.columns(hits[0].1.clone()), 8..10);
+        let wide = search_rows(std::slice::from_ref(&line.text), "本");
+        assert_eq!(line.columns(wide[0].1.clone()), 2..4);
+        let accent = search_rows(std::slice::from_ref(&line.text), "e\u{301}x");
+        assert_eq!(line.columns(accent[0].1.clone()), 5..7);
+    }
+
+    #[test]
+    fn the_content_key_changes_with_output_size_and_screen() {
+        let mut t = term(b"a");
+        let k = t.content_key();
+        assert_eq!(k, t.content_key());
+        t.process(b"b");
+        let k2 = t.content_key();
+        assert_ne!(k, k2);
+        t.resize(30, 90);
+        assert_ne!(k2, t.content_key());
+        let k3 = t.content_key();
+        t.feed(b"c".to_vec());
+        t.pump(FRAME_BYTES);
+        assert_ne!(k3, t.content_key());
+    }
+
+    #[test]
+    fn hidden_text_does_not_count_as_echoed() {
+        // Black on black, or the same colour both ways, is not an echo.
+        let t = term(b"$ \x1b[30;40mhunter2\x1b[0m");
+        assert!(!t.text_before_cursor().ends_with("hunter2"));
+        let t = term(b"$ \x1b[38;5;9;48;5;9mhunter2\x1b[0m");
+        assert!(!t.text_before_cursor().ends_with("hunter2"));
+        let t = term(b"$ \x1b[31mls\x1b[0m");
+        assert!(t.text_before_cursor().ends_with("ls"));
+    }
+
+    #[test]
     fn a_line_scrolls_into_view() {
         let mut t = numbered(100);
         let rows = t.all_rows();
@@ -930,7 +1190,7 @@ mod tests {
             "\x1b[31mred\x1b[0m \u{202e}rtl\u{200b} \x1b]0;title\x07bell\x07 \x1b[1mbold   \r\n"
                 .as_bytes(),
         );
-        let text = transcript_text(&mut t);
+        let text = transcript_text(&t);
         assert!(text.starts_with("Line 0 end\n"), "{text:?}");
         assert!(text.contains("red rtl bell bold\n"), "{text:?}");
         assert!(
@@ -975,6 +1235,25 @@ mod tests {
 
     #[global_allocator]
     static ALLOC: Counting = Counting;
+
+    #[test]
+    fn reading_the_scrollback_leaves_the_live_grid_as_it_was() {
+        // Narrow rows in the scrollback, then a wide screen: showing them
+        // would grow each to the new width.
+        let mut t = Terminal::new(10, 20);
+        for i in 0..2_000 {
+            t.process(format!("l{i}\r\n").as_bytes());
+        }
+        t.resize(10, 400);
+        let before = LIVE.with(Cell::get);
+        let rows = t.all_rows();
+        let text = transcript_text(&t);
+        assert!(rows.len() > 2_000 && text.contains("l1999"));
+        drop((rows, text));
+        let grown = LIVE.with(Cell::get).saturating_sub(before);
+        assert!(grown < 4096, "the live grid kept +{grown} bytes");
+        assert_eq!(t.screen().scrollback(), 0);
+    }
 
     #[test]
     fn an_unterminated_string_cannot_grow_the_parser_without_limit() {
