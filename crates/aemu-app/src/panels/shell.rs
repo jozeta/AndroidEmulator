@@ -99,11 +99,21 @@ fn next_request() -> u64 {
 }
 
 /// The line being typed, followed from the bytes sent (see the module docs).
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct LineTracker {
     line: String,
     /// Something was typed on this line that the tracker can't follow.
     unknown: bool,
+}
+
+// The typed line may hold a secret: Debug shows its size only.
+impl std::fmt::Debug for LineTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LineTracker")
+            .field("line_bytes", &self.line.len())
+            .field("unknown", &self.unknown)
+            .finish()
+    }
 }
 
 impl LineTracker {
@@ -143,7 +153,6 @@ impl LineTracker {
 }
 
 /// One shell session: its terminal, search and state.
-#[derive(Debug)]
 pub struct TerminalTab {
     pub id: ShellId,
     pub title: String,
@@ -191,6 +200,29 @@ pub struct TerminalTab {
     /// The line being typed, and the complete ones not yet taken.
     line: LineTracker,
     typed: Vec<String>,
+}
+
+// The screen, the search text and the typed lines may hold secrets: Debug
+// shows sizes and state only.
+impl std::fmt::Debug for TerminalTab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerminalTab")
+            .field("id", &self.id)
+            .field("terminal", &self.terminal)
+            .field("search_bytes", &self.search.query.len())
+            .field("hits", &self.search.hits.len())
+            .field("searching", &self.searching)
+            .field("open", &self.open)
+            .field("ended", &self.ended)
+            .field("failed", &self.failure.is_some())
+            .field("plain_user", &self.plain_user)
+            .field("confirmed", &self.confirmed)
+            .field("epoch", &self.epoch)
+            .field("request", &self.request)
+            .field("line", &self.line)
+            .field("typed_lines", &self.typed.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TerminalTab {
@@ -707,6 +739,8 @@ pub struct ShellView {
     scroll_rest: f32,
     /// The search field takes the keyboard on the next pass.
     focus_search: bool,
+    /// Clear history was chosen and waits for the answer.
+    confirm_clear: bool,
 }
 
 impl Default for ShellView {
@@ -720,6 +754,7 @@ impl Default for ShellView {
             buttons_bottom: 0.0,
             scroll_rest: 0.0,
             focus_search: false,
+            confirm_clear: false,
         }
     }
 }
@@ -914,9 +949,18 @@ impl ShellView {
     }
 
     /// Forgets the history here and in the core's file.
-    pub fn clear_history(&mut self, id: &str, out: &mut Vec<Command>) {
-        self.history.clear();
-        out.push(tool(id, ToolCommand::ShellHistory(HistoryOp::Clear)));
+    /// Clear history was chosen: it asks first (the saved file is deleted).
+    pub fn clear_history(&mut self) {
+        self.confirm_clear = true;
+    }
+
+    /// The answer to "Clear history?": yes forgets the lines and deletes
+    /// the saved file; no keeps everything.
+    pub fn answer_clear_history(&mut self, yes: bool, id: &str, out: &mut Vec<Command>) {
+        if std::mem::take(&mut self.confirm_clear) && yes {
+            self.history.clear();
+            out.push(tool(id, ToolCommand::ShellHistory(HistoryOp::Clear)));
+        }
     }
 
     /// Takes ⌘F / Ctrl+Shift+F of the active terminal: the search opens.
@@ -952,6 +996,11 @@ impl ShellView {
         });
         self.hint_or_search(ui, id);
         self.toolbar(ui, id, out);
+        if self.confirm_clear
+            && let Some(yes) = super::adb::clear_history_strip(ui)
+        {
+            self.answer_clear_history(yes, id, out);
+        }
         if self.active().ended {
             ui.horizontal(|ui| {
                 ui.label(self.active().failure.as_deref().unwrap_or("Session ended."));
@@ -1126,8 +1175,9 @@ impl ShellView {
     }
 
     /// Restart shell, Clear, Search, Save transcript and History.
-    fn toolbar(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
-        ui.horizontal(|ui| {
+    /// The buttons over the terminal; returns where they were drawn.
+    fn toolbar(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) -> egui::Rect {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Restart shell").clicked() {
                 self.active_mut().restart(id, out);
             }
@@ -1161,7 +1211,9 @@ impl ShellView {
                 out.push(cmd);
             }
             self.history_menu(ui, id, out);
-        });
+        })
+        .response
+        .rect
     }
 
     /// The History menu: a click pastes the line at the prompt (it never
@@ -1200,7 +1252,7 @@ impl ShellView {
             self.active_mut().paste_line(id, &line, out);
         }
         if forget {
-            self.clear_history(id, out);
+            self.clear_history();
         }
     }
 
@@ -1442,6 +1494,62 @@ fn send(id: &str, session: ShellId, bytes: Vec<u8>) -> Command {
 mod tests {
     use super::*;
     use egui::{Key, Modifiers};
+
+    #[test]
+    fn clear_history_asks_first() {
+        let mut v = ShellView::default();
+        let mut out = vec![];
+        v.history.add("ls");
+        v.clear_history();
+        assert!(out.is_empty(), "nothing before the answer: {out:?}");
+        assert_eq!(v.history.lines(), ["ls"]);
+        v.answer_clear_history(false, "d", &mut out);
+        assert!(out.is_empty() && v.history.lines() == ["ls"]);
+        v.clear_history();
+        v.answer_clear_history(true, "d", &mut out);
+        assert!(v.history.lines().is_empty());
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool {
+                cmd: ToolCommand::ShellHistory(HistoryOp::Clear),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn debug_shows_sizes_not_typed_text() {
+        let mut v = ShellView::default();
+        v.history.add("cat hunter2");
+        v.sessions[0].typed.push("echo hunter2".into());
+        v.sessions[0].line.line = "export T=hunter2".into();
+        let shown = format!("{v:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    /// The toolbar wraps rather than running past a narrow panel (the
+    /// window's smallest panel leaves about 300 pt).
+    #[test]
+    fn the_toolbar_fits_a_narrow_panel() {
+        for width in [300.0, 420.0] {
+            let mut v = ShellView::default();
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0));
+            let mut row = egui::Rect::NOTHING;
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut out = vec![];
+                let mut output = ctx.run_ui(input, |ui| {
+                    row = v.toolbar(ui, "dev", &mut out);
+                });
+                output.textures_delta.clear();
+            }
+            assert!(row.right() <= width + 0.5, "{width}: {row:?}");
+        }
+    }
 
     fn open_view() -> TerminalTab {
         let mut v = TerminalTab::default();

@@ -64,6 +64,23 @@ pub fn csv_save_command(result: &QueryResult) -> ToolCommand {
     }
 }
 
+/// The text shown when the pointer rests on a cell the column may cut: the
+/// cell's plain text, up to [`HOVER_CHARS`] characters.
+pub fn cell_hover(cell: &Cell) -> Option<String> {
+    match cell {
+        Cell::Text(t) if t.chars().nth(SHORT_CELL).is_some() => {
+            Some(sanitize_line(&truncate(t, HOVER_CHARS), false))
+        }
+        Cell::Blob { .. } => Some(cell_text(cell)),
+        _ => None,
+    }
+}
+
+/// The most characters a cell's hover shows.
+pub const HOVER_CHARS: usize = 2_000;
+/// Text up to this many characters fits the narrowest column: no hover.
+const SHORT_CELL: usize = 12;
+
 /// One cell as the grid shows it: one plain line (line breaks and control
 /// characters as visible symbols), cut to 200 characters.
 pub fn cell_text(cell: &Cell) -> String {
@@ -593,18 +610,29 @@ impl DbView {
             .id_salt(("db-grid-x", id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                table::show(ui, &spec, &mut nav, |ui, row, col| {
-                    let Some(cell) = rows.get(row).and_then(|r| r.get(col)) else {
-                        return;
-                    };
-                    let text = cell_text(cell);
-                    let rich = match cell {
-                        Cell::Null | Cell::Blob { .. } => mono(text).italics().color(muted_color),
-                        Cell::Int(_) | Cell::Real(_) => mono(text),
-                        Cell::Text(_) => RichText::new(text),
-                    };
-                    ui.add(Label::new(rich).truncate());
-                })
+                let hover = |row: usize, col: usize| {
+                    rows.get(row).and_then(|r| r.get(col)).and_then(cell_hover)
+                };
+                table::show_with_hover(
+                    ui,
+                    &spec,
+                    &mut nav,
+                    |ui, row, col| {
+                        let Some(cell) = rows.get(row).and_then(|r| r.get(col)) else {
+                            return;
+                        };
+                        let text = cell_text(cell);
+                        let rich = match cell {
+                            Cell::Null | Cell::Blob { .. } => {
+                                mono(text).italics().color(muted_color)
+                            }
+                            Cell::Int(_) | Cell::Real(_) => mono(text),
+                            Cell::Text(_) => RichText::new(text),
+                        };
+                        ui.add(Label::new(rich).truncate());
+                    },
+                    hover,
+                )
             })
             .inner;
         if let Some(row) = out.clicked {
@@ -830,6 +858,45 @@ mod tests {
         db.settle();
         assert_eq!(db.order, Some((title, true)));
         assert_eq!(column(&db, "title")[0], "note 250");
+    }
+
+    /// A long value can be read where it is: resting on its cell shows it.
+    #[test]
+    fn resting_on_a_long_cell_shows_its_text() {
+        let (_dir, mut db) = opened();
+        let long = format!("{}\u{202e}end", "word ".repeat(100));
+        let r = db.result.as_mut().unwrap();
+        let (row, col) = (0, 1);
+        r.rows[row][col] = Cell::Text(long.clone());
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            pass(&ctx, &mut db, vec![]);
+        }
+        let rect = db
+            .last_table
+            .as_ref()
+            .unwrap()
+            .cells
+            .iter()
+            .find(|(r, c, _)| (*r, *c) == (row, col))
+            .map(|(_, _, rect)| *rect)
+            .expect("the cell is drawn");
+        pass(
+            &ctx,
+            &mut db,
+            vec![egui::Event::PointerMoved(rect.center())],
+        );
+        pass(&ctx, &mut db, vec![]);
+        let tip = db
+            .last_table
+            .as_ref()
+            .unwrap()
+            .tip
+            .clone()
+            .expect("a hover");
+        assert!(tip.chars().count() > CELL_CHARS, "the whole value");
+        assert!(!tip.contains('\u{202e}'), "plain text: {tip:?}");
+        assert!(tip.ends_with("end"));
     }
 
     #[test]

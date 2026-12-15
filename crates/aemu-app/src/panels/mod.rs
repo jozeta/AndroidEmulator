@@ -189,10 +189,7 @@ impl Busy {
 }
 
 fn is_transfer_key(key: &str) -> bool {
-    key.starts_with("pull:")
-        || key.starts_with("open-db:")
-        || key.starts_with("export-")
-        || key == "push"
+    aemu_core::keys::is_transfer(key)
 }
 
 /// A device window's developer tools: which tab is open, the last notice and
@@ -357,8 +354,10 @@ impl Tools {
                 self.files.database_copied(&remote, local);
             }
             ToolUpdate::Saved { what, path } => {
-                self.set_notice(Message::info(saved_text(&what, &path)));
-                self.notice_path = Some(path);
+                // Only the notice of this file gets its Show button.
+                if self.set_notice(Message::info(saved_text(&what, &path))) {
+                    self.notice_path = Some(path);
+                }
             }
             ToolUpdate::ActionEnded(key) => {
                 if key.starts_with(aemu_core::BACKUP_KEY_PREFIX) {
@@ -368,7 +367,9 @@ impl Tools {
             }
             ToolUpdate::Progress { key, bytes } => self.busy.progress(&key, bytes),
             ToolUpdate::DeviceReset => self.device_reset(),
-            ToolUpdate::Done(text) => self.set_notice(Message::info(text)),
+            ToolUpdate::Done(text) => {
+                self.set_notice(Message::info(text));
+            }
             ToolUpdate::Apps(apps) => self.apps.set_apps(apps),
             ToolUpdate::Logcat(lines) => self.logcat.lines_arrived(lines),
             ToolUpdate::SystemPid(pid) => self.logcat.stream_started(pid),
@@ -552,19 +553,22 @@ impl Tools {
 
     /// Shows `message` for the open tab. A result never replaces an error
     /// nobody has dismissed yet.
-    fn set_notice(&mut self, message: Message) {
+    /// Shows `message`, unless it is information and an error shows (the
+    /// error stays until dismissed). Returns whether it was shown.
+    fn set_notice(&mut self, message: Message) -> bool {
         if message.kind == MessageKind::Info
             && self
                 .notice
                 .as_ref()
                 .is_some_and(|m| m.kind == MessageKind::Error)
         {
-            return;
+            return false;
         }
         self.notice = Some(message);
         self.notice_at = None;
         self.notice_tab = self.panel;
         self.notice_path = None;
+        true
     }
 
     /// The device folder dropped files are copied to: the Files tab's folder
@@ -1274,6 +1278,29 @@ mod tests {
         });
         assert_eq!(t.notice_path.as_deref(), Some(Path::new("/x/y.txt")));
         t.dismiss_notice();
+        assert!(t.notice_path.is_none());
+    }
+
+    /// A saved file that comes while an error shows doesn't replace it, so
+    /// the error strip gets no button for that file either.
+    #[test]
+    fn a_saved_file_under_an_error_gets_no_show_button() {
+        let mut t = Tools::default();
+        t.open(PanelKind::Files);
+        t.apply(ToolUpdate::Failed(UserError {
+            title: "Couldn't copy it".into(),
+            next_step: "Try again.".into(),
+            details: String::new(),
+        }));
+        t.apply(ToolUpdate::Saved {
+            what: "File".into(),
+            path: PathBuf::from("/x/other.txt"),
+        });
+        assert!(
+            t.notice
+                .as_ref()
+                .is_some_and(|m| m.kind == MessageKind::Error)
+        );
         assert!(t.notice_path.is_none());
     }
 

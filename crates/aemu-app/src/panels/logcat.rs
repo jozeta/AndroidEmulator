@@ -324,6 +324,14 @@ impl LogcatView {
         self.copied = None;
     }
 
+    /// Whether Copy has something to copy: a selected line still in the
+    /// buffer (checked each frame, so it stops at the first one).
+    fn can_copy(&self) -> bool {
+        self.selected
+            .iter()
+            .any(|seq| self.buffer.index_of_seq(*seq).is_some())
+    }
+
     /// The selected log lines that are still in the buffer, oldest first.
     fn selected_lines(&self) -> Vec<&LogLine> {
         self.selected
@@ -571,7 +579,7 @@ impl LogcatView {
             if ui.button(label).clicked() {
                 self.toggle_pause();
             }
-            let clearing = busy.is("clear-log");
+            let clearing = busy.is(aemu_core::CLEAR_LOG_KEY);
             if ui
                 .add_enabled(!clearing, egui::Button::new("Clear"))
                 .clicked()
@@ -582,7 +590,7 @@ impl LogcatView {
                 .on_hover_text("Wrap long messages instead of scrolling sideways");
             // The filter may have just changed: settle it before asking.
             let any = self.can_save();
-            let saving = busy.is("save-log");
+            let saving = busy.is(aemu_core::SAVE_LOG_KEY);
             let save = ui
                 .add_enabled(any && !saving, egui::Button::new("Save"))
                 .on_disabled_hover_text(if saving {
@@ -598,7 +606,7 @@ impl LogcatView {
             }
             self.secrets_badge(ui);
             let copy = ui
-                .add_enabled(!self.selected.is_empty(), egui::Button::new("Copy"))
+                .add_enabled(self.can_copy(), egui::Button::new("Copy"))
                 .on_hover_text("Copy the selected lines as plain text")
                 .on_disabled_hover_text("Select lines first: click, then Shift-click for a range");
             if copy.clicked() {
@@ -1416,6 +1424,19 @@ mod tests {
         assert_eq!(a.parses(), before + 1);
         a.refresh(Some("com.a.b"));
         assert_eq!(a.parses(), before + 2);
+    }
+
+    /// Copy is on only while a selected line is still there to copy.
+    #[test]
+    fn copy_is_off_when_the_selected_lines_are_gone() {
+        let mut v = LogcatView::default();
+        assert!(!v.can_copy());
+        v.buffer.push(fixture());
+        v.selected = BTreeSet::from([v.buffer.first_seq()]);
+        assert!(v.can_copy());
+        // A selection that fell off the buffer copies nothing.
+        v.selected = BTreeSet::from([u64::MAX]);
+        assert!(!v.can_copy());
     }
 
     #[test]

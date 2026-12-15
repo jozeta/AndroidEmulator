@@ -42,6 +42,9 @@ pub struct DetailView {
     pub state: DetailState,
     /// The change the user asked for and has not confirmed.
     pub pending: Option<Pending>,
+    /// Where the change question was drawn last (tests check it stays in view).
+    #[cfg(test)]
+    bar_rect: Option<egui::Rect>,
 }
 
 impl DetailView {
@@ -50,6 +53,8 @@ impl DetailView {
             package: package.to_owned(),
             state: DetailState::Loading,
             pending: None,
+            #[cfg(test)]
+            bar_rect: None,
         }
     }
 }
@@ -85,10 +90,13 @@ pub fn can_change(p: &Permission) -> Result<(), &'static str> {
 }
 
 /// Why the lists are read-only: a report that looks forged can't be trusted
-/// to say what a change would do.
-pub fn changes_blocked(info: &AppInfo) -> Option<&'static str> {
-    info.tampered
-        .then_some("This app's report looks forged, so changes are off")
+/// to say what a change would do, and a running change is waited for.
+pub fn changes_blocked(info: &AppInfo, changing: bool) -> Option<&'static str> {
+    if info.tampered {
+        Some("This app's report looks forged, so changes are off")
+    } else {
+        changing.then_some(CHANGING)
+    }
 }
 
 /// The name without the `android.permission.` prefix.
@@ -257,6 +265,9 @@ pub struct BackupState {
     pub bytes: Option<u64>,
 }
 
+/// Why the lists wait while a permission or app-op change runs.
+pub const CHANGING: &str = "Applying the last change…";
+
 /// Why the Backup button is off, shown on hover.
 pub const NO_BACKUP: &str = "This app doesn't allow backups (allowBackup is off)";
 
@@ -290,11 +301,13 @@ pub fn backup_status(state: &BackupState) -> Option<String> {
 pub const BACKUP_CONFIRM: &str = "Confirm on the device screen: tap \u{201c}Back up my data\u{201d} and leave the password empty.";
 
 /// Draws the view; the caller acts on the returned [`DetailActions`].
+/// `changing`: a permission or app-op change of this app runs.
 pub fn ui(
     ui: &mut Ui,
     view: &mut DetailView,
     device: DeviceKind,
     backup: &BackupState,
+    changing: bool,
 ) -> DetailActions {
     let mut actions = DetailActions::default();
     ui.horizontal_wrapped(|ui| {
@@ -325,10 +338,28 @@ pub fn ui(
             }
         }
         DetailState::Loaded(detail) => {
+            // A question left open when the card turns out forged is dropped.
+            if detail.info.tampered {
+                view.pending = None;
+            }
+            // Above the scroll area: the checkbox that asked can be far down
+            // a long list, and the question must stay in view.
+            let _bar = confirm_bar(ui, &detail.info.package, &mut view.pending, &mut actions);
+            #[cfg(test)]
+            {
+                view.bar_rect = _bar;
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    loaded(ui, detail, &mut view.pending, device, &mut actions);
+                    loaded(
+                        ui,
+                        detail,
+                        &mut view.pending,
+                        device,
+                        changing,
+                        &mut actions,
+                    );
                     backup_section(ui, &detail.info, backup, &mut actions);
                 })
                 .inner
@@ -349,6 +380,7 @@ fn loaded(
     detail: &AppDetail,
     pending: &mut Option<Pending>,
     device: DeviceKind,
+    changing: bool,
     actions: &mut DetailActions,
 ) {
     let info = &detail.info;
@@ -408,11 +440,13 @@ fn loaded(
             });
             muted(ui, "Opens the folder in the Files tab.");
         });
-    let blocked = changes_blocked(info);
-    if blocked.is_some() {
-        *pending = None;
+    let blocked = changes_blocked(info, changing);
+    if changing {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            muted(ui, CHANGING);
+        });
     }
-    confirm_bar(ui, &info.package, pending, actions);
     permissions_section(ui, &detail.permissions, pending, blocked);
     ops_section(ui, &detail.ops, pending, blocked);
 }
@@ -460,17 +494,16 @@ The device asks you to confirm on its screen. Android 12 and later leave out the
 }
 
 /// The yes/no line for the change waiting to be confirmed.
+/// Asks to confirm the pending change; returns where the question was drawn.
 fn confirm_bar(
     ui: &mut Ui,
     package: &str,
     pending: &mut Option<Pending>,
     actions: &mut DetailActions,
-) {
-    let Some(p) = pending.clone() else {
-        return;
-    };
+) -> Option<egui::Rect> {
+    let p = pending.clone()?;
     let mut answer = None;
-    ui.horizontal_wrapped(|ui| {
+    let row = ui.horizontal_wrapped(|ui| {
         ui.add(Label::new(pending_text(package, &p)).wrap());
         if ui.button("Change").clicked() {
             answer = Some(true);
@@ -480,7 +513,7 @@ fn confirm_bar(
         }
     });
     let Some(yes) = answer else {
-        return;
+        return Some(row.response.rect);
     };
     *pending = None;
     if yes {
@@ -489,6 +522,7 @@ fn confirm_bar(
             Pending::AppOp { name, mode } => actions.set_op = Some((name, mode)),
         }
     }
+    None
 }
 
 fn permissions_section(
@@ -655,6 +689,61 @@ mod tests {
         assert!(data_links(&i, Some(true), DeviceKind::PlayStore)[0].enabled);
     }
 
+    /// The question stays in view however far the card is scrolled (the
+    /// checkbox that asked it can be far down a long list).
+    #[test]
+    fn the_change_question_stays_in_view_when_the_card_is_scrolled() {
+        let permissions: Vec<Permission> = (0..40)
+            .map(|i| perm(&format!("android.permission.P{i}"), PermKind::Runtime))
+            .collect();
+        let detail = AppDetail {
+            info: empty(),
+            debuggable: Some(true),
+            permissions,
+            ops: vec![],
+            cut: false,
+        };
+        let mut view = DetailView {
+            state: DetailState::Loaded(Box::new(detail)),
+            pending: Some(Pending::Permission {
+                name: "android.permission.P39".into(),
+                grant: true,
+            }),
+            ..DetailView::new("com.example.notes")
+        };
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 110.0));
+        let mut frame = |events: Vec<egui::Event>, time: f64| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui_actions(ui, &mut view);
+            });
+            output.textures_delta.clear();
+        };
+        frame(
+            vec![egui::Event::PointerMoved(egui::pos2(160.0, 90.0))],
+            1.0,
+        );
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -5000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![wheel], 1.1);
+        for step in 1..=20 {
+            frame(vec![], 1.1 + f64::from(step) * 0.05);
+        }
+        let bar = view.bar_rect.expect("the question was drawn");
+        assert!(screen.contains_rect(bar), "{bar:?} is outside {screen:?}");
+    }
+
     #[test]
     fn a_cut_report_says_the_card_may_be_partial() {
         let mut detail = AppDetail {
@@ -702,7 +791,13 @@ mod tests {
     }
 
     fn ui_actions(u: &mut Ui, view: &mut DetailView) -> DetailActions {
-        super::ui(u, view, DeviceKind::Research, &BackupState::default())
+        super::ui(
+            u,
+            view,
+            DeviceKind::Research,
+            &BackupState::default(),
+            false,
+        )
     }
 
     fn perm(name: &str, kind: PermKind) -> Permission {
@@ -726,12 +821,21 @@ mod tests {
         assert!(can_change(&odd).is_err());
     }
 
+    /// While a change runs, the lists wait for it (no second change, no
+    /// double click).
+    #[test]
+    fn a_running_change_makes_the_lists_wait() {
+        let i = empty();
+        assert!(changes_blocked(&i, false).is_none());
+        assert_eq!(changes_blocked(&i, true), Some(CHANGING));
+    }
+
     #[test]
     fn a_forged_report_makes_the_lists_read_only() {
         let mut i = empty();
-        assert!(changes_blocked(&i).is_none());
+        assert!(changes_blocked(&i, false).is_none());
         i.tampered = true;
-        assert!(changes_blocked(&i).is_some());
+        assert!(changes_blocked(&i, false).is_some());
         // A question left open when the card turns out forged is dropped.
         let ctx = egui::Context::default();
         let detail = AppDetail {
@@ -835,7 +939,7 @@ mod tests {
         let ctx = egui::Context::default();
         let state = running(true, None);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let actions = super::ui(ui, &mut view, DeviceKind::Research, &state);
+            let actions = super::ui(ui, &mut view, DeviceKind::Research, &state, false);
             assert_eq!(actions, DetailActions::default());
         });
         output.textures_delta.clear();

@@ -166,8 +166,8 @@ impl FindView {
                     (Some(_), Err(why)) => Some(why),
                     (Some(_), Ok(())) => None,
                 };
-                let looking = busy.is("find-recent");
-                let searching = busy.is("find-secrets");
+                let looking = busy.is(aemu_core::FIND_RECENT_KEY);
+                let searching = busy.is(aemu_core::SEARCH_KEY);
                 let ask = |cmd: ToolCommand, out: &mut Vec<Command>| {
                     out.push(Command::Tool {
                         id: id.to_string(),
@@ -333,24 +333,35 @@ fn recent_list(ui: &mut Ui, id: &str, r: &RecentResult) -> Option<FindAction> {
         .auto_shrink([false, true])
         .show_rows(ui, row_height, r.listing.entries.len(), |ui, range| {
             for e in &r.listing.entries[range] {
-                let text = format!(
-                    "{}  {}  {}",
-                    e.entry.modified,
-                    format_bytes(e.entry.size.unwrap_or(0)),
-                    truncate(&sanitize_line(&e.path, false), PATH_LIMIT)
-                );
                 let usable = e.entry.exact;
-                let row = ui.add_enabled(usable, Button::new(text).frame(false));
+                let row = recent_row(ui, e);
                 if !usable {
                     row.on_disabled_hover_text(
                         "The device printed this name in a form that can't be read for sure.",
                     );
-                } else if row.on_hover_text("Open in the viewer").clicked() {
+                } else if row
+                    .on_hover_text(format!(
+                        "Open {} in the viewer",
+                        truncate(&sanitize_line(&e.path, false), PATH_LIMIT)
+                    ))
+                    .clicked()
+                {
                     action = Some(FindAction::Open(e.path.clone()));
                 }
             }
         });
     action
+}
+
+/// One recent file: time, size and path, as a frameless button.
+fn recent_row(ui: &mut Ui, e: &aemu_core::RecentEntry) -> egui::Response {
+    let text = format!(
+        "{}  {}  {}",
+        e.entry.modified,
+        format_bytes(e.entry.size.unwrap_or(0)),
+        truncate(&sanitize_line(&e.path, false), PATH_LIMIT)
+    );
+    ui.add_enabled(e.entry.exact, Button::new(text).frame(false).truncate())
 }
 
 /// The rows of the findings: rule, path and line, and the excerpt below.
@@ -372,7 +383,7 @@ fn secret_list(ui: &mut Ui, id: &str, s: &SecretResult) -> Option<FindAction> {
                 );
                 // No hover text: the path is the only thing a row says twice,
                 // and the excerpt must not be copied anywhere else.
-                let row = ui.add_enabled(f.openable, Button::new(head).frame(false));
+                let row = ui.add_enabled(f.openable, Button::new(head).frame(false).truncate());
                 if !f.openable {
                     row.on_disabled_hover_text(
                         "This file's name has characters that can't be shown or opened safely.",
@@ -438,6 +449,54 @@ mod tests {
         }
         assert!(find_access(play, "/sdcard", None, None).is_ok());
         assert!(find_access(DeviceKind::Research, "/data/data", None, None).is_ok());
+    }
+
+    /// A long path is cut with an ellipsis at the panel's edge: the row
+    /// stays one line (the list's rows have a fixed height).
+    #[test]
+    fn long_recent_paths_fit_a_narrow_panel() {
+        let path = format!("/sdcard/{}/notes.txt", "deep/".repeat(22));
+        let r = RecentResult {
+            dir: "/sdcard".into(),
+            minutes: 60,
+            listing: RecentListing {
+                entries: vec![aemu_core::RecentEntry {
+                    path,
+                    entry: aemu_core::FileEntry {
+                        name: "notes.txt".into(),
+                        display_name: "notes.txt".into(),
+                        kind: aemu_core::FileKind::File,
+                        size: Some(10),
+                        mode: "-rw-r--r--".into(),
+                        owner: "u0_a1".into(),
+                        group: "u0_a1".into(),
+                        context: None,
+                        modified: "2026-12-15 10:00".into(),
+                        link_target: None,
+                        exact: true,
+                    },
+                }],
+                truncated: false,
+                hidden: 0,
+            },
+        };
+        let ctx = egui::Context::default();
+        let width = 300.0;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0));
+        let mut drawn = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                drawn = recent_row(ui, &r.listing.entries[0]).rect;
+            });
+            output.textures_delta.clear();
+        }
+        assert!(drawn.right() <= width + 0.5, "{drawn:?}");
+        // One line, as high as the list's rows (it doesn't wrap over the next).
+        assert!(drawn.height() <= 20.5, "{drawn:?}");
     }
 
     #[test]

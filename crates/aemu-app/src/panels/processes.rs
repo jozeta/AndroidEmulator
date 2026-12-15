@@ -304,6 +304,16 @@ pub fn can_kill(pid: u32) -> bool {
     pid > 1
 }
 
+/// The package the device confirmed for a process listed as `listed`: only
+/// when the answered command line names the same app as the list (the pid
+/// may have been reused between the two).
+fn confirmed_package(d: &ProcessDetail, listed: &str) -> Option<String> {
+    let own = app_package(listed)?;
+    let answered = d.cmdline.split(' ').next().unwrap_or_default();
+    (app_package(answered) == Some(own) && d.package.as_deref() == Some(own))
+        .then(|| own.to_owned())
+}
+
 /// The package of an app process (`com.example.notes:sync` is the process
 /// `sync` of `com.example.notes`), or `None` for a system process.
 pub fn app_package(name: &str) -> Option<&str> {
@@ -629,6 +639,10 @@ impl ProcessesView {
         {
             self.confirm_kill = None;
         }
+        // What was checked is about listed pids only (the map never grows
+        // past the list).
+        self.checked
+            .retain(|pid, _| list.iter().any(|p| p.pid == *pid));
         self.deferred = None;
         self.list = list;
         self.loaded = true;
@@ -689,7 +703,7 @@ impl ProcessesView {
                 d.pid,
                 Check {
                     name: p.name.clone(),
-                    package: d.package.clone(),
+                    package: confirmed_package(d, &p.name),
                     uid: d.uid,
                 },
             );
@@ -1074,8 +1088,12 @@ impl ProcessesView {
             .iter()
             .find(|p| p.pid == pid)
             .map(|p| p.name.clone());
-        // Stop app only for the package the device confirmed for the uid.
-        let package = self.detail.as_ref().and_then(|d| d.package.clone());
+        // Stop app only for the package the device confirmed for the uid,
+        // and only when it is the listed process's own.
+        let package = match (&self.detail, &name) {
+            (Some(d), Some(n)) => confirmed_package(d, n),
+            _ => None,
+        };
         let uid = self.detail.as_ref().and_then(|d| d.uid);
         let (mut jump, mut kill, mut stop, mut refresh, mut close) =
             (false, false, None, false, false);
@@ -1104,7 +1122,7 @@ impl ProcessesView {
                     buttons.push(("Logcat for this PID", b.rect));
                     jump = b.clicked();
                     if let Some(p) = &package {
-                        let working = busy.is(&format!("app:{p}"));
+                        let working = busy.is(&aemu_core::keys::app(p));
                         let b = ui
                             .add_enabled(!working, Button::new("Stop app…"))
                             .on_hover_text("Force-stops the whole app (asks first)");
@@ -1121,7 +1139,7 @@ impl ProcessesView {
                             Err("This process can't be stopped.")
                         }
                     });
-                    let busy_kill = busy.is(&format!("kill:{pid}"));
+                    let busy_kill = busy.is(&aemu_core::keys::kill(pid));
                     let listed = name.is_some();
                     let b = ui.add_enabled(
                         allowed.is_ok() && !busy_kill && listed,
@@ -1304,7 +1322,7 @@ impl ProcessesView {
     }
 
     /// The buttons for the selected process: Stop app (an app's process)
-    /// and Kill. Both only ask; the confirmation strip acts.
+    /// then Kill, in the detail pane's order. Both only ask; the confirmation strip acts.
     fn action_bar(&mut self, ui: &mut Ui, device: DeviceKind, busy: &Busy) {
         #[cfg(test)]
         self.bar.clear();
@@ -1318,30 +1336,6 @@ impl ProcessesView {
         #[cfg(test)]
         let mut bar = Vec::new();
         ui.horizontal(|ui| {
-            let allowed = kill_availability(device).and_then(|()| {
-                if can_kill(p.pid) {
-                    Ok(())
-                } else {
-                    Err("This process can't be stopped.")
-                }
-            });
-            let killing = busy.is(&format!("kill:{}", p.pid));
-            let button = ui.add_enabled(allowed.is_ok() && !killing, Button::new("Kill…"));
-            #[cfg(test)]
-            bar.push(("Kill", button.rect));
-            match allowed {
-                Err(reason) => {
-                    button.on_disabled_hover_text(reason);
-                }
-                Ok(()) => {
-                    if button
-                        .on_hover_text("Ends the process (asks first)")
-                        .clicked()
-                    {
-                        kill = true;
-                    }
-                }
-            }
             match &verdict {
                 Verdict::NotApp => {}
                 Verdict::Checking => {
@@ -1357,7 +1351,7 @@ impl ProcessesView {
                     b.on_disabled_hover_text(UNVERIFIED);
                 }
                 Verdict::Verified { package, uid } => {
-                    let working = busy.is(&format!("app:{package}"));
+                    let working = busy.is(&aemu_core::keys::app(package));
                     let button = ui.add_enabled(!working, Button::new("Stop app…"));
                     #[cfg(test)]
                     bar.push(("Stop app", button.rect));
@@ -1366,6 +1360,31 @@ impl ProcessesView {
                         .clicked()
                     {
                         stop = Some((package.clone(), *uid));
+                    }
+                }
+            }
+            // After Stop app, as in the detail pane.
+            let allowed = kill_availability(device).and_then(|()| {
+                if can_kill(p.pid) {
+                    Ok(())
+                } else {
+                    Err("This process can't be stopped.")
+                }
+            });
+            let killing = busy.is(&aemu_core::keys::kill(p.pid));
+            let button = ui.add_enabled(allowed.is_ok() && !killing, Button::new("Kill…"));
+            #[cfg(test)]
+            bar.push(("Kill", button.rect));
+            match allowed {
+                Err(reason) => {
+                    button.on_disabled_hover_text(reason);
+                }
+                Ok(()) => {
+                    if button
+                        .on_hover_text("Ends the process (asks first)")
+                        .clicked()
+                    {
+                        kill = true;
                     }
                 }
             }
@@ -2264,6 +2283,23 @@ mod tests {
         assert!(v.confirm_stop.is_none(), "one question at a time");
     }
 
+    /// The bar under the table and the detail pane offer Stop app and Kill
+    /// in the same order.
+    #[test]
+    fn the_bar_puts_stop_app_before_kill_like_the_pane() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        v.selected_pid = Some(4021);
+        answered(&mut v, 4021, Some("com.example.notes"), 10190);
+        pass(&ctx, &mut v, vec![]);
+        let names: Vec<&str> = v.bar.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["Stop app", "Kill"]);
+        assert!(v.bar[0].1.left() < v.bar[1].1.left());
+    }
+
     #[test]
     fn arrow_keys_move_the_selection_through_the_table() {
         let ctx = egui::Context::default();
@@ -2392,6 +2428,50 @@ mod tests {
         out.extend(pass(&ctx, &mut v, release));
         assert_eq!(detail_commands(&out), [pid], "{out:?}");
         assert_eq!(v.detail_for, Some(pid));
+    }
+
+    /// The pid was reused between the list and the answer: the device's
+    /// package isn't the listed process's, so Stop app isn't offered for it.
+    #[test]
+    fn an_answer_for_another_app_at_the_pid_verifies_nothing() {
+        let mut v = loaded();
+        let mut d = detail_of(4021);
+        d.cmdline = "com.other.app".into();
+        d.package = Some("com.other.app".into());
+        v.set_detail(d);
+        let p = v.list.iter().find(|p| p.pid == 4021).unwrap().clone();
+        assert_eq!(v.verdict(&p), Verdict::Unverified);
+    }
+
+    /// What was checked about pids no longer listed is dropped.
+    #[test]
+    fn checks_of_pids_that_left_the_list_are_dropped() {
+        let mut v = loaded();
+        v.set_detail(detail_of(4021));
+        assert!(v.checked.contains_key(&4021));
+        let rest: Vec<ProcessInfo> = v.list.iter().filter(|p| p.pid != 4021).cloned().collect();
+        v.apply_list(rest);
+        assert!(!v.checked.contains_key(&4021), "{:?}", v.checked.keys());
+    }
+
+    /// The pane offers Stop app only for the listed process's own package.
+    #[test]
+    fn the_pane_hides_stop_app_for_another_apps_answer() {
+        let ctx = egui::Context::default();
+        let mut v = with_pane(&ctx, 600.0);
+        let mut d = detail_of(4021);
+        d.cmdline = "com.other.app".into();
+        d.package = Some("com.other.app".into());
+        v.set_detail(d);
+        for _ in 0..2 {
+            pass_at(&ctx, &mut v, 600.0, vec![]);
+        }
+        assert!(
+            v.pane_buttons.iter().all(|(n, _)| *n != "Stop app"),
+            "{:?}",
+            v.pane_buttons
+        );
+        assert!(v.pane_buttons.iter().any(|(n, _)| *n == "Kill"));
     }
 
     #[test]

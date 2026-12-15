@@ -108,6 +108,9 @@ pub struct TableOut {
     /// Where the sort arrow was drawn.
     #[cfg(test)]
     pub arrow: Option<Rect>,
+    /// The hover text a cell showed this pass.
+    #[cfg(test)]
+    pub tip: Option<String>,
 }
 
 impl Default for TableOut {
@@ -123,6 +126,8 @@ impl Default for TableOut {
             used: Vec::new(),
             #[cfg(test)]
             arrow: None,
+            #[cfg(test)]
+            tip: None,
             #[cfg(test)]
             header: Vec::new(),
             #[cfg(test)]
@@ -206,7 +211,20 @@ pub fn show(
     ui: &mut Ui,
     spec: &Spec,
     nav: &mut ListNav,
+    cell: impl FnMut(&mut Ui, usize, usize),
+) -> TableOut {
+    show_with_hover(ui, spec, nav, cell, |_, _| None)
+}
+
+/// [`show`], and `hover(row, column)` gives the text shown when the
+/// pointer rests on a cell (asked only for the cell under the pointer). The
+/// cell, not its label, takes the pointer: a label's own hover never shows.
+pub fn show_with_hover(
+    ui: &mut Ui,
+    spec: &Spec,
+    nav: &mut ListNav,
     mut cell: impl FnMut(&mut Ui, usize, usize),
+    mut hover: impl FnMut(usize, usize) -> Option<String>,
 ) -> TableOut {
     let mut out = TableOut::default();
     let p = crate::theme::palette_of(ui);
@@ -327,7 +345,7 @@ pub fn show(
                 for (col, c) in visible.iter().map(|&i| (i, &spec.columns[i])) {
                     #[cfg(test)]
                     let cell_rect = std::cell::Cell::new(Rect::NOTHING);
-                    let (_used, _) = row.col(|ui| {
+                    let (_used, cell_response) = row.col(|ui| {
                         #[cfg(test)]
                         cell_rect.set(ui.max_rect());
                         #[cfg(test)]
@@ -347,6 +365,15 @@ pub fn show(
                     });
                     #[cfg(test)]
                     out.used.push((i, col, cell_rect.get(), _used));
+                    if cell_response.hovered()
+                        && let Some(tip) = hover(i, col)
+                    {
+                        #[cfg(test)]
+                        {
+                            out.tip = Some(tip.clone());
+                        }
+                        cell_response.on_hover_text(tip);
+                    }
                 }
                 let response = row.response();
                 if response.double_clicked() {

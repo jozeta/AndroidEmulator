@@ -40,7 +40,7 @@ struct Completion {
     line: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct AdbView {
     pub output: VecDeque<Row>,
     pub input: String,
@@ -64,6 +64,46 @@ pub struct AdbView {
     pub refused: Option<&'static str>,
     /// The Clipboard section.
     pub clipboard: ClipboardView,
+    /// Clear history was pressed and waits for the answer.
+    pub confirm_clear: bool,
+}
+
+// Typed lines and the output may hold secrets: Debug shows sizes only.
+impl std::fmt::Debug for AdbView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = |s: &Option<String>| s.as_ref().map(String::len);
+        f.debug_struct("AdbView")
+            .field("output_lines", &self.output.len())
+            .field("input_bytes", &self.input.len())
+            .field("history", &self.history)
+            .field("history_pos", &self.history_pos)
+            .field("draft_bytes", &len(&self.draft))
+            .field("completing", &self.completion.is_some())
+            .field("history_requested", &self.history_requested)
+            .field("pending_bytes", &len(&self.pending))
+            .field("to_save_bytes", &len(&self.to_save))
+            .field("running", &self.running)
+            .field("refused", &self.refused)
+            .field("clipboard", &self.clipboard)
+            .field("confirm_clear", &self.confirm_clear)
+            .finish()
+    }
+}
+
+/// Asks before the history and its saved file are deleted; returns the
+/// answer once one is given.
+pub fn clear_history_strip(ui: &mut Ui) -> Option<bool> {
+    let mut answer = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Forget the typed commands and delete the saved history file?");
+        if ui.button("Clear history").clicked() {
+            answer = Some(true);
+        }
+        if ui.button("Cancel").clicked() {
+            answer = Some(false);
+        }
+    });
+    answer
 }
 
 impl AdbView {
@@ -134,11 +174,20 @@ impl AdbView {
     }
 
     /// Forgets the history here and in the core's file.
-    pub fn clear_history(&mut self, id: &str, out: &mut Vec<Command>) {
-        self.history.clear();
-        self.history_pos = None;
-        self.draft = None;
-        out.push(tool(id, ToolCommand::AdbHistory(HistoryOp::Clear)));
+    /// Clear history was pressed: it asks first (the saved file is deleted).
+    pub fn clear_history(&mut self) {
+        self.confirm_clear = true;
+    }
+
+    /// The answer to "Clear history?": yes forgets the lines and deletes
+    /// the saved file; no keeps everything.
+    pub fn answer_clear_history(&mut self, yes: bool, id: &str, out: &mut Vec<Command>) {
+        if std::mem::take(&mut self.confirm_clear) && yes {
+            self.history.clear();
+            self.history_pos = None;
+            self.draft = None;
+            out.push(tool(id, ToolCommand::AdbHistory(HistoryOp::Clear)));
+        }
     }
 
     /// The user changed the text: what an arrow key showed is now a draft.
@@ -325,24 +374,12 @@ impl AdbView {
         self.request_history(id, out);
         ui.label(RichText::new("adb \u{2014} commands run on this device").strong());
         muted(ui, ADB_HINT);
-        ui.horizontal(|ui| {
-            let stop = ui.add_enabled(self.running, egui::Button::new("Stop"));
-            if stop.clicked() {
-                self.stop(id, out);
-            }
-            stop.on_disabled_hover_text("No command is running.");
-            if ui.button("Clear").clicked() {
-                self.output.clear();
-            }
-            // Always on: a saved file may exist that this window hasn't shown.
-            let forget = ui.button("Clear history");
-            if forget.clicked() {
-                self.clear_history(id, out);
-            }
-            forget.on_hover_text(
-                "Forgets the typed commands, and deletes the saved file if there is one.",
-            );
-        });
+        self.buttons_row(ui, id, out);
+        if self.confirm_clear
+            && let Some(yes) = clear_history_strip(ui)
+        {
+            self.answer_clear_history(yes, id, out);
+        }
         self.flush_history(id, out);
         self.clipboard.ui(ui, id, out);
         ui.add_space(2.0);
@@ -365,6 +402,31 @@ impl AdbView {
         self.input_row(ui, id, focus_input, context, apps, out);
     }
 
+    /// Stop, Clear and Clear history; returns where they were drawn.
+    fn buttons_row(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) -> egui::Rect {
+        ui.horizontal_wrapped(|ui| {
+            let stop = ui.add_enabled(self.running, egui::Button::new("Stop"));
+            if stop.clicked() {
+                self.stop(id, out);
+            }
+            stop.on_disabled_hover_text("No command is running.");
+            if ui.button("Clear").clicked() {
+                self.output.clear();
+            }
+            // Always on: a saved file may exist that this window hasn't shown.
+            let forget = ui.button("Clear history");
+            if forget.clicked() {
+                self.clear_history();
+            }
+            forget.on_hover_text(
+                "Forgets the typed commands, and deletes the saved file if there is one.",
+            );
+        })
+        .response
+        .rect
+    }
+
+    /// The command line with Run and Presets; returns where it was drawn.
     fn input_row(
         &mut self,
         ui: &mut Ui,
@@ -373,7 +435,7 @@ impl AdbView {
         context: Option<&str>,
         apps: &[PackageInfo],
         out: &mut Vec<Command>,
-    ) {
+    ) -> egui::Rect {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.label(RichText::new("adb").monospace());
             let field_id = input_id(id);
@@ -459,7 +521,9 @@ impl AdbView {
                 self.forward(id, line, out);
                 put_cursor_at_end(ui.ctx(), field_id, self.input.chars().count());
             }
-        });
+        })
+        .response
+        .rect
     }
 
     /// Sends a line `submit` took: to the device, and to the history.
@@ -496,6 +560,72 @@ pub fn exit_text(exit: AdbExit) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clear history deletes the saved file: it asks first, and Cancel
+    /// keeps everything.
+    #[test]
+    fn clear_history_asks_first() {
+        let mut v = AdbView::default();
+        let mut out = vec![];
+        v.history.add("devices");
+        v.clear_history();
+        assert!(out.is_empty(), "nothing before the answer: {out:?}");
+        assert_eq!(v.history.lines(), ["devices"]);
+        assert!(v.confirm_clear);
+        v.answer_clear_history(false, "d", &mut out);
+        assert!(out.is_empty() && !v.confirm_clear);
+        assert_eq!(v.history.lines(), ["devices"]);
+        v.clear_history();
+        v.answer_clear_history(true, "d", &mut out);
+        assert!(v.history.lines().is_empty() && !v.confirm_clear);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool {
+                cmd: ToolCommand::AdbHistory(HistoryOp::Clear),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn debug_shows_sizes_not_typed_text() {
+        let mut v = AdbView {
+            input: "shell echo hunter2".into(),
+            pending: Some("shell hunter2".into()),
+            to_save: Some("shell hunter2".into()),
+            draft: Some("hunter2".into()),
+            ..AdbView::default()
+        };
+        v.history.add("shell cat hunter2");
+        let shown = format!("{v:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    /// The command row wraps rather than running past a narrow panel.
+    #[test]
+    fn the_command_row_fits_a_narrow_panel() {
+        for width in [300.0, 420.0] {
+            let mut v = AdbView::default();
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 400.0));
+            let mut rows = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut out = vec![];
+                let mut output = ctx.run_ui(input, |ui| {
+                    let buttons = v.buttons_row(ui, "dev", &mut out);
+                    let input = v.input_row(ui, "dev", false, None, &[], &mut out);
+                    rows = (buttons, input);
+                });
+                output.textures_delta.clear();
+            }
+            assert!(rows.0.right() <= width + 0.5, "{width}: {:?}", rows.0);
+            assert!(rows.1.right() <= width + 0.5, "{width}: {:?}", rows.1);
+        }
+    }
 
     fn typed(v: &mut AdbView, line: &str) -> Option<String> {
         v.input = line.into();
@@ -722,7 +852,8 @@ mod tests {
         v.input = "id".into();
         v.send_line("d", &mut out);
         assert!(out.is_empty(), "refused while running: nothing is sent");
-        v.clear_history("d", &mut out);
+        v.clear_history();
+        v.answer_clear_history(true, "d", &mut out);
         assert!(v.history.lines().is_empty() && v.history_pos.is_none());
         assert!(matches!(
             out.as_slice(),

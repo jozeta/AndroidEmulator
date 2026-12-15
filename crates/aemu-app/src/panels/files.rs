@@ -102,15 +102,32 @@ pub const QUICK_LINKS: [(&str, &str, bool); 4] = [
 ];
 
 /// The segments of `path` as (label, path up to it): `/` then each folder.
+/// The labels are plain text (device names may hold invisible or bidi
+/// characters); the paths stay exact.
 pub fn crumbs(path: &str) -> Vec<(String, String)> {
     let mut out = vec![("/".to_string(), "/".to_string())];
     let mut so_far = String::new();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         so_far.push('/');
         so_far.push_str(part);
-        out.push((part.to_string(), so_far.clone()));
+        out.push((aemu_core::sanitize_line(part, false), so_far.clone()));
     }
     out
+}
+
+/// The line shown while the folder `path` opens (plain text).
+fn opening_text(path: &str) -> String {
+    format!(
+        "Opening {}…",
+        truncate(&aemu_core::sanitize_line(path, false), 60)
+    )
+}
+
+/// Whether Copy path may put `name` of `folder` on the clipboard: only a
+/// path that is already plain text (what is copied is what is shown).
+fn copy_path_allowed(folder: &str, entry: &FileEntry) -> bool {
+    let path = join(folder, &entry.name);
+    is_usable(entry) && aemu_core::sanitize_line(&path, false) == path
 }
 
 /// How the folder asked for was reached, for the Back and Forward lists.
@@ -513,7 +530,7 @@ impl FilesView {
             });
         }
         if let Some(wait) = self.db_wait.as_mut() {
-            let copying = busy.is(&format!("open-db:{}", wait.remote));
+            let copying = busy.is(&aemu_core::keys::db_copy(&wait.remote));
             if wait.armed && !copying {
                 // It failed or was cancelled (the notice says which).
                 self.db_wait = None;
@@ -691,7 +708,7 @@ impl FilesView {
             {
                 target = Some(self.edit.clone());
             }
-            let pushing = busy.is("push");
+            let pushing = busy.is(aemu_core::PUSH_KEY);
             let push = ui.add_enabled(
                 self.listing.is_some() && !pushing,
                 Button::new("Push files…"),
@@ -757,7 +774,7 @@ impl FilesView {
             if self.loading {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    muted(ui, format!("Opening {}…", truncate(&self.path, 60)));
+                    muted(ui, opening_text(&self.path));
                 });
             } else {
                 muted(ui, "The folder couldn't be opened.");
@@ -851,7 +868,7 @@ impl FilesView {
         if loading {
             ui.horizontal(|ui| {
                 ui.spinner();
-                muted(ui, format!("Opening {}…", truncate(&self.path, 60)));
+                muted(ui, opening_text(&self.path));
             });
         }
         // One answer to "which columns fit" for the bar, the hint and the table.
@@ -945,7 +962,7 @@ impl FilesView {
         };
         let folder = self.shown.as_str();
         let plain = is_usable(&entry);
-        let pulling = busy.is(&format!("pull:{}", join(folder, &entry.name)));
+        let pulling = busy.is(&aemu_core::keys::pull(&join(folder, &entry.name)));
         let changing = busy.is(&file_op_key(folder, &entry.name));
         let state = item_state(&entry, folder, busy);
         let pullable = plain && entry.kind != FileKind::Other && !pulling;
@@ -999,8 +1016,8 @@ impl FilesView {
             }
             ui.menu_button("…", |ui| {
                 if ui
-                    .add_enabled(plain, Button::new("Copy path"))
-                    .on_disabled_hover_text(UNUSABLE_NAME)
+                    .add_enabled(copy_path_allowed(folder, &entry), Button::new("Copy path"))
+                    .on_disabled_hover_text(UNUSABLE_PATH)
                     .clicked()
                 {
                     action = Some(RowAction::CopyPath(entry.name.clone()));
@@ -1181,7 +1198,7 @@ impl NameEdit {
 
 /// The busy key of a change to the item `name` of `folder`.
 fn file_op_key(folder: &str, name: &str) -> String {
-    format!("file-op:{}", join(folder, name))
+    aemu_core::keys::file_op(&join(folder, name))
 }
 
 /// Whether Delete and Rename may run for this entry now: `Err` holds the
@@ -1258,6 +1275,11 @@ fn is_hidden(entry: &FileEntry) -> bool {
 /// Why Open and Pull are disabled for a name that isn't usable.
 const UNUSABLE_NAME: &str =
     "The device's name for this item can't be read reliably, so it can't be opened or copied";
+
+/// Why Copy path is off: the path holds characters that don't show, so the
+/// copy wouldn't be what the screen says.
+const UNUSABLE_PATH: &str =
+    "This path holds characters that don't show (invisible or right-to-left), so it isn't copied";
 
 /// Whether Open and Pull may build a device path from the entry's name: the
 /// name must be one plain path part and certain (see `FileEntry::exact`).
@@ -1394,7 +1416,7 @@ fn entry_cell(
                 }
                 return None;
             }
-            if busy.is(&format!("pull:{}", join(folder, &entry.name)))
+            if busy.is(&aemu_core::keys::pull(&join(folder, &entry.name)))
                 || busy.is(&file_op_key(folder, &entry.name))
             {
                 ui.add(egui::Spinner::new().size(ui.available_height().min(14.0)));
@@ -1461,6 +1483,23 @@ mod tests {
     fn both_kinds_of_device_start_in_the_shared_storage() {
         assert_eq!(start_path(DeviceKind::Research), "/sdcard");
         assert_eq!(start_path(DeviceKind::PlayStore), "/sdcard");
+    }
+
+    /// Device names reach the screen and the clipboard only as plain text:
+    /// a bidi or invisible character could make two paths look alike.
+    #[test]
+    fn device_names_in_the_path_are_shown_plain_and_never_copied() {
+        let odd = "/sdcard/a\u{202e}txt.exe/b\u{200b}c";
+        let c = crumbs(odd);
+        assert_eq!(c[2].1, "/sdcard/a\u{202e}txt.exe", "the path stays exact");
+        for (label, _) in &c {
+            assert_eq!(*label, aemu_core::sanitize_line(label, false), "{label:?}");
+        }
+        let opening = opening_text(odd);
+        assert!(!opening.contains(['\u{202e}', '\u{200b}']), "{opening:?}");
+        let plain = entry("c.txt", FileKind::File, Some(1), "");
+        assert!(copy_path_allowed("/sdcard", &plain));
+        assert!(!copy_path_allowed("/sdcard/a\u{202e}b", &plain));
     }
 
     #[test]

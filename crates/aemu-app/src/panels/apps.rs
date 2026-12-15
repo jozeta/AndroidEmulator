@@ -9,7 +9,7 @@ use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
     AppAction, AppDetail, Command, DeviceKind, PackageInfo, ToolCommand, UserError, backup_key,
-    valid_package_name,
+    keys, valid_package_name,
 };
 use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
 
@@ -311,7 +311,8 @@ impl AppsView {
             return;
         };
         let package = view.package.clone();
-        let actions = app_detail::ui(ui, view, device, &backup);
+        let changing = busy.is(&keys::app_setting(&package));
+        let actions = app_detail::ui(ui, view, device, &backup, changing);
         detail_commands(id, &package, &actions, out);
         if actions.back {
             self.close_detail();
@@ -401,7 +402,7 @@ fn count_text(n: usize, system: bool) -> String {
 }
 
 fn busy_free(busy: &Busy, package: &str) -> bool {
-    !busy.is(&format!("app:{package}"))
+    !busy.is(&keys::app(package))
 }
 
 fn app_row(
@@ -419,8 +420,7 @@ fn app_row(
         action,
     };
     let working = !busy_free(busy, package);
-    let exporting =
-        busy.is(&format!("export-apk:{package}")) || busy.is(&format!("export-data:{package}"));
+    let exporting = busy.is(&keys::export_apk(package)) || busy.is(&keys::export_data(package));
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.add_enabled_ui(!exporting, |ui| {
             ui.menu_button(MORE, |ui| {
