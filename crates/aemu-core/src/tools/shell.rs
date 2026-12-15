@@ -30,10 +30,11 @@ pub(crate) async fn open(
     core: &SharedCore,
     id: &str,
     epoch: u64,
+    request: u64,
     input: mpsc::UnboundedReceiver<ShellMsg>,
     size: (u16, u16),
 ) -> Result<(), UserError> {
-    let result = open_session(core, id, epoch, input, size).await;
+    let result = open_session(core, id, epoch, request, input, size).await;
     if result.is_err()
         && let Some(l) = core.live().get_mut(id).filter(|l| l.shell_epoch == epoch)
     {
@@ -46,6 +47,7 @@ async fn open_session(
     core: &SharedCore,
     id: &str,
     epoch: u64,
+    request: u64,
     input: mpsc::UnboundedReceiver<ShellMsg>,
     (rows, cols): (u16, u16),
 ) -> Result<(), UserError> {
@@ -99,7 +101,15 @@ async fn open_session(
             }
             drop(live);
             // Before the go-ahead: the session's first output follows this.
-            emit(core, id, ToolUpdate::ShellOpened { root, epoch });
+            emit(
+                core,
+                id,
+                ToolUpdate::ShellOpened {
+                    root,
+                    epoch,
+                    request,
+                },
+            );
             let _ = go_tx.send(());
             Ok(())
         }
@@ -171,7 +181,11 @@ async fn session_task(
                         // A shell that stops reading has its input dropped
                         // (said once); one that stays stuck ends the session.
                         match stream.write(&bytes).await {
-                            Ok(WriteStatus::Written) => stalled = false,
+                            Ok(WriteStatus::Written) => {
+                                if std::mem::take(&mut stalled) {
+                                    emit(&core, &id, ToolUpdate::ShellRecovered { epoch });
+                                }
+                            }
                             Ok(WriteStatus::Stalled) => {
                                 if !stalled {
                                     stalled = true;
@@ -206,6 +220,6 @@ async fn session_task(
         mine
     });
     if current {
-        emit(&core, &id, ToolUpdate::ShellEnded);
+        emit(&core, &id, ToolUpdate::ShellEnded { epoch });
     }
 }

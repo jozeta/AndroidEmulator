@@ -330,8 +330,12 @@ impl Tools {
                     self.shell.push_data(bytes);
                 }
             }
-            ToolUpdate::ShellOpened { root, epoch } => {
-                if self.shell.open && self.shell.is_new_session(epoch) {
+            ToolUpdate::ShellOpened {
+                root,
+                epoch,
+                request,
+            } => {
+                if self.shell.open && self.shell.is_request(request) {
                     self.shell.opened(root, epoch);
                 }
             }
@@ -339,14 +343,18 @@ impl Tools {
                 if self.shell.open && self.shell.is_session(epoch) {
                     self.set_notice(Message::error(UserError {
                         title: shell::SHELL_STALLED.into(),
-                        next_step: "Input typed from now on is dropped; the last chunk may still arrive. Restart the shell if it stays stuck."
-                            .into(),
-                        details: String::new(),
+                        next_step: String::new(),
+                        details: shell::SHELL_STALLED_DETAILS.into(),
                     }));
                 }
             }
-            ToolUpdate::ShellEnded => {
-                if self.shell.open {
+            ToolUpdate::ShellRecovered { epoch } => {
+                if self.shell.open && self.shell.is_session(epoch) {
+                    self.dismiss_stall_notice();
+                }
+            }
+            ToolUpdate::ShellEnded { epoch } => {
+                if self.shell.open && self.shell.is_session(epoch) {
                     self.shell.session_ended();
                 }
             }
@@ -511,6 +519,17 @@ impl Tools {
             .cloned()
     }
 
+    /// Takes the stalled-shell notice away (the shell restarted or recovered).
+    fn dismiss_stall_notice(&mut self) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|m| m.title == shell::SHELL_STALLED)
+        {
+            self.dismiss_notice();
+        }
+    }
+
     /// What a click on the notice's strip asks for.
     fn notice_action(&mut self, action: widgets::StripAction, id: &str, out: &mut Vec<Command>) {
         if action.reveal
@@ -616,6 +635,9 @@ impl Tools {
         }
         if shell {
             self.notice_action(band_action.get(), id, out);
+        }
+        if self.shell.take_started() {
+            self.dismiss_stall_notice();
         }
         ui.allocate_rect(body.min_rect(), egui::Sense::hover());
         for c in &out[first..] {
@@ -850,6 +872,7 @@ mod tests {
                     t.apply(ToolUpdate::ShellOpened {
                         root: true,
                         epoch: 1,
+                        request: t.shell.request(),
                     });
                     t.apply(ToolUpdate::ShellData {
                         epoch: 1,
@@ -922,9 +945,11 @@ mod tests {
         for pass in 0..4 {
             if pass == 1 {
                 tools.shell.start("d", &mut vec![]);
+                tools.shell.take_started();
                 tools.apply(ToolUpdate::ShellOpened {
                     root: true,
                     epoch: 1,
+                    request: tools.shell.request(),
                 });
                 tools.apply(ToolUpdate::ShellStalled { epoch: 1 });
             }
@@ -1402,10 +1427,11 @@ mod tests {
         t.apply(ToolUpdate::ShellOpened {
             root: true,
             epoch: 1,
+            request: t.shell.request(),
         });
         t.apply(data(1, "uid=0(root)"));
         assert!(t.shell.term.has_pending());
-        t.apply(ToolUpdate::ShellEnded);
+        t.apply(ToolUpdate::ShellEnded { epoch: 1 });
         assert!(t.shell.ended && !t.shell.open);
         t.apply(ToolUpdate::ShellFailed(error("late")));
         assert!(t.shell.failure.is_none(), "no session, nothing to fail");
@@ -1428,12 +1454,14 @@ mod tests {
         t.apply(ToolUpdate::ShellOpened {
             root: false,
             epoch: 1,
+            request: t.shell.request(),
         });
         assert!(!t.shell.confirmed, "no session, nothing to confirm");
         t.shell.start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened {
             root: false,
             epoch: 1,
+            request: t.shell.request(),
         });
         assert!(t.shell.confirmed && t.shell.plain_user);
     }
@@ -1453,6 +1481,7 @@ mod tests {
         t.apply(ToolUpdate::ShellOpened {
             root: true,
             epoch: 5,
+            request: t.shell.request(),
         });
         t.apply(data(5, "first"));
         assert!(screen(&mut t).contains("first"));
@@ -1462,6 +1491,7 @@ mod tests {
         t.apply(ToolUpdate::ShellOpened {
             root: true,
             epoch: 6,
+            request: t.shell.request(),
         });
         t.apply(data(5, "stale"));
         t.apply(data(6, "fresh"));
@@ -1484,6 +1514,7 @@ mod tests {
         t.apply(ToolUpdate::ShellOpened {
             root: true,
             epoch: 2,
+            request: t.shell.request(),
         });
         t.apply(ToolUpdate::ShellStalled { epoch: 1 });
         assert!(t.notice.is_none(), "an older session's");
@@ -1494,25 +1525,81 @@ mod tests {
     }
 
     #[test]
-    fn a_late_open_of_an_older_session_is_ignored() {
+    fn a_late_open_of_an_older_request_is_ignored() {
+        let mut t = Tools::default();
+        t.shell.start("d", &mut vec![]);
+        let first = t.shell.request();
+        t.shell.restart("d", &mut vec![]);
+        let second = t.shell.request();
+        assert_ne!(first, second);
+        // The first open's answer arrives after the restart: not ours.
+        t.apply(ToolUpdate::ShellOpened {
+            root: false,
+            epoch: 9,
+            request: first,
+        });
+        assert!(!t.shell.confirmed && !t.shell.is_session(9));
+        t.apply(ToolUpdate::ShellOpened {
+            root: false,
+            epoch: 3,
+            request: second,
+        });
+        assert!(
+            t.shell.confirmed && t.shell.is_session(3),
+            "by request, not by size"
+        );
+    }
+
+    #[test]
+    fn the_end_of_an_older_session_does_not_end_the_new_one() {
         let mut t = Tools::default();
         t.shell.start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened {
             root: true,
-            epoch: 6,
+            epoch: 5,
+            request: t.shell.request(),
         });
         t.shell.restart("d", &mut vec![]);
-        // The older session's open arrives after the restart.
         t.apply(ToolUpdate::ShellOpened {
-            root: false,
-            epoch: 5,
+            root: true,
+            epoch: 6,
+            request: t.shell.request(),
         });
-        assert!(!t.shell.confirmed, "session 5 is not the one asked for");
+        t.apply(ToolUpdate::ShellEnded { epoch: 5 });
+        assert!(t.shell.open && !t.shell.ended, "session 6 lives");
+        t.apply(ToolUpdate::ShellEnded { epoch: 6 });
+        assert!(t.shell.ended);
+    }
+
+    #[test]
+    fn the_stall_notice_is_short_goes_with_a_restart_and_with_recovery() {
+        let mut t = Tools::default();
+        t.shell.start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened {
-            root: false,
-            epoch: 7,
+            root: true,
+            epoch: 1,
+            request: t.shell.request(),
         });
-        assert!(t.shell.confirmed && t.shell.is_session(7));
+        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
+        let n = t.notice.as_ref().expect("a notice");
+        assert!(n.title.len() < 40 && n.next_step.is_empty(), "{n:?}");
+        assert!(n.details.contains("Restart the shell if it stays stuck"));
+        t.apply(ToolUpdate::ShellRecovered { epoch: 2 });
+        assert!(t.notice.is_some(), "another session's recovery");
+        t.apply(ToolUpdate::ShellRecovered { epoch: 1 });
+        assert!(t.notice.is_none(), "the shell reads again");
+        // A restart takes it away too, whichever button asked for it.
+        t.apply(ToolUpdate::ShellStalled { epoch: 1 });
+        assert!(t.notice.is_some());
+        t.open(PanelKind::Shell);
+        t.shell.restart("d", &mut vec![]);
+        let ctx = egui::Context::default();
+        let mut out = vec![];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            t.ui(ui, "d", DeviceKind::Research, 1.0, &mut out);
+        });
+        output.textures_delta.clear();
+        assert!(t.notice.is_none(), "a restart took the notice away");
     }
 
     #[test]

@@ -307,7 +307,15 @@ fn loading_a_snapshot_asks_for_root_again_and_ends_the_shell() {
     let id = a.id.clone();
     list_apps(&mut a.h, &id);
     assert_eq!(root_count(&a.h), 1);
-    tool(&a.h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &a.h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     let pid: i32 = wait_for_file(&shell_pid).trim().parse().unwrap();
     // The first sync after attaching, then the one after the load (portrait
     // both times): the load is done once the second one has run.
@@ -318,7 +326,7 @@ fn loading_a_snapshot_asks_for_root_again_and_ends_the_shell() {
         name: "before-root".into(),
     });
     // The snapshot's adbd isn't root: its shell is gone and says so.
-    a.h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellEnded));
+    a.h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellEnded { .. }));
     wait_until_dead(&[pid]);
     a.android(6);
     list_apps(&mut a.h, &id);
@@ -341,7 +349,15 @@ fn a_shell_or_logcat_that_got_root_before_a_snapshot_load_is_not_opened() {
     ]);
     let id = a.id.clone();
     a.android(3);
-    tool(&a.h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &a.h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     tool(&a.h, &id, ToolCommand::StartLogcat);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !log_text(&a.h).contains("wait-for-device") {
@@ -1239,7 +1255,15 @@ fn stopping_the_device_ends_its_streams() {
     ]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::StartLogcat);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     let pids: Vec<i32> = [&logcat_pid, &shell_pid]
         .iter()
         .map(|p| wait_for_file(p).trim().parse().unwrap())
@@ -1285,7 +1309,15 @@ fn quitting_the_app_ends_streams_of_devices_left_running() {
         shell_pid.display()
     ))]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     let pid: i32 = wait_for_file(&shell_pid).trim().parse().unwrap();
     h.quit(false);
     wait_until_dead(&[pid]);
@@ -1310,7 +1342,15 @@ fn shell_session_takes_bytes_and_streams_output() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then(ECHO_LOOP)]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     tool(&h, &id, ToolCommand::ShellInput(b"id\n".to_vec()));
     read_until(&mut h, &id, "out:id");
     tool(&h, &id, ToolCommand::CloseShell);
@@ -1330,6 +1370,7 @@ fn the_session_starts_at_the_asked_size_and_follows_resizes() {
         ToolCommand::OpenShell {
             rows: 30,
             cols: 100,
+            request: 1,
         },
     );
     read_until(&mut h, &id, "first=30 100");
@@ -1351,7 +1392,15 @@ fn too_much_input_at_once_is_refused() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then("sleep 600")]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     tool(&h, &id, ToolCommand::ShellInput(vec![b'x'; 64 * 1024 + 1]));
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::Failed(_)));
     tool(&h, &id, ToolCommand::CloseShell);
@@ -1384,7 +1433,15 @@ fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
         r#"stty raw -echo; head -c {TOTAL} /dev/zero | tr '\0' q; read -r l; echo "got:$l""#
     ))]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     // Nobody reads the events while the flood goes by.
     std::thread::sleep(std::time::Duration::from_secs(4));
     let first = drain_shell(&h, &id);
@@ -1470,7 +1527,15 @@ fn a_play_store_device_gets_a_shell_without_root() {
         ],
     );
     let id = h.running(DeviceKind::PlayStore);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     tool(&h, &id, ToolCommand::ShellInput(b"id\n".to_vec()));
     assert!(!shell_opened_as(&mut h, &id), "the shell user is not root");
     read_until(&mut h, &id, "out:id");
@@ -1485,7 +1550,15 @@ fn a_research_shell_says_whether_it_really_runs_as_root() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then("sleep 600")]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     assert!(shell_opened_as(&mut h, &id));
     tool(&h, &id, ToolCommand::CloseShell);
     h.quit(true);
@@ -1509,7 +1582,15 @@ fn a_research_shell_that_is_not_root_says_so() {
         ],
     );
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     assert!(!shell_opened_as(&mut h, &id));
     tool(&h, &id, ToolCommand::CloseShell);
     h.quit(true);
@@ -1524,7 +1605,15 @@ fn shell_input_is_capped_per_write_and_needs_an_open_shell() {
     tool(&h, &id, ToolCommand::ShellInput(b"id".to_vec()));
     let u = h.wait_tool(&id, any_update);
     assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     tool(&h, &id, ToolCommand::ShellInput(vec![b'a'; 64 * 1024 + 1]));
     let u = h.wait_tool(&id, |u| matches!(u, ToolUpdate::Failed(_)));
     assert!(failed_text(&u).contains("too much"), "{u:?}");
@@ -1601,7 +1690,15 @@ fn a_close_right_after_open_shell_leaves_no_process() {
         let pid_file = h.tmp.path().join("shell.pid");
         h.with_adb(&[shell_rule(&pid_file)]);
         let id = h.running(DeviceKind::Research);
-        tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+        tool(
+            &h,
+            &id,
+            ToolCommand::OpenShell {
+                rows: 24,
+                cols: 80,
+                request: 1,
+            },
+        );
         tool(&h, &id, stop);
         assert_no_stream_left(&pid_file);
         tool(&h, &id, ToolCommand::ShellInput(b"id\n".to_vec()));
@@ -1623,7 +1720,15 @@ fn stop_logcat_and_close_shell_end_their_processes() {
     ]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::StartLogcat);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     let logcat: i32 = wait_for_file(&logcat_pid).trim().parse().unwrap();
     let shell: i32 = wait_for_file(&shell_pid).trim().parse().unwrap();
     tool(&h, &id, ToolCommand::StopLogcat);
@@ -1639,7 +1744,15 @@ fn shell_input_typed_right_after_open_arrives_in_order() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then(ECHO_LOOP)]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     for l in ["a\n", "b\n", "c\n"] {
         tool(&h, &id, ToolCommand::ShellInput(l.as_bytes().to_vec()));
     }
@@ -1658,10 +1771,23 @@ fn shell_output_names_the_session_it_came_from() {
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then(ECHO_LOOP)]);
     let id = h.running(DeviceKind::Research);
     let mut epochs = vec![];
-    for _ in 0..2 {
-        tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    for request in [41, 42] {
+        tool(
+            &h,
+            &id,
+            ToolCommand::OpenShell {
+                rows: 24,
+                cols: 80,
+                request,
+            },
+        );
         let opened = match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellOpened { .. })) {
-            ToolUpdate::ShellOpened { epoch, .. } => epoch,
+            ToolUpdate::ShellOpened {
+                epoch, request: r, ..
+            } => {
+                assert_eq!(r, request, "the open's own number comes back");
+                epoch
+            }
             _ => unreachable!(),
         };
         tool(&h, &id, ToolCommand::ShellInput(b"x\n".to_vec()));
@@ -1686,7 +1812,15 @@ fn a_shell_that_stops_reading_input_is_reported_and_the_session_stays() {
         AdbRule::ok("*\"shell -t -t\"*", "").then("stty raw -echo; echo ready; exec sleep 600")
     ]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     read_until(&mut h, &id, "ready");
     // Nobody reads: the terminal's input buffer fills and a write stalls.
     for _ in 0..60 {
@@ -1697,7 +1831,7 @@ fn a_shell_that_stops_reading_input_is_reported_and_the_session_stays() {
         !h.seen.iter().any(|e| matches!(
             e,
             Event::Tool {
-                update: ToolUpdate::ShellEnded,
+                update: ToolUpdate::ShellEnded { .. },
                 ..
             }
         )),
@@ -1708,12 +1842,51 @@ fn a_shell_that_stops_reading_input_is_reported_and_the_session_stays() {
 }
 
 #[test]
+fn quitting_ends_a_shell_client_that_ignores_the_hangup_before_it_returns() {
+    let mut h = Harness::new();
+    let shell_pid = h.tmp.path().join("shell.pid");
+    h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then(&format!(
+        "trap '' HUP; echo $$ > '{}'; while :; do sleep 0.1; done",
+        shell_pid.display()
+    ))]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
+    let pid: i32 = wait_for_file(&shell_pid).trim().parse().unwrap();
+    h.quit(false);
+    // No waiting: quit gave the client its final signal before it returned.
+    assert!(!pid_alive(pid), "the adb client outlived the quit");
+}
+
+#[test]
 fn shell_end_is_reported_when_adb_exits() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "bye\n")]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
-    h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellEnded));
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
+    let opened = match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellOpened { .. })) {
+        ToolUpdate::ShellOpened { epoch, .. } => epoch,
+        _ => unreachable!(),
+    };
+    match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellEnded { .. })) {
+        ToolUpdate::ShellEnded { epoch } => assert_eq!(epoch, opened, "the end names its session"),
+        _ => unreachable!(),
+    }
     tool(&h, &id, ToolCommand::ShellInput(b"id\n".to_vec()));
     let u = h.wait_tool(&id, any_update);
     assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
@@ -1968,7 +2141,15 @@ fn root_in_the_adb_tab_ends_the_shell_because_adbd_restarted() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then("sleep 600")]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    tool(
+        &h,
+        &id,
+        ToolCommand::OpenShell {
+            rows: 24,
+            cols: 80,
+            request: 1,
+        },
+    );
     shell_opened_as(&mut h, &id);
     let (_, end) = adb_line(&mut h, &id, "root");
     assert!(
@@ -1985,7 +2166,7 @@ fn root_in_the_adb_tab_ends_the_shell_because_adbd_restarted() {
     assert!(h.seen.iter().any(|e| matches!(
         e,
         Event::Tool {
-            update: ToolUpdate::ShellEnded,
+            update: ToolUpdate::ShellEnded { .. },
             ..
         }
     )));

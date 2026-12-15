@@ -34,6 +34,9 @@ pub const NOT_ROOT_HEADER: &str =
 /// The height kept under the buttons for a notice.
 pub const NOTICE_BAND: f32 = 40.0;
 
+/// What the stall notice says in full (its hover text).
+pub const SHELL_STALLED_DETAILS: &str = "Input typed from now on is dropped; the last chunk you typed may still arrive. Restart the shell if it stays stuck.";
+
 /// The notice title when the shell stops taking input.
 pub const SHELL_STALLED: &str = "The shell isn't reading input.";
 
@@ -69,8 +72,11 @@ pub struct ShellView {
     refocus: bool,
     /// The session the core opened for this tab (until it says, none).
     epoch: Option<u64>,
-    /// The newest session number seen.
-    newest: u64,
+    /// The number of the latest open this tab asked for; the core echoes it
+    /// in `ShellOpened`, and only that answer is taken.
+    request: u64,
+    /// A session was started since the last [`take_started`](Self::take_started).
+    started: bool,
     /// A size the shell hasn't been told yet, and since when (window time).
     resize_wanted: Option<(u16, u16, f64)>,
     /// Wheel movement not yet worth a row.
@@ -91,13 +97,23 @@ impl ShellView {
         self.plain_user = !root;
         self.confirmed = true;
         self.epoch = Some(epoch);
-        self.newest = self.newest.max(epoch);
     }
 
-    /// Whether `epoch` is a session newer than any this tab has seen (the
-    /// core numbers them upwards; an older one's late news is not ours).
-    pub fn is_new_session(&self, epoch: u64) -> bool {
-        epoch > self.newest
+    /// The number of the latest open asked for.
+    #[cfg(test)]
+    pub fn request(&self) -> u64 {
+        self.request
+    }
+
+    /// Whether `request` is the answer to the latest open asked for (an
+    /// older open's late answer is not).
+    pub fn is_request(&self, request: u64) -> bool {
+        self.request == request
+    }
+
+    /// Whether a session was started (or restarted) since the last call.
+    pub fn take_started(&mut self) -> bool {
+        std::mem::take(&mut self.started)
     }
 
     /// Whether output of session `epoch` is this tab's (the one the core
@@ -156,8 +172,17 @@ impl ShellView {
         self.failure = None;
         self.confirmed = false;
         self.epoch = None;
+        self.request += 1;
+        self.started = true;
         self.resize_wanted = None;
-        out.push(tool(id, ToolCommand::OpenShell { rows, cols }));
+        out.push(tool(
+            id,
+            ToolCommand::OpenShell {
+                rows,
+                cols,
+                request: self.request,
+            },
+        ));
     }
 
     /// Opens a session if the tab is showing and none runs.
@@ -866,7 +891,8 @@ mod tests {
             [Command::Tool {
                 cmd: ToolCommand::OpenShell {
                     rows: 33,
-                    cols: 101
+                    cols: 101,
+                    ..
                 },
                 ..
             }]
@@ -953,7 +979,7 @@ mod tests {
         let mut out = vec![];
         run_ui(&mut v, &ctx, vec![], 1.0, &mut out);
         let Some(Command::Tool {
-            cmd: ToolCommand::OpenShell { rows, cols },
+            cmd: ToolCommand::OpenShell { rows, cols, .. },
             ..
         }) = out.first()
         else {

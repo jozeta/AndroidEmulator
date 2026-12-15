@@ -117,10 +117,12 @@ pub enum ToolCommand {
     KillProcess(u32),
     StartLogcat,
     StopLogcat,
-    /// Opens the terminal session at this size (rows, columns).
+    /// Opens the terminal session at this size (rows, columns). `request`
+    /// is the caller's own number for this open; `ShellOpened` echoes it.
     OpenShell {
         rows: u16,
         cols: u16,
+        request: u64,
     },
     /// Bytes typed into the terminal (at most 64 KiB per command).
     ShellInput(Vec<u8>),
@@ -220,13 +222,22 @@ pub enum ToolUpdate {
     ShellOpened {
         root: bool,
         epoch: u64,
+        /// The `request` of the `OpenShell` this answers.
+        request: u64,
     },
     /// The shell of session `epoch` stopped taking input: what is typed
     /// since is dropped, and the session ends if it doesn't recover.
     ShellStalled {
         epoch: u64,
     },
-    ShellEnded,
+    /// The shell of session `epoch` takes input again after a stall.
+    ShellRecovered {
+        epoch: u64,
+    },
+    /// The shell session `epoch` ended.
+    ShellEnded {
+        epoch: u64,
+    },
     /// Output lines of the adb tab's command (stdout and stderr).
     AdbOutput(Vec<String>),
     /// The adb tab's command ended; `saved` are the new folders in the
@@ -462,8 +473,8 @@ pub(crate) fn adbd_restarted(core: &SharedCore, id: &str) {
     if logcat {
         emit(core, id, ToolUpdate::LogcatEnded);
     }
-    if shell {
-        emit(core, id, ToolUpdate::ShellEnded);
+    if let Some(epoch) = shell {
+        emit(core, id, ToolUpdate::ShellEnded { epoch });
     }
 }
 
@@ -748,8 +759,12 @@ async fn run(
             .await
             .map(|()| vec![]),
         ToolCommand::ClearLogcat => one(logcat::clear(core, id).await),
-        ToolCommand::OpenShell { rows, cols } => match ticket.shell_input {
-            Some(rx) => shell::open(core, id, ticket.epoch, rx, (rows, cols))
+        ToolCommand::OpenShell {
+            rows,
+            cols,
+            request,
+        } => match ticket.shell_input {
+            Some(rx) => shell::open(core, id, ticket.epoch, request, rx, (rows, cols))
                 .await
                 .map(|()| vec![]),
             None => Err(not_running(id)),

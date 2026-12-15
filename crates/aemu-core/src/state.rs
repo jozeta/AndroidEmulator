@@ -220,14 +220,15 @@ impl Live {
     /// and a running logcat and shell are ended. Returns whether each was
     /// running, so their ends can be reported. A start still on its way is
     /// refused when it registers (its target is of the old generation).
-    pub(crate) fn adbd_restarted(&mut self) -> (bool, bool) {
+    pub(crate) fn adbd_restarted(&mut self) -> (bool, Option<u64>) {
         self.rooted = false;
         self.generation = next_epoch();
-        let (logcat, shell) = (self.logcat.is_some(), self.shell.is_some());
+        let logcat = self.logcat.is_some();
+        let shell = self.shell.is_some().then_some(self.shell_epoch);
         if logcat {
             self.stop_logcat();
         }
-        if shell {
+        if shell.is_some() {
             self.stop_shell();
         }
         (logcat, shell)
