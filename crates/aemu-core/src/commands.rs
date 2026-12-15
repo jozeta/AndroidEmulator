@@ -174,6 +174,8 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
                     .load_snapshot(&name)
                     .await
                     .map_err(|e| snapshot_error("load", e))?;
+                // The snapshot brings its own adbd (often not root yet).
+                crate::tools::adbd_restarted(&c, &id);
                 // The snapshot brings its own sensor and Android settings.
                 supervisor::send_input_quiet(&c, &id, Input::SyncRotation);
                 Ok(())

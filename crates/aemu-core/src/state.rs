@@ -10,6 +10,7 @@ use aemu_platform::{AppPaths, Host};
 use aemu_sdk::{ComponentManager, UserError};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
@@ -60,6 +61,15 @@ impl Emitter {
     }
 }
 
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// A number never handed out before in this process. Logcat and shell epochs
+/// and adbd generations all come from here, so a late answer from an earlier
+/// run of a device (or an earlier adbd) can never match a later one.
+pub(crate) fn next_epoch() -> u64 {
+    NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A screen recording in progress: the console writes to `file` inside the
 /// private staging folder `dir` (removed when this is dropped); the file is
 /// moved into the Pictures folder when the recording stops.
@@ -89,7 +99,12 @@ pub(crate) struct Live {
     /// Asks the poll to look again soon (after a Power key).
     pub screen_nudge: Arc<tokio::sync::Notify>,
     /// adbd was restarted as root (Research devices, on first tool use).
+    /// Only counts for [`Self::generation`].
     pub rooted: bool,
+    /// The adbd this entry talks to: new for every run of the device and
+    /// after a snapshot load (adbd comes back as it was saved). Root
+    /// obtained for another generation is never recorded.
+    pub generation: u64,
     /// The live logcat stream task (at most one per device).
     pub logcat: Option<AbortHandle>,
     /// The open root shell session (at most one per device).
@@ -98,9 +113,10 @@ pub(crate) struct Live {
     /// arrive in order), so lines typed right after it queue in order; gone
     /// when the shell is closed, fails to open or ends.
     pub shell_input: Option<UnboundedSender<String>>,
-    /// Bumped by every start, stop and close of logcat / the shell, in command
-    /// order. A start that finds a newer number when it registers was
-    /// overtaken by a stop: it ends its stream instead of keeping it.
+    /// Renewed (from [`next_epoch`]) by every start, stop and close of
+    /// logcat / the shell, in command order. A start that finds another
+    /// number when it registers was overtaken by a stop: it ends its stream
+    /// instead of keeping it.
     pub logcat_epoch: u64,
     pub shell_epoch: u64,
 }
@@ -127,17 +143,18 @@ impl Live {
             screen_on: None,
             screen_nudge: Arc::default(),
             rooted: false,
+            generation: next_epoch(),
             logcat: None,
             shell: None,
             shell_input: None,
-            logcat_epoch: 0,
-            shell_epoch: 0,
+            logcat_epoch: next_epoch(),
+            shell_epoch: next_epoch(),
         }
     }
 
     /// Ends logcat (and its adb process), also one that is still starting.
     pub(crate) fn stop_logcat(&mut self) {
-        self.logcat_epoch += 1;
+        self.logcat_epoch = next_epoch();
         if let Some(t) = self.logcat.take() {
             t.abort();
         }
@@ -145,7 +162,7 @@ impl Live {
 
     /// Ends the shell (and its adb process), also one that is still opening.
     pub(crate) fn stop_shell(&mut self) {
-        self.shell_epoch += 1;
+        self.shell_epoch = next_epoch();
         self.shell_input = None;
         if let Some(s) = self.shell.take() {
             s.task.abort();
@@ -156,6 +173,24 @@ impl Live {
     pub(crate) fn stop_tools(&mut self) {
         self.stop_logcat();
         self.stop_shell();
+    }
+
+    /// A snapshot was loaded: adbd runs as it was saved (often not as root)
+    /// and the streams of the old adbd are gone, so root is asked for again
+    /// and a running logcat and shell are ended. Returns whether each was
+    /// running, so their ends can be reported. A start still on its way is
+    /// left alone: it reaches the new adbd.
+    pub(crate) fn adbd_restarted(&mut self) -> (bool, bool) {
+        self.rooted = false;
+        self.generation = next_epoch();
+        let (logcat, shell) = (self.logcat.is_some(), self.shell.is_some());
+        if logcat {
+            self.stop_logcat();
+        }
+        if shell {
+            self.stop_shell();
+        }
+        (logcat, shell)
     }
 
     /// Drops everything that talks to the emulator.
@@ -499,5 +534,17 @@ mod tests {
         drop(rx);
         e.emit(Event::FrameReady("d".into()));
         assert_eq!(woken.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn epochs_are_never_reused_by_a_later_run() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut first = Live::new(RunState::Running, "Phone".into(), tx.clone());
+        first.stop_tools();
+        first.stop_tools();
+        // The device stopped; the next run gets a new entry.
+        let next = Live::new(RunState::Starting, "Phone".into(), tx);
+        assert!(next.logcat_epoch > first.logcat_epoch);
+        assert!(next.shell_epoch > first.shell_epoch);
     }
 }

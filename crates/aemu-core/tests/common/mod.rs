@@ -5,7 +5,8 @@
 #![allow(dead_code)]
 
 use aemu_core::*;
-use aemu_testkit::scripts::{AdbRule, discovery_emulator, fake_adb, scripted_adb};
+use aemu_testkit::fake_grpc::{self, Fake};
+use aemu_testkit::scripts::{AdbRule, argv, discovery_emulator, fake_adb, scripted_adb};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -299,5 +300,124 @@ pub fn state_in(e: &Event, id: &str) -> Option<RunState> {
     match e {
         Event::Devices(list) => list.iter().find(|d| d.id == id).map(|d| d.state.clone()),
         _ => None,
+    }
+}
+
+/// gRPC token of the fake emulator behind [`Attached`].
+pub const TOKEN: &str = "tok-rotate";
+
+/// An attached running device (a sleeping process with a discovery file
+/// naming the fake emulator), with adb answering by `rules`.
+pub struct Attached {
+    pub h: Harness,
+    pub id: String,
+    pub fake: Fake,
+    child: std::process::Child,
+    _rt: tokio::runtime::Runtime,
+}
+
+impl Attached {
+    pub fn new(rules: &[AdbRule]) -> Attached {
+        Attached::with_sensor(rules, 0.0)
+    }
+
+    /// Attaches with the emulator's rotation sensor at `z` degrees.
+    pub fn with_sensor(rules: &[AdbRule], z: f32) -> Attached {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (port, fake, _task) = rt.block_on(fake_grpc::start(TOKEN));
+        *fake.rotation_z.lock().unwrap() = z;
+        let mut h = Harness::new();
+        // Booted unless a rule says otherwise.
+        let mut rules = rules.to_vec();
+        rules.push(AdbRule::ok("*\"'getprop' 'sys.boot_completed'\"*", "1\n"));
+        h.with_adb(&rules);
+        let id = h.create("Phone");
+        let child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        h.plant_discovery(
+            child.id(),
+            &id,
+            &format!("port.serial=5554\ngrpc.port={port}\ngrpc.token={TOKEN}\n"),
+        );
+        let mut opts = h.options(RUN_FOREVER);
+        opts.skip_grpc = false;
+        h.start(opts);
+        h.wait_state(&id, |s| *s == RunState::Running);
+        Attached {
+            h,
+            id,
+            fake,
+            child,
+            _rt: rt,
+        }
+    }
+
+    pub fn rotate(&self) {
+        self.h.send(Command::Rotate(self.id.clone()));
+    }
+
+    /// The sensor rotations sent so far, once there are `n`.
+    pub fn sensor(&self, n: usize) -> Vec<String> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let calls: Vec<String> = self
+                .fake
+                .calls()
+                .into_iter()
+                .filter(|c| c.starts_with("set_physical_model"))
+                .collect();
+            if calls.len() >= n || Instant::now() > deadline {
+                return calls;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The device-shell commands about rotation adb ran, once `n` of them
+    /// set something.
+    pub fn android(&self, n: usize) -> Vec<String> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            // Every adb call starts with `-P <port>`.
+            let mut cmds: Vec<Vec<String>> = vec![];
+            for line in argv(&self.h.adb_log) {
+                if line == "-P" {
+                    cmds.push(vec![]);
+                }
+                if let Some(c) = cmds.last_mut() {
+                    c.push(line);
+                }
+            }
+            let rotation: Vec<String> = cmds
+                .iter()
+                .filter_map(|c| {
+                    let at = c.iter().position(|a| a == "shell")?;
+                    Some(c[at + 1..].join(" "))
+                })
+                .filter(|c| c.contains("rotation"))
+                .collect();
+            let sets = rotation.iter().filter(|c| !c.contains("'get'")).count();
+            if sets >= n || Instant::now() > deadline {
+                return rotation;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn end(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.h.quit(false);
+    }
+}
+
+impl Drop for Attached {
+    /// Also after a failed assertion: the sleeping "emulator" must not
+    /// outlive the test (it would hold the test's output pipe open).
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }

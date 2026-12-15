@@ -785,6 +785,15 @@ async fn input_task(
     // Held while Android's rotation settings are written, so a sync and a
     // Rotate never interleave theirs.
     let android = Arc::new(tokio::sync::Mutex::new(()));
+    // Android's part of each Rotate, done in order beside this queue.
+    let (turns, turns_rx) = unbounded_channel();
+    tokio::spawn(android_turns(
+        core.clone(),
+        id.clone(),
+        serial.clone(),
+        android.clone(),
+        turns_rx,
+    ));
     // A finger is down (the last touch sent was a press or a move).
     let mut finger_down = false;
     // An input read ahead while coalescing moves; sent next.
@@ -838,19 +847,13 @@ async fn input_task(
             Input::Wheel { dx, dy } => client.send_wheel(dx, dy).await,
             Input::Text(t) => client.send_text(&t).await,
             Input::Rotate => {
+                // The sensor turns here, in order with the other input;
+                // Android follows beside the queue (adb can take seconds).
                 let next = orientation.toggled();
                 let r = client.rotate(next).await;
                 if r.is_ok() {
                     orientation = next;
-                    let _held = android.lock().await;
-                    if let Err(e) = turn_android(&core, serial.as_deref(), next).await {
-                        tracing::warn!("Android rotation of {id} not set: {e}");
-                        core.error(uerr(
-                            format!("Android on {} didn't turn", core.name_of(&id)),
-                            "The emulator turned, but apps may still show the old orientation. Press Rotate twice to try again.",
-                            e,
-                        ));
-                    }
+                    let _ = turns.send(next);
                 }
                 r
             }
@@ -897,6 +900,29 @@ async fn input_task(
                 "Try again in a moment.",
                 e.to_string(),
             )),
+        }
+    }
+}
+
+/// Gives Android the orientation of each Rotate, one after the other in the
+/// order they came, under `android` (so a sync never interleaves its
+/// settings). Ends with the device's input task.
+async fn android_turns(
+    core: SharedCore,
+    id: String,
+    serial: Option<String>,
+    android: Arc<tokio::sync::Mutex<()>>,
+    mut turns: UnboundedReceiver<Orientation>,
+) {
+    while let Some(to) = turns.recv().await {
+        let _held = android.lock().await;
+        if let Err(e) = turn_android(&core, serial.as_deref(), to).await {
+            tracing::warn!("Android rotation of {id} not set: {e}");
+            core.error(uerr(
+                format!("Android on {} didn't turn", core.name_of(&id)),
+                "The emulator turned, but apps may still show the old orientation. Press Rotate twice to try again.",
+                e,
+            ));
         }
     }
 }

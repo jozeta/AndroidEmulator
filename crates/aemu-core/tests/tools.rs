@@ -9,8 +9,8 @@ use aemu_testkit::fixtures::{
     INSTALL_NO_ABIS, INSTALL_SUCCESS, LOGCAT_THREADTIME, LS_LA_SDCARD, PM_LIST_PACKAGES_F,
     PM_PATH_SPLIT, PS_A,
 };
-use aemu_testkit::scripts::{AdbRule, argv};
-use common::Harness;
+use aemu_testkit::scripts::{AdbRule, argv, scripted_adb};
+use common::{Attached, Harness};
 use std::path::{Path, PathBuf};
 
 fn write_apk(dir: &Path, name: &str) -> PathBuf {
@@ -273,6 +273,93 @@ fn root_is_requested_once_before_the_first_tool_command() {
         .position(|a| a == "'pm'" || a.starts_with("'pm'"));
     assert!(first_pm.is_some_and(|p| roots[0] < p), "{lines:?}");
     assert_eq!(lines.iter().filter(|a| *a == "wait-for-device").count(), 1);
+    h.quit(true);
+}
+
+fn root_count(h: &Harness) -> usize {
+    argv(&h.adb_log).iter().filter(|a| *a == "root").count()
+}
+
+fn list_apps(h: &mut Harness, id: &str) {
+    tool(
+        h,
+        id,
+        ToolCommand::ListApps {
+            include_system: false,
+        },
+    );
+    let u = h.wait_tool(id, any_update);
+    assert!(matches!(u, ToolUpdate::Apps(_)), "{u:?}");
+}
+
+#[test]
+fn loading_a_snapshot_asks_for_root_again_and_ends_the_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell_pid = dir.path().join("shell.pid");
+    let mut a = Attached::new(&[
+        AdbRule::ok("*\"'pm' 'list'\"*", PM_LIST_PACKAGES_F),
+        shell_rule(&shell_pid),
+    ]);
+    let id = a.id.clone();
+    list_apps(&mut a.h, &id);
+    assert_eq!(root_count(&a.h), 1);
+    tool(&a.h, &id, ToolCommand::OpenShell);
+    let pid: i32 = wait_for_file(&shell_pid).trim().parse().unwrap();
+    // The first sync after attaching, then the one after the load (portrait
+    // both times): the load is done once the second one has run.
+    a.android(3);
+    a.fake.snapshots.lock().unwrap().push("before-root".into());
+    a.h.send(Command::LoadSnapshot {
+        id: id.clone(),
+        name: "before-root".into(),
+    });
+    // The snapshot's adbd isn't root: its shell is gone and says so.
+    a.h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellEnded));
+    wait_until_dead(&[pid]);
+    a.android(6);
+    list_apps(&mut a.h, &id);
+    assert_eq!(root_count(&a.h), 2, "{:?}", argv(&a.h.adb_log));
+    a.end();
+}
+
+#[test]
+fn root_from_an_earlier_run_does_not_count_for_the_next() {
+    let mut h = Harness::new();
+    // `adb root` takes 2 s: the device stops and starts again meanwhile.
+    scripted_adb(
+        &h.bin(),
+        &[
+            AdbRule::ok("*\" root\"*", "restarting adbd as root\n").then("sleep 2"),
+            AdbRule::ok("*\"'id' '-u'\"*", "0\n"),
+            AdbRule::ok("*\"'pm' 'list'\"*", PM_LIST_PACKAGES_F),
+        ],
+    );
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ListApps {
+            include_system: false,
+        },
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while root_count(&h) == 0 {
+        assert!(std::time::Instant::now() < deadline, "adb root never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    h.send(Command::StopDevice(id.clone()));
+    h.wait_state(&id, |s| *s == RunState::Stopped);
+    h.send(Command::StartDevice {
+        id: id.clone(),
+        cold_boot: false,
+        snapshot: None,
+    });
+    h.wait_state(&id, |s| *s == RunState::Running);
+    // The first list answers (whatever it says); the new run then needs root
+    // of its own.
+    h.wait_tool(&id, any_update);
+    list_apps(&mut h, &id);
+    assert_eq!(root_count(&h), 2, "{:?}", argv(&h.adb_log));
     h.quit(true);
 }
 

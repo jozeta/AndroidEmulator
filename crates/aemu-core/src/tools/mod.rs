@@ -12,7 +12,7 @@ mod logcat;
 mod processes;
 mod shell;
 
-use crate::state::{SharedCore, not_running, uerr};
+use crate::state::{SharedCore, next_epoch, not_running, uerr};
 use crate::{Event, devices};
 use aemu_adb::{Adb, serial_for_console_port};
 use aemu_avd::DeviceKind;
@@ -174,11 +174,11 @@ impl Target {
 
 /// The device must be running; a Research device gets adb root once.
 pub(crate) async fn target(core: &SharedCore, id: &str) -> Result<Target, UserError> {
-    let port = core
+    let (port, generation) = core
         .live()
         .get(id)
         .filter(|l| l.state == RunState::Running)
-        .and_then(|l| l.console_port)
+        .and_then(|l| Some((l.console_port?, l.generation)))
         .ok_or_else(|| not_running(id))?;
     let kind = devices::find_avd(core, id)?.meta.kind;
     let adb = core.ensure_adb_quiet().await.ok_or_else(|| {
@@ -191,7 +191,7 @@ pub(crate) async fn target(core: &SharedCore, id: &str) -> Result<Target, UserEr
     let serial = serial_for_console_port(port);
     let root = match kind {
         DeviceKind::PlayStore => false,
-        DeviceKind::Research => ensure_rooted(core, &adb, id, &serial).await?,
+        DeviceKind::Research => ensure_rooted(core, &adb, id, &serial, generation).await?,
     };
     Ok(Target {
         adb,
@@ -201,15 +201,23 @@ pub(crate) async fn target(core: &SharedCore, id: &str) -> Result<Target, UserEr
     })
 }
 
-/// Restarts adbd as root once per run of the device. Concurrent tool
-/// commands wait on the lock, so `adb root` is never issued twice at once.
+/// Restarts adbd as root once per adbd `generation` (a run of the device, or
+/// the time since a snapshot load). Concurrent tool commands wait on the
+/// lock, so `adb root` is never issued twice at once. Root is only recorded
+/// if the generation is still current: an answer that arrives after the
+/// device restarted doesn't count for the new run.
 async fn ensure_rooted(
     core: &SharedCore,
     adb: &Adb,
     id: &str,
     serial: &str,
+    generation: u64,
 ) -> Result<bool, UserError> {
-    let is_rooted = || core.live().get(id).is_some_and(|l| l.rooted);
+    let is_rooted = || {
+        core.live()
+            .get(id)
+            .is_some_and(|l| l.rooted && l.generation == generation)
+    };
     if is_rooted() {
         return Ok(true);
     }
@@ -226,13 +234,36 @@ async fn ensure_rooted(
     };
     match adb.ensure_root(serial).await {
         Ok(true) => {
-            if let Some(l) = core.live().get_mut(id) {
+            if let Some(l) = core
+                .live()
+                .get_mut(id)
+                .filter(|l| l.generation == generation)
+            {
                 l.rooted = true;
             }
             Ok(true)
         }
         Ok(false) => Err(failed("adbd cannot run as root on this build".into())),
         Err(e) => Err(failed(e.to_string())),
+    }
+}
+
+/// A snapshot of device `id` was loaded: root is asked for again before the
+/// next tool command, and a running logcat or shell (whose adb streams the
+/// old adbd ended) is reported as ended.
+pub(crate) fn adbd_restarted(core: &SharedCore, id: &str) {
+    let ended = core
+        .live()
+        .get_mut(id)
+        .map(crate::state::Live::adbd_restarted);
+    let Some((logcat, shell)) = ended else {
+        return;
+    };
+    if logcat {
+        emit(core, id, ToolUpdate::LogcatEnded);
+    }
+    if shell {
+        emit(core, id, ToolUpdate::ShellEnded);
     }
 }
 
@@ -262,13 +293,13 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     match &cmd {
         ToolCommand::StartLogcat => {
             if let Some(l) = core.live().get_mut(&id) {
-                l.logcat_epoch += 1;
+                l.logcat_epoch = next_epoch();
                 ticket.epoch = l.logcat_epoch;
             }
         }
         ToolCommand::OpenShell => {
             if let Some(l) = core.live().get_mut(&id) {
-                l.shell_epoch += 1;
+                l.shell_epoch = next_epoch();
                 ticket.epoch = l.shell_epoch;
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 l.shell_input = Some(tx);
