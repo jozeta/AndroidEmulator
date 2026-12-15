@@ -632,6 +632,27 @@ mod tests {
     }
 
     #[test]
+    fn adb_tab_still_refuses_backup_and_restore() {
+        // The app's own backup (the Apps tab) is no way around this: the
+        // adb tab never runs the host-side backup or restore client, in any
+        // spelling the line splitter accepts.
+        for cmd in [
+            "backup",
+            "backup -noapk com.example.notes",
+            "backup -f /tmp/x.ab -all",
+            "restore",
+            "restore /tmp/x.ab",
+            "'backup' com.example.notes",
+        ] {
+            let why = refused(cmd);
+            assert!(why.contains("isn't allowed"), "{cmd}: {why}");
+        }
+        // A device option in front is refused as well (for its own reason).
+        refused("-d backup com.x");
+        refused("-e restore x.ab");
+    }
+
+    #[test]
     fn an_interactive_shell_is_pointed_to_the_shell_tab() {
         for cmd in [
             "shell",

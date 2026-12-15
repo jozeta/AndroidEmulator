@@ -298,6 +298,8 @@ impl Live {
         self.stop_tools();
         let copies = std::mem::take(&mut self.db_copies);
         for (_, t) in self.transfers.drain() {
+            // Blocking work (an extraction) sees the flag and stops too.
+            t.cancel.cancel();
             if let Some(task) = t.task {
                 task.abort();
             }

@@ -13,6 +13,8 @@ mod adbcmd;
 mod adbline;
 pub(crate) use adbline::split_line;
 mod apps;
+mod backup;
+pub use backup::{BACKUP_CAP, BACKUP_KEY_PREFIX, NOT_INCLUDED, backup_key};
 mod dbcopy;
 pub use dbcopy::DB_COPY_CAP;
 pub(crate) use dbcopy::{DbCopy, STALE_DB_AGE, copies_dir, sweep_stale_copies};
@@ -28,7 +30,7 @@ pub use search::{LIKELY_RULE, MAX_FINDINGS, SecretFinding, parse_grep_hits};
 mod shell;
 pub(crate) use shell::ShellMsg;
 pub use shell::{MAX_SHELLS, ShellId};
-mod untar;
+pub(crate) mod untar;
 
 use crate::state::{SharedCore, next_epoch, not_running, uerr};
 use crate::{Event, devices};
@@ -191,6 +193,13 @@ pub enum ToolCommand {
     },
     ExportApk(String),
     ExportAppData(String),
+    /// Backs up an app's data with the device's own backup (`bu backup
+    /// -noapk <package>`, confirmed by the user on the device screen) and
+    /// unpacks it with our own reader into a new private folder of the
+    /// exports folder. Answers `BackupWaiting` once the device asks, then
+    /// `Saved`. One backup runs at a time; `CancelAction(backup_key(..))`
+    /// stops it (not `CancelTransfer`). Nothing is ever restored.
+    BackupApp(String),
     /// The info card of an app (`dumpsys package`).
     AppDetail(String),
     /// Grants or revokes a runtime permission, then reads the card again.
@@ -325,6 +334,7 @@ impl ToolCommand {
             ToolCommand::App { package, .. } => format!("app:{package}"),
             ToolCommand::ExportApk(p) => format!("export-apk:{p}"),
             ToolCommand::ExportAppData(p) => format!("export-data:{p}"),
+            ToolCommand::BackupApp(p) => backup_key(p),
             ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => format!("pull:{path}"),
             ToolCommand::Push { .. } => "push".to_string(),
             ToolCommand::RecentFiles { .. } => "find-recent".to_string(),
@@ -350,12 +360,16 @@ impl ToolCommand {
     /// Whether a cancelled transfer is left to stop by itself (it cleans up
     /// what it left behind) instead of being aborted.
     fn stops_itself(&self) -> bool {
-        matches!(self, ToolCommand::PullFolder(_) | ToolCommand::Push { .. })
+        matches!(
+            self,
+            ToolCommand::PullFolder(_) | ToolCommand::Push { .. } | ToolCommand::BackupApp(_)
+        )
     }
 
     /// Whether this command is registered in `Live::transfers` (a file
-    /// transfer, or the secret search) so that it can be cancelled:
-    /// `CancelTransfer` stops the transfers and `CancelAction` the search.
+    /// transfer, the secret search or a backup) so that it can be cancelled:
+    /// `CancelTransfer` stops the file transfers, `CancelAction` the search
+    /// and the backup.
     fn is_transfer(&self) -> bool {
         matches!(
             self,
@@ -366,6 +380,7 @@ impl ToolCommand {
                 | ToolCommand::ExportAppData(_)
                 | ToolCommand::SearchSecrets { .. }
                 | ToolCommand::PullDatabase(_)
+                | ToolCommand::BackupApp(_)
         )
     }
 }
@@ -389,6 +404,11 @@ pub enum ToolUpdate {
     },
     Apps(Vec<PackageInfo>),
     AppDetail(Box<AppDetail>),
+    /// The backup of `package` started: the device shows its confirmation,
+    /// which the user answers on the device screen.
+    BackupWaiting {
+        package: String,
+    },
     Files {
         path: String,
         listing: DirListing,
@@ -822,11 +842,14 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     _ => {
                         l.stop_tools();
                         copies = std::mem::take(&mut l.db_copies);
-                        // A copy still on its way has nobody to open it.
+                        // A copy still on its way has nobody to open it,
+                        // and a backup nobody to confirm or stop it.
                         let epochs: Vec<u64> = l
                             .transfers
                             .iter()
-                            .filter(|(_, t)| t.key.starts_with(DB_COPY_KEY))
+                            .filter(|(_, t)| {
+                                t.key.starts_with(DB_COPY_KEY) || backup::is_backup_key(&t.key)
+                            })
                             .map(|(e, _)| *e)
                             .collect();
                         copying.extend(epochs.iter().filter_map(|e| l.transfers.remove(e)));
@@ -835,7 +858,9 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             }
             for t in copying {
                 t.cancel.cancel();
-                if let Some(task) = t.task {
+                if let Some(task) = t.task
+                    && !t.graceful
+                {
                     task.abort();
                 }
             }
@@ -848,18 +873,45 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             return;
         }
         ToolCommand::CancelTransfer => {
-            // The file transfers; a search has its own stop (`CancelAction`).
-            cancel_registered(core, &id, |key| key != SEARCH_KEY, "Cancelled");
+            // The file transfers; a search and a backup have their own stop
+            // (`CancelAction`).
+            cancel_registered(
+                core,
+                &id,
+                |key| key != SEARCH_KEY && !backup::is_backup_key(key),
+                "Cancelled",
+            );
             return;
         }
         ToolCommand::CancelAction(key) => {
             let note = if key == SEARCH_KEY {
                 "Search stopped"
+            } else if backup::is_backup_key(key) {
+                "Backup stopped"
             } else {
                 "Stopped"
             };
             cancel_registered(core, &id, |k| k == key, note);
             return;
+        }
+        ToolCommand::BackupApp(package) => {
+            // One at a time, settled here (commands arrive in order).
+            let running: Option<String> = core.live().get(&id).and_then(|l| {
+                l.transfers
+                    .values()
+                    .find(|t| backup::is_backup_key(&t.key))
+                    .map(|t| t.key.clone())
+            });
+            if let Some(running) = running {
+                emit(core, &id, ToolUpdate::Failed(backup::already_running()));
+                // The refused action is over, unless it is the running one
+                // (whose busy state the UI keeps).
+                let key = backup_key(package);
+                if key != running {
+                    emit(core, &id, ToolUpdate::ActionEnded(key));
+                }
+                return;
+            }
         }
         ToolCommand::ShellInput { session, bytes } => {
             if let Err(e) = shell::queue_input(core, &id, *session, bytes) {
@@ -1121,6 +1173,7 @@ async fn run(
         }
         ToolCommand::ExportApk(pkg) => one(apps::export_apk(core, id, &pkg).await),
         ToolCommand::ExportAppData(pkg) => one(apps::export_app_data(core, id, &pkg).await),
+        ToolCommand::BackupApp(pkg) => backup::backup_app(core, id, &pkg).await,
         ToolCommand::ListFiles(path) => files::list(core, id, &path).await,
         ToolCommand::FileOp(op) => files::file_op(core, id, op).await,
         ToolCommand::ResolveItem(path) => files::resolve_item(core, id, &path).await,

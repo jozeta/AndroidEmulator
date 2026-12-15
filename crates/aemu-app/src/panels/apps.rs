@@ -2,13 +2,13 @@
 //! of an app's APK and data. Package names come from the device: shown as
 //! plain, truncated labels only.
 
-use super::app_detail::{self, DetailActions, DetailState, DetailView};
+use super::app_detail::{self, BackupState, DetailActions, DetailState, DetailView};
 use super::listnav::ListNav;
 use super::{Busy, focus_ring, list_row};
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    AppAction, AppDetail, Command, DeviceKind, PackageInfo, ToolCommand, UserError,
+    AppAction, AppDetail, Command, DeviceKind, PackageInfo, ToolCommand, UserError, backup_key,
     valid_package_name,
 };
 use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
@@ -49,6 +49,9 @@ pub struct AppsView {
     pub known_debuggable: Vec<(String, bool)>,
     /// A folder of the app in the detail view that the Files tab is to open.
     pub open_in_files: Option<String>,
+    /// The package whose running backup the device asked the user to
+    /// confirm (`ToolUpdate::BackupWaiting`); cleared when the backup ends.
+    pub backup_asked: Option<String>,
 }
 
 impl AppsView {
@@ -84,6 +87,7 @@ impl AppsView {
     /// answer still on its way no longer counts as pending.
     pub fn device_stopped(&mut self) {
         self.forget_device_state();
+        self.backup_asked = None;
         self.stale |= self.loaded;
         self.loading = false;
     }
@@ -189,7 +193,7 @@ impl AppsView {
         out: &mut Vec<Command>,
     ) {
         if self.detail.is_some() {
-            self.detail_ui(ui, id, device, out);
+            self.detail_ui(ui, id, device, busy, out);
             return;
         }
         if self.wants_list() {
@@ -294,12 +298,20 @@ impl AppsView {
 
 impl AppsView {
     /// The detail view in place of the list.
-    fn detail_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, out: &mut Vec<Command>) {
+    fn detail_ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        busy: &Busy,
+        out: &mut Vec<Command>,
+    ) {
+        let backup = self.backup_state(busy);
         let Some(view) = self.detail.as_mut() else {
             return;
         };
         let package = view.package.clone();
-        let actions = app_detail::ui(ui, view, device);
+        let actions = app_detail::ui(ui, view, device, &backup);
         detail_commands(id, &package, &actions, out);
         if actions.back {
             self.close_detail();
@@ -316,8 +328,34 @@ impl AppsView {
     }
 }
 
-/// The commands for the changes the user confirmed in the detail view.
+impl AppsView {
+    /// The running backup as the detail view shows it.
+    pub fn backup_state(&self, busy: &Busy) -> BackupState {
+        match busy.backup() {
+            Some((package, bytes)) => BackupState {
+                asked: self.backup_asked.as_deref() == Some(package),
+                running: Some(package.to_owned()),
+                bytes,
+            },
+            None => BackupState::default(),
+        }
+    }
+}
+
+/// The commands for what the user asked for in the detail view.
 fn detail_commands(id: &str, package: &str, actions: &DetailActions, out: &mut Vec<Command>) {
+    if actions.backup {
+        out.push(Command::Tool {
+            id: id.to_owned(),
+            cmd: ToolCommand::BackupApp(package.to_owned()),
+        });
+    }
+    if actions.stop_backup {
+        out.push(Command::Tool {
+            id: id.to_owned(),
+            cmd: ToolCommand::CancelAction(backup_key(package)),
+        });
+    }
     if let Some((permission, grant)) = &actions.set_permission {
         out.push(Command::Tool {
             id: id.to_owned(),
@@ -696,6 +734,42 @@ mod tests {
             &mut none,
         );
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn backup_and_its_stop_become_commands_for_the_open_app() {
+        let actions = DetailActions {
+            backup: true,
+            stop_backup: true,
+            ..Default::default()
+        };
+        let mut out = vec![];
+        detail_commands("d", "com.example.notes", &actions, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [
+                Command::Tool { cmd: ToolCommand::BackupApp(p), .. },
+                Command::Tool { cmd: ToolCommand::CancelAction(k), .. },
+            ] if p == "com.example.notes" && *k == backup_key("com.example.notes")
+        ));
+    }
+
+    #[test]
+    fn the_backup_state_follows_the_busy_key_and_the_device_question() {
+        let mut v = fixture();
+        let mut busy = Busy::default();
+        assert_eq!(v.backup_state(&busy), BackupState::default());
+        busy.start(backup_key("com.example.notes"));
+        let s = v.backup_state(&busy);
+        assert_eq!(s.running.as_deref(), Some("com.example.notes"));
+        assert!(!s.asked);
+        v.backup_asked = Some("com.example.notes".into());
+        busy.progress(&backup_key("com.example.notes"), 10);
+        let s = v.backup_state(&busy);
+        assert!(s.asked);
+        assert_eq!(s.bytes, Some(10));
+        v.device_stopped();
+        assert!(v.backup_asked.is_none());
     }
 
     #[test]

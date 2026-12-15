@@ -1,5 +1,6 @@
 //! The app detail view of the Apps tab: an info card read from
-//! `dumpsys package`, then sections (Data links to Files). Everything in it
+//! `dumpsys package`, then sections (Data links to Files, permissions, app
+//! ops, Backup of the app's data). Everything in it
 //! comes from the device: shown as plain, truncated labels only.
 
 use super::context::{ContextLink, context_links};
@@ -65,6 +66,10 @@ pub struct DetailActions {
     pub set_permission: Option<(String, bool)>,
     /// A confirmed app-op change.
     pub set_op: Option<(String, AppOpMode)>,
+    /// Back up the app's data.
+    pub backup: bool,
+    /// Stop the running backup of this app.
+    pub stop_backup: bool,
 }
 
 /// Why a permission's switch is disabled, or `Ok` when it can be changed.
@@ -241,8 +246,56 @@ pub fn data_links(
     context_links(&info.package, device, debuggable)
 }
 
+/// The backup the device's tools are running, as the detail view shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupState {
+    /// The package being backed up, if a backup runs.
+    pub running: Option<String>,
+    /// The device asked the user to confirm (`ToolUpdate::BackupWaiting`).
+    pub asked: bool,
+    /// Bytes received so far.
+    pub bytes: Option<u64>,
+}
+
+/// Why the Backup button is off, shown on hover.
+pub const NO_BACKUP: &str = "This app doesn't allow backups (allowBackup is off)";
+
+/// Whether a backup of the app can start now, or why not.
+pub fn backup_availability(info: &AppInfo, running: Option<&str>) -> Result<(), String> {
+    if let Some(other) = running {
+        return Err(format!(
+            "A backup of {} is running",
+            truncate(other, VALUE_LIMIT)
+        ));
+    }
+    // A report that looks forged can't be trusted to say no; the device
+    // enforces allowBackup itself.
+    if !info.allow_backup && !info.tampered {
+        return Err(NO_BACKUP.to_owned());
+    }
+    Ok(())
+}
+
+/// The line shown while a backup runs.
+pub fn backup_status(state: &BackupState) -> Option<String> {
+    state.running.as_ref()?;
+    Some(match (state.asked, state.bytes) {
+        (_, Some(b)) if b > 0 => format!("Backing up… {}", crate::model::format_bytes(b)),
+        (true, _) => BACKUP_CONFIRM.to_owned(),
+        (false, _) => "Starting the backup…".to_owned(),
+    })
+}
+
+/// What the user is asked to do while the device waits.
+pub const BACKUP_CONFIRM: &str = "Confirm on the device screen: tap \u{201c}Back up my data\u{201d} and leave the password empty.";
+
 /// Draws the view; the caller acts on the returned [`DetailActions`].
-pub fn ui(ui: &mut Ui, view: &mut DetailView, device: DeviceKind) -> DetailActions {
+pub fn ui(
+    ui: &mut Ui,
+    view: &mut DetailView,
+    device: DeviceKind,
+    backup: &BackupState,
+) -> DetailActions {
     let mut actions = DetailActions::default();
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -275,7 +328,8 @@ pub fn ui(ui: &mut Ui, view: &mut DetailView, device: DeviceKind) -> DetailActio
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    loaded(ui, detail, &mut view.pending, device, &mut actions)
+                    loaded(ui, detail, &mut view.pending, device, &mut actions);
+                    backup_section(ui, &detail.info, backup, &mut actions);
                 })
                 .inner
         }
@@ -350,6 +404,48 @@ fn loaded(
     confirm_bar(ui, &info.package, pending, actions);
     permissions_section(ui, &detail.permissions, pending, blocked);
     ops_section(ui, &detail.ops, pending, blocked);
+}
+
+/// The Backup section: the device's own backup of the app's data, unpacked
+/// into the exports folder; while it runs, what the user is to do and Stop.
+fn backup_section(ui: &mut Ui, info: &AppInfo, backup: &BackupState, actions: &mut DetailActions) {
+    let mine = backup.running.as_deref() == Some(info.package.as_str());
+    CollapsingHeader::new("Backup")
+        .default_open(false)
+        // A running backup stays in view: the user has to act on it.
+        .open(mine.then_some(true))
+        .show(ui, |ui| {
+            if mine {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    if let Some(text) = backup_status(backup) {
+                        ui.add(Label::new(text).wrap());
+                    }
+                });
+                if ui
+                    .button("Stop")
+                    .on_hover_text("Stops the backup; nothing is kept")
+                    .clicked()
+                {
+                    actions.stop_backup = true;
+                }
+                return;
+            }
+            let can = backup_availability(info, backup.running.as_deref());
+            let button = ui.add_enabled(can.is_ok(), Button::new("Back up data"));
+            let button = match &can {
+                Err(reason) => button.on_disabled_hover_text(reason),
+                Ok(()) => button.on_hover_text("Saves the app's backup into your exports folder"),
+            };
+            if button.clicked() {
+                actions.backup = true;
+            }
+            muted(
+                ui,
+                "Shows what the app's backup exposes (adb backup), which differs from Export app data. \
+The device asks you to confirm on its screen. Android 12 and later leave out the data of most apps that aren't debuggable.",
+            );
+        });
 }
 
 /// The yes/no line for the change waiting to be confirmed.
@@ -579,7 +675,7 @@ mod tests {
     }
 
     fn ui_actions(u: &mut Ui, view: &mut DetailView) -> DetailActions {
-        super::ui(u, view, DeviceKind::Research)
+        super::ui(u, view, DeviceKind::Research, &BackupState::default())
     }
 
     fn perm(name: &str, kind: PermKind) -> Permission {
@@ -655,6 +751,65 @@ mod tests {
             pending_text("com.example.notes", &p),
             "Set COARSE_LOCATION to deny for com.example.notes?"
         );
+    }
+
+    #[test]
+    fn backup_button_is_disabled_when_allow_backup_is_false_with_the_reason() {
+        let mut i = empty();
+        assert_eq!(backup_availability(&i, None), Err(NO_BACKUP.to_owned()));
+        assert!(NO_BACKUP.contains("allowBackup"), "{NO_BACKUP}");
+        i.allow_backup = true;
+        assert_eq!(backup_availability(&i, None), Ok(()));
+        // One backup at a time, whichever app it is for.
+        let other = backup_availability(&i, Some("com.other.app")).unwrap_err();
+        assert!(other.contains("com.other.app"), "{other}");
+        // A report that looks forged can't say no: the device decides.
+        let mut forged = empty();
+        forged.tampered = true;
+        assert_eq!(backup_availability(&forged, None), Ok(()));
+    }
+
+    fn running(asked: bool, bytes: Option<u64>) -> BackupState {
+        BackupState {
+            running: Some("com.example.notes".into()),
+            asked,
+            bytes,
+        }
+    }
+
+    #[test]
+    fn waiting_state_tells_the_user_to_confirm_on_the_device_screen() {
+        assert_eq!(backup_status(&BackupState::default()), None);
+        let starting = backup_status(&running(false, None)).unwrap();
+        assert!(starting.contains("Starting"), "{starting}");
+        let waiting = backup_status(&running(true, None)).unwrap();
+        assert!(waiting.contains("device screen"), "{waiting}");
+        assert!(waiting.contains("Back up my data"), "{waiting}");
+        assert!(waiting.contains("password"), "{waiting}");
+        // No bytes yet is still waiting; data flowing is a copy.
+        assert_eq!(backup_status(&running(true, Some(0))).unwrap(), waiting);
+        let copying = backup_status(&running(true, Some(3 * 1024 * 1024))).unwrap();
+        assert!(copying.contains("3.0 MB"), "{copying}");
+        // The view of the running app draws the status with a Stop button.
+        let mut i = empty();
+        i.allow_backup = true;
+        let detail = AppDetail {
+            info: i,
+            debuggable: Some(true),
+            permissions: vec![],
+            ops: vec![],
+        };
+        let mut view = DetailView {
+            state: DetailState::Loaded(Box::new(detail)),
+            ..DetailView::new("com.example.notes")
+        };
+        let ctx = egui::Context::default();
+        let state = running(true, None);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let actions = super::ui(ui, &mut view, DeviceKind::Research, &state);
+            assert_eq!(actions, DetailActions::default());
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

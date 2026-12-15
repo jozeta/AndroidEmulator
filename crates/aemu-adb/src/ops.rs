@@ -1043,6 +1043,35 @@ impl Adb {
         limits: TransferLimits,
         counter: &std::sync::atomic::AtomicU64,
     ) -> Result<u64, AdbError> {
+        self.exec_out_to_file_with(serial, args, dest, limits, counter, false)
+            .await
+    }
+
+    /// [`exec_out_to_file_counted`](Self::exec_out_to_file_counted) for a
+    /// device command that first waits for the user to confirm on the device
+    /// screen (`bu backup`): `limits.idle` counts only from the first byte,
+    /// so the wait before it is bounded by the 10-minute transfer limit alone.
+    pub async fn exec_out_to_file_after_confirm(
+        &self,
+        serial: &str,
+        args: &[&str],
+        dest: &Path,
+        limits: TransferLimits,
+        counter: &std::sync::atomic::AtomicU64,
+    ) -> Result<u64, AdbError> {
+        self.exec_out_to_file_with(serial, args, dest, limits, counter, true)
+            .await
+    }
+
+    async fn exec_out_to_file_with(
+        &self,
+        serial: &str,
+        args: &[&str],
+        dest: &Path,
+        limits: TransferLimits,
+        counter: &std::sync::atomic::AtomicU64,
+        idle_after_first_byte: bool,
+    ) -> Result<u64, AdbError> {
         validate_serial(serial)?;
         let mut open = tokio::fs::OpenOptions::new();
         open.write(true).create_new(true);
@@ -1053,7 +1082,7 @@ impl Adb {
         let mut guard = RemoveOnDrop::new(dest);
         let mut argv = os(&["-s", serial, "exec-out"]);
         argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
-        let run = self.stream_to(&argv, file, dest, limits, counter);
+        let run = self.stream_to(&argv, file, dest, limits, counter, idle_after_first_byte);
         let result = match tokio::time::timeout(TRANSFER_TIMEOUT, run).await {
             Ok(r) => r,
             Err(_) => Err(AdbError::Timeout),
@@ -1147,6 +1176,7 @@ impl Adb {
         dest: &Path,
         limits: TransferLimits,
         counter: &std::sync::atomic::AtomicU64,
+        idle_after_first_byte: bool,
     ) -> Result<u64, AdbError> {
         let mut child = self.command(argv).spawn().map_err(AdbError::Spawn)?;
         let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -1159,12 +1189,18 @@ impl Adb {
                 let mut chunk = vec![0u8; 64 * 1024];
                 let mut every = tokio::time::interval(WATCH_EVERY);
                 // Far enough off to never fire when there is no idle limit.
-                let idle = limits
-                    .idle
-                    .unwrap_or(Duration::from_secs(365 * 24 * 60 * 60));
+                let never = Duration::from_secs(365 * 24 * 60 * 60);
+                let idle = limits.idle.unwrap_or(never);
                 let mut last_byte = tokio::time::Instant::now();
                 loop {
-                    let stalled = tokio::time::sleep_until(last_byte + idle);
+                    // Before the first byte of a confirmed command, only the
+                    // overall transfer limit applies.
+                    let wait = if idle_after_first_byte && total == 0 {
+                        never
+                    } else {
+                        idle
+                    };
+                    let stalled = tokio::time::sleep_until(last_byte + wait);
                     let n = tokio::select! {
                         n = stdout.read(&mut chunk) => n?,
                         () = stalled => {
@@ -1305,6 +1341,42 @@ mod tests {
             .await
             .expect("a pause without a limit is fine");
         assert_eq!(n, 2);
+    }
+
+    #[tokio::test]
+    async fn the_idle_limit_after_a_confirmation_starts_with_the_first_byte() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // The device waits (the user reads its question) before it sends.
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "").then("sleep 0.8; printf ab")],
+        );
+        let dest = tmp.path().join("out.bin");
+        let limits = TransferLimits {
+            idle: Some(Duration::from_millis(300)),
+            ..cap(1_000_000)
+        };
+        let unseen = std::sync::atomic::AtomicU64::new(0);
+        let n = adb
+            .exec_out_to_file_after_confirm(S, &["x"], &dest, limits, &unseen)
+            .await
+            .expect("the wait before the first byte is not a stall");
+        assert_eq!(n, 2);
+        assert_eq!(unseen.load(std::sync::atomic::Ordering::Relaxed), 2);
+        // Once data flows, a pause longer than the limit is a stall.
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "a").then("sleep 5; printf b")],
+        );
+        let dest = tmp.path().join("out2.bin");
+        let started = std::time::Instant::now();
+        let err = adb
+            .exec_out_to_file_after_confirm(S, &["x"], &dest, limits, &unseen)
+            .await
+            .expect_err("stalled after the first byte");
+        assert!(matches!(err, AdbError::Stalled), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!dest.exists());
     }
 
     fn ends(a: &[String], tail: &[&str]) -> bool {

@@ -230,6 +230,83 @@ for t in tcp6 udp udp6 end; do printf '\\n%s%s\\n' \"$m\" $t; done"
     )
 }
 
+/// One raw ustar entry: header plus data padded to whole blocks. `kind` is
+/// the type flag (`b'0'` file, `b'5'` folder, `b'2'` symlink, `b'3'` device).
+/// Written by hand because the `tar` crate's builder refuses hostile names.
+/// `name` is at most 100 bytes.
+pub fn tar_entry(name: &str, kind: u8, data: &[u8]) -> Vec<u8> {
+    assert!(name.len() <= 100, "ustar names are at most 100 bytes");
+    let mut h = [0u8; 512];
+    h[..name.len()].copy_from_slice(name.as_bytes());
+    h[100..107].copy_from_slice(b"0000644");
+    h[124..135].copy_from_slice(format!("{:011o}", data.len()).as_bytes());
+    h[156] = kind;
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[148..156].copy_from_slice(b"        ");
+    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+    h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    let mut v = h.to_vec();
+    v.extend_from_slice(data);
+    v.resize(v.len().div_ceil(512) * 512, 0);
+    v
+}
+
+/// The entries followed by the two zero blocks that end a tar.
+pub fn tar_of(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut v = entries.concat();
+    v.extend_from_slice(&[0u8; 1024]);
+    v
+}
+
+/// An Android backup stream around `tar`: the header `ANDROID BACKUP`,
+/// version 5, the compression flag and `none` (no encryption), then the tar,
+/// zlib-compressed when `compressed`.
+pub fn backup_of(tar: &[u8], compressed: bool) -> Vec<u8> {
+    use std::io::Write;
+    let flag = u8::from(compressed);
+    let mut v = format!("ANDROID BACKUP\n5\n{flag}\nnone\n").into_bytes();
+    if compressed {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(tar).expect("compress in memory");
+        v.extend(z.finish().expect("compress in memory"));
+    } else {
+        v.extend_from_slice(tar);
+    }
+    v
+}
+
+/// The package of [`backup_fixture`].
+pub const BACKUP_PACKAGE: &str = "com.example.notes";
+
+/// The tar of [`backup_fixture`]: `apps/com.example.notes/` with its
+/// `_manifest`, `db/notes.db` and `sp/prefs.xml`.
+pub fn backup_fixture_tar() -> Vec<u8> {
+    tar_of(&[
+        tar_entry(
+            "apps/com.example.notes/_manifest",
+            b'0',
+            b"1\ncom.example.notes\n42\n36\n",
+        ),
+        tar_entry(
+            "apps/com.example.notes/db/notes.db",
+            b'0',
+            b"SQLite format 3\0notes",
+        ),
+        tar_entry(
+            "apps/com.example.notes/sp/prefs.xml",
+            b'0',
+            b"<map><string name=\"theme\">dark</string></map>",
+        ),
+    ])
+}
+
+/// A backup of `com.example.notes` as `bu backup -noapk` sends it (see
+/// [`backup_fixture_tar`]), zlib-compressed when `compressed`.
+pub fn backup_fixture(compressed: bool) -> Vec<u8> {
+    backup_of(&backup_fixture_tar(), compressed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

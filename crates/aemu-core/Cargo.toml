@@ -13,6 +13,7 @@ aemu-platform = { path = "../aemu-platform" }
 aemu-sdk = { path = "../aemu-sdk" }
 aemu-sqlite = { path = "../aemu-sqlite" }
 directories = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 quick-xml = { workspace = true }
 regex = { workspace = true }

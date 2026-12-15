@@ -171,6 +171,13 @@ impl Busy {
         self.0.clear();
     }
 
+    /// The package of the backup that runs, if any, with its bytes so far.
+    pub fn backup(&self) -> Option<(&str, Option<u64>)> {
+        self.0
+            .iter()
+            .find_map(|(k, b)| Some((k.strip_prefix(aemu_core::BACKUP_KEY_PREFIX)?, *b)))
+    }
+
     /// The running file transfer, if any, with its bytes so far.
     pub fn transfer(&self) -> Option<Option<u64>> {
         self.0
@@ -333,6 +340,7 @@ impl Tools {
                 self.set_notice(Message::error(e));
             }
             ToolUpdate::AppDetail(detail) => self.apps.set_detail(*detail),
+            ToolUpdate::BackupWaiting { package } => self.apps.backup_asked = Some(package),
             ToolUpdate::AppDetailFailed { package, error } => {
                 self.apps.detail_failed(&package, error);
             }
@@ -347,7 +355,12 @@ impl Tools {
                 self.set_notice(Message::info(saved_text(&what, &path)));
                 self.notice_path = Some(path);
             }
-            ToolUpdate::ActionEnded(key) => self.busy.end(&key),
+            ToolUpdate::ActionEnded(key) => {
+                if key.starts_with(aemu_core::BACKUP_KEY_PREFIX) {
+                    self.apps.backup_asked = None;
+                }
+                self.busy.end(&key);
+            }
             ToolUpdate::Progress { key, bytes } => self.busy.progress(&key, bytes),
             ToolUpdate::DeviceReset => self.device_reset(),
             ToolUpdate::Done(text) => self.set_notice(Message::info(text)),
@@ -1271,6 +1284,23 @@ mod tests {
         t.busy.start("app:a.b".into());
         t.device_stopped();
         assert!(!t.busy.is("app:a.b"));
+    }
+
+    #[test]
+    fn a_backup_is_not_a_transfer_and_its_question_ends_with_it() {
+        let mut t = Tools::default();
+        let key = aemu_core::backup_key("com.a.b");
+        t.busy.start(key.clone());
+        // Its Stop is in the app's details, not the transfers' Cancel strip.
+        assert!(t.busy.transfer().is_none());
+        assert_eq!(t.busy.backup(), Some(("com.a.b", None)));
+        t.apply(ToolUpdate::BackupWaiting {
+            package: "com.a.b".into(),
+        });
+        assert!(t.apps.backup_state(&t.busy).asked);
+        t.apply(ToolUpdate::ActionEnded(key));
+        assert!(t.apps.backup_asked.is_none());
+        assert_eq!(t.busy.backup(), None);
     }
 
     #[test]

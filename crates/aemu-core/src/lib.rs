@@ -7,6 +7,7 @@
 //! there.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod backup_format;
 mod commands;
 mod components;
 mod devices;
@@ -32,6 +33,7 @@ pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
     UserError,
 };
+pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
 pub use commands::Command;
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
@@ -43,12 +45,13 @@ pub use settings::{
     SavedFilter, Settings, clamp_panel_width,
 };
 pub use tools::{
-    AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, Credit, DB_COPY_CAP, DirListing,
-    FileEntry, FileKind, FileOpRequest, LIKELY_RULE, LogLevel, LogLine, MAX_FINDINGS, MAX_ITEMS,
-    MAX_RECENT_MINUTES, MAX_SAVED_LOG_BYTES, MAX_SAVED_TEXT_BYTES, MAX_SHELLS, NO_ROOT, OpenPort,
-    PackageInfo, PermKind, Permission, ProcessDetail, ProcessInfo, RecentEntry, RecentListing,
-    SCRIPT_CAP, SEARCH_KEY, SecretFinding, ShellId, ToolCommand, ToolUpdate, format_threadtime,
-    log_too_big, parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
+    AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, BACKUP_CAP, BACKUP_KEY_PREFIX,
+    Credit, DB_COPY_CAP, DirListing, FileEntry, FileKind, FileOpRequest, LIKELY_RULE, LogLevel,
+    LogLine, MAX_FINDINGS, MAX_ITEMS, MAX_RECENT_MINUTES, MAX_SAVED_LOG_BYTES,
+    MAX_SAVED_TEXT_BYTES, MAX_SHELLS, NO_ROOT, NOT_INCLUDED, OpenPort, PackageInfo, PermKind,
+    Permission, ProcessDetail, ProcessInfo, RecentEntry, RecentListing, SCRIPT_CAP, SEARCH_KEY,
+    SecretFinding, ShellId, ToolCommand, ToolUpdate, backup_key, format_threadtime, log_too_big,
+    parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
     valid_package_name, valid_permission,
 };
 pub use view::*;

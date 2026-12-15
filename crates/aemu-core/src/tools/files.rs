@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Name of the private temporary folders a pull goes through (`.pull`,
-/// `.pull-2`, ...) inside the exports folder.
-const PULL_TEMP: &str = ".pull";
+/// `.pull-2`, ...) inside the exports folder. Backups unpack in them too.
+pub(super) const PULL_TEMP: &str = ".pull";
 /// A temporary pull folder older than this was left by an app that was
 /// killed during a pull; it is removed at the next start.
 pub(crate) const STALE_PULL_AGE: Duration = Duration::from_secs(60 * 60);
@@ -206,7 +206,7 @@ pub(super) fn pull_error(what: &str, e: &AdbError) -> UserError {
     uerr(format!("Couldn't save {what}"), next, e.to_string())
 }
 
-fn save_error(e: &std::io::Error) -> UserError {
+pub(super) fn save_error(e: &std::io::Error) -> UserError {
     uerr(
         "Couldn't save the file",
         "Check that your Downloads folder is writable.",
@@ -254,7 +254,7 @@ pub(super) fn reserve(dir: &Path, name: &str, is_dir: bool) -> std::io::Result<P
 
 /// Moves `part` into `dir` under a name nobody else holds: the name is
 /// reserved first and only our own placeholder is replaced.
-fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+pub(super) fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     let is_dir = std::fs::symlink_metadata(part)?.is_dir();
     let dest = reserve(dir, name, is_dir)?;
     // Windows can't rename onto an existing entry.

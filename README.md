@@ -189,6 +189,25 @@ foreground; changing one asks first (`cmd appops set`). Both work on Play Store 
 devices, because the shell user may change runtime permissions and app-ops of any app. Names and
 modes are checked before anything is sent to the device.
 
+**Back up an app's data.** In an app's detail view open **Backup** and press **Back up data**. The
+app asks the device for the app's own backup (`bu backup -noapk <package>`, what `adb backup` runs
+on the device), so the result is what the backup channel exposes, which is different from Export
+app data and is what the MASTG backup tests look at. The device shows its "Back up my data"
+question on its screen: tap **Back up my data** in the device window and leave the password empty
+(an encrypted backup is refused). While it waits the section says so, with **Stop**; once data
+flows it shows the bytes so far. The backup is unpacked into a new private folder
+`backup-<package>-<time>` in the exports folder (`<package>/_manifest`, `db/`, `sp/`, `f/` and so
+on as the device sends them), and the notice gives the count, for example "Backup (12 files, 3
+skipped)": links, special files and unsafe names are skipped, and "the stream ended early" means
+the device stopped sending and what arrived was kept. Android 12 and later leave out the data of
+apps that aren't debuggable and target Android 12 or later; if only the manifest comes, the notice
+says "This app's data is not included in backups on this Android version". The button is disabled,
+with the reason as hover text, when the app's report says it doesn't allow backups, and while
+another backup runs (one at a time per device). Limits: 2 GiB as sent and 2 GiB unpacked, 100,000
+items, 10 minutes in all (including the wait for your tap), and a stream that sends nothing for 30
+seconds once it has started is given up. Nothing is ever restored to a device, and the adb tab
+still refuses `backup` and `restore`.
+
 **Filter the log.** In the Logcat tab type a query in the field under the level; the words are
 separated by spaces and all must match. Examples:
 
