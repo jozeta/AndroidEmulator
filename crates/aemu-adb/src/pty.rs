@@ -56,6 +56,47 @@ pub struct PtySession {
     stalled: Option<(WriteJob, Instant)>,
 }
 
+/// Threads that are ending adb clients (see [`wait_for_reapers`]).
+static REAPERS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Waits up to `max` for the threads that are ending adb clients, so a child
+/// that ignored the hangup is still killed when the app quits right after.
+/// Blocks: call it off the async runtime.
+pub fn wait_for_reapers(max: Duration) {
+    let end = Instant::now() + max;
+    let all = REAPERS
+        .lock()
+        .map(|mut r| std::mem::take(&mut *r))
+        .unwrap_or_default();
+    for r in all {
+        while !r.is_finished() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// SIGKILL for `pid` with the system's `kill` (no libc here; the absolute
+/// path first, so a `PATH` entry can't stand in for it).
+#[cfg(unix)]
+fn sigkill(pid: u32) {
+    let pid = pid.to_string();
+    let run = |program: &str| {
+        std::process::Command::new(program)
+            .args(["-KILL", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+    };
+    let result = if std::path::Path::new("/bin/kill").exists() {
+        run("/bin/kill")
+    } else {
+        run("kill")
+    };
+    if !result.is_ok_and(|s| s.success()) {
+        tracing::warn!("couldn't kill the adb client {pid} that ignored the hangup");
+    }
+}
+
 type WriteJob = tokio::task::JoinHandle<(Writer, std::io::Result<()>)>;
 
 impl std::fmt::Debug for PtySession {
@@ -218,6 +259,7 @@ impl PtySession {
     /// Ends the adb client (the device shell ends with it).
     pub async fn kill(&mut self) {
         self.writer = None;
+        self.stalled = None;
         self.master = None;
         self.end_child();
         self.rx.close();
@@ -238,8 +280,9 @@ impl PtySession {
             return;
         };
         let _ = self.killer.kill();
-        // Off the runtime: waiting blocks.
-        std::thread::spawn(move || {
+        // Off the runtime: waiting blocks. The thread is remembered, so that
+        // quitting can wait for it (see `wait_for_reapers`).
+        let reaper = std::thread::spawn(move || {
             let end = Instant::now() + KILL_GRACE;
             while Instant::now() < end {
                 if !matches!(child.try_wait(), Ok(None)) {
@@ -251,13 +294,14 @@ impl PtySession {
             // process id is still its own.
             #[cfg(unix)]
             if let Some(pid) = child.process_id() {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                sigkill(pid);
             }
             let _ = child.wait();
         });
+        if let Ok(mut all) = REAPERS.lock() {
+            all.retain(|r| !r.is_finished());
+            all.push(reaper);
+        }
     }
 }
 
@@ -503,6 +547,33 @@ mod tests {
         let (s, pid) = ignoring_hangup(dir.path()).await;
         drop(s);
         assert!(gone_within(&pid, 6).await, "survived drop");
+    }
+
+    #[tokio::test]
+    async fn killing_a_stalled_session_forgets_the_stuck_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "stty raw -echo\necho ready\nexec sleep 600");
+        let mut s = adb.shell_pty("emulator-5554", 24, 80).await.unwrap();
+        until(&mut s, "ready").await;
+        s.set_write_limits(Duration::from_millis(200), Duration::from_secs(30));
+        assert_eq!(stall(&mut s).await, WriteStatus::Stalled);
+        assert!(s.stalled.is_some());
+        s.kill().await;
+        assert!(s.stalled.is_none());
+    }
+
+    #[tokio::test]
+    async fn quitting_waits_for_the_kill_of_a_child_that_ignores_the_hangup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, pid) = ignoring_hangup(dir.path()).await;
+        drop(s);
+        assert!(alive(&pid));
+        let started = Instant::now();
+        tokio::task::spawn_blocking(|| wait_for_reapers(Duration::from_millis(2500)))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(2600));
+        assert!(!alive(&pid), "still running after the wait");
     }
 
     #[tokio::test]

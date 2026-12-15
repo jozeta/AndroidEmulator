@@ -4,9 +4,10 @@
 pub const LINE_LIMIT: usize = 4_000;
 
 /// Characters that show nothing but change how text reads: direction marks and
-/// overrides, zero-width characters, the byte order mark, soft hyphens,
-/// variation selectors, tag characters, the invisible operators and the
-/// Unicode line and paragraph separators.
+/// overrides, zero-width characters, the byte order mark, soft hyphens, tag
+/// characters, the invisible operators and the Unicode line and paragraph
+/// separators. Variation selectors stay: they can't hide text, and dropping
+/// them would break emoji presentation.
 fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
@@ -17,7 +18,6 @@ fn is_invisible_format(c: char) -> bool {
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
-            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
             | '\u{e0000}'..='\u{e007f}'
     )
@@ -104,8 +104,6 @@ mod tests {
             '\u{ad}',
             '\u{34f}',
             '\u{180e}',
-            '\u{fe00}',
-            '\u{fe0f}',
             '\u{e0000}',
             '\u{e0041}',
             '\u{e007f}',
@@ -120,6 +118,8 @@ mod tests {
                 c as u32
             );
         }
+        // Emoji presentation keeps its selector.
+        assert_eq!(sanitize_line("\u{2764}\u{fe0f}", true), "\u{2764}\u{fe0f}");
         assert_eq!(
             sanitize_line("a\u{2027}\u{2030}\u{e0080}", true),
             "a\u{2027}\u{2030}\u{e0080}"

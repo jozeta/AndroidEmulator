@@ -410,6 +410,11 @@ async fn run(
             Some(Command::Quit) => {
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 core.flush_devices().await;
+                // An adb client that ignored its hangup still gets its kill.
+                let _ = tokio::task::spawn_blocking(|| {
+                    aemu_adb::wait_for_reapers(Duration::from_millis(2500));
+                })
+                .await;
                 core.emit(Event::QuitReady);
                 return;
             }
