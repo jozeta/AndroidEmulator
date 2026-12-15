@@ -57,12 +57,33 @@ fn rotate_toggles_portrait_and_landscape_and_android_follows() {
     a.end();
 }
 
+/// A device-scoped failure: it comes as the device's own notice (its window
+/// shows it, or the library if no window is open), never as a plain error.
+fn device_error(a: &mut Attached, title_part: &str) -> UserError {
+    let id = a.id.clone();
+    let u = a.h.wait_tool(
+        &id,
+        |u| matches!(u, ToolUpdate::Failed(e) if e.title.contains(title_part)),
+    );
+    assert!(
+        !a.h.seen
+            .iter()
+            .any(|e| matches!(e, Event::Error(u) if u.title.contains(title_part))),
+        "{:?}",
+        a.h.seen
+    );
+    match u {
+        ToolUpdate::Failed(e) => e,
+        _ => unreachable!(),
+    }
+}
+
 #[test]
 fn a_failed_android_rotation_still_turns_the_emulator_and_says_so() {
     let mut a = Attached::new(&[AdbRule::ok("*\"'fixed-to-user-rotation'\"*", "").exit(1)]);
     assert_eq!(a.sensor(1), [PORTRAIT]);
     a.rotate();
-    let e = a.h.wait_error("didn't turn");
+    let e = device_error(&mut a, "didn't turn");
     assert!(!e.details.is_empty(), "{e:?}");
     assert_eq!(a.sensor(2), [PORTRAIT, LANDSCAPE]);
     a.end();
@@ -77,7 +98,7 @@ fn a_sensor_that_does_not_turn_leaves_android_alone() {
         .fail_physical_model
         .store(true, std::sync::atomic::Ordering::SeqCst);
     a.rotate();
-    a.h.wait_error("Couldn't send input");
+    device_error(&mut a, "Couldn't send input");
     // The sensor turns first: it failed, so Android was never asked. The
     // next Rotate (sensor working again) tries landscape again, and Android
     // gets nothing in between.

@@ -133,6 +133,8 @@ pub enum ToolUpdate {
         path: PathBuf,
     },
     Done(String),
+    /// A command failed, or the device had an error of its own (Rotate,
+    /// input, its screen): shown as the device window's notice.
     Failed(UserError),
     /// `ListApps` failed (a plain `Failed` could answer any command; the
     /// Apps tab must know its list won't come).

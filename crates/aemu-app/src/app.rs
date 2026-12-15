@@ -557,15 +557,12 @@ fn now_unix() -> i64 {
 }
 
 /// The library banner for a tool update whose device window isn't open:
-/// failures and saved or installed files; streamed output is dropped.
+/// failures (of a command, or the device's own) and saved or installed
+/// files. A tab's own failure (its list, log or shell) only means something
+/// in that tab, so it is dropped with the window, like streamed output.
 pub fn banner_for(update: &ToolUpdate) -> Option<Message> {
     match update {
-        ToolUpdate::Failed(e)
-        | ToolUpdate::AppsFailed(e)
-        | ToolUpdate::LogcatFailed(e)
-        | ToolUpdate::ProcessesFailed(e)
-        | ToolUpdate::ShellFailed(e)
-        | ToolUpdate::FilesFailed { error: e, .. } => Some(Message::error(e.clone())),
+        ToolUpdate::Failed(e) => Some(Message::error(e.clone())),
         ToolUpdate::Saved { what, path } => Some(Message::info(saved_text(what, path))),
         ToolUpdate::Installed { file_name } => {
             Some(Message::info(format!("Installed {file_name}")))
@@ -837,7 +834,10 @@ mod tests {
             next_step: String::new(),
             details: String::new(),
         };
+        // A tab's own failure only means something in its tab: with the
+        // window closed, it is dropped.
         for update in [
+            ToolUpdate::AppsFailed(err()),
             ToolUpdate::LogcatFailed(err()),
             ToolUpdate::ProcessesFailed(err()),
             ToolUpdate::ShellFailed(err()),
@@ -846,8 +846,7 @@ mod tests {
                 error: err(),
             },
         ] {
-            let m = banner_for(&update).expect("a banner");
-            assert_eq!(m.kind, MessageKind::Error, "{update:?}");
+            assert!(banner_for(&update).is_none(), "{update:?}");
         }
         assert!(banner_for(&ToolUpdate::Logcat(vec![])).is_none());
         assert!(banner_for(&ToolUpdate::Done("x".into())).is_none());

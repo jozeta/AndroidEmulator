@@ -291,6 +291,17 @@ impl Core {
         self.emit(Event::Error(e));
     }
 
+    /// An error that belongs to device `id` (its rotation, input or screen):
+    /// sent as the device's `ToolUpdate::Failed`, so its window shows it as
+    /// a notice, or the library as a banner while no window is open.
+    pub(crate) fn device_error(&self, id: &str, e: UserError) {
+        tracing::warn!(device = id, title = %e.title, details = %e.details, "device error");
+        self.emit(Event::Tool {
+            id: id.to_owned(),
+            update: crate::ToolUpdate::Failed(e),
+        });
+    }
+
     pub(crate) fn live(&self) -> MutexGuard<'_, HashMap<String, Live>> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
     }

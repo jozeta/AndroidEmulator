@@ -895,11 +895,14 @@ async fn input_task(
                 }
             }
             Ok(()) => {}
-            Err(e) => core.error(uerr(
-                format!("Couldn't send input to {}", core.name_of(&id)),
-                "Try again in a moment.",
-                e.to_string(),
-            )),
+            Err(e) => core.device_error(
+                &id,
+                uerr(
+                    format!("Couldn't send input to {}", core.name_of(&id)),
+                    "Try again in a moment.",
+                    e.to_string(),
+                ),
+            ),
         }
     }
 }
@@ -918,7 +921,7 @@ async fn android_turns(
         let _held = android.lock().await;
         if let Err(e) = turn_android(&core, serial.as_deref(), to).await {
             tracing::warn!("Android rotation of {id} not set: {e}");
-            core.error(uerr(
+            core.device_error(&id, uerr(
                 format!("Android on {} didn't turn", core.name_of(&id)),
                 "The emulator turned, but apps may still show the old orientation. Press Rotate twice to try again.",
                 e,
@@ -1058,11 +1061,14 @@ async fn stream_task(
                 tracing::info!("screen stream of {id} ended");
             }
             Err(e) if first => {
-                return core.error(uerr(
-                    "Couldn't show the screen",
-                    "Close and reopen the device window.",
-                    e.to_string(),
-                ));
+                return core.device_error(
+                    &id,
+                    uerr(
+                        "Couldn't show the screen",
+                        "Close and reopen the device window.",
+                        e.to_string(),
+                    ),
+                );
             }
             Err(e) => tracing::warn!("could not reopen the screen stream of {id}: {e}"),
         }

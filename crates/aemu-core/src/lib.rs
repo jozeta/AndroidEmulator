@@ -141,7 +141,9 @@ pub enum Event {
     },
     /// Text for the clipboard.
     Clipboard(String),
-    /// The answer to (or output of) a developer tool command for a device.
+    /// The answer to (or output of) a developer tool command for a device;
+    /// also an error the core can pin on one device (its rotation, input or
+    /// screen), as `ToolUpdate::Failed`, so the device's window shows it.
     Tool {
         id: String,
         update: ToolUpdate,

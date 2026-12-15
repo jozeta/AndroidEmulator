@@ -2922,6 +2922,50 @@ mod tests {
         assert_eq!(notice.map(|m| m.title), Some("for a".to_string()));
     }
 
+    #[test]
+    fn a_device_error_goes_to_its_window_or_else_to_the_library() {
+        // The core sends errors it can pin on one device (Rotate, input) as
+        // that device's `Failed` update.
+        let error = |title: &str| aemu_core::UserError {
+            title: title.into(),
+            next_step: "Press Rotate twice to try again.".into(),
+            details: String::new(),
+        };
+        let mut windows = BTreeMap::new();
+        windows.insert(
+            "a".to_string(),
+            DeviceWindow::new(device("a", RunState::Running), None),
+        );
+        let mut events = vec![
+            WindowEvent::Tool(
+                "a".into(),
+                ToolUpdate::Failed(error("Android on A didn't turn")),
+            ),
+            WindowEvent::Tool(
+                "b".into(),
+                ToolUpdate::Failed(error("Android on B didn't turn")),
+            ),
+        ];
+        let (_, orphans) = hand_off_window_events(&FakeFrames::default(), &mut events, &windows);
+        let notice = lock(&windows["a"].state).tools.notice.clone();
+        assert_eq!(
+            notice.map(|m| (m.kind, m.title)),
+            Some((
+                crate::widgets::MessageKind::Error,
+                "Android on A didn't turn".to_string()
+            ))
+        );
+        let banners: Vec<_> = orphans.iter().filter_map(crate::app::banner_for).collect();
+        assert_eq!(banners.len(), 1, "{orphans:?}");
+        assert_eq!(
+            (banners[0].kind, banners[0].title.as_str()),
+            (
+                crate::widgets::MessageKind::Error,
+                "Android on B didn't turn"
+            )
+        );
+    }
+
     fn list_apps_count(out: &[Command]) -> usize {
         out.iter()
             .filter(|c| {
