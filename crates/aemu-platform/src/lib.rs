@@ -8,6 +8,7 @@ pub mod instance;
 pub mod paths;
 pub mod process;
 pub mod time;
+pub mod window;
 
 pub use accel::{AccelStatus, WINDOWS_ACCEL_HELP, parse_accel_check};
 pub use disk::free_space;
