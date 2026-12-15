@@ -9,6 +9,9 @@ const MAC_ACCEL_HELP: &str = "Hardware acceleration is not available. Update mac
 
 const GENERIC_ACCEL_HELP: &str = "Hardware acceleration is not available. Enable virtualization in the BIOS/UEFI or your OS settings.";
 
+/// Longest `raw` text kept in `AccelStatus::Unknown` (bytes, before the ellipsis).
+pub const ACCEL_RAW_CAP: usize = 4096;
+
 /// Result of the hardware acceleration check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccelStatus {
@@ -73,13 +76,26 @@ fn is_windows_hypervisor_missing(lower: &str) -> bool {
     lower.contains("whpx") || lower.contains("windows hypervisor platform")
 }
 
+/// `text` cut to at most `ACCEL_RAW_CAP` bytes on a char boundary, with an
+/// ellipsis when something was cut.
+fn capped(text: &str) -> String {
+    if text.len() <= ACCEL_RAW_CAP {
+        return text.to_string();
+    }
+    let mut end = ACCEL_RAW_CAP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
 /// Parses the output of `emulator -accel-check`. The status line decides (0 is
 /// ready); the exit code is only used in messages. Output without the
 /// `accel:` ... `accel` framing is `Unknown`. Never panics.
 pub fn parse_accel_check(output: &str, exit_code: i32, host: &Host) -> AccelStatus {
     let Some((status, message)) = framed(output) else {
         return AccelStatus::Unknown {
-            raw: output.to_string(),
+            raw: capped(output),
         };
     };
     if status == 0 {
@@ -169,6 +185,31 @@ mod tests {
             parse_accel_check(nested, 1, &WIN),
             AccelStatus::Unsupported { .. }
         ));
+    }
+
+    #[test]
+    fn unknown_accel_output_is_capped() {
+        let big = "x".repeat(8000);
+        match parse_accel_check(&big, 0, &MAC) {
+            AccelStatus::Unknown { raw } => {
+                assert!(raw.len() <= ACCEL_RAW_CAP + "…".len(), "{}", raw.len());
+                assert!(raw.ends_with('…'));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_accel_check("short text", 0, &MAC) {
+            AccelStatus::Unknown { raw } => assert_eq!(raw, "short text"),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Multi-byte characters are cut on a char boundary.
+        let wide = "é".repeat(5000);
+        match parse_accel_check(&wide, 0, &MAC) {
+            AccelStatus::Unknown { raw } => {
+                assert!(raw.len() <= ACCEL_RAW_CAP + "…".len());
+                assert!(raw.ends_with('…'));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

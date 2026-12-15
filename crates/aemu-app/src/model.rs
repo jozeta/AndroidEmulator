@@ -84,17 +84,26 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
 
 /// `today 18:20`, `yesterday`, `2026-12-10` or `never`, from a stored
 /// RFC 3339 timestamp and the current time (Unix seconds). Day boundaries
-/// are UTC days.
-pub fn format_last_used(last_used: Option<&str>, now_unix: i64) -> String {
+/// and the time are local; `offset` gives the local offset from UTC in
+/// seconds at a Unix time.
+pub fn format_last_used(
+    last_used: Option<&str>,
+    now_unix: i64,
+    offset: impl Fn(i64) -> i32,
+) -> String {
     let Some(text) = last_used else {
         return "never".into();
     };
     let Some(ts) = parse_rfc3339(text) else {
         return "unknown".into();
     };
-    let (day, now_day) = (ts.div_euclid(86_400), now_unix.div_euclid(86_400));
+    // The offset is taken at each timestamp, so a daylight saving change
+    // between the two is handled.
+    let local = ts + i64::from(offset(ts));
+    let now_local = now_unix + i64::from(offset(now_unix));
+    let (day, now_day) = (local.div_euclid(86_400), now_local.div_euclid(86_400));
     if day == now_day {
-        let secs = ts.rem_euclid(86_400);
+        let secs = local.rem_euclid(86_400);
         format!("today {:02}:{:02}", secs / 3600, secs % 3600 / 60)
     } else if day == now_day - 1 {
         "yesterday".into()
@@ -288,28 +297,41 @@ mod tests {
     #[test]
     fn format_last_used_cases() {
         let n = now();
-        assert_eq!(format_last_used(None, n), "never");
+        assert_eq!(format_last_used(None, n, |_| 0), "never");
         assert_eq!(
-            format_last_used(Some("2026-12-14T18:20:11Z"), n),
+            format_last_used(Some("2026-12-14T18:20:11Z"), n, |_| 0),
             "today 18:20"
         );
         assert_eq!(
-            format_last_used(Some("2026-12-14T00:00:00Z"), n),
+            format_last_used(Some("2026-12-14T00:00:00Z"), n, |_| 0),
             "today 00:00"
         );
         assert_eq!(
-            format_last_used(Some("2026-12-13T23:59:59Z"), n),
+            format_last_used(Some("2026-12-13T23:59:59Z"), n, |_| 0),
             "yesterday"
         );
         assert_eq!(
-            format_last_used(Some("2026-12-10T10:00:00Z"), n),
+            format_last_used(Some("2026-12-10T10:00:00Z"), n, |_| 0),
             "2026-12-10"
         );
-        assert_eq!(format_last_used(Some("not a date"), n), "unknown");
+        assert_eq!(format_last_used(Some("not a date"), n, |_| 0), "unknown");
         // Month boundary: the day before the 1st.
         let first = parse_rfc3339("2026-12-01T09:00:00Z").expect("valid");
         assert_eq!(
-            format_last_used(Some("2026-11-30T20:00:00Z"), first),
+            format_last_used(Some("2026-11-30T20:00:00Z"), first, |_| 0),
+            "yesterday"
+        );
+    }
+
+    #[test]
+    fn format_last_used_uses_local_time() {
+        let now = parse_rfc3339("2026-12-15T08:00:00Z").expect("valid");
+        let ts = Some("2026-12-14T23:30:00Z");
+        assert_eq!(format_last_used(ts, now, |_| 3600), "today 00:30");
+        assert_eq!(format_last_used(ts, now, |_| 0), "yesterday");
+        let now = parse_rfc3339("2026-12-15T20:00:00Z").expect("valid");
+        assert_eq!(
+            format_last_used(Some("2026-12-15T03:00:00Z"), now, |_| -18000),
             "yesterday"
         );
     }

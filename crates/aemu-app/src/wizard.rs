@@ -23,9 +23,9 @@ pub const CORES_RANGE: (u32, u32) = (1, 8);
 pub const STORAGE_RANGE: (u32, u32) = (2, 64);
 pub const NAME_MAX: usize = 64;
 
-const KIND_PLAY_STORE: &str = "Play Store: for normal app testing. Has the Play Store. No root, so HTTPS \
+const KIND_PLAY_STORE: &str = "Play Store: For normal app testing. Has the Play Store. No root, so HTTPS \
      decryption and Frida are limited.";
-const KIND_RESEARCH: &str = "Research: for security testing. Root, system certificates and Frida. No Play \
+const KIND_RESEARCH: &str = "Research: For security testing. Root, system certificates and Frida. No Play \
      Store app.";
 const INTEGRITY_NOTE: &str = "Apps that check device integrity (some banking apps and games) don't run on any \
      emulator.";
@@ -974,12 +974,12 @@ mod tests {
     fn copy_is_pinned() {
         assert_eq!(
             KIND_PLAY_STORE,
-            "Play Store: for normal app testing. Has the Play Store. No root, so HTTPS \
+            "Play Store: For normal app testing. Has the Play Store. No root, so HTTPS \
              decryption and Frida are limited."
         );
         assert_eq!(
             KIND_RESEARCH,
-            "Research: for security testing. Root, system certificates and Frida. No Play \
+            "Research: For security testing. Root, system certificates and Frida. No Play \
              Store app."
         );
         assert_eq!(

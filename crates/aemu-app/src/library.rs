@@ -141,7 +141,11 @@ fn row(
         );
         let mut line = format!(
             "Last used: {}",
-            format_last_used(d.last_used.as_deref(), now_unix)
+            format_last_used(
+                d.last_used.as_deref(),
+                now_unix,
+                aemu_platform::local_offset_secs
+            )
         );
         if disk_shown {
             line.push_str(&format!(" · Disk use: {}", format_bytes(d.disk_bytes)));

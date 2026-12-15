@@ -12,6 +12,7 @@ Milestone M1, emulator manager:
 - Device library: start, stop, restart, edit, clone and delete devices, show disk use, open Android settings; unavailable actions are greyed out with the reason.
 - Device window: the device's screen with a narrow toolbar on the right (power, volume, rotate, back, home, recents, screenshot, record, snapshots, Android settings, library). Click and drag to touch, type to enter text; closing asks whether to stop the device or keep it running. Starting a device opens its window once it runs.
 - Snapshots: save, restore and delete named snapshots, also boot a stopped device into one.
+- "Last used" in the library shows local time.
 - Screenshots and recordings are saved in the Pictures folder (`AndroidEmulator`), named with a UTC timestamp.
 - Private adb server with its own port and key (setting `adb_port`), plus "Use with my tools" to copy the line that points your own adb at it.
 - Settings: component channel, adb port, stop devices on quit.

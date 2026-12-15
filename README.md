@@ -163,7 +163,6 @@ saves it first; if that isn't possible, the app says so.
   spaces (macOS: `TMPDIR`). Screenshots are not affected.
 - **File names use UTC.** Screenshot and recording names carry the time in UTC, not local time.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
-- **"Last used" shows UTC.** The library's "today HH:MM" uses UTC, not local time.
 
 ## Development
 

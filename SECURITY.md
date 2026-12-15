@@ -18,16 +18,30 @@ Only the latest version on the `main` branch receives security fixes.
 
 ### Assets
 
-Whatever this project stores or produces.
+- The user's devices and their app data (disk images, snapshots, screenshots and recordings).
+- The adb key in `android-user-home` inside the app's data folder. Whoever holds it can talk to
+  devices that trust it.
 
 ### Untrusted input
 
-Everything it reads from outside: files, arguments, network.
+- Device output: logs, shell output, file names and package lists.
+- APKs and other files the user installs or opens.
+- Google's repository XML.
+- Downloads from Google's host.
+
+All of it is shown as plain text, size-limited, never rendered as HTML or run on the computer.
+Downloads are checksum-verified before they are unpacked, and zip paths are checked for traversal.
 
 ### Trust boundaries
 
-Outside input → the project's own code.
+- Device and app: whatever runs inside the emulated device can produce any output, so the app
+  never trusts it.
+- Google's host and app: only Google's SDK host is contacted; its files are verified before use.
+
+The private adb server listens on 127.0.0.1 only, but on a shared computer other local users can connect to it, the same as with the standard adb server on port 5037.
 
 ### Top risks
 
-Untrusted input handled as trusted: validate it where it comes in.
+- Untrusted device or download data handled as trusted: validate it where it comes in.
+- Other local users reaching the loopback services (adb, emulator gRPC) on a shared computer. The
+  emulator's gRPC always needs a token.
