@@ -175,7 +175,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
                     .await
                     .map_err(|e| snapshot_error("load", e))?;
                 // The snapshot brings its own sensor and Android settings.
-                supervisor::send_input_quiet(&c, &id, Input::SyncRotation { waited: false });
+                supervisor::send_input_quiet(&c, &id, Input::SyncRotation);
                 Ok(())
             });
         }

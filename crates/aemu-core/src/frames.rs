@@ -53,6 +53,13 @@ impl FrameStore {
         Some((slot.seq, frame))
     }
 
+    /// The size of the device's newest frame, without marking it read.
+    pub(crate) fn shape(&self, id: &str) -> Option<(u32, u32)> {
+        let map = self.lock();
+        let f = map.get(id)?.frame.as_ref()?;
+        Some((f.width, f.height))
+    }
+
     /// Starts a new stream for `id`: forgets any old frame and returns the
     /// generation the stream must pass to [`put`](Self::put).
     pub(crate) fn begin(&self, id: &str) -> u64 {
@@ -104,6 +111,18 @@ mod tests {
 
     fn frame(seq: u32) -> Frame {
         Frame::validated(1, 1, seq, vec![0, 0, 0]).unwrap()
+    }
+
+    #[test]
+    fn shape_peeks_without_marking_read() {
+        let s = FrameStore::default();
+        let g = s.begin("a");
+        assert_eq!(s.shape("a"), None);
+        let wide = Frame::validated(2, 1, 1, vec![0; 6]).unwrap();
+        assert!(s.put("a", g, wide));
+        assert_eq!(s.shape("a"), Some((2, 1)));
+        // Still unread: the next frame waits for the UI's read.
+        assert!(!s.put("a", g, frame(2)));
     }
 
     #[test]

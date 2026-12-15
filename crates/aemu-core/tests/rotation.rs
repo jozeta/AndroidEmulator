@@ -194,9 +194,43 @@ fn a_sensor_that_does_not_turn_leaves_android_alone() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     a.rotate();
     a.h.wait_error("Couldn't send input");
-    // The sensor turns first: it failed, so Android was never asked.
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(user_rotations(&a.android(3)), [put("user_rotation", "0")]);
+    // The sensor turns first: it failed, so Android was never asked. The
+    // next Rotate (sensor working again) tries landscape again, and Android
+    // gets nothing in between.
+    a.fake
+        .fail_physical_model
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    a.rotate();
+    assert_eq!(a.sensor(3), [PORTRAIT, LANDSCAPE, LANDSCAPE]);
+    assert_eq!(a.android(6), [portrait(), landscape()].concat());
+    a.end();
+}
+
+#[test]
+fn a_slow_adb_during_the_sync_does_not_hold_up_touches() {
+    // Each boot probe takes 3 s (a busy device).
+    let a =
+        Attached::new(
+            &[AdbRule::ok("*\"'getprop' 'sys.boot_completed'\"*", "1\n").then("sleep 3")],
+        );
+    a.h.send(Command::Touch {
+        id: a.id.clone(),
+        x: 5,
+        y: 6,
+        pressed: true,
+    });
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while !a
+        .fake
+        .calls()
+        .iter()
+        .any(|c| c.starts_with("send_touch 5 6"))
+    {
+        assert!(Instant::now() < deadline, "{:?}", a.fake.calls());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The sync still finishes.
+    assert_eq!(a.android(3), portrait());
     a.end();
 }
 

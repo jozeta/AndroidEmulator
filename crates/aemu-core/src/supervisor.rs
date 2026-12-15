@@ -32,6 +32,7 @@ use aemu_emulator::{
 use aemu_sdk::UserError;
 use futures::StreamExt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -79,11 +80,8 @@ pub(crate) enum Input {
     /// Toggle portrait / landscape (the sensor and Android's rotation).
     Rotate,
     /// The device is up (started, attached, or a snapshot loaded): give
-    /// Android the orientation of the emulator's rotation sensor. `waited`:
-    /// sent again after waiting for adb to see the device.
-    SyncRotation {
-        waited: bool,
-    },
+    /// Android the orientation of the emulator's rotation sensor.
+    SyncRotation,
 }
 
 enum Step<T> {
@@ -330,7 +328,7 @@ async fn run_spawned(
     // Running: watch for an unexpected exit.
     tracing::info!("{id} is running");
     core.set_state(&id, RunState::Running);
-    send_input_quiet(&core, &id, Input::SyncRotation { waited: false });
+    send_input_quiet(&core, &id, Input::SyncRotation);
     start_screen_poll(&core, &id, console_port, adb);
     loop {
         match or_ctl(&mut ctl, tokio::time::sleep(EXIT_POLL)).await {
@@ -551,7 +549,7 @@ pub(crate) async fn rediscover(core: &SharedCore) {
         if let Some(c) = &client {
             let serial = info.console_port.map(serial_for_console_port);
             attach_client(core, &avd.id, c.clone(), serial);
-            send_input_quiet(core, &avd.id, Input::SyncRotation { waited: false });
+            send_input_quiet(core, &avd.id, Input::SyncRotation);
         }
         if let Some(port) = info.console_port {
             start_screen_poll(core, &avd.id, port, None);
@@ -784,6 +782,9 @@ async fn input_task(
     mut rx: UnboundedReceiver<Input>,
 ) {
     let mut orientation = Orientation::Portrait;
+    // Held while Android's rotation settings are written, so a sync and a
+    // Rotate never interleave theirs.
+    let android = Arc::new(tokio::sync::Mutex::new(()));
     // A finger is down (the last touch sent was a press or a move).
     let mut finger_down = false;
     // An input read ahead while coalescing moves; sent next.
@@ -841,27 +842,44 @@ async fn input_task(
                 let r = client.rotate(next).await;
                 if r.is_ok() {
                     orientation = next;
+                    let _held = android.lock().await;
                     if let Err(e) = turn_android(&core, serial.as_deref(), next).await {
                         tracing::warn!("Android rotation of {id} not set: {e}");
                         core.error(uerr(
                             format!("Android on {} didn't turn", core.name_of(&id)),
-                            "The emulator turned, but apps may still show the old orientation. Try Rotate again.",
+                            "The emulator turned, but apps may still show the old orientation. Press Rotate twice to try again.",
                             e,
                         ));
                     }
                 }
                 r
             }
-            Input::SyncRotation { waited } => {
-                match sync_rotation(&core, &client, serial.as_deref(), &mut orientation).await {
-                    Ok(true) => {}
-                    Ok(false) if !waited => {
-                        tokio::spawn(sync_once_online(core.clone(), id.clone(), serial.clone()));
+            Input::SyncRotation => {
+                // Only the sensor here; adb (which may wait for the device)
+                // runs beside the queue so input isn't held up.
+                let o = match client.orientation().await {
+                    Ok(o) => Some(o),
+                    Err(e) => {
+                        let shown = frame_orientation(&core, &id);
+                        tracing::warn!(
+                            "rotation sensor of {id} unreadable ({e}); the last frame says {shown:?}"
+                        );
+                        shown
                     }
-                    Ok(false) => {
-                        tracing::info!("rotation of {id} not synced: the device is offline")
+                };
+                if let Some(o) = o {
+                    if let Err(e) = client.rotate(o).await {
+                        tracing::warn!("rotation sensor of {id} not set: {e}");
                     }
-                    Err(e) => tracing::info!("rotation of {id} not synced: {e}"),
+                    orientation = o;
+                    tokio::spawn(sync_android(
+                        core.clone(),
+                        id.clone(),
+                        client.clone(),
+                        serial.clone(),
+                        android.clone(),
+                        o,
+                    ));
                 }
                 continue;
             }
@@ -887,45 +905,49 @@ async fn input_task(
 /// synced; it is offline for a moment after the emulator says it runs.
 const SYNC_ONLINE_WAIT: Duration = Duration::from_secs(30);
 
-/// Makes Android match the emulator's rotation sensor, the source of truth
-/// (on start, attach and snapshot load): the sensor is set again to its
-/// orientation's angle (stored in `orientation`), then Android gets that
-/// orientation's settings (in portrait its defaults, which also frees a
-/// device left pinned). `Ok(false)`: adb doesn't see the booted device yet,
-/// Android was left alone.
-async fn sync_rotation(
-    core: &SharedCore,
-    client: &EmulatorClient,
-    serial: Option<&str>,
-    orientation: &mut Orientation,
-) -> Result<bool, String> {
-    let o = client.orientation().await.map_err(|e| e.to_string())?;
-    client.rotate(o).await.map_err(|e| e.to_string())?;
-    *orientation = o;
-    let serial = serial.ok_or("the device's adb serial is unknown")?;
-    let adb = core
-        .ensure_adb_quiet()
-        .await
-        .ok_or("the adb server isn't running")?;
-    let booted = adb.shell(serial, &["getprop", "sys.boot_completed"]);
-    match tokio::time::timeout(ADB_PROBE_TIMEOUT, booted).await {
-        Ok(Ok(v)) if v.trim() == "1" => {}
-        _ => return Ok(false),
+/// Gives Android the orientation of the emulator's rotation sensor, the
+/// source of truth (on start, attach and snapshot load): in landscape it is
+/// pinned, in portrait it gets its defaults (which also frees a device left
+/// pinned). Waits, bounded, for adb to see the booted device first; then
+/// reads the sensor again under `android` (a Rotate meanwhile wins), falling
+/// back to `seen`. Failures are logged, never shown.
+async fn sync_android(
+    core: SharedCore,
+    id: String,
+    client: EmulatorClient,
+    serial: Option<String>,
+    android: Arc<tokio::sync::Mutex<()>>,
+    seen: Orientation,
+) {
+    let Some(serial) = serial else {
+        return tracing::info!("rotation of {id} not synced: the adb serial is unknown");
+    };
+    let Some(adb) = core.ensure_adb_quiet().await else {
+        return tracing::info!("rotation of {id} not synced: the adb server isn't running");
+    };
+    if let Err(e) = adb.wait_boot_completed(&serial, SYNC_ONLINE_WAIT).await {
+        return tracing::info!("rotation of {id} not synced: the device stayed offline: {e}");
     }
-    turn_android(core, Some(serial), o).await?;
-    Ok(true)
+    let _held = android.lock().await;
+    let o = client.orientation().await.unwrap_or(seen);
+    if let Err(e) = turn_android(&core, Some(&serial), o).await {
+        tracing::info!("rotation of {id} not synced: {e}");
+    }
 }
 
-/// Waits (bounded) for adb to see the booted device, then queues the
-/// rotation sync again. Runs beside the input task so input isn't held up.
-async fn sync_once_online(core: SharedCore, id: String, serial: Option<String>) {
-    let (Some(serial), Some(adb)) = (serial, core.ensure_adb_quiet().await) else {
-        return;
-    };
-    match adb.wait_boot_completed(&serial, SYNC_ONLINE_WAIT).await {
-        Ok(()) => send_input_quiet(&core, &id, Input::SyncRotation { waited: true }),
-        Err(e) => tracing::info!("rotation of {id} not synced: the device stayed offline: {e}"),
+/// The orientation the last screen frame shows, from its shape against the
+/// device's own (a tablet is wide in portrait). `None` without a frame.
+fn frame_orientation(core: &SharedCore, id: &str) -> Option<Orientation> {
+    let (w, h) = core.frames.shape(id)?;
+    let (dw, dh) = crate::devices::find_avd(core, id).ok()?.resolution();
+    if w == h || dw == dh {
+        return None;
     }
+    Some(if (w > h) == (dw > dh) {
+        Orientation::Portrait
+    } else {
+        Orientation::Landscape
+    })
 }
 
 /// Gives Android the settings of orientation `to` over adb.
