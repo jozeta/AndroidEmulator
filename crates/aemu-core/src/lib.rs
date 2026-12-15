@@ -11,6 +11,7 @@ mod commands;
 mod components;
 mod devices;
 mod frames;
+mod logquery;
 mod media;
 mod secrets;
 mod settings;
@@ -30,10 +31,11 @@ pub use aemu_sdk::{
 };
 pub use commands::Command;
 pub use frames::FrameStore;
+pub use logquery::{IsKey, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError, parse_log_time_ms};
 pub use secrets::*;
 pub use settings::{
-    DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_PANEL_WIDTH, Settings,
-    clamp_panel_width,
+    DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS, MIN_PANEL_WIDTH,
+    SavedFilter, Settings, clamp_panel_width,
 };
 pub use tools::{
     AdbExit, AppAction, Credit, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,

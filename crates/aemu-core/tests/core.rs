@@ -36,6 +36,7 @@ fn settings_defaults_and_roundtrip() {
         channel: Channel::Beta,
         stop_devices_on_quit: false,
         panel_width: 700,
+        ..Settings::default()
     };
     changed.save(&file).unwrap();
     assert_eq!(Settings::load(&file), (changed, None));

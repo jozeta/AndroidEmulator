@@ -5,7 +5,7 @@ use crate::components_view::{self, ComponentsDialogView};
 use crate::model::format_bytes;
 use crate::theme;
 use crate::widgets::{muted, primary_button};
-use aemu_core::{Channel, Command, Settings};
+use aemu_core::{Channel, Command, SavedFilter, Settings};
 use egui::{ComboBox, DragValue, Id, Modal, RichText, TextEdit, Ui};
 
 /// What Settings edits before Save.
@@ -14,8 +14,9 @@ pub struct SettingsDraft {
     pub adb_port: u16,
     pub channel: Channel,
     pub stop_devices_on_quit: bool,
-    /// Not edited here; carried so a save keeps it.
+    /// Not edited here; carried so a save keeps it (as do the saved filters).
     pub panel_width: u16,
+    pub saved_filters: Vec<SavedFilter>,
 }
 
 impl SettingsDraft {
@@ -25,6 +26,7 @@ impl SettingsDraft {
             channel: s.channel,
             stop_devices_on_quit: s.stop_devices_on_quit,
             panel_width: s.panel_width,
+            saved_filters: s.saved_filters.clone(),
         }
     }
 
@@ -34,6 +36,7 @@ impl SettingsDraft {
             channel: self.channel,
             stop_devices_on_quit: self.stop_devices_on_quit,
             panel_width: self.panel_width,
+            saved_filters: self.saved_filters.clone(),
         }
     }
 }
@@ -286,4 +289,24 @@ fn confirm_dialog(
         }
     });
     close
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_the_dialog_keeps_the_fields_it_does_not_edit() {
+        let mut s = Settings {
+            panel_width: 700,
+            ..Settings::default()
+        };
+        s.add_saved_filter("Errors", "level:error").unwrap();
+        let mut draft = SettingsDraft::from_settings(&s);
+        draft.stop_devices_on_quit = false;
+        let saved = draft.to_settings();
+        assert_eq!(saved.saved_filters, s.saved_filters);
+        assert_eq!(saved.panel_width, 700);
+        assert!(!saved.stop_devices_on_quit);
+    }
 }

@@ -1,0 +1,654 @@
+//! The log query language: one line of text that filters logcat lines.
+//!
+//! Tokens are separated by spaces and all must match (AND):
+//!
+//! - `word` matches the tag or the message, ignoring case; `-word` excludes.
+//! - `tag:x`, `message:x` (substring, ignoring case); `tag~:regex`,
+//!   `message~:regex` (regular expression, case-insensitive unless `(?-i)`).
+//! - `level:warn` keeps that level and above (`v d i w e f` or the names).
+//! - `age:5m` keeps lines at most that old relative to the newest line
+//!   (`s`, `m`, `h`, `d`); `package:mine` or `package:name` keeps the lines
+//!   of an app; `pid:123`, `tid:123`; `is:crash|anr|stacktrace|secret|marker`.
+//! - A leading `-` negates any keyed token; values may be quoted:
+//!   `message:"slow query"`.
+//!
+//! A bad token becomes a [`QueryError`] and is skipped; the rest of the query
+//! still applies. Regular expressions use the `regex` crate (no backtracking)
+//! with size limits, so a hostile pattern cannot freeze the app.
+
+use aemu_adb::{LogLevel, LogLine};
+use regex::{Regex, RegexBuilder};
+
+/// The longest query text accepted, in characters.
+pub const MAX_QUERY_CHARS: usize = 500;
+/// Compiled-size limit of one user-typed regular expression.
+const REGEX_LIMIT: usize = 1 << 20;
+
+/// What `is:` can ask about a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsKey {
+    Crash,
+    Anr,
+    Stacktrace,
+    Secret,
+    Marker,
+}
+
+/// Facts about a line that the query cannot compute from the line alone.
+pub trait LineFacts {
+    fn kind_is(&self, which: IsKey) -> bool;
+    fn has_secret(&self) -> bool;
+    /// Whether the line's process belongs to the package `pkg`.
+    fn pid_in_package(&self, pkg: &str) -> bool;
+}
+
+/// A token that could not be used, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryError {
+    pub token: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+enum Matcher {
+    /// Lower-cased text; compared with the lower-cased field.
+    Sub(String),
+    Re(Regex),
+}
+
+impl Matcher {
+    fn is_match(&self, field: &str) -> bool {
+        match self {
+            Matcher::Sub(s) => field.to_lowercase().contains(s.as_str()),
+            Matcher::Re(r) => r.is_match(field),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Test {
+    Tag(Matcher),
+    Message(Matcher),
+    /// Tag or message.
+    Any(Matcher),
+    Level(LogLevel),
+    AgeMs(u64),
+    Package(String),
+    Pid(u32),
+    Tid(u32),
+    Is(IsKey),
+}
+
+#[derive(Debug, Clone)]
+struct Condition {
+    negated: bool,
+    test: Test,
+}
+
+/// A parsed query.
+#[derive(Debug, Clone, Default)]
+pub struct LogQuery {
+    conditions: Vec<Condition>,
+}
+
+impl LogQuery {
+    /// Parses `text`. `context` is the package `package:mine` means, if an
+    /// app is selected.
+    pub fn parse(text: &str, context: Option<&str>) -> (LogQuery, Vec<QueryError>) {
+        let mut errors = vec![];
+        if text.chars().count() > MAX_QUERY_CHARS {
+            errors.push(QueryError {
+                token: text.chars().take(20).collect::<String>() + "...",
+                reason: format!("query is longer than {MAX_QUERY_CHARS} characters"),
+            });
+            return (LogQuery::default(), errors);
+        }
+        let mut conditions = vec![];
+        for tok in tokenize(text) {
+            if tok.unterminated {
+                errors.push(QueryError {
+                    token: tok.raw,
+                    reason: "unbalanced quote".into(),
+                });
+                continue;
+            }
+            match parse_token(&tok, context) {
+                Ok(Some(c)) => conditions.push(c),
+                Ok(None) => {}
+                Err(reason) => errors.push(QueryError {
+                    token: tok.raw,
+                    reason,
+                }),
+            }
+        }
+        (LogQuery { conditions }, errors)
+    }
+
+    /// Whether the query has no usable condition (everything matches).
+    pub fn is_empty(&self) -> bool {
+        self.conditions.is_empty()
+    }
+
+    /// Whether `line` passes every condition. `newest_ms` is the time of the
+    /// newest line ([`parse_log_time_ms`]); `age:` is measured against it.
+    pub fn matches(&self, line: &LogLine, facts: &dyn LineFacts, newest_ms: u64) -> bool {
+        self.conditions
+            .iter()
+            .all(|c| c.test.holds(line, facts, newest_ms) != c.negated)
+    }
+}
+
+impl Test {
+    fn holds(&self, line: &LogLine, facts: &dyn LineFacts, newest_ms: u64) -> bool {
+        match self {
+            Test::Tag(m) => m.is_match(&line.tag),
+            Test::Message(m) => m.is_match(&line.message),
+            Test::Any(m) => m.is_match(&line.tag) || m.is_match(&line.message),
+            Test::Level(min) => line.level >= *min,
+            Test::AgeMs(max) => match parse_log_time_ms(&line.time) {
+                Some(t) if t <= newest_ms => newest_ms - t <= *max,
+                // Unknown time, or a wrap over New Year: keep the line.
+                _ => true,
+            },
+            Test::Package(p) => facts.pid_in_package(p),
+            Test::Pid(p) => line.pid == *p,
+            Test::Tid(t) => line.tid == *t,
+            Test::Is(IsKey::Secret) => facts.has_secret(),
+            Test::Is(k) => facts.kind_is(*k),
+        }
+    }
+}
+
+struct Token {
+    /// The token as typed, for error messages.
+    raw: String,
+    /// The token without quotes.
+    text: String,
+    /// Byte index in `text` of the first unquoted `:`.
+    colon: Option<usize>,
+    unterminated: bool,
+}
+
+fn tokenize(input: &str) -> Vec<Token> {
+    let mut out = vec![];
+    let mut chars = input.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut tok = Token {
+            raw: String::new(),
+            text: String::new(),
+            colon: None,
+            unterminated: false,
+        };
+        let mut in_quote = false;
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() && !in_quote {
+                break;
+            }
+            chars.next();
+            tok.raw.push(c);
+            if c == '"' {
+                in_quote = !in_quote;
+            } else {
+                if c == ':' && !in_quote && tok.colon.is_none() {
+                    tok.colon = Some(tok.text.len());
+                }
+                tok.text.push(c);
+            }
+        }
+        tok.unterminated = in_quote;
+        out.push(tok);
+    }
+    out
+}
+
+fn build_regex(pattern: &str) -> Result<Matcher, String> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(REGEX_LIMIT)
+        .dfa_size_limit(REGEX_LIMIT)
+        .build()
+        .map(Matcher::Re)
+        .map_err(|e| {
+            // The last line of the error is the plain description.
+            let msg = e.to_string();
+            let last = msg.lines().last().unwrap_or("invalid pattern").trim();
+            format!("invalid regular expression: {last}")
+        })
+}
+
+fn parse_level(v: &str) -> Option<LogLevel> {
+    match v.to_ascii_lowercase().as_str() {
+        "v" | "verbose" => Some(LogLevel::Verbose),
+        "d" | "debug" => Some(LogLevel::Debug),
+        "i" | "info" => Some(LogLevel::Info),
+        "w" | "warn" | "warning" => Some(LogLevel::Warn),
+        "e" | "error" => Some(LogLevel::Error),
+        "f" | "fatal" => Some(LogLevel::Fatal),
+        _ => None,
+    }
+}
+
+const AGE_HELP: &str = "age needs a number and s, m, h or d (for example age:5m)";
+
+fn parse_age_ms(v: &str) -> Result<u64, String> {
+    let unit = v.chars().last().ok_or(AGE_HELP)?;
+    let num = &v[..v.len() - unit.len_utf8()];
+    let mult: u64 = match unit {
+        's' => 1_000,
+        'm' => 60_000,
+        'h' => 3_600_000,
+        'd' => 86_400_000,
+        _ => return Err(AGE_HELP.into()),
+    };
+    let n: u64 = num.parse().map_err(|_| AGE_HELP.to_string())?;
+    n.checked_mul(mult)
+        .ok_or_else(|| "age is too large".to_string())
+}
+
+fn parse_is(v: &str) -> Option<IsKey> {
+    match v.to_ascii_lowercase().as_str() {
+        "crash" => Some(IsKey::Crash),
+        "anr" => Some(IsKey::Anr),
+        "stacktrace" => Some(IsKey::Stacktrace),
+        "secret" => Some(IsKey::Secret),
+        "marker" => Some(IsKey::Marker),
+        _ => None,
+    }
+}
+
+const KEYS: [&str; 8] = [
+    "tag", "message", "level", "age", "package", "pid", "tid", "is",
+];
+
+fn parse_token(tok: &Token, context: Option<&str>) -> Result<Option<Condition>, String> {
+    let mut negated = false;
+    let mut text = tok.text.as_str();
+    let mut colon = tok.colon;
+    if let Some(rest) = text.strip_prefix('-')
+        && !rest.is_empty()
+    {
+        negated = true;
+        text = rest;
+        colon = colon.map(|c| c.saturating_sub(1));
+    }
+    // A keyed token has a known key before the first unquoted colon.
+    if let Some(c) = colon
+        && let (Some(key_part), Some(value)) = (text.get(..c), text.get(c + 1..))
+    {
+        let (key, regex) = match key_part.strip_suffix('~') {
+            Some(k) => (k, true),
+            None => (key_part, false),
+        };
+        let key = key.to_ascii_lowercase();
+        if KEYS.contains(&key.as_str()) {
+            if value.is_empty() {
+                return Err(format!("{key}: needs a value"));
+            }
+            let test = keyed(&key, regex, value, context)?;
+            return Ok(Some(Condition { negated, test }));
+        }
+    }
+    if text.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Condition {
+        negated,
+        test: Test::Any(Matcher::Sub(text.to_lowercase())),
+    }))
+}
+
+fn matcher(regex: bool, value: &str) -> Result<Matcher, String> {
+    if regex {
+        build_regex(value)
+    } else {
+        Ok(Matcher::Sub(value.to_lowercase()))
+    }
+}
+
+fn keyed(key: &str, regex: bool, value: &str, context: Option<&str>) -> Result<Test, String> {
+    if regex && !matches!(key, "tag" | "message") {
+        return Err(format!("{key}~: is not supported; use {key}:"));
+    }
+    Ok(match key {
+        "tag" => Test::Tag(matcher(regex, value)?),
+        "message" => Test::Message(matcher(regex, value)?),
+        "level" => Test::Level(
+            parse_level(value).ok_or("level is one of verbose, debug, info, warn, error, fatal")?,
+        ),
+        "age" => Test::AgeMs(parse_age_ms(value)?),
+        "package" => {
+            if value.eq_ignore_ascii_case("mine") {
+                match context {
+                    Some(p) => Test::Package(p.to_string()),
+                    None => return Err("no app selected".into()),
+                }
+            } else {
+                Test::Package(value.to_string())
+            }
+        }
+        "pid" => Test::Pid(
+            value
+                .parse()
+                .map_err(|_| "pid needs a number".to_string())?,
+        ),
+        "tid" => Test::Tid(
+            value
+                .parse()
+                .map_err(|_| "tid needs a number".to_string())?,
+        ),
+        "is" => {
+            Test::Is(parse_is(value).ok_or("is: is one of crash, anr, stacktrace, secret, marker")?)
+        }
+        _ => return Err("unknown key".into()),
+    })
+}
+
+/// Milliseconds since January 1 (of an arbitrary year) for a logcat time
+/// `MM-DD HH:MM:SS.mmm`. Only differences are meaningful (February always
+/// has 29 days here). `None` if the text is not in that form.
+pub fn parse_log_time_ms(time: &str) -> Option<u64> {
+    const DAYS: [u64; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let b = time.as_bytes();
+    if b.len() != 18
+        || b[2] != b'-'
+        || b[5] != b' '
+        || b[8] != b':'
+        || b[11] != b':'
+        || b[14] != b'.'
+    {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<u64> {
+        let s = time.get(r)?;
+        if s.bytes().all(|c| c.is_ascii_digit()) {
+            s.parse().ok()
+        } else {
+            None
+        }
+    };
+    let (mo, d, h, mi, s, ms) = (
+        num(0..2)?,
+        num(3..5)?,
+        num(6..8)?,
+        num(9..11)?,
+        num(12..14)?,
+        num(15..18)?,
+    );
+    if !(1..=12).contains(&mo)
+        || d < 1
+        || d > DAYS[(mo - 1) as usize]
+        || h > 23
+        || mi > 59
+        || s > 60
+    {
+        return None;
+    }
+    let days: u64 = DAYS[..(mo - 1) as usize].iter().sum::<u64>() + (d - 1);
+    Some((((days * 24 + h) * 60 + mi) * 60 + s) * 1000 + ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct Facts {
+        kinds: Vec<IsKey>,
+        secret: bool,
+        pkg: Option<&'static str>,
+    }
+
+    impl LineFacts for Facts {
+        fn kind_is(&self, which: IsKey) -> bool {
+            self.kinds.contains(&which)
+        }
+        fn has_secret(&self) -> bool {
+            self.secret
+        }
+        fn pid_in_package(&self, pkg: &str) -> bool {
+            self.pkg == Some(pkg)
+        }
+    }
+
+    fn line(time: &str, level: LogLevel, tag: &str, message: &str) -> LogLine {
+        LogLine {
+            time: time.into(),
+            pid: 100,
+            tid: 200,
+            level,
+            tag: tag.into(),
+            message: message.into(),
+            process: None,
+        }
+    }
+
+    fn l(tag: &str, message: &str) -> LogLine {
+        line("01-01 10:00:00.000", LogLevel::Info, tag, message)
+    }
+
+    fn ok(q: &str, ln: &LogLine) -> bool {
+        let (query, errors) = LogQuery::parse(q, None);
+        assert!(errors.is_empty(), "{errors:?}");
+        query.matches(ln, &Facts::default(), 0)
+    }
+
+    #[test]
+    fn bare_word_matches_tag_or_message_case_insensitively() {
+        assert!(ok("notes", &l("NotesApp", "x")));
+        assert!(ok("SLOW", &l("t", "a slow query")));
+        assert!(!ok("zzz", &l("t", "a slow query")));
+        assert!(!ok("-slow", &l("t", "a slow query")));
+    }
+
+    #[test]
+    fn key_values_and_negation() {
+        let q = "tag:Notes -message:slow";
+        assert!(ok(q, &l("NotesApp", "fast")));
+        assert!(!ok(q, &l("NotesApp", "slow one")));
+        assert!(!ok(q, &l("Other", "fast")));
+    }
+
+    #[test]
+    fn quoted_values() {
+        let q = "message:\"slow query\"";
+        assert!(ok(q, &l("t", "a slow query here")));
+        assert!(!ok(q, &l("t", "slow and query")));
+        assert!(ok("\"slow query\"", &l("t", "a slow query here")));
+        assert!(ok("message:\"a:b\"", &l("t", "xa:by")));
+    }
+
+    #[test]
+    fn level_is_a_minimum() {
+        let (q, e) = LogQuery::parse("level:warn", None);
+        assert!(e.is_empty());
+        let f = Facts::default();
+        for (lv, want) in [
+            (LogLevel::Info, false),
+            (LogLevel::Warn, true),
+            (LogLevel::Error, true),
+            (LogLevel::Fatal, true),
+        ] {
+            let ln = line("01-01 10:00:00.000", lv, "t", "m");
+            assert_eq!(q.matches(&ln, &f, 0), want);
+        }
+    }
+
+    #[test]
+    fn regex_tokens() {
+        let q = "tag~:^Notes?App$";
+        assert!(ok(q, &l("NoteApp", "x")));
+        assert!(ok(q, &l("NotesApp", "x")));
+        assert!(!ok(q, &l("MyNotesApp", "x")));
+        assert!(!ok("-tag~:^Notes?App$", &l("NotesApp", "x")));
+    }
+
+    #[test]
+    fn age_uses_the_newest_line_not_the_host_clock() {
+        let (q, e) = LogQuery::parse("age:5m", None);
+        assert!(e.is_empty());
+        let newest = parse_log_time_ms("01-01 10:07:00.000").unwrap();
+        let f = Facts::default();
+        let old = line("01-01 10:00:00.000", LogLevel::Info, "t", "m");
+        let new = line("01-01 10:07:00.000", LogLevel::Info, "t", "m");
+        assert!(!q.matches(&old, &f, newest));
+        assert!(q.matches(&new, &f, newest));
+        // A wrap over New Year (line later than the newest) is unknown: kept.
+        let wrapped = line("12-31 23:59:00.000", LogLevel::Info, "t", "m");
+        assert!(q.matches(&wrapped, &f, newest));
+        assert!(q.matches(&line("garbage", LogLevel::Info, "t", "m"), &f, newest));
+    }
+
+    #[test]
+    fn age_errors() {
+        for bad in [
+            "age:",
+            "age:5",
+            "age:m",
+            "age:5x",
+            "age:-5m",
+            "age:99999999999999999999d",
+            "age:5é",
+        ] {
+            let (q, e) = LogQuery::parse(bad, None);
+            assert_eq!(e.len(), 1, "{bad}");
+            assert!(q.is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn package_mine_uses_the_context() {
+        let (q, e) = LogQuery::parse("package:mine level:error", None);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].reason, "no app selected");
+        // The rest still applies.
+        let f = Facts::default();
+        assert!(!q.matches(&l("t", "m"), &f, 0));
+        let (q, e) = LogQuery::parse("package:mine", Some("com.a"));
+        assert!(e.is_empty());
+        let mine = Facts {
+            pkg: Some("com.a"),
+            ..Facts::default()
+        };
+        assert!(q.matches(&l("t", "m"), &mine, 0));
+        assert!(!q.matches(&l("t", "m"), &f, 0));
+        let (q, _) = LogQuery::parse("package:com.b", None);
+        assert!(!q.matches(&l("t", "m"), &mine, 0));
+    }
+
+    #[test]
+    fn pid_and_tid_numbers() {
+        assert!(ok("pid:100", &l("t", "m")));
+        assert!(!ok("pid:101", &l("t", "m")));
+        assert!(ok("tid:200", &l("t", "m")));
+        assert!(!ok("-tid:200", &l("t", "m")));
+        let (_, e) = LogQuery::parse("pid:abc tid:-1", None);
+        assert_eq!(e.len(), 2);
+    }
+
+    #[test]
+    fn is_keys_go_through_line_facts() {
+        let ln = l("t", "m");
+        let f = Facts {
+            kinds: vec![IsKey::Crash],
+            secret: true,
+            ..Facts::default()
+        };
+        for (q, want) in [
+            ("is:crash", true),
+            ("is:anr", false),
+            ("is:secret", true),
+            ("-is:crash", false),
+            ("is:stacktrace", false),
+            ("is:marker", false),
+        ] {
+            let (query, e) = LogQuery::parse(q, None);
+            assert!(e.is_empty(), "{q}");
+            assert_eq!(query.matches(&ln, &f, 0), want, "{q}");
+        }
+        assert_eq!(LogQuery::parse("is:nonsense", None).1.len(), 1);
+    }
+
+    #[test]
+    fn invalid_regex_reports_and_rest_applies() {
+        let (q, e) = LogQuery::parse("tag~:( level:error", None);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].token, "tag~:(");
+        assert!(e[0].reason.starts_with("invalid regular expression"));
+        let f = Facts::default();
+        assert!(!q.matches(&l("t", "m"), &f, 0));
+        let err = line("01-01 10:00:00.000", LogLevel::Error, "t", "m");
+        assert!(q.matches(&err, &f, 0));
+    }
+
+    #[test]
+    fn oversize_regex_is_an_error() {
+        let (q, e) = LogQuery::parse("message~:\\w{1000}{1000}", None);
+        assert_eq!(e.len(), 1);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn pathological_regex_is_bounded() {
+        let (q, e) = LogQuery::parse("message~:(a+)+$", None);
+        assert!(e.is_empty(), "{e:?}");
+        let ln = l("t", &"a".repeat(100_000));
+        let start = Instant::now();
+        assert!(q.matches(&ln, &Facts::default(), 0));
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn overlong_query_is_refused() {
+        let (q, e) = LogQuery::parse(&"a ".repeat(251), None);
+        assert_eq!(e.len(), 1);
+        assert!(q.is_empty());
+        let (q, e) = LogQuery::parse(&"a".repeat(500), None);
+        assert!(e.is_empty());
+        assert!(!q.is_empty());
+    }
+
+    #[test]
+    fn unbalanced_quote_is_an_error_not_a_panic() {
+        let (q, e) = LogQuery::parse("level:error message:\"slow query", None);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].reason, "unbalanced quote");
+        assert!(!q.is_empty());
+        for text in [
+            "\"", "-", "-\"", ":", "~:", "tag:", "-tag~:", "\"\"", "tag:\"\"", "é:é", "-:", "-é:x",
+        ] {
+            let _ = LogQuery::parse(text, None);
+        }
+    }
+
+    #[test]
+    fn empty_and_odd_tokens() {
+        let (q, e) = LogQuery::parse("   ", None);
+        assert!(q.is_empty() && e.is_empty());
+        let (_, e) = LogQuery::parse("tag:", None);
+        assert_eq!(e.len(), 1);
+        // Unknown keys are plain words (URLs, times).
+        assert!(ok("http://x", &l("t", "see http://x now")));
+        assert!(ok("12:30", &l("t", "at 12:30")));
+        assert_eq!(LogQuery::parse("pid~:1", None).1.len(), 1);
+    }
+
+    #[test]
+    fn log_time_parses() {
+        assert_eq!(parse_log_time_ms("01-01 00:00:00.000"), Some(0));
+        assert_eq!(parse_log_time_ms("01-01 00:00:01.500"), Some(1500));
+        assert_eq!(parse_log_time_ms("01-02 00:00:00.000"), Some(86_400_000));
+        assert_eq!(parse_log_time_ms("13-01 00:00:00.000"), None);
+        assert_eq!(parse_log_time_ms("01-01 24:00:00.000"), None);
+        assert_eq!(parse_log_time_ms("nope"), None);
+        assert_eq!(parse_log_time_ms("01-01 00:00:00.00é"), None);
+    }
+}

@@ -1,6 +1,7 @@
 //! App settings, stored as TOML at `AppPaths::settings_file`.
 
-use aemu_sdk::Channel;
+use crate::logquery::MAX_QUERY_CHARS;
+use aemu_sdk::{Channel, UserError};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
@@ -17,6 +18,18 @@ pub const DEFAULT_PANEL_WIDTH: u16 = 440;
 /// The least and the most the developer panel can be dragged to.
 pub const MIN_PANEL_WIDTH: u16 = 320;
 pub const MAX_PANEL_WIDTH: u16 = 1000;
+
+/// The most saved log filters.
+pub const MAX_SAVED_FILTERS: usize = 50;
+/// The longest saved filter name, in characters.
+const MAX_FILTER_NAME_CHARS: usize = 40;
+
+/// A named log query the user saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedFilter {
+    pub name: String,
+    pub query: String,
+}
 
 /// `width` within the panel's limits.
 pub fn clamp_panel_width(width: u16) -> u16 {
@@ -37,6 +50,9 @@ pub struct Settings {
     /// The developer panel's width in points, the same for every device
     /// (default 440). Set by dragging the window's edge, not in the dialog.
     pub panel_width: u16,
+    /// Named log queries (default none; at most 50). Edited from the log
+    /// panel, not in the settings dialog, which must carry them through.
+    pub saved_filters: Vec<SavedFilter>,
 }
 
 impl Default for Settings {
@@ -46,6 +62,7 @@ impl Default for Settings {
             channel: Channel::Stable,
             stop_devices_on_quit: true,
             panel_width: DEFAULT_PANEL_WIDTH,
+            saved_filters: vec![],
         }
     }
 }
@@ -58,6 +75,7 @@ struct SettingsFile {
     channel: Option<String>,
     stop_devices_on_quit: Option<bool>,
     panel_width: Option<u16>,
+    saved_filters: Option<Vec<SavedFilter>>,
 }
 
 fn channel_name(c: Channel) -> &'static str {
@@ -100,6 +118,51 @@ impl Settings {
     /// Whether these values may be saved.
     pub fn validate(&self) -> Result<(), String> {
         adb_port_problem(self.adb_port).map_or(Ok(()), Err)
+    }
+
+    /// Adds a saved log filter. Name and query are trimmed; empty or
+    /// duplicate (ignoring case) names, control characters, an overlong name
+    /// or query and a 51st filter are refused.
+    pub fn add_saved_filter(&mut self, name: &str, query: &str) -> Result<(), UserError> {
+        let (name, query) = (name.trim(), query.trim());
+        let refuse = |why: &str| UserError {
+            title: "Can't save this filter".into(),
+            next_step: why.into(),
+            details: String::new(),
+        };
+        if name.is_empty() || query.is_empty() {
+            return Err(refuse("Give the filter a name and a query."));
+        }
+        if name.chars().count() > MAX_FILTER_NAME_CHARS {
+            return Err(refuse(&format!(
+                "Use a name of at most {MAX_FILTER_NAME_CHARS} characters."
+            )));
+        }
+        if query.chars().count() > MAX_QUERY_CHARS {
+            return Err(refuse(&format!(
+                "Use a query of at most {MAX_QUERY_CHARS} characters."
+            )));
+        }
+        if name.chars().chain(query.chars()).any(char::is_control) {
+            return Err(refuse("Remove line breaks and control characters."));
+        }
+        if self
+            .saved_filters
+            .iter()
+            .any(|f| f.name.to_lowercase() == name.to_lowercase())
+        {
+            return Err(refuse("A filter with that name exists; pick another name."));
+        }
+        if self.saved_filters.len() >= MAX_SAVED_FILTERS {
+            return Err(refuse(&format!(
+                "At most {MAX_SAVED_FILTERS} filters can be saved; delete one first."
+            )));
+        }
+        self.saved_filters.push(SavedFilter {
+            name: name.into(),
+            query: query.into(),
+        });
+        Ok(())
     }
 
     /// Reads the settings. A missing file gives the defaults; an unreadable or
@@ -145,7 +208,7 @@ impl Settings {
             },
             None => defaults.adb_port,
         };
-        let settings = Settings {
+        let mut settings = Settings {
             adb_port,
             channel,
             stop_devices_on_quit: file
@@ -154,7 +217,14 @@ impl Settings {
             panel_width: file
                 .panel_width
                 .map_or(defaults.panel_width, clamp_panel_width),
+            saved_filters: vec![],
         };
+        for f in file.saved_filters.unwrap_or_default() {
+            // A hand-edited or damaged entry is dropped, not a broken file.
+            if settings.add_saved_filter(&f.name, &f.query).is_err() {
+                warnings.push(format!("ignored saved filter {:?}", f.name));
+            }
+        }
         let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         (settings, warning)
     }
@@ -167,6 +237,7 @@ impl Settings {
             channel: Some(channel_name(self.channel).to_string()),
             stop_devices_on_quit: Some(self.stop_devices_on_quit),
             panel_width: Some(clamp_panel_width(self.panel_width)),
+            saved_filters: Some(self.saved_filters.clone()),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
@@ -229,6 +300,51 @@ mod tests {
         std::fs::write(&path, "panel_width = -3\n").unwrap();
         let (s, warning) = Settings::load(&path);
         assert_eq!(s.panel_width, 440);
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn saved_filters_are_validated_and_roundtrip_through_the_settings_file() {
+        let mut s = Settings::default();
+        assert!(s.saved_filters.is_empty());
+        s.add_saved_filter("  Errors  ", "  level:error  ").unwrap();
+        assert_eq!(
+            s.saved_filters,
+            vec![SavedFilter {
+                name: "Errors".into(),
+                query: "level:error".into()
+            }]
+        );
+        assert!(s.add_saved_filter("", "x").is_err());
+        assert!(s.add_saved_filter("   ", "x").is_err());
+        assert!(s.add_saved_filter("errors", "x").is_err(), "duplicate");
+        assert!(s.add_saved_filter("Long", &"a".repeat(501)).is_err());
+        assert!(s.add_saved_filter(&"n".repeat(41), "x").is_err());
+        assert!(s.add_saved_filter("Bad\nname", "x").is_err());
+        assert!(s.add_saved_filter("Empty query", "  ").is_err());
+        s.add_saved_filter(&"n".repeat(40), &"a".repeat(500))
+            .unwrap();
+        for i in 0..MAX_SAVED_FILTERS - 2 {
+            s.add_saved_filter(&format!("f{i}"), "x").unwrap();
+        }
+        assert_eq!(s.saved_filters.len(), MAX_SAVED_FILTERS);
+        assert!(s.add_saved_filter("one more", "x").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        s.save(&path).unwrap();
+        let (back, warning) = Settings::load(&path);
+        assert_eq!(warning, None);
+        assert_eq!(back, s);
+
+        // A damaged entry is dropped with a warning; the rest loads.
+        std::fs::write(
+            &path,
+            "[[saved_filters]]\nname = \"\"\nquery = \"x\"\n[[saved_filters]]\nname = \"ok\"\nquery = \"y\"\n",
+        )
+        .unwrap();
+        let (back, warning) = Settings::load(&path);
+        assert_eq!(back.saved_filters.len(), 1);
         assert!(warning.is_some());
     }
 }
