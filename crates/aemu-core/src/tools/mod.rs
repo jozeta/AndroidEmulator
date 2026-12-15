@@ -1,7 +1,8 @@
 //! Developer tools on a running device: install apps, control apps, and (in
 //! later tasks) files, processes, logcat and a shell. The UI sends
 //! `Command::Tool { id, cmd }` and gets `Event::Tool { id, update }` back;
-//! every failure is a `ToolUpdate::Failed` (`AppsFailed` for `ListApps`),
+//! every failure is a `ToolUpdate::Failed` (`AppsFailed` for `ListApps`, `LogcatFailed` for
+//! `StartLogcat`),
 //! never an `Event::Error`, so the tool's window can show it where it
 //! happened.
 
@@ -136,6 +137,9 @@ pub enum ToolUpdate {
     /// `ListApps` failed (a plain `Failed` could answer any command; the
     /// Apps tab must know its list won't come).
     AppsFailed(UserError),
+    /// `StartLogcat` failed: no stream is running, and no `LogcatEnded`
+    /// will follow.
+    LogcatFailed(UserError),
 }
 
 /// A running device as the tools reach it.
@@ -282,10 +286,12 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     }
     let core = core.clone();
     let lists_apps = matches!(cmd, ToolCommand::ListApps { .. });
+    let starts_logcat = matches!(cmd, ToolCommand::StartLogcat);
     tokio::spawn(async move {
         let updates = match run(&core, &id, cmd, ticket).await {
             Ok(u) => u,
             Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
+            Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
             Err(e) => vec![ToolUpdate::Failed(e)],
         };
         for update in updates {

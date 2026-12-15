@@ -200,13 +200,13 @@ elsewhere (the list refreshes by itself after an install). Each row has **Launch
 to `Downloads/AndroidEmulator` (see Configuration). Export data saves the app's private folder as a
 `.tar`; on Play Store devices that works only for debuggable apps (no root).
 
-**Logcat.** The Logcat tab streams the device's log as it is written. Pick a level (V to F: that
+**Logcat.** The Logcat tab shows the device's log as it is written. The log streams while the panel is open (on any tab) and stops when you close it; opening the panel again starts a fresh, empty log. Pick a level (V to F: that
 level and above), and narrow the lines by **Package** (the app and its processes), **Tag** and
 **Text** (case-insensitive; text also matches the tag). Errors and fatals are red, warnings amber.
 **Pause** stops the list (new lines are still collected and the header counts them) and **Resume**
 adds them; **Clear** empties the list. **Save** writes the lines the filters show to
 `Downloads/AndroidEmulator`. The newest 20 000 lines are kept; the header says how many older ones
-were dropped. If the stream ends while the device runs, **Restart** starts it again. In a text
+were dropped. If the stream ends or can't start, the tab says so and **Restart** starts it again. In a text
 field, Escape only leaves the field; the next Escape goes to the device as Back.
 
 **Hide the library.** While a device window is open, closing the library window only hides it:

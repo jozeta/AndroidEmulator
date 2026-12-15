@@ -819,7 +819,11 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         .frame(egui::Frame::new().fill(p.sidebar))
         .show(ui, |ui| toolbar_ui(ui, id, st, out));
     // After the toolbar, whose Developer tools button may have toggled it.
+    let panel_was_shown = st.panel_shown;
     sync_panel(&ctx, st, running);
+    if panel_was_shown && !st.panel_shown {
+        st.tools.panel_closed(id, out);
+    }
     if st.panel_shown {
         let kind = st.device.kind;
         // Declared after the toolbar: it sits to the toolbar's left. Fixed
@@ -3436,6 +3440,90 @@ mod tests {
         assert_eq!(lock(&w.state).tools.apps.filter, "x");
         let (out, _) = pass_in(&ctx, &w, vec![key(egui::Key::Escape)], 1.3, wide, None);
         assert_eq!(escapes(&out), 1, "{out:?}");
+    }
+
+    #[test]
+    fn escape_after_clicking_the_screen_reaches_the_device_once() {
+        let ctx = Context::default();
+        let (w, wide) = window_with_panel(&ctx);
+        for i in 0..3 {
+            pass_in(&ctx, &w, vec![], 1.02 + f64::from(i) * 0.01, wide, None);
+        }
+        let filter = ctx
+            .read_response(crate::panels::apps::filter_id("d"))
+            .expect("filter drawn")
+            .rect
+            .center();
+        click_in(&ctx, &w, wide, filter, 1.1);
+        let screen = lock(&w.state).screen_area.expect("screen").center();
+        click_in(&ctx, &w, wide, screen, 1.2);
+        let (out, _) = pass_in(&ctx, &w, vec![key(egui::Key::Escape)], 1.3, wide, None);
+        assert_eq!(escapes(&out), 1, "{out:?}");
+    }
+
+    fn start_count(out: &[Command]) -> usize {
+        out.iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Tool {
+                        cmd: aemu_core::ToolCommand::StartLogcat,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    fn stop_count(out: &[Command]) -> usize {
+        out.iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Tool {
+                        cmd: aemu_core::ToolCommand::StopLogcat,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn closing_the_panel_stops_logcat_and_reopening_starts_it_afresh() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        // The stream runs on any tab, not only on Logcat.
+        w.open_panel(PanelKind::Apps);
+        let size = vec2(884.0, 800.0);
+        let (out, _) = pass_in(&ctx, &w, vec![], 1.0, size, None);
+        assert_eq!(start_count(&out), 1, "{out:?}");
+        let line = aemu_core::LogLine {
+            time: "12-15 10:00:00.000".into(),
+            pid: 1,
+            tid: 1,
+            level: aemu_core::LogLevel::Info,
+            tag: "T".into(),
+            message: "old".into(),
+            process: None,
+        };
+        lock(&w.state)
+            .tools
+            .apply(ToolUpdate::Logcat(vec![line.clone(), line]));
+        assert_eq!(lock(&w.state).tools.logcat.buffer.len(), 2);
+        lock(&w.state).tools.panel = None;
+        let (out, _) = pass_in(&ctx, &w, vec![], 1.1, size, None);
+        assert_eq!((stop_count(&out), start_count(&out)), (1, 0), "{out:?}");
+        let (out, _) = pass_in(&ctx, &w, vec![], 1.2, size, None);
+        assert_eq!(stop_count(&out), 0, "only once: {out:?}");
+        w.open_panel(PanelKind::Apps);
+        let mut out = vec![];
+        for i in 0..3 {
+            let t = 1.3 + f64::from(i) * 0.1;
+            out.extend(pass_in(&ctx, &w, vec![], t, size, None).0);
+        }
+        assert_eq!((start_count(&out), stop_count(&out)), (1, 0), "{out:?}");
+        assert_eq!(lock(&w.state).tools.logcat.buffer.len(), 0, "afresh");
     }
 
     #[test]

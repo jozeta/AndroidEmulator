@@ -801,6 +801,20 @@ fn logcat_batches_are_bounded() {
 }
 
 #[test]
+fn a_failed_logcat_start_is_reported_as_such() {
+    let mut h = Harness::new();
+    let id = h.create("Phone");
+    h.start(h.options("sleep 600 &\nwait"));
+    tool(&h, &id, ToolCommand::StartLogcat);
+    let u = h.wait_tool(&id, any_update);
+    let ToolUpdate::LogcatFailed(e) = u else {
+        panic!("expected a failed logcat start, got {u:?}");
+    };
+    assert!(e.title.contains("isn't running"), "{e:?}");
+    h.quit(true);
+}
+
+#[test]
 fn logcat_end_is_reported_when_adb_exits() {
     let mut h = Harness::new();
     h.with_adb(&[

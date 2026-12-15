@@ -179,6 +179,7 @@ impl Tools {
             ToolUpdate::Apps(apps) => self.apps.set_apps(apps),
             ToolUpdate::Logcat(lines) => self.logcat.buffer.push(lines),
             ToolUpdate::LogcatEnded => self.logcat.stream_ended(),
+            ToolUpdate::LogcatFailed(e) => self.logcat.failed(&e),
             // The tabs that show these come later.
             ToolUpdate::Files { .. }
             | ToolUpdate::Processes(_)
@@ -197,6 +198,11 @@ impl Tools {
             return None;
         }
         self.notice.as_ref()
+    }
+
+    /// The panel closed (or the window left it): the log stops streaming.
+    pub fn panel_closed(&mut self, id: &str, out: &mut Vec<Command>) {
+        self.logcat.panel_closed(id, out);
     }
 
     /// The device stopped: what the tabs showed is out of date.
@@ -284,6 +290,8 @@ impl Tools {
         if self.notice_ui(ui, now) {
             ui.add_space(6.0);
         }
+        // The log streams while the panel is open, whatever the tab.
+        self.logcat.ensure_started(id, out);
         let Some(kind) = self.panel else {
             return;
         };

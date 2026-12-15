@@ -7,7 +7,7 @@
 
 use crate::theme;
 use crate::widgets::{muted, truncate};
-use aemu_core::{Command, LogLevel, LogLine, ToolCommand, format_threadtime};
+use aemu_core::{Command, LogLevel, LogLine, ToolCommand, UserError, format_threadtime};
 use egui::{Color32, ComboBox, Label, RichText, ScrollArea, TextEdit, Ui};
 use std::collections::VecDeque;
 
@@ -78,7 +78,8 @@ pub struct LogBuffer {
     live: VecDeque<LogLine>,
     held: VecDeque<LogLine>,
     paused: bool,
-    /// Lines dropped because the buffer was full.
+    /// Lines dropped because the buffer was full (live or held), since the
+    /// last clear; a line is counted once, when it falls off a queue.
     pub dropped: u64,
     /// The filter the cached indices belong to, and the indices.
     cache: Option<(LogFilter, Vec<usize>)>,
@@ -147,9 +148,10 @@ impl LogBuffer {
         self.live.get(index)
     }
 
-    /// Indices into the live queue of the lines matching `f`; kept until the
-    /// filter changes and extended as lines arrive.
-    pub fn filtered(&mut self, f: &LogFilter) -> &[usize] {
+    /// Brings the filtered view up to date for `f`: kept while the filter
+    /// is the same and extended as lines arrive, so this is cheap to call
+    /// every frame.
+    pub fn ensure_filtered(&mut self, f: &LogFilter) {
         let stale = self.cache.as_ref().is_none_or(|(cached, _)| cached != f);
         if stale {
             let indices = (0..self.live.len())
@@ -157,7 +159,18 @@ impl LogBuffer {
                 .collect();
             self.cache = Some((f.clone(), indices));
         }
+    }
+
+    /// The indices into the live queue of the lines the last
+    /// [`ensure_filtered`](Self::ensure_filtered) filter matches.
+    pub fn filtered_indices(&self) -> &[usize] {
         self.cache.as_ref().map_or(&[], |(_, v)| v.as_slice())
+    }
+
+    /// [`ensure_filtered`](Self::ensure_filtered), then the indices.
+    pub fn filtered(&mut self, f: &LogFilter) -> &[usize] {
+        self.ensure_filtered(f);
+        self.filtered_indices()
     }
 
     /// The lines matching `f` as `logcat -v threadtime` text.
@@ -186,6 +199,8 @@ pub struct LogcatView {
     pub running: bool,
     /// The stream ended while the device runs.
     pub ended: bool,
+    /// Why the stream couldn't start, if it couldn't.
+    pub failure: Option<String>,
 }
 
 impl LogcatView {
@@ -194,23 +209,66 @@ impl LogcatView {
         self.ended = true;
     }
 
-    /// The device stopped: the stream starts again when the tab shows on a
-    /// running device.
+    /// `StartLogcat` failed: nothing runs, and the tab says why.
+    pub fn failed(&mut self, e: &UserError) {
+        self.stream_ended();
+        self.failure = Some(format!("{} {}", e.title, e.next_step).trim().to_string());
+    }
+
+    /// The device stopped: the stream starts again when the panel shows on
+    /// a running device.
     pub fn device_stopped(&mut self) {
         self.running = false;
         self.ended = false;
+        self.failure = None;
     }
 
-    fn start(&mut self, id: &str, out: &mut Vec<Command>) {
+    /// The panel closed: the stream stops (the log is dropped when it
+    /// starts again, see [`start`](Self::start)).
+    pub fn panel_closed(&mut self, id: &str, out: &mut Vec<Command>) {
+        if self.running {
+            out.push(tool(id, ToolCommand::StopLogcat));
+        }
+        self.device_stopped();
+    }
+
+    /// Starts the stream with an empty log: logcat replays its backlog, so
+    /// older lines would show twice.
+    pub fn start(&mut self, id: &str, out: &mut Vec<Command>) {
+        self.buffer.clear();
+        self.buffer.set_paused(false);
         self.running = true;
         self.ended = false;
+        self.failure = None;
         out.push(tool(id, ToolCommand::StartLogcat));
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+    /// Starts the stream if the panel is showing and none runs.
+    pub fn ensure_started(&mut self, id: &str, out: &mut Vec<Command>) {
         if !self.running && !self.ended {
             self.start(id, out);
         }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        self.buffer.set_paused(!self.buffer.paused());
+    }
+
+    /// Whether Save has lines to write.
+    pub fn can_save(&mut self) -> bool {
+        !self.buffer.filtered(&self.filter).is_empty()
+    }
+
+    /// Asks the core to write the filtered lines to a file.
+    pub fn save(&mut self, id: &str, out: &mut Vec<Command>) {
+        if self.can_save() {
+            let text = self.buffer.export_text(&self.filter);
+            out.push(tool(id, ToolCommand::SaveLog(text)));
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        self.buffer.ensure_filtered(&self.filter);
         self.toolbar(ui, id, out);
         ui.add_space(2.0);
         let header = if self.buffer.paused() {
@@ -229,7 +287,7 @@ impl LogcatView {
         );
         if self.ended {
             ui.horizontal(|ui| {
-                ui.label("Logcat stopped.");
+                ui.label(self.failure.as_deref().unwrap_or("Logcat stopped."));
                 if ui.button("Restart").clicked() {
                     self.start(id, out);
                 }
@@ -240,11 +298,16 @@ impl LogcatView {
             muted(ui, "Waiting for log lines…");
             return;
         }
+        self.buffer.ensure_filtered(&self.filter);
+        let indices = self.buffer.filtered_indices();
+        if indices.is_empty() {
+            muted(ui, "No lines match the filters.");
+            return;
+        }
         let p = theme::palette_of(ui);
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         let row_height = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().item_spacing.y;
-        let LogcatView { buffer, filter, .. } = self;
-        let indices: Vec<usize> = buffer.filtered(filter).to_vec();
+        let buffer = &self.buffer;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(true)
@@ -288,18 +351,18 @@ impl LogcatView {
                 "Pause"
             };
             if ui.button(label).clicked() {
-                self.buffer.set_paused(!self.buffer.paused());
+                self.toggle_pause();
             }
             if ui.button("Clear").clicked() {
                 self.buffer.clear();
             }
-            let any = !self.buffer.filtered(&self.filter).is_empty();
+            // The filter may have just changed: settle it before asking.
+            let any = self.can_save();
             let save = ui
                 .add_enabled(any, egui::Button::new("Save"))
                 .on_disabled_hover_text("There are no lines to save");
             if save.clicked() {
-                let text = self.buffer.export_text(&self.filter);
-                out.push(tool(id, ToolCommand::SaveLog(text)));
+                self.save(id, out);
             }
         });
     }
@@ -331,18 +394,20 @@ fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) {
 }
 
 fn row(ui: &mut Ui, l: &LogLine, color: Option<Color32>) {
-    let full = format_threadtime(l);
-    let mut text = RichText::new(truncate(&full, ROW_LIMIT)).monospace();
+    let mut text = RichText::new(truncate(&format_threadtime(l), ROW_LIMIT)).monospace();
     if let Some(c) = color {
         text = text.color(c);
     }
-    ui.add(Label::new(text).truncate())
-        .on_hover_text(truncate(&full, HOVER_LIMIT));
+    // The longer text is only built while the pointer is on the row.
+    ui.add(Label::new(text).truncate()).on_hover_ui(|ui| {
+        ui.label(truncate(&format_threadtime(l), HOVER_LIMIT));
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aemu_core::UserError;
 
     fn line(n: usize) -> LogLine {
         LogLine {
@@ -529,5 +594,114 @@ mod tests {
         b.clear();
         assert_eq!((b.len(), b.dropped), (0, 0));
         assert_eq!(b.export_text(&LogFilter::default()), "");
+    }
+
+    fn kinds(out: &[Command]) -> Vec<&'static str> {
+        commands(out)
+            .into_iter()
+            .map(|c| match c {
+                ToolCommand::StartLogcat => "start",
+                ToolCommand::StopLogcat => "stop",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    fn commands(out: &[Command]) -> Vec<&ToolCommand> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Tool { cmd, .. } => Some(cmd),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pause_resume_and_clear_while_paused() {
+        let mut v = LogcatView::default();
+        v.buffer.push(lines(0..3));
+        v.toggle_pause();
+        assert!(v.buffer.paused());
+        v.buffer.push(lines(3..8));
+        assert_eq!((v.buffer.len(), v.buffer.held()), (3, 5));
+        // Clear empties the list and the lines waiting; it stays paused.
+        v.buffer.clear();
+        assert_eq!((v.buffer.len(), v.buffer.held()), (0, 0));
+        assert!(v.buffer.paused());
+        v.buffer.push(lines(8..10));
+        v.toggle_pause();
+        assert_eq!((v.buffer.paused(), v.buffer.len()), (false, 2));
+    }
+
+    #[test]
+    fn restart_after_the_stream_ended_starts_with_an_empty_log() {
+        let mut v = LogcatView::default();
+        let mut out = vec![];
+        v.ensure_started("d", &mut out);
+        v.ensure_started("d", &mut out);
+        assert_eq!(kinds(&out), ["start"], "once");
+        v.buffer.push(lines(0..4));
+        v.stream_ended();
+        let mut out = vec![];
+        // An ended stream isn't restarted by itself, only by Restart.
+        v.ensure_started("d", &mut out);
+        assert!(out.is_empty());
+        v.start("d", &mut out);
+        assert_eq!(kinds(&out), ["start"]);
+        assert_eq!(v.buffer.len(), 0);
+        assert!(v.running && !v.ended);
+    }
+
+    #[test]
+    fn a_failed_start_says_why_and_can_restart() {
+        let mut v = LogcatView::default();
+        let mut out = vec![];
+        v.ensure_started("d", &mut out);
+        v.failed(&UserError {
+            title: "Couldn't start logcat".into(),
+            next_step: "Try again in a moment.".into(),
+            details: String::new(),
+        });
+        assert!(!v.running && v.ended);
+        assert_eq!(
+            v.failure.as_deref(),
+            Some("Couldn't start logcat Try again in a moment.")
+        );
+        let mut out = vec![];
+        v.start("d", &mut out);
+        assert!(v.failure.is_none() && v.running);
+    }
+
+    #[test]
+    fn the_panel_closing_stops_the_stream_once() {
+        let mut v = LogcatView::default();
+        let mut out = vec![];
+        v.panel_closed("d", &mut out);
+        assert!(out.is_empty(), "nothing runs");
+        v.ensure_started("d", &mut out);
+        let mut out = vec![];
+        v.panel_closed("d", &mut out);
+        v.panel_closed("d", &mut out);
+        assert_eq!(kinds(&out), ["stop"]);
+        assert!(!v.running && !v.ended);
+    }
+
+    #[test]
+    fn save_sends_only_the_filtered_lines_and_needs_some() {
+        let mut v = LogcatView::default();
+        let mut out = vec![];
+        assert!(!v.can_save());
+        v.save("d", &mut out);
+        assert!(out.is_empty(), "nothing to save");
+        v.buffer.push(fixture());
+        v.filter.min_level = LogLevel::Error;
+        v.save("d", &mut out);
+        let [ToolCommand::SaveLog(text)] = commands(&out).as_slice() else {
+            panic!("{out:?}");
+        };
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("FATAL EXCEPTION") && text.contains("SIGABRT"));
+        v.filter.text = "nomatch".into();
+        assert!(!v.can_save());
     }
 }
