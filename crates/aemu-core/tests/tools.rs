@@ -2378,6 +2378,14 @@ fn root_in_the_adb_tab_ends_the_shell_because_adbd_restarted() {
     h.quit(true);
 }
 
+/// A device whose `readlink -f` answers `path` for itself.
+fn resolves(path: &str) -> AdbRule {
+    AdbRule::ok(
+        &format!("*\"'readlink' '-f' '--' '{path}'\"*"),
+        &format!("{path}\n"),
+    )
+}
+
 fn file_op_failure(u: ToolUpdate) -> UserError {
     match u {
         ToolUpdate::Failed(e) => e,
@@ -2388,7 +2396,7 @@ fn file_op_failure(u: ToolUpdate) -> UserError {
 #[test]
 fn delete_runs_rm_with_the_path_as_one_argument_and_names_the_folder_to_reload() {
     let mut h = Harness::new();
-    h.with_adb(&[]);
+    h.with_adb(&[resolves("/sdcard/Download")]);
     let id = h.running(DeviceKind::Research);
     let path = "/sdcard/Download/a b'; reboot ;'";
     tool(
@@ -2434,7 +2442,7 @@ fn protected_paths_are_refused_before_adb() {
             ToolCommand::FileOp(FileOpRequest::Delete(p.into())),
         );
         let e = file_op_failure(h.wait_tool(&id, any_update));
-        assert_eq!(e.title, "That item is protected", "{p}");
+        assert_eq!(e.title, "That item is outside app and user storage", "{p}");
     }
     let text = log_text(&h);
     assert!(!text.contains("'rm'"), "{text}");
@@ -2446,6 +2454,7 @@ fn rename_checks_the_name_and_never_overwrites() {
     let mut h = Harness::new();
     // `test -e` succeeds only for the name that exists.
     h.with_adb(&[
+        resolves("/sdcard"),
         AdbRule::ok("*\"'test' '-e' '/sdcard/taken'\"*", ""),
         AdbRule::ok("*\"'test'\"*", "").exit(1),
     ]);
@@ -2495,7 +2504,7 @@ fn rename_checks_the_name_and_never_overwrites() {
 #[test]
 fn new_folder_name_is_validated() {
     let mut h = Harness::new();
-    h.with_adb(&[]);
+    h.with_adb(&[resolves("/sdcard")]);
     let id = h.running(DeviceKind::Research);
     for bad in ["a/b", "..", "", "x\ry"] {
         tool(
@@ -2530,7 +2539,7 @@ fn new_folder_name_is_validated() {
 #[test]
 fn delete_goes_through_run_as_for_a_debuggable_app_on_play_store() {
     let mut h = Harness::new();
-    h.with_adb(&[]);
+    h.with_adb(&[resolves("/data/data/com.x/files"), resolves("/sdcard")]);
     let id = h.running(DeviceKind::PlayStore);
     tool(
         &h,
@@ -2559,9 +2568,12 @@ fn delete_goes_through_run_as_for_a_debuggable_app_on_play_store() {
 #[test]
 fn a_failed_delete_is_a_notice_and_ends_the_busy_state() {
     let mut h = Harness::new();
-    h.with_adb(&[AdbRule::ok("*\"'rm'\"*", "")
-        .exit(1)
-        .then("echo 'rm: /sdcard/a: Read-only file system' >&2")]);
+    h.with_adb(&[
+        resolves("/sdcard"),
+        AdbRule::ok("*\"'rm'\"*", "")
+            .exit(1)
+            .then("echo 'rm: /sdcard/a: Read-only file system' >&2"),
+    ]);
     let id = h.running(DeviceKind::Research);
     tool(
         &h,
@@ -2594,5 +2606,36 @@ fn files_of_an_app_are_listed_through_run_as_with_their_context() {
     };
     assert!(listing.entries.iter().any(|e| e.context.is_some()));
     assert!(log_text(&h).contains("'run-as' 'com.x' 'ls' '-labZ' '/data/data/com.x/'"));
+    h.quit(true);
+}
+
+#[test]
+fn a_link_out_of_user_storage_is_refused_and_resolve_item_says_where_an_item_is() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(
+            "*\"'readlink' '-f' '--' '/sdcard/evil'\"*",
+            "/data/system\n",
+        ),
+        AdbRule::ok(
+            "*\"'readlink' '-f' '--' '/sdcard/real'\"*",
+            "/storage/emulated/0/Real\n",
+        ),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::Delete("/sdcard/evil/packages.xml".into())),
+    );
+    let e = file_op_failure(h.wait_tool(&id, any_update));
+    assert_eq!(e.title, "That item is outside app and user storage");
+    assert!(!log_text(&h).contains("'rm'"));
+    tool(&h, &id, ToolCommand::ResolveItem("/sdcard/real/a".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::ItemResolved { path, resolved } if path == "/sdcard/real/a" && resolved == "/storage/emulated/0/Real/a"),
+        "{u:?}"
+    );
     h.quit(true);
 }

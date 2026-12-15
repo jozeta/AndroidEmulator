@@ -453,6 +453,43 @@ fn join(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
 }
 
+/// The title and next step shown for a change outside the user areas.
+fn outside_user_storage() -> UserError {
+    uerr(
+        "That item is outside app and user storage",
+        "Use the Shell tab for system files.",
+        "",
+    )
+}
+
+/// Where `path` really is (see `ToolCommand::ResolveItem`).
+pub(crate) async fn resolve_item(
+    core: &SharedCore,
+    id: &str,
+    path: &str,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    validate_remote_path(path).map_err(|_| bad_path())?;
+    let t = target(core, id).await?;
+    let prefix = DataAccess::for_path(&t, path).prefix();
+    match t.adb.resolve_item(&t.serial, &prefix, path).await {
+        Ok(resolved) => Ok(vec![ToolUpdate::ItemResolved {
+            path: path.to_owned(),
+            resolved,
+        }]),
+        Err(AdbError::ProtectedPath) => Err(outside_user_storage()),
+        Err(AdbError::DeviceRefused { reason }) => Err(uerr(
+            format!("Couldn't check {}", name_for_text(path)),
+            "Try again in a moment.",
+            reason,
+        )),
+        Err(e) => Err(uerr(
+            "Couldn't check the item",
+            "Try again in a moment.",
+            e.to_string(),
+        )),
+    }
+}
+
 /// Deletes, renames or creates one item. Names and paths are checked before
 /// anything is sent; the device sees each of them as one argument.
 pub(crate) async fn file_op(
@@ -503,11 +540,7 @@ pub(crate) async fn file_op(
     let prefix = DataAccess::for_path(&t, &at).prefix();
     match t.adb.fs_op(&t.serial, &prefix, op).await {
         Ok(()) => Ok(vec![ToolUpdate::FileOpDone { parent, summary }]),
-        Err(AdbError::ProtectedPath) => Err(uerr(
-            "That item is protected",
-            "Folders like /, /data and /sdcard can't be deleted or renamed here. Open one and change what is inside.",
-            "",
-        )),
+        Err(AdbError::ProtectedPath) => Err(outside_user_storage()),
         Err(AdbError::InvalidName) => Err(bad_name()),
         Err(AdbError::InvalidPath) => Err(bad_path()),
         Err(AdbError::DeviceRefused { reason }) => Err(uerr(

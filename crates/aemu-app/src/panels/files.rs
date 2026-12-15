@@ -26,7 +26,7 @@ const NAME_FIELD_LIMIT: usize = 255;
 /// can't take.
 const BAD_NAME: &str = "Use a name without / or control characters, up to 255 bytes.";
 /// The hover text of a disabled Delete or Rename on a protected path.
-const PROTECTED: &str = "Protected: deleting or renaming this could break the device";
+const PROTECTED: &str = "Outside app and user storage — use the Shell tab for system files";
 /// Most characters of a path typed into the path field.
 const PATH_LIMIT: usize = 4096;
 /// Shown under the header on Play Store devices.
@@ -106,6 +106,9 @@ pub struct FilesView {
     /// An item (a name in the folder on show, and its kind) waiting for the
     /// user to confirm its deletion.
     pub confirm_delete: Option<(String, FileKind)>,
+    /// Where the item to delete really is, once the device has said: the
+    /// confirmation names it when it is reached through a link.
+    resolved: Option<(String, String)>,
     /// The item being renamed in its row.
     rename: Option<NameEdit>,
     /// The name being typed for a new folder in the folder on show.
@@ -230,6 +233,11 @@ impl FilesView {
         true
     }
 
+    /// The device said where `path` really is.
+    pub fn item_resolved(&mut self, path: &str, resolved: &str) {
+        self.resolved = Some((path.to_owned(), resolved.to_owned()));
+    }
+
     /// A delete, rename or new folder worked in `parent`: the folder is read
     /// again if it is the one on show.
     pub fn op_done(&mut self, parent: &str) {
@@ -255,6 +263,11 @@ impl FilesView {
             }
             RowAction::Delete(name, kind) => {
                 self.rename = None;
+                self.resolved = None;
+                out.push(Command::Tool {
+                    id: id.to_string(),
+                    cmd: ToolCommand::ResolveItem(join(&self.shown, &name)),
+                });
                 self.confirm_delete = Some((name, kind));
             }
             RowAction::RenameTo(new_name) => {
@@ -467,6 +480,12 @@ impl FilesView {
             }
             return;
         };
+        if listing.hidden > 0 {
+            muted(
+                ui,
+                format!("Couldn't read all columns; {} rows hidden", listing.hidden),
+            );
+        }
         if listing.truncated {
             muted(ui, format!("Showing the first {MAX_ITEMS} entries"));
         }
@@ -511,7 +530,13 @@ impl FilesView {
                     .iter()
                     .find(|e| e.name == name)
                     .map_or(name.as_str(), |e| e.display_name.as_str());
-                ui.add(Label::new(delete_prompt(shown, kind)).wrap());
+                let path = join(&self.shown, &name);
+                let via = self
+                    .resolved
+                    .as_ref()
+                    .filter(|(p, r)| *p == path && !aemu_core::same_place(p, r))
+                    .map(|(_, r)| r.as_str());
+                ui.add(Label::new(delete_prompt(shown, kind, via)).wrap());
                 if ui.button("Delete").clicked() {
                     answer = Some(true);
                 }
@@ -731,13 +756,24 @@ fn item_state(entry: &FileEntry, folder: &str, busy: &Busy) -> Result<(), &'stat
 
 /// The question before a delete: it names the item, and for a folder says
 /// that everything inside goes too.
-fn delete_prompt(name: &str, kind: FileKind) -> String {
+fn delete_prompt(name: &str, kind: FileKind, via: Option<&str>) -> String {
     let name = truncate(name, 40);
-    if kind == FileKind::Dir {
-        format!("Delete the folder {name} and everything inside it? This can't be undone.")
-    } else {
-        format!("Delete {name}? This can't be undone.")
+    let mut text = match kind {
+        FileKind::Dir => {
+            format!("Delete the folder {name} and everything inside it? This can't be undone.")
+        }
+        FileKind::Symlink => {
+            format!("Delete the link {name} (not its target)? This can't be undone.")
+        }
+        _ => format!("Delete {name}? This can't be undone."),
+    };
+    if let Some(real) = via {
+        text.push_str(&format!(
+            " It is in a folder reached via link to {}.",
+            truncate(real, 80)
+        ));
     }
+    text
 }
 
 /// The cells of the optional columns: mode, owner and group, SELinux label.
@@ -961,6 +997,7 @@ mod tests {
                 })
                 .collect(),
             truncated: false,
+            hidden: 0,
         }
     }
 
@@ -1183,11 +1220,15 @@ mod tests {
 
     #[test]
     fn delete_asks_for_confirmation_naming_the_item_and_folders_say_everything_inside() {
-        let file = delete_prompt("notes.txt", FileKind::File);
+        let file = delete_prompt("notes.txt", FileKind::File, None);
         assert!(file.contains("notes.txt") && file.contains("can't be undone"));
         assert!(!file.contains("everything inside"));
-        let dir = delete_prompt("DCIM", FileKind::Dir);
+        let dir = delete_prompt("DCIM", FileKind::Dir, None);
         assert!(dir.contains("folder DCIM") && dir.contains("everything inside it"));
+        let link = delete_prompt("lnk", FileKind::Symlink, None);
+        assert!(link.contains("link lnk") && link.contains("not its target"));
+        let via = delete_prompt("a", FileKind::File, Some("/data/media/0/Real"));
+        assert!(via.contains("via link to /data/media/0/Real"));
         // Choosing Delete only asks: no command goes out until it is confirmed.
         let mut v = shown_view(&["a b"]);
         let mut out = vec![];
@@ -1196,7 +1237,10 @@ mod tests {
             RowAction::Delete("a b".into(), FileKind::File),
             &mut out,
         );
-        assert!(out.is_empty());
+        assert!(
+            matches!(tools_of(&out)[..], [ToolCommand::ResolveItem(p)] if p == "/sdcard/a b"),
+            "only the check of the place goes out: {out:?}"
+        );
         assert_eq!(v.confirm_delete, Some(("a b".into(), FileKind::File)));
         // Moving to another folder drops the question.
         v.go("d", "/sdcard/x".into(), &mut out);

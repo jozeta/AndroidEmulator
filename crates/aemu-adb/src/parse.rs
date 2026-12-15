@@ -225,7 +225,12 @@ fn parse_ls_line(l: &str) -> Option<FileEntry> {
         'c' | 'b' | 'p' | 's' => FileKind::Other,
         _ => return None,
     };
-    let (_links, r) = next_field(r)?;
+    let (links, r) = next_field(r)?;
+    // A links column that isn't a number means another column order (or an
+    // `ls` without it): the row can't be read reliably.
+    if !links.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let (owner, r) = next_field(r)?;
     let (group, r) = next_field(r)?;
     // `ls -lZ` puts the SELinux label between the group and the size. The
@@ -283,6 +288,24 @@ fn parse_ls_line(l: &str) -> Option<FileEntry> {
         link_target,
         exact,
     })
+}
+
+/// The number of lines of `ls -l` output that look like entries (a mode
+/// column such as `drwxr-xr-x`) but could not be read, so their rows would be
+/// missing: the label in another place, or an `ls` without the links column.
+/// The `.` and `..` rows are skipped on purpose and don't count.
+pub fn dropped_ls_rows(out: &str) -> usize {
+    out.lines()
+        .filter(|l| {
+            let mode = l.split_whitespace().next().unwrap_or("");
+            let b = mode.as_bytes();
+            let looks = (10..=11).contains(&b.len())
+                && b"-dlcbps".contains(&b[0])
+                && b[1..10].iter().all(|c| b"rwxsStT-".contains(c));
+            let dot = l.trim_end().ends_with(" .") || l.trim_end().ends_with(" ..");
+            looks && !dot && parse_ls_line(l).is_none()
+        })
+        .count()
 }
 
 /// Parses toybox `ls -la` or `ls -laZ` output: directories first, then by name.

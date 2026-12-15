@@ -43,7 +43,7 @@ pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, Credit, DirListing, FileEntry,
     FileKind, FileOpRequest, LogLevel, LogLine, MAX_ITEMS, MAX_SAVED_LOG_BYTES, NO_ROOT,
     PackageInfo, PermKind, Permission, ProcessInfo, ToolCommand, ToolUpdate, format_threadtime,
-    log_too_big, protected_path, valid_app_op, valid_entry_name, valid_package_name,
+    log_too_big, protected_path, same_place, valid_app_op, valid_entry_name, valid_package_name,
     valid_permission,
 };
 

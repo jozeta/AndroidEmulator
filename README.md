@@ -389,12 +389,15 @@ Copy path. **Rename...** turns the name into a field in its row: Enter confirms,
 elsewhere) cancels; a name with a `/`, a control character, `.` or `..`, or one longer than 255
 bytes is refused, and an existing name is never replaced (the notice says so). **Delete...** asks
 first, naming the item (for a folder: "and everything inside it"), and can't be undone. **New
-folder** (above the list) creates a folder in the folder on show. Delete and Rename are disabled,
-with the reason as hover text, for the places that would break the device: `/`, `/data`,
-`/data/data` and an app's whole data folder, `/sdcard` and the other storage roots, and
-everything in the system folders. On a Play Store device these changes work inside a debuggable
-app's data folder (through `run-as`) and in shared storage, nowhere else. **Columns** shows each
-row's mode, owner and group, and SELinux label (the label is blank when the device's `ls` can't print it). The list is read again
+folder** (above the list) creates a folder in the folder on show. Changes work only in app and
+user storage: shared storage (`/sdcard` and its real places under `/storage` and `/data/media`),
+`/data/local/tmp` and an app's data folder (`/data/data/<package>`; on a Play Store device only
+for a debuggable app, through `run-as`), and never on those folders themselves. Everything else
+(system folders, `/data/system`, `/cache`, ...) is refused with "Outside app and user storage"; use
+the Shell tab for those. The folder is resolved on the device first, so a link that leads out of
+these places is refused too; the delete question names the link when the folder is reached through
+one, and deleting a link says it removes the link, not its target. **Columns** shows each
+row's mode, owner and group, and SELinux label (blank when the device's `ls` can't print it; rows whose columns can't be read are counted in a notice). The list is read again
 after a change and the notice says what was done.
 
 **Shell.** The Shell tab is a terminal on every device. On a Research device it is a root shell:

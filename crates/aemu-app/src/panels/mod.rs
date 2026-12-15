@@ -340,6 +340,9 @@ impl Tools {
                 self.set_notice(Message::error(e));
             }
             ToolUpdate::Files { path, listing } => self.files.set_listing(&path, listing),
+            ToolUpdate::ItemResolved { path, resolved } => {
+                self.files.item_resolved(&path, &resolved)
+            }
             ToolUpdate::FileOpDone { parent, summary } => {
                 self.files.op_done(&parent);
                 self.set_notice(Message::info(summary));
@@ -1421,6 +1424,7 @@ mod tests {
                 })
                 .collect(),
             truncated: false,
+            hidden: 0,
         }
     }
 

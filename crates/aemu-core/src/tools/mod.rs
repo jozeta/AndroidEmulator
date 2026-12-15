@@ -80,7 +80,7 @@ impl<T> Batch<T> {
 
 pub use aemu_adb::{
     AppInfo, AppOp, AppOpMode, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
-    PackageInfo, PermKind, Permission, ProcessInfo, format_threadtime, protected_path,
+    PackageInfo, PermKind, Permission, ProcessInfo, format_threadtime, protected_path, same_place,
     valid_app_op, valid_entry_name, valid_package_name, valid_permission,
 };
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
@@ -162,6 +162,10 @@ pub enum ToolCommand {
     /// Deletes, renames or creates a file or folder, then answers
     /// `FileOpDone` (the Files tab reloads the folder).
     FileOp(FileOpRequest),
+    /// Asks where an item of the file browser really is (its folder resolved
+    /// on the device); answers `ItemResolved`, or a failure when the place is
+    /// outside the app and user storage.
+    ResolveItem(String),
     Pull(String),
     /// Pull a folder: it comes as a tar stream that is extracted by our own
     /// code, which refuses unsafe names and skips links.
@@ -286,6 +290,11 @@ pub enum ToolUpdate {
     FileOpDone {
         parent: String,
         summary: String,
+    },
+    /// The answer of `ResolveItem`: where `path` really is.
+    ItemResolved {
+        path: String,
+        resolved: String,
     },
     Processes(Vec<ProcessInfo>),
     Logcat(Vec<LogLine>),
@@ -854,6 +863,7 @@ async fn run(
         ToolCommand::ExportAppData(pkg) => one(apps::export_app_data(core, id, &pkg).await),
         ToolCommand::ListFiles(path) => files::list(core, id, &path).await,
         ToolCommand::FileOp(op) => files::file_op(core, id, op).await,
+        ToolCommand::ResolveItem(path) => files::resolve_item(core, id, &path).await,
         ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
         ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
