@@ -89,6 +89,20 @@ pub(crate) struct Live {
     pub screen_nudge: Arc<tokio::sync::Notify>,
     /// adbd was restarted as root (Research devices, on first tool use).
     pub rooted: bool,
+    /// The live logcat stream task (at most one per device).
+    pub logcat: Option<AbortHandle>,
+    /// The open root shell session (at most one per device).
+    pub shell: Option<ShellHandle>,
+    /// An `OpenShell` is being carried out (set when the command arrives, so
+    /// a line typed right after it waits for the session instead of failing).
+    pub shell_opening: bool,
+}
+
+/// An open shell session: the lines to send, and the task that owns the adb
+/// child (aborting the task ends the child).
+pub(crate) struct ShellHandle {
+    pub lines: UnboundedSender<String>,
+    pub task: AbortHandle,
 }
 
 impl Live {
@@ -107,11 +121,25 @@ impl Live {
             screen_on: None,
             screen_nudge: Arc::default(),
             rooted: false,
+            logcat: None,
+            shell: None,
+            shell_opening: false,
+        }
+    }
+
+    /// Ends logcat and the shell, and with them their adb processes.
+    pub(crate) fn stop_tools(&mut self) {
+        if let Some(t) = self.logcat.take() {
+            t.abort();
+        }
+        if let Some(s) = self.shell.take() {
+            s.task.abort();
         }
     }
 
     /// Drops everything that talks to the emulator.
     pub(crate) fn disconnect(&mut self) {
+        self.stop_tools();
         self.ctl = None;
         self.client = None;
         self.input = None;

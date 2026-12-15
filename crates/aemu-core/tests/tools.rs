@@ -6,7 +6,8 @@ mod common;
 
 use aemu_core::*;
 use aemu_testkit::fixtures::{
-    INSTALL_NO_ABIS, INSTALL_SUCCESS, LS_LA_SDCARD, PM_LIST_PACKAGES_F, PM_PATH_SPLIT,
+    INSTALL_NO_ABIS, INSTALL_SUCCESS, LOGCAT_THREADTIME, LS_LA_SDCARD, PM_LIST_PACKAGES_F,
+    PM_PATH_SPLIT, PS_A,
 };
 use aemu_testkit::scripts::{AdbRule, argv};
 use common::Harness;
@@ -639,5 +640,318 @@ fn split_apks_with_the_same_name_are_both_kept() {
     tool(&h, &id, ToolCommand::ExportApk("com.example.notes".into()));
     let dir = saved(h.wait_tool(&id, any_update), "APK");
     assert_eq!(names(&dir), ["base-2.apk", "base.apk"]);
+    h.quit(true);
+}
+
+const PS_RULE: &str = "*\"'ps' '-A'\"*";
+
+/// Collects `Logcat` batches until `total` lines arrived (or the wait ends).
+fn collect_logcat(h: &mut Harness, id: &str, total: usize) -> Vec<Vec<LogLine>> {
+    let mut batches: Vec<Vec<LogLine>> = vec![];
+    while batches.iter().map(Vec::len).sum::<usize>() < total {
+        match h.wait_tool(id, |u| matches!(u, ToolUpdate::Logcat(_))) {
+            ToolUpdate::Logcat(b) => batches.push(b),
+            _ => unreachable!(),
+        }
+    }
+    batches
+}
+
+fn failed_text(u: &ToolUpdate) -> String {
+    let ToolUpdate::Failed(e) = u else {
+        panic!("expected a failure, got {u:?}");
+    };
+    format!("{} {} {}", e.title, e.next_step, e.details)
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn wait_for_file(path: &Path) -> String {
+    for _ in 0..200 {
+        if let Ok(t) = std::fs::read_to_string(path)
+            && t.ends_with('\n')
+        {
+            return t;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{} was never written", path.display());
+}
+
+fn wait_until_dead(pids: &[i32]) {
+    for _ in 0..100 {
+        if pids.iter().all(|p| !pid_alive(*p)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the stream processes {pids:?} are still running");
+}
+
+#[test]
+fn processes_are_listed() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok(PS_RULE, PS_A)]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ListProcesses);
+    let u = h.wait_tool(&id, any_update);
+    let ToolUpdate::Processes(list) = u else {
+        panic!("expected processes, got {u:?}");
+    };
+    assert_eq!(list.len(), 6);
+    assert!(
+        list.iter()
+            .any(|p| p.pid == 4021 && p.name == "com.example.notes")
+    );
+    h.quit(true);
+}
+
+#[test]
+fn kill_process_needs_a_research_device() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok(PS_RULE, PS_A)]);
+    let id = h.running(DeviceKind::PlayStore);
+    tool(&h, &id, ToolCommand::KillProcess(4021));
+    let u = h.wait_tool(&id, any_update);
+    assert!(failed_text(&u).contains("Play Store"), "{u:?}");
+    assert!(!log_text(&h).contains("'kill'"), "{}", log_text(&h));
+    h.quit(true);
+
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok(PS_RULE, PS_A)]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::KillProcess(1));
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        failed_text(&u).contains("That process can't be stopped"),
+        "{u:?}"
+    );
+    assert!(!log_text(&h).contains("'kill'"), "{}", log_text(&h));
+    tool(&h, &id, ToolCommand::KillProcess(4021));
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::Done(m) if m == "Stopped process 4021"),
+        "{u:?}"
+    );
+    assert!(log_text(&h).contains("'kill' '4021'"), "{}", log_text(&h));
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::Processes(_)), "{u:?}");
+    h.quit(true);
+}
+
+#[test]
+fn logcat_lines_arrive_parsed_and_tagged_with_process() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(PS_RULE, PS_A),
+        AdbRule::ok("*logcat*", LOGCAT_THREADTIME).then("exec sleep 600"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::StartLogcat);
+    let lines: Vec<LogLine> = collect_logcat(&mut h, &id, 5)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    let notes = lines
+        .iter()
+        .find(|l| l.tag == "NotesApp")
+        .expect("a NotesApp line");
+    assert_eq!(notes.process.as_deref(), Some("com.example.notes"));
+    assert!(lines.iter().all(|l| !l.message.contains("beginning of")));
+    tool(&h, &id, ToolCommand::StopLogcat);
+    h.quit(true);
+}
+
+#[test]
+fn logcat_batches_are_bounded() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(PS_RULE, PS_A),
+        AdbRule::ok("*logcat*", "").then(
+            "i=0; while [ $i -lt 3000 ]; do echo \"12-15 10:00:00.000  4021  4021 I T: m$i\"; i=$((i+1)); done; exec sleep 600",
+        ),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::StartLogcat);
+    let batches = collect_logcat(&mut h, &id, 3000);
+    assert!(
+        batches.iter().all(|b| b.len() <= 500),
+        "a batch was too big"
+    );
+    let messages: Vec<String> = batches.into_iter().flatten().map(|l| l.message).collect();
+    let want: Vec<String> = (0..3000).map(|i| format!("m{i}")).collect();
+    assert_eq!(messages, want);
+    h.quit(true);
+}
+
+#[test]
+fn logcat_end_is_reported_when_adb_exits() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(PS_RULE, PS_A),
+        AdbRule::ok("*logcat*", LOGCAT_THREADTIME),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::StartLogcat);
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::LogcatEnded));
+    h.quit(true);
+}
+
+#[test]
+fn stopping_the_device_ends_its_streams() {
+    let mut h = Harness::new();
+    let logcat_pid = h.tmp.path().join("logcat.pid");
+    let shell_pid = h.tmp.path().join("shell.pid");
+    h.with_adb(&[
+        AdbRule::ok(PS_RULE, PS_A),
+        AdbRule::ok("*logcat*", "").then(&format!(
+            "echo $$ > '{}'; exec sleep 600",
+            logcat_pid.display()
+        )),
+        AdbRule::ok("*\"shell -T\"*", "").then(&format!(
+            "echo $$ > '{}'; exec sleep 600",
+            shell_pid.display()
+        )),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::OpenShell);
+    let pids: Vec<i32> = [&logcat_pid, &shell_pid]
+        .iter()
+        .map(|p| wait_for_file(p).trim().parse().unwrap())
+        .collect();
+    assert!(pids.iter().all(|p| pid_alive(*p)));
+    h.send(Command::StopDevice(id.clone()));
+    wait_until_dead(&pids);
+    h.quit(true);
+}
+
+#[test]
+fn close_all_ends_the_streams_without_an_ended_update() {
+    let mut h = Harness::new();
+    let logcat_pid = h.tmp.path().join("logcat.pid");
+    h.with_adb(&[
+        AdbRule::ok(PS_RULE, PS_A),
+        AdbRule::ok("*logcat*", "").then(&format!(
+            "echo $$ > '{}'; exec sleep 600",
+            logcat_pid.display()
+        )),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::StartLogcat);
+    let pid: i32 = wait_for_file(&logcat_pid).trim().parse().unwrap();
+    tool(&h, &id, ToolCommand::CloseAll);
+    wait_until_dead(&[pid]);
+    assert!(!h.seen.iter().any(|e| matches!(
+        e,
+        Event::Tool {
+            update: ToolUpdate::LogcatEnded,
+            ..
+        }
+    )));
+    h.quit(true);
+}
+
+#[test]
+fn quitting_the_app_ends_streams_of_devices_left_running() {
+    let mut h = Harness::new();
+    let shell_pid = h.tmp.path().join("shell.pid");
+    h.with_adb(&[AdbRule::ok("*\"shell -T\"*", "").then(&format!(
+        "echo $$ > '{}'; exec sleep 600",
+        shell_pid.display()
+    ))]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::OpenShell);
+    let pid: i32 = wait_for_file(&shell_pid).trim().parse().unwrap();
+    h.quit(false);
+    wait_until_dead(&[pid]);
+    let _ = id;
+}
+
+#[test]
+fn shell_session_runs_lines_and_streams_output() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok("*\"shell -T\"*", "").then(r#"while read -r l; do echo "out:$l"; done"#)
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::OpenShell);
+    tool(&h, &id, ToolCommand::ShellLine("id".into()));
+    let mut got: Vec<String> = vec![];
+    while !got.iter().any(|l| l == "out:id") {
+        match h.wait_tool(&id, |u| matches!(u, ToolUpdate::Shell(_))) {
+            ToolUpdate::Shell(l) => got.extend(l),
+            _ => unreachable!(),
+        }
+    }
+    tool(&h, &id, ToolCommand::CloseShell);
+    h.quit(true);
+}
+
+#[test]
+fn shell_needs_a_research_device() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::PlayStore);
+    tool(&h, &id, ToolCommand::OpenShell);
+    let u = h.wait_tool(&id, any_update);
+    assert!(failed_text(&u).contains("Research device"), "{u:?}");
+    assert!(!log_text(&h).contains("shell -T"));
+    h.quit(true);
+}
+
+#[test]
+fn shell_lines_are_single_line_and_capped() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok("*\"shell -T\"*", "").then(r#"while read -r l; do echo "out:${#l}"; done"#)
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ShellLine("id".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
+    tool(&h, &id, ToolCommand::OpenShell);
+    for bad in ["a\nb", "a\rb", "a\0b", &"a".repeat(4097)] {
+        tool(&h, &id, ToolCommand::ShellLine(bad.to_string()));
+        let u = h.wait_tool(&id, any_update);
+        assert!(
+            failed_text(&u).contains("Enter one line of at most 4096 characters"),
+            "{u:?}"
+        );
+    }
+    // A line at the limit is sent, and it is the first thing the fake sees:
+    // it answers with the length of each line it reads.
+    tool(&h, &id, ToolCommand::ShellLine("a".repeat(4096)));
+    let mut got: Vec<String> = vec![];
+    while got.is_empty() {
+        match h.wait_tool(&id, |u| matches!(u, ToolUpdate::Shell(_))) {
+            ToolUpdate::Shell(l) => got.extend(l),
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(got, ["out:4096"]);
+    h.quit(true);
+}
+
+#[test]
+fn save_log_writes_a_text_file() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::SaveLog("a\nb\n".into()));
+    let p = saved(h.wait_tool(&id, any_update), "Logcat");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\nb\n");
+    assert_eq!(p.parent().unwrap(), h.exports().join("AndroidEmulator"));
+    assert!(p.extension().is_some_and(|e| e == "txt"));
+    // Works for a stopped device too, and never reuses a name.
+    h.send(Command::StopDevice(id.clone()));
+    h.wait_state(&id, |s| *s == RunState::Stopped);
+    tool(&h, &id, ToolCommand::SaveLog("later".into()));
+    let q = saved(h.wait_tool(&id, any_update), "Logcat");
+    assert_ne!(p, q);
     h.quit(true);
 }

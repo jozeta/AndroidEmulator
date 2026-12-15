@@ -690,6 +690,10 @@ pub(crate) async fn restart(core: SharedCore, id: String) -> Result<(), UserErro
 /// Quit: stop every device of this app (in parallel; also those found
 /// running at startup) or detach from them, cancel installs and stop adb.
 pub(crate) async fn quit(core: &SharedCore, stop_devices: bool) {
+    // Devices left running must not keep adb streams of ours open.
+    for l in core.live().values_mut() {
+        l.stop_tools();
+    }
     let entries: Vec<(bool, UnboundedSender<Ctl>)> = core
         .live()
         .values()

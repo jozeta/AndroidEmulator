@@ -6,6 +6,9 @@
 
 mod apps;
 mod files;
+mod logcat;
+mod processes;
+mod shell;
 
 use crate::state::{SharedCore, not_running, uerr};
 use crate::{Event, devices};
@@ -14,6 +17,54 @@ use aemu_avd::DeviceKind;
 use aemu_emulator::RunState;
 use aemu_sdk::UserError;
 use std::path::PathBuf;
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// Logcat lines are sent to the UI in batches of at most this many...
+pub(crate) const LOG_BATCH_MAX: usize = 500;
+/// ...or whatever arrived within this time of the first pending line.
+pub(crate) const LOG_BATCH_WAIT: Duration = Duration::from_millis(100);
+/// The same limits for shell output.
+pub(crate) const SHELL_BATCH_MAX: usize = 200;
+pub(crate) const SHELL_BATCH_WAIT: Duration = Duration::from_millis(50);
+
+/// Collects streamed items so the UI gets a few bounded updates instead of
+/// one per line.
+pub(crate) struct Batch<T> {
+    items: Vec<T>,
+    since: Option<Instant>,
+    max: usize,
+    wait: Duration,
+}
+
+impl<T> Batch<T> {
+    pub(crate) fn new(max: usize, wait: Duration) -> Self {
+        Self {
+            items: Vec::new(),
+            since: None,
+            max,
+            wait,
+        }
+    }
+
+    /// Adds `item`; returns the batch if it is now full.
+    pub(crate) fn push(&mut self, item: T) -> Option<Vec<T>> {
+        self.since.get_or_insert_with(Instant::now);
+        self.items.push(item);
+        (self.items.len() >= self.max).then(|| self.take())
+    }
+
+    /// When the pending items are due, if there are any.
+    pub(crate) fn due(&self) -> Option<Instant> {
+        self.since.map(|s| s + self.wait)
+    }
+
+    /// Everything pending (possibly nothing).
+    pub(crate) fn take(&mut self) -> Vec<T> {
+        self.since = None;
+        std::mem::take(&mut self.items)
+    }
+}
 
 pub use aemu_adb::{
     DirListing, FileEntry, FileKind, LogLevel, LogLine, PackageInfo, ProcessInfo,
@@ -160,8 +211,23 @@ async fn ensure_rooted(
     }
 }
 
+/// Sends one update for device `id` to the UI.
+pub(crate) fn emit(core: &SharedCore, id: &str, update: ToolUpdate) {
+    core.emit(Event::Tool {
+        id: id.to_owned(),
+        update,
+    });
+}
+
 /// Runs a tool command in the background and answers with `Event::Tool`.
 pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
+    // Commands are run as separate tasks, so a line sent right after
+    // `OpenShell` has to know that the shell is on its way.
+    if matches!(cmd, ToolCommand::OpenShell)
+        && let Some(l) = core.live().get_mut(&id)
+    {
+        l.shell_opening = true;
+    }
     let core = core.clone();
     tokio::spawn(async move {
         let updates = match run(&core, &id, cmd).await {
@@ -191,11 +257,26 @@ async fn run(core: &SharedCore, id: &str, cmd: ToolCommand) -> Result<Vec<ToolUp
         ToolCommand::ListFiles(path) => files::list(core, id, &path).await,
         ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
-        _ => Err(uerr(
-            "Not available yet",
-            "This tool isn't part of this version.",
-            "",
-        )),
+        ToolCommand::ListProcesses => processes::list(core, id).await,
+        ToolCommand::KillProcess(pid) => processes::kill(core, id, pid).await,
+        ToolCommand::StartLogcat => logcat::start(core, id).await.map(|()| vec![]),
+        ToolCommand::OpenShell => shell::open(core, id).await.map(|()| vec![]),
+        ToolCommand::ShellLine(line) => shell::send(core, id, &line).await.map(|()| vec![]),
+        ToolCommand::SaveLog(text) => one(logcat::save(core, id, text).await),
+        ToolCommand::StopLogcat => {
+            logcat::stop(core, id);
+            Ok(vec![])
+        }
+        ToolCommand::CloseShell => {
+            shell::close(core, id);
+            Ok(vec![])
+        }
+        ToolCommand::CloseAll => {
+            if let Some(l) = core.live().get_mut(id) {
+                l.stop_tools();
+            }
+            Ok(vec![])
+        }
     }
 }
 
