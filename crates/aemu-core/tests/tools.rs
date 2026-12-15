@@ -3566,3 +3566,38 @@ fn remembered_history_loads_adds_and_clears() {
     assert!(!file.exists());
     h.quit(true);
 }
+
+#[test]
+fn turning_remembering_off_deletes_the_saved_history() {
+    let mut h = Harness::new();
+    let id = h.create("Phone");
+    h.start(h.options("sleep 600 &\nwait"));
+    let on = Settings {
+        adb_port: h.adb_port,
+        remember_history: true,
+        ..Settings::default()
+    };
+    h.send(Command::UpdateSettings(on.clone()));
+    h.wait_for(
+        "settings",
+        |e| matches!(e, Event::Settings { settings, .. } if settings.remember_history),
+    );
+    tool(
+        &h,
+        &id,
+        ToolCommand::AdbHistory(HistoryOp::Add("devices".into())),
+    );
+    assert_eq!(history_lines(&mut h, &id), ["devices"]);
+    let file = h.paths.root.join("history").join("adb.txt");
+    assert!(file.exists());
+    h.send(Command::UpdateSettings(Settings {
+        remember_history: false,
+        ..on
+    }));
+    h.wait_for(
+        "settings",
+        |e| matches!(e, Event::Settings { settings, .. } if !settings.remember_history),
+    );
+    assert!(!file.exists(), "opting out deletes the file");
+    h.quit(true);
+}

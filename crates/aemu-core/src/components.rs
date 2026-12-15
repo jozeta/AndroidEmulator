@@ -220,6 +220,16 @@ pub(crate) async fn update_settings(
                 e.to_string(),
             )
         })?;
+    if live.remember_history && !settings.remember_history {
+        // Opting out also forgets what was saved (after any queued history
+        // write has finished).
+        let _history = core.history_write.lock().await;
+        let root = core.paths.root.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::History::forget(&root, crate::HistoryKind::Adb);
+        })
+        .await;
+    }
     *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
     core.components
         .write()

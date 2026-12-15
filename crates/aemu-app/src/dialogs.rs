@@ -147,7 +147,7 @@ fn settings(
     ui.checkbox(&mut draft.remember_history, "Remember adb command history");
     muted(
         ui,
-        "Off: the adb tab's history lives in memory only. On: it is kept in a private file in the app's data folder; lines that look like secrets are never written. Clear it from the adb tab.",
+        "Off: the adb tab's history lives in memory only. On: it is kept in a private file in the app's data folder; lines that look like secrets are never written, and risky commands are cut to the command name. Turning this off deletes the saved file; Clear history in the adb tab does too.",
     );
     muted(
         ui,

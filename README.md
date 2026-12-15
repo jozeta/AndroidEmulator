@@ -604,9 +604,14 @@ typed text apply. **Clear history** forgets the lines.
 Settings (`remember_history`, off by default). Then the lines are kept in
 `history/adb.txt` in the data folder (readable only by you, at most 500 lines and 256 KiB; a damaged file is
 ignored) and come back at the next start; **Clear history** also deletes the file. Typed lines can hold
-secrets, so a line that matches the secret rules (`password=...`, a token, a key) or has extras such as
-`am start -e`/`--es ...` or `content ... --bind` is never written, and no history text is ever put in
-the app's log.
+secrets, so a line that matches the secret rules (`password=...`, a token, a key), asks for one
+(`set-pin`, `--bind`, `--extra`, `?token=`, `user:pass@host`, `Basic ...`) or holds a word of 24 or
+more key-like characters is never written, and for commands whose arguments are free data
+(`input text`, `settings put`, `locksettings`, `cmd lock_settings`, `content insert|update|call|delete`,
+and `am start|broadcast|startservice|instrument` with extras or `-d`) only the command up to its verb is
+written (for example `shell input text`). Up and Down still show the full line until the app closes.
+Only lines the app accepted (the command ended) are added. Turning the setting off deletes the saved file,
+and **Clear history** is always available. No history text is ever put in the app's log.
 
 **Hide the library.** While a device window is open, closing the library window only hides it:
 the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)

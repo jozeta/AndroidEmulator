@@ -53,6 +53,10 @@ pub struct AdbView {
     completion: Option<Completion>,
     /// The saved history was asked for (once).
     history_requested: bool,
+    /// The line of the running command, until it ends.
+    pending: Option<String>,
+    /// The line of a command that ended, not yet offered to the core.
+    to_save: Option<String>,
     /// A command was sent and hasn't ended.
     pub running: bool,
     /// Why the last typed line was refused here, if it was.
@@ -83,9 +87,18 @@ impl AdbView {
             return None;
         }
         self.push_row(Row::Echo(format!("adb {}", sanitize(line.clone()))));
-        self.history.add(&line);
+        // Kept in the history once the command has ended (a line the core
+        // refuses never gets there).
+        self.pending = Some(line.clone());
         self.running = true;
         Some(line)
+    }
+
+    /// Offers the line of a command that ended to the core's history (once).
+    pub fn flush_history(&mut self, id: &str, out: &mut Vec<Command>) {
+        if let Some(line) = self.to_save.take() {
+            out.push(tool(id, ToolCommand::AdbHistory(HistoryOp::Add(line))));
+        }
     }
 
     /// Sends the typed line to the device (and to the core's history, which
@@ -172,6 +185,10 @@ impl AdbView {
     /// typed line); one that needs finishing, or an app that isn't picked,
     /// is not. Returns the line to send.
     pub fn preset(&mut self, p: &Preset, context: Option<&str>) -> Option<String> {
+        if self.running {
+            // The line being typed is not replaced while nothing can be sent.
+            return None;
+        }
         let line = fill_preset(p, context).ok()?;
         self.input = line;
         self.edited();
@@ -201,6 +218,10 @@ impl AdbView {
             return;
         }
         self.running = false;
+        if let Some(line) = self.pending.take() {
+            self.history.add(&line);
+            self.to_save = Some(line);
+        }
         self.push_row(Row::Note(exit_text(exit)));
         for dir in saved {
             self.push_row(Row::Note(format!(
@@ -216,6 +237,7 @@ impl AdbView {
             return;
         }
         self.running = false;
+        self.pending = None;
         let text = format!("{} {}", e.title, e.next_step);
         self.push_row(Row::Note(sanitize(text.trim().to_string())));
     }
@@ -273,11 +295,13 @@ impl AdbView {
     pub fn panel_closed(&mut self, id: &str, out: &mut Vec<Command>) {
         self.stop(id, out);
         self.running = false;
+        self.pending = None;
     }
 
     /// The device stopped: nothing runs any more.
     pub fn device_stopped(&mut self) {
         self.running = false;
+        self.pending = None;
     }
 
     /// `context` is the app the tabs are scoped to (for the presets) and
@@ -303,19 +327,16 @@ impl AdbView {
             if ui.button("Clear").clicked() {
                 self.output.clear();
             }
-            let forget = ui.add_enabled(
-                !self.history.lines().is_empty(),
-                egui::Button::new("Clear history"),
-            );
+            // Always on: a saved file may exist that this window hasn't shown.
+            let forget = ui.button("Clear history");
             if forget.clicked() {
                 self.clear_history(id, out);
             }
-            forget
-                .on_hover_text(
-                    "Forgets the typed commands, and deletes the saved file if there is one.",
-                )
-                .on_disabled_hover_text("There is no history.");
+            forget.on_hover_text(
+                "Forgets the typed commands, and deletes the saved file if there is one.",
+            );
         });
+        self.flush_history(id, out);
         ui.add_space(2.0);
         if let Some(why) = self.refused {
             let p = theme::palette_of(ui);
@@ -408,8 +429,10 @@ impl AdbView {
             ui.menu_button("Presets", |ui| {
                 for p in PRESETS {
                     let filled = fill_preset(p, context);
-                    let item = ui.add_enabled(filled.is_ok(), egui::Button::new(p.label));
+                    let item =
+                        ui.add_enabled(filled.is_ok() && !self.running, egui::Button::new(p.label));
                     let item = match &filled {
+                        _ if self.running => item.on_disabled_hover_text(STILL_RUNNING),
                         Ok(line) => item.on_hover_text(if p.runs_immediately {
                             format!("Runs: {line}")
                         } else {
@@ -434,8 +457,7 @@ impl AdbView {
     /// Sends a line `submit` took: to the device, and to the history.
     fn forward(&mut self, id: &str, line: Option<String>, out: &mut Vec<Command>) {
         if let Some(line) = line {
-            out.push(tool(id, ToolCommand::AdbRun(line.clone())));
-            out.push(tool(id, ToolCommand::AdbHistory(HistoryOp::Add(line))));
+            out.push(tool(id, ToolCommand::AdbRun(line)));
         }
     }
 }
@@ -484,10 +506,12 @@ mod tests {
             v.output.back(),
             Some(&Row::Echo("adb install a.apk".into()))
         );
+        assert!(v.history.lines().is_empty(), "kept once the core took it");
+        v.done(AdbExit::Code(0), &[]);
         assert_eq!(v.history.lines(), ["install a.apk"]);
         // An empty line is nothing, running or not.
         assert_eq!(typed(&mut v, "  "), None);
-        assert_eq!(v.output.len(), 1);
+        assert_eq!(v.output.len(), 2, "the echo and the exit note");
         assert_eq!(v.refused, None);
     }
 
@@ -665,19 +689,29 @@ mod tests {
         v.send_line("d", &mut out);
         assert!(matches!(
             out.as_slice(),
-            [
-                Command::Tool {
-                    cmd: ToolCommand::AdbRun(l),
-                    ..
-                },
-                Command::Tool {
-                    cmd: ToolCommand::AdbHistory(HistoryOp::Add(h)),
-                    ..
-                }
-            ] if l == "shell id" && h == "shell id"
+            [Command::Tool {
+                cmd: ToolCommand::AdbRun(l),
+                ..
+            }] if l == "shell id"
+        ));
+        out.clear();
+        v.flush_history("d", &mut out);
+        assert!(out.is_empty(), "not before the command ended");
+        v.done(AdbExit::Code(0), &[]);
+        v.flush_history("d", &mut out);
+        v.flush_history("d", &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool {
+                cmd: ToolCommand::AdbHistory(HistoryOp::Add(h)),
+                ..
+            }] if h == "shell id"
         ));
         out.clear();
         v.input = "devices".into();
+        v.send_line("d", &mut out);
+        out.clear();
+        v.input = "id".into();
         v.send_line("d", &mut out);
         assert!(out.is_empty(), "refused while running: nothing is sent");
         v.clear_history("d", &mut out);
@@ -767,11 +801,29 @@ mod tests {
         v.input.clear();
         assert_eq!(v.preset(info, None), None);
         assert_eq!(v.input, "");
-        // While a command runs a read-only preset is not sent either.
+        // While a command runs a preset does nothing: the draft stays.
         v.input = "devices".into();
         v.submit();
+        v.input = "my draft".into();
         assert_eq!(v.preset(props, None), None);
-        assert_eq!(v.refused, Some(STILL_RUNNING));
+        assert_eq!(v.input, "my draft");
+    }
+
+    #[test]
+    fn a_line_the_core_refused_is_not_added_to_the_history() {
+        let mut v = AdbView::default();
+        typed(&mut v, "kill-server");
+        v.failed(&UserError {
+            title: "kill-server isn't allowed here.".into(),
+            next_step: String::new(),
+            details: String::new(),
+        });
+        let mut out = vec![];
+        v.flush_history("d", &mut out);
+        assert!(v.history.lines().is_empty() && out.is_empty());
+        typed(&mut v, "devices");
+        v.done(AdbExit::Stopped, &[]);
+        assert_eq!(v.history.lines(), ["devices"]);
     }
 
     #[test]
