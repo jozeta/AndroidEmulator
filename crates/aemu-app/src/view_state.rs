@@ -197,6 +197,12 @@ impl ViewState {
         }
     }
 
+    /// "Use with my tools" was clicked: the old popup goes; the core answers
+    /// with the line (shown again) or with an error (shown as a banner).
+    pub fn begin_tools_copy(&mut self) {
+        self.tools_line = None;
+    }
+
     pub fn push_error(&mut self, e: UserError) {
         self.push_message(Message::error(e));
     }
@@ -527,6 +533,18 @@ mod tests {
         let effects = s.apply(Event::Clipboard(line.into()));
         assert_eq!(effects, vec![Effect::Clipboard(line.into())]);
         assert_eq!(s.tools_line.as_deref(), Some(line));
+    }
+
+    #[test]
+    fn a_failed_tools_copy_shows_the_error_and_no_popup() {
+        let mut s = ViewState::new();
+        s.apply(Event::Clipboard(
+            "ADB_SERVER_SOCKET=tcp:127.0.0.1:5137".into(),
+        ));
+        s.begin_tools_copy();
+        s.apply(Event::Error(err("Couldn't start the adb server")));
+        assert_eq!(s.tools_line, None);
+        assert_eq!(s.messages.len(), 1);
     }
 
     #[test]

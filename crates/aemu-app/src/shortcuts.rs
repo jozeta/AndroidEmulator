@@ -109,7 +109,8 @@ pub fn show_window(ctx: &egui::Context) -> bool {
                     }
                 });
         });
-        ui.ctx().input(|i| i.viewport().close_requested())
+        ui.ctx()
+            .input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape))
     })
 }
 

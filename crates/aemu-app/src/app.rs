@@ -341,7 +341,7 @@ impl App {
                     .link("Use with my tools")
                     .on_hover_text("Copy the line that points your own adb at this app's server");
                 if tools.clicked() {
-                    self.state.tools_line = None;
+                    self.state.begin_tools_copy();
                     actions.push(Action::Send(Command::CopyToolsEnv));
                 }
                 if ui
@@ -464,6 +464,12 @@ fn tools_popup(anchor: &egui::Response, line: &str, open: &mut bool) {
         });
 }
 
+/// ⌘/ was pressed and no text field wants the keys. A clicked link or button
+/// may keep the focus; that must not block the shortcut.
+fn wants_shortcuts_window(ctx: &egui::Context) -> bool {
+    !ctx.text_edit_focused() && ctx.input(shortcuts::matched) == Some(ShortcutAction::ShowShortcuts)
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -484,8 +490,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<Action> = vec![];
         // ⌘/ opens the Shortcuts window from the main window too.
-        let typing = ctx.memory(|m| m.focused().is_some());
-        if !typing && ctx.input(shortcuts::matched) == Some(ShortcutAction::ShowShortcuts) {
+        if wants_shortcuts_window(&ctx) {
             actions.push(Action::ShowShortcuts);
         }
 
@@ -568,5 +573,65 @@ impl eframe::App for App {
             self.apply(&ctx, action);
         }
         self.show_windows(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pass(ctx: &egui::Context, events: Vec<egui::Event>, ui: impl FnMut(&mut Ui)) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, ui).textures_delta.clear();
+    }
+
+    fn slash() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Slash,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]
+    }
+
+    #[test]
+    fn shortcuts_key_works_after_a_link_kept_the_focus() {
+        let ctx = egui::Context::default();
+        pass(&ctx, vec![], |ui| {
+            ui.link("Shortcuts").request_focus();
+        });
+        pass(&ctx, vec![], |ui| {
+            let _ = ui.link("Shortcuts");
+        });
+        assert!(ctx.memory(|m| m.focused()).is_some(), "the link has focus");
+        let mut got = false;
+        pass(&ctx, slash(), |ui| {
+            let _ = ui.link("Shortcuts");
+            got = wants_shortcuts_window(ui.ctx());
+        });
+        assert!(got);
+    }
+
+    #[test]
+    fn shortcuts_key_leaves_a_text_field_alone() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        pass(&ctx, vec![], |ui| {
+            ui.text_edit_singleline(&mut text).request_focus();
+        });
+        let mut got = true;
+        pass(&ctx, slash(), |ui| {
+            ui.text_edit_singleline(&mut text);
+            got = wants_shortcuts_window(ui.ctx());
+        });
+        assert!(!got);
     }
 }
