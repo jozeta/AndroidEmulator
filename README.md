@@ -34,6 +34,9 @@ capture, root shell, Frida and API call recording.
 - **adb tab:** history, Tab completion, Presets, and a **Clipboard** section to read and set the
   device clipboard.
 - New setting **Remember command history** (off by default).
+- Safer edges: Clear history asks first; device names show as plain text in the Files path and
+  Copy path refuses hidden characters; quitting stops running copies; database cells show their
+  whole value on hover.
 
 Known limits of this version: the signing digest is the one PackageManager reports, not a
 certificate hash; CPU % is an average since the process started; the database browser works on a
@@ -85,6 +88,10 @@ Build from source:
 git clone <repository> && cd AndroidEmulator
 cargo run --release -p aemu-app
 ```
+
+The build compiles SQLite from source (bundled with `rusqlite`), so it needs a C compiler: on macOS
+the Xcode Command Line Tools (`xcode-select --install`), on Windows the MSVC build tools that Rust
+already uses.
 
 To build an installable bundle, install [cargo-packager](https://crates.io/crates/cargo-packager)
 (`cargo install cargo-packager --locked`) and run
@@ -411,7 +418,7 @@ at 64 levels. **This app only** (enabled once an app context is chosen; otherwis
 newer list waits, so rows don't move under it (the count line says so), and shows when the pointer
 leaves. Click a row to select it (the selection follows the process; Up and Down move it once the
 list has the keyboard; the bar empties while the process is filtered out or under a collapsed
-parent); the bar above the table then offers **Stop app…** (on app processes:
+parent); the bar above the table then offers, in the same order as the detail pane, **Stop app…** (on app processes:
 force-stops the app after you confirm) and **Kill…** (sends SIGTERM after you confirm, never to
 process 0 or 1; a process that is still there after two seconds gets SIGKILL, and the notice says
 what happened, "Process N didn't stop" if even that failed). Kill needs root, so it works on
@@ -429,7 +436,8 @@ first), **Refresh** and **Close**; Escape closes the pane too (the next Escape g
 back). A process names itself, so the package counts only when the device lists that app for the
 process's user ID (`cmd package list packages -U --uid`); otherwise the pane warns "Claims to be
 … — not this process's app", and **Stop app…** (here and in the bar above the table, which says
-"Checking which app this is…" until the device answers) stays off. The question names the package
+"Checking which app this is…" until the device answers) stays off. It also stays off when the
+package the device answers isn't the listed process's own (the pid was reused meanwhile). The question names the package
 and the uid. The command line is the process's arguments joined by spaces, so an argument that
 holds a space can't be told from two. When a list is capped the pane says so ("Showing 500 of N
 open files", "The ports list may be incomplete") and an answer cut short is marked as such.
@@ -453,7 +461,9 @@ the same folder again keeps the selected row. Both kinds of device
 start at `/sdcard` (Play Store devices can't read system folders). Click a row to select it; the bar
 above the table then offers **Open** (a folder or link) or **View** (a file), **Pull**,
 **Rename…**, **Delete…** and a **…** menu with Copy path. Double-click a row, or press Enter on
-the selected one, to open the folder or view the file. Each
+the selected one, to open the folder or view the file. Device names are shown as plain text (also
+in the path buttons and the "Opening…" line); Copy path is off for a path that holds invisible or
+right-to-left characters, so what you copy is what you see. Each
 part of the path is a button, **Back**, **Forward**, **Up** and **Refresh** walk the folders you
 visited, and the quick links jump to Storage, Download, `/data/local/tmp` and (Research devices
 only, with root) `/data/data`; or type a folder in the path field and press Enter. While a folder
@@ -494,13 +504,15 @@ running it, and text with a quote, comma, semicolon, tab or line break is quoted
 that splits on `;` or tabs keeps it in one cell. A table's row count shows `?` when it couldn't be
 counted (hover for why). A copy that gets no data from the device for 30 seconds is given up.
 **Back** returns to the viewer and deletes the copy; copies are also deleted when the window closes
-or the device stops. Long text cells are cut to 200 characters and blobs show their size and first
-64 bytes as hex.
+or the device stops. Long text cells are cut to 200 characters (rest the pointer on one to read up
+to 2,000) and blobs show their size and first 64 bytes as hex.
 
 **Find recent changes and secrets.** The **Find** section of the Files tab works on the folder on
 show (open a folder first). **Modified in the last** lists the files under it that changed in the
 last 5 minutes, 1 hour or 1 day, or in the number of minutes you type (1 to 10,080, one week), newest
-first with time, size and full path; click a row to read the file in the viewer. **Search for
+first with time, size and full path (one line each, cut with an ellipsis; the hover names the
+whole path); click a row to read the file in the viewer. Like the secret search, it never runs on
+`/`, `/proc`, `/sys` or `/dev`. **Search for
 secrets** looks through every text file under the folder with the same rules the Logcat highlighter
 uses (tokens, password and key assignments, AWS and Google keys, private key blocks, email
 addresses): the device's `grep` pre-filters and the app checks each hit again, so a line the exact
@@ -577,7 +589,7 @@ left out, the same as for copied text. While a full-screen program such as `vi` 
 is off ("Leave the full-screen program to save the scrollback").
 
 *History.* The **History** menu lists the commands typed in the Shell tab (newest first); choosing
-one pastes it at the prompt without running it, and **Clear history** forgets them. A line is kept
+one pastes it at the prompt without running it, and **Clear history** forgets them (after asking). A line is kept
 when you press Enter, only if it is certain what you typed: only text, Backspace and Ctrl-U were
 used on it (not the arrows, Tab, Ctrl-R or Escape), the screen isn't a full-screen program's, and
 the screen shows it (so a password typed where the shell doesn't echo is never kept). The shell's
@@ -651,7 +663,7 @@ packages -f`, `content query --uri content://settings/secure`, `getprop` and `du
 activities` run when chosen (they only read) and `am start -n <app>/<activity>` only fills the line for
 you to finish. The ones that need an app use the app context (**Use as app context** in the Apps tab)
 and are off with "Pick an app first" without one. Presets are ordinary lines: the same checks as for
-typed text apply. **Clear history** forgets the lines.
+typed text apply. **Clear history** forgets the lines, after asking first.
 
 *Where the history lives.* In memory only, until you turn on **Remember command history** in
 Settings (`remember_history`, off by default). Then the lines are kept in
@@ -763,15 +775,10 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
     <td align="center"><img src="docs/screenshots/wizard.png" alt="New-device wizard" width="360"><br>New-device wizard: Play Store or Research</td>
     <td align="center"><img src="docs/screenshots/device-window.png" alt="Device window" width="240"><br>Device window with the right-hand toolbar</td>
   </tr>
-  <tr>
-    <td align="center"><img src="docs/screenshots/panel-apps.png" alt="Apps panel" width="360"><br>Apps: launch, stop, restart and export an app</td>
-    <td align="center"><img src="docs/screenshots/panel-logcat.png" alt="Logcat panel" width="360"><br>Logcat: live log with level, package, tag and text filters</td>
-  </tr>
-  <tr>
-    <td align="center"><img src="docs/screenshots/panel-files.png" alt="Files panel" width="360"><br>Files: browse the device, pull and push files</td>
-    <td align="center"><img src="docs/screenshots/panel-shell.png" alt="Shell panel" width="360"><br>Shell: a terminal, root on Research devices, the shell user on Play Store devices</td>
-  </tr>
 </table>
+
+Screenshots of the developer and researcher tools (Apps, Logcat, Processes, Files, Shell, adb)
+follow after the live run of 0.2.0 and 0.3.0.
 
 ## Security
 
