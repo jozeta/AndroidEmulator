@@ -216,6 +216,24 @@ fn marked_status(bytes: &[u8], marker: &str) -> Option<(Vec<u8>, u32)> {
     })
 }
 
+/// The folder named by the script's first frame (`NUL folder NUL`), and the
+/// rest of the output after it.
+fn split_root_frame(body: &[u8]) -> Option<(String, &[u8])> {
+    let rest = body.strip_prefix(&[0u8])?;
+    let end = rest.iter().position(|b| *b == 0)?;
+    let root = std::str::from_utf8(&rest[..end]).ok()?;
+    root.starts_with('/')
+        .then(|| (root.to_owned(), &rest[end + 1..]))
+}
+
+/// Whether `path` is `root` or below it.
+fn under_root(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|r| root.ends_with('/') || r.starts_with('/'))
+}
+
 /// Exit statuses of the search script (see `GREP_SCRIPT` in aemu-adb).
 const STATUS_NO_FOLDER: u32 = 97;
 const STATUS_REFUSED: u32 = 98;
@@ -250,7 +268,11 @@ pub(crate) async fn search_secrets(
                 "The search stops after 60 seconds. Search a smaller folder.",
                 "",
             ),
-            e => failed("Try again in a moment.", &e.to_string()),
+            AdbError::Failed { .. } => {
+                failed("Try again in a moment.", "adb couldn't run the search.")
+            }
+            AdbError::Spawn(_) => failed("Try again in a moment.", "adb couldn't be started."),
+            _ => failed("Try again in a moment.", "The search couldn't be started."),
         })?;
     // Without a marker the script never ran to its end (`run-as` refusing,
     // for one), unless the output was cut at its limit.
@@ -293,7 +315,17 @@ pub(crate) async fn search_secrets(
         // The last row was cut off.
         body.truncate(body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
     }
-    let (findings, more) = parse_hits(&body);
+    // The script's first frame names the folder it resolved. Without it the
+    // shell isn't one the script works on: "no findings" would be a guess.
+    let Some((root, files)) = split_root_frame(&body) else {
+        return Err(uerr(
+            "This device's shell isn't supported for the secret search",
+            "Search with the Shell tab instead.",
+            "",
+        ));
+    };
+    let (mut findings, more) = parse_hits(files);
+    findings.retain(|f| under_root(&f.path, &root));
     let timed_out = status == Some(STATUS_TIMED_OUT);
     let mut updates = vec![ToolUpdate::SecretFindings {
         dir: dir.to_owned(),
@@ -442,6 +474,21 @@ mod tests {
         assert_eq!(parse_hits(b"\n\n"), (vec![], false));
         // A file with no hit rows is no finding either.
         assert!(hits("\0/sdcard/a.txt\0").is_empty());
+    }
+
+    #[test]
+    fn the_first_frame_names_the_folder_and_findings_stay_under_it() {
+        let (root, rest) =
+            split_root_frame(b"\x00/sdcard\x00\x00/sdcard/a\x001:x\n").expect("frame");
+        assert_eq!(root, "/sdcard");
+        assert_eq!(rest, b"\x00/sdcard/a\x001:x\n");
+        assert!(split_root_frame(b"").is_none());
+        assert!(split_root_frame(b"/sdcard\x00").is_none());
+        assert!(split_root_frame(b"\x00rel\x00").is_none());
+        assert!(under_root("/sdcard", "/sdcard"));
+        assert!(under_root("/sdcard/a/b", "/sdcard"));
+        assert!(!under_root("/sdcard2/a", "/sdcard"));
+        assert!(!under_root("/data/x", "/sdcard"));
     }
 
     #[test]

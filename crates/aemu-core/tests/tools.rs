@@ -2778,8 +2778,14 @@ fn read_file_on_a_device_that_is_not_running_ends_the_viewer() {
 
 // ---- Files: recently modified, and the secret search ----
 
+/// The answer of a search of `dir`: the script's first frame names the
+/// resolved folder, then come the files' frames.
+fn grep_rule_in(dir: &str, out: &str) -> AdbRule {
+    grep_rule(&format!("\0{dir}\0{out}"))
+}
+
 fn grep_rule(out: &str) -> AdbRule {
-    AdbRule::ok("*exec-out*\"find -P\"*", out)
+    AdbRule::ok("*exec-out*\"-type f\"*", out)
 }
 
 /// Prints the marker (the argument after the folder `dir`) and then `status`
@@ -2798,7 +2804,8 @@ fn search(h: &Harness, id: &str, dir: &str) {
 fn search_confirms_hits_on_the_host_and_names_the_folder() {
     use aemu_testkit::fixtures::GREP_SECRET_OUT;
     let mut h = Harness::new();
-    h.with_adb(&[grep_rule(GREP_SECRET_OUT).then(&marker_and_status("/sdcard/Download", "0"))]);
+    h.with_adb(&[grep_rule_in("/sdcard/Download", GREP_SECRET_OUT)
+        .then(&marker_and_status("/sdcard/Download", "0"))]);
     let id = h.running(DeviceKind::Research);
     search(&h, &id, "/sdcard/Download");
     match h.wait_tool(&id, any_update) {
@@ -2825,7 +2832,7 @@ fn search_confirms_hits_on_the_host_and_names_the_folder() {
 fn empty_output_means_no_findings_not_an_error() {
     let mut h = Harness::new();
     // grep exits 1 when nothing matched; the script still prints the marker.
-    h.with_adb(&[grep_rule("").then(&marker_and_status("/sdcard", "0"))]);
+    h.with_adb(&[grep_rule_in("/sdcard", "").then(&marker_and_status("/sdcard", "0"))]);
     let id = h.running(DeviceKind::Research);
     search(&h, &id, "/sdcard");
     match h.wait_tool(&id, any_update) {
@@ -2842,7 +2849,7 @@ fn empty_output_means_no_findings_not_an_error() {
 #[test]
 fn unreadable_files_make_a_note_but_not_a_failure() {
     let mut h = Harness::new();
-    h.with_adb(&[grep_rule("").then(&marker_and_status("/sdcard", "1"))]);
+    h.with_adb(&[grep_rule_in("/sdcard", "").then(&marker_and_status("/sdcard", "1"))]);
     let id = h.running(DeviceKind::Research);
     search(&h, &id, "/sdcard");
     assert!(matches!(
@@ -2859,7 +2866,8 @@ fn unreadable_files_make_a_note_but_not_a_failure() {
 #[test]
 fn search_uses_run_as_on_play_store() {
     let mut h = Harness::new();
-    h.with_adb(&[grep_rule("").then(&marker_and_status("/data/data/com.x/files", "1"))]);
+    h.with_adb(&[grep_rule_in("/data/data/com.x/files", "")
+        .then(&marker_and_status("/data/data/com.x/files", "1"))]);
     let id = h.running(DeviceKind::PlayStore);
     search(&h, &id, "/data/data/com.x/files");
     assert!(matches!(
@@ -3059,7 +3067,8 @@ fn the_device_script_refusing_a_root_is_a_plain_message() {
 
 /// A search that takes a second to answer (the fake sleeps before printing).
 fn slow_search(h: &mut Harness) -> String {
-    h.with_adb(&[grep_rule("").then(&format!("sleep 1; {}", marker_and_status("/sdcard", "0")))]);
+    h.with_adb(&[grep_rule_in("/sdcard", "")
+        .then(&format!("sleep 1; {}", marker_and_status("/sdcard", "0")))]);
     h.running(DeviceKind::Research)
 }
 
@@ -3096,6 +3105,61 @@ fn the_transfer_cancel_does_not_stop_a_search() {
     match h.wait_tool(&id, any_update) {
         ToolUpdate::SecretFindings { .. } => {}
         other => panic!("the search should finish, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn a_shell_without_the_self_test_frame_is_not_trusted_with_no_findings() {
+    let mut h = Harness::new();
+    // The search "worked" (marker, status 0) but never printed its first
+    // frame: an unsupported shell must not read as "nothing found".
+    h.with_adb(&[grep_rule("").then(&marker_and_status("/sdcard", "0"))]);
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "/sdcard");
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Failed(e) => {
+            assert_eq!(
+                e.title, "This device's shell isn't supported for the secret search",
+                "{e:?}"
+            );
+        }
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn findings_outside_the_resolved_folder_are_dropped() {
+    let mut h = Harness::new();
+    // The folder resolved to /sdcard/Download; a frame for another place
+    // (a forged one) is not a finding.
+    let out = "\0/sdcard/Download/a.txt\x001:password=abcdefgh\n\0/sdcard/Downloads/b.txt\x001:password=abcdefgh\n\0/data/c.txt\x001:password=abcdefgh\n";
+    h.with_adb(&[
+        grep_rule_in("/sdcard/Download", out).then(&marker_and_status("/sdcard/Download", "0"))
+    ]);
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "/sdcard/Download");
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::SecretFindings { findings, .. } => {
+            assert_eq!(findings.len(), 1, "{findings:?}");
+            assert_eq!(findings[0].path, "/sdcard/Download/a.txt");
+        }
+        other => panic!("expected findings, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn an_adb_failure_in_a_search_shows_fixed_text() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*exec-out*\"-type f\"*", "").exit(1)]);
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "/sdcard");
+    // The fake's exit code doesn't fail exec-out; the missing marker does.
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Failed(e) => assert!(!e.details.contains("exit code"), "{e:?}"),
+        other => panic!("expected a failure, got {other:?}"),
     }
     h.quit(true);
 }

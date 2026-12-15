@@ -126,8 +126,10 @@ pub const MAX_RECENT_MINUTES: u32 = 10_080;
 /// `-e <pattern>` pairs), which are joined into one newline-separated pattern.
 /// The folder is entered with `cd -P` and its real path (`pwd -P`) is used; `/`,
 /// `/proc`, `/sys` and `/dev` end the script with status 98 and an unopenable
-/// folder with 97. `find -P` (never through links) hands the files to one
-/// `sh`, which prints, for each file with a hit, a NUL, its path, a NUL and
+/// folder with 97. The script then prints one frame, NUL, the resolved folder and
+/// NUL, which the host requires (a shell that can't print it is not trusted
+/// with "no findings"). `find -type f` (it doesn't follow links) hands the
+/// files to one `sh`, which prints, for each file with a hit, a NUL, its path, a NUL and
 /// `grep -n`'s rows (NULs are removed from them, so a file can't forge a frame);
 /// errors go to `/dev/null`. `timeout 55` bounds the search where the device
 /// has it. The marker and the exit status end the output.
@@ -145,7 +147,8 @@ cd -P -- "$d" 2>/dev/null || { printf %s "${m}97"; exit 0; }
 d=$(pwd -P)
 case "$d" in /|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*) printf %s "${m}98"; exit 0;; esac
 t=""; command -v timeout >/dev/null 2>&1 && t="timeout 55"
-$t find -P "$d" -type f -exec sh -c 'p=$1; shift; for f; do h=$(grep -InEi -e "$p" -- "$f" 2>/dev/null | tr -d "\000"); [ -n "$h" ] && printf "\0%s\0%s\n" "$f" "$h"; done; :' sh "$P" {} + 2>/dev/null
+printf '\000%s\000' "$d"
+$t find "$d" -type f -exec sh -c 'p=$1; shift; for f; do h=$(grep -InEi -e "$p" -- "$f" 2>/dev/null | tr -d "\000"); [ -n "$h" ] && printf "\000%s\000%s\n" "$f" "$h"; done; :' sh "$P" {} + 2>/dev/null
 printf %s "$m$?""#;
 
 /// Most output bytes of [`Adb::grep_secrets`] kept.
@@ -1908,7 +1911,9 @@ mod tests {
         // The log has one line per line of the script (it holds line breaks).
         let tail = a.len() - 6;
         let script = a[at + 4..tail].join("\n");
-        assert!(script.contains("find -P \"$d\" -type f"), "{a:?}");
+        assert!(script.contains("find \"$d\" -type f"), "{a:?}");
+        assert!(!script.contains("find -P"), "{a:?}");
+        assert!(script.contains("\\000%s\\000"), "{a:?}");
         assert!(script.contains("cd -P -- \"$d\""), "{a:?}");
         assert!(script.contains("command -v timeout"), "{a:?}");
         assert!(script.contains("grep -InEi"), "{a:?}");
@@ -1955,8 +1960,12 @@ mod tests {
         assert_eq!(tail, "MK0", "{text:?}");
         // A file with no hit has no frame; the others are NUL, path, NUL, rows.
         let frames: Vec<&str> = framed.split('\0').collect();
-        assert_eq!(frames.len(), 5, "{text:?}");
+        // The first frame names the resolved folder, then one per file with a hit.
+        let root = std::fs::canonicalize(d).expect("canonical");
+        assert_eq!(frames.len(), 7, "{text:?}");
         assert!(frames[0].is_empty());
+        assert_eq!(frames[1], root.to_str().expect("utf8"));
+        assert!(frames[2].is_empty());
         assert!(!text.contains("none.txt"), "{text:?}");
         let by = |suffix: &str| {
             let i = frames

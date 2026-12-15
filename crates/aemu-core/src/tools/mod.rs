@@ -309,8 +309,9 @@ impl ToolCommand {
         matches!(self, ToolCommand::PullFolder(_) | ToolCommand::Push { .. })
     }
 
-    /// Whether this is a long command that is registered like a file
-    /// transfer, so that `CancelTransfer` stops it (the secret search).
+    /// Whether this command is registered in `Live::transfers` (a file
+    /// transfer, or the secret search) so that it can be cancelled:
+    /// `CancelTransfer` stops the transfers and `CancelAction` the search.
     fn is_transfer(&self) -> bool {
         matches!(
             self,
