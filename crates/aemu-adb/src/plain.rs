@@ -4,15 +4,22 @@
 pub const LINE_LIMIT: usize = 4_000;
 
 /// Characters that show nothing but change how text reads: direction marks and
-/// overrides, zero-width characters, the byte order mark.
+/// overrides, zero-width characters, the byte order mark, soft hyphens,
+/// variation selectors, tag characters, the invisible operators and the
+/// Unicode line and paragraph separators.
 fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
-        '\u{200b}'..='\u{200f}'
-            | '\u{061c}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2069}'
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{fe00}'..='\u{fe0f}'
             | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
     )
 }
 
@@ -87,6 +94,36 @@ mod tests {
         let long = sanitize_line(&"a".repeat(LINE_LIMIT + 1), true);
         assert_eq!(long.chars().count(), LINE_LIMIT + 1);
         assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn more_invisible_characters_go() {
+        for c in [
+            '\u{2028}',
+            '\u{2029}',
+            '\u{ad}',
+            '\u{34f}',
+            '\u{180e}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{2060}',
+            '\u{206a}',
+            '\u{206f}',
+        ] {
+            assert_eq!(
+                sanitize_line(&format!("a{c}b"), true),
+                "ab",
+                "{:x}",
+                c as u32
+            );
+        }
+        assert_eq!(
+            sanitize_line("a\u{2027}\u{2030}\u{e0080}", true),
+            "a\u{2027}\u{2030}\u{e0080}"
+        );
     }
 
     #[test]

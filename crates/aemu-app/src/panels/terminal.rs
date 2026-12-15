@@ -280,6 +280,7 @@ impl Terminal {
             .map(str::trim_end)
             .collect::<Vec<_>>()
             .join("\n");
+        let text = copyable(&text);
         (!text.is_empty()).then_some(text)
     }
 
@@ -342,6 +343,21 @@ impl Terminal {
     }
 }
 
+/// Text as it may reach the clipboard: control and invisible characters
+/// (direction overrides, zero-width and tag characters, C1 controls) are
+/// dropped; line breaks and tabs stay.
+fn copyable(text: &str) -> String {
+    let mut buf = [0u8; 4];
+    text.chars()
+        .filter(|&c| {
+            c == '\n' || c == '\t' || {
+                let one: &str = c.encode_utf8(&mut buf);
+                aemu_core::sanitize_line(one, false) == one
+            }
+        })
+        .collect()
+}
+
 /// A cell's text as it may be drawn: a blank cell is a space, control
 /// characters show as their pictures, and invisible and direction-changing
 /// characters are replaced by a visible placeholder (so a cell never shows
@@ -354,11 +370,11 @@ fn plain_cell(contents: &str) -> String {
     for c in contents.chars() {
         let one = c.to_string();
         let plain = aemu_core::sanitize_line(&one, false);
-        if plain.is_empty() {
-            out.push('\u{fffd}');
-        } else {
-            out.push_str(&plain);
-        }
+        out.push_str(&plain);
+    }
+    // A cell holding only invisible characters still shows something.
+    if out.is_empty() {
+        out.push('\u{fffd}');
     }
     out
 }
@@ -613,5 +629,76 @@ mod tests {
         );
         t.selection = None;
         assert_eq!(t.selected_text(), None);
+    }
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts the bytes alive per thread, so a test can see how much memory
+    /// the parser holds on to.
+    struct Counting;
+
+    // SAFETY: every call is passed straight to the system allocator.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let _ = LIVE.try_with(|live| {
+                live.set(live.get() + l.size());
+                let _ = PEAK.try_with(|p| p.set(p.get().max(live.get())));
+            });
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(l.size())));
+            unsafe { System.dealloc(p, l) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: Counting = Counting;
+
+    #[test]
+    fn an_unterminated_string_cannot_grow_the_parser_without_limit() {
+        for opener in [&b"\x1b]0;"[..], b"\x1bP", b"\x1b_", b"\x1b^", b"\x1bX"] {
+            let mut t = Terminal::new(24, 80);
+            let before = LIVE.with(Cell::get);
+            PEAK.with(|p| p.set(before));
+            let mut chunk = opener.to_vec();
+            chunk.resize(64 * 1024, b'a');
+            // 50 MB of one string that never ends.
+            t.feed(chunk.clone());
+            t.pump(usize::MAX);
+            for _ in 0..800 {
+                t.feed(vec![b'a'; 64 * 1024]);
+                t.pump(usize::MAX);
+            }
+            let grown = PEAK.with(Cell::get).saturating_sub(before);
+            assert!(grown < 1024 * 1024, "{opener:?}: peak +{grown} bytes");
+            // The terminal is still usable afterwards.
+            t.process(b"\x1b[2J\x1b[Hok");
+            assert_eq!(row_text(&t, 0), "ok", "{opener:?}");
+        }
+    }
+
+    #[test]
+    fn copied_text_never_holds_control_or_direction_characters() {
+        let mut t = term("a\u{202e}b\u{200b}c\u{2066}d\u{85}e\u{7}f\tg".as_bytes());
+        t.selection = Some(((0, 0), (0, 40)));
+        let text = t.selected_text().unwrap_or_default();
+        assert!(
+            !text
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{text:?}"
+        );
+        assert!(
+            !text.contains(['\u{202e}', '\u{200b}', '\u{2066}', '\u{85}']),
+            "{text:?}"
+        );
+        assert!(text.starts_with('a') && text.contains('f'), "{text:?}");
     }
 }
