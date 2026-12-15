@@ -51,14 +51,18 @@ impl FileSort {
 
 /// The table's columns (in [`FileSort::ALL`] order); the first three always
 /// show.
+/// In a narrow panel the SELinux label goes first, then Group, Owner and
+/// Mode (then Modified and Size).
 pub const COLUMNS: [Col; 7] = [
     Col::fill("Name"),
-    Col::new("Size", 70.0).numeric(),
-    Col::new("Modified", 124.0),
-    Col::new("Mode", 92.0),
-    Col::new("Owner", 76.0),
-    Col::new("Group", 76.0),
-    Col::new("SELinux label", 140.0).hover("The item's SELinux context."),
+    Col::new("Size", 70.0).numeric().priority(1),
+    Col::new("Modified", 124.0).priority(2),
+    Col::new("Mode", 92.0).priority(3),
+    Col::new("Owner", 76.0).priority(4),
+    Col::new("Group", 76.0).priority(5),
+    Col::new("SELinux label", 140.0)
+        .hover("The item's SELinux context.")
+        .priority(6),
 ];
 
 /// The columns on show.
@@ -276,12 +280,23 @@ impl FilesView {
             }
         }
         self.how = Move::New;
+        // The same folder read again keeps its selected entry (by name).
+        let keep = (self.shown == path)
+            .then(|| self.selected_entry().map(|e| e.name.clone()))
+            .flatten();
         self.nav.selected = None;
         self.scroll_top |= self.shown != path;
         self.shown = path.to_string();
         self.listing = Some(listing);
         self.loading = false;
         self.resort();
+        if let Some(name) = keep {
+            let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
+            self.nav.selected = self
+                .order
+                .iter()
+                .position(|&i| entries.get(i).is_some_and(|e| e.name == name));
+        }
     }
 
     /// Puts the entries in the order of the sort; the selected entry stays
@@ -746,6 +761,12 @@ impl FilesView {
         {
             action = open_action(entry).or(action);
         }
+        let visible = table::visible_columns(ui, columns(self.show_columns));
+        if let Some(hint) =
+            table::hidden_sort_hint(columns(self.show_columns), &visible, self.sort.column())
+        {
+            muted(ui, hint);
+        }
         let spec = Spec {
             id: Id::unique(("files-table", id, self.show_columns)),
             columns: columns(self.show_columns),
@@ -907,8 +928,15 @@ fn open_action(entry: &FileEntry) -> Option<RowAction> {
 }
 
 /// The order of two entries: folders first, then by `sort` (ties by name).
+/// Sorting by size compares files only: links and other items come before
+/// the files, by name, in either direction.
 fn compare_entries(a: &FileEntry, b: &FileEntry, sort: FileSort, descending: bool) -> Ordering {
-    let not_folder = |e: &FileEntry| e.kind != FileKind::Dir;
+    let group = |e: &FileEntry| match (e.kind, sort) {
+        (FileKind::Dir, _) => 0,
+        (FileKind::File, FileSort::Size) => 2,
+        (_, FileSort::Size) => 1,
+        _ => 2,
+    };
     let by_name = |a: &FileEntry, b: &FileEntry| {
         a.display_name
             .to_lowercase()
@@ -917,7 +945,10 @@ fn compare_entries(a: &FileEntry, b: &FileEntry, sort: FileSort, descending: boo
     };
     let main = match sort {
         FileSort::Name => by_name(a, b),
-        FileSort::Size => a.size.cmp(&b.size),
+        FileSort::Size if a.kind == FileKind::File && b.kind == FileKind::File => {
+            a.size.cmp(&b.size)
+        }
+        FileSort::Size => Ordering::Equal,
         FileSort::Modified => a.modified.cmp(&b.modified),
         FileSort::Mode => a.mode.cmp(&b.mode),
         FileSort::Owner => a.owner.cmp(&b.owner),
@@ -925,9 +956,13 @@ fn compare_entries(a: &FileEntry, b: &FileEntry, sort: FileSort, descending: boo
         FileSort::Label => a.context.cmp(&b.context),
     };
     let main = if descending { main.reverse() } else { main };
-    not_folder(a)
-        .cmp(&not_folder(b))
-        .then(main)
+    group(a)
+        .cmp(&group(b))
+        .then(if group(a) == 0 && sort == FileSort::Size {
+            Ordering::Equal
+        } else {
+            main
+        })
         .then_with(|| by_name(a, b))
 }
 
@@ -1185,9 +1220,13 @@ fn entry_cell(
             ui.spacing_mut().item_spacing.x = 4.0;
             kind_glyph(ui, entry.kind);
             if let Some(edit) = rename.as_mut().filter(|e| e.name == entry.name) {
+                // As high as the row: no vertical margin, no taller than it.
+                ui.spacing_mut().interact_size.y = ui.available_height();
                 let field = ui.add(
                     TextEdit::singleline(&mut edit.text)
+                        .font(egui::TextStyle::Monospace)
                         .char_limit(NAME_FIELD_LIMIT)
+                        .margin(egui::Margin::symmetric(4, 0))
                         .desired_width(ui.available_width()),
                 );
                 if !edit.started {
@@ -1213,7 +1252,7 @@ fn entry_cell(
             if busy.is(&format!("pull:{}", join(folder, &entry.name)))
                 || busy.is(&file_op_key(folder, &entry.name))
             {
-                ui.spinner();
+                ui.add(egui::Spinner::new().size(ui.available_height().min(14.0)));
             }
             let name = name_text(entry);
             let color = if is_hidden(entry) {
@@ -1488,7 +1527,7 @@ mod tests {
         v.click_column(FileSort::Size);
         assert_eq!(v.shown_names(), ["alpha", "Zeta", "link", "b.txt", "a.log"]);
         v.click_column(FileSort::Size);
-        assert_eq!(v.shown_names(), ["alpha", "Zeta", "a.log", "b.txt", "link"]);
+        assert_eq!(v.shown_names(), ["alpha", "Zeta", "link", "a.log", "b.txt"]);
         v.click_column(FileSort::Modified);
         assert_eq!(v.shown_names(), ["Zeta", "alpha", "link", "a.log", "b.txt"]);
         // The selection stays on its entry when the order changes.
@@ -1501,19 +1540,22 @@ mod tests {
 
     /// Draws the tab in a 700×600 window with `events`; returns the commands.
     fn pass(ctx: &egui::Context, v: &mut FilesView, events: Vec<egui::Event>) -> Vec<Command> {
+        pass_with(ctx, v, 700.0, &Busy::default(), events)
+    }
+
+    fn pass_with(
+        ctx: &egui::Context,
+        v: &mut FilesView,
+        width: f32,
+        busy: &Busy,
+        events: Vec<egui::Event>,
+    ) -> Vec<Command> {
         let mut out = vec![];
         let mut pick = None;
         let mut output = ctx.run_ui(
-            crate::panels::table::testing::input((700.0, 600.0), events),
+            crate::panels::table::testing::input((width, 600.0), events),
             |ui| {
-                v.ui(
-                    ui,
-                    "d",
-                    DeviceKind::Research,
-                    &Busy::default(),
-                    &mut pick,
-                    &mut out,
-                );
+                v.ui(ui, "d", DeviceKind::Research, busy, &mut pick, &mut out);
             },
         );
         output.textures_delta.clear();
@@ -1539,9 +1581,12 @@ mod tests {
     fn the_files_table_has_a_header_and_its_columns_line_up() {
         let mut v = mixed_view();
         v.show_columns = true;
-        let _ctx = settled(&mut v);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            pass_with(&ctx, &mut v, 1100.0, &Busy::default(), vec![]);
+        }
         let t = v.last_table.as_ref().expect("a table");
-        assert_eq!(t.header.len(), COLUMNS.len(), "one title per column");
+        assert_eq!(t.visible.len(), COLUMNS.len(), "one title per column");
         for col in 0..COLUMNS.len() {
             let xs: Vec<(f32, f32)> = t
                 .cells
@@ -1556,7 +1601,98 @@ mod tests {
         // Without "Columns": name, size and date only.
         v.show_columns = false;
         let _ctx = settled(&mut v);
-        assert_eq!(v.last_table.as_ref().expect("table").header.len(), 3);
+        assert_eq!(v.last_table.as_ref().expect("table").visible.len(), 3);
+    }
+
+    #[test]
+    fn the_files_columns_fit_narrow_panels() {
+        for width in [300.0, 420.0, 700.0] {
+            let mut v = mixed_view();
+            v.show_columns = true;
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                pass_with(&ctx, &mut v, width, &Busy::default(), vec![]);
+            }
+            let t = v.last_table.as_ref().expect("a table");
+            assert!(t.rect.right() <= width + 0.5, "{width}: the table fits");
+            for &col in &t.visible {
+                let h = t.header[col];
+                assert!(
+                    h.left() >= t.rect.left() - 0.5 && h.right() <= t.rect.right() + 0.5,
+                    "{width}: title {col} outside"
+                );
+            }
+            assert!(
+                t.header[0].width() >= 120.0,
+                "{width}: Name {}",
+                t.header[0].width()
+            );
+            // The label goes first, then group, owner and mode: what shows
+            // is always a leading part of the columns.
+            assert!(!t.visible.contains(&FileSort::Label.column()), "{width}");
+            assert_eq!(
+                t.visible,
+                (0..t.visible.len()).collect::<Vec<_>>(),
+                "{width}"
+            );
+        }
+    }
+
+    #[test]
+    fn size_sorts_files_only_and_folders_and_links_by_name() {
+        let mut v = mixed_view();
+        v.click_column(FileSort::Size);
+        assert_eq!(v.shown_names(), ["alpha", "Zeta", "link", "b.txt", "a.log"]);
+        v.click_column(FileSort::Size);
+        assert_eq!(
+            v.shown_names(),
+            ["alpha", "Zeta", "link", "a.log", "b.txt"],
+            "folders and links stay by name, first"
+        );
+    }
+
+    #[test]
+    fn the_same_folder_listed_again_keeps_the_selection() {
+        let mut v = mixed_view();
+        v.nav.click(3);
+        assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("b.txt"));
+        // Read again with one more file in front of it.
+        let mut again = mixed_view().listing.expect("listing");
+        again.entries.insert(
+            0,
+            entry("aa.txt", FileKind::File, Some(1), "2026-12-15 10:00"),
+        );
+        v.set_listing("/sdcard", again);
+        assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("b.txt"));
+        // Another folder starts without one.
+        v.go("d", "/sdcard/x".into(), &mut vec![]);
+        v.set_listing("/sdcard/x", mixed_view().listing.expect("listing"));
+        assert!(v.selected_entry().is_none());
+    }
+
+    #[test]
+    fn the_spinner_and_the_rename_field_fit_their_row() {
+        let mut v = mixed_view();
+        let mut busy = Busy::default();
+        busy.start("pull:/sdcard/a.log".into());
+        v.apply("d", RowAction::Rename("b.txt".into()), &mut vec![]);
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            pass_with(&ctx, &mut v, 700.0, &busy, vec![]);
+        }
+        let t = v.last_table.as_ref().expect("a table");
+        for row in [2, 3] {
+            let (cell, used) = t
+                .used
+                .iter()
+                .find(|(r, c, _, _)| *r == row && *c == 0)
+                .map(|(_, _, cell, used)| (*cell, *used))
+                .expect("name cell");
+            assert!(
+                used.height() <= cell.height() + 0.5,
+                "row {row}: contents {used:?} taller than the row {cell:?}"
+            );
+        }
     }
 
     #[test]

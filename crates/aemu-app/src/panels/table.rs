@@ -19,6 +19,9 @@ pub struct Col {
     pub width: Option<f32>,
     /// Numbers: the title and the cells are right-aligned.
     pub numeric: bool,
+    /// Which columns go first when the table is too narrow: the highest
+    /// number first; the fill column (0) always stays.
+    pub priority: u8,
 }
 
 impl Col {
@@ -28,6 +31,7 @@ impl Col {
             hover: None,
             width: Some(width),
             numeric: false,
+            priority: 1,
         }
     }
 
@@ -38,6 +42,7 @@ impl Col {
             hover: None,
             width: None,
             numeric: false,
+            priority: 0,
         }
     }
 
@@ -46,6 +51,11 @@ impl Col {
             numeric: true,
             ..self
         }
+    }
+
+    /// See [`Col::priority`].
+    pub const fn priority(self, priority: u8) -> Col {
+        Col { priority, ..self }
     }
 
     pub const fn hover(self, text: &'static str) -> Col {
@@ -83,11 +93,15 @@ pub struct TableOut {
     pub hovered: bool,
     /// The whole table, for the focus ring.
     pub rect: Rect,
+    /// The columns drawn (indices into the columns).
+    pub visible: Vec<usize>,
     /// The rect of each title, and of each drawn cell (row, column, rect).
     #[cfg(test)]
     pub header: Vec<Rect>,
     #[cfg(test)]
     pub cells: Vec<(usize, usize, Rect)>,
+    #[cfg(test)]
+    pub used: Vec<(usize, usize, Rect, Rect)>,
 }
 
 impl Default for TableOut {
@@ -98,12 +112,57 @@ impl Default for TableOut {
             double_clicked: None,
             hovered: false,
             rect: Rect::NOTHING,
+            visible: Vec::new(),
+            #[cfg(test)]
+            used: Vec::new(),
             #[cfg(test)]
             header: Vec::new(),
             #[cfg(test)]
             cells: Vec::new(),
         }
     }
+}
+
+/// The narrowest the fill column gets before other columns are left out.
+pub const FILL_MIN: f32 = 120.0;
+
+/// The columns that fit in `width` points (indices, in order): while the
+/// starting widths don't fit, the column with the highest priority number
+/// is left out, until only the fill column is left.
+pub fn fitting_columns(columns: &[Col], width: f32, scroll_bar: f32) -> Vec<usize> {
+    // Each column: its width, the cell margin and its separator line.
+    let room = |c: &Col| c.width.unwrap_or(FILL_MIN) + CELL_MARGIN.sum().x + 1.0;
+    let mut visible: Vec<usize> = (0..columns.len()).collect();
+    // The outline (1 point each side) and the scroll bar.
+    let need = |v: &[usize]| v.iter().map(|&i| room(&columns[i])).sum::<f32>() + scroll_bar + 2.0;
+    while need(&visible) > width {
+        let drop = visible
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| columns[**i].width.is_some())
+            .max_by_key(|(n, i)| (columns[**i].priority, *n))
+            .map(|(n, _)| n);
+        match drop {
+            Some(n) => {
+                visible.remove(n);
+            }
+            None => break,
+        }
+    }
+    visible
+}
+
+/// The columns that fit the room `ui` has left.
+pub fn visible_columns(ui: &Ui, columns: &[Col]) -> Vec<usize> {
+    let bar = ui.spacing().scroll.allocated_width();
+    fitting_columns(columns, ui.available_width(), bar)
+}
+
+/// "Sorted by <title>" when the rows are sorted by a column that is left out.
+pub fn hidden_sort_hint(columns: &[Col], visible: &[usize], sort: usize) -> Option<String> {
+    (!visible.contains(&sort))
+        .then(|| columns.get(sort).map(|c| format!("Sorted by {}", c.title)))
+        .flatten()
 }
 
 /// Space around a cell's contents: rows end up as high as the Logcat rows.
@@ -143,6 +202,13 @@ pub fn show(
     let selected = nav.selected;
     let stride = row_stride(ui);
     let reveal = nav.reveal_offset(stride, nav.offset, nav.view);
+    let visible = visible_columns(ui, spec.columns);
+    #[cfg(test)]
+    {
+        out.header = vec![Rect::NOTHING; spec.columns.len()];
+    }
+    // The widths are kept per set of columns shown.
+    let mask = visible.iter().fold(0u64, |m, &i| m | (1 << (i % 64)));
     let scope = ui.scope(|ui| {
         let t = &mut ui.visuals_mut().table;
         t.striped = true;
@@ -161,7 +227,7 @@ pub fn show(
         t.cell_margin = CELL_MARGIN;
         let inner = row_inner_height(ui);
         let mut builder = TableBuilder::new(ui)
-            .id_salt(spec.id)
+            .id_salt((spec.id, mask))
             .striped(true)
             .sense(Sense::click())
             .resizable(true)
@@ -173,22 +239,24 @@ pub fn show(
         } else if let Some(y) = reveal {
             builder = builder.vertical_scroll_offset(y);
         }
-        for c in spec.columns {
+        for c in visible.iter().map(|&i| &spec.columns[i]) {
             builder = builder.column(match c.width {
-                Some(w) => Column::initial(w).at_least(24.0).clip(true).resizable(true),
+                Some(w) => Column::initial(w).at_least(20.0).clip(true).resizable(true),
                 None => Column::remainder()
-                    .at_least(80.0)
+                    .at_least(FILL_MIN)
                     .clip(true)
                     .resizable(false),
             });
         }
         let header_height = inner + 2.0;
         let table = builder.header(header_height, |mut header| {
-            for (i, c) in spec.columns.iter().enumerate() {
+            for (i, c) in visible.iter().map(|&i| (i, &spec.columns[i])) {
                 let sorted = spec.sort.filter(|(col, _)| *col == i).map(|(_, d)| d);
                 let (_, response) = header.col(|ui| {
                     #[cfg(test)]
-                    out.header.push(ui.max_rect());
+                    {
+                        out.header[i] = ui.max_rect();
+                    }
                     let mut text = RichText::new(title_text(c, sorted)).strong();
                     text = if sorted.is_some() {
                         text.color(p.accent)
@@ -218,8 +286,12 @@ pub fn show(
             body.rows(inner, spec.rows, |mut row| {
                 let i = row.index();
                 row.set_selected(selected == Some(i));
-                for (col, c) in spec.columns.iter().enumerate() {
-                    row.col(|ui| {
+                for (col, c) in visible.iter().map(|&i| (i, &spec.columns[i])) {
+                    #[cfg(test)]
+                    let cell_rect = std::cell::Cell::new(Rect::NOTHING);
+                    let (_used, _) = row.col(|ui| {
+                        #[cfg(test)]
+                        cell_rect.set(ui.max_rect());
                         #[cfg(test)]
                         out.cells.push((i, col, ui.max_rect()));
                         // The table tints the text of a selected row; the
@@ -235,6 +307,8 @@ pub fn show(
                             cell(ui, i, col);
                         }
                     });
+                    #[cfg(test)]
+                    out.used.push((i, col, cell_rect.get(), _used));
                 }
                 let response = row.response();
                 if response.double_clicked() {
@@ -249,6 +323,7 @@ pub fn show(
         out.hovered = ui.rect_contains_pointer(scroll.inner_rect);
     });
     out.rect = scope.response.rect;
+    out.visible = visible;
     out
 }
 

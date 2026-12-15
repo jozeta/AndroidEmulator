@@ -21,8 +21,8 @@ pub const PS_A: &str = "  PID  PPID USER           S NAME
 ";
 
 /// `ps -A -o PID,PPID,USER,S,RSS,%CPU,NAME`, written from the toybox format
-/// (RSS in KiB, %CPU averaged over the process's life). NOT captured from a
-/// device: check the columns against a live device.
+/// (RSS in KiB, %CPU averaged over the process's life). The rows are made
+/// up; the command and its columns were checked on an Android 16 device.
 pub const PS_A_EXTENDED: &str = "  PID  PPID USER           S    RSS %CPU NAME
     1     0 root           S  11204  0.0 init
   412     1 root           S 145820  0.3 zygote64

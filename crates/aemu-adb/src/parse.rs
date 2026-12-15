@@ -266,17 +266,23 @@ fn parse_tenths(t: &str) -> Option<u32> {
 }
 
 /// Parses `ps -A -o PID,PPID,USER,S,RSS,%CPU,NAME` output, or the old
-/// `-o PID,PPID,USER,S,NAME` one: a header line says which columns came
-/// (rows before one, or without one, are read in the old order). `RSS` and
+/// `-o PID,PPID,USER,S,NAME` one: a header line before the first row says
+/// which columns came (without one, rows are read in the old order). `RSS` and
 /// `%CPU` that can't be read stay unknown; a row without a pid, parent or
 /// name is skipped.
 pub fn parse_ps(out: &str) -> Vec<ProcessInfo> {
     let mut cols: Vec<PsCol> = PS_OLD_COLUMNS.to_vec();
+    // Only a header before the first row counts: a later "header" can't
+    // change how the rows are read.
+    let mut rows_seen = false;
     out.lines()
         .filter_map(|l| {
-            if let Some(header) = ps_header(l) {
+            if !rows_seen && let Some(header) = ps_header(l) {
                 cols = header;
                 return None;
+            }
+            if !l.trim().is_empty() {
+                rows_seen = true;
             }
             let mut rest = l;
             let (mut pid, mut ppid, mut user, mut state) = (None, None, "", "");
@@ -725,6 +731,22 @@ mod tests {
         assert_eq!((odd[0].rss_kb, odd[0].cpu_tenths), (Some(1536), Some(1000)));
         assert_eq!((odd[1].rss_kb, odd[1].cpu_tenths), (None, None));
         assert_eq!((odd[2].rss_kb, odd[2].cpu_tenths), (None, Some(12)));
+    }
+
+    #[test]
+    fn a_header_after_the_first_row_is_not_a_header() {
+        // A forged header further down (a process can't print one, but the
+        // parser must not trust it) changes no column.
+        let out = format!("{PS_A_EXTENDED} PID PPID USER S NAME\n 9 1 root S 100 1.0 x\n");
+        let p = parse_ps(&out);
+        let x = p.iter().find(|x| x.pid == 9).expect("9");
+        assert_eq!(
+            (x.rss_kb, x.cpu_tenths, x.name.as_str()),
+            (Some(100), Some(10), "x")
+        );
+        // Before any row a header is still read.
+        let p = parse_ps("\n PID PPID USER S NAME\n 9 1 root S x y\n");
+        assert_eq!(p[0].name, "x y");
     }
 
     #[test]

@@ -24,7 +24,11 @@ pub const MAX_ROWS: usize = 5000;
 /// Deepest indentation of a tree row; deeper processes stay at it.
 pub const MAX_DEPTH: u16 = 64;
 /// Points a tree level is indented by.
-const INDENT: f32 = 12.0;
+const INDENT: f32 = 10.0;
+/// Most levels a tree row is indented by.
+const MAX_INDENT: u16 = 6;
+/// Room of the tree triangle.
+const TRIANGLE: f32 = 14.0;
 /// Shown on the disabled "This app only" box.
 pub const PICK_AN_APP: &str = "Pick an app first";
 
@@ -64,20 +68,25 @@ impl ProcSort {
 }
 
 /// The table's columns (in [`ProcSort::ALL`] order).
+/// In a narrow panel PPID goes first, then User, S, Mem and CPU; Name and
+/// PID always stay (the bar above the table names what is left out).
 pub const COLUMNS: [Col; 7] = [
-    Col::new("PID", 56.0).numeric(),
+    Col::new("PID", 48.0).numeric().priority(1),
     Col::fill("Name"),
-    Col::new("User", 76.0),
-    Col::new("S", 26.0).hover(STATE_HOVER),
-    Col::new("CPU %", 54.0)
+    Col::new("User", 64.0).priority(5),
+    Col::new("S", 20.0).hover(STATE_HOVER).priority(4),
+    Col::new("CPU %", 44.0)
         .numeric()
-        .hover("CPU use averaged since the process started, not its use right now."),
-    Col::new("Mem MB", 64.0)
+        .hover("CPU use averaged since the process started, not its use right now.")
+        .priority(2),
+    Col::new("Mem MB", 52.0)
         .numeric()
-        .hover("Resident memory (RSS) in MB."),
-    Col::new("PPID", 48.0)
+        .hover("Resident memory (RSS) in MB.")
+        .priority(3),
+    Col::new("PPID", 44.0)
         .numeric()
-        .hover("The process that started this one."),
+        .hover("The process that started this one.")
+        .priority(6),
 ];
 
 const STATE_HOVER: &str =
@@ -143,6 +152,9 @@ pub struct ProcessesView {
     pub app_context: Option<String>,
     /// The processes whose children show in the tree (kept across refreshes).
     pub expanded: BTreeSet<u32>,
+    /// The tree has been opened up once (every process with children
+    /// expanded); later lists and Tree off/on keep what the user collapsed.
+    seeded: bool,
     /// When the list was last asked for (window time).
     pub last_request: Option<f64>,
     /// A list has arrived (or the request failed) since the tab first showed.
@@ -525,6 +537,7 @@ impl ProcessesView {
         self.loaded = true;
         self.failed = false;
         self.shown_for = None;
+        self.seed();
     }
 
     /// The list failed (`ToolUpdate::ProcessesFailed`): stop waiting for it
@@ -577,19 +590,27 @@ impl ProcessesView {
         &self.shown
     }
 
-    /// Turns the tree on or off. The first time it goes on, every process
-    /// with children starts expanded.
+    /// Turns the tree on or off. The first time it shows a list, every
+    /// process with children starts expanded (also when the list arrives
+    /// after Tree was turned on).
     pub fn set_tree(&mut self, on: bool) {
-        if on && !self.tree && self.expanded.is_empty() {
-            let parents: HashSet<u32> = self.list.iter().map(|p| p.ppid).collect();
-            self.expanded = self
-                .list
+        self.tree = on;
+        self.seed();
+    }
+
+    /// Expands every process with children, once.
+    fn seed(&mut self) {
+        if !self.tree || self.seeded || self.list.is_empty() {
+            return;
+        }
+        let parents: HashSet<u32> = self.list.iter().map(|p| p.ppid).collect();
+        self.expanded.extend(
+            self.list
                 .iter()
                 .map(|p| p.pid)
-                .filter(|pid| parents.contains(pid))
-                .collect();
-        }
-        self.tree = on;
+                .filter(|pid| parents.contains(pid)),
+        );
+        self.seeded = true;
     }
 
     /// Expands or collapses the children of `pid`.
@@ -698,6 +719,7 @@ impl ProcessesView {
             }
             ui.add_space(4.0);
         }
+        self.rows();
         self.action_bar(ui, device, busy);
         if self.rows().is_empty() {
             if !self.loaded {
@@ -733,7 +755,13 @@ impl ProcessesView {
         } else {
             format!("{total} processes")
         };
+        let visible = table::visible_columns(ui, &COLUMNS);
+        let count = match table::hidden_sort_hint(&COLUMNS, &visible, self.sort.column()) {
+            Some(hint) => format!("{count} · {hint}"),
+            None => count,
+        };
         muted(ui, count);
+        let tree = self.tree;
         let index: HashMap<u32, usize> = self
             .list
             .iter()
@@ -757,7 +785,7 @@ impl ProcessesView {
             let Some(p) = index.get(&r.pid).map(|&i| &list[i]) else {
                 return;
             };
-            if process_cell(ui, p, &r, ProcSort::ALL[col]) {
+            if process_cell(ui, p, &r, tree, ProcSort::ALL[col]) {
                 toggled = Some(r.pid);
             }
         });
@@ -780,8 +808,13 @@ impl ProcessesView {
     }
 
     /// The selected process, if it is still listed.
+    /// The selected process, if it is listed and shown (not filtered out
+    /// or under a collapsed parent).
     fn selected(&self) -> Option<&ProcessInfo> {
         let pid = self.selected_pid?;
+        if !self.shown.iter().any(|r| r.pid == pid) {
+            return None;
+        }
         self.list.iter().find(|p| p.pid == pid)
     }
 
@@ -839,11 +872,8 @@ impl ProcessesView {
                 ui.spinner();
             }
             ui.add(
-                Label::new(
-                    RichText::new(format!("{} · {}", p.pid, truncate(&p.name, NAME_LIMIT)))
-                        .color(crate::theme::palette_of(ui).muted),
-                )
-                .truncate(),
+                Label::new(RichText::new(bar_text(&p)).color(crate::theme::palette_of(ui).muted))
+                    .truncate(),
             );
         });
         #[cfg(test)]
@@ -872,6 +902,29 @@ impl ProcessesView {
     }
 }
 
+/// The line beside the bar's buttons: what a narrow table may leave out.
+fn bar_text(p: &ProcessInfo) -> String {
+    format!(
+        "PID {} · {} · parent {} · {}",
+        p.pid,
+        truncate(&p.user, 32),
+        p.ppid,
+        truncate(&p.name, NAME_LIMIT)
+    )
+}
+
+/// The indent of a tree row: 10 points a level, at most [`MAX_INDENT`]
+/// levels (the name's hover says the real depth).
+fn indent_of(depth: u16) -> f32 {
+    f32::from(depth.min(MAX_INDENT)) * INDENT
+}
+
+/// Where a row's name starts in its cell (before item spacing): the indent
+/// and, in the tree, the triangle's room (left empty for a leaf).
+fn name_offset(r: &TreeRow, tree: bool) -> f32 {
+    indent_of(r.depth) + if tree { TRIANGLE } else { 0.0 }
+}
+
 /// CPU tenths of a percent as text (`125` is `12.5`).
 pub fn cpu_text(tenths: Option<u32>) -> String {
     tenths.map_or_else(|| "—".to_owned(), |t| format!("{}.{}", t / 10, t % 10))
@@ -890,7 +943,7 @@ pub fn memory_text(kib: Option<u64>) -> String {
 
 /// Fills one cell of a process's row; returns whether its tree triangle was
 /// clicked.
-fn process_cell(ui: &mut Ui, p: &ProcessInfo, r: &TreeRow, col: ProcSort) -> bool {
+fn process_cell(ui: &mut Ui, p: &ProcessInfo, r: &TreeRow, tree: bool, col: ProcSort) -> bool {
     let palette = crate::theme::palette_of(ui);
     match col {
         ProcSort::Pid => {
@@ -917,13 +970,21 @@ fn process_cell(ui: &mut Ui, p: &ProcessInfo, r: &TreeRow, col: ProcSort) -> boo
         ProcSort::Name => {
             let mut clicked = false;
             ui.spacing_mut().item_spacing.x = 2.0;
-            if r.depth > 0 {
-                ui.add_space(f32::from(r.depth) * INDENT);
-            }
-            if r.has_children {
+            if tree && r.has_children {
+                ui.add_space(indent_of(r.depth));
                 clicked = table::disclosure(ui, r.expanded);
-            } else if r.depth > 0 || r.has_children {
-                ui.add_space(14.0);
+            } else {
+                // A leaf's name starts where its siblings' names do (the
+                // triangle is followed by the item spacing).
+                let spacing = if tree {
+                    ui.spacing().item_spacing.x
+                } else {
+                    0.0
+                };
+                let room = name_offset(r, tree) + spacing;
+                if room > 0.0 {
+                    ui.add_space(room);
+                }
             }
             let name = truncate(&p.name, NAME_LIMIT);
             // App processes in the text colour; system and native ones dimmed.
@@ -932,8 +993,13 @@ fn process_cell(ui: &mut Ui, p: &ProcessInfo, r: &TreeRow, col: ProcSort) -> boo
             } else {
                 palette.muted
             };
-            ui.add(Label::new(RichText::new(name.clone()).color(color)).truncate())
-                .on_hover_text(name);
+            let hover = if r.depth > MAX_INDENT {
+                format!("{name}\nDepth {}", r.depth)
+            } else {
+                name.clone()
+            };
+            ui.add(Label::new(RichText::new(name).color(color)).truncate())
+                .on_hover_text(hover);
             return clicked;
         }
     }
@@ -1371,8 +1437,17 @@ mod tests {
 
     /// Draws the tab in a 600×500 window with `events`; returns the commands.
     fn pass(ctx: &egui::Context, v: &mut ProcessesView, events: Vec<egui::Event>) -> Vec<Command> {
+        pass_at(ctx, v, 600.0, events)
+    }
+
+    fn pass_at(
+        ctx: &egui::Context,
+        v: &mut ProcessesView,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> Vec<Command> {
         let mut out = vec![];
-        let mut output = ctx.run_ui(input((600.0, 500.0), events), |ui| {
+        let mut output = ctx.run_ui(input((width, 500.0), events), |ui| {
             v.ui(
                 ui,
                 "d",
@@ -1410,7 +1485,7 @@ mod tests {
             pass(&ctx, &mut v, vec![]);
         }
         let t = v.last_table.as_ref().expect("a table");
-        assert_eq!(t.header.len(), COLUMNS.len(), "one title per column");
+        assert_eq!(t.visible.len(), COLUMNS.len(), "one title per column");
         for col in 0..COLUMNS.len() {
             let xs: Vec<(f32, f32)> = t
                 .cells
@@ -1434,6 +1509,119 @@ mod tests {
             .collect();
         assert!(rows.windows(2).all(|w| w[1].top() > w[0].top()));
         assert!(t.header[0].bottom() <= rows[0].top());
+    }
+
+    #[test]
+    fn the_columns_fit_narrow_panels() {
+        for width in [300.0, 420.0, 700.0] {
+            let ctx = egui::Context::default();
+            let mut v = loaded();
+            for _ in 0..3 {
+                pass_at(&ctx, &mut v, width, vec![]);
+            }
+            let t = v.last_table.as_ref().expect("a table");
+            assert!(t.rect.right() <= width + 0.5, "{width}: the table fits");
+            for &col in &t.visible {
+                let h = t.header[col];
+                assert!(
+                    h.left() >= t.rect.left() - 0.5 && h.right() <= t.rect.right() + 0.5,
+                    "{width}: title {col} {h:?} outside {:?}",
+                    t.rect
+                );
+            }
+            let name = t.header[ProcSort::Name.column()];
+            assert!(name.width() >= 120.0, "{width}: Name is {}", name.width());
+            assert!(
+                t.visible.contains(&ProcSort::Pid.column()),
+                "{width}: PID stays"
+            );
+            if width >= 700.0 {
+                assert_eq!(t.visible.len(), COLUMNS.len(), "everything fits at 700");
+            } else {
+                assert!(
+                    !t.visible.contains(&ProcSort::Ppid.column()),
+                    "{width}: PPID goes first"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_hidden_sort_column_is_named_and_hidden_values_show_in_the_bar() {
+        let visible = [0, 1, 4];
+        assert_eq!(
+            table::hidden_sort_hint(&COLUMNS, &visible, 6).as_deref(),
+            Some("Sorted by PPID")
+        );
+        assert_eq!(table::hidden_sort_hint(&COLUMNS, &visible, 1), None);
+        let p = pp(4021, 412, "u0_a190", "com.example.notes");
+        assert_eq!(
+            bar_text(&p),
+            "PID 4021 · u0_a190 · parent 412 · com.example.notes"
+        );
+    }
+
+    #[test]
+    fn deep_trees_indent_at_most_six_levels_and_leaf_roots_line_up() {
+        assert_eq!(indent_of(0), 0.0);
+        assert_eq!(indent_of(3), 30.0);
+        assert_eq!(indent_of(6), 60.0);
+        assert_eq!(indent_of(40), 60.0);
+        // In the tree a root without children starts its name where a root
+        // with children does (after the triangle's room).
+        let leaf = TreeRow {
+            pid: 1,
+            depth: 0,
+            has_children: false,
+            expanded: false,
+        };
+        let parent = TreeRow {
+            pid: 2,
+            depth: 0,
+            has_children: true,
+            expanded: true,
+        };
+        assert_eq!(name_offset(&leaf, true), name_offset(&parent, true));
+        assert_eq!(name_offset(&leaf, false), 0.0, "no room without the tree");
+        let deep = TreeRow {
+            pid: 3,
+            depth: 30,
+            has_children: false,
+            expanded: false,
+        };
+        assert_eq!(
+            name_offset(&deep, true),
+            name_offset(&TreeRow { depth: 6, ..deep }, true)
+        );
+    }
+
+    #[test]
+    fn the_bar_ends_when_the_selected_process_is_filtered_out() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        v.selected_pid = Some(4021);
+        for _ in 0..2 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        assert!(!v.bar.is_empty(), "the bar acts on 4021");
+        v.filter = "adbd".into();
+        pass(&ctx, &mut v, vec![]);
+        assert!(v.bar.is_empty(), "4021 isn't shown: no buttons for it");
+    }
+
+    #[test]
+    fn a_tree_turned_on_before_the_list_expands_when_it_arrives() {
+        let mut v = ProcessesView::default();
+        v.set_tree(true);
+        v.set_list(family());
+        assert_eq!(v.visible().len(), 7, "expanded once the list came");
+        // Collapse everything; off and on again keeps it collapsed.
+        v.expanded.clear();
+        v.set_tree(false);
+        v.set_tree(true);
+        assert_eq!(v.visible().len(), 1, "only init");
+        v.set_list(family());
+        assert_eq!(v.visible().len(), 1, "a refresh keeps it too");
     }
 
     #[test]

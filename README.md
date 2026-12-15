@@ -369,10 +369,15 @@ are right-aligned in a fixed-width font so digits line up. Click a column's titl
 (an arrow shows the direction) and click it again to reverse; equal rows stay in pid order and an
 unknown CPU or memory value counts as the least. Drag the line between two titles to make a column
 wider or narrower (the widths are kept while the app runs); **Name** takes the rest of the room.
-Rows are striped, as high as the Logcat rows, and only the rows on screen are drawn, so thousands
+In a narrow panel columns are left out so **Name** keeps at least 120 points: PPID first, then
+User, S, Mem MB and CPU % (Name and PID always stay). The bar for the selected process names what
+the table leaves out ("PID 4021 · u0_a190 · parent 412 · com.example.notes"), and the count line
+says "Sorted by …" when the rows are sorted by a column that isn't shown. Rows are striped, as high as the Logcat rows, and only the rows on screen are drawn, so thousands
 of processes stay smooth. Filter by name, user or an exact pid. **Tree** shows each process under
 the one that started it, with a triangle to expand or collapse it; the first time it is turned on
-every process with children is expanded, and what you collapse stays collapsed across refreshes.
+every process with children is expanded (also when the list arrives after Tree was turned on), and
+what you collapse stays collapsed across refreshes and when Tree is turned off and on. Each level is
+indented 10 points, at most 6 levels (hover a deeper name for its depth).
 While a filter is on, the tree shows the matches with all their parents. A process whose parent
 isn't listed, or that is (on a hostile device) its own parent or in a loop of parents, is shown at
 the top level, so every process appears once; the tree shows at most 5000 rows and stops indenting
@@ -381,7 +386,8 @@ at 64 levels. **This app only** (enabled once an app context is chosen; otherwis
 `com.example.notes:sync`) and the processes they started. While the pointer is on the table a
 newer list waits, so rows don't move under it (the count line says so), and shows when the pointer
 leaves. Click a row to select it (the selection follows the process; Up and Down move it once the
-list has the keyboard); the bar above the table then offers **Stop app…** (on app processes:
+list has the keyboard; the bar empties while the process is filtered out or under a collapsed
+parent); the bar above the table then offers **Stop app…** (on app processes:
 force-stops the app after you confirm) and **Kill…** (sends SIGTERM after you confirm, never to
 process 0 or 1; a process that is still there after two seconds gets SIGKILL, and the notice says
 what happened, "Process N didn't stop" if even that failed). Kill needs root, so it works on
@@ -393,8 +399,11 @@ columns and those two show "—".
 (with a small glyph for a folder, file, link or other item; a link shows "→ target" dimmed when the
 device said where it points; hidden dot-files are slightly dimmed), **Size** (right-aligned, KB,
 MB, GB; "—" for folders) and **Modified**, plus **Mode**, **Owner**, **Group** and **SELinux
-label** with **Columns** on. Folders always come first; click a title to sort by it (Name at first)
-and again to reverse, and drag the lines between titles to resize the columns. Both kinds of device
+label** with **Columns** on (in a narrow panel the SELinux label is left out first, then Group,
+Owner and Mode, so Name keeps at least 120 points). Folders always come first; click a title to sort
+by it (Name at first) and again to reverse, and drag the lines between titles to resize the columns.
+Sorting by Size orders the files only; folders, then links and other items, stay by name. Reading
+the same folder again keeps the selected row. Both kinds of device
 start at `/sdcard` (Play Store devices can't read system folders). Click a row to select it; the bar
 above the table then offers **Open** (a folder or link) or **View** (a file), **Pull**,
 **Rename…**, **Delete…** and a **…** menu with Copy path. Double-click a row, or press Enter on
