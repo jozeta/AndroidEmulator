@@ -376,6 +376,21 @@ impl Tools {
     }
 }
 
+/// Paints the background of a list that fills the rest of the panel (down to
+/// `height` points), so its full extent shows even when it holds few rows.
+pub(super) fn list_background(ui: &Ui, height: f32) {
+    let rect = egui::Rect::from_min_size(
+        ui.available_rect_before_wrap().min,
+        vec2(
+            ui.available_width(),
+            height.min(ui.available_height()).max(0.0),
+        ),
+    );
+    let p = crate::theme::palette_of(ui);
+    ui.painter()
+        .rect_filled(rect, crate::theme::card_radius(), p.code);
+}
+
 /// "<what> saved to <path>", as the library says it for screenshots.
 pub fn saved_text(what: &str, path: &std::path::Path) -> String {
     format!("{what} saved to {}", path.display())
@@ -405,6 +420,97 @@ pub fn drop_commands(id: &str, plan: DropPlan, folder: Option<String>) -> Vec<Co
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// Draws the panel with `kind` open in a tall area and returns how far
+    /// the contents reach: the bottom of what was drawn and of the area.
+    fn filled(setup: impl FnOnce(&mut Tools), kind: PanelKind) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        let mut tools = Tools::default();
+        tools.open(kind);
+        let mut setup = Some(setup);
+        let mut reach = (0.0, 0.0);
+        // The first pass starts the tab's stream (which clears what it
+        // shows); then the content arrives, and the next pass measures the
+        // text before the last one counts.
+        for pass in 0..3 {
+            if pass == 1
+                && let Some(setup) = setup.take()
+            {
+                setup(&mut tools);
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(440.0, 1000.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = vec![];
+            let mut output = ctx.run_ui(input, |ui| {
+                let area = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), vec2(420.0, 900.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                tools.ui(&mut child, "d", DeviceKind::Research, 1.0, &mut out);
+                reach = (child.min_rect().bottom(), area.bottom());
+            });
+            output.textures_delta.clear();
+        }
+        reach
+    }
+
+    #[test]
+    fn every_tab_with_content_fills_the_height_of_the_panel() {
+        use aemu_core::{LogLevel, LogLine};
+        let log = |n: usize| LogLine {
+            time: "12-15 10:00:00.000".into(),
+            pid: 1,
+            tid: 1,
+            level: LogLevel::Info,
+            tag: "T".into(),
+            message: format!("line {n}"),
+            process: None,
+        };
+        type Setup = Box<dyn FnOnce(&mut Tools)>;
+        let cases: Vec<(&str, PanelKind, Setup)> = vec![
+            (
+                "logcat",
+                PanelKind::Logcat,
+                Box::new(move |t| t.apply(ToolUpdate::Logcat((0..5).map(log).collect()))),
+            ),
+            (
+                "processes",
+                PanelKind::Processes,
+                Box::new(|t| {
+                    t.apply(ToolUpdate::Processes(
+                        (1..6)
+                            .map(|i| aemu_core::ProcessInfo {
+                                pid: i,
+                                ppid: 1,
+                                user: "root".into(),
+                                name: format!("p{i}"),
+                            })
+                            .collect(),
+                    ));
+                }),
+            ),
+            (
+                "shell",
+                PanelKind::Shell,
+                Box::new(|t| t.apply(ToolUpdate::Shell(vec!["a".into(), "b".into()]))),
+            ),
+            (
+                "adb",
+                PanelKind::Adb,
+                Box::new(|t| t.apply(ToolUpdate::AdbOutput(vec!["a".into(), "b".into()]))),
+            ),
+        ];
+        for (name, kind, setup) in cases {
+            let (bottom, area) = filled(setup, kind);
+            assert!(
+                (area - bottom).abs() <= 1.0,
+                "{name}: the contents end at {bottom}, the panel at {area}"
+            );
+        }
+    }
 
     #[test]
     fn panel_availability_by_kind() {

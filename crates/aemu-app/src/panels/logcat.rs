@@ -331,6 +331,8 @@ impl LogcatView {
             });
         }
         ui.add_space(2.0);
+        // The list fills the rest of the panel, also while it has no lines.
+        super::list_background(ui, ui.available_height());
         if self.buffer.is_empty() {
             muted(ui, "Waiting for log lines…");
             return;

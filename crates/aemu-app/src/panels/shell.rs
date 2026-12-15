@@ -316,6 +316,7 @@ pub(super) fn output_ui(
     height: f32,
     scroll_x: Option<f32>,
 ) -> egui::scroll_area::ScrollAreaOutput<()> {
+    super::list_background(ui, height);
     let p = theme::palette_of(ui);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let row_height = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().item_spacing.y;
