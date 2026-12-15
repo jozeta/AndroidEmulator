@@ -3217,3 +3217,299 @@ fn an_adb_failure_in_a_search_shows_fixed_text() {
     }
     h.quit(true);
 }
+
+// ---- Files: the database copy and saved text ----
+
+/// The device's answer to the database check: `main` is `f` for a regular
+/// file, `wal` one of `n` (none), `f`, `l` (link) or `o` (other).
+fn db_check_rule(answer: &str) -> AdbRule {
+    AdbRule::ok("*exec-out*\"'sh' '-c' 'if [ -f\"*", answer).then(PRINT_MARKER)
+}
+
+fn db_cat_rule(out: &str) -> AdbRule {
+    AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", out)
+}
+
+const SQLITE_HEAD: &str = "SQLite format 3\0rest of the file";
+
+fn copy_folders(h: &Harness) -> Vec<PathBuf> {
+    std::fs::read_dir(h.paths.root.join("tmp"))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default()
+}
+
+fn pull_db(h: &mut Harness, id: &str, remote: &str) -> ToolUpdate {
+    tool(h, id, ToolCommand::PullDatabase(remote.into()));
+    h.wait_tool(id, any_update)
+}
+
+#[test]
+fn pull_database_makes_a_private_copy_inside_the_data_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::new();
+    h.with_adb(&[
+        db_check_rule("fn"),
+        db_cat_rule(SQLITE_HEAD).then(PRINT_MARKER),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let update = pull_db(&mut h, &id, "/data/data/com.x/databases/notes.db");
+    let ToolUpdate::DatabaseCopy { remote, local } = update else {
+        panic!("expected a copy, got {update:?}");
+    };
+    assert_eq!(remote, "/data/data/com.x/databases/notes.db");
+    let dir = local.parent().unwrap();
+    assert_eq!(dir.parent().unwrap(), h.paths.root.join("tmp"));
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("db-"),
+        "{local:?}"
+    );
+    assert_eq!(local.file_name().unwrap(), "notes.db");
+    assert_eq!(std::fs::read(&local).unwrap(), SQLITE_HEAD.as_bytes());
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(dir), 0o700);
+    assert_eq!(mode(&local), 0o600);
+    // No -wal on the device: nothing else was read, and never a -shm.
+    let text = log_text(&h);
+    assert!(!text.contains("-wal'"), "{text}");
+    assert!(!text.contains("-shm"), "{text}");
+    h.quit(true);
+}
+
+#[test]
+fn pull_database_uses_run_as_inside_app_data_on_play_store() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        db_check_rule("fn"),
+        db_cat_rule(SQLITE_HEAD).then(PRINT_MARKER),
+    ]);
+    let id = h.running(DeviceKind::PlayStore);
+    let update = pull_db(&mut h, &id, "/data/data/com.x/databases/a.db");
+    assert!(
+        matches!(update, ToolUpdate::DatabaseCopy { .. }),
+        "{update:?}"
+    );
+    let text = log_text(&h);
+    assert!(
+        text.contains("exec-out 'run-as' 'com.x' 'sh' '-c' 'cat --"),
+        "{text}"
+    );
+    assert!(
+        text.contains("exec-out 'run-as' 'com.x' 'sh' '-c' 'if [ -f"),
+        "{text}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn copy_failure_text_is_not_a_database() {
+    let mut h = Harness::new();
+    // No marker at the end: what came is the device's error message.
+    h.with_adb(&[
+        db_check_rule("fn"),
+        db_cat_rule("cat: /sdcard/a.db: Permission denied\n"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let update = pull_db(&mut h, &id, "/sdcard/a.db");
+    let ToolUpdate::Failed(e) = update else {
+        panic!("expected a failure, got {update:?}");
+    };
+    assert!(e.title.contains("a.db"), "{e:?}");
+    assert!(e.details.contains("Permission denied"), "{e:?}");
+    assert_eq!(copy_folders(&h), Vec::<PathBuf>::new(), "nothing is kept");
+    h.quit(true);
+}
+
+#[test]
+fn pull_database_refuses_a_path_that_could_be_an_option() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    let update = pull_db(&mut h, &id, "-x");
+    assert!(matches!(update, ToolUpdate::Failed(_)), "{update:?}");
+    assert!(!log_text(&h).contains("exec-out"));
+    h.quit(true);
+}
+
+#[test]
+fn copies_are_deleted_when_the_device_stops() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        db_check_rule("fn"),
+        db_cat_rule(SQLITE_HEAD).then(PRINT_MARKER),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let ToolUpdate::DatabaseCopy { local, .. } = pull_db(&mut h, &id, "/sdcard/a.db") else {
+        panic!("expected a copy");
+    };
+    assert!(local.exists());
+    h.send(Command::StopDevice(id.clone()));
+    h.wait_state(&id, |s| *s == RunState::Stopped);
+    assert!(!local.exists());
+    assert_eq!(copy_folders(&h), Vec::<PathBuf>::new());
+    h.quit(true);
+}
+
+#[test]
+fn closing_a_database_or_the_window_deletes_its_copy_only() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        db_check_rule("fn"),
+        db_cat_rule(SQLITE_HEAD).then(PRINT_MARKER),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let ToolUpdate::DatabaseCopy { local: a, .. } = pull_db(&mut h, &id, "/sdcard/a.db") else {
+        panic!("expected a copy");
+    };
+    let ToolUpdate::DatabaseCopy { local: b, .. } = pull_db(&mut h, &id, "/sdcard/b.db") else {
+        panic!("expected a copy");
+    };
+    // A path the core didn't make is never deleted.
+    let other = h.tmp.path().join("mine.db");
+    std::fs::write(&other, b"x").unwrap();
+    tool(&h, &id, ToolCommand::CloseDatabase(other.clone()));
+    tool(&h, &id, ToolCommand::CloseDatabase(a.clone()));
+    // Commands are handled in order: once this answers, the closes are done.
+    tool(
+        &h,
+        &id,
+        ToolCommand::SaveText {
+            stem: "x".into(),
+            ext: "txt".into(),
+            text: String::new(),
+        },
+    );
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::Saved { .. }));
+    assert!(other.exists());
+    assert!(!a.exists());
+    assert!(b.exists());
+    tool(&h, &id, ToolCommand::CloseAll);
+    tool(
+        &h,
+        &id,
+        ToolCommand::SaveText {
+            stem: "x".into(),
+            ext: "txt".into(),
+            text: String::new(),
+        },
+    );
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::Saved { .. }));
+    assert!(!b.exists());
+    h.quit(true);
+}
+
+#[test]
+fn save_text_names_are_sanitised() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::SaveText {
+            stem: "../Q u/e;ry\n".into(),
+            ext: "C$V/..".into(),
+            text: "a,b\r\n".into(),
+        },
+    );
+    let update = h.wait_tool(&id, any_update);
+    let ToolUpdate::Saved { path, what } = update else {
+        panic!("expected Saved, got {update:?}");
+    };
+    let exports = path.parent().unwrap().to_path_buf();
+    assert!(exports.starts_with(h.exports()), "{path:?}");
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-._".contains(c)),
+        "{name}"
+    );
+    assert!(name.contains("-q-u-e-ry-"), "{name}");
+    assert!(name.ends_with(".c-v"), "{name}");
+    assert!(!what.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"a,b\r\n");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // An empty stem and extension get plain names.
+    tool(
+        &h,
+        &id,
+        ToolCommand::SaveText {
+            stem: "///".into(),
+            ext: String::new(),
+            text: "x".into(),
+        },
+    );
+    let ToolUpdate::Saved { path, .. } = h.wait_tool(&id, any_update) else {
+        panic!("expected Saved");
+    };
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.contains("-text-") && name.ends_with(".txt"), "{name}");
+    // Over 64 MiB is refused and nothing is written.
+    let before = std::fs::read_dir(&exports).unwrap().count();
+    tool(
+        &h,
+        &id,
+        ToolCommand::SaveText {
+            stem: "query".into(),
+            ext: "csv".into(),
+            text: "x".repeat(MAX_SAVED_TEXT_BYTES + 1),
+        },
+    );
+    let ToolUpdate::Failed(e) = h.wait_tool(&id, any_update) else {
+        panic!("expected a refusal");
+    };
+    assert!(e.next_step.contains("64 MiB"), "{e:?}");
+    assert_eq!(std::fs::read_dir(&exports).unwrap().count(), before);
+    h.quit(true);
+}
+
+#[test]
+fn closing_the_window_cancels_a_database_copy_in_progress() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        db_check_rule("fn"),
+        db_cat_rule(SQLITE_HEAD).then(&format!("sleep 2; {PRINT_MARKER}")),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::PullDatabase("/sdcard/a.db".into()));
+    // Wait until the copy has started (its folder exists).
+    let start = std::time::Instant::now();
+    while copy_folders(&h).is_empty() {
+        assert!(start.elapsed().as_secs() < 10, "the copy never started");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    tool(&h, &id, ToolCommand::CloseAll);
+    let start = std::time::Instant::now();
+    while !copy_folders(&h).is_empty() {
+        assert!(start.elapsed().as_secs() < 2, "the copy wasn't stopped");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Past the time the copy would have taken: it never comes back.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    tool(
+        &h,
+        &id,
+        ToolCommand::SaveText {
+            stem: "x".into(),
+            ext: "txt".into(),
+            text: String::new(),
+        },
+    );
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::Saved { .. }));
+    assert_eq!(copy_folders(&h), Vec::<PathBuf>::new());
+    assert!(
+        !h.seen.iter().any(|e| matches!(
+            e,
+            Event::Tool {
+                update: ToolUpdate::DatabaseCopy { .. },
+                ..
+            }
+        )),
+        "no copy is announced"
+    );
+    h.quit(true);
+}

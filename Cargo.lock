@@ -181,6 +181,7 @@ dependencies = [
  "aemu-emulator",
  "aemu-platform",
  "aemu-sdk",
+ "aemu-sqlite",
  "aemu-testkit",
  "directories",
  "futures",

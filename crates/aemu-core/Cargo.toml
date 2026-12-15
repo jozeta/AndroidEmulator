@@ -11,6 +11,7 @@ aemu-avd = { path = "../aemu-avd" }
 aemu-emulator = { path = "../aemu-emulator" }
 aemu-platform = { path = "../aemu-platform" }
 aemu-sdk = { path = "../aemu-sdk" }
+aemu-sqlite = { path = "../aemu-sqlite" }
 directories = { workspace = true }
 futures = { workspace = true }
 quick-xml = { workspace = true }

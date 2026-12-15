@@ -454,6 +454,21 @@ control and direction characters are shown as symbols or dropped, XML entities a
 never expanded, lines longer than 4000 characters are cut, a text view keeps the first 100,000 lines
 and a preference table the first 5000 entries.
 
+**Open a database.** A SQLite file shows in the viewer with an **Open as database** button. It
+copies the file (and its `-wal`, so recent changes are included) into a private folder of the app,
+at most 256 MiB together, and opens the copy read-only; the file on the device is never changed. A
+"Copying…" strip with **Cancel** shows while it copies. The tables and views are listed on the left
+(click one to show it; its number of rows appears beside it), its rows on the right, 100 a page, with
+**Previous** and **Next** under them; click a column title to sort by it, and again to reverse.
+Expand **SQL** to type one read-only statement (a `SELECT`, also with `WITH`) and press **Run** (or
+Enter); **Stop** ends a slow query, and a query stops by itself after 5 seconds. Results are capped
+at 10,000 rows; writes, `ATTACH`, settings `PRAGMA`s and extensions are refused, and errors show as
+one line of text. **Export CSV** saves what the grid shows to `Downloads/AndroidEmulator` (no question asked; the
+notice has **Show in Finder**); text that starts with `=`, `+`, `-` or `@` gets a leading `'` so a
+spreadsheet shows it as text instead of running it. **Back** returns to the viewer and deletes the
+copy; copies are also deleted when the window closes or the device stops. Long text cells are cut to
+200 characters and blobs show their size and first 64 bytes as hex.
+
 **Find recent changes and secrets.** The **Find** section of the Files tab works on the folder on
 show (open a folder first). **Modified in the last** lists the files under it that changed in the
 last 5 minutes, 1 hour or 1 day, or in the number of minutes you type (1 to 10,080, one week), newest

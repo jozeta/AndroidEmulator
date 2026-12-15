@@ -8,12 +8,13 @@ use super::listnav::ListNav;
 use egui::{Align, CornerRadius, Id, Layout, Margin, Rect, RichText, Sense, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 
-/// One column of a table.
+/// One column of a table (titles are fixed text, or for a query result the
+/// result's own column names).
 #[derive(Debug, Clone, Copy)]
-pub struct Col {
-    pub title: &'static str,
+pub struct Col<'a> {
+    pub title: &'a str,
     /// What the column means, shown when the pointer is on its title.
-    pub hover: Option<&'static str>,
+    pub hover: Option<&'a str>,
     /// The starting width; the column takes the room left when `None`
     /// (one such column per table; it isn't resizable, the others are).
     pub width: Option<f32>,
@@ -24,8 +25,8 @@ pub struct Col {
     pub priority: u8,
 }
 
-impl Col {
-    pub const fn new(title: &'static str, width: f32) -> Col {
+impl<'a> Col<'a> {
+    pub const fn new(title: &'a str, width: f32) -> Col<'a> {
         Col {
             title,
             hover: None,
@@ -36,7 +37,7 @@ impl Col {
     }
 
     /// The column that takes the room the others leave.
-    pub const fn fill(title: &'static str) -> Col {
+    pub const fn fill(title: &'a str) -> Col<'a> {
         Col {
             title,
             hover: None,
@@ -46,7 +47,7 @@ impl Col {
         }
     }
 
-    pub const fn numeric(self) -> Col {
+    pub const fn numeric(self) -> Col<'a> {
         Col {
             numeric: true,
             ..self
@@ -54,11 +55,11 @@ impl Col {
     }
 
     /// See [`Col::priority`].
-    pub const fn priority(self, priority: u8) -> Col {
+    pub const fn priority(self, priority: u8) -> Col<'a> {
         Col { priority, ..self }
     }
 
-    pub const fn hover(self, text: &'static str) -> Col {
+    pub const fn hover(self, text: &'a str) -> Col<'a> {
         Col {
             hover: Some(text),
             ..self
@@ -71,7 +72,7 @@ pub struct Spec<'a> {
     /// Stable for the table (and its set of columns): the column widths are
     /// kept under it for the session.
     pub id: Id,
-    pub columns: &'a [Col],
+    pub columns: &'a [Col<'a>],
     /// What fits ([`fit`], with the same `columns`).
     pub fit: &'a Fit,
     /// The column the rows are sorted by, and whether from the biggest.
@@ -146,7 +147,7 @@ pub struct Fit {
 /// The columns that fit in `width` points: while the starting widths don't
 /// fit, the column with the highest priority number is left out, until only
 /// the fill column is left.
-pub fn fitting_columns(columns: &[Col], width: f32, scroll_bar: f32) -> Fit {
+pub fn fitting_columns(columns: &[Col<'_>], width: f32, scroll_bar: f32) -> Fit {
     // Each column: its width, the cell margin and its separator line.
     let room = |c: &Col| c.width.unwrap_or(FILL_MIN) + CELL_MARGIN.sum().x + 1.0;
     let mut visible: Vec<usize> = (0..columns.len()).collect();
@@ -172,13 +173,13 @@ pub fn fitting_columns(columns: &[Col], width: f32, scroll_bar: f32) -> Fit {
 
 /// The columns that fit the room `ui` has left. Compute it once a pass and
 /// use it for the table and for whatever names the left-out columns.
-pub fn fit(ui: &Ui, columns: &[Col]) -> Fit {
+pub fn fit(ui: &Ui, columns: &[Col<'_>]) -> Fit {
     let bar = ui.spacing().scroll.allocated_width();
     fitting_columns(columns, ui.available_width(), bar)
 }
 
 /// "Sorted by <title>" when the rows are sorted by a column that is left out.
-pub fn hidden_sort_hint(columns: &[Col], visible: &[usize], sort: usize) -> Option<String> {
+pub fn hidden_sort_hint(columns: &[Col<'_>], visible: &[usize], sort: usize) -> Option<String> {
     (!visible.contains(&sort))
         .then(|| columns.get(sort).map(|c| format!("Sorted by {}", c.title)))
         .flatten()

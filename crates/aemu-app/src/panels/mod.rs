@@ -13,6 +13,7 @@ pub mod adb;
 pub mod app_detail;
 pub mod apps;
 pub mod context;
+pub mod database;
 pub mod files;
 pub mod find;
 pub mod keys;
@@ -179,7 +180,10 @@ impl Busy {
 }
 
 fn is_transfer_key(key: &str) -> bool {
-    key.starts_with("pull:") || key.starts_with("export-") || key == "push"
+    key.starts_with("pull:")
+        || key.starts_with("open-db:")
+        || key.starts_with("export-")
+        || key == "push"
 }
 
 /// A device window's developer tools: which tab is open, the last notice and
@@ -334,6 +338,9 @@ impl Tools {
             ToolUpdate::Installed { file_name } => {
                 self.apps.stale = true;
                 self.set_notice(Message::info(format!("Installed {file_name}")));
+            }
+            ToolUpdate::DatabaseCopy { remote, local } => {
+                self.files.database_copied(&remote, local);
             }
             ToolUpdate::Saved { what, path } => {
                 self.set_notice(Message::info(saved_text(&what, &path)));

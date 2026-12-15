@@ -126,6 +126,9 @@ pub(crate) struct Live {
     pub adb_cmd: Option<AdbCmdHandle>,
     /// The file transfers (pull, push, export) that run, by epoch.
     pub transfers: std::collections::HashMap<u64, TransferHandle>,
+    /// The private database copies the device's windows have open; each
+    /// one's folder is deleted when it is dropped from here.
+    pub db_copies: Vec<crate::tools::DbCopy>,
 }
 
 /// A running transfer: the way to cancel it and the key of the action for
@@ -180,7 +183,15 @@ impl Live {
             shell_epoch: next_epoch(),
             adb_cmd: None,
             transfers: Default::default(),
+            db_copies: Vec::new(),
         }
+    }
+
+    /// Takes the database copy whose file is `local` out of the list (the
+    /// caller drops it, which deletes it); `None` for any other path.
+    pub(crate) fn take_db_copy(&mut self, local: &std::path::Path) -> Option<crate::tools::DbCopy> {
+        let i = self.db_copies.iter().position(|c| c.file() == local)?;
+        Some(self.db_copies.remove(i))
     }
 
     /// Ends logcat (and its adb process), also one that is still starting.
@@ -237,6 +248,8 @@ impl Live {
     /// Drops everything that talks to the emulator.
     pub(crate) fn disconnect(&mut self) {
         self.stop_tools();
+        // The device stopped: its database copies go.
+        self.db_copies.clear();
         for (_, t) in self.transfers.drain() {
             if let Some(task) = t.task {
                 task.abort();

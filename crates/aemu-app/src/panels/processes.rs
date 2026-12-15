@@ -83,7 +83,7 @@ impl ProcSort {
 /// The table's columns (in [`ProcSort::ALL`] order).
 /// In a narrow panel PPID goes first, then User, S, Mem and CPU; Name and
 /// PID always stay (the bar above the table names what is left out).
-pub const COLUMNS: [Col; 7] = [
+pub const COLUMNS: [Col<'static>; 7] = [
     Col::new("PID", 48.0).numeric().priority(1),
     Col::fill("Name"),
     Col::new("User", 64.0).priority(5),

@@ -12,8 +12,12 @@ mod access;
 mod adbcmd;
 mod adbline;
 mod apps;
+mod dbcopy;
+pub use dbcopy::DB_COPY_CAP;
+pub(crate) use dbcopy::{DbCopy, STALE_DB_AGE, copies_dir, sweep_stale_copies};
 mod files;
 mod flow;
+pub use files::MAX_SAVED_TEXT_BYTES;
 pub(crate) use files::{STALE_PULL_AGE, make_private, sweep_stale_pulls};
 pub use flow::Credit;
 mod logcat;
@@ -136,6 +140,8 @@ impl FileOpRequest {
 
 /// The action key of the secret search (see `ToolCommand::action_key`).
 pub const SEARCH_KEY: &str = "find-secrets";
+/// The start of a database copy's action key (`open-db:<path>`).
+const DB_COPY_KEY: &str = "open-db:";
 
 /// Cancels the registered long commands whose action key `wanted` accepts,
 /// says `note` once and ends each one's action.
@@ -259,6 +265,21 @@ pub enum ToolCommand {
     /// Stop the adb tab's running command.
     AdbStop,
     SaveLog(String),
+    /// Saves `text` as a new private file in the exports folder, named
+    /// `<device>-<stem>-<time>.<ext>`; `stem` and `ext` keep only `a-z`, `0-9`
+    /// and `-`. At most [`MAX_SAVED_TEXT_BYTES`]; answers `Saved`.
+    SaveText {
+        stem: String,
+        ext: String,
+        text: String,
+    },
+    /// Copies a database file (and its `-wal`) of the device into a private
+    /// folder of the app, at most [`DB_COPY_CAP`] bytes; answers
+    /// `DatabaseCopy`. It runs like a transfer: `CancelTransfer` stops it.
+    PullDatabase(String),
+    /// The database copied to this path was closed: its copy is deleted.
+    /// Only a copy the core made for this device is ever touched.
+    CloseDatabase(PathBuf),
     CloseAll,
     /// Like `StartLogcat`, but only the lines from this log time on
     /// (`MM-DD HH:MM:SS.mmm`), to continue a log after a reconnect or a change
@@ -300,6 +321,8 @@ impl ToolCommand {
             },
             ToolCommand::InstallApk(_) => "install".to_string(),
             ToolCommand::SaveLog(_) => "save-log".to_string(),
+            ToolCommand::SaveText { .. } => "save-text".to_string(),
+            ToolCommand::PullDatabase(path) => format!("{DB_COPY_KEY}{path}"),
             ToolCommand::ClearLogcat => "clear-log".to_string(),
             _ => return None,
         })
@@ -323,6 +346,7 @@ impl ToolCommand {
                 | ToolCommand::ExportApk(_)
                 | ToolCommand::ExportAppData(_)
                 | ToolCommand::SearchSecrets { .. }
+                | ToolCommand::PullDatabase(_)
         )
     }
 }
@@ -440,6 +464,12 @@ pub enum ToolUpdate {
     Saved {
         what: String,
         path: PathBuf,
+    },
+    /// The answer of `PullDatabase`: the private copy of `remote` to open
+    /// (read-only). `CloseDatabase(local)` deletes it.
+    DatabaseCopy {
+        remote: String,
+        local: PathBuf,
     },
     /// The action with this key (see `ToolCommand::action_key`) is over,
     /// whatever its other updates said.
@@ -726,13 +756,39 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             }
         }
         ToolCommand::StopLogcat | ToolCommand::CloseShell | ToolCommand::CloseAll => {
+            // Database copies are deleted after the lock is let go.
+            let mut copies = Vec::new();
+            let mut copying = Vec::new();
             if let Some(l) = core.live().get_mut(&id) {
                 match cmd {
                     ToolCommand::StopLogcat => l.stop_logcat(),
                     ToolCommand::CloseShell => l.stop_shell(),
-                    _ => l.stop_tools(),
+                    _ => {
+                        l.stop_tools();
+                        copies = std::mem::take(&mut l.db_copies);
+                        // A copy still on its way has nobody to open it.
+                        let epochs: Vec<u64> = l
+                            .transfers
+                            .iter()
+                            .filter(|(_, t)| t.key.starts_with(DB_COPY_KEY))
+                            .map(|(e, _)| *e)
+                            .collect();
+                        copying.extend(epochs.iter().filter_map(|e| l.transfers.remove(e)));
+                    }
                 }
             }
+            for t in copying {
+                t.cancel.cancel();
+                if let Some(task) = t.task {
+                    task.abort();
+                }
+            }
+            drop(copies);
+            return;
+        }
+        ToolCommand::CloseDatabase(local) => {
+            let copy = core.live().get_mut(&id).and_then(|l| l.take_db_copy(local));
+            drop(copy);
             return;
         }
         ToolCommand::CancelTransfer => {
@@ -874,7 +930,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     }
                 }
             };
-            let updates = match result {
+            let mut updates = match result {
                 Ok(u) => u,
                 Err(e) if is_adb => vec![ToolUpdate::AdbFailed(e)],
                 Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
@@ -902,11 +958,21 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             // came first already took it and said so).
             let mut ended = true;
             if let Some((epoch, _, _)) = &transfer {
-                let mut live = core.live();
-                let mine = live
+                let mine = core
+                    .live()
                     .get_mut(&id)
                     .is_some_and(|l| l.transfers.remove(epoch).is_some());
                 if !mine {
+                    // A database copied just before the cancel isn't wanted:
+                    // its copy goes and it isn't announced.
+                    updates.retain(|u| match u {
+                        ToolUpdate::DatabaseCopy { local, .. } => {
+                            let copy = core.live().get_mut(&id).and_then(|l| l.take_db_copy(local));
+                            drop(copy);
+                            false
+                        }
+                        _ => true,
+                    });
                     // Cancelled: the cancel already said so.
                     ended = false;
                     if action_key.as_deref() == Some(SEARCH_KEY) {
@@ -1015,6 +1081,10 @@ async fn run(
             None => Err(not_running(id)),
         },
         ToolCommand::SaveLog(text) => one(logcat::save(core, id, text).await),
+        ToolCommand::SaveText { stem, ext, text } => {
+            one(files::save_text(core, id, &stem, &ext, text).await)
+        }
+        ToolCommand::PullDatabase(remote) => dbcopy::pull_database(core, id, &remote).await,
         // Done in `handle`.
         ToolCommand::ShellInput(_)
         | ToolCommand::ShellResize { .. }
@@ -1023,6 +1093,7 @@ async fn run(
         | ToolCommand::AdbStop
         | ToolCommand::CancelTransfer
         | ToolCommand::CancelAction(_)
+        | ToolCommand::CloseDatabase(_)
         | ToolCommand::CloseAll => Ok(vec![]),
     }
 }

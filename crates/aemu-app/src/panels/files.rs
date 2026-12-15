@@ -2,6 +2,7 @@
 //! exports folder, push files from the computer. File names and link
 //! targets come from the device: plain, truncated labels only.
 
+use super::database::DbView;
 use super::listnav::ListNav;
 use super::table::{self, Col, Spec, mono};
 use super::viewer::{BuildSlot, Viewer};
@@ -53,7 +54,7 @@ impl FileSort {
 /// show.
 /// In a narrow panel the SELinux label goes first, then Group, Owner and
 /// Mode (then Modified and Size).
-pub const COLUMNS: [Col; 7] = [
+pub const COLUMNS: [Col<'static>; 7] = [
     Col::fill("Name"),
     Col::new("Size", 70.0).numeric().priority(1),
     Col::new("Modified", 124.0).priority(2),
@@ -66,7 +67,7 @@ pub const COLUMNS: [Col; 7] = [
 ];
 
 /// The columns on show.
-fn columns(all: bool) -> &'static [Col] {
+fn columns(all: bool) -> &'static [Col<'static>] {
     if all { &COLUMNS } else { &COLUMNS[..3] }
 }
 /// Most characters of a new name typed into a rename or new-folder field.
@@ -135,6 +136,15 @@ pub fn parent(path: &str) -> String {
     }
 }
 
+/// A database copy being waited for.
+#[derive(Debug)]
+struct DbWait {
+    remote: String,
+    /// The tab has been drawn since the copy was asked for, so its action is
+    /// in the busy set unless it already ended.
+    armed: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct FilesView {
     /// The package of the app context (set by the panel each frame): adds
@@ -187,6 +197,12 @@ pub struct FilesView {
     pub find: super::find::FindView,
     /// The file on show instead of the list.
     pub viewer: Option<Viewer>,
+    /// The database on show instead of the viewer.
+    pub database: Option<DbView>,
+    /// The database whose copy is awaited.
+    db_wait: Option<DbWait>,
+    /// Copies that came for nobody: closed at the next pass.
+    db_forget: Vec<std::path::PathBuf>,
     /// The folder `listing` is of.
     shown: String,
     /// The path field's text.
@@ -442,6 +458,89 @@ impl FilesView {
         }
     }
 
+    /// Asks for a private copy of the database `remote` to open (a database
+    /// on show closes first).
+    pub fn open_database(&mut self, id: &str, remote: String, out: &mut Vec<Command>) {
+        self.close_database(id, out);
+        out.push(Command::Tool {
+            id: id.to_string(),
+            cmd: ToolCommand::PullDatabase(remote.clone()),
+        });
+        self.db_wait = Some(DbWait {
+            remote,
+            armed: false,
+        });
+    }
+
+    /// The device file whose copy is awaited.
+    pub fn database_waiting(&self) -> Option<&str> {
+        self.db_wait.as_ref().map(|w| w.remote.as_str())
+    }
+
+    /// The copy of `remote` is at `local`: it opens if it is the one awaited;
+    /// any other copy is closed again at the next pass.
+    pub fn database_copied(&mut self, remote: &str, local: std::path::PathBuf) {
+        if self.database_waiting() == Some(remote) {
+            self.db_wait = None;
+            self.database = Some(DbView::open(remote.to_owned(), local));
+        } else {
+            self.db_forget.push(local);
+        }
+    }
+
+    /// Closes the database on show (its worker stops) and asks the core to
+    /// delete its copy.
+    pub fn close_database(&mut self, id: &str, out: &mut Vec<Command>) {
+        if let Some(db) = self.database.take() {
+            let local = db.local.clone();
+            drop(db);
+            out.push(Command::Tool {
+                id: id.to_string(),
+                cmd: ToolCommand::CloseDatabase(local),
+            });
+        }
+    }
+
+    /// The database part of a pass: copies nobody wants are closed, a copy
+    /// that is awaited shows a spinner (until it comes, or its action ends
+    /// without it), an open database is drawn. Returns whether it drew the
+    /// tab.
+    fn database_ui(&mut self, ui: &mut Ui, id: &str, busy: &Busy, out: &mut Vec<Command>) -> bool {
+        for local in self.db_forget.drain(..) {
+            out.push(Command::Tool {
+                id: id.to_string(),
+                cmd: ToolCommand::CloseDatabase(local),
+            });
+        }
+        if let Some(wait) = self.db_wait.as_mut() {
+            let copying = busy.is(&format!("open-db:{}", wait.remote));
+            if wait.armed && !copying {
+                // It failed or was cancelled (the notice says which).
+                self.db_wait = None;
+            } else {
+                wait.armed = true;
+                let mut back = false;
+                ui.horizontal_wrapped(|ui| {
+                    back = ui.button("Back").clicked();
+                    ui.spinner();
+                    muted(ui, "Copying the database…");
+                });
+                if back {
+                    // A copy that still comes is closed again.
+                    self.db_wait = None;
+                }
+                return true;
+            }
+        }
+        if let Some(db) = self.database.as_mut() {
+            if db.ui(ui, id, out) {
+                self.close_database(id, out);
+            }
+            return true;
+        }
+        false
+    }
+
     /// The device stopped: the folders are gone; the tab starts over (the
     /// sort and the columns stay).
     pub fn device_stopped(&mut self) {
@@ -488,9 +587,16 @@ impl FilesView {
             let path = self.shown.clone();
             self.go(id, path, out);
         }
+        if self.database_ui(ui, id, busy, out) {
+            return;
+        }
         if let Some(viewer) = self.viewer.as_mut() {
             if viewer.ui(ui) {
                 self.viewer = None;
+            } else if let Some(remote) = viewer.database_request.take() {
+                // "Open as database": the browser shows instead of the viewer
+                // and Back returns to it.
+                self.open_database(id, remote, out);
             }
             return;
         }

@@ -78,7 +78,7 @@ pub(super) fn ensure_exports(core: &SharedCore) -> Result<PathBuf, UserError> {
 }
 
 /// A new directory at `path`, readable by the owner only (unix).
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
+pub(super) fn create_private_dir(path: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -277,7 +277,7 @@ fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 
 /// The device script that reads one file: `$0` is the path (after `--` it
 /// can't be an option), `$1` the marker printed only when `cat` succeeded.
-const FILE_CAT_SCRIPT: &str = r#"cat -- "$0" && printf %s "$1""#;
+pub(super) const FILE_CAT_SCRIPT: &str = r#"cat -- "$0" && printf %s "$1""#;
 
 /// 16 hex digits, different at every call (seeded by the OS per process).
 pub(super) fn fresh_marker() -> String {
@@ -302,7 +302,7 @@ pub(super) fn read_marked(mut out: Vec<u8>, marker: &str) -> Option<Vec<u8>> {
 /// Removes the trailing `marker` from the file at `path`. A file that doesn't
 /// end with it is deleted: the device's `cat` failed and what came is its
 /// error text.
-fn strip_marker(path: &Path, marker: &str) -> Result<(), UserError> {
+pub(super) fn strip_marker(path: &Path, marker: &str) -> Result<(), UserError> {
     use std::io::{Read, Seek, SeekFrom};
     let failed = || {
         let line = aemu_adb::first_line(path);
@@ -366,6 +366,83 @@ pub(super) async fn pull_private(
     strip_marker(&part, &marker)?;
     make_private(&part).map_err(|e| save_error(&e))?;
     publish(&part, dir, name).map_err(|e| save_error(&e))
+}
+
+/// The most text `SaveText` writes.
+pub const MAX_SAVED_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// `SaveText`: writes `text` to a new private file in the exports folder.
+/// Needs no running device.
+pub(crate) async fn save_text(
+    core: &SharedCore,
+    id: &str,
+    stem: &str,
+    ext: &str,
+    text: String,
+) -> Result<ToolUpdate, UserError> {
+    let fail = |e: String| {
+        uerr(
+            "Couldn't save the file",
+            "Check that your Downloads folder is writable.",
+            e,
+        )
+    };
+    if text.len() > MAX_SAVED_TEXT_BYTES {
+        return Err(uerr(
+            "This is too big to save",
+            "At most 64 MiB can be saved at once. Save a smaller part.",
+            format!("{} bytes", text.len()),
+        ));
+    }
+    let ext = name_part(ext, "txt");
+    let what = match ext.as_str() {
+        "csv" => "CSV file",
+        "txt" => "Text file",
+        _ => "File",
+    };
+    let name = format!(
+        "{}-{}-{}.{ext}",
+        name_part(id, "device"),
+        name_part(stem, "text"),
+        crate::media::timestamp()
+    );
+    let dir = ensure_exports(core)?;
+    // A new name, created owner-only.
+    let path = reserve(&dir, &name, false).map_err(|e| fail(e.to_string()))?;
+    let mut cleanup = RemoveOnDrop::new(&path);
+    let target = path.clone();
+    tokio::task::spawn_blocking(move || std::fs::write(target, text))
+        .await
+        .map_err(|e| fail(e.to_string()))?
+        .map_err(|e| fail(e.to_string()))?;
+    cleanup.disarm();
+    Ok(ToolUpdate::Saved {
+        what: what.into(),
+        path,
+    })
+}
+
+/// A part of a saved file's name: lower-case `a-z`, `0-9` and single `-`
+/// (anything else becomes `-`), at most 40 characters, `fallback` when
+/// nothing is left.
+fn name_part(text: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().map(|c| c.to_ascii_lowercase()) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 pub(crate) async fn list(

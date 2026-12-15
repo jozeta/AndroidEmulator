@@ -41,14 +41,25 @@ pub use settings::{
     SavedFilter, Settings, clamp_panel_width,
 };
 pub use tools::{
-    AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, Credit, DirListing, FileEntry,
-    FileKind, FileOpRequest, LIKELY_RULE, LogLevel, LogLine, MAX_FINDINGS, MAX_ITEMS,
-    MAX_RECENT_MINUTES, MAX_SAVED_LOG_BYTES, NO_ROOT, OpenPort, PackageInfo, PermKind, Permission,
-    ProcessDetail, ProcessInfo, RecentEntry, RecentListing, SCRIPT_CAP, SEARCH_KEY, SecretFinding,
-    ToolCommand, ToolUpdate, format_threadtime, log_too_big, parse_grep_hits, protected_path,
-    same_place, valid_app_op, valid_entry_name, valid_package_name, valid_permission,
+    AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, Credit, DB_COPY_CAP, DirListing,
+    FileEntry, FileKind, FileOpRequest, LIKELY_RULE, LogLevel, LogLine, MAX_FINDINGS, MAX_ITEMS,
+    MAX_RECENT_MINUTES, MAX_SAVED_LOG_BYTES, MAX_SAVED_TEXT_BYTES, NO_ROOT, OpenPort, PackageInfo,
+    PermKind, Permission, ProcessDetail, ProcessInfo, RecentEntry, RecentListing, SCRIPT_CAP,
+    SEARCH_KEY, SecretFinding, ToolCommand, ToolUpdate, format_threadtime, log_too_big,
+    parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
+    valid_package_name, valid_permission,
 };
 pub use view::*;
+
+/// The read-only SQLite viewer's types (from `aemu-sqlite`): the UI opens a
+/// copy made by `ToolCommand::PullDatabase` with a [`sqlite::DbWorker`] and
+/// talks to it by requests and polled answers, so it never waits for SQLite.
+pub mod sqlite {
+    pub use aemu_sqlite::{
+        BLOB_PREVIEW, Cell, ColumnInfo, DbReply, DbRequest, DbResponse, DbWorker, MAX_PAGE_ROWS,
+        MAX_QUERY_ROWS, MAX_SQL_LEN, QueryResult, SqlError, TableInfo, TableKind, to_csv,
+    };
+}
 
 use aemu_platform::Host;
 use aemu_sdk::{ComponentManager, GoogleRepoSource};
@@ -418,6 +429,11 @@ async fn run(
             );
         });
     }
+    // Database copies left by an app that ended without closing them.
+    let copies = tools::copies_dir(&core.paths.root);
+    tokio::task::spawn_blocking(move || {
+        tools::sweep_stale_copies(&copies, std::time::SystemTime::now(), tools::STALE_DB_AGE);
+    });
 
     loop {
         match rx.recv().await {

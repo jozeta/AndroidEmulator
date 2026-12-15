@@ -405,11 +405,6 @@ impl Viewer {
                             .clicked();
                     }
                 });
-                if self.database_request.is_some() {
-                    // Until the database browser exists, the request is only
-                    // noted.
-                    muted(ui, "The database browser isn't available yet.");
-                }
                 if c.truncated {
                     muted(ui, "Showing the first 4 MiB");
                 }
