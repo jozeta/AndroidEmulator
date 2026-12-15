@@ -1,10 +1,16 @@
 //! Process events, crash/ANR/native-crash grouping and pid tracking for the log viewer.
+//!
+//! logd stamps every line with the pid of the process that wrote it, so the
+//! writer's pid is trusted and the tag and message are not: process start,
+//! death and ANR lines count only when they come from `system_server`.
 use crate::logquery::IsKey;
 use crate::tools::LogLine;
 use std::collections::{BTreeMap, HashMap};
 
-/// Lines in a group, the opening line included.
+/// Lines seen while a group is open (members and interleaved ones).
 const GROUP_MAX_LINES: u32 = 200;
+/// Interleaved foreign lines a Java or native group survives in a row.
+const FOREIGN_MAX: u8 = 3;
 /// Pids the tracker remembers; the oldest is dropped first.
 const TRACKED_PIDS: usize = 4096;
 /// Longest package or process name accepted from the (untrusted) log.
@@ -25,9 +31,20 @@ pub struct Annotation {
     pub kind: LineKind,
     /// Id of the crash/ANR group the line belongs to (opening line included).
     pub group: Option<u32>,
+    /// False for a process or ANR marker that did not come from a known
+    /// `system_server`; such lines change no state and should be shown dimmed.
+    pub verified: bool,
 }
 
 impl Annotation {
+    fn plain(group: Option<u32>) -> Self {
+        Self {
+            kind: LineKind::Normal,
+            group,
+            verified: true,
+        }
+    }
+
     /// Answers the `is:` keys that depend on detection.
     pub fn kind_is(&self, key: IsKey) -> bool {
         match key {
@@ -46,11 +63,21 @@ enum GroupType {
     Native,
 }
 
+enum Fit {
+    Member,
+    /// Not part of the group, but the group stays open (bounded).
+    Foreign,
+    Stop,
+}
+
 struct OpenGroup {
     pid: u32,
     tag: String,
     ty: GroupType,
     count: u32,
+    foreign: u8,
+    /// Native groups: the pid of the crash dumper, once known.
+    dumper: Option<u32>,
     id: u32,
 }
 
@@ -58,63 +85,86 @@ struct OpenGroup {
 pub struct Annotator {
     open: Option<OpenGroup>,
     next_id: u32,
+    system_pid: Option<u32>,
 }
 
 impl Annotator {
-    pub fn new() -> Self {
-        Self::default()
+    /// `system_pid` is the pid of `system_server` when known.
+    pub fn new(system_pid: Option<u32>) -> Self {
+        Self {
+            system_pid,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_system_pid(&mut self, pid: Option<u32>) {
+        self.system_pid = pid;
     }
 
     /// Classifies one line; lines must be passed in log order.
     pub fn annotate(&mut self, line: &LogLine) -> Annotation {
-        if line.tag == "ActivityManager"
-            && let Some(kind) = process_event(&line.message)
-        {
-            self.open = None;
-            return Annotation { kind, group: None };
-        }
-        if let Some(g) = self.open.as_mut() {
-            if g.count < GROUP_MAX_LINES && g.accepts(line) {
-                g.count += 1;
+        let from_system = self.system_pid == Some(line.pid);
+        if line.tag == "ActivityManager" {
+            if let Some(kind) = process_event(&line.message) {
+                if from_system {
+                    self.open = None;
+                }
                 return Annotation {
-                    kind: LineKind::Normal,
-                    group: Some(g.id),
+                    kind,
+                    group: None,
+                    verified: from_system,
                 };
             }
-            self.open = None;
-        }
-        let opened = match (line.tag.as_str(), line.message.as_str()) {
-            ("AndroidRuntime", m) if m.starts_with("FATAL EXCEPTION") => {
-                Some((LineKind::Crash, GroupType::Java))
-            }
-            ("ActivityManager", m) if m.starts_with("ANR in ") => {
-                Some((LineKind::Anr, GroupType::Anr))
-            }
-            ("libc", m) if m.starts_with("Fatal signal ") => {
-                Some((LineKind::NativeCrash, GroupType::Native))
-            }
-            _ => None,
-        };
-        match opened {
-            Some((kind, ty)) => {
-                let id = self.next_id;
-                self.next_id = self.next_id.wrapping_add(1);
-                self.open = Some(OpenGroup {
-                    pid: line.pid,
-                    tag: line.tag.clone(),
-                    ty,
-                    count: 1,
-                    id,
-                });
-                Annotation {
-                    kind,
-                    group: Some(id),
+            if line.message.starts_with("ANR in ") {
+                if !from_system {
+                    return Annotation {
+                        kind: LineKind::Anr,
+                        group: None,
+                        verified: false,
+                    };
                 }
+                return self.open_group(line, LineKind::Anr, GroupType::Anr);
             }
-            None => Annotation {
-                kind: LineKind::Normal,
-                group: None,
-            },
+        }
+        if line.tag == "AndroidRuntime" && line.message.starts_with("FATAL EXCEPTION") {
+            return self.open_group(line, LineKind::Crash, GroupType::Java);
+        }
+        if line.tag == "libc" && line.message.starts_with("Fatal signal ") {
+            return self.open_group(line, LineKind::NativeCrash, GroupType::Native);
+        }
+        if let Some(g) = self.open.as_mut() {
+            g.count += 1;
+            match g.fit(line) {
+                Fit::Member if g.count <= GROUP_MAX_LINES => {
+                    g.foreign = 0;
+                    return Annotation::plain(Some(g.id));
+                }
+                Fit::Foreign if g.foreign < FOREIGN_MAX && g.count < GROUP_MAX_LINES => {
+                    g.foreign += 1;
+                    return Annotation::plain(None);
+                }
+                _ => self.open = None,
+            }
+        }
+        Annotation::plain(None)
+    }
+
+    fn open_group(&mut self, line: &LogLine, kind: LineKind, ty: GroupType) -> Annotation {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.open = Some(OpenGroup {
+            pid: line.pid,
+            tag: line.tag.clone(),
+            ty,
+            count: 1,
+            foreign: 0,
+            dumper: None,
+            id,
+        });
+        Annotation {
+            kind,
+            group: Some(id),
+            verified: true,
         }
     }
 
@@ -125,22 +175,100 @@ impl Annotator {
 }
 
 impl OpenGroup {
-    fn accepts(&self, line: &LogLine) -> bool {
+    fn fit(&mut self, line: &LogLine) -> Fit {
+        let own = line.pid == self.pid && line.tag == self.tag;
         match self.ty {
-            GroupType::Java | GroupType::Anr => line.pid == self.pid && line.tag == self.tag,
-            // The debuggerd lines come from the crash dumper, so its pid may differ.
-            GroupType::Native => {
-                line.tag == "DEBUG" || (line.pid == self.pid && line.tag == self.tag)
+            GroupType::Java if own => Fit::Member,
+            GroupType::Anr if own => {
+                if anr_block_line(&line.message) {
+                    Fit::Member
+                } else {
+                    Fit::Stop
+                }
             }
+            GroupType::Native => self.fit_native(line, own),
+            _ => Fit::Foreign,
         }
     }
+
+    /// The dump of a native crash is written by the crash dumper under its own
+    /// pid, mixed with `crash_dump*` and `tombstoned` lines.
+    fn fit_native(&mut self, line: &LogLine, own: bool) -> Fit {
+        if own {
+            return Fit::Member;
+        }
+        if line.tag.starts_with("crash_dump") {
+            return match self.dumper {
+                None => {
+                    self.dumper = Some(line.pid);
+                    Fit::Member
+                }
+                Some(p) if p == line.pid => Fit::Member,
+                Some(_) => Fit::Foreign,
+            };
+        }
+        if line.tag == "tombstoned" {
+            return Fit::Member;
+        }
+        if line.tag == "DEBUG" {
+            let learns = match self.dumper {
+                Some(p) => {
+                    return if p == line.pid {
+                        Fit::Member
+                    } else {
+                        Fit::Foreign
+                    };
+                }
+                None => {
+                    line.message.starts_with("*** *** ***")
+                        || pid_field(&line.message) == Some(self.pid)
+                }
+            };
+            if learns {
+                self.dumper = Some(line.pid);
+                return Fit::Member;
+            }
+        }
+        Fit::Foreign
+    }
+}
+
+/// Whether a line of the ActivityManager looks like part of an ANR report.
+fn anr_block_line(msg: &str) -> bool {
+    const PREFIXES: [&str; 7] = [
+        "PID:",
+        "Reason:",
+        "Parent:",
+        "Load:",
+        "Subject:",
+        "CPU usage",
+        "-----",
+    ];
+    let digits = msg.bytes().take_while(u8::is_ascii_digit).count();
+    msg.starts_with(char::is_whitespace)
+        || PREFIXES.iter().any(|p| msg.starts_with(p))
+        || (digits > 0 && msg[digits..].starts_with('%'))
+}
+
+/// `pid: 4021, tid: ...` in a tombstone header.
+fn pid_field(msg: &str) -> Option<u32> {
+    let rest = msg.strip_prefix("pid: ")?;
+    parse_pid(rest.split(',').next()?)
+}
+
+/// ASCII digits only (no sign, no spaces).
+fn parse_pid(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 fn process_event(msg: &str) -> Option<LineKind> {
     if let Some(rest) = msg.strip_prefix("Start proc ") {
         // "4021:com.example.notes/u0a190 for ..."
         let (pid, rest) = rest.split_once(':')?;
-        let pid: u32 = pid.parse().ok()?;
+        let pid = parse_pid(pid)?;
         let end = rest
             .find('/')
             .or_else(|| rest.find(' '))
@@ -155,7 +283,7 @@ fn process_event(msg: &str) -> Option<LineKind> {
         if !rest.starts_with(" has died") {
             return None;
         }
-        let pid: u32 = pid.parse().ok()?;
+        let pid = parse_pid(pid)?;
         let package = valid_name(package)?;
         return Some(LineKind::ProcessEnded { package, pid });
     }
@@ -169,7 +297,7 @@ fn valid_name(s: &str) -> Option<String> {
     ok.then(|| s.to_string())
 }
 
-/// Which package each live pid belongs to, from the start and death lines.
+/// Which package each live pid belongs to, from the verified start and death lines.
 #[derive(Default)]
 pub struct PidTracker {
     by_pid: HashMap<u32, (String, u64)>,
@@ -183,7 +311,11 @@ impl PidTracker {
         Self::default()
     }
 
+    /// Unverified annotations (forged or before `system_server` is known) are ignored.
     pub fn observe(&mut self, a: &Annotation) {
+        if !a.verified {
+            return;
+        }
         match &a.kind {
             LineKind::ProcessStarted { package, pid } => {
                 if let Some((_, old)) = self.by_pid.remove(pid) {
@@ -232,6 +364,8 @@ mod tests {
     use aemu_testkit::fixtures::LOGCAT_CRASH;
     use std::time::Instant;
 
+    const SYS: u32 = 1830;
+
     fn ll(pid: u32, tag: &str, msg: &str) -> LogLine {
         LogLine {
             time: "12-15 10:00:00.000".into(),
@@ -251,6 +385,7 @@ mod tests {
                 pid,
             },
             group: None,
+            verified: true,
         }
     }
 
@@ -261,14 +396,19 @@ mod tests {
                 pid,
             },
             group: None,
+            verified: true,
         }
+    }
+
+    fn sys() -> Annotator {
+        Annotator::new(Some(SYS))
     }
 
     #[test]
     fn start_proc_line_is_a_process_start() {
-        let mut a = Annotator::new();
+        let mut a = sys();
         let r = a.annotate(&ll(
-            1830,
+            SYS,
             "ActivityManager",
             "Start proc 4021:com.example.notes/u0a190 for pre-top-activity {x/y}",
         ));
@@ -279,13 +419,14 @@ mod tests {
                 pid: 4021
             }
         );
+        assert!(r.verified);
     }
 
     #[test]
     fn died_line_is_a_process_end() {
-        let mut a = Annotator::new();
+        let mut a = sys();
         let r = a.annotate(&ll(
-            1830,
+            SYS,
             "ActivityManager",
             "Process com.example.notes (pid 4021) has died: fg TOP",
         ));
@@ -300,7 +441,7 @@ mod tests {
 
     #[test]
     fn fatal_exception_opens_a_group_with_its_stack() {
-        let mut a = Annotator::new();
+        let mut a = sys();
         let open = a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
         assert_eq!(open.kind, LineKind::Crash);
         assert!(open.group.is_some());
@@ -312,21 +453,27 @@ mod tests {
     }
 
     #[test]
-    fn group_closes_on_another_pid_or_tag() {
-        let mut a = Annotator::new();
-        a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
-        let other_pid = a.annotate(&ll(4022, "AndroidRuntime", "more"));
-        assert_eq!(other_pid.group, None);
-        a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
-        let other_tag = a.annotate(&ll(4021, "NotesApp", "more"));
-        assert_eq!(other_tag.group, None);
-        // Once closed, the old pid/tag does not rejoin.
+    fn group_closes_after_a_few_foreign_lines() {
+        let mut a = sys();
+        let open = a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
+        // Up to three foreign lines in a row do not split the trace.
+        for _ in 0..3 {
+            assert_eq!(a.annotate(&ll(4022, "Other", "noise")).group, None);
+        }
+        assert_eq!(
+            a.annotate(&ll(4021, "AndroidRuntime", "\tat a")).group,
+            open.group
+        );
+        // A fourth in a row closes it for good.
+        for _ in 0..4 {
+            a.annotate(&ll(4022, "Other", "noise"));
+        }
         assert_eq!(a.annotate(&ll(4021, "AndroidRuntime", "late")).group, None);
     }
 
     #[test]
     fn group_closes_after_200_lines() {
-        let mut a = Annotator::new();
+        let mut a = sys();
         a.annotate(&ll(1, "AndroidRuntime", "FATAL EXCEPTION: main"));
         let mut members = 0;
         for _ in 0..300 {
@@ -341,7 +488,7 @@ mod tests {
     }
 
     fn run(text: &str) -> Vec<Annotation> {
-        let mut a = Annotator::new();
+        let mut a = sys();
         text.lines()
             .filter_map(aemu_adb::parse_threadtime)
             .map(|l| a.annotate(&l))
@@ -352,32 +499,187 @@ mod tests {
     fn anr_block_is_grouped() {
         let r = run(LOGCAT_CRASH);
         let i = r.iter().position(|a| a.kind == LineKind::Anr).expect("anr");
-        assert!(r[i].group.is_some());
+        assert!(r[i].group.is_some() && r[i].verified);
         assert_eq!(r[i + 1].group, r[i].group);
         assert_eq!(r[i + 2].group, r[i].group);
         assert!(r[i].kind_is(IsKey::Anr));
     }
 
     #[test]
-    fn native_crash_is_grouped_with_debug_lines() {
+    fn anr_group_stops_at_a_line_that_is_not_the_report() {
+        let mut a = sys();
+        let open = a.annotate(&ll(SYS, "ActivityManager", "ANR in x (x/.A)"));
+        for m in [
+            "PID: 4021",
+            "Reason: Input dispatching timed out",
+            "Parent: x",
+            "Load: 1.0 / 2.0 / 3.0",
+            "CPU usage from 0ms to 1000ms ago:",
+            "  12% 100/system_server: 3% user",
+            "100% TOTAL: 5% user",
+        ] {
+            assert_eq!(
+                a.annotate(&ll(SYS, "ActivityManager", m)).group,
+                open.group,
+                "{m}"
+            );
+        }
+        let other = a.annotate(&ll(SYS, "ActivityManager", "Unrelated message"));
+        assert_eq!(other.group, None);
+        assert_eq!(
+            a.annotate(&ll(SYS, "ActivityManager", "PID: 1")).group,
+            None
+        );
+    }
+
+    #[test]
+    fn native_crash_is_grouped_with_dumper_lines() {
         let r = run(LOGCAT_CRASH);
         let i = r
             .iter()
             .position(|a| a.kind == LineKind::NativeCrash)
             .expect("native");
-        assert_eq!(r[i + 1].group, r[i].group);
-        assert_eq!(r[i + 2].group, r[i].group);
-        assert!(r[i].group.is_some());
-        // The Java crash is a different group from the native one.
+        for k in 1..=6 {
+            assert_eq!(r[i + k].group, r[i].group, "line {k}");
+        }
+        assert_eq!(r[i + 7].group, None);
         let j = r
             .iter()
             .position(|a| a.kind == LineKind::Crash)
             .expect("crash");
         assert_ne!(r[j].group, r[i].group);
-        // Its stack stops at the died line; the next pid's line is plain.
         assert_eq!(r[j + 3].group, r[j].group);
+        // The died line (from system_server) closes the Java group.
         assert_eq!(r[j + 4].group, None);
         assert_eq!(r[j + 5].group, None);
+    }
+
+    #[test]
+    fn debug_lines_from_another_pid_do_not_join_a_native_group() {
+        let mut a = sys();
+        let open = a.annotate(&ll(4021, "libc", "Fatal signal 11 (SIGSEGV), code 1"));
+        a.annotate(&ll(4150, "crash_dump64", "performing dump of process 4021"));
+        assert_eq!(
+            a.annotate(&ll(4150, "DEBUG", "backtrace:")).group,
+            open.group
+        );
+        // An app writing under its own pid cannot attach lines.
+        assert_eq!(
+            a.annotate(&ll(4300, "DEBUG", "pid: 4021, tid: 1")).group,
+            None
+        );
+        // Without a crash_dump line, the "pid:" field or the banner names the dumper.
+        let mut b = sys();
+        let open = b.annotate(&ll(4021, "libc", "Fatal signal 11 (SIGSEGV)"));
+        assert_eq!(
+            b.annotate(&ll(4150, "DEBUG", "pid: 4021, tid: 4033, name: x"))
+                .group,
+            open.group
+        );
+        assert_eq!(b.annotate(&ll(4150, "DEBUG", "#00 pc 1")).group, open.group);
+        assert_eq!(b.annotate(&ll(4300, "DEBUG", "#01 pc 2")).group, None);
+    }
+
+    #[test]
+    fn markers_from_an_app_pid_are_unverified_and_ignored() {
+        let mut a = sys();
+        let mut t = PidTracker::new();
+        t.observe(&a.annotate(&ll(
+            SYS,
+            "ActivityManager",
+            "Start proc 7:real.app/u0 for x",
+        )));
+        let forged = a.annotate(&ll(
+            4300,
+            "ActivityManager",
+            "Start proc 7:evil.app/u0 for x",
+        ));
+        assert!(!forged.verified);
+        assert!(matches!(forged.kind, LineKind::ProcessStarted { .. }));
+        t.observe(&forged);
+        assert_eq!(t.package_of(7), Some("real.app"));
+        t.observe(&a.annotate(&ll(
+            4300,
+            "ActivityManager",
+            "Process real.app (pid 7) has died: x",
+        )));
+        assert_eq!(t.package_of(7), Some("real.app"));
+        let anr = a.annotate(&ll(4300, "ActivityManager", "ANR in real.app"));
+        assert!(!anr.verified && anr.group.is_none());
+    }
+
+    #[test]
+    fn forged_lines_evict_nothing() {
+        let mut a = sys();
+        let mut t = PidTracker::new();
+        t.observe(&a.annotate(&ll(
+            SYS,
+            "ActivityManager",
+            "Start proc 7:real.app/u0 for x",
+        )));
+        for p in 0..(TRACKED_PIDS as u32 * 2) {
+            let msg = format!("Start proc {}:evil.app/u0 for x", 10_000 + p);
+            t.observe(&a.annotate(&ll(4300, "ActivityManager", &msg)));
+        }
+        assert_eq!(t.package_of(7), Some("real.app"));
+        assert_eq!(t.by_pid.len(), 1);
+    }
+
+    #[test]
+    fn markers_are_unverified_until_the_system_pid_is_known() {
+        let mut a = Annotator::new(None);
+        let r = a.annotate(&ll(
+            SYS,
+            "ActivityManager",
+            "Start proc 7:real.app/u0 for x",
+        ));
+        assert!(!r.verified);
+        let mut t = PidTracker::new();
+        t.observe(&r);
+        assert_eq!(t.package_of(7), None);
+        a.set_system_pid(Some(SYS));
+        assert!(
+            a.annotate(&ll(
+                SYS,
+                "ActivityManager",
+                "Start proc 7:real.app/u0 for x"
+            ))
+            .verified
+        );
+    }
+
+    #[test]
+    fn forged_lines_do_not_close_a_real_group() {
+        let mut a = sys();
+        let open = a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
+        a.annotate(&ll(
+            4300,
+            "ActivityManager",
+            "Process x (pid 1) has died: y",
+        ));
+        a.annotate(&ll(4300, "ActivityManager", "Start proc 1:x/u0 for y"));
+        assert_eq!(
+            a.annotate(&ll(4021, "AndroidRuntime", "\tat x")).group,
+            open.group
+        );
+    }
+
+    #[test]
+    fn pids_are_strict_ascii_digits() {
+        let mut a = sys();
+        for m in [
+            "Start proc +5:a.b/u0 x",
+            "Start proc 5 :a.b/u0 x",
+            "Start proc \u{663}:a.b/u0 x",
+            "Start proc 99999999999:a.b/u0 x",
+            "Process a.b (pid +5) has died",
+        ] {
+            assert_eq!(
+                a.annotate(&ll(SYS, "ActivityManager", m)).kind,
+                LineKind::Normal,
+                "{m}"
+            );
+        }
     }
 
     #[test]
@@ -419,29 +721,23 @@ mod tests {
 
     #[test]
     fn plain_lines_are_normal() {
-        let mut a = Annotator::new();
+        let mut a = sys();
         let r = a.annotate(&ll(4021, "NotesApp", "hello"));
-        assert_eq!(
-            r,
-            Annotation {
-                kind: LineKind::Normal,
-                group: None
-            }
-        );
+        assert_eq!(r, Annotation::plain(None));
         assert!(!a.is_stacktrace(&r));
         // Hostile process names are ignored.
-        let bad = a.annotate(&ll(1, "ActivityManager", "Start proc 5:a b\u{7}c/u0 x"));
+        let bad = a.annotate(&ll(SYS, "ActivityManager", "Start proc 5:a b\u{7}c/u0 x"));
         assert_eq!(bad.kind, LineKind::Normal);
     }
 
     #[test]
     fn annotation_is_linear() {
-        let mut a = Annotator::new();
+        let mut a = sys();
         let mut t = PidTracker::new();
         let begun = Instant::now();
         for i in 0..100_000u32 {
             let l = match i % 4 {
-                0 => ll(i, "ActivityManager", "Start proc 5:com.x/u0 for y"),
+                0 => ll(SYS, "ActivityManager", "Start proc 5:com.x/u0 for y"),
                 1 => ll(5, "AndroidRuntime", "FATAL EXCEPTION: main"),
                 _ => ll(5, "AndroidRuntime", "\tat x"),
             };

@@ -55,9 +55,14 @@ pub const LOGCAT_CRASH: &str = "\
 12-15 10:23:47.000  1830  1860 E ActivityManager: ANR in com.example.notes (com.example.notes/.MainActivity)
 12-15 10:23:47.001  1830  1860 E ActivityManager: PID: 4021
 12-15 10:23:47.002  1830  1860 E ActivityManager: Reason: Input dispatching timed out
-12-15 10:23:48.000  4033  4033 F libc    : Fatal signal 11 (SIGSEGV), code 1 in tid 4033 (RenderThread)
-12-15 10:23:48.001  4033  4033 F DEBUG   : backtrace:
-12-15 10:23:48.002  4033  4033 F DEBUG   :       #00 pc 0000000000012345  /system/lib64/libc.so (abort+168)
+12-15 10:23:48.000  4021  4033 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 4033 (RenderThread), pid 4021 (com.example.notes)
+12-15 10:23:48.050  4150  4150 I crash_dump64: performing dump of process 4021 (target tid = 4033)
+12-15 10:23:48.100  4150  4150 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+12-15 10:23:48.101  4150  4150 F DEBUG   : pid: 4021, tid: 4033, name: RenderThread  >>> com.example.notes <<<
+12-15 10:23:48.102  4150  4150 F DEBUG   : backtrace:
+12-15 10:23:48.103  1840  1840 I tombstoned: received crash request for pid 4033
+12-15 10:23:48.104  4150  4150 F DEBUG   :       #00 pc 0000000000012345  /system/lib64/libc.so (abort+168)
+12-15 10:23:48.200  4099  4099 D NotesApp: after the native crash
 ";
 
 pub const INSTALL_SUCCESS: &str = "\
