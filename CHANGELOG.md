@@ -15,7 +15,8 @@ Milestone M2, developer tools:
 - Reorganised device toolbar: Library at the top; Rotate, Screenshot and Record, Snapshots, Android settings and Power at the bottom. Back, Home and Recents moved to a new bar under the screen; the volume buttons are gone.
 - Keyboard shortcuts for every button and for volume up/down (⌘ on macOS, Ctrl on Windows), shown in the tooltips; they never reach the device as typing.
 - Power turns the screen off and the app now shows it: the window says "Screen off" (a click wakes it) and the library card shows "Running · Screen off".
-- Rotating the device no longer resizes the window; the turned screen is fitted into the same area.
+- Rotating the device keeps the phone's on-screen size and turns the window with it (shrinking only if it wouldn't fit the monitor); rotating back restores the window. The turned screen shows at once, without waiting for the window to settle.
+- The device window has the phone's size and can't be resized, so no black bars appear beside the screen.
 - Stopping a recording while its device stops no longer reports a lost recording.
 - The emulator console token is only sent after checking that the device's emulator is still running on that port.
 
