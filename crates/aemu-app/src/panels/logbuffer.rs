@@ -19,6 +19,74 @@ pub const MARKER_TAG: &str = "·";
 /// Most app names offered by the picker.
 const MAX_SEEN: usize = 200;
 
+/// Characters of a message shown in a row (the hover text shows more).
+pub const ROW_LIMIT: usize = 400;
+
+/// A part of a message that matched a secret rule, as byte offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hit {
+    pub start: usize,
+    pub end: usize,
+    /// The rule's name, never the text.
+    pub label: &'static str,
+}
+
+/// Every secret hit in `text` (see [`aemu_core::scan`]).
+pub fn hits_of(text: &str) -> Vec<Hit> {
+    aemu_core::scan(text)
+        .into_iter()
+        .map(|h| Hit {
+            start: h.start,
+            end: h.end,
+            label: aemu_core::SECRET_RULES
+                .iter()
+                .find(|r| r.id == h.rule)
+                .map_or("Secret", |r| r.label),
+        })
+        .collect()
+}
+
+/// What a row with a secret needs to be drawn, worked out once when the line
+/// arrives.
+#[derive(Debug)]
+pub struct SecretInfo {
+    /// The hits inside the text a row shows ([`ROW_LIMIT`] characters).
+    pub hits: Box<[Hit]>,
+    /// The kinds of secret in the whole message, each once.
+    pub labels: Box<[&'static str]>,
+}
+
+impl SecretInfo {
+    fn of(message: &str) -> Option<Box<SecretInfo>> {
+        let all = hits_of(message);
+        if all.is_empty() {
+            return None;
+        }
+        let cut = message
+            .char_indices()
+            .nth(ROW_LIMIT)
+            .map_or(message.len(), |(i, _)| i);
+        let mut labels: Vec<&'static str> = Vec::new();
+        for h in &all {
+            if !labels.contains(&h.label) {
+                labels.push(h.label);
+            }
+        }
+        let hits = all
+            .into_iter()
+            .filter(|h| h.start < cut)
+            .map(|h| Hit {
+                end: h.end.min(cut),
+                ..h
+            })
+            .collect();
+        Some(Box::new(SecretInfo {
+            hits,
+            labels: labels.into(),
+        }))
+    }
+}
+
 /// The most lines kept (live, and again while paused).
 pub const LOG_MAX_LINES: usize = 20_000;
 /// The longest process name kept (names come from the device).
@@ -63,7 +131,11 @@ struct Row {
     group: Option<GroupKind>,
     package: Option<Box<str>>,
     /// The message matches a secret rule (checked once, when it arrives).
-    secret: bool,
+    secret: Option<Box<SecretInfo>>,
+    /// Counts the lines that entered the live queue; the numbers of the lines
+    /// in it are consecutive, so a selection can say which lines it means
+    /// however many have fallen off the front since.
+    seq: u64,
     /// The tag and message in lower case, when that differs from the text.
     lower_tag: Option<Box<str>>,
     lower_message: Option<Box<str>>,
@@ -82,7 +154,8 @@ impl Row {
         package: Option<String>,
     ) -> Row {
         Row {
-            secret: aemu_core::has_secret(&line.message),
+            secret: SecretInfo::of(&line.message),
+            seq: 0,
             lower_tag: lowered(&line.tag),
             lower_message: lowered(&line.message),
             package: package.map(String::into_boxed_str),
@@ -145,7 +218,7 @@ impl LineFacts for Row {
     }
 
     fn has_secret(&self) -> bool {
-        self.secret
+        self.secret.is_some()
     }
 
     fn pid_in_package(&self, pkg: &str) -> bool {
@@ -279,6 +352,8 @@ pub struct LogBuffer {
     /// Lines of the live queue that look like they hold a secret, kept as
     /// lines come and go.
     secret_lines: usize,
+    /// The number the next line entering the live queue gets.
+    next_seq: u64,
 }
 
 /// `l` with its tag and message made plain.
@@ -383,6 +458,27 @@ impl LogBuffer {
         )
     }
 
+    /// The number of the line at `index` (see [`Row`]'s `seq`).
+    pub fn seq_at(&self, index: usize) -> Option<u64> {
+        self.live.get(index).map(|r| r.seq)
+    }
+
+    /// The number of the oldest line kept.
+    pub fn first_seq(&self) -> u64 {
+        self.live.front().map_or(self.next_seq, |r| r.seq)
+    }
+
+    /// The index of the line numbered `seq`, if it is still kept.
+    pub fn index_of_seq(&self, seq: u64) -> Option<usize> {
+        let index = usize::try_from(seq.checked_sub(self.first_seq())?).ok()?;
+        (index < self.live.len()).then_some(index)
+    }
+
+    /// What drawing line `index` needs when it looks like a secret.
+    pub fn secret_info(&self, index: usize) -> Option<&SecretInfo> {
+        self.live.get(index)?.secret.as_deref()
+    }
+
     /// The apps lines were seen from, sorted.
     pub fn apps_seen(&self) -> Vec<String> {
         self.seen.iter().cloned().collect()
@@ -467,7 +563,11 @@ impl LogBuffer {
         }
     }
 
-    fn append_live(&mut self, rows: Vec<Row>) {
+    fn append_live(&mut self, mut rows: Vec<Row>) {
+        for row in &mut rows {
+            row.seq = self.next_seq;
+            self.next_seq += 1;
+        }
         let before = self.live.len();
         if let Some(ms) = rows
             .iter()
@@ -476,10 +576,14 @@ impl LogBuffer {
         {
             self.newest_ms = ms;
         }
-        self.secret_lines += rows.iter().filter(|r| r.secret).count();
+        self.secret_lines += rows.iter().filter(|r| r.secret.is_some()).count();
         self.live.extend(rows);
         let over = self.live.len().saturating_sub(LOG_MAX_LINES);
-        self.secret_lines -= self.live.drain(..over).filter(|r| r.secret).count();
+        self.secret_lines -= self
+            .live
+            .drain(..over)
+            .filter(|r| r.secret.is_some())
+            .count();
         self.dropped += over as u64;
         if let Some(cache) = &mut self.cache {
             // Indices shift down by what fell off the front; the new lines
@@ -540,7 +644,7 @@ impl LogBuffer {
             opener: row.opens_group(),
             stack: row.ann.group.is_some() && row.ann.kind == LineKind::Normal,
             unverified: !row.ann.verified,
-            secret: row.secret,
+            secret: row.secret.is_some(),
         }
     }
 

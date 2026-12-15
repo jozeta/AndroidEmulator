@@ -4,14 +4,16 @@
 //! shown as single-line plain labels only.
 
 use super::listnav::ListNav;
-use super::logbuffer::{GroupKind, LogBuffer, MARKER_TAG, RowLook, Shown};
+use super::logbuffer::{
+    GroupKind, Hit, LogBuffer, MARKER_TAG, ROW_LIMIT, RowLook, SecretInfo, Shown,
+};
 use super::logquery_bar::{ActiveFilter, BarState};
 use super::{Busy, focus_ring};
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    Command, LogBufferKind, LogLevel, LogLine, SECRET_RULES, SavedFilter, ToolCommand, UserError,
-    format_threadtime, scan,
+    Command, LogBufferKind, LogLevel, LogLine, SavedFilter, ToolCommand, UserError,
+    format_threadtime,
 };
 use egui::{RichText, ScrollArea, Sense, Ui, vec2};
 use std::collections::BTreeSet;
@@ -20,8 +22,6 @@ use std::collections::BTreeSet;
 const WRAP_ROWS: usize = 500;
 /// Most lines of a wrapped message.
 const WRAP_LINES: usize = 5;
-/// Characters of a line shown in a row (the hover text shows more).
-const ROW_LIMIT: usize = 400;
 const HOVER_LIMIT: usize = 4_000;
 /// The most lines one copy takes.
 pub const COPY_LINES_MAX: usize = 5_000;
@@ -44,12 +44,12 @@ pub(super) struct Segment<'a> {
     pub label: Option<&'static str>,
 }
 
-/// `text` cut into plain pieces and secret hits, in order; joined they are
-/// `text` again. Empty for empty text.
-pub(super) fn row_segments(text: &str) -> Vec<Segment<'_>> {
+/// `text` cut at the `hits` (in order, inside `text`) into plain pieces and
+/// secret hits; joined they are `text` again. Empty for empty text.
+fn segments<'a>(text: &'a str, hits: &[Hit]) -> Vec<Segment<'a>> {
     let mut out = Vec::new();
     let mut at = 0;
-    for hit in scan(text) {
+    for hit in hits {
         let (Some(plain), Some(secret)) = (text.get(at..hit.start), text.get(hit.start..hit.end))
         else {
             continue;
@@ -62,10 +62,7 @@ pub(super) fn row_segments(text: &str) -> Vec<Segment<'_>> {
         }
         out.push(Segment {
             text: secret,
-            label: SECRET_RULES
-                .iter()
-                .find(|r| r.id == hit.rule)
-                .map(|r| r.label),
+            label: Some(hit.label),
         });
         at = hit.end;
     }
@@ -76,6 +73,13 @@ pub(super) fn row_segments(text: &str) -> Vec<Segment<'_>> {
         });
     }
     out
+}
+
+/// [`segments`] of `text` scanned now (the rows keep theirs from when the
+/// line arrived).
+#[cfg(test)]
+pub(super) fn row_segments(text: &str) -> Vec<Segment<'_>> {
+    segments(text, &super::logbuffer::hits_of(text))
 }
 
 #[derive(Debug, Default)]
@@ -93,6 +97,10 @@ pub struct LogcatView {
     pub running: bool,
     /// The stream ended while the device runs.
     pub ended: bool,
+    /// The stream was replaced (new buffers): lines of the old one still on
+    /// their way are dropped until the new one says it has started; it goes
+    /// on from the newest line, so none are lost.
+    replacing: bool,
     /// Why the stream couldn't start, if it couldn't.
     pub failure: Option<String>,
     /// Why Save was refused; the panel shows it as a notice.
@@ -107,14 +115,31 @@ pub struct LogcatView {
     pub nav: ListNav,
     /// The log buffers read (empty: main, system and crash).
     pub buffers: Vec<LogBufferKind>,
-    /// The selected rows of the list (indices into the rows shown).
-    pub selected: BTreeSet<usize>,
+    /// The selected lines, by number (see [`LogBuffer::seq_at`]), so lines
+    /// falling off the buffer never change which ones are selected.
+    pub selected: BTreeSet<u64>,
+    /// The line a Shift-click extends from.
+    anchor: Option<u64>,
     /// What the last copy said.
     pub copied: Option<String>,
 }
 
 impl LogcatView {
+    /// Lines from the device: dropped while an old stream's last ones come in.
+    pub fn lines_arrived(&mut self, lines: Vec<LogLine>) {
+        if !self.replacing {
+            self.buffer.push(lines);
+        }
+    }
+
+    /// The new stream started: from here on its lines count.
+    pub fn stream_started(&mut self, system_pid: Option<u32>) {
+        self.replacing = false;
+        self.buffer.set_system_pid(system_pid);
+    }
+
     pub fn stream_ended(&mut self) {
+        self.replacing = false;
         self.running = false;
         // The device's adbd restarted: its end isn't a stop, the log goes on.
         self.ended = !std::mem::take(&mut self.reset);
@@ -132,6 +157,7 @@ impl LogcatView {
             // The end of the old stream follows; it is not to be reported.
             self.reset = true;
         }
+        self.replacing = false;
         self.running = false;
         self.ended = false;
         self.failure = None;
@@ -141,6 +167,7 @@ impl LogcatView {
     /// The device stopped: the stream starts again when the panel shows on
     /// a running device.
     pub fn device_stopped(&mut self) {
+        self.replacing = false;
         self.running = false;
         self.ended = false;
         self.failure = None;
@@ -167,6 +194,7 @@ impl LogcatView {
     fn start_with(&mut self, id: &str, out: &mut Vec<Command>, note: &str) {
         let since = self.buffer.last_time();
         self.buffer.set_paused(false);
+        self.replacing = self.running;
         self.running = true;
         self.ended = false;
         self.failure = None;
@@ -228,19 +256,62 @@ impl LogcatView {
         }
     }
 
+    /// The number of the line in list row `row`.
+    fn seq_of_row(&self, row: usize) -> Option<u64> {
+        self.buffer.seq_at(self.buffer.shown().get(row)?.index)
+    }
+
+    /// The list row that shows the line numbered `seq`.
+    fn row_of_seq(&self, seq: u64) -> Option<usize> {
+        self.buffer.row_of(self.buffer.index_of_seq(seq)?)
+    }
+
     /// A click on `row`: selects it, or with `extend` everything from the
     /// anchor (the row clicked before) to it.
     pub fn select_click(&mut self, row: usize, extend: bool) {
+        let Some(seq) = self.seq_of_row(row) else {
+            return;
+        };
         self.copied = None;
-        match self.nav.selected.filter(|_| extend) {
+        match self
+            .anchor
+            .and_then(|a| self.row_of_seq(a))
+            .filter(|_| extend)
+        {
             Some(anchor) => {
                 let (from, to) = (anchor.min(row), anchor.max(row));
-                self.selected = (from..=to).collect();
+                self.selected = (from..=to).filter_map(|r| self.seq_of_row(r)).collect();
+                self.nav.selected = Some(anchor);
                 self.nav.focused = true;
             }
             None => {
                 self.nav.click(row);
-                self.selected = BTreeSet::from([row]);
+                self.selected = BTreeSet::from([seq]);
+                self.anchor = Some(seq);
+            }
+        }
+    }
+
+    /// Selects only list row `row` (without giving the list the keyboard).
+    pub(super) fn select_row(&mut self, row: usize) {
+        self.nav.selected = Some(row);
+        self.selected = self.seq_of_row(row).into_iter().collect();
+        self.anchor = self.seq_of_row(row);
+        self.copied = None;
+    }
+
+    /// Keeps the selection true to the lines it was made on: lines that fell
+    /// off the buffer leave it, and the row of the anchor follows its line.
+    fn follow_selection(&mut self) {
+        let first = self.buffer.first_seq();
+        self.selected.retain(|s| *s >= first);
+        if let Some(anchor) = self.anchor {
+            match self.row_of_seq(anchor) {
+                Some(row) => self.nav.selected = Some(row),
+                None => {
+                    self.anchor = None;
+                    self.nav.selected = None;
+                }
             }
         }
     }
@@ -249,23 +320,24 @@ impl LogcatView {
     pub fn clear_selection(&mut self) {
         self.nav.selected = None;
         self.selected.clear();
+        self.anchor = None;
         self.copied = None;
     }
 
-    /// The selected log lines as plain `threadtime` text, one per line, at most
-    /// [`COPY_LINES_MAX`] (the first ones). The tab's own marker rows are not
-    /// log lines and are left out.
-    pub fn copy_selection(&self) -> String {
-        let shown = self.buffer.shown();
-        let mut text = String::new();
-        let lines = self
-            .selected
+    /// The selected log lines that are still in the buffer, oldest first.
+    fn selected_lines(&self) -> Vec<&LogLine> {
+        self.selected
             .iter()
-            .filter_map(|row| shown.get(*row))
-            .filter(|s| !s.marker)
-            .filter_map(|s| self.buffer.line(s.index))
-            .take(COPY_LINES_MAX);
-        for l in lines {
+            .filter_map(|seq| self.buffer.line(self.buffer.index_of_seq(*seq)?))
+            .collect()
+    }
+
+    /// The selected log lines as plain `threadtime` text, one per line, at most
+    /// [`COPY_LINES_MAX`] (the first ones). Lines that fell off the buffer are
+    /// left out, and the tab's own process marker rows are not log lines.
+    pub fn copy_selection(&self) -> String {
+        let mut text = String::new();
+        for l in self.selected_lines().into_iter().take(COPY_LINES_MAX) {
             text.push_str(&aemu_core::sanitize_line(&format_threadtime(l), false));
             text.push('\n');
         }
@@ -280,7 +352,7 @@ impl LogcatView {
             return;
         }
         ctx.copy_text(text);
-        let total = self.selected.len();
+        let total = self.selected_lines().len();
         self.copied = Some(if total > n {
             format!("Copied the first {n} of {total} selected lines")
         } else if n == 1 {
@@ -321,6 +393,8 @@ impl LogcatView {
     /// [`save`](Self::save) with a size limit of `limit` bytes: a bigger log
     /// is refused (`save_error`) before its text is built.
     fn save_within(&mut self, id: &str, out: &mut Vec<Command>, limit: usize) {
+        // What was typed counts, even before the pause that applies it.
+        self.settle_now();
         if !self.can_save() {
             return;
         }
@@ -383,12 +457,12 @@ impl LogcatView {
             muted(ui, "No lines match the filters.");
             return;
         }
-        let anchor = self.nav.selected;
+        self.follow_selection();
+        let before = self.nav.selected;
         ui.input_mut(|i| self.nav.take_keys(i, total, 12));
-        if self.nav.selected != anchor {
+        if let Some(row) = self.nav.selected.filter(|r| Some(*r) != before) {
             // Moved by key: the selection is the row it moved to.
-            self.selected = self.nav.selected.into_iter().collect();
-            self.copied = None;
+            self.select_row(row);
         }
         if self.nav.focused
             && !ui.ctx().egui_wants_keyboard_input()
@@ -427,7 +501,15 @@ impl LogcatView {
                 let Some(s) = shown.get(row) else {
                     continue;
                 };
-                if draw_row(ui, buffer, s, &p, selection.contains(&row), keyboard, false) {
+                if draw_row(
+                    ui,
+                    buffer,
+                    s,
+                    &p,
+                    picked(buffer, s, selection),
+                    keyboard,
+                    false,
+                ) {
                     clicked = Some(row);
                 }
             }
@@ -459,7 +541,15 @@ impl LogcatView {
                     let Some(s) = shown.get(row) else {
                         continue;
                     };
-                    if draw_row(ui, buffer, s, &p, selection.contains(&row), keyboard, true) {
+                    if draw_row(
+                        ui,
+                        buffer,
+                        s,
+                        &p,
+                        picked(buffer, s, selection),
+                        keyboard,
+                        true,
+                    ) {
                         clicked = Some(row);
                     }
                 }
@@ -594,6 +684,13 @@ fn clock(time: &str) -> &str {
     t.split_once('.').map_or(t, |(secs, _)| secs)
 }
 
+/// Whether the line of list row `s` is selected.
+fn picked(buffer: &LogBuffer, s: &Shown, selection: &BTreeSet<u64>) -> bool {
+    buffer
+        .seq_at(s.index)
+        .is_some_and(|seq| selection.contains(&seq))
+}
+
 /// Draws list row `s`: a log line, or the marker above a process start or
 /// end. True when it was clicked.
 fn draw_row(
@@ -611,7 +708,13 @@ fn draw_row(
     let Some(l) = buffer.line(s.index) else {
         return false;
     };
-    log_row(ui, l, buffer.look(s.index), p, selected, keyboard, wrap)
+    let secret = buffer.secret_info(s.index);
+    let state = RowState {
+        selected,
+        keyboard,
+        wrap,
+    };
+    log_row(ui, l, buffer.look(s.index), secret, p, state)
 }
 
 /// The row that says a process started or ended: text of ours, not the log's.
@@ -644,17 +747,30 @@ fn process_row(
     response.clicked()
 }
 
+/// How a log row is drawn beyond its line.
+#[derive(Debug, Clone, Copy)]
+struct RowState {
+    selected: bool,
+    /// The list has the keyboard (a stronger selection colour).
+    keyboard: bool,
+    wrap: bool,
+}
+
 /// One log row: time, a coloured level badge, the tag and the message. True
 /// when it was clicked. The hover text has the whole line.
 fn log_row(
     ui: &mut Ui,
     l: &LogLine,
     look: RowLook,
+    secret: Option<&SecretInfo>,
     p: &theme::Palette,
-    selected: bool,
-    keyboard: bool,
-    wrap: bool,
+    state: RowState,
 ) -> bool {
+    let RowState {
+        selected,
+        keyboard,
+        wrap,
+    } = state;
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let char_width = ui.fonts_mut(|f| f.glyph_width(&font, 'm'));
     let view = ui.clip_rect().width();
@@ -699,8 +815,9 @@ fn log_row(
             );
         }
         let message = truncate(&l.message, ROW_LIMIT);
-        if wrap || look.secret {
-            let mut job = message_job(&message, look.secret, &font, message_color, p);
+        if wrap || secret.is_some() {
+            let hits = secret.map_or(&[][..], |s| &s.hits);
+            let mut job = message_job(&message, hits, &font, message_color, p);
             if wrap {
                 job.wrap.max_width = message_w.max(char_width * 8.0);
                 job.wrap.max_rows = WRAP_LINES;
@@ -751,11 +868,10 @@ fn log_row(
     }
     // The longer text is only built while the pointer is on the row.
     response.clone().on_hover_ui(|ui| {
-        if look.secret {
+        if let Some(info) = secret {
             // The row shows the text; the hover names the rules, never the
             // matched text.
-            let labels = secret_labels(&l.message);
-            ui.label(format!("Looks like a secret: {}", labels.join(", ")));
+            ui.label(format!("Looks like a secret: {}", info.labels.join(", ")));
         } else {
             ui.label(truncate(&format_threadtime(l), HOVER_LIMIT));
         }
@@ -769,22 +885,11 @@ fn log_row(
     response.clicked()
 }
 
-/// The names of the rules `message` matches, each once.
-fn secret_labels(message: &str) -> Vec<&'static str> {
-    let mut labels: Vec<&'static str> = Vec::new();
-    for label in row_segments(message).iter().filter_map(|s| s.label) {
-        if !labels.contains(&label) {
-            labels.push(label);
-        }
-    }
-    labels
-}
-
-/// The message as one text, the parts that look like secrets on a warning
-/// background (when `secret`).
+/// The message as one text, the parts that look like secrets (`hits`, inside
+/// `message`) on a warning background.
 fn message_job(
     message: &str,
-    secret: bool,
+    hits: &[Hit],
     font: &egui::FontId,
     color: egui::Color32,
     p: &theme::Palette,
@@ -795,11 +900,7 @@ fn message_job(
         color,
         ..Default::default()
     };
-    if !secret {
-        job.append(message, 0.0, plain);
-        return job;
-    }
-    for segment in row_segments(message) {
+    for segment in segments(message, hits) {
         let format = if segment.label.is_some() {
             egui::TextFormat {
                 color: p.on_accent,
@@ -810,6 +911,9 @@ fn message_job(
             plain.clone()
         };
         job.append(segment.text, 0.0, format);
+    }
+    if job.sections.is_empty() {
+        job.append(message, 0.0, plain);
     }
     job
 }
@@ -1864,7 +1968,110 @@ mod tests {
         assert_eq!(v.buffer.secret_badge().as_deref(), Some("1 secret"));
         assert!(v.buffer.look(0).secret);
         assert!(!v.buffer.look(1).secret);
-        assert_eq!(secret_labels(JWT_LINE), ["JSON Web Token"]);
+        let info = v.buffer.secret_info(0).expect("a secret row");
+        assert_eq!(&*info.labels, ["JSON Web Token"]);
+    }
+
+    #[test]
+    fn a_selection_survives_lines_falling_off_the_buffer() {
+        let mut v = LogcatView::default();
+        v.buffer.push(lines(0..LOG_MAX_LINES));
+        v.refresh_filter();
+        v.buffer.ensure_filtered(&v.active);
+        v.select_click(3, false);
+        v.select_click(6, true);
+        let before = v.copy_selection();
+        assert_eq!(before.lines().count(), 4);
+        // Five more lines push lines 0..5 off the front.
+        v.buffer.push(lines(LOG_MAX_LINES..LOG_MAX_LINES + 5));
+        v.buffer.ensure_filtered(&v.active);
+        v.follow_selection();
+        let after = v.copy_selection();
+        assert_eq!(after.lines().count(), 2, "{after}");
+        assert!(after.contains("line 5\n") && after.contains("line 6\n"));
+        assert!(!after.contains("line 7\n"), "never other lines");
+        // The anchor followed its line (now row 0 is line 5).
+        assert_eq!(v.nav.selected, None, "line 3 is gone");
+        // A Shift-click after that starts again from the clicked row.
+        v.select_click(0, true);
+        assert_eq!(v.copy_selection().lines().count(), 1);
+    }
+
+    #[test]
+    fn the_level_does_not_keep_a_selection() {
+        let mut v = view_with_lines(5);
+        v.select_click(1, false);
+        let before = v.active.filter.min_level;
+        v.active.filter.min_level = LogLevel::Error;
+        // The bar clears it when the level changes; the same call here.
+        v.clear_selection();
+        assert!(v.selected.is_empty() && v.nav.selected.is_none());
+        v.active.filter.min_level = before;
+    }
+
+    #[test]
+    fn lines_of_the_old_stream_are_dropped_until_the_new_one_starts() {
+        let mut v = LogcatView::default();
+        let mut out = vec![];
+        v.ensure_started("d", &mut out);
+        v.stream_started(None);
+        v.lines_arrived(lines(0..4));
+        v.set_buffers("d", vec![LogBufferKind::Events], &mut out);
+        // The old stream's last lines (the new one replays them).
+        v.lines_arrived(lines(4..6));
+        assert_eq!(v.buffer.len(), 5, "4 lines and the marker");
+        v.stream_started(Some(1830));
+        v.lines_arrived(lines(4..6));
+        assert_eq!(v.buffer.len(), 7);
+        // A failed restart doesn't leave the log shut.
+        v.set_buffers("d", vec![LogBufferKind::Crash], &mut out);
+        v.failed(&UserError {
+            title: "x".into(),
+            next_step: "y".into(),
+            details: String::new(),
+        });
+        v.lines_arrived(lines(6..7));
+        assert_eq!(v.buffer.len(), 9, "plus the marker and the line");
+    }
+
+    #[test]
+    fn rows_keep_their_highlights_clipped_to_what_is_shown() {
+        let mut b = LogBuffer::default();
+        let long = format!("{} {}", "x".repeat(ROW_LIMIT + 10), PASSWORD_LINE);
+        b.push(vec![from(300, "A", &long), from(300, "A", JWT_LINE)]);
+        // The count looks at the whole message; the drawing only at the part
+        // shown.
+        assert_eq!(b.secret_lines(), 2);
+        let far = b.secret_info(0).unwrap();
+        assert!(far.hits.is_empty());
+        assert!(!far.labels.is_empty());
+        let near = b.secret_info(1).unwrap();
+        assert_eq!(near.hits.len(), 1);
+        assert_eq!(
+            &JWT_LINE[near.hits[0].start..near.hits[0].end],
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl"
+        );
+        assert!(b.secret_info(0).is_some() && b.look(0).secret);
+    }
+
+    #[test]
+    fn saving_uses_the_query_just_typed() {
+        use std::time::Instant;
+        let mut v = LogcatView::default();
+        v.buffer.push(lines(0..3));
+        v.edit_query("line 1", Instant::now());
+        let mut out = vec![];
+        v.save("d", &mut out);
+        let [
+            Command::Tool {
+                cmd: ToolCommand::SaveLog(text),
+                ..
+            },
+        ] = out.as_slice()
+        else {
+            panic!("{out:?}");
+        };
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     #[test]

@@ -11,7 +11,6 @@ use aemu_core::{
     Command, LineFacts, LogLevel, LogLine, LogQuery, MAX_QUERY_CHARS, QueryError, SavedFilter,
 };
 use egui::{ComboBox, RichText, TextEdit, Ui};
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 /// What the query field says when it is empty.
@@ -255,7 +254,7 @@ impl LogcatView {
     }
 
     /// [`settle_query`](Self::settle_query) without the wait.
-    fn settle_now(&mut self) -> bool {
+    pub(super) fn settle_now(&mut self) -> bool {
         self.bar.draft_at = None;
         match self.bar.draft.take() {
             Some(text) if text != self.active.filter.query_text => {
@@ -362,9 +361,7 @@ impl LogcatView {
         let Some(row) = found.and_then(|i| self.buffer.row_of(i)) else {
             return false;
         };
-        self.nav.selected = Some(row);
-        self.selected = BTreeSet::from([row]);
-        self.copied = None;
+        self.select_row(row);
         self.nav.reveal = true;
         true
     }
@@ -373,6 +370,7 @@ impl LogcatView {
     /// the crash buttons on the next, and a hint when part of the query can't
     /// be used.
     pub(super) fn query_bar(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        let level_before = self.active.filter.min_level;
         ui.horizontal(|ui| {
             ComboBox::from_id_salt(("logcat-level", id))
                 .width(84.0)
@@ -401,6 +399,10 @@ impl LogcatView {
                 self.edit_query(&text, Instant::now());
             }
         });
+        if self.active.filter.min_level != level_before {
+            // The rows the selection pointed at are another view now.
+            self.clear_selection();
+        }
         if self.settle_query(Instant::now()) {
             ui.ctx().request_repaint();
         } else if self.bar.draft_at.is_some() {

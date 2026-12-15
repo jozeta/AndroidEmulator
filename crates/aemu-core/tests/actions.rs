@@ -163,6 +163,48 @@ fn start_logcat_passes_the_buffers() {
     h.quit(true);
 }
 
+#[test]
+fn a_replaced_logcat_stream_stays_silent() {
+    let mut h = Harness::new();
+    // The first stream prints a line only after a while; by then it has been
+    // replaced by a stream of other buffers, which prints nothing.
+    h.with_adb(&[
+        AdbRule::ok("*logcat*events*", "").then("exec sleep 600"),
+        AdbRule::ok("*logcat*", "").then(
+            "sleep 2; echo '12-15 10:00:01.123  1234  1250 I NotesApp: late'; exec sleep 600",
+        ),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
+    wait_for_log(&h, "logcat -b main,system,crash");
+    tool(
+        &h,
+        &id,
+        ToolCommand::StartLogcat {
+            buffers: vec![LogBufferKind::Events],
+        },
+    );
+    wait_for_log(&h, "logcat -b events");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
+        if let Ok(e) = h.handle().events.recv_timeout(left) {
+            h.seen.push(e);
+        }
+    }
+    assert!(
+        !h.seen.iter().any(|e| matches!(
+            e,
+            Event::Tool {
+                update: ToolUpdate::Logcat(_),
+                ..
+            }
+        )),
+        "the old stream spoke after it was replaced: {:#?}",
+        h.seen
+    );
+    h.quit(true);
+}
+
 /// Waits until the fake adb has been asked to run something with `word` in it.
 fn wait_for_log(h: &Harness, word: &str) {
     for _ in 0..100 {
