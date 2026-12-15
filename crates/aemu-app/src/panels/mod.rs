@@ -751,11 +751,10 @@ fn hash_of(salt: &impl std::hash::Hash) -> u64 {
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct RowClick {
     pub clicked: bool,
-    pub double: bool,
 }
 
 /// One list row, as wide as the list and one line high: it can be clicked
-/// (and double-clicked) anywhere that isn't one of the buttons or names the
+/// anywhere that isn't one of the buttons or names the
 /// row holds, shows when it is selected (more strongly while its list has
 /// the keyboard) and when the pointer is on it. `add` fills it. A disabled
 /// list (`enabled` false) takes no clicks.
@@ -793,7 +792,6 @@ pub(super) fn list_row(
     ui.advance_cursor_after_rect(rect);
     RowClick {
         clicked: response.clicked(),
-        double: response.double_clicked(),
     }
 }
 

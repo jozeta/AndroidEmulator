@@ -3,8 +3,9 @@
 //! targets come from the device: plain, truncated labels only.
 
 use super::listnav::ListNav;
-use super::viewer::Viewer;
-use super::{Busy, focus_ring, list_row};
+use super::table::{self, Col, Spec, mono};
+use super::viewer::{BuildSlot, Viewer};
+use super::{Busy, focus_ring};
 use crate::model::format_bytes;
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
@@ -12,15 +13,58 @@ use aemu_core::{
     Command, DeviceKind, DirListing, FileEntry, FileKind, FileOpRequest, MAX_ITEMS, ToolCommand,
     protected_path, valid_entry_name,
 };
-use egui::{Align, Button, Id, Key, Label, Layout, ScrollArea, Sense, TextEdit, Ui, vec2};
+use egui::{Button, Id, Key, Label, RichText, Sense, Stroke, TextEdit, Ui, vec2};
+use std::cmp::Ordering;
 
 /// Characters of a name, path or link target shown.
 const NAME_LIMIT: usize = 120;
-const SIZE_WIDTH: f32 = 62.0;
-const MODIFIED_WIDTH: f32 = 104.0;
-const MODE_WIDTH: f32 = 84.0;
-const OWNER_WIDTH: f32 = 116.0;
-const CONTEXT_WIDTH: f32 = 170.0;
+
+/// The columns a folder can be sorted by, in the order the table shows them
+/// (the last four only with "Columns" on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileSort {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Mode,
+    Owner,
+    Group,
+    Label,
+}
+
+impl FileSort {
+    pub const ALL: [FileSort; 7] = [
+        FileSort::Name,
+        FileSort::Size,
+        FileSort::Modified,
+        FileSort::Mode,
+        FileSort::Owner,
+        FileSort::Group,
+        FileSort::Label,
+    ];
+
+    fn column(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+}
+
+/// The table's columns (in [`FileSort::ALL`] order); the first three always
+/// show.
+pub const COLUMNS: [Col; 7] = [
+    Col::fill("Name"),
+    Col::new("Size", 70.0).numeric(),
+    Col::new("Modified", 124.0),
+    Col::new("Mode", 92.0),
+    Col::new("Owner", 76.0),
+    Col::new("Group", 76.0),
+    Col::new("SELinux label", 140.0).hover("The item's SELinux context."),
+];
+
+/// The columns on show.
+fn columns(all: bool) -> &'static [Col] {
+    if all { &COLUMNS } else { &COLUMNS[..3] }
+}
 /// Most characters of a new name typed into a rename or new-folder field.
 const NAME_FIELD_LIMIT: usize = 255;
 /// Shown under a rename or new-folder field that holds a name the device
@@ -114,8 +158,18 @@ pub struct FilesView {
     rename: Option<NameEdit>,
     /// The name being typed for a new folder in the folder on show.
     new_folder: Option<NameEdit>,
-    /// Show the mode, owner and SELinux label columns.
+    /// Show the mode, owner, group and SELinux label columns.
     pub show_columns: bool,
+    /// The column the folder is sorted by (folders always come first).
+    pub sort: FileSort,
+    pub descending: bool,
+    /// The entries of `listing` in the order shown (indices into it); the
+    /// selection (`nav.selected`) is a position in this order.
+    order: Vec<usize>,
+    /// Lets one viewer build run at a time.
+    builds: BuildSlot,
+    /// Another folder arrived: the table starts at its top.
+    scroll_top: bool,
     /// A folder to read again once a change in it worked.
     refresh: Option<String>,
     /// Folders visited before and after the one on show.
@@ -137,6 +191,12 @@ pub struct FilesView {
     started: bool,
     /// The folder on show is to be asked for again at the next pass.
     reload_pending: bool,
+    /// The table of the last pass (tests look at it).
+    #[cfg(test)]
+    pub last_table: Option<table::TableOut>,
+    /// Where the action bar's buttons were drawn (tests click them).
+    #[cfg(test)]
+    pub bar: Vec<(&'static str, egui::Rect)>,
 }
 
 impl FilesView {
@@ -217,9 +277,57 @@ impl FilesView {
         }
         self.how = Move::New;
         self.nav.selected = None;
+        self.scroll_top |= self.shown != path;
         self.shown = path.to_string();
         self.listing = Some(listing);
         self.loading = false;
+        self.resort();
+    }
+
+    /// Puts the entries in the order of the sort; the selected entry stays
+    /// selected.
+    fn resort(&mut self) {
+        let selected = self.selected_index();
+        let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by(|&a, &b| {
+            compare_entries(&entries[a], &entries[b], self.sort, self.descending)
+        });
+        self.nav.selected = selected.and_then(|i| order.iter().position(|&o| o == i));
+        self.order = order;
+    }
+
+    /// The index in `listing` of the selected entry.
+    fn selected_index(&self) -> Option<usize> {
+        self.nav.selected.and_then(|r| self.order.get(r).copied())
+    }
+
+    /// The selected entry.
+    pub fn selected_entry(&self) -> Option<&FileEntry> {
+        let i = self.selected_index()?;
+        self.listing.as_ref()?.entries.get(i)
+    }
+
+    /// The names of the entries in the order shown.
+    #[cfg(test)]
+    pub fn shown_names(&self) -> Vec<&str> {
+        let entries = self.listing.as_ref().map_or(&[][..], |l| &l.entries[..]);
+        self.order
+            .iter()
+            .map(|&i| entries[i].name.as_str())
+            .collect()
+    }
+
+    /// A click on a column's title: sorts by it, or turns the order round
+    /// when it already does.
+    pub fn click_column(&mut self, sort: FileSort) {
+        if self.sort == sort {
+            self.descending = !self.descending;
+        } else {
+            self.sort = sort;
+            self.descending = false;
+        }
+        self.resort();
     }
 
     /// Asking for `path` failed (`ToolUpdate::FilesFailed`): stop waiting and
@@ -293,7 +401,7 @@ impl FilesView {
 
     /// Opens the file `name` of the folder on show in the viewer.
     pub fn view(&mut self, id: &str, name: &str, out: &mut Vec<Command>) {
-        self.viewer = Some(Viewer::open(id, join(&self.shown, name), out));
+        self.viewer = Some(Viewer::open(id, join(&self.shown, name), &self.builds, out));
     }
 
     /// The first bytes of `path` arrived for the viewer.
@@ -306,7 +414,7 @@ impl FilesView {
     /// Opens the file at the full device path `path` (a find result) in the
     /// viewer.
     pub fn open_found(&mut self, id: &str, path: &str, out: &mut Vec<Command>) {
-        self.viewer = Some(Viewer::open(id, path.to_owned(), out));
+        self.viewer = Some(Viewer::open(id, path.to_owned(), &self.builds, out));
     }
 
     /// Reading `path` failed: the viewer waiting for it stops waiting.
@@ -316,9 +424,16 @@ impl FilesView {
         }
     }
 
-    /// The device stopped: the folders are gone; the tab starts over.
+    /// The device stopped: the folders are gone; the tab starts over (the
+    /// sort and the columns stay).
     pub fn device_stopped(&mut self) {
-        *self = FilesView::default();
+        *self = FilesView {
+            sort: self.sort,
+            descending: self.descending,
+            show_columns: self.show_columns,
+            builds: self.builds.clone(),
+            ..FilesView::default()
+        };
     }
 
     /// The folder files pushed to the device go to: the one on show, once
@@ -412,7 +527,7 @@ impl FilesView {
                 button.on_disabled_hover_text("Open a folder first.");
             }
             ui.toggle_value(&mut self.show_columns, "Columns")
-                .on_hover_text("Show mode, owner and SELinux label");
+                .on_hover_text("Show mode, owner, group and SELinux label");
         });
         ui.horizontal_wrapped(|ui| {
             for (label, path, needs_root) in QUICK_LINKS {
@@ -542,7 +657,6 @@ impl FilesView {
             muted(ui, "This folder is empty.");
             return;
         }
-        let row_height = ui.spacing().interact_size.y;
         if let Some(name) = self.confirm_pull.clone() {
             let mut answer = None;
             ui.horizontal_wrapped(|ui| {
@@ -607,9 +721,6 @@ impl FilesView {
         if self.rename.as_ref().is_some_and(|e| e.error) {
             muted(ui, BAD_NAME);
         }
-        if self.show_columns {
-            muted(ui, "Columns: mode, owner:group, SELinux label");
-        }
         // While the next folder loads, the old one is dimmed and takes no
         // clicks, and the keyboard is not its either.
         let loading = self.loading;
@@ -619,7 +730,10 @@ impl FilesView {
                 muted(ui, format!("Opening {}…", truncate(&self.path, 60)));
             });
         }
-        let total = listing.entries.len();
+        let mut action = ui
+            .add_enabled_ui(!loading, |ui| self.action_bar(ui, busy))
+            .inner;
+        let total = self.order.len();
         let keys = ui.input_mut(|i| {
             if loading {
                 Default::default()
@@ -627,75 +741,194 @@ impl FilesView {
                 self.nav.take_keys(i, total, 8)
             }
         });
-        let mut action = None;
         if keys.activate
-            && let Some(entry) = self.nav.selected.and_then(|i| listing.entries.get(i))
-            && is_usable(entry)
+            && let Some(entry) = self.selected_entry()
         {
-            match entry.kind {
-                FileKind::Dir | FileKind::Symlink => {
-                    action = Some(RowAction::Open(entry.name.clone()));
-                }
-                FileKind::File => action = Some(RowAction::View(entry.name.clone())),
-                FileKind::Other => {}
-            }
+            action = open_action(entry).or(action);
         }
-        let list_rect = ui.available_rect_before_wrap();
-        let mut clicked = None;
-        let (selected, keyboard) = (self.nav.selected, self.nav.focused && !loading);
-        let area = self.nav.scroll(
-            ScrollArea::vertical()
-                .id_salt(("files", &self.shown))
-                .auto_shrink([false, false]),
-            row_height + ui.spacing().item_spacing.y,
-        );
-        let shown = ui
+        let spec = Spec {
+            id: Id::unique(("files-table", id, self.show_columns)),
+            columns: columns(self.show_columns),
+            sort: Some((self.sort.column(), self.descending)),
+            rows: total,
+            keyboard: self.nav.focused && !loading,
+            scroll_top: std::mem::take(&mut self.scroll_top),
+        };
+        let Some(listing) = &self.listing else {
+            return;
+        };
+        let (order, folder, rename) = (&self.order, self.shown.as_str(), &mut self.rename);
+        let mut cell_action = None;
+        let t = ui
             .add_enabled_ui(!loading, |ui| {
-                area.show_rows(ui, row_height, total, |ui, range| {
-                    for (i, entry) in range.clone().zip(&listing.entries[range]) {
-                        let mut row_action = None;
-                        let click = list_row(ui, i, selected == Some(i), keyboard, |ui| {
-                            let env = RowEnv {
-                                busy,
-                                folder: &self.shown,
-                                columns: self.show_columns,
-                            };
-                            row_action = entry_row(ui, entry, &env, &mut self.rename);
-                        });
-                        if click.clicked {
-                            clicked = Some(i);
-                        }
-                        // A double click anywhere on a folder's row opens it.
-                        if click.double && is_usable(entry) {
-                            match entry.kind {
-                                FileKind::Dir | FileKind::Symlink => {
-                                    row_action = Some(RowAction::Open(entry.name.clone()));
-                                }
-                                FileKind::File => {
-                                    row_action = Some(RowAction::View(entry.name.clone()));
-                                }
-                                FileKind::Other => {}
-                            }
-                        }
-                        if row_action.is_some() {
-                            clicked = Some(i);
-                            action = row_action;
-                        }
+                table::show(ui, &spec, &mut self.nav, |ui, row, col| {
+                    let Some(entry) = order.get(row).and_then(|&i| listing.entries.get(i)) else {
+                        return;
+                    };
+                    let what = FileSort::ALL[col];
+                    if let Some(a) = entry_cell(ui, entry, what, folder, busy, rename) {
+                        cell_action = Some(a);
                     }
                 })
             })
             .inner;
-        self.nav.seen(&shown);
-        if let Some(i) = clicked {
-            self.nav.click(i);
+        if let Some(row) = t.double_clicked
+            && let Some(entry) = order.get(row).and_then(|&i| listing.entries.get(i))
+        {
+            // A double click anywhere on a row opens it.
+            action = open_action(entry).or(action);
         }
-        focus_ring(ui, list_rect, self.nav.focused && !loading);
+        if cell_action.is_some() {
+            action = cell_action;
+        }
+        if let Some(i) = t.header_clicked {
+            self.click_column(FileSort::ALL[i]);
+        }
+        if let Some(row) = t.clicked {
+            self.nav.click(row);
+        }
+        focus_ring(ui, t.rect, self.nav.focused && !loading);
+        #[cfg(test)]
+        {
+            self.last_table = Some(t);
+        }
         if let Some(RowAction::CopyPath(name)) = &action {
             ui.ctx().copy_text(join(&self.shown, name));
         } else if let Some(action) = action {
             self.apply(id, action, out);
         }
     }
+
+    /// The buttons for the selected item: Open or View, Pull, Rename,
+    /// Delete, and a menu with Copy path. Delete only asks.
+    fn action_bar(&mut self, ui: &mut Ui, busy: &Busy) -> Option<RowAction> {
+        #[cfg(test)]
+        self.bar.clear();
+        let Some(entry) = self.selected_entry().cloned() else {
+            muted(ui, "Select an item to open, pull, rename or delete it.");
+            return None;
+        };
+        let folder = self.shown.as_str();
+        let plain = is_usable(&entry);
+        let pulling = busy.is(&format!("pull:{}", join(folder, &entry.name)));
+        let changing = busy.is(&file_op_key(folder, &entry.name));
+        let state = item_state(&entry, folder, busy);
+        let pullable = plain && entry.kind != FileKind::Other && !pulling;
+        let mut action = None;
+        #[cfg(test)]
+        let mut bar: Vec<(&'static str, egui::Rect)> = Vec::new();
+        ui.horizontal(|ui| {
+            let (label, open) = match entry.kind {
+                FileKind::File => ("View", RowAction::View(entry.name.clone())),
+                _ => ("Open", RowAction::Open(entry.name.clone())),
+            };
+            let can_open = plain && entry.kind != FileKind::Other;
+            let button = ui.add_enabled(can_open, Button::new(label));
+            #[cfg(test)]
+            bar.push((label, button.rect));
+            let button = if entry.kind == FileKind::Other {
+                button.on_disabled_hover_text("This kind of item can't be opened.")
+            } else {
+                button.on_disabled_hover_text(UNUSABLE_NAME)
+            };
+            if button.clicked() {
+                action = Some(open);
+            }
+            let pull = ui.add_enabled(pullable, Button::new("Pull"));
+            #[cfg(test)]
+            bar.push(("Pull", pull.rect));
+            let pull = if entry.kind == FileKind::Dir {
+                pull.on_hover_text("Copies the whole folder to Downloads/AndroidEmulator")
+            } else {
+                pull.on_hover_text("Copies the file to Downloads/AndroidEmulator")
+            };
+            let pull =
+                pull.on_disabled_hover_text(if pulling { "Copying…" } else { UNUSABLE_NAME });
+            if pull.clicked() {
+                action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
+            }
+            for (label, name) in [("Rename…", "Rename"), ("Delete…", "Delete")] {
+                let button = ui.add_enabled(state.is_ok(), Button::new(label));
+                #[cfg(test)]
+                bar.push((name, button.rect));
+                if let Err(reason) = state {
+                    button.clone().on_disabled_hover_text(reason);
+                }
+                if button.clicked() {
+                    action = Some(if name == "Rename" {
+                        RowAction::Rename(entry.name.clone())
+                    } else {
+                        RowAction::Delete(entry.name.clone(), entry.kind)
+                    });
+                }
+            }
+            ui.menu_button("…", |ui| {
+                if ui
+                    .add_enabled(plain, Button::new("Copy path"))
+                    .on_disabled_hover_text(UNUSABLE_NAME)
+                    .clicked()
+                {
+                    action = Some(RowAction::CopyPath(entry.name.clone()));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("More: copy the path");
+            if pulling || changing {
+                ui.spinner();
+            }
+            ui.add(
+                Label::new(
+                    RichText::new(truncate(&entry.display_name, NAME_LIMIT))
+                        .color(crate::theme::palette_of(ui).muted),
+                )
+                .truncate(),
+            );
+        });
+        #[cfg(test)]
+        {
+            self.bar = bar;
+        }
+        action
+    }
+}
+
+/// What opening an entry does: a folder or link opens, a file shows in the
+/// viewer; nothing for an unusable name or another kind of item.
+fn open_action(entry: &FileEntry) -> Option<RowAction> {
+    if !is_usable(entry) {
+        return None;
+    }
+    match entry.kind {
+        FileKind::Dir | FileKind::Symlink => Some(RowAction::Open(entry.name.clone())),
+        FileKind::File => Some(RowAction::View(entry.name.clone())),
+        FileKind::Other => None,
+    }
+}
+
+/// The order of two entries: folders first, then by `sort` (ties by name).
+fn compare_entries(a: &FileEntry, b: &FileEntry, sort: FileSort, descending: bool) -> Ordering {
+    let not_folder = |e: &FileEntry| e.kind != FileKind::Dir;
+    let by_name = |a: &FileEntry, b: &FileEntry| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    };
+    let main = match sort {
+        FileSort::Name => by_name(a, b),
+        FileSort::Size => a.size.cmp(&b.size),
+        FileSort::Modified => a.modified.cmp(&b.modified),
+        FileSort::Mode => a.mode.cmp(&b.mode),
+        FileSort::Owner => a.owner.cmp(&b.owner),
+        FileSort::Group => a.group.cmp(&b.group),
+        FileSort::Label => a.context.cmp(&b.context),
+    };
+    let main = if descending { main.reverse() } else { main };
+    not_folder(a)
+        .cmp(&not_folder(b))
+        .then(main)
+        .then_with(|| by_name(a, b))
 }
 
 enum RowAction {
@@ -788,13 +1021,6 @@ impl NameEdit {
     }
 }
 
-/// What a row needs to know about the tab around it.
-struct RowEnv<'a> {
-    busy: &'a Busy,
-    folder: &'a str,
-    columns: bool,
-}
-
 /// The busy key of a change to the item `name` of `folder`.
 fn file_op_key(folder: &str, name: &str) -> String {
     format!("file-op:{}", join(folder, name))
@@ -837,18 +1063,6 @@ fn delete_prompt(name: &str, kind: FileKind, via: Option<&str>) -> String {
     text
 }
 
-/// The cells of the optional columns: mode, owner and group, SELinux label.
-fn column_cells(entry: &FileEntry) -> [String; 3] {
-    [
-        truncate(&entry.mode, 12),
-        truncate(&format!("{}:{}", entry.owner, entry.group), 24),
-        entry
-            .context
-            .as_deref()
-            .map_or_else(|| "—".to_owned(), |c| truncate(c, 40)),
-    ]
-}
-
 /// A name from the device is a single path part; anything else is refused
 /// rather than joined into a path.
 /// Whether the device's raw `name` can be joined onto the folder on show to
@@ -865,15 +1079,22 @@ fn size_text(entry: &FileEntry) -> String {
     }
 }
 
+/// The name as drawn (plain, cut), without the link target.
 fn name_text(entry: &FileEntry) -> String {
-    let name = truncate(&entry.display_name, NAME_LIMIT);
+    truncate(&entry.display_name, NAME_LIMIT)
+}
+
+/// " → target" of a link whose target is known.
+fn link_text(entry: &FileEntry) -> Option<String> {
     match (entry.kind, &entry.link_target) {
-        (FileKind::Dir, _) => format!("{name}/"),
-        (FileKind::Symlink, Some(target)) => {
-            format!("{name} → {}", truncate(target, NAME_LIMIT))
-        }
-        _ => name,
+        (FileKind::Symlink, Some(target)) => Some(format!(" → {}", truncate(target, NAME_LIMIT))),
+        _ => None,
     }
+}
+
+/// Whether the name starts with a dot (a hidden file): drawn a little dimmer.
+fn is_hidden(entry: &FileEntry) -> bool {
+    entry.display_name.starts_with('.')
 }
 
 /// Why Open and Pull are disabled for a name that isn't usable.
@@ -886,113 +1107,83 @@ fn is_usable(entry: &FileEntry) -> bool {
     entry.exact && is_plain_name(&entry.name)
 }
 
-fn entry_row(
+/// Paints a small glyph for the kind of item: a folder, a page, a link
+/// arrow, or a dot for anything else.
+fn kind_glyph(ui: &mut Ui, kind: FileKind) {
+    let (rect, response) = ui.allocate_exact_size(vec2(16.0, 12.0), Sense::hover());
+    let p = crate::theme::palette_of(ui);
+    let painter = ui.painter();
+    let r = rect.shrink2(vec2(2.0, 1.0));
+    let stroke = Stroke::new(1.2, p.muted);
+    let what = match kind {
+        FileKind::Dir => {
+            let body = egui::Rect::from_min_max(egui::pos2(r.left(), r.top() + 2.0), r.max);
+            let tab = egui::Rect::from_min_size(r.min, vec2(r.width() * 0.45, 3.0));
+            let fill = p.accent.gamma_multiply(0.85);
+            painter.rect_filled(tab, 1.0, fill);
+            painter.rect_filled(body, 1.5, fill);
+            "Folder"
+        }
+        FileKind::File => {
+            let page = egui::Rect::from_center_size(r.center(), vec2(r.height() * 0.8, r.height()));
+            painter.rect_stroke(page, 1.0, stroke, egui::StrokeKind::Inside);
+            "File"
+        }
+        FileKind::Symlink => {
+            let (a, b) = (r.left_bottom(), r.right_top());
+            let accent = Stroke::new(1.4, p.accent);
+            painter.line_segment([a, b], accent);
+            painter.line_segment([b, egui::pos2(b.x - 4.0, b.y)], accent);
+            painter.line_segment([b, egui::pos2(b.x, b.y + 4.0)], accent);
+            "Link"
+        }
+        FileKind::Other => {
+            painter.circle_filled(r.center(), 2.5, p.muted);
+            "Device, pipe or socket"
+        }
+    };
+    response.on_hover_text(what);
+}
+
+/// Fills one cell of an entry's row: the name (with its glyph, or the
+/// rename field), size, date, mode, owner, group or label. Returns an
+/// action from the rename field.
+fn entry_cell(
     ui: &mut Ui,
     entry: &FileEntry,
-    env: &RowEnv,
+    what: FileSort,
+    folder: &str,
+    busy: &Busy,
     rename: &mut Option<NameEdit>,
 ) -> Option<RowAction> {
-    let plain = is_usable(entry);
-    let mut action = None;
-    let folder = env.folder;
-    let pulling = env.busy.is(&format!("pull:{}", join(folder, &entry.name)));
-    let changing = env.busy.is(&file_op_key(folder, &entry.name));
-    let state = item_state(entry, folder, env.busy);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let h = ui.spacing().interact_size.y;
-        let pullable = plain && entry.kind != FileKind::Other && !pulling;
-        ui.add_enabled_ui(!changing, |ui| {
-            ui.menu_button("…", |ui| {
-                let opens = matches!(entry.kind, FileKind::Dir | FileKind::Symlink) && plain;
-                if opens && ui.button("Open").clicked() {
-                    action = Some(RowAction::Open(entry.name.clone()));
-                    ui.close();
-                }
-                if entry.kind == FileKind::File && plain && ui.button("View").clicked() {
-                    action = Some(RowAction::View(entry.name.clone()));
-                    ui.close();
-                }
-                let rename_button = ui.add_enabled(state.is_ok(), Button::new("Rename…"));
-                if let Err(reason) = state {
-                    rename_button.clone().on_disabled_hover_text(reason);
-                }
-                if rename_button.clicked() {
-                    action = Some(RowAction::Rename(entry.name.clone()));
-                    ui.close();
-                }
-                let delete_button = ui.add_enabled(state.is_ok(), Button::new("Delete…"));
-                if let Err(reason) = state {
-                    delete_button.clone().on_disabled_hover_text(reason);
-                }
-                if delete_button.clicked() {
-                    action = Some(RowAction::Delete(entry.name.clone(), entry.kind));
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(pullable, Button::new("Pull"))
-                    .on_disabled_hover_text(UNUSABLE_NAME)
-                    .clicked()
-                {
-                    action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(plain, Button::new("Copy path"))
-                    .on_disabled_hover_text(UNUSABLE_NAME)
-                    .clicked()
-                {
-                    action = Some(RowAction::CopyPath(entry.name.clone()));
-                    ui.close();
-                }
-            })
-            .response
-            .on_hover_text("Open, rename, delete, pull or copy the path");
-        });
-        let pull = ui.add_enabled(pullable, Button::new("Pull").small());
-        let pull = if entry.kind == FileKind::Dir {
-            pull.on_hover_text("Copies the whole folder to Downloads/AndroidEmulator")
-        } else {
-            pull.on_hover_text("Copies the file to Downloads/AndroidEmulator")
-        };
-        let pull = pull.on_disabled_hover_text(if pulling { "Copying…" } else { UNUSABLE_NAME });
-        if pull.clicked() {
-            action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
+    let p = crate::theme::palette_of(ui);
+    let plain_cell = |ui: &mut Ui, text: String, color: egui::Color32| {
+        ui.add(Label::new(RichText::new(text.clone()).color(color)).truncate())
+            .on_hover_text(text);
+    };
+    match what {
+        FileSort::Size => {
+            ui.label(mono(size_text(entry)));
         }
-        if pulling || changing {
-            ui.spinner();
+        FileSort::Modified => {
+            ui.add(Label::new(mono(truncate(&entry.modified, 24))).truncate());
         }
-        ui.allocate_ui_with_layout(
-            vec2(MODIFIED_WIDTH, h),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                ui.add(Label::new(truncate(&entry.modified, 24)).truncate());
-            },
-        );
-        ui.allocate_ui_with_layout(
-            vec2(SIZE_WIDTH, h),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                ui.add(Label::new(size_text(entry)));
-            },
-        );
-        if env.columns {
-            let [mode, owner, context] = column_cells(entry);
-            for (text, width, what) in [
-                (context, CONTEXT_WIDTH, "SELinux label"),
-                (owner, OWNER_WIDTH, "Owner:group"),
-                (mode, MODE_WIDTH, "Mode"),
-            ] {
-                ui.allocate_ui_with_layout(
-                    vec2(width, h),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        ui.add(Label::new(&text).truncate())
-                            .on_hover_text(format!("{what}: {text}"));
-                    },
-                );
-            }
+        FileSort::Mode => {
+            ui.add(Label::new(mono(truncate(&entry.mode, 12))).truncate());
         }
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        FileSort::Owner => plain_cell(ui, truncate(&entry.owner, 32), p.text),
+        FileSort::Group => plain_cell(ui, truncate(&entry.group, 32), p.text),
+        FileSort::Label => plain_cell(
+            ui,
+            entry
+                .context
+                .as_deref()
+                .map_or_else(|| "—".to_owned(), |c| truncate(c, 80)),
+            p.muted,
+        ),
+        FileSort::Name => {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            kind_glyph(ui, entry.kind);
             if let Some(edit) = rename.as_mut().filter(|e| e.name == entry.name) {
                 let field = ui.add(
                     TextEdit::singleline(&mut edit.text)
@@ -1012,31 +1203,36 @@ fn entry_row(
                 }
                 match answer {
                     Some(NameAnswer::Commit(new_name)) => {
-                        action = Some(RowAction::RenameTo(new_name));
+                        return Some(RowAction::RenameTo(new_name));
                     }
                     Some(NameAnswer::Cancel) => *rename = None,
                     None => {}
                 }
-                return;
+                return None;
+            }
+            if busy.is(&format!("pull:{}", join(folder, &entry.name)))
+                || busy.is(&file_op_key(folder, &entry.name))
+            {
+                ui.spinner();
             }
             let name = name_text(entry);
-            let opens = matches!(entry.kind, FileKind::Dir | FileKind::Symlink) && plain;
-            // The name of a folder opens it with one click.
-            let label = if opens {
-                Label::new(name.clone()).truncate().sense(Sense::click())
+            let color = if is_hidden(entry) {
+                p.text.lerp_to_gamma(p.muted, 0.6)
             } else {
-                Label::new(name.clone()).truncate()
+                p.text
             };
-            let response = ui.add(label).on_hover_text(name);
-            if opens {
-                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if response.clicked() {
-                    action = Some(RowAction::Open(entry.name.clone()));
-                }
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&name, 0.0, egui::TextFormat::simple(font.clone(), color));
+            let link = link_text(entry);
+            if let Some(link) = &link {
+                job.append(link, 0.0, egui::TextFormat::simple(font, p.muted));
             }
-        });
-    });
-    action
+            let hover = format!("{name}{}", link.unwrap_or_default());
+            ui.add(Label::new(job).truncate()).on_hover_text(hover);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1232,17 +1428,244 @@ mod tests {
     }
 
     #[test]
-    fn rows_show_slashes_arrows_and_sizes() {
+    fn rows_show_names_link_targets_and_sizes() {
         let mut e = listing(&["notes.txt"]).entries.remove(0);
         e.size = Some(2048);
         assert_eq!(size_text(&e), "2.0 KB");
         assert_eq!(name_text(&e), "notes.txt");
+        assert_eq!(link_text(&e), None);
         e.kind = FileKind::Dir;
-        assert_eq!(name_text(&e), "notes.txt/");
+        assert_eq!(name_text(&e), "notes.txt", "the glyph says it is a folder");
         assert_eq!(size_text(&e), "—");
         e.kind = FileKind::Symlink;
         e.link_target = Some("/sdcard".into());
-        assert_eq!(name_text(&e), "notes.txt → /sdcard");
+        assert_eq!(link_text(&e).as_deref(), Some(" → /sdcard"));
+        assert!(!is_hidden(&e));
+        e.display_name = ".nomedia".into();
+        assert!(is_hidden(&e));
+    }
+
+    fn entry(name: &str, kind: FileKind, size: Option<u64>, modified: &str) -> FileEntry {
+        FileEntry {
+            name: name.into(),
+            display_name: name.into(),
+            kind,
+            size,
+            mode: "-rw-r--r--".into(),
+            owner: "root".into(),
+            group: "root".into(),
+            context: None,
+            modified: modified.into(),
+            link_target: None,
+            exact: true,
+        }
+    }
+
+    fn mixed_view() -> FilesView {
+        let mut v = FilesView::default();
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.set_listing(
+            "/sdcard",
+            DirListing {
+                entries: vec![
+                    entry("b.txt", FileKind::File, Some(300), "2026-12-15 10:02"),
+                    entry("Zeta", FileKind::Dir, None, "2026-12-14 09:00"),
+                    entry("a.log", FileKind::File, Some(5000), "2026-12-13 08:00"),
+                    entry("alpha", FileKind::Dir, None, "2026-12-15 11:00"),
+                    entry("link", FileKind::Symlink, None, "2026-12-12 07:00"),
+                ],
+                truncated: false,
+                hidden: 0,
+            },
+        );
+        v
+    }
+
+    #[test]
+    fn folders_come_first_whatever_the_sort() {
+        let mut v = mixed_view();
+        assert_eq!(v.shown_names(), ["alpha", "Zeta", "a.log", "b.txt", "link"]);
+        v.click_column(FileSort::Size);
+        assert_eq!(v.shown_names(), ["alpha", "Zeta", "link", "b.txt", "a.log"]);
+        v.click_column(FileSort::Size);
+        assert_eq!(v.shown_names(), ["alpha", "Zeta", "a.log", "b.txt", "link"]);
+        v.click_column(FileSort::Modified);
+        assert_eq!(v.shown_names(), ["Zeta", "alpha", "link", "a.log", "b.txt"]);
+        // The selection stays on its entry when the order changes.
+        v.nav.click(3);
+        assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("a.log"));
+        v.click_column(FileSort::Name);
+        assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("a.log"));
+        assert_eq!(v.nav.selected, Some(2));
+    }
+
+    /// Draws the tab in a 700×600 window with `events`; returns the commands.
+    fn pass(ctx: &egui::Context, v: &mut FilesView, events: Vec<egui::Event>) -> Vec<Command> {
+        let mut out = vec![];
+        let mut pick = None;
+        let mut output = ctx.run_ui(
+            crate::panels::table::testing::input((700.0, 600.0), events),
+            |ui| {
+                v.ui(
+                    ui,
+                    "d",
+                    DeviceKind::Research,
+                    &Busy::default(),
+                    &mut pick,
+                    &mut out,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        out
+    }
+
+    fn click(ctx: &egui::Context, v: &mut FilesView, pos: egui::Pos2) -> Vec<Command> {
+        let [press, release] = crate::panels::table::testing::click_at(pos);
+        let mut out = pass(ctx, v, press);
+        out.extend(pass(ctx, v, release));
+        out
+    }
+
+    fn settled(v: &mut FilesView) -> egui::Context {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            pass(&ctx, v, vec![]);
+        }
+        ctx
+    }
+
+    #[test]
+    fn the_files_table_has_a_header_and_its_columns_line_up() {
+        let mut v = mixed_view();
+        v.show_columns = true;
+        let _ctx = settled(&mut v);
+        let t = v.last_table.as_ref().expect("a table");
+        assert_eq!(t.header.len(), COLUMNS.len(), "one title per column");
+        for col in 0..COLUMNS.len() {
+            let xs: Vec<(f32, f32)> = t
+                .cells
+                .iter()
+                .filter(|(_, c, _)| *c == col)
+                .map(|(_, _, r)| (r.left(), r.right()))
+                .collect();
+            assert_eq!(xs.len(), 5, "column {col}: a cell per row");
+            assert!(xs.iter().all(|x| *x == xs[0]), "column {col}: {xs:?}");
+            assert_eq!(xs[0].0, t.header[col].left(), "title over its cells");
+        }
+        // Without "Columns": name, size and date only.
+        v.show_columns = false;
+        let _ctx = settled(&mut v);
+        assert_eq!(v.last_table.as_ref().expect("table").header.len(), 3);
+    }
+
+    #[test]
+    fn clicking_a_files_title_sorts_by_it() {
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        let size = v.last_table.as_ref().expect("table").header[FileSort::Size.column()];
+        click(&ctx, &mut v, size.center());
+        assert_eq!((v.sort, v.descending), (FileSort::Size, false));
+        assert_eq!(v.shown_names()[..2], ["alpha", "Zeta"], "folders first");
+    }
+
+    #[test]
+    fn the_files_action_bar_acts_on_the_selected_row() {
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        assert!(v.bar.is_empty(), "nothing selected: no buttons");
+        // Row 3 is b.txt (folders first, then by name).
+        let row = v
+            .last_table
+            .as_ref()
+            .expect("table")
+            .cells
+            .iter()
+            .find(|(r, c, _)| *r == 3 && *c == FileSort::Modified.column())
+            .map(|(_, _, rect)| *rect)
+            .expect("row 3");
+        click(&ctx, &mut v, row.center());
+        assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("b.txt"));
+        pass(&ctx, &mut v, vec![]);
+        let button = |v: &FilesView, name: &str| {
+            v.bar
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("{name} in {:?}", v.bar))
+        };
+        let pull = button(&v, "Pull").center();
+        let out = click(&ctx, &mut v, pull);
+        assert!(
+            matches!(tools_of(&out)[..], [ToolCommand::Pull(p)] if p == "/sdcard/b.txt"),
+            "{out:?}"
+        );
+        pass(&ctx, &mut v, vec![]);
+        let delete = button(&v, "Delete").center();
+        let out = click(&ctx, &mut v, delete);
+        assert!(
+            matches!(tools_of(&out)[..], [ToolCommand::ResolveItem(p)] if p == "/sdcard/b.txt"),
+            "only asks: {out:?}"
+        );
+        assert_eq!(v.confirm_delete, Some(("b.txt".into(), FileKind::File)));
+    }
+
+    #[test]
+    fn a_new_folder_starts_at_the_top_of_the_table() {
+        let names: Vec<String> = (0..200).map(|n| format!("f{n:03}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut v = shown_view(&names);
+        let ctx = settled(&mut v);
+        v.nav.selected = Some(150);
+        v.nav.reveal = true;
+        pass(&ctx, &mut v, vec![]);
+        pass(&ctx, &mut v, vec![]);
+        assert!(v.nav.offset > 100.0, "scrolled down: {}", v.nav.offset);
+        v.go("d", "/sdcard/x".into(), &mut vec![]);
+        v.set_listing("/sdcard/x", listing(&names));
+        pass(&ctx, &mut v, vec![]);
+        pass(&ctx, &mut v, vec![]);
+        assert_eq!(v.nav.offset, 0.0, "another folder opens at its top");
+    }
+
+    #[test]
+    fn enter_and_double_click_open_the_row_on_show() {
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        v.nav.click(1);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let out = pass(&ctx, &mut v, vec![enter]);
+        assert!(
+            matches!(tools_of(&out)[..], [ToolCommand::ListFiles(p)] if p == "/sdcard/Zeta"),
+            "the second row in the sorted order: {out:?}"
+        );
+        let mut v = mixed_view();
+        let ctx = settled(&mut v);
+        let row = v
+            .last_table
+            .as_ref()
+            .expect("table")
+            .cells
+            .iter()
+            .find(|(r, c, _)| *r == 2 && *c == FileSort::Size.column())
+            .map(|(_, _, rect)| *rect)
+            .expect("row 2");
+        let [press, release] = crate::panels::table::testing::click_at(row.center());
+        let mut out = pass(&ctx, &mut v, press.clone());
+        out.extend(pass(&ctx, &mut v, release.clone()));
+        out.extend(pass(&ctx, &mut v, press));
+        out.extend(pass(&ctx, &mut v, release));
+        assert!(
+            matches!(tools_of(&out)[..], [ToolCommand::ReadFile { path }] if path == "/sdcard/a.log"),
+            "{out:?}"
+        );
+        assert!(v.viewer.is_some());
     }
 
     fn tools_of(out: &[Command]) -> Vec<&ToolCommand> {
@@ -1262,25 +1685,24 @@ mod tests {
     }
 
     #[test]
-    fn columns_show_owner_mode_and_context() {
-        let mut e = listing(&["notes.db"]).entries.remove(0);
-        e.mode = "-rw-rw----".into();
-        e.owner = "u0_a190".into();
-        e.group = "u0_a191".into();
-        e.context = Some("u:object_r:app_data_file:s0".into());
+    fn the_extra_columns_are_off_by_default() {
+        // The narrow panel stays clean: name, size and date.
+        assert!(!FilesView::default().show_columns);
+        assert_eq!(columns(false).len(), 3);
+        let titles: Vec<&str> = columns(true).iter().map(|c| c.title).collect();
         assert_eq!(
-            column_cells(&e),
+            titles,
             [
-                "-rw-rw----".to_owned(),
-                "u0_a190:u0_a191".to_owned(),
-                "u:object_r:app_data_file:s0".to_owned()
+                "Name",
+                "Size",
+                "Modified",
+                "Mode",
+                "Owner",
+                "Group",
+                "SELinux label"
             ]
         );
-        // A listing without labels shows a dash, and the columns are off by
-        // default so the narrow panel stays clean.
-        e.context = None;
-        assert_eq!(column_cells(&e)[2], "—");
-        assert!(!FilesView::default().show_columns);
+        assert!(COLUMNS[FileSort::Size.column()].numeric);
     }
 
     #[test]

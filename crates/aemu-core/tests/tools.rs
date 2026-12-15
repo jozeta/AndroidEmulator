@@ -2755,6 +2755,27 @@ fn read_file_refuses_a_path_that_could_be_an_option() {
     h.quit(true);
 }
 
+#[test]
+fn read_file_on_a_device_that_is_not_running_ends_the_viewer() {
+    // Refused before adb runs: still an answer for the viewer, by path.
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        "no-such-device",
+        ToolCommand::ReadFile {
+            path: "/sdcard/a.txt".into(),
+        },
+    );
+    assert!(matches!(
+        h.wait_tool("no-such-device", any_update),
+        ToolUpdate::FileReadFailed { path, .. } if path == "/sdcard/a.txt"
+    ));
+    let _ = id;
+    h.quit(true);
+}
+
 // ---- Files: recently modified, and the secret search ----
 
 fn grep_rule(out: &str) -> AdbRule {

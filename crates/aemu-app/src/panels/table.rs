@@ -67,6 +67,8 @@ pub struct Spec<'a> {
     pub rows: usize,
     /// The list has the keyboard: the selection shows more strongly.
     pub keyboard: bool,
+    /// Scroll back to the first row (new contents).
+    pub scroll_top: bool,
 }
 
 /// What happened in a table this pass.
@@ -166,7 +168,9 @@ pub fn show(
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .cell_layout(Layout::left_to_right(Align::Center));
-        if let Some(y) = reveal {
+        if spec.scroll_top {
+            builder = builder.vertical_scroll_offset(0.0);
+        } else if let Some(y) = reveal {
             builder = builder.vertical_scroll_offset(y);
         }
         for c in spec.columns {

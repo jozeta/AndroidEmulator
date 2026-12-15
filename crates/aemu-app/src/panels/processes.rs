@@ -748,6 +748,7 @@ impl ProcessesView {
             sort: Some((sort, self.descending)),
             rows: total,
             keyboard: self.nav.focused,
+            scroll_top: false,
         };
         let (list, shown) = (&self.list, &self.shown);
         let mut toggled = None;

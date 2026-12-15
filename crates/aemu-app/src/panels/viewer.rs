@@ -10,6 +10,8 @@ use aemu_core::{
     pretty_xml, sanitize_line,
 };
 use egui::{Button, Key, Label, RichText, ScrollArea, TextWrapMode, Ui};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Most lines kept of a text view; the rest is left out.
 pub const MAX_LINES: usize = 100_000;
@@ -61,8 +63,75 @@ struct Content {
     lines_cut: bool,
 }
 
+/// Lets one viewer build run at a time in a device's Files tab: a file
+/// opened while another is still being made into views waits until that
+/// build has ended (a replaced viewer's build stops at its next step).
+#[derive(Debug, Default, Clone)]
+pub struct BuildSlot(Arc<SlotState>);
+
+#[derive(Debug, Default)]
+pub struct SlotState {
+    /// A build holds the slot.
+    taken: AtomicBool,
+    /// Build threads running now, and the most that ever ran at once.
+    threads: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl BuildSlot {
+    /// How many build threads run now.
+    #[cfg(test)]
+    pub fn running(&self) -> usize {
+        self.0.threads.load(Ordering::SeqCst)
+    }
+
+    /// The most build threads that ran at once.
+    #[cfg(test)]
+    pub fn peak(&self) -> usize {
+        self.0.peak.load(Ordering::SeqCst)
+    }
+
+    /// Takes the slot if it is free; it is free again when the guard goes.
+    fn take(&self) -> Option<SlotGuard> {
+        self.0
+            .taken
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| SlotGuard(self.0.clone()))
+    }
+}
+
+/// Holds the build slot while a build runs (on the build's thread).
+struct SlotGuard(Arc<SlotState>);
+
+impl SlotGuard {
+    /// Counts the build thread as running until the guard goes.
+    fn running(self) -> RunningGuard {
+        let now = self.0.threads.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.peak.fetch_max(now, Ordering::SeqCst);
+        RunningGuard(self)
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.taken.store(false, Ordering::SeqCst);
+    }
+}
+
+struct RunningGuard(SlotGuard);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        (self.0).0.threads.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Content {
-    fn build(path: &str, bytes: Vec<u8>, truncated: bool) -> Content {
+    /// The views of the file, or `None` once `cancel` is set (checked
+    /// between the passes over the bytes).
+    fn build(path: &str, bytes: Vec<u8>, truncated: bool, cancel: &AtomicBool) -> Option<Content> {
+        let stop = || cancel.load(Ordering::SeqCst);
         let kind = detect(path, &bytes);
         let binary = matches!(kind, ViewKind::Hex | ViewKind::Sqlite | ViewKind::BinaryXml);
         let text = (!binary).then(|| String::from_utf8_lossy(&bytes).into_owned());
@@ -73,7 +142,13 @@ impl Content {
                 MAX_LINES + 1,
             )
         };
+        if stop() {
+            return None;
+        }
         let mut raw = text.as_deref().map(lines_of).unwrap_or_default();
+        if stop() {
+            return None;
+        }
         let pretty_lines = text
             .as_deref()
             .and_then(|t| match kind {
@@ -82,6 +157,9 @@ impl Content {
                 _ => None,
             })
             .map(|p| lines_of(&p));
+        if stop() {
+            return None;
+        }
         let (prefs, prefs_cut) = match (&text, kind) {
             (Some(t), ViewKind::Prefs) if truncated => match parse_shared_prefs_partial(t) {
                 Ok((rows, cut)) => (Some(rows), cut),
@@ -108,7 +186,10 @@ impl Content {
             modes.push(Mode::Raw);
         }
         modes.push(Mode::Hex);
-        Content {
+        if stop() {
+            return None;
+        }
+        Some(Content {
             mode: modes[0],
             modes,
             bytes,
@@ -119,7 +200,7 @@ impl Content {
             prefs,
             prefs_cut,
             lines_cut,
-        }
+        })
     }
 
     /// The text Copy all puts on the clipboard for the mode on show.
@@ -162,6 +243,11 @@ fn hex_line(row: &HexRow) -> String {
 enum State {
     /// Waiting for the device.
     Loading,
+    /// The bytes arrived; another file's build still runs.
+    Queued {
+        bytes: Vec<u8>,
+        truncated: bool,
+    },
     /// The bytes are being made into views on another thread.
     Building(std::sync::mpsc::Receiver<Content>),
     Failed,
@@ -176,11 +262,21 @@ pub struct Viewer {
     /// Set by "Open as database": the path of the SQLite file the database
     /// browser should open (the panel takes it).
     pub database_request: Option<String>,
+    /// The tab's build slot.
+    slot: BuildSlot,
+    /// Set when the viewer goes: its build stops.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Viewer {
     /// Starts viewing `path`: asks the device for its first bytes.
-    pub fn open(id: &str, path: String, out: &mut Vec<Command>) -> Viewer {
+    pub fn open(id: &str, path: String, slot: &BuildSlot, out: &mut Vec<Command>) -> Viewer {
         out.push(Command::Tool {
             id: id.to_string(),
             cmd: ToolCommand::ReadFile { path: path.clone() },
@@ -189,6 +285,8 @@ impl Viewer {
             path,
             state: State::Loading,
             database_request: None,
+            slot: slot.clone(),
+            cancel: Arc::default(),
         }
     }
 
@@ -196,15 +294,34 @@ impl Viewer {
     /// ignored).
     pub fn content(&mut self, path: &str, bytes: Vec<u8>, truncated: bool) {
         if path == self.path && matches!(self.state, State::Loading) {
-            // Up to 4 MiB of text is cleaned and indented: not on the thread
-            // that draws.
-            let (tx, rx) = std::sync::mpsc::channel();
-            let path = path.to_owned();
-            std::thread::spawn(move || {
-                let _ = tx.send(Content::build(&path, bytes, truncated));
-            });
-            self.state = State::Building(rx);
+            self.state = State::Queued { bytes, truncated };
+            self.start();
         }
+    }
+
+    /// Starts making the views once the tab's build slot is free. Up to
+    /// 4 MiB of text is cleaned and indented: not on the thread that draws.
+    fn start(&mut self) {
+        if !matches!(self.state, State::Queued { .. }) {
+            return;
+        }
+        let Some(guard) = self.slot.take() else {
+            return;
+        };
+        let State::Queued { bytes, truncated } = std::mem::replace(&mut self.state, State::Loading)
+        else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = self.path.clone();
+        let cancel = self.cancel.clone();
+        std::thread::spawn(move || {
+            let _running = guard.running();
+            if let Some(content) = Content::build(&path, bytes, truncated, &cancel) {
+                let _ = tx.send(content);
+            }
+        });
+        self.state = State::Building(rx);
     }
 
     /// Reading `path` failed (the notice says why); a failure of another
@@ -218,6 +335,10 @@ impl Viewer {
     /// Takes the views once they are built. Returns whether it is still
     /// waiting for them.
     fn poll(&mut self) -> bool {
+        self.start();
+        if matches!(self.state, State::Queued { .. }) {
+            return true;
+        }
         let State::Building(rx) = &self.state else {
             return false;
         };
@@ -260,7 +381,7 @@ impl Viewer {
             );
         });
         match &mut self.state {
-            State::Loading | State::Building(_) => {
+            State::Loading | State::Queued { .. } | State::Building(_) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     muted(ui, "Reading the file…");
@@ -415,7 +536,49 @@ mod tests {
 
     fn opened(path: &str) -> (Viewer, Vec<Command>) {
         let mut out = Vec::new();
-        (Viewer::open("d", path.into(), &mut out), out)
+        (
+            Viewer::open("d", path.into(), &BuildSlot::default(), &mut out),
+            out,
+        )
+    }
+
+    #[test]
+    fn opening_five_files_quickly_runs_one_build_at_a_time() {
+        let slot = BuildSlot::default();
+        // Big enough that a build takes a while: a 4 MiB JSON file.
+        let json = format!("[{}0]", "1,".repeat(2 * 1024 * 1024 - 2)).into_bytes();
+        let mut viewer = None;
+        for n in 0..5 {
+            let path = format!("/x/{n}.json");
+            let mut v = Viewer::open("d", path.clone(), &slot, &mut Vec::new());
+            v.content(&path, json.clone(), false);
+            // The one before is replaced: its build is told to stop.
+            viewer = Some(v);
+            assert!(slot.running() <= 1, "{} builds run", slot.running());
+        }
+        let mut v = viewer.expect("opened");
+        let start = std::time::Instant::now();
+        while v.poll() {
+            assert!(slot.running() <= 1);
+            assert!(start.elapsed().as_secs() < 30, "the last file never came");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(v.kind(), Some(ViewKind::Json), "the last file opens");
+        drop(v);
+        let start = std::time::Instant::now();
+        while slot.running() > 0 {
+            assert!(start.elapsed().as_secs() < 10, "the slot stays taken");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(slot.peak(), 1, "never two builds at once");
+    }
+
+    #[test]
+    fn a_cancelled_build_makes_nothing() {
+        let stop = AtomicBool::new(true);
+        assert!(Content::build("/x/a.txt", b"hi".to_vec(), false, &stop).is_none());
+        let go = AtomicBool::new(false);
+        assert!(Content::build("/x/a.txt", b"hi".to_vec(), false, &go).is_some());
     }
 
     #[test]
@@ -588,7 +751,10 @@ mod tests {
     fn the_views_are_built_off_the_calling_thread() {
         let (mut v, _) = opened("/x/a.txt");
         v.content("/x/a.txt", b"hi".to_vec(), false);
-        assert!(matches!(v.state, State::Building(_)), "not built inline");
+        assert!(
+            matches!(v.state, State::Building(_) | State::Queued { .. }),
+            "not built inline"
+        );
         v.settle();
         assert!(matches!(v.state, State::Ready(_)));
     }
