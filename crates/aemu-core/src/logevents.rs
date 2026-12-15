@@ -15,6 +15,8 @@ const FOREIGN_MAX: u8 = 3;
 const TRACKED_PIDS: usize = 4096;
 /// Longest package or process name accepted from the (untrusted) log.
 const NAME_MAX: usize = 300;
+/// Groups open at once; opening one more closes the oldest.
+const OPEN_MAX: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LineKind {
@@ -83,7 +85,8 @@ struct OpenGroup {
 
 #[derive(Default)]
 pub struct Annotator {
-    open: Option<OpenGroup>,
+    /// Open groups, oldest first; at most `OPEN_MAX`, one per pid.
+    open: Vec<OpenGroup>,
     next_id: u32,
     system_pid: Option<u32>,
 }
@@ -111,7 +114,7 @@ impl Annotator {
         if line.tag == "ActivityManager" {
             if let Some(kind) = process_event(&line.message) {
                 if from_system {
-                    self.open = None;
+                    self.open.clear();
                 }
                 return Annotation {
                     kind,
@@ -130,37 +133,55 @@ impl Annotator {
                 return self.open_group(line, LineKind::Anr, GroupType::Anr);
             }
         }
-        // A crash line from another pid does not take over a group that is still
-        // open (it would let an app cut a real trace short); it counts as a
-        // foreign line until that group closes.
-        let may_open = self.open.as_ref().is_none_or(|g| g.pid == line.pid);
-        if may_open && line.tag == "AndroidRuntime" && line.message.starts_with("FATAL EXCEPTION") {
+        if line.tag == "AndroidRuntime" && line.message.starts_with("FATAL EXCEPTION") {
             return self.open_group(line, LineKind::Crash, GroupType::Java);
         }
-        if may_open && line.tag == "libc" && line.message.starts_with("Fatal signal ") {
+        if line.tag == "libc" && line.message.starts_with("Fatal signal ") {
             return self.open_group(line, LineKind::NativeCrash, GroupType::Native);
         }
-        if let Some(g) = self.open.as_mut() {
+        self.fit_open(line)
+    }
+
+    /// Offers a line to every open group; a line that fits none counts as
+    /// foreign for all of them.
+    fn fit_open(&mut self, line: &LogLine) -> Annotation {
+        let mut hit = None;
+        let mut fits = Vec::with_capacity(self.open.len());
+        for g in self.open.iter_mut() {
             g.count += 1;
-            match g.fit(line) {
-                Fit::Member if g.count <= GROUP_MAX_LINES => {
-                    g.foreign = 0;
-                    return Annotation::plain(Some(g.id));
-                }
-                Fit::Foreign if g.foreign < FOREIGN_MAX && g.count < GROUP_MAX_LINES => {
-                    g.foreign += 1;
-                    return Annotation::plain(None);
-                }
-                _ => self.open = None,
+            let f = g.fit(line);
+            if matches!(f, Fit::Member) && g.count <= GROUP_MAX_LINES && hit.is_none() {
+                g.foreign = 0;
+                hit = Some(g.id);
             }
+            fits.push(f);
         }
-        Annotation::plain(None)
+        let matched = hit.is_some();
+        let mut fits = fits.into_iter();
+        self.open.retain_mut(|g| match fits.next() {
+            Some(Fit::Stop) | None => false,
+            _ if g.count > GROUP_MAX_LINES => false,
+            _ if matched => true,
+            _ if g.foreign < FOREIGN_MAX && g.count < GROUP_MAX_LINES => {
+                g.foreign += 1;
+                true
+            }
+            _ => false,
+        });
+        Annotation::plain(hit)
     }
 
     fn open_group(&mut self, line: &LogLine, kind: LineKind, ty: GroupType) -> Annotation {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        self.open = Some(OpenGroup {
+        // One group per pid (a new crash of the same pid replaces its old group);
+        // a fifth group closes the oldest. Other groups' counters are untouched,
+        // so forged crash lines cannot age a real group out.
+        self.open.retain(|g| g.pid != line.pid);
+        if self.open.len() >= OPEN_MAX {
+            self.open.remove(0);
+        }
+        self.open.push(OpenGroup {
             pid: line.pid,
             tag: line.tag.clone(),
             ty,
@@ -413,6 +434,12 @@ mod tests {
             },
             group: None,
             verified: true,
+        }
+    }
+
+    impl Annotator {
+        fn open_len(&self) -> usize {
+            self.open.len()
         }
     }
 
@@ -679,24 +706,58 @@ mod tests {
     }
 
     #[test]
-    fn crash_line_from_another_pid_does_not_replace_an_open_group() {
+    fn real_crash_after_an_open_anr_gets_its_own_group() {
         let mut a = sys();
-        let open = a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
-        let forged = a.annotate(&ll(4300, "AndroidRuntime", "FATAL EXCEPTION: main"));
-        assert_eq!(forged.kind, LineKind::Normal);
-        assert_eq!(forged.group, None);
+        let anr = a.annotate(&ll(SYS, "ActivityManager", "ANR in x (x/.A)"));
+        let crash = a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
+        assert_eq!(crash.kind, LineKind::Crash);
+        assert_ne!(crash.group, anr.group);
+        assert_eq!(
+            a.annotate(&ll(SYS, "ActivityManager", "PID: 4021")).group,
+            anr.group
+        );
         assert_eq!(
             a.annotate(&ll(4021, "AndroidRuntime", "\tat x")).group,
-            open.group
+            crash.group
         );
-        let sig = a.annotate(&ll(4300, "libc", "Fatal signal 11 (SIGSEGV)"));
-        assert_eq!(sig.kind, LineKind::Normal);
-        // Once the group has closed, the other pid opens its own.
-        for _ in 0..4 {
-            a.annotate(&ll(4022, "Other", "noise"));
+        assert_eq!(
+            a.annotate(&ll(SYS, "ActivityManager", "Reason: y")).group,
+            anr.group
+        );
+    }
+
+    #[test]
+    fn forged_crash_lines_cannot_cut_another_pids_group() {
+        let mut a = sys();
+        let victim = a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
+        for p in 5000..5003 {
+            a.annotate(&ll(p, "AndroidRuntime", "FATAL EXCEPTION: main"));
         }
-        let own = a.annotate(&ll(4300, "AndroidRuntime", "FATAL EXCEPTION: main"));
-        assert_eq!(own.kind, LineKind::Crash);
+        assert_eq!(a.open_len(), 4);
+        assert_eq!(
+            a.annotate(&ll(4021, "AndroidRuntime", "\tat x")).group,
+            victim.group
+        );
+        // Ten forging pids: never more than four groups open at once.
+        for p in 6000..6010 {
+            a.annotate(&ll(p, "AndroidRuntime", "FATAL EXCEPTION: main"));
+            assert!(a.open_len() <= 4);
+        }
+        // The victim was the oldest and is gone by now.
+        assert_eq!(a.annotate(&ll(4021, "AndroidRuntime", "late")).group, None);
+    }
+
+    #[test]
+    fn newer_victim_survives_forged_flood_below_the_limit() {
+        let mut a = sys();
+        let victim = a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
+        for p in 5000..5003 {
+            a.annotate(&ll(p, "libc", "Fatal signal 11 (SIGSEGV)"));
+        }
+        assert_eq!(
+            a.annotate(&ll(4021, "AndroidRuntime", "\tat x")).group,
+            victim.group
+        );
     }
 
     #[test]

@@ -55,7 +55,6 @@ pub const LOGCAT_CRASH: &str = "\
 12-15 10:23:47.000  1830  1860 E ActivityManager: ANR in com.example.notes (com.example.notes/.MainActivity)
 12-15 10:23:47.001  1830  1860 E ActivityManager: PID: 4021
 12-15 10:23:47.002  1830  1860 E ActivityManager: Reason: Input dispatching timed out
-12-15 10:23:47.500  1830  1851 I ActivityManager: Killing 4021:com.example.notes/u0a190 (adj 0): anr
 12-15 10:23:48.000  4021  4033 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 4033 (RenderThread), pid 4021 (com.example.notes)
 12-15 10:23:48.050  4150  4150 I crash_dump64: performing dump of process 4021 (target tid = 4033)
 12-15 10:23:48.100  4150  4150 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
