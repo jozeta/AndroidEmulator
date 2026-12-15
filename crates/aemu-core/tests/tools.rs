@@ -601,3 +601,43 @@ fn remote_paths_must_be_absolute_and_single_line() {
     );
     h.quit(true);
 }
+
+#[test]
+fn concurrent_pulls_of_one_name_never_overwrite_each_other() {
+    let mut h = Harness::new();
+    // The slow fake pull writes its own argv, so each file says where it came from.
+    h.with_adb(&[AdbRule::ok("*\" pull \"*", "")
+        .then(r#"for last; do :; done; sleep 0.3; printf '%s' "$*" > "$last""#)]);
+    let id = h.running(DeviceKind::Research);
+    // Both names sanitise to `a_b`.
+    tool(&h, &id, ToolCommand::Pull("/sdcard/a?b".into()));
+    tool(&h, &id, ToolCommand::Pull("/sdcard/a*b".into()));
+    let one = saved(h.wait_tool(&id, any_update), "File");
+    let two = saved(h.wait_tool(&id, any_update), "File");
+    assert_ne!(one, two);
+    let mut texts: Vec<String> = [&one, &two]
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    texts.sort();
+    assert!(texts[0].contains("/sdcard/a*b"), "{texts:?}");
+    assert!(texts[1].contains("/sdcard/a?b"), "{texts:?}");
+    h.quit(true);
+}
+
+#[test]
+fn split_apks_with_the_same_name_are_both_kept() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(
+            "*\"'pm' 'path'\"*",
+            "package:/data/app/x/base.apk\npackage:/data/app/y/base.apk\n",
+        ),
+        AdbRule::ok("*\" pull \"*", "").then(PULL_WRITES_PK),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ExportApk("com.example.notes".into()));
+    let dir = saved(h.wait_tool(&id, any_update), "APK");
+    assert_eq!(names(&dir), ["base-2.apk", "base.apk"]);
+    h.quit(true);
+}

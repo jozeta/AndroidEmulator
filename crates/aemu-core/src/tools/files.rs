@@ -3,7 +3,7 @@
 //! by the owner only (unix), because it can contain an app's private data.
 
 use super::{Target, ToolUpdate, target};
-use crate::media::{exports_dir, free_path, safe_file_name};
+use crate::media::{exports_dir, safe_file_name};
 use crate::state::{SharedCore, uerr};
 use aemu_adb::{AdbError, validate_remote_path};
 use aemu_avd::DeviceKind;
@@ -59,34 +59,63 @@ pub(super) fn new_private_dir(dir: &Path, stem: &str) -> std::io::Result<PathBuf
     }
 }
 
-/// Files 0600 and folders 0700, links left alone. No-op off unix.
-pub(super) fn make_private(path: &Path) {
+/// Files 0600 and folders 0700, links left alone. A failure is an error: the
+/// export must not be left readable by others. No-op off unix.
+pub(super) fn make_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return;
-        };
+        let meta = std::fs::symlink_metadata(path)?;
         if meta.is_dir() {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-            if let Ok(rd) = std::fs::read_dir(path) {
-                for e in rd.flatten() {
-                    make_private(&e.path());
-                }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            for e in std::fs::read_dir(path)? {
+                make_private(&e?.path())?;
             }
         } else if meta.is_file() {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
     }
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
 }
 
-fn remove_any(path: &Path) {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-        let _ = std::fs::remove_dir_all(path);
-    } else {
-        let _ = std::fs::remove_file(path);
+/// Removes a file or folder (a temporary or partial export) when dropped,
+/// unless disarmed; also runs if the owning future is cancelled.
+pub(super) struct RemoveOnDrop {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl RemoveOnDrop {
+    pub(super) fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let is_dir = std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_dir());
+        let removed = if is_dir {
+            std::fs::remove_dir_all(&self.path)
+        } else {
+            std::fs::remove_file(&self.path)
+        };
+        if let Err(e) = removed
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %e, "could not remove a temporary export");
+        }
     }
 }
 
@@ -98,56 +127,93 @@ pub(super) fn pull_error(what: &str, e: &AdbError) -> UserError {
     )
 }
 
-/// Pulls `remote` to `dest` without ever exposing it to other users: the pull
-/// goes into a private temporary folder next to `dest`, is made private, and
-/// is then moved into place.
-pub(super) async fn pull_private(t: &Target, remote: &str, dest: &Path) -> Result<(), UserError> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = new_private_dir(parent, ".pull").map_err(|e| {
-        uerr(
-            "Couldn't save the file",
-            "Check the folder is writable.",
-            e.to_string(),
-        )
-    })?;
-    let part = tmp.join("item");
-    let pulled = t.adb.pull(&t.serial, remote, &part).await;
-    let result = match pulled {
-        Ok(()) => {
-            make_private(&part);
-            std::fs::rename(&part, dest).map_err(|e| {
-                uerr(
-                    "Couldn't save the file",
-                    "Check the folder is writable.",
-                    e.to_string(),
-                )
-            })
-        }
-        Err(e) => Err(pull_error("the file", &e)),
-    };
-    remove_any(&tmp);
-    result
+fn save_error(e: &std::io::Error) -> UserError {
+    uerr(
+        "Couldn't save the file",
+        "Check that your Downloads folder is writable.",
+        e.to_string(),
+    )
 }
 
-/// `<dir>/<name>`, or `<stem>-2.<ext>` etc. if that exists.
-fn unique_in(dir: &Path, name: &str) -> PathBuf {
-    let direct = dir.join(name);
-    if !direct.exists() {
-        return direct;
+/// The `n`th candidate for `name`: `name`, then `<stem>-2.<ext>`,
+/// `<stem>-3.<ext>`, ...
+pub(super) fn candidate(name: &str, n: u32) -> String {
+    if n <= 1 {
+        return name.to_owned();
     }
     match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => free_path(dir, stem, ext),
-        _ => {
-            let mut n = 2;
-            loop {
-                let p = dir.join(format!("{name}-{n}"));
-                if !p.exists() {
-                    return p;
-                }
-                n += 1;
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem}-{n}.{ext}"),
+        _ => format!("{name}-{n}"),
+    }
+}
+
+/// Atomically claims an unused name in `dir` by creating an empty private
+/// placeholder (a folder if `is_dir`). Two callers can never get the same path.
+pub(super) fn reserve(dir: &Path, name: &str, is_dir: bool) -> std::io::Result<PathBuf> {
+    for n in 1.. {
+        let p = dir.join(candidate(name, n));
+        let made = if is_dir {
+            create_private_dir(&p)
+        } else {
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600);
             }
+            o.open(&p).map(drop)
+        };
+        match made {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
     }
+    unreachable!("the counter does not run out")
+}
+
+/// Moves `part` into `dir` under a name nobody else holds: the name is
+/// reserved first and only our own placeholder is replaced.
+fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let is_dir = std::fs::symlink_metadata(part)?.is_dir();
+    let dest = reserve(dir, name, is_dir)?;
+    // Windows can't rename onto an existing entry.
+    #[cfg(windows)]
+    let _ = if is_dir {
+        std::fs::remove_dir(&dest)
+    } else {
+        std::fs::remove_file(&dest)
+    };
+    if let Err(e) = std::fs::rename(part, &dest) {
+        let _ = if is_dir {
+            std::fs::remove_dir(&dest)
+        } else {
+            std::fs::remove_file(&dest)
+        };
+        return Err(e);
+    }
+    Ok(dest)
+}
+
+/// Pulls `remote` into `dir` as `name` (made unique) without ever exposing it
+/// to other users: the pull goes into a private temporary folder, is made
+/// private, and is then moved into place. Returns the saved path.
+pub(super) async fn pull_private(
+    t: &Target,
+    remote: &str,
+    dir: &Path,
+    name: &str,
+) -> Result<PathBuf, UserError> {
+    let tmp = new_private_dir(dir, ".pull").map_err(|e| save_error(&e))?;
+    let _cleanup = RemoveOnDrop::new(&tmp);
+    let part = tmp.join("item");
+    t.adb
+        .pull(&t.serial, remote, &part)
+        .await
+        .map_err(|e| pull_error("the file", &e))?;
+    make_private(&part).map_err(|e| save_error(&e))?;
+    publish(&part, dir, name).map_err(|e| save_error(&e))
 }
 
 pub(crate) async fn list(
@@ -196,11 +262,10 @@ pub(crate) async fn pull(
         .rsplit('/')
         .next()
         .unwrap_or("");
-    let dest = unique_in(&exports, &safe_file_name(last));
-    pull_private(&t, remote, &dest).await?;
+    let path = pull_private(&t, remote, &exports, &safe_file_name(last)).await?;
     Ok(vec![ToolUpdate::Saved {
         what: "File".into(),
-        path: dest,
+        path,
     }])
 }
 

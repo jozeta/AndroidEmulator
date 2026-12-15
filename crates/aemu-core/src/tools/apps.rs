@@ -1,8 +1,10 @@
 //! APK install and app control.
 
-use super::files::{ensure_exports, make_private, new_private_dir, pull_private};
+use super::files::{
+    RemoveOnDrop, candidate, ensure_exports, make_private, new_private_dir, pull_private, reserve,
+};
 use super::{AppAction, ToolUpdate, target};
-use crate::media::{free_path, safe_file_name, timestamp};
+use crate::media::{safe_file_name, timestamp};
 use crate::state::{SharedCore, uerr};
 use aemu_adb::{AdbError, first_line, is_tar, valid_package_name};
 use aemu_avd::DeviceKind;
@@ -176,11 +178,7 @@ pub(crate) async fn export_apk(
                 "",
             ));
         }
-        [one] => {
-            let dest = free_path(&exports, &stem, "apk");
-            pull_private(&t, one, &dest).await?;
-            dest
-        }
+        [one] => pull_private(&t, one, &exports, &format!("{stem}.apk")).await?,
         many => {
             let dir = new_private_dir(&exports, &stem).map_err(|e| {
                 uerr(
@@ -189,19 +187,30 @@ pub(crate) async fn export_apk(
                     e.to_string(),
                 )
             })?;
+            let mut cleanup = RemoveOnDrop::new(&dir);
             for remote in many {
                 let name = safe_file_name(remote.rsplit('/').next().unwrap_or(""));
-                let dest = dir.join(name);
-                if dest.exists() {
-                    // Two splits with the same name: keep both.
-                    continue;
-                }
-                if let Err(e) = t.adb.pull(&t.serial, remote, &dest).await {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return Err(super::files::pull_error("the APK", &e));
-                }
-                make_private(&dest);
+                // Two splits with the same name keep both (`base-2.apk`).
+                let dest = reserve(&dir, &name, false).map_err(|e| {
+                    uerr(
+                        "Couldn't save the file",
+                        "Check that your Downloads folder is writable.",
+                        e.to_string(),
+                    )
+                })?;
+                t.adb
+                    .pull(&t.serial, remote, &dest)
+                    .await
+                    .map_err(|e| super::files::pull_error("the APK", &e))?;
+                make_private(&dest).map_err(|e| {
+                    uerr(
+                        "Couldn't save the file",
+                        "Check that your Downloads folder is writable.",
+                        e.to_string(),
+                    )
+                })?;
             }
+            cleanup.disarm();
             dir
         }
     };
@@ -223,7 +232,7 @@ pub(crate) async fn export_app_data(
     }
     let t = target(core, id).await?;
     let exports = ensure_exports(core)?;
-    let dest = free_path(&exports, &format!("{package}-data-{}", timestamp()), "tar");
+    let name = format!("{package}-data-{}.tar", timestamp());
     let (args, play_store): (Vec<&str>, bool) = match t.kind {
         DeviceKind::Research => {
             t.require_root()?;
@@ -233,28 +242,39 @@ pub(crate) async fn export_app_data(
     };
     let failed =
         |next: &str, details: String| uerr("Couldn't export the app's data", next, details);
-    match t
-        .adb
-        .exec_out_to_file(&t.serial, &args, &dest, DATA_EXPORT_LIMIT)
-        .await
-    {
-        Ok(_) => {}
-        Err(AdbError::TooLarge { .. }) => {
-            return Err(failed(
-                "The app's data is larger than 2 GiB. Copy its folders with the file browser instead.",
-                String::new(),
-            ));
+    // The file is created exclusively, so a clash (a second export in the same
+    // second) moves on to the next name instead of replacing the first.
+    let mut n = 1;
+    let dest = loop {
+        let dest = exports.join(candidate(&name, n));
+        match t
+            .adb
+            .exec_out_to_file(&t.serial, &args, &dest, DATA_EXPORT_LIMIT)
+            .await
+        {
+            Ok(_) => break dest,
+            Err(AdbError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {
+                n += 1;
+            }
+            Err(AdbError::TooLarge { .. }) => {
+                return Err(failed(
+                    "The app's data is larger than 2 GiB. Copy its folders with the file browser instead.",
+                    String::new(),
+                ));
+            }
+            Err(e) => {
+                return Err(failed(
+                    "See Details for the device's answer.",
+                    e.to_string(),
+                ));
+            }
         }
-        Err(e) => {
-            return Err(failed(
-                "See Details for the device's answer.",
-                e.to_string(),
-            ));
-        }
-    }
+    };
     if !is_tar(&dest) {
         let line = first_line(&dest);
-        let _ = std::fs::remove_file(&dest);
+        if let Err(e) = std::fs::remove_file(&dest) {
+            tracing::warn!(error = %e, "could not remove a failed export");
+        }
         let next = if play_store && line.contains("not debuggable") {
             "Only debuggable apps can be exported on Play Store devices. Use a Research device for other apps."
         } else {
