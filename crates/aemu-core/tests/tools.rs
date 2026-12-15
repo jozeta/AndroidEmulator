@@ -483,7 +483,10 @@ fn tool_commands_need_a_running_device() {
     h.quit(true);
 }
 
-const PULL_WRITES_PK: &str = r#"for last; do :; done; printf 'PK\003\004' > "$last""#;
+/// The fake device answers `exec-out cat <file>` with the start of an APK.
+fn cat_pk() -> AdbRule {
+    AdbRule::ok("*exec-out*'cat'*", "PK\u{3}\u{4}")
+}
 
 fn saved(u: ToolUpdate, what: &str) -> PathBuf {
     match u {
@@ -507,10 +510,7 @@ fn names(dir: &Path) -> Vec<String> {
 #[test]
 fn export_apk_pulls_every_split() {
     let mut h = Harness::new();
-    h.with_adb(&[
-        AdbRule::ok("*\"'pm' 'path'\"*", PM_PATH_SPLIT),
-        AdbRule::ok("*\" pull \"*", "").then(PULL_WRITES_PK),
-    ]);
+    h.with_adb(&[AdbRule::ok("*\"'pm' 'path'\"*", PM_PATH_SPLIT), cat_pk()]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::ExportApk("com.example.notes".into()));
     let dir = saved(h.wait_tool(&id, any_update), "APK");
@@ -529,7 +529,7 @@ fn export_apk_pulls_every_split() {
             "*\"'pm' 'path'\"*",
             "package:/data/app/x/com.example.notes/base.apk\n",
         ),
-        AdbRule::ok("*\" pull \"*", "").then(PULL_WRITES_PK),
+        cat_pk(),
     ]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::ExportApk("com.example.notes".into()));
@@ -657,7 +657,7 @@ fn a_refused_listing_explains_what_to_do() {
 #[test]
 fn pull_saves_hostile_names_inside_the_exports_dir() {
     let mut h = Harness::new();
-    h.with_adb(&[AdbRule::ok("*\" pull \"*", "").then(PULL_WRITES_PK)]);
+    h.with_adb(&[cat_pk()]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::Pull("/sdcard/.hidden;rm -rf".into()));
     let p = saved(h.wait_tool(&id, any_update), "File");
@@ -690,6 +690,41 @@ fn pull_saves_hostile_names_inside_the_exports_dir() {
         "{:?}",
         names(&h.exports().join("AndroidEmulator"))
     );
+    h.quit(true);
+}
+
+#[test]
+fn a_file_pull_never_uses_adb_pull() {
+    let mut h = Harness::new();
+    // A hostile device answering `adb pull` with a whole tree of its own names.
+    let evil = h.tmp.path().join("evil");
+    h.with_adb(&[
+        AdbRule::ok("*\" pull \"*", "").then(&format!(
+            "mkdir -p '{0}/x'; echo no > '{0}/x/../escape'; echo no > '{0}/x/inner'",
+            evil.display()
+        )),
+        cat_pk(),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::Pull("/sdcard/link-to-dir".into()));
+    let p = saved(h.wait_tool(&id, any_update), "File");
+    assert!(p.is_file(), "{p:?}");
+    assert_eq!(std::fs::read(&p).unwrap(), b"PK\x03\x04");
+    assert!(!argv(&h.adb_log).iter().any(|a| a == "pull"));
+    assert!(!evil.exists());
+    assert_eq!(names(&h.exports().join("AndroidEmulator")).len(), 1);
+    h.quit(true);
+}
+
+#[test]
+fn pulling_a_folder_as_a_file_fails_and_leaves_nothing() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*exec-out*'cat'*", "cat: /sdcard/DCIM: Is a directory\n").exit(1)]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::Pull("/sdcard/DCIM".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
+    assert!(names(&h.exports().join("AndroidEmulator")).is_empty());
     h.quit(true);
 }
 
@@ -828,8 +863,7 @@ fn remote_paths_must_be_absolute_and_single_line() {
 fn concurrent_pulls_of_one_name_never_overwrite_each_other() {
     let mut h = Harness::new();
     // The slow fake pull writes its own argv, so each file says where it came from.
-    h.with_adb(&[AdbRule::ok("*\" pull \"*", "")
-        .then(r#"for last; do :; done; sleep 0.3; printf '%s' "$*" > "$last""#)]);
+    h.with_adb(&[AdbRule::ok("*exec-out*", "").then(r#"sleep 0.3; printf '%s' "$*""#)]);
     let id = h.running(DeviceKind::Research);
     // Both names sanitise to `a_b`.
     tool(&h, &id, ToolCommand::Pull("/sdcard/a?b".into()));
@@ -855,7 +889,7 @@ fn split_apks_with_the_same_name_are_both_kept() {
             "*\"'pm' 'path'\"*",
             "package:/data/app/x/base.apk\npackage:/data/app/y/base.apk\n",
         ),
-        AdbRule::ok("*\" pull \"*", "").then(PULL_WRITES_PK),
+        cat_pk(),
     ]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::ExportApk("com.example.notes".into()));

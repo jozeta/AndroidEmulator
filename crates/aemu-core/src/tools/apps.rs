@@ -1,8 +1,6 @@
 //! APK install and app control.
 
-use super::files::{
-    RemoveOnDrop, candidate, ensure_exports, make_private, new_private_dir, pull_private, reserve,
-};
+use super::files::{RemoveOnDrop, candidate, ensure_exports, new_private_dir, pull_private};
 use super::{AppAction, ToolUpdate, target};
 use crate::media::{safe_file_name, timestamp};
 use crate::state::{SharedCore, uerr};
@@ -194,24 +192,7 @@ pub(crate) async fn export_apk(
             for remote in many {
                 let name = safe_file_name(remote.rsplit('/').next().unwrap_or(""));
                 // Two splits with the same name keep both (`base-2.apk`).
-                let dest = reserve(&dir, &name, false).map_err(|e| {
-                    uerr(
-                        "Couldn't save the file",
-                        "Check that your Downloads folder is writable.",
-                        e.to_string(),
-                    )
-                })?;
-                t.adb
-                    .pull(&t.serial, remote, &dest, &dir, TransferLimits::DEFAULT)
-                    .await
-                    .map_err(|e| super::files::pull_error("the APK", &e))?;
-                make_private(&dest).map_err(|e| {
-                    uerr(
-                        "Couldn't save the file",
-                        "Check that your Downloads folder is writable.",
-                        e.to_string(),
-                    )
-                })?;
+                pull_private(&t, remote, &dir, &name).await?;
             }
             cleanup.disarm();
             dir

@@ -254,8 +254,10 @@ pub(super) async fn pull_private(
     let tmp = new_private_dir(dir, PULL_TEMP).map_err(|e| save_error(&e))?;
     let _cleanup = RemoveOnDrop::new(&tmp);
     let part = tmp.join("item");
+    // `cat` through the capped exec-out path: one stream, no names from the
+    // device (`adb pull` would create whatever tree the device describes).
     t.adb
-        .pull(&t.serial, remote, &part, &tmp, TransferLimits::DEFAULT)
+        .exec_out_to_file(&t.serial, &["cat", remote], &part, TransferLimits::DEFAULT)
         .await
         .map_err(|e| pull_error("the file", &e))?;
     make_private(&part).map_err(|e| save_error(&e))?;
