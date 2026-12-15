@@ -19,7 +19,7 @@ implemented; the security toolbox below ("Planned features") comes in later mile
 
 - A developer panel beside the screen (⌘D / Ctrl+D) with **Apps** (launch, stop, restart, export
   APK or data), **Logcat** (filters, pause, save), **Processes** (sort, filter, stop, kill),
-  **Files** (browse, pull, push by button or drop) and **Shell** (a root shell on Research devices, a shell-user shell on Play Store devices).
+  **Files** (browse, pull, push by button or drop), **Shell** (a root shell on Research devices, a shell-user shell on Play Store devices) and **adb** (run adb commands on the device).
 - Install APKs by dropping them on the device window or with Install APK (⌘I / Ctrl+I).
 - New toolbar: Library alone at the top, then Install APK and Developer tools; Rotate, Screenshot,
   Record, Snapshots, Android settings and Power at the bottom; Back, Home and Recents in a bar under
@@ -209,7 +209,7 @@ the panel closed, as a slim strip over the top of the screen that touches pass t
 closes it): "Installed <file>", or the error from Android.
 
 **Developer tools.** The **Developer tools** button (⌘D, Ctrl+D) opens a side panel right of the
-toolbar, with one tab at a time: Apps, Logcat, Processes, Files and Shell. The window grows to
+toolbar, with one tab at a time: Apps, Logcat, Processes, Files, Shell and adb. The window grows to
 the right by the panel's width and the phone stays where it is and keeps its size (if the wider window wouldn't fit
 90% of the monitor, the phone shrinks just enough); closing the panel restores the window. The
 panel shows while the device runs and reopens on its last tab. Tabs a device can't use are greyed
@@ -273,6 +273,46 @@ panel is open, and closes with the panel; opening the panel again starts a fresh
 empty output. The newest 2000 lines are kept, and escape sequences, other control characters and
 invisible text-direction characters in the output are shown as plain symbols or dropped, never
 interpreted. If the shell ends or can't open, the tab says so and **Reopen** tries again.
+
+**Run adb commands.** The **adb** tab (after Shell) runs the adb command you type on this device,
+the same as typing `adb ...` in a terminal but without one. Type the arguments (not `adb`
+itself, though it is accepted) and press Enter, for example:
+
+| Type | What it does |
+|---|---|
+| `devices` | Lists the devices of the app's own adb server |
+| `install app.apk` | Installs `Downloads/AndroidEmulator/app.apk` (or any absolute path) |
+| `shell dumpsys battery` | Runs one command on the device |
+| `logcat -d` | Prints the log as it is now and ends |
+| `pull /sdcard/Download/x.txt` | Saves the file in a new folder of `Downloads/AndroidEmulator` |
+| `push notes.txt /sdcard/` | Copies a file to the device |
+| `forward tcp:8080 tcp:8080` | Forwards a port on this computer (127.0.0.1 only) to the device |
+| `bugreport` | Saves a bug report in a new folder of `Downloads/AndroidEmulator` |
+
+The line is split like a shell would split it (single and double quotes, and a backslash before a
+space, a quote or another backslash; a backslash before anything else is kept, so Windows paths
+work), but it is never given to a shell: each word becomes one argument of adb, so `;`, `|`, `$`
+and `*` mean nothing. A line with unbalanced quotes is refused. The command always runs on this
+device and on the app's own adb server, so these are refused, each with a one-line reason: adb's
+own options before the command (`-s`, `-t`, `-d`, `-e`, `-P`, `-H`, `-L`, `-a`), commands about the
+server or other devices (`kill-server`, `start-server`, `connect`, `disconnect`, `pair`, `reconnect`,
+`wait-for-*`, `host-*`, `usb`, `tcpip`, `mdns`), commands that read or write other files on your
+computer (`backup`, `restore`, `sideload`, `sync`, `keygen`, `emu`), `shell` without a command (use
+the Shell tab) and `logcat` without `-d` (use the Logcat tab). `forward` and `reverse` accept
+only `tcp:<port>` or `localabstract:<name>` for the end on this computer. Remember that
+`reverse tcp:9000 tcp:8000` lets apps on the device reach port 8000 on this computer.
+
+Relative file names (for `install` and `push`) start in `Downloads/AndroidEmulator`, and so do
+the destinations of `pull` and `bugreport`: whatever destination you type, only its last name is
+used, for a new private folder there (`adb-pull`, `bugreport` or your name, then `-2`, `-3`, ...)
+that adb writes into, and the tab says where it saved. A destination outside that folder is refused.
+Absolute paths are allowed for the files you install or push, and `..` is not. Output (standard
+output and errors) is shown as plain text, the newest 2000 lines are kept, and the last line says
+how the command ended (`exit 0`, `exit 1`, `stopped`). One command runs at a time: **Stop** ends it,
+and a command that runs for 10 minutes is stopped. Up and Down walk the last 100 lines,
+**Clear** empties the output, and closing the panel stops a running command. `root`, `unroot`
+and `reboot` restart the device's adbd, so the Shell and Logcat streams end and root is asked for
+again when needed.
 
 **Hide the library.** While a device window is open, closing the library window only hides it:
 the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)

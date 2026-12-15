@@ -77,7 +77,7 @@ crates/aemu-sdk       component manager: repository XML, licenses, download, ver
 crates/aemu-avd       device profiles, AVD .ini files, snapshots, clone/delete
 crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), logs; feature `test-fakes`
 crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell, install, logcat/shell streams, packages, processes, files; `tests/live_adb.rs` (ignored live check)
-crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `tools/` (apps, logcat, processes, files, shell)
+crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `tools/` (apps, logcat, processes, files, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it)
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
 crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer tabs, `pickers.rs` file dialogs)
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)

@@ -24,7 +24,7 @@ Only the latest version on the `main` branch receives security fixes.
 
 ### Untrusted input
 
-- Device output: logs, shell output, file names and package lists.
+- Device output: logs, shell output, adb command output, file names and package lists.
 - APKs and other files the user installs or opens.
 - Google's repository XML.
 - Downloads from Google's host.
@@ -39,6 +39,8 @@ folders are written, every path part must be a plain name (no `..`, `.`, empty, 
 control characters; Windows device names are mapped), links and special files are skipped and counted,
 at most 2 GiB and 100,000 entries are extracted, and files are 0600 and folders 0700. Single files
 still use `adb pull` (the top name is made safe first).
+
+The adb tab runs commands the user types, so its limits are part of the model. The line is split by our own parser into arguments and run as `adb -P <private port> -s <this device> <arguments>`: never through a shell of the computer, with the adb routing variables cleared as for every adb call. It cannot leave this device or the private server: adb's global options, server and other-device commands (`kill-server`, `connect`, `pair`, `wait-for-*`, `host-*`, `usb`, `tcpip`), and the commands that read or write arbitrary host files (`backup`, `restore`, `sideload`, `sync`, `keygen`, `emu`) are refused before adb starts, as are an interactive `shell` and a streaming `logcat`. Forwards bind only `tcp:<port>` or `localabstract:` on 127.0.0.1. What it can do is what adb can do to this device: install, push and pull files, run any command in `adb shell` (as root on Research devices), forward ports, `reverse` a device port to a loopback port on the computer (so apps on the device can reach that service), reboot it, and read its bug report. Files from the device land only in a new private folder (0700, files 0600) of the exports folder; a typed destination is reduced to its last name and refused when it points elsewhere, and relative local paths cannot use `..`. Installs and pushes may read any absolute path the user types. One command runs at a time, output is lossy UTF-8, plain text and flow-controlled like the shell's, and a command is killed after 10 minutes or on Stop. Unlike the Files tab's folder pull (our own tar reader), `pull` here is Google's `adb pull`, so the names it creates inside the new folder come from adb's own handling of device file names.
 
 ### Trust boundaries
 
