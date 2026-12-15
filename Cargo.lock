@@ -184,6 +184,7 @@ dependencies = [
  "directories",
  "futures",
  "libc",
+ "regex",
  "reqwest",
  "serde",
  "tar",

@@ -12,6 +12,7 @@ mod components;
 mod devices;
 mod frames;
 mod media;
+mod secrets;
 mod settings;
 mod state;
 mod supervisor;
@@ -29,6 +30,7 @@ pub use aemu_sdk::{
 };
 pub use commands::Command;
 pub use frames::FrameStore;
+pub use secrets::*;
 pub use settings::{
     DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_PANEL_WIDTH, Settings,
     clamp_panel_width,
