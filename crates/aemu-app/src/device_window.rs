@@ -104,15 +104,6 @@ pub fn window_size_for(display: (u32, u32), monitor: Option<Vec2>) -> Vec2 {
     )
 }
 
-/// Window inner size after a quarter turn, keeping the device's scale.
-/// `current_screen` is the device screen on display now (points), `chrome`
-/// the toolbar width and navigation bar height. The screen swaps width and
-/// height at the same points per device pixel; only if that doesn't fit the
-/// monitor (90% of it) is it shrunk, just enough, keeping its aspect.
-pub fn rotated_window_size(current_screen: Vec2, chrome: Vec2, monitor: Option<Vec2>) -> Vec2 {
-    fit_window(vec2(current_screen.y, current_screen.x), chrome, monitor)
-}
-
 /// Window inner size for a device screen of `screen` points plus `chrome`
 /// (the bars around it): if it doesn't fit 90% of the monitor, the screen
 /// shrinks just enough, keeping its aspect. Never grows the screen.
@@ -506,6 +497,9 @@ pub struct WindowState {
     landscape: bool,
     /// The last turn of the window, to undo it exactly on the way back.
     turned: Option<Turn>,
+    /// Points per device pixel, taken at the first turn: both orientations
+    /// are sized from it, so turning never drifts or shrinks the phone.
+    scale: Option<f32>,
     /// The screen area of the last pass.
     screen_area: Option<Rect>,
     monitor: Option<Vec2>,
@@ -568,6 +562,7 @@ impl DeviceWindow {
                 library_shown: false,
                 landscape,
                 turned: None,
+                scale: None,
                 screen_area: None,
                 monitor,
                 closed: false,
@@ -841,10 +836,14 @@ fn turn_window(ctx: &Context, st: &mut WindowState, landscape: bool) -> Vec2 {
     let size = match st.turned.take() {
         Some(t) if (window - t.to).length() < 1.0 => t.from,
         _ => {
-            let old = turned_to(st.device.resolution, !landscape);
-            let area = st.screen_area.map_or(window - chrome, |a| a.size());
-            let screen = fit_rect(Rect::from_min_size(Pos2::ZERO, area), old).size();
-            let size = rotated_window_size(screen, chrome, st.monitor);
+            let scale = *st.scale.get_or_insert_with(|| {
+                let old = turned_to(st.device.resolution, !landscape);
+                let area = st.screen_area.map_or(window - chrome, |a| a.size());
+                let screen = fit_rect(Rect::from_min_size(Pos2::ZERO, area), old);
+                screen.width() / old.0.max(1) as f32
+            });
+            let (w, h) = turned_to(st.device.resolution, landscape);
+            let size = fit_window(vec2(w as f32, h as f32) * scale, chrome, st.monitor);
             st.turned = Some(Turn {
                 from: window,
                 to: size,
@@ -1572,24 +1571,17 @@ mod tests {
     }
 
     #[test]
-    fn rotated_window_size_keeps_the_device_scale() {
+    fn fit_window_adds_the_bars_and_shrinks_only_to_fit() {
         let chrome = vec2(TOOLBAR_WIDTH, NAV_BAR_HEIGHT);
-        // Portrait 400 x 889 screen: the landscape screen is 889 x 400 at the
-        // same scale.
-        let s = rotated_window_size(vec2(400.0, 889.0), chrome, None);
+        let s = fit_window(vec2(889.0, 400.0), chrome, None);
         assert_eq!(s, vec2(889.0 + TOOLBAR_WIDTH, 400.0 + NAV_BAR_HEIGHT));
         let big = Some(vec2(2560.0, 1440.0));
-        assert_eq!(rotated_window_size(vec2(400.0, 889.0), chrome, big), s);
-        // Turning back to portrait at the same scale.
-        assert_eq!(
-            rotated_window_size(vec2(889.0, 400.0), chrome, big),
-            vec2(400.0 + TOOLBAR_WIDTH, 889.0 + NAV_BAR_HEIGHT)
-        );
+        assert_eq!(fit_window(vec2(889.0, 400.0), chrome, big), s);
         // Too wide for an 800-point monitor (90% = 720): shrunk just enough.
-        let s = rotated_window_size(vec2(400.0, 889.0), chrome, Some(vec2(800.0, 1000.0)));
+        let s = fit_window(vec2(889.0, 400.0), chrome, Some(vec2(800.0, 1000.0)));
         assert_eq!(s.x, 720.0);
         // Too high for an 800-point monitor (90% = 720), aspect kept.
-        let s = rotated_window_size(vec2(889.0, 400.0), chrome, Some(vec2(1600.0, 800.0)));
+        let s = fit_window(vec2(400.0, 889.0), chrome, Some(vec2(1600.0, 800.0)));
         assert_eq!(s.y, 720.0);
         let screen = s - chrome;
         assert!(
@@ -2182,6 +2174,29 @@ mod tests {
         // The same scale: the long side stays 750 points.
         let a = lock(&w.state).screen_area.expect("screen drawn");
         assert!((a.width() - 750.0).abs() < 0.6, "{a:?}");
+    }
+
+    #[test]
+    fn turning_back_never_shrinks_the_phone_even_if_landscape_had_to() {
+        let ctx = Context::default();
+        // 800 points wide: the landscape screen must shrink to fit.
+        let monitor = Some(vec2(800.0, 1000.0));
+        let w = DeviceWindow::new(device("d", RunState::Running), monitor);
+        let portrait = w.initial_size;
+        push(&w, 338, 750);
+        pass_in(&ctx, &w, vec![], 1.0, portrait, monitor);
+        push(&w, 750, 338);
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 1.1, portrait, monitor);
+        let landscape = inner_sizes(&viewport)[0];
+        assert!(landscape.x <= 720.5, "{landscape:?}");
+        // The system made the window a point wider than asked, so the turn
+        // can't simply be undone; the phone still gets its old size back.
+        let given = landscape + vec2(1.0, 0.0);
+        pass_in(&ctx, &w, vec![], 1.2, given, monitor);
+        push(&w, 338, 750);
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 2.0, given, monitor);
+        let back = inner_sizes(&viewport)[0];
+        assert!((back - portrait).length() < 1.0, "{back:?} vs {portrait:?}");
     }
 
     #[test]

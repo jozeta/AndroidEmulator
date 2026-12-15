@@ -55,7 +55,7 @@ pub enum Command {
     Screenshot(String),
     StartRecording(String),
     StopRecording(String),
-    /// Rotate a quarter turn clockwise.
+    /// Toggle between portrait and landscape (Android follows).
     Rotate(String),
     Key {
         id: String,
@@ -168,11 +168,15 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         }
         Command::LoadSnapshot { id, name } => {
             let client = core.client(&id)?;
+            let c = core.clone();
             background(core, async move {
                 client
                     .load_snapshot(&name)
                     .await
-                    .map_err(|e| snapshot_error("load", e))
+                    .map_err(|e| snapshot_error("load", e))?;
+                // The snapshot brings its own sensor and Android settings.
+                supervisor::send_input_quiet(&c, &id, Input::SyncRotation { waited: false });
+                Ok(())
             });
         }
         Command::DeleteSnapshot { id, name } => {

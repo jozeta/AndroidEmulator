@@ -1,6 +1,7 @@
 //! Rotate through the core: portrait and landscape take turns, and Android's
-//! own rotation (over the private adb) follows the emulator's sensor. Runs
-//! against the fake gRPC emulator and a scripted fake adb.
+//! own rotation (over the private adb) follows the emulator's sensor, which
+//! is the source of truth on attach and snapshot load. Runs against the fake
+//! gRPC emulator and a scripted fake adb.
 #![cfg(unix)]
 
 mod common;
@@ -12,9 +13,10 @@ use common::*;
 use std::time::{Duration, Instant};
 
 const TOKEN: &str = "tok-rotate";
-const LANDSCAPE: &str = "set_physical_model target=1 [0.0, 0.0, -90.0]";
+const LANDSCAPE: &str = "set_physical_model target=1 [0.0, 0.0, 90.0]";
 const PORTRAIT: &str = "set_physical_model target=1 [0.0, 0.0, 0.0]";
 const PIN: &str = "'cmd' 'window' 'fixed-to-user-rotation' 'enabled'";
+const UNPIN: &str = "'cmd' 'window' 'fixed-to-user-rotation' 'default'";
 
 fn put(key: &str, value: &str) -> String {
     format!("'settings' 'put' 'system' '{key}' '{value}'")
@@ -32,10 +34,19 @@ struct Attached {
 
 impl Attached {
     fn new(rules: &[AdbRule]) -> Attached {
+        Attached::with_sensor(rules, 0.0)
+    }
+
+    /// Attaches with the emulator's rotation sensor at `z` degrees.
+    fn with_sensor(rules: &[AdbRule], z: f32) -> Attached {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (port, fake, _task) = rt.block_on(start(TOKEN));
+        *fake.rotation_z.lock().unwrap() = z;
         let mut h = Harness::new();
-        h.with_adb(rules);
+        // Booted unless a rule says otherwise.
+        let mut rules = rules.to_vec();
+        rules.push(AdbRule::ok("*\"'getprop' 'sys.boot_completed'\"*", "1\n"));
+        h.with_adb(&rules);
         let id = h.create("Phone");
         let child = std::process::Command::new("sleep")
             .arg("600")
@@ -125,12 +136,29 @@ fn user_rotations(cmds: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Android's settings for portrait and landscape, in order.
+fn portrait() -> Vec<String> {
+    vec![
+        put("user_rotation", "0"),
+        UNPIN.into(),
+        put("accelerometer_rotation", "1"),
+    ]
+}
+
+fn landscape() -> Vec<String> {
+    vec![
+        PIN.into(),
+        put("accelerometer_rotation", "0"),
+        put("user_rotation", "1"),
+    ]
+}
+
 #[test]
 fn rotate_toggles_portrait_and_landscape_and_android_follows() {
     let a = Attached::new(&[]);
-    // On attach Android is pinned and both agree on portrait (auto-rotate
-    // was on: no rotation to keep).
+    // On attach the sensor (portrait) is read and Android gets portrait.
     assert_eq!(a.sensor(1), [PORTRAIT]);
+    assert_eq!(a.android(3), portrait());
     for _ in 0..4 {
         a.rotate();
     }
@@ -138,25 +166,10 @@ fn rotate_toggles_portrait_and_landscape_and_android_follows() {
         a.sensor(5),
         [PORTRAIT, LANDSCAPE, PORTRAIT, LANDSCAPE, PORTRAIT]
     );
-    // The pin, auto-rotate off and five user_rotation values; never 2 or 3.
-    let cmds = a.android(7);
-    let values: Vec<String> = ["0", "1", "0", "1", "0"]
-        .iter()
-        .map(|v| put("user_rotation", v))
-        .collect();
-    assert_eq!(user_rotations(&cmds), values, "{cmds:?}");
-    // Pinned once per boot, before the first rotation is set.
-    assert_eq!(cmds.iter().filter(|c| **c == PIN).count(), 1, "{cmds:?}");
-    let pin = cmds.iter().position(|c| *c == PIN).unwrap();
-    let auto_off = cmds
-        .iter()
-        .position(|c| *c == put("accelerometer_rotation", "0"))
-        .unwrap();
-    let first_set = cmds
-        .iter()
-        .position(|c| c.contains("'put' 'system' 'user_rotation'"))
-        .unwrap();
-    assert!(pin < auto_off && auto_off < first_set, "{cmds:?}");
+    // Landscape pins Android at ROTATION_90; portrait gives it its defaults.
+    // Never 2 or 3 (upside down).
+    let want: Vec<String> = [portrait(), landscape(), portrait(), landscape(), portrait()].concat();
+    assert_eq!(a.android(15), want);
     a.end();
 }
 
@@ -172,68 +185,66 @@ fn a_failed_android_rotation_still_turns_the_emulator_and_says_so() {
 }
 
 #[test]
-fn a_sensor_that_does_not_turn_turns_android_back() {
+fn a_sensor_that_does_not_turn_leaves_android_alone() {
     let mut a = Attached::new(&[]);
     assert_eq!(a.sensor(1), [PORTRAIT]);
+    assert_eq!(a.android(3), portrait());
     a.fake
         .fail_physical_model
         .store(true, std::sync::atomic::Ordering::SeqCst);
     a.rotate();
     a.h.wait_error("Couldn't send input");
-    // Android followed the Rotate, then went back with the sensor.
-    let cmds = a.android(5);
-    assert_eq!(
-        user_rotations(&cmds),
-        [
-            put("user_rotation", "0"),
-            put("user_rotation", "1"),
-            put("user_rotation", "0")
-        ],
-        "{cmds:?}"
-    );
+    // The sensor turns first: it failed, so Android was never asked.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(user_rotations(&a.android(3)), [put("user_rotation", "0")]);
     a.end();
 }
 
-/// Attaches to a device whose Android is pinned to `user_rotation`; returns
-/// the first sensor rotation and Android rotation the core set.
-fn attach_pinned(user_rotation: &str) -> (Attached, String, String) {
-    let a = Attached::new(&[
-        AdbRule::ok("*\"'get' 'system' 'accelerometer_rotation'\"*", "0\n"),
-        AdbRule::ok(
-            "*\"'get' 'system' 'user_rotation'\"*",
-            &format!("{user_rotation}\n"),
-        ),
-    ]);
-    let sensor = a.sensor(1)[0].clone();
-    let android = user_rotations(&a.android(3))[0].clone();
-    (a, sensor, android)
-}
-
 #[test]
-fn attaching_keeps_androids_rotation_and_the_first_rotate_turns_back() {
-    let (a, sensor, android) = attach_pinned("1");
-    assert_eq!(
-        (sensor.as_str(), android),
-        (LANDSCAPE, put("user_rotation", "1"))
-    );
+fn attaching_follows_the_sensor_and_the_first_rotate_turns_back() {
+    // Left in landscape by an older version, at -90 degrees.
+    let a = Attached::with_sensor(&[], -90.0);
+    // The sensor is set to +90 (upright with ROTATION_90) and Android pinned.
+    assert_eq!(a.sensor(1), [LANDSCAPE]);
+    assert_eq!(a.android(3), landscape());
     a.rotate();
-    assert_eq!(a.sensor(2)[1], PORTRAIT);
-    assert_eq!(user_rotations(&a.android(4))[1], put("user_rotation", "0"));
+    assert_eq!(a.sensor(2), [LANDSCAPE, PORTRAIT]);
+    assert_eq!(a.android(6), [landscape(), portrait()].concat());
     a.end();
 }
 
 #[test]
-fn upside_down_rotations_become_the_nearest_of_the_two() {
-    let (a, sensor, android) = attach_pinned("3");
-    assert_eq!(
-        (sensor.as_str(), android),
-        (LANDSCAPE, put("user_rotation", "1"))
+fn the_sync_waits_for_a_device_that_is_still_offline() {
+    // adb says "device offline" to the first boot probe, then it is up.
+    let dir = tempfile::tempdir().unwrap();
+    let mark = dir.path().join("online");
+    let offline_once = format!(
+        "if [ -e '{m}' ]; then echo 1; exit 0; fi; touch '{m}'; echo 'adb: device offline' >&2; exit 1",
+        m = mark.display()
     );
+    let a = Attached::with_sensor(
+        &[AdbRule::ok("*\"'getprop' 'sys.boot_completed'\"*", "").then(&offline_once)],
+        90.0,
+    );
+    assert_eq!(a.android(3), landscape());
+    assert!(mark.exists());
     a.end();
-    let (a, sensor, android) = attach_pinned("2");
-    assert_eq!(
-        (sensor.as_str(), android),
-        (PORTRAIT, put("user_rotation", "0"))
-    );
+}
+
+#[test]
+fn loading_a_snapshot_syncs_the_rotation_again() {
+    let a = Attached::new(&[]);
+    assert_eq!(a.android(3), portrait());
+    a.fake.snapshots.lock().unwrap().push("turned".into());
+    // The snapshot was saved in landscape: loading it turns the sensor.
+    *a.fake.rotation_z.lock().unwrap() = 90.0;
+    a.h.send(Command::LoadSnapshot {
+        id: a.id.clone(),
+        name: "turned".into(),
+    });
+    assert_eq!(a.android(6), [portrait(), landscape()].concat());
+    // Rotate now goes back to portrait.
+    a.rotate();
+    assert_eq!(a.android(9), [portrait(), landscape(), portrait()].concat());
     a.end();
 }

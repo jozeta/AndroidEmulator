@@ -376,50 +376,31 @@ impl Adb {
         })
     }
 
-    /// Makes Android's rotation follow `settings ... user_rotation` even when
-    /// the app in front asks for a fixed orientation (the launcher does):
-    /// `cmd window fixed-to-user-rotation enabled`, then auto-rotate off.
-    pub async fn pin_user_rotation(&self, serial: &str) -> Result<(), AdbError> {
-        self.shell(
-            serial,
-            &["cmd", "window", "fixed-to-user-rotation", "enabled"],
-        )
-        .await?;
-        self.shell(
-            serial,
-            &["settings", "put", "system", "accelerometer_rotation", "0"],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Turns Android to landscape (`ROTATION_90`, value 1) or portrait (0).
-    /// The values are fixed, nothing variable reaches the device shell.
-    pub async fn set_user_rotation(&self, serial: &str, landscape: bool) -> Result<(), AdbError> {
-        let value = if landscape { "1" } else { "0" };
-        self.shell(
-            serial,
-            &["settings", "put", "system", "user_rotation", value],
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Android's pinned rotation: `Some(landscape)` while auto-rotate is off
-    /// (as [`Self::pin_user_rotation`] leaves it), `None` while it is on or
-    /// the value is unknown. Upside-down values count as the nearest of the
-    /// two: 2 as portrait, 3 as landscape.
-    pub async fn pinned_rotation(&self, serial: &str) -> Result<Option<bool>, AdbError> {
-        let auto = ["settings", "get", "system", "accelerometer_rotation"];
-        if self.shell(serial, &auto).await?.trim() != "0" {
-            return Ok(None);
+    /// Turns Android to landscape or portrait. Landscape pins it
+    /// (`cmd window fixed-to-user-rotation enabled`, so even apps that ask
+    /// for portrait, like the launcher, turn), turns auto-rotate off and sets
+    /// `user_rotation` 1 (`ROTATION_90`). Portrait sets `user_rotation` 0 and
+    /// gives Android back its defaults (not pinned, auto-rotate on), so apps
+    /// can choose their orientation again. The commands are fixed: nothing
+    /// variable reaches the device shell.
+    pub async fn set_rotation(&self, serial: &str, landscape: bool) -> Result<(), AdbError> {
+        let steps: [&[&str]; 3] = if landscape {
+            [
+                &["cmd", "window", "fixed-to-user-rotation", "enabled"],
+                &["settings", "put", "system", "accelerometer_rotation", "0"],
+                &["settings", "put", "system", "user_rotation", "1"],
+            ]
+        } else {
+            [
+                &["settings", "put", "system", "user_rotation", "0"],
+                &["cmd", "window", "fixed-to-user-rotation", "default"],
+                &["settings", "put", "system", "accelerometer_rotation", "1"],
+            ]
+        };
+        for step in steps {
+            self.shell(serial, step).await?;
         }
-        let user = ["settings", "get", "system", "user_rotation"];
-        Ok(match self.shell(serial, &user).await?.trim() {
-            "0" | "2" => Some(false),
-            "1" | "3" => Some(true),
-            _ => None,
-        })
+        Ok(())
     }
 
     /// Open the Android settings screen.
@@ -502,74 +483,40 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn rotation_commands_are_fixed_settings_calls() {
+    async fn landscape_pins_android_and_portrait_gives_it_back() {
         use aemu_testkit::scripts::scripted_adb;
         let tmp = tempfile::tempdir().expect("tempdir");
         let (bin, log) = scripted_adb(tmp.path(), &[]);
         let adb = Adb::new(bin, 5137, vec![]);
-        adb.pin_user_rotation("emulator-5554").await.expect("pin");
-        adb.set_user_rotation("emulator-5554", true)
+        adb.set_rotation("emulator-5554", true)
             .await
             .expect("landscape");
-        adb.set_user_rotation("emulator-5554", false)
+        adb.set_rotation("emulator-5554", false)
             .await
             .expect("portrait");
-        let text = fake::argv(&log).join(" ");
-        let want = [
-            "-s emulator-5554 shell 'cmd' 'window' 'fixed-to-user-rotation' 'enabled'",
-            "-s emulator-5554 shell 'settings' 'put' 'system' 'accelerometer_rotation' '0'",
-            "-s emulator-5554 shell 'settings' 'put' 'system' 'user_rotation' '1'",
-            "-s emulator-5554 shell 'settings' 'put' 'system' 'user_rotation' '0'",
-        ];
-        let mut at = 0;
-        for w in want {
-            let found = text[at..]
-                .find(w)
-                .unwrap_or_else(|| panic!("{w} in {text}"));
-            at += found + w.len();
-        }
-        assert!(adb.pin_user_rotation("-bad").await.is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn pinned_rotation_reads_auto_rotate_then_user_rotation() {
-        use aemu_testkit::scripts::{AdbRule, scripted_adb};
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let rules = |accel: &str, rot: &str| {
-            vec![
-                AdbRule::ok("*\"'accelerometer_rotation'\"*", accel),
-                AdbRule::ok("*\"'user_rotation'\"*", rot),
+        let lines: Vec<String> = fake::argv(&log)
+            .join(" ")
+            .split("-P ")
+            .filter_map(|c| {
+                c.split_once(" shell ")
+                    .map(|(_, cmd)| cmd.trim().to_owned())
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                // Landscape: pinned so even portrait-only apps (the
+                // launcher) turn, auto-rotate off, ROTATION_90.
+                "'cmd' 'window' 'fixed-to-user-rotation' 'enabled'",
+                "'settings' 'put' 'system' 'accelerometer_rotation' '0'",
+                "'settings' 'put' 'system' 'user_rotation' '1'",
+                // Portrait: stock Android again, apps choose their orientation.
+                "'settings' 'put' 'system' 'user_rotation' '0'",
+                "'cmd' 'window' 'fixed-to-user-rotation' 'default'",
+                "'settings' 'put' 'system' 'accelerometer_rotation' '1'",
             ]
-        };
-        let ask = |accel: &str, rot: &str| {
-            // A folder (and argv log) of its own per answer.
-            let dir = tempfile::tempdir_in(tmp.path()).expect("tempdir").keep();
-            let (bin, log) = scripted_adb(&dir, &rules(accel, rot));
-            let adb = Adb::new(bin, 5137, vec![]);
-            (adb, log)
-        };
-        let (adb, _) = ask("0\n", "1\n");
-        assert_eq!(
-            adb.pinned_rotation("emulator-5554").await.unwrap(),
-            Some(true)
         );
-        let (adb, _) = ask("0\n", "0\n");
-        assert_eq!(
-            adb.pinned_rotation("emulator-5554").await.unwrap(),
-            Some(false)
-        );
-        let (adb, _) = ask("0\n", "3\n");
-        assert_eq!(
-            adb.pinned_rotation("emulator-5554").await.unwrap(),
-            Some(true)
-        );
-        let (adb, _) = ask("0\n", "null\n");
-        assert_eq!(adb.pinned_rotation("emulator-5554").await.unwrap(), None);
-        // Auto-rotate on: the sensor decides, user_rotation isn't asked.
-        let (adb, log) = ask("1\n", "1\n");
-        assert_eq!(adb.pinned_rotation("emulator-5554").await.unwrap(), None);
-        assert!(!fake::argv(&log).join(" ").contains("'user_rotation'"));
+        assert!(adb.set_rotation("-bad", true).await.is_err());
     }
 
     #[test]

@@ -79,10 +79,35 @@ async fn status_screenshot_and_input_calls() {
     assert!(calls.contains(&"send_touch 10 20 pressure=0".to_string()));
     assert!(calls.contains(&"send_key key=\"GoBack\" text=\"\" type=2".to_string()));
     assert!(calls.contains(&"send_key key=\"\" text=\"hi\" type=2".to_string()));
-    // ROTATION is physical type 1; Landscape is z = -90.
-    assert!(calls.contains(&"set_physical_model target=1 [0.0, 0.0, -90.0]".to_string()));
+    // ROTATION is physical type 1; Landscape is z = +90 (the emulator's
+    // LANDSCAPE skin rotation, matching Android's ROTATION_90).
+    assert!(calls.contains(&"set_physical_model target=1 [0.0, 0.0, 90.0]".to_string()));
     // SHUTDOWN is run state 5.
     assert!(calls.contains(&"set_vm_state 5".to_string()));
+}
+
+#[tokio::test]
+async fn orientation_is_read_from_the_rotation_sensor() {
+    let (port, fake, _task) = start(TOKEN).await;
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    assert_eq!(c.orientation().await.unwrap(), Orientation::Portrait);
+    c.rotate(Orientation::Landscape).await.unwrap();
+    assert_eq!(c.orientation().await.unwrap(), Orientation::Landscape);
+    // Either quarter turn is landscape, either upright or upside down portrait.
+    for (z, o) in [
+        (-90.0, Orientation::Landscape),
+        (270.0, Orientation::Landscape),
+        (180.0, Orientation::Portrait),
+        (-180.0, Orientation::Portrait),
+        (10.0, Orientation::Portrait),
+    ] {
+        *fake.rotation_z.lock().unwrap() = z;
+        assert_eq!(c.orientation().await.unwrap(), o, "z = {z}");
+    }
+    assert!(
+        fake.calls()
+            .contains(&"get_physical_model target=1".to_string())
+    );
 }
 
 #[tokio::test]

@@ -274,6 +274,24 @@ impl EmulatorClient {
         Ok(())
     }
 
+    /// The orientation the emulator's ROTATION sensor is in.
+    pub async fn orientation(&self) -> Result<Orientation, EmuError> {
+        let ask = pb::PhysicalModelValue {
+            target: pb::physical_model_value::PhysicalType::Rotation as i32,
+            ..Default::default()
+        };
+        let mut c = self.controller.clone();
+        let model = call(CALL_TIMEOUT, c.get_physical_model(ask))
+            .await?
+            .into_inner();
+        let z = model
+            .value
+            .and_then(|v| v.data.get(2).copied())
+            .filter(|z| z.is_finite())
+            .ok_or_else(|| EmuError::Grpc("the rotation sensor sent no angle".into()))?;
+        Ok(Orientation::from_z_degrees(z))
+    }
+
     /// Whether Android has finished booting.
     pub async fn is_booted(&self) -> Result<bool, EmuError> {
         let mut c = self.controller.clone();

@@ -161,12 +161,14 @@ and Record; Snapshots; Android settings and Power (gaps separate the groups). In
 up and down have no buttons, only shortcuts. The window keeps the phone's size and can't be
 resized, so there are no black bars beside the screen. **Rotate** switches between portrait and
 landscape (never upside down): the emulator turns and Android turns with it, so apps and the home
-screen lay out in landscape (the app sets Android's rotation over its private adb; auto-rotate is
-switched off on the device for this). The window follows the device's picture: when landscape
-frames arrive it turns, keeping the phone's size (it only shrinks if the turned window wouldn't
-fit the monitor), and portrait frames turn it back to exactly its old size. A device that is
-already in landscape when the app starts or attaches stays in landscape. If Android doesn't follow,
-a notice says so and the emulator still turns. Power turns the screen off as on a
+screen lay out in landscape (the app sets Android's rotation over its private adb; in landscape
+auto-rotate is off and Android is held in landscape, back in portrait Android gets its own
+settings again, so apps can choose their orientation). The window follows the device's picture:
+when landscape frames arrive it turns, keeping the phone's size (it only shrinks if the turned
+window wouldn't fit the monitor), and portrait frames turn it back to its old size. A device that
+is already in landscape when the app starts or attaches, or after a snapshot is loaded, stays in
+landscape: Android is set to match the emulator. If Android doesn't follow Rotate, a notice says
+so and the emulator still turns. Power turns the screen off as on a
 real phone; the device keeps running. The window then says "Screen off" (click it, or press the
 Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks
 whether to **Stop** the device or **Keep running in background**; open it again from the library.

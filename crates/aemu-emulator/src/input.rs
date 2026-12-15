@@ -49,11 +49,23 @@ impl Orientation {
     }
 
     /// The z angle (degrees) of the ROTATION physical model: Portrait 0,
-    /// Landscape -90.
+    /// Landscape +90 (the emulator's LANDSCAPE skin rotation; with Android
+    /// at `user_rotation` 1 the picture is upright, at -90 upside down).
     pub fn z_degrees(self) -> f32 {
         match self {
             Orientation::Portrait => 0.0,
-            Orientation::Landscape => -90.0,
+            Orientation::Landscape => 90.0,
+        }
+    }
+
+    /// The orientation of a ROTATION z angle: a quarter turn either way is
+    /// landscape, anything nearer upright or upside down is portrait.
+    pub fn from_z_degrees(z: f32) -> Self {
+        let a = z.rem_euclid(180.0);
+        if (45.0..135.0).contains(&a) {
+            Orientation::Landscape
+        } else {
+            Orientation::Portrait
         }
     }
 }
@@ -148,8 +160,10 @@ mod tests {
         assert_eq!(Portrait.toggled(), Landscape);
         assert_eq!(Landscape.toggled(), Portrait);
         assert_eq!(Portrait.toggled().toggled(), Portrait);
-        // Landscape is the direction the first rotate always used.
-        assert_eq!(Landscape.z_degrees(), -90.0);
+        // The emulator's LANDSCAPE skin rotation (z = +90) shows Android's
+        // ROTATION_90 upright; -90 showed it upside down.
+        assert_eq!(Landscape.z_degrees(), 90.0);
+        assert_eq!(Portrait.z_degrees(), 0.0);
     }
 
     #[test]

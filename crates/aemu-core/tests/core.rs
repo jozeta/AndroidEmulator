@@ -571,7 +571,7 @@ mod unix {
         h.wait_error("Couldn't stop Phone");
         let calls = fake.calls();
         assert!(calls.contains(&"send_key key=\"GoBack\" text=\"\" type=2".to_string()));
-        assert!(calls.contains(&"set_physical_model target=1 [0.0, 0.0, -90.0]".to_string()));
+        assert!(calls.contains(&"set_physical_model target=1 [0.0, 0.0, 90.0]".to_string()));
         assert!(calls.contains(&"set_vm_state 5".to_string()), "{calls:?}");
         let alive = child.try_wait().unwrap().is_none();
         let _ = child.kill();

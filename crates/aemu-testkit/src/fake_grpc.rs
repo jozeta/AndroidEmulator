@@ -30,6 +30,9 @@ pub struct Fake {
     pub wheel_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// When set, physical model changes (rotations) fail after being logged.
     pub fail_physical_model: Arc<std::sync::atomic::AtomicBool>,
+    /// The ROTATION sensor's z angle (degrees): set by `setPhysicalModel`,
+    /// read by `getPhysicalModel`.
+    pub rotation_z: Arc<Mutex<f32>>,
 }
 
 impl Fake {
@@ -180,6 +183,11 @@ impl EmulatorController for Fake {
         {
             return Err(Status::unavailable("sensor busy"));
         }
+        if m.target == pb::physical_model_value::PhysicalType::Rotation as i32
+            && let (Some(z), Ok(mut at)) = (data.get(2), self.rotation_z.lock())
+        {
+            *at = *z;
+        }
         Ok(Response::new(()))
     }
 
@@ -217,11 +225,21 @@ impl EmulatorController for Fake {
 
     async fn get_physical_model(
         &self,
-        _request: tonic::Request<pb::PhysicalModelValue>,
-    ) -> Result<tonic::Response<pb::PhysicalModelValue>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        r: Request<pb::PhysicalModelValue>,
+    ) -> Result<Response<pb::PhysicalModelValue>, Status> {
+        let target = r.into_inner().target;
+        self.record(format!("get_physical_model target={target}"));
+        if target != pb::physical_model_value::PhysicalType::Rotation as i32 {
+            return Err(Status::unimplemented("only ROTATION is faked"));
+        }
+        let z = self.rotation_z.lock().map(|z| *z).unwrap_or_default();
+        Ok(Response::new(pb::PhysicalModelValue {
+            target,
+            status: pb::physical_model_value::State::Ok as i32,
+            value: Some(pb::ParameterValue {
+                data: vec![0.0, 0.0, z],
+            }),
+        }))
     }
 
     async fn stream_physical_model(
