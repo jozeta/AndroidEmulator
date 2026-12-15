@@ -487,20 +487,18 @@ impl Adb {
                     () = &mut drain, if !drained => drained = true,
                 }
             };
+            // A capped or failed read ends adb at once, before waiting for
+            // the last of its stderr.
+            if !matches!(result, Ok((_, false))) {
+                let _ = child.kill().await;
+            }
             if !drained {
                 let _ = tokio::time::timeout(DRAIN_GRACE, &mut drain).await;
             }
             result
         };
-        let (bytes, truncated) = match result {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = child.kill().await;
-                return Err(e);
-            }
-        };
+        let (bytes, truncated) = result?;
         if truncated {
-            let _ = child.kill().await;
             return Ok(CappedOutput { bytes, truncated });
         }
         let status = child.wait().await.map_err(AdbError::Spawn)?;
@@ -1071,7 +1069,7 @@ mod tests {
             .expect("truncated, not an error");
         assert_eq!(out.bytes.len(), 100);
         assert!(out.truncated);
-        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_millis(700));
     }
 
     #[tokio::test]

@@ -18,6 +18,8 @@ pub(crate) enum DataAccess {
 
 impl DataAccess {
     /// The access that fits `path` on this target.
+    // TODO: drop the dead_code allows (here, on `mod access` and `read_marked`)
+    // once the file and search tools use this.
     pub(crate) fn for_path(t: &Target, path: &str) -> DataAccess {
         if t.root {
             return DataAccess::Root;
@@ -45,18 +47,16 @@ impl DataAccess {
 }
 
 /// The package whose private data folder `path` is in: the segment after
-/// `/data/data/` or `/data/user/<n>/`, when it is a valid package name.
+/// `/data/data/` or `/data/user/0/` (the owner's profile; other users get the
+/// shell), when it is a valid package name. A `..` later in the path is safe:
+/// `run-as` runs as that package's uid and the kernel decides what it may read.
 fn app_data_package(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/data/")?;
     let after = if let Some(r) = rest.strip_prefix("data/") {
         r
     } else {
         let r = rest.strip_prefix("user/")?;
-        let (user, r) = r.split_once('/')?;
-        if user.is_empty() || !user.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        r
+        r.strip_prefix("0/")?
     };
     let package = after.split('/').next()?;
     valid_package_name(package).then_some(package)
@@ -121,11 +121,31 @@ mod tests {
             "/data/data/-r/a",
             "/data/data/a b/c",
             "/data/user/x/com.x/a",
+            "/data/user/10/com.x/a",
+            "/data//data/com.x",
             "/data/user/0",
             "/data/data/nodots/a",
         ] {
             assert_eq!(DataAccess::for_path(&t, p), DataAccess::Shell, "{p}");
         }
+    }
+
+    #[test]
+    fn the_package_is_the_whole_path_segment() {
+        let t = target(DeviceKind::PlayStore, false);
+        assert_eq!(
+            DataAccess::for_path(&t, "/data/data/com.ab/x"),
+            DataAccess::RunAs("com.ab".into())
+        );
+        assert_ne!(
+            DataAccess::for_path(&t, "/data/data/com.ab/x"),
+            DataAccess::RunAs("com.a".into())
+        );
+        // Safe: the kernel checks what that uid may read.
+        assert_eq!(
+            DataAccess::for_path(&t, "/data/data/com.a/../com.b/x"),
+            DataAccess::RunAs("com.a".into())
+        );
     }
 
     #[test]
