@@ -72,6 +72,8 @@ pub struct Spec<'a> {
     /// kept under it for the session.
     pub id: Id,
     pub columns: &'a [Col],
+    /// What fits ([`fit`], with the same `columns`).
+    pub fit: &'a Fit,
     /// The column the rows are sorted by, and whether from the biggest.
     pub sort: Option<(usize, bool)>,
     pub rows: usize,
@@ -102,6 +104,9 @@ pub struct TableOut {
     pub cells: Vec<(usize, usize, Rect)>,
     #[cfg(test)]
     pub used: Vec<(usize, usize, Rect, Rect)>,
+    /// Where the sort arrow was drawn.
+    #[cfg(test)]
+    pub arrow: Option<Rect>,
 }
 
 impl Default for TableOut {
@@ -116,6 +121,8 @@ impl Default for TableOut {
             #[cfg(test)]
             used: Vec::new(),
             #[cfg(test)]
+            arrow: None,
+            #[cfg(test)]
             header: Vec::new(),
             #[cfg(test)]
             cells: Vec::new(),
@@ -126,10 +133,20 @@ impl Default for TableOut {
 /// The narrowest the fill column gets before other columns are left out.
 pub const FILL_MIN: f32 = 120.0;
 
-/// The columns that fit in `width` points (indices, in order): while the
-/// starting widths don't fit, the column with the highest priority number
-/// is left out, until only the fill column is left.
-pub fn fitting_columns(columns: &[Col], width: f32, scroll_bar: f32) -> Vec<usize> {
+/// Which columns a table shows, and the room left over for widening them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fit {
+    /// The columns drawn (indices into the columns, in order).
+    pub visible: Vec<usize>,
+    /// Points the resizable columns may grow by together: a column dragged
+    /// wider stops before the fill column gets narrower than [`FILL_MIN`].
+    pub slack: f32,
+}
+
+/// The columns that fit in `width` points: while the starting widths don't
+/// fit, the column with the highest priority number is left out, until only
+/// the fill column is left.
+pub fn fitting_columns(columns: &[Col], width: f32, scroll_bar: f32) -> Fit {
     // Each column: its width, the cell margin and its separator line.
     let room = |c: &Col| c.width.unwrap_or(FILL_MIN) + CELL_MARGIN.sum().x + 1.0;
     let mut visible: Vec<usize> = (0..columns.len()).collect();
@@ -149,11 +166,13 @@ pub fn fitting_columns(columns: &[Col], width: f32, scroll_bar: f32) -> Vec<usiz
             None => break,
         }
     }
-    visible
+    let slack = (width - need(&visible)).max(0.0);
+    Fit { visible, slack }
 }
 
-/// The columns that fit the room `ui` has left.
-pub fn visible_columns(ui: &Ui, columns: &[Col]) -> Vec<usize> {
+/// The columns that fit the room `ui` has left. Compute it once a pass and
+/// use it for the table and for whatever names the left-out columns.
+pub fn fit(ui: &Ui, columns: &[Col]) -> Fit {
     let bar = ui.spacing().scroll.allocated_width();
     fitting_columns(columns, ui.available_width(), bar)
 }
@@ -181,15 +200,6 @@ pub fn row_stride(ui: &Ui) -> f32 {
     row_inner_height(ui) + CELL_MARGIN.sum().y
 }
 
-/// The title of a column with the sort arrow when the rows are sorted by it.
-pub fn title_text(col: &Col, sorted: Option<bool>) -> String {
-    match sorted {
-        None => col.title.to_owned(),
-        Some(false) => format!("{} ↑", col.title),
-        Some(true) => format!("{} ↓", col.title),
-    }
-}
-
 /// Draws the table; `cell(ui, row, column)` fills each visible cell.
 pub fn show(
     ui: &mut Ui,
@@ -202,7 +212,13 @@ pub fn show(
     let selected = nav.selected;
     let stride = row_stride(ui);
     let reveal = nav.reveal_offset(stride, nav.offset, nav.view);
-    let visible = visible_columns(ui, spec.columns);
+    let visible = spec.fit.visible.clone();
+    let resizable = visible
+        .iter()
+        .filter(|&&i| spec.columns[i].width.is_some())
+        .count()
+        .max(1);
+    let grow = spec.fit.slack / resizable as f32;
     #[cfg(test)]
     {
         out.header = vec![Rect::NOTHING; spec.columns.len()];
@@ -241,7 +257,10 @@ pub fn show(
         }
         for c in visible.iter().map(|&i| &spec.columns[i]) {
             builder = builder.column(match c.width {
-                Some(w) => Column::initial(w).at_least(20.0).clip(true).resizable(true),
+                Some(w) => Column::initial(w)
+                    .range(20.0..=w + grow)
+                    .clip(true)
+                    .resizable(true),
                 None => Column::remainder()
                     .at_least(FILL_MIN)
                     .clip(true)
@@ -257,19 +276,37 @@ pub fn show(
                     {
                         out.header[i] = ui.max_rect();
                     }
-                    let mut text = RichText::new(title_text(c, sorted)).strong();
-                    text = if sorted.is_some() {
-                        text.color(p.accent)
-                    } else {
-                        text.color(p.muted)
-                    };
-                    let layout = if c.numeric {
-                        Layout::right_to_left(Align::Center)
-                    } else {
-                        Layout::left_to_right(Align::Center)
-                    };
-                    ui.with_layout(layout, |ui| {
-                        ui.add(egui::Label::new(text).selectable(false).truncate());
+                    let color = if sorted.is_some() { p.accent } else { p.muted };
+                    let title = egui::Label::new(RichText::new(c.title).strong().color(color))
+                        .selectable(false)
+                        .truncate();
+                    // The arrow is drawn first and never truncated: in a
+                    // narrow column the title gives way, not the arrow.
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(descending) = sorted {
+                            let arrow = ui.add(
+                                egui::Label::new(
+                                    RichText::new(if descending { "↓" } else { "↑" })
+                                        .strong()
+                                        .color(color),
+                                )
+                                .selectable(false),
+                            );
+                            #[cfg(test)]
+                            {
+                                out.arrow = Some(arrow.rect);
+                            }
+                            #[cfg(not(test))]
+                            let _ = arrow;
+                        }
+                        if c.numeric {
+                            ui.add(title);
+                        } else {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(title);
+                            });
+                        }
                     });
                 });
                 let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -389,6 +426,24 @@ pub mod testing {
         [
             vec![Event::PointerMoved(pos), button(true)],
             vec![button(false)],
+        ]
+    }
+
+    /// The events of four passes that drag the primary button from `from`
+    /// by `dx` points to the right.
+    pub fn drag(from: Pos2, dx: f32) -> [Vec<Event>; 4] {
+        let to = from + vec2(dx, 0.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        [
+            vec![Event::PointerMoved(from), button(from, true)],
+            vec![Event::PointerMoved(from + vec2(dx / 2.0, 0.0))],
+            vec![Event::PointerMoved(to)],
+            vec![button(to, false)],
         ]
     }
 }

@@ -720,6 +720,8 @@ impl ProcessesView {
             ui.add_space(4.0);
         }
         self.rows();
+        // One answer to "which columns fit" for the count line and the table.
+        let fit = table::fit(ui, &COLUMNS);
         self.action_bar(ui, device, busy);
         if self.rows().is_empty() {
             if !self.loaded {
@@ -755,8 +757,7 @@ impl ProcessesView {
         } else {
             format!("{total} processes")
         };
-        let visible = table::visible_columns(ui, &COLUMNS);
-        let count = match table::hidden_sort_hint(&COLUMNS, &visible, self.sort.column()) {
+        let count = match table::hidden_sort_hint(&COLUMNS, &fit.visible, self.sort.column()) {
             Some(hint) => format!("{count} · {hint}"),
             None => count,
         };
@@ -773,6 +774,7 @@ impl ProcessesView {
         let spec = Spec {
             id: Id::unique(("processes-table", id, self.tree)),
             columns: &COLUMNS,
+            fit: &fit,
             sort: Some((sort, self.descending)),
             rows: total,
             keyboard: self.nav.focused,
@@ -1541,6 +1543,70 @@ mod tests {
                 assert!(
                     !t.visible.contains(&ProcSort::Ppid.column()),
                     "{width}: PPID goes first"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_widened_column_cannot_push_the_table_out_of_the_panel() {
+        let width = 420.0;
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        for _ in 0..3 {
+            pass_at(&ctx, &mut v, width, vec![]);
+        }
+        let t = v.last_table.as_ref().expect("a table");
+        let (pid, name) = (
+            t.header[ProcSort::Pid.column()],
+            t.header[ProcSort::Name.column()],
+        );
+        let before = pid.width();
+        let grip = egui::pos2((pid.right() + name.left()) / 2.0, pid.center().y);
+        for events in table::testing::drag(grip, 300.0) {
+            pass_at(&ctx, &mut v, width, events);
+        }
+        for _ in 0..2 {
+            pass_at(&ctx, &mut v, width, vec![]);
+        }
+        let t = v.last_table.as_ref().expect("a table");
+        let pid = t.header[ProcSort::Pid.column()];
+        assert!(
+            pid.width() > before + 1.0,
+            "the drag widened PID: {before} -> {}",
+            pid.width()
+        );
+        assert!(
+            t.rect.right() <= width + 0.5,
+            "the table fits: {:?}",
+            t.rect
+        );
+        for &col in &t.visible {
+            assert!(
+                t.header[col].right() <= t.rect.right() + 0.5,
+                "title {col} inside"
+            );
+        }
+        assert!(t.header[ProcSort::Name.column()].width() >= 120.0);
+    }
+
+    #[test]
+    fn the_sort_arrow_shows_in_narrow_columns() {
+        for width in [300.0, 420.0] {
+            for sort in [ProcSort::Pid, ProcSort::Cpu, ProcSort::Name] {
+                let ctx = egui::Context::default();
+                let mut v = loaded();
+                v.click_column(sort);
+                v.click_column(sort);
+                for _ in 0..3 {
+                    pass_at(&ctx, &mut v, width, vec![]);
+                }
+                let t = v.last_table.as_ref().expect("a table");
+                let header = t.header[sort.column()];
+                let arrow = t.arrow.expect("an arrow");
+                assert!(
+                    arrow.width() > 0.0 && header.contains_rect(arrow),
+                    "{width} {sort:?}: arrow {arrow:?} outside {header:?}"
                 );
             }
         }

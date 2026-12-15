@@ -201,6 +201,9 @@ pub struct FilesView {
     /// Where the action bar's buttons were drawn (tests click them).
     #[cfg(test)]
     pub bar: Vec<(&'static str, egui::Rect)>,
+    /// The bar's line of what the table leaves out (tests read it).
+    #[cfg(test)]
+    pub bar_detail: Option<String>,
 }
 
 impl FilesView {
@@ -745,8 +748,10 @@ impl FilesView {
                 muted(ui, format!("Opening {}…", truncate(&self.path, 60)));
             });
         }
+        // One answer to "which columns fit" for the bar, the hint and the table.
+        let fit = table::fit(ui, columns(self.show_columns));
         let mut action = ui
-            .add_enabled_ui(!loading, |ui| self.action_bar(ui, busy))
+            .add_enabled_ui(!loading, |ui| self.action_bar(ui, busy, &fit.visible))
             .inner;
         let total = self.order.len();
         let keys = ui.input_mut(|i| {
@@ -761,15 +766,15 @@ impl FilesView {
         {
             action = open_action(entry).or(action);
         }
-        let visible = table::visible_columns(ui, columns(self.show_columns));
         if let Some(hint) =
-            table::hidden_sort_hint(columns(self.show_columns), &visible, self.sort.column())
+            table::hidden_sort_hint(columns(self.show_columns), &fit.visible, self.sort.column())
         {
             muted(ui, hint);
         }
         let spec = Spec {
             id: Id::unique(("files-table", id, self.show_columns)),
             columns: columns(self.show_columns),
+            fit: &fit,
             sort: Some((self.sort.column(), self.descending)),
             rows: total,
             keyboard: self.nav.focused && !loading,
@@ -822,9 +827,12 @@ impl FilesView {
 
     /// The buttons for the selected item: Open or View, Pull, Rename,
     /// Delete, and a menu with Copy path. Delete only asks.
-    fn action_bar(&mut self, ui: &mut Ui, busy: &Busy) -> Option<RowAction> {
+    fn action_bar(&mut self, ui: &mut Ui, busy: &Busy, visible: &[usize]) -> Option<RowAction> {
         #[cfg(test)]
-        self.bar.clear();
+        {
+            self.bar.clear();
+            self.bar_detail = None;
+        }
         let Some(entry) = self.selected_entry().cloned() else {
             muted(ui, "Select an item to open, pull, rename or delete it.");
             return None;
@@ -906,9 +914,18 @@ impl FilesView {
                 .truncate(),
             );
         });
+        // What the table leaves out of a narrow panel, under the buttons.
+        let detail = dropped_text(&entry, visible, self.show_columns);
+        if let Some(detail) = &detail {
+            ui.add(
+                Label::new(RichText::new(detail).color(crate::theme::palette_of(ui).muted))
+                    .truncate(),
+            );
+        }
         #[cfg(test)]
         {
             self.bar = bar;
+            self.bar_detail = detail;
         }
         action
     }
@@ -1183,6 +1200,28 @@ fn kind_glyph(ui: &mut Ui, kind: FileKind) {
 /// Fills one cell of an entry's row: the name (with its glyph, or the
 /// rename field), size, date, mode, owner, group or label. Returns an
 /// action from the rename field.
+/// The values of the selected item's columns the table leaves out (with
+/// Columns on), for the line under the bar: "-rw-r--r-- · root · root".
+fn dropped_text(entry: &FileEntry, visible: &[usize], all: bool) -> Option<String> {
+    let parts: Vec<String> = FileSort::ALL[..columns(all).len()]
+        .iter()
+        .filter(|s| **s != FileSort::Name && !visible.contains(&s.column()))
+        .map(|s| match s {
+            FileSort::Name => String::new(),
+            FileSort::Size => size_text(entry),
+            FileSort::Modified => truncate(&entry.modified, 24),
+            FileSort::Mode => truncate(&entry.mode, 12),
+            FileSort::Owner => truncate(&entry.owner, 32),
+            FileSort::Group => truncate(&entry.group, 32),
+            FileSort::Label => entry
+                .context
+                .as_deref()
+                .map_or_else(|| "—".to_owned(), |c| truncate(c, 80)),
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn entry_cell(
     ui: &mut Ui,
     entry: &FileEntry,
@@ -1636,6 +1675,37 @@ mod tests {
                 "{width}"
             );
         }
+    }
+
+    #[test]
+    fn the_bar_shows_what_a_narrow_table_leaves_out() {
+        let mut v = mixed_view();
+        v.show_columns = true;
+        v.nav.click(3);
+        let entry = v.selected_entry().cloned().expect("b.txt");
+        // Name, size and date shown: mode, owner, group and label in the bar.
+        let text = dropped_text(&entry, &[0, 1, 2], true).expect("a line");
+        assert_eq!(
+            text,
+            format!(
+                "{} · {} · {} · {}",
+                entry.mode,
+                entry.owner,
+                entry.group,
+                entry.context.clone().unwrap_or_else(|| "—".into())
+            )
+        );
+        assert_eq!(dropped_text(&entry, &[0, 1, 2, 3, 4, 5, 6], true), None);
+        assert_eq!(dropped_text(&entry, &[0, 1, 2], false), None, "Columns off");
+        // In a 420 pt panel the bar says it.
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            pass_with(&ctx, &mut v, 420.0, &Busy::default(), vec![]);
+        }
+        let visible = v.last_table.as_ref().expect("table").visible.clone();
+        assert!(visible.len() < COLUMNS.len());
+        assert_eq!(v.bar_detail, dropped_text(&entry, &visible, true));
+        assert!(v.bar_detail.is_some());
     }
 
     #[test]

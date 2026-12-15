@@ -272,8 +272,9 @@ fn parse_tenths(t: &str) -> Option<u32> {
 /// name is skipped.
 pub fn parse_ps(out: &str) -> Vec<ProcessInfo> {
     let mut cols: Vec<PsCol> = PS_OLD_COLUMNS.to_vec();
-    // Only a header before the first row counts: a later "header" can't
-    // change how the rows are read.
+    // Only a header before the first process row counts: a later "header"
+    // can't change how the rows are read (noise lines before it don't count
+    // as rows).
     let mut rows_seen = false;
     out.lines()
         .filter_map(|l| {
@@ -281,40 +282,44 @@ pub fn parse_ps(out: &str) -> Vec<ProcessInfo> {
                 cols = header;
                 return None;
             }
-            if !l.trim().is_empty() {
-                rows_seen = true;
-            }
-            let mut rest = l;
-            let (mut pid, mut ppid, mut user, mut state) = (None, None, "", "");
-            let (mut rss_kb, mut cpu_tenths) = (None, None);
-            for col in &cols {
-                let (value, r) = next_field(rest)?;
-                rest = r;
-                match col {
-                    PsCol::Pid => pid = value.parse::<u32>().ok(),
-                    PsCol::Ppid => ppid = value.parse::<u32>().ok(),
-                    PsCol::User => user = value,
-                    PsCol::State => state = value,
-                    PsCol::Rss => rss_kb = parse_kib(value),
-                    PsCol::Cpu => cpu_tenths = parse_tenths(value),
-                    PsCol::Other => {}
-                }
-            }
-            let name = rest.trim();
-            if name.is_empty() {
-                return None;
-            }
-            Some(ProcessInfo {
-                pid: pid?,
-                ppid: ppid?,
-                user: cap(user),
-                state: cap(state),
-                name: cap(name),
-                rss_kb,
-                cpu_tenths,
-            })
+            let row = ps_row(l, &cols)?;
+            rows_seen = true;
+            Some(row)
         })
         .collect()
+}
+
+/// One `ps` row read in the order of `cols`; `None` for a line that isn't one.
+fn ps_row(l: &str, cols: &[PsCol]) -> Option<ProcessInfo> {
+    let mut rest = l;
+    let (mut pid, mut ppid, mut user, mut state) = (None, None, "", "");
+    let (mut rss_kb, mut cpu_tenths) = (None, None);
+    for col in cols {
+        let (value, r) = next_field(rest)?;
+        rest = r;
+        match col {
+            PsCol::Pid => pid = value.parse::<u32>().ok(),
+            PsCol::Ppid => ppid = value.parse::<u32>().ok(),
+            PsCol::User => user = value,
+            PsCol::State => state = value,
+            PsCol::Rss => rss_kb = parse_kib(value),
+            PsCol::Cpu => cpu_tenths = parse_tenths(value),
+            PsCol::Other => {}
+        }
+    }
+    let name = rest.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(ProcessInfo {
+        pid: pid?,
+        ppid: ppid?,
+        user: cap(user),
+        state: cap(state),
+        name: cap(name),
+        rss_kb,
+        cpu_tenths,
+    })
 }
 
 /// Whether `t` is what `ls -l` prints as the size column: digits, or
@@ -731,6 +736,15 @@ mod tests {
         assert_eq!((odd[0].rss_kb, odd[0].cpu_tenths), (Some(1536), Some(1000)));
         assert_eq!((odd[1].rss_kb, odd[1].cpu_tenths), (None, None));
         assert_eq!((odd[2].rss_kb, odd[2].cpu_tenths), (None, Some(12)));
+    }
+
+    #[test]
+    fn noise_before_the_header_does_not_hide_it() {
+        let out = format!("WARNING: linker: libfoo.so has text relocations\n{PS_A_EXTENDED}");
+        let p = parse_ps(&out);
+        assert_eq!(p.len(), parse_ps(PS_A_EXTENDED).len());
+        let init = p.iter().find(|x| x.pid == 1).expect("init");
+        assert_eq!((init.rss_kb, init.name.as_str()), (Some(11204), "init"));
     }
 
     #[test]

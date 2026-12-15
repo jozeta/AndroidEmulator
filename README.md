@@ -400,7 +400,8 @@ columns and those two show "—".
 device said where it points; hidden dot-files are slightly dimmed), **Size** (right-aligned, KB,
 MB, GB; "—" for folders) and **Modified**, plus **Mode**, **Owner**, **Group** and **SELinux
 label** with **Columns** on (in a narrow panel the SELinux label is left out first, then Group,
-Owner and Mode, so Name keeps at least 120 points). Folders always come first; click a title to sort
+Owner and Mode, so Name keeps at least 120 points; the bar for the selected item then shows the
+left-out values on a line under its buttons). Folders always come first; click a title to sort
 by it (Name at first) and again to reverse, and drag the lines between titles to resize the columns.
 Sorting by Size orders the files only; folders, then links and other items, stay by name. Reading
 the same folder again keeps the selected row. Both kinds of device
