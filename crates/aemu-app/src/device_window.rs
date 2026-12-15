@@ -910,6 +910,11 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // Decided before any widget runs: Enter in the snapshot name field must
     // not also reach the device when the field loses focus this pass.
     let popup_open = egui::Popup::is_any_open(&ctx);
+    // A list gives the keyboard up to a text field that has it (Enter,
+    // Escape, Home and End are the field's), and when its panel isn't shown.
+    if !st.panel_visible || ctx.text_edit_focused() {
+        st.tools.release_keys();
+    }
     // A press outside the panel gives a list's keyboard back to the screen.
     if st.panel_visible
         && ctx.input(|i| i.pointer.primary_pressed())
@@ -3813,6 +3818,64 @@ mod tests {
         lock(&w.state).tools.apps.nav.focused = true;
         click_at(&ctx, &w, wide, Pos2::new(100.0, 300.0), 1.2);
         assert!(!lock(&w.state).tools.apps.nav.focused);
+    }
+
+    /// The Apps tab with two rows, the first one clicked (so the list has the
+    /// keyboard).
+    fn apps_list_with_the_keyboard(ctx: &Context) -> (DeviceWindow, Vec2) {
+        let (w, wide) = settled_panel(ctx, PanelKind::Apps);
+        let app = |p: &str| aemu_core::PackageInfo {
+            package: p.into(),
+            apk_path: format!("/data/app/{p}/base.apk"),
+        };
+        w.apply_tool(ToolUpdate::Apps(vec![app("com.a.one"), app("com.b.two")]));
+        pass_in(ctx, &w, vec![], 1.1, wide, None);
+        let (_, output) = run_pass(ctx, &w, vec![], 1.12, wide, None);
+        let row = text_rect(&output, "com.a.one").expect("row drawn").center();
+        click_at(ctx, &w, wide, row, 1.2);
+        assert!(
+            lock(&w.state).tools.apps.nav.focused,
+            "the list has the keyboard"
+        );
+        (w, wide)
+    }
+
+    #[test]
+    fn closing_the_panel_gives_a_list_its_keyboard_back_to_the_device() {
+        let ctx = Context::default();
+        let (w, wide) = apps_list_with_the_keyboard(&ctx);
+        pass_in(&ctx, &w, command_key(egui::Key::D, false), 1.4, wide, None);
+        assert_eq!(lock(&w.state).tools.panel, None, "⌘D closes the panel");
+        assert!(!lock(&w.state).tools.has_list_keys());
+        let out = pass_in(&ctx, &w, vec![key(egui::Key::ArrowDown)], 1.6, wide, None).0;
+        assert!(
+            out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "the arrow reaches the device: {out:?}"
+        );
+    }
+
+    #[test]
+    fn a_list_does_not_take_the_keys_of_a_text_field_that_has_the_keyboard() {
+        let ctx = Context::default();
+        let (w, wide) = apps_list_with_the_keyboard(&ctx);
+        let filter = ctx
+            .read_response(crate::panels::apps::filter_id("d"))
+            .expect("filter drawn")
+            .rect
+            .center();
+        click_at(&ctx, &w, wide, filter, 1.3);
+        pass_in(&ctx, &w, vec![], 1.4, wide, None);
+        assert!(ctx.text_edit_focused());
+        assert!(
+            !lock(&w.state).tools.apps.nav.focused,
+            "the field has the keyboard, the list lets go"
+        );
+        // Enter in the field doesn't open the selected row.
+        let out = pass_in(&ctx, &w, vec![key(egui::Key::Enter)], 1.5, wide, None).0;
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Tool { .. })),
+            "{out:?}"
+        );
     }
 
     #[test]

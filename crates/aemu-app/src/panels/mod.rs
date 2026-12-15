@@ -206,6 +206,9 @@ pub struct Tools {
     /// A file picker a tab asked for; the window opens it once its lock is
     /// released.
     pub pick: Option<Pick>,
+    /// How tall the strips over the panel's bottom were in the last pass (0
+    /// when there are none): the tab leaves that room at its bottom.
+    strip_height: f32,
 }
 
 impl Default for Tools {
@@ -226,6 +229,7 @@ impl Default for Tools {
             shell: ShellView::default(),
             adb: AdbView::default(),
             pick: None,
+            strip_height: 0.0,
         }
     }
 }
@@ -233,6 +237,8 @@ impl Default for Tools {
 impl Tools {
     /// Opens the panel on its last tab, or closes it.
     pub fn toggle(&mut self) {
+        // A list's keyboard goes with the panel.
+        self.release_keys();
         self.panel = match self.panel {
             Some(_) => None,
             None => Some(self.last),
@@ -267,10 +273,11 @@ impl Tools {
 
     /// Whether a panel list has the keyboard (a row was clicked).
     pub fn has_list_keys(&self) -> bool {
-        self.apps.nav.focused
-            || self.logcat.nav.focused
-            || self.processes.nav.focused
-            || self.files.nav.focused
+        self.panel.is_some()
+            && (self.apps.nav.focused
+                || self.logcat.nav.focused
+                || self.processes.nav.focused
+                || self.files.nav.focused)
     }
 
     /// Gives the keyboard back to the device screen.
@@ -367,6 +374,7 @@ impl Tools {
     /// The panel closed (or the window left it): the log stops streaming and
     /// the shell closes.
     pub fn panel_closed(&mut self, id: &str, out: &mut Vec<Command>) {
+        self.release_keys();
         self.logcat.panel_closed(id, out);
         self.shell.panel_closed(id, out);
         self.adb.panel_closed(id, out);
@@ -446,10 +454,11 @@ impl Tools {
             .cloned();
         let transfer = self.busy.transfer();
         if message.is_none() && transfer.is_none() {
+            self.strip_height = 0.0;
             return;
         }
         self.repaint_for_notice(ctx, now);
-        egui::Area::new(egui::Id::unique(("panel-strips", id)))
+        let shown = egui::Area::new(egui::Id::unique(("panel-strips", id)))
             .order(egui::Order::Foreground)
             .fixed_pos(bottom_left)
             .pivot(egui::Align2::LEFT_BOTTOM)
@@ -496,6 +505,12 @@ impl Tools {
                     }
                 }
             });
+        // The tab leaves this room free from the next pass on.
+        let height = shown.response.rect.height();
+        if (height - self.strip_height).abs() > 0.5 {
+            self.strip_height = height;
+            ctx.request_repaint();
+        }
     }
 
     /// Asks for a pass when the info notice on screen expires.
@@ -549,14 +564,23 @@ impl Tools {
         let first = out.len();
         let focus_input = std::mem::take(&mut self.focus_input);
         let busy = self.busy.clone();
-        match kind {
-            PanelKind::Apps => self.apps.ui(ui, id, device, &busy, &mut self.pick, out),
-            PanelKind::Logcat => self.logcat.ui(ui, id, &busy, out),
-            PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
-            PanelKind::Files => self.files.ui(ui, id, device, &busy, &mut self.pick, out),
-            PanelKind::Shell => self.shell.ui(ui, id, device, focus_input, out),
-            PanelKind::Adb => self.adb.ui(ui, id, focus_input, out),
+        // The strips float over the bottom of the panel; the tab ends above
+        // them, so they never cover its last rows (nothing above moves).
+        let mut room = ui.available_rect_before_wrap();
+        room.max.y = (room.max.y - self.strip_height).max(room.min.y + 40.0);
+        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
+        {
+            let ui = &mut body;
+            match kind {
+                PanelKind::Apps => self.apps.ui(ui, id, device, &busy, &mut self.pick, out),
+                PanelKind::Logcat => self.logcat.ui(ui, id, &busy, out),
+                PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
+                PanelKind::Files => self.files.ui(ui, id, device, &busy, &mut self.pick, out),
+                PanelKind::Shell => self.shell.ui(ui, id, device, focus_input, out),
+                PanelKind::Adb => self.adb.ui(ui, id, focus_input, out),
+            }
         }
+        ui.allocate_rect(body.min_rect(), egui::Sense::hover());
         for c in &out[first..] {
             if let Command::Tool { cmd, .. } = c
                 && let Some(key) = cmd.action_key()
@@ -797,6 +821,34 @@ mod tests {
             assert_eq!(plain, with_info, "{kind:?}");
             assert_eq!(plain, with_error, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_notice_leaves_room_at_the_bottom_of_a_list_so_it_covers_no_row() {
+        use aemu_core::{LogLevel, LogLine};
+        let log = |n: usize| LogLine {
+            time: "12-15 10:00:00.000".into(),
+            pid: 1,
+            tid: 1,
+            level: LogLevel::Info,
+            tag: "T".into(),
+            message: format!("line {n}"),
+            process: None,
+        };
+        let lines = move |t: &mut Tools| t.apply(ToolUpdate::Logcat((0..80).map(log).collect()));
+        let plain = filled(lines, PanelKind::Logcat);
+        let with_notice = filled(
+            move |t| {
+                lines(t);
+                t.apply(ToolUpdate::Done("Saved the log".into()));
+            },
+            PanelKind::Logcat,
+        );
+        assert_eq!(plain.1, with_notice.1, "the panel is as tall as before");
+        assert!(
+            with_notice.0 < plain.0 - 15.0,
+            "the list ends above the strip: {plain:?} {with_notice:?}"
+        );
     }
 
     #[test]
