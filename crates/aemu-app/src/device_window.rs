@@ -9,7 +9,10 @@
 //! while the lock is held and sent after it is released.
 
 use crate::model::{format_bytes, is_active, valid_snapshot_name};
-use crate::panels::{self, PANEL_WIDTH, Tools, drop_commands, plan_drop, window_size_with_panel};
+use crate::panels::{
+    self, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MIN_PANEL_WIDTH, Tools, drop_commands, plan_drop,
+    window_size_with_panel,
+};
 use crate::pickers::{self, Pick};
 use crate::shortcuts::{self, ShortcutAction};
 use crate::theme::{self, Palette};
@@ -28,6 +31,7 @@ use egui::{
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -571,6 +575,19 @@ pub struct WindowState {
     notice_press: bool,
     /// A panel text field had the keyboard at the end of the last pass.
     text_was_focused: bool,
+    /// The panel's width in points: what the window has beyond the screen
+    /// and the toolbar. Taken from `shared_width` when the panel opens and
+    /// followed while the window is resized.
+    panel_width: f32,
+    /// The width shared by every window (and saved); `None` in tests.
+    shared_width: Option<Arc<AtomicU16>>,
+    /// The window is resizable in width (the panel is settled).
+    resize_locked: bool,
+    /// The width changed (window time) and isn't saved yet.
+    panel_dirty: Option<f64>,
+    /// A drag of the grip on the panel's edge: where the pointer was and
+    /// how wide the panel was when it began.
+    grip: Option<(f32, f32)>,
 }
 
 /// The window growing or shrinking in width for the panel; the height is
@@ -658,6 +675,11 @@ impl DeviceWindow {
                 narrowing: None,
                 notice_press: false,
                 text_was_focused: false,
+                panel_width: DEFAULT_PANEL_WIDTH,
+                shared_width: None,
+                resize_locked: false,
+                panel_dirty: None,
+                grip: None,
             })),
         }
     }
@@ -669,6 +691,17 @@ impl DeviceWindow {
     /// Hands over a frame read from the core's frame store.
     pub fn push_frame(&self, frame: Arc<Frame>) {
         accept_frame(&mut lock(&self.state), frame);
+    }
+
+    /// Shares the panel width with the other windows: the panel opens at the
+    /// value in `cell` and a width chosen here is stored in it.
+    pub fn with_panel_width(self, cell: Arc<AtomicU16>) -> Self {
+        {
+            let mut st = lock(&self.state);
+            st.panel_width = f32::from(aemu_core::clamp_panel_width(cell.load(Ordering::Relaxed)));
+            st.shared_width = Some(cell);
+        }
+        self
     }
 
     /// Fetches frames from `source` in the window's own passes.
@@ -882,6 +915,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // it (or, if it stays narrower, after being asked twice); until then
     // (and while it narrows) the room is blank.
     let room = panel_room(&ctx, st, now);
+    adopt_panel_width(&ctx, st, room, now, out);
     st.panel_visible = (st.panel_shown || st.panel_slide.is_some()) && room >= 1.0;
     let squeeze = st.panel_shown && panel_fits(&ctx, st, room, now);
     if room >= 1.0 {
@@ -901,9 +935,12 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
             .show(ui, |ui| ui.set_min_size(ui.max_rect().size()))
             .response
             .rect;
+        if visible && contents && panel_settled(st) {
+            panel_grip(&ctx, ui, st, panel_rect);
+        }
         if visible && contents {
             let width = if full {
-                PANEL_WIDTH - 20.0
+                st.panel_width - 20.0
             } else {
                 panel_rect.width() - 20.0
             };
@@ -926,6 +963,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // toggled it.
     sync_panel(&ctx, st, running, now);
     drive_slide(&ctx, st, now);
+    sync_resizable(&ctx, st);
     if panel_was_shown && !st.panel_shown {
         st.tools.panel_closed(id, out);
     }
@@ -997,7 +1035,9 @@ fn layout_display(st: &WindowState) -> (u32, u32) {
 /// device's on-screen size; turning back restores the previous size
 /// exactly. Returns the new size.
 fn turn_window(ctx: &Context, st: &mut WindowState, landscape: bool) -> Vec2 {
-    let chrome = panels::chrome(st.panel_shown);
+    // The locked height would hold the turned window back.
+    release_resize(ctx, st);
+    let chrome = panels::chrome(shown_width(st));
     let window = ctx.content_rect().size();
     let size = match st.turned.take() {
         Some(t) if (window - t.to).length() < 1.0 => t.from,
@@ -1019,7 +1059,7 @@ fn turn_window(ctx: &Context, st: &mut WindowState, landscape: bool) -> Vec2 {
     };
     st.landscape = landscape;
     if st.panel_left.is_some() {
-        st.panel_left = Some(left_of(size, st.panel_shown));
+        st.panel_left = Some(left_of(size, shown_width(st)));
     }
     st.panel_slide = None;
     if st.panel_shown {
@@ -1042,7 +1082,7 @@ fn turn_to_frames(
 ) {
     let size = turn_window(ctx, st, landscape);
     let display = layout_display(st);
-    let area = Rect::from_min_size(Pos2::ZERO, size - panels::chrome(st.panel_shown));
+    let area = Rect::from_min_size(Pos2::ZERO, size - panels::chrome(shown_width(st)));
     let px = fit_rect(area, display).size() * ctx.pixels_per_point();
     if let Some((width, height)) = stream_size(px, display)
         && st.sizer.request_now((width, height))
@@ -1094,7 +1134,7 @@ fn natural_screen(ctx: &Context, st: &mut WindowState) -> Vec2 {
             let window = ctx.content_rect().size();
             let area = st
                 .screen_area
-                .map_or(window - panels::chrome(st.panel_shown), |a| a.size());
+                .map_or(window - panels::chrome(shown_width(st)), |a| a.size());
             let screen = fit_rect(Rect::from_min_size(Pos2::ZERO, area), display);
             let scale = screen.width() / display.0.max(1) as f32;
             st.scale = Some(scale);
@@ -1113,15 +1153,21 @@ fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool, now: f64) {
         return;
     }
     let window = ctx.content_rect().size();
+    // The window is about to be sized: no longer held to one height.
+    release_resize(ctx, st);
+    if want && let Some(cell) = &st.shared_width {
+        st.panel_width = f32::from(aemu_core::clamp_panel_width(cell.load(Ordering::Relaxed)));
+    }
     let size = match st.widened.take() {
         Some(t) if !want && (window - t.to).length() < 1.0 => t.from,
         _ => {
-            let size = window_size_with_panel(natural_screen(ctx, st), want, st.monitor);
+            let panel = if want { st.panel_width } else { 0.0 };
+            let size = window_size_with_panel(natural_screen(ctx, st), panel, st.monitor);
             if want {
                 // While a slide runs the window is somewhere in between: the
                 // way back is the true closed layout, not that width.
                 let from = if st.panel_slide.is_some() {
-                    window_size_with_panel(natural_screen(ctx, st), false, st.monitor)
+                    window_size_with_panel(natural_screen(ctx, st), 0.0, st.monitor)
                 } else {
                     window
                 };
@@ -1131,7 +1177,7 @@ fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool, now: f64) {
         }
     };
     st.panel_shown = want;
-    st.panel_left = Some(left_of(size, want));
+    st.panel_left = Some(left_of(size, if want { st.panel_width } else { 0.0 }));
     st.panel_partial = false;
     st.narrowing = (!want).then_some((window.x, now));
     // Only the size: the window keeps its left and top edges, so it grows
@@ -1172,9 +1218,141 @@ fn drive_slide(ctx: &Context, st: &mut WindowState, now: f64) {
     }
 }
 
-/// The width of the screen and the toolbar in a window of `size`.
-fn left_of(size: Vec2, panel_open: bool) -> f32 {
-    size.x - if panel_open { PANEL_WIDTH } else { 0.0 }
+/// The width of the screen and the toolbar in a window of `size` with a
+/// panel `panel` points wide.
+fn left_of(size: Vec2, panel: f32) -> f32 {
+    size.x - panel
+}
+
+/// The panel's width while it is open, else 0.
+fn shown_width(st: &WindowState) -> f32 {
+    if st.panel_shown { st.panel_width } else { 0.0 }
+}
+
+/// The panel is open and the window has its width (not sliding, waiting for
+/// the system, or squeezed): the width can be changed by hand.
+fn panel_settled(st: &WindowState) -> bool {
+    st.panel_shown
+        && st.panel_slide.is_none()
+        && st.panel_asked.is_none()
+        && !st.panel_partial
+        && st.panel_left.is_some()
+}
+
+/// The widest the panel can be made: the limit, or what fits the monitor.
+fn widest_panel(st: &WindowState, left: f32) -> f32 {
+    let fits = st
+        .monitor
+        .filter(|m| m.x > 0.0)
+        .map_or(MAX_PANEL_WIDTH, |m| m.x * MAX_WIDTH_SHARE - left);
+    MAX_PANEL_WIDTH.min(fits).max(MIN_PANEL_WIDTH)
+}
+
+/// Height cap that lifts the lock again.
+const NO_LIMIT: f32 = 16_384.0;
+
+/// Lets the window be resized in width only while the panel is settled:
+/// the height is held and the width kept between the least and the widest
+/// panel. Sent once per change.
+fn sync_resizable(ctx: &Context, st: &mut WindowState) {
+    let settled = panel_settled(st);
+    if settled && !st.resize_locked {
+        let (left, height) = (st.panel_left.unwrap_or(0.0), ctx.content_rect().height());
+        ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(
+            left + MIN_PANEL_WIDTH,
+            height,
+        )));
+        ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(vec2(
+            left + widest_panel(st, left),
+            height,
+        )));
+        st.resize_locked = true;
+    } else if !settled {
+        release_resize(ctx, st);
+    }
+}
+
+/// Back to a window that can't be resized by hand and has no size limits
+/// (a program-made size change follows).
+fn release_resize(ctx: &Context, st: &mut WindowState) {
+    if st.resize_locked {
+        ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::ZERO));
+        ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(Vec2::splat(NO_LIMIT)));
+        st.resize_locked = false;
+    }
+}
+
+/// Follows the window's width while the panel is settled: the panel is
+/// whatever the window has beyond the screen and the toolbar (within its
+/// limits). The width is shared with the other windows at once and saved
+/// once it has stayed the same for a moment.
+fn adopt_panel_width(
+    ctx: &Context,
+    st: &mut WindowState,
+    room: f32,
+    now: f64,
+    out: &mut Vec<Command>,
+) {
+    if !panel_settled(st) {
+        return;
+    }
+    let left = st.panel_left.unwrap_or(0.0);
+    let width = room.clamp(MIN_PANEL_WIDTH, widest_panel(st, left)).round();
+    if (width - st.panel_width).abs() >= 0.5 {
+        st.panel_width = width;
+        st.panel_dirty = Some(now);
+        if let Some(cell) = &st.shared_width {
+            cell.store(width as u16, Ordering::Relaxed);
+        }
+        // Closing puts the window back to the size it had before opening:
+        // what it is now is the size to recognise when it comes to that.
+        let window = ctx.content_rect().size();
+        if let Some(turn) = &mut st.widened {
+            turn.to = window;
+        }
+    }
+    if let Some(at) = st.panel_dirty
+        && st.grip.is_none()
+    {
+        if now - at >= RESIZE_SETTLE {
+            out.push(Command::SetPanelWidth(st.panel_width as u16));
+            st.panel_dirty = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64(RESIZE_SETTLE));
+        }
+    }
+}
+
+/// The thin grip on the panel's left edge: dragging it right or left makes
+/// the window (and so the panel) wider or narrower, as dragging the window's
+/// edge does.
+fn panel_grip(ctx: &Context, ui: &mut Ui, st: &mut WindowState, panel: Rect) {
+    const GRIP_WIDTH: f32 = 6.0;
+    let rect = Rect::from_min_max(panel.min, egui::pos2(panel.min.x + GRIP_WIDTH, panel.max.y));
+    let response = ui.interact(rect, ui.scope_id().with("panel-grip"), Sense::drag());
+    if response.hovered() || response.dragged() {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if response.is_pointer_button_down_on() {
+        let pointer = ctx.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
+        if st.grip.is_none() {
+            st.grip = pointer.0.map(|p| (p.x, st.panel_width));
+        }
+        if let (Some((x0, w0)), Some(at)) = (st.grip, pointer.1) {
+            let left = st.panel_left.unwrap_or(0.0);
+            let target = (w0 + at.x - x0)
+                .clamp(MIN_PANEL_WIDTH, widest_panel(st, left))
+                .round();
+            let window = ctx.content_rect().size();
+            if (left + target - window.x).abs() >= 0.5 {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(left + target, window.y)));
+            }
+        }
+    } else {
+        st.grip = None;
+    }
 }
 
 /// The width right of the toolbar kept for the panel: the window's width
@@ -1211,7 +1389,7 @@ fn panel_room(ctx: &Context, st: &mut WindowState, now: f64) -> f32 {
 /// the first), and only if there is room enough to use. The window is asked
 /// again here. Never over the screen: the room is right of the toolbar.
 fn panel_fits(ctx: &Context, st: &mut WindowState, room: f32, now: f64) -> bool {
-    if room >= PANEL_WIDTH - PANEL_SLACK {
+    if room >= st.panel_width - PANEL_SLACK {
         st.panel_asked = None;
         st.panel_partial = false;
         return false;
@@ -3515,7 +3693,7 @@ mod tests {
             portrait,
             monitor,
         );
-        let with_panel = vec2(portrait.x + crate::panels::PANEL_WIDTH, portrait.y);
+        let with_panel = vec2(portrait.x + crate::panels::DEFAULT_PANEL_WIDTH, portrait.y);
         assert_eq!(inner_sizes(&viewport), [with_panel]);
         pass_in(&ctx, &w, vec![], 1.2, with_panel, monitor);
         assert_eq!(screen(&w).size(), before);
@@ -3528,7 +3706,7 @@ mod tests {
         assert_eq!(
             landscape,
             vec2(
-                before.y + TOOLBAR_WIDTH + crate::panels::PANEL_WIDTH,
+                before.y + TOOLBAR_WIDTH + crate::panels::DEFAULT_PANEL_WIDTH,
                 before.x + NAV_BAR_HEIGHT
             )
         );
@@ -3550,6 +3728,334 @@ mod tests {
         assert_eq!(inner_sizes(&viewport), [portrait]);
         pass_in(&ctx, &w, vec![], 2.3, portrait, monitor);
         assert_eq!(screen(&w).size(), before);
+    }
+
+    /// A window with the panel open at its default width and settled, on a
+    /// 1600x1000 monitor: (window, portrait size, screen rect before opening).
+    fn settled_panel_window(
+        ctx: &Context,
+        cell: Option<Arc<AtomicU16>>,
+    ) -> (DeviceWindow, Vec2, Rect) {
+        let monitor = Some(vec2(1600.0, 1000.0));
+        let mut w = DeviceWindow::new(device("d", RunState::Running), monitor);
+        if let Some(cell) = cell {
+            w = w.with_panel_width(cell);
+        }
+        let portrait = w.initial_size;
+        push(&w, 338, 750);
+        pass_in(ctx, &w, vec![], 1.0, portrait, monitor);
+        let screen = lock(&w.state).screen_area.expect("screen drawn");
+        pass_in(
+            ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        let width = lock(&w.state).panel_width;
+        let open = vec2(portrait.x + width, portrait.y);
+        pass_in(ctx, &w, vec![], 1.2, open, monitor);
+        pass_in(ctx, &w, vec![], 1.3, open, monitor);
+        (w, portrait, screen)
+    }
+
+    const MONITOR: Vec2 = vec2(1600.0, 1000.0);
+
+    /// The widest panel on `MONITOR` for a window whose screen and toolbar
+    /// are `left` wide.
+    fn widest_panel(left: f32) -> f32 {
+        1000.0f32.min(MONITOR.x * 0.9 - left)
+    }
+
+    #[test]
+    fn the_window_is_resizable_in_width_only_while_the_panel_is_settled() {
+        let ctx = Context::default();
+        let monitor = Some(MONITOR);
+        let w = DeviceWindow::new(device("d", RunState::Running), monitor);
+        let portrait = w.initial_size;
+        push(&w, 338, 750);
+        pass_in(&ctx, &w, vec![], 1.0, portrait, monitor);
+        let resizable = |v: &[ViewportCommand]| {
+            v.iter().rev().find_map(|c| match c {
+                ViewportCommand::Resizable(r) => Some(*r),
+                _ => None,
+            })
+        };
+        // While the window is on its way to the panel's width: locked.
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        assert_ne!(resizable(&viewport_of(&output)), Some(true));
+        let open = vec2(portrait.x + 440.0, portrait.y);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.2, open, monitor);
+        let v = viewport_of(&output);
+        assert_eq!(resizable(&v), Some(true), "{v:?}");
+        // Height locked; width from the least panel to the widest that fits.
+        let min = v.iter().find_map(|c| match c {
+            ViewportCommand::MinInnerSize(s) => Some(*s),
+            _ => None,
+        });
+        let max = v.iter().find_map(|c| match c {
+            ViewportCommand::MaxInnerSize(s) => Some(*s),
+            _ => None,
+        });
+        assert_eq!(min, Some(vec2(portrait.x + 320.0, portrait.y)), "{v:?}");
+        assert_eq!(
+            max,
+            Some(vec2(portrait.x + widest_panel(portrait.x), portrait.y)),
+            "{v:?}"
+        );
+        // Sent once, not on every pass.
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.3, open, monitor);
+        assert_eq!(resizable(&viewport_of(&output)), None);
+    }
+
+    #[test]
+    fn resizing_changes_only_the_panel_width_and_keeps_the_screen() {
+        let ctx = Context::default();
+        let monitor = Some(MONITOR);
+        let cell = Arc::new(AtomicU16::new(440));
+        let (w, portrait, before) = settled_panel_window(&ctx, Some(cell.clone()));
+        let screen = |w: &DeviceWindow| lock(&w.state).screen_area.expect("screen drawn");
+        assert_eq!(screen(&w).size(), before.size());
+        let wider = vec2(portrait.x + 600.0, portrait.y);
+        pass_in(&ctx, &w, vec![], 2.0, wider, monitor);
+        assert_eq!(screen(&w), before);
+        assert_eq!(lock(&w.state).panel_width, 600.0);
+        assert_eq!(cell.load(Ordering::Relaxed), 600);
+        // The width is remembered once the window has stayed that wide for a moment.
+        let (out, _) = pass_in(&ctx, &w, vec![], 2.1, wider, monitor);
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::SetPanelWidth(_))),
+            "{out:?}"
+        );
+        let (out, _) = pass_in(&ctx, &w, vec![], 2.6, wider, monitor);
+        let saved: Vec<_> = out
+            .iter()
+            .filter(|c| matches!(c, Command::SetPanelWidth(_)))
+            .collect();
+        assert!(
+            matches!(saved.as_slice(), [Command::SetPanelWidth(600)]),
+            "{out:?}"
+        );
+        let (out, _) = pass_in(&ctx, &w, vec![], 3.0, wider, monitor);
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::SetPanelWidth(_))),
+            "{out:?}"
+        );
+        // Narrower again, still the same screen.
+        let narrower = vec2(portrait.x + 350.0, portrait.y);
+        pass_in(&ctx, &w, vec![], 4.0, narrower, monitor);
+        assert_eq!(screen(&w), before);
+        assert_eq!(lock(&w.state).panel_width, 350.0);
+    }
+
+    #[test]
+    fn the_panel_width_is_clamped() {
+        let ctx = Context::default();
+        let monitor = Some(MONITOR);
+        let (w, portrait, _) = settled_panel_window(&ctx, None);
+        pass_in(
+            &ctx,
+            &w,
+            vec![],
+            2.0,
+            vec2(portrait.x + 1500.0, portrait.y),
+            monitor,
+        );
+        assert_eq!(lock(&w.state).panel_width, widest_panel(portrait.x));
+        pass_in(
+            &ctx,
+            &w,
+            vec![],
+            3.0,
+            vec2(portrait.x + 100.0, portrait.y),
+            monitor,
+        );
+        assert_eq!(lock(&w.state).panel_width, 320.0);
+    }
+
+    #[test]
+    fn closing_after_a_resize_restores_the_closed_size_and_locks_the_window() {
+        let ctx = Context::default();
+        let monitor = Some(MONITOR);
+        let (w, portrait, before) = settled_panel_window(&ctx, None);
+        let wider = vec2(portrait.x + 600.0, portrait.y);
+        pass_in(&ctx, &w, vec![], 2.0, wider, monitor);
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            2.2,
+            wider,
+            monitor,
+        );
+        let v = viewport_of(&output);
+        assert_eq!(inner_sizes(&v), [portrait]);
+        // Not resizable by hand again, and the size limits are gone.
+        let order: Vec<_> = v
+            .iter()
+            .filter_map(|c| match c {
+                ViewportCommand::Resizable(false) => Some("locked"),
+                ViewportCommand::InnerSize(_) => Some("size"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["locked", "size"], "{v:?}");
+        assert!(
+            v.iter()
+                .any(|c| matches!(c, ViewportCommand::MaxInnerSize(m) if m.x > 5000.0)),
+            "{v:?}"
+        );
+        pass_in(&ctx, &w, vec![], 2.3, portrait, monitor);
+        assert_eq!(lock(&w.state).screen_area.unwrap().size(), before.size());
+    }
+
+    #[test]
+    fn the_last_width_is_used_for_the_next_opening() {
+        let ctx = Context::default();
+        let cell = Arc::new(AtomicU16::new(520));
+        let monitor = Some(MONITOR);
+        let w = DeviceWindow::new(device("d", RunState::Running), monitor)
+            .with_panel_width(cell.clone());
+        let portrait = w.initial_size;
+        push(&w, 338, 750);
+        pass_in(&ctx, &w, vec![], 1.0, portrait, monitor);
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        assert_eq!(
+            inner_sizes(&viewport),
+            [vec2(portrait.x + 520.0, portrait.y)]
+        );
+        // Another window changed it meanwhile: the next opening takes that.
+        pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.5,
+            vec2(portrait.x + 520.0, portrait.y),
+            monitor,
+        );
+        pass_in(&ctx, &w, vec![], 1.6, portrait, monitor);
+        cell.store(700, Ordering::Relaxed);
+        let (_, viewport) = pass_in(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            2.0,
+            portrait,
+            monitor,
+        );
+        assert_eq!(
+            inner_sizes(&viewport),
+            [vec2(portrait.x + 700.0, portrait.y)]
+        );
+    }
+
+    #[test]
+    fn rotating_with_the_panel_open_keeps_the_panel_width() {
+        let ctx = Context::default();
+        let monitor = Some(MONITOR);
+        let (w, portrait, before) = settled_panel_window(&ctx, None);
+        let wider = vec2(portrait.x + 600.0, portrait.y);
+        pass_in(&ctx, &w, vec![], 2.0, wider, monitor);
+        push(&w, 750, 338);
+        let (_, output) = run_pass(&ctx, &w, vec![], 2.1, wider, monitor);
+        let v = viewport_of(&output);
+        assert_eq!(
+            inner_sizes(&v),
+            [vec2(
+                before.height() + TOOLBAR_WIDTH + 600.0,
+                before.width() + NAV_BAR_HEIGHT
+            )]
+        );
+        // Unlocked first, or the locked height would hold the window back.
+        let first = v.iter().find_map(|c| match c {
+            ViewportCommand::Resizable(false) => Some("locked"),
+            ViewportCommand::InnerSize(_) => Some("size"),
+            _ => None,
+        });
+        assert_eq!(first, Some("locked"), "{v:?}");
+        assert_eq!(lock(&w.state).panel_width, 600.0);
+    }
+
+    #[test]
+    fn the_grip_on_the_panel_edge_resizes_the_window() {
+        let ctx = Context::default();
+        let monitor = Some(MONITOR);
+        let (w, portrait, before) = settled_panel_window(&ctx, None);
+        let open = vec2(portrait.x + 440.0, portrait.y);
+        let grip = Pos2::new(portrait.x + 3.0, 300.0);
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            vec![egui::Event::PointerMoved(grip)],
+            2.0,
+            open,
+            monitor,
+        );
+        assert_eq!(
+            output.platform_output.cursor_icon,
+            egui::CursorIcon::ResizeHorizontal
+        );
+        run_pass(&ctx, &w, vec![click(grip, true)], 2.1, open, monitor);
+        let (out, output) = run_pass(
+            &ctx,
+            &w,
+            vec![egui::Event::PointerMoved(grip + vec2(60.0, 0.0))],
+            2.2,
+            open,
+            monitor,
+        );
+        let v = viewport_of(&output);
+        assert_eq!(
+            inner_sizes(&v),
+            [vec2(portrait.x + 500.0, portrait.y)],
+            "{v:?}"
+        );
+        // Nothing reached the device: the press was on the grip, not the screen.
+        assert!(touches(&out).is_empty(), "{out:?}");
+        // The window arrives; dragging back narrows it.
+        let wider = vec2(portrait.x + 500.0, portrait.y);
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            vec![egui::Event::PointerMoved(grip + vec2(-30.0, 0.0))],
+            2.3,
+            wider,
+            monitor,
+        );
+        assert_eq!(
+            inner_sizes(&viewport_of(&output)),
+            [vec2(portrait.x + 440.0 - 30.0, portrait.y)]
+        );
+        // Never past the limits.
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            vec![egui::Event::PointerMoved(grip + vec2(-900.0, 0.0))],
+            2.4,
+            wider,
+            monitor,
+        );
+        assert_eq!(
+            inner_sizes(&viewport_of(&output)),
+            [vec2(portrait.x + 320.0, portrait.y)]
+        );
+        run_pass(&ctx, &w, vec![click(grip, false)], 2.5, wider, monitor);
+        assert_eq!(lock(&w.state).screen_area.unwrap().size(), before.size());
     }
 
     /// Where `text` is drawn, if it is.
@@ -3582,7 +4088,7 @@ mod tests {
         push(&w, 338, 750);
         run_pass(&ctx, &w, vec![], 1.0, portrait, monitor);
         let before = screen(&w);
-        let with_panel = vec2(portrait.x + crate::panels::PANEL_WIDTH, portrait.y);
+        let with_panel = vec2(portrait.x + crate::panels::DEFAULT_PANEL_WIDTH, portrait.y);
         // Opening asks for the wider window; until it arrives the screen
         // stays where it is and the panel doesn't show.
         let (_, output) = run_pass(
@@ -3657,7 +4163,10 @@ mod tests {
             landscape,
             monitor,
         );
-        let wide = vec2(landscape.x + crate::panels::PANEL_WIDTH, landscape.y);
+        let wide = vec2(
+            landscape.x + crate::panels::DEFAULT_PANEL_WIDTH,
+            landscape.y,
+        );
         assert_eq!(inner_sizes(&viewport_of(&output)), [wide]);
         assert_eq!(screen(&w), before);
         assert!(
@@ -3695,7 +4204,7 @@ mod tests {
         push(&w, 338, 750);
         run_pass(ctx, &w, vec![], 1.0, portrait, monitor);
         let before = lock(&w.state).screen_area.expect("screen drawn");
-        let wide = vec2(portrait.x + crate::panels::PANEL_WIDTH, portrait.y);
+        let wide = vec2(portrait.x + crate::panels::DEFAULT_PANEL_WIDTH, portrait.y);
         (w, monitor, portrait, wide, before)
     }
 
@@ -3857,7 +4366,7 @@ mod tests {
         assert_eq!(
             landscape,
             vec2(
-                before.height() + TOOLBAR_WIDTH + crate::panels::PANEL_WIDTH,
+                before.height() + TOOLBAR_WIDTH + crate::panels::DEFAULT_PANEL_WIDTH,
                 before.width() + NAV_BAR_HEIGHT
             )
         );
@@ -3960,7 +4469,7 @@ mod tests {
             "the screen never moves: {screens:?}"
         );
         assert!(rooms.windows(2).all(|p| p[1] >= p[0]));
-        assert!((*rooms.last().unwrap() - crate::panels::PANEL_WIDTH).abs() < 0.1);
+        assert!((*rooms.last().unwrap() - crate::panels::DEFAULT_PANEL_WIDTH).abs() < 0.1);
         // The panel is clipped to the room while it grows.
         let mid = vec2(portrait.x + 150.0, portrait.y);
         let (_, output) = run_pass(&ctx, &w, vec![], 1.5, mid, monitor);

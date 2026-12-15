@@ -14,6 +14,8 @@ pub struct SettingsDraft {
     pub adb_port: u16,
     pub channel: Channel,
     pub stop_devices_on_quit: bool,
+    /// Not edited here; carried so a save keeps it.
+    pub panel_width: u16,
 }
 
 impl SettingsDraft {
@@ -22,6 +24,7 @@ impl SettingsDraft {
             adb_port: s.adb_port,
             channel: s.channel,
             stop_devices_on_quit: s.stop_devices_on_quit,
+            panel_width: s.panel_width,
         }
     }
 
@@ -30,6 +33,7 @@ impl SettingsDraft {
             adb_port: self.adb_port,
             channel: self.channel,
             stop_devices_on_quit: self.stop_devices_on_quit,
+            panel_width: self.panel_width,
         }
     }
 }

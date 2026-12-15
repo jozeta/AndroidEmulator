@@ -92,6 +92,9 @@ pub enum Command {
     /// (or an `Event::Error` if the values are refused). The channel and
     /// `stop_devices_on_quit` apply at once; the adb port after a restart.
     UpdateSettings(crate::Settings),
+    /// Remember the developer panel's width (points; kept within its limits)
+    /// for every device. Saved quietly: no answer, a failure is only logged.
+    SetPanelWidth(u16),
     /// A developer tool command for a running device; answered with
     /// `Event::Tool` (see [`crate::ToolCommand`]).
     Tool {
@@ -238,6 +241,9 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::CloseStream(id) => supervisor::close_stream(core, &id),
         Command::UpdateSettings(settings) => {
             background(core, components::update_settings(core.clone(), settings));
+        }
+        Command::SetPanelWidth(width) => {
+            tokio::spawn(components::set_panel_width(core.clone(), width));
         }
         Command::CheckAccel => {
             tokio::spawn(components::check_accel(core.clone(), true));

@@ -2,10 +2,12 @@
 //! time (Apps, Logcat, Processes, Files, Shell, adb), a notice for the last tool
 //! result, and the rules for files dropped on the window.
 //!
-//! The panel has a fixed width. The device window can't be resized by hand,
-//! so opening the panel widens the window by [`PANEL_WIDTH`] and closing it
-//! narrows it again; the device screen keeps its size (see
-//! [`window_size_with_panel`]).
+//! The panel's width is the window's width beyond the screen and the toolbar.
+//! The device window can't be resized by hand, except in width while the
+//! panel is open: that changes the panel only. Opening the panel widens the
+//! window by the panel's width ([`DEFAULT_PANEL_WIDTH`] until the user
+//! changes it) and closing it narrows it again; the device screen keeps its
+//! size (see [`window_size_with_panel`]).
 
 pub mod adb;
 pub mod apps;
@@ -31,8 +33,11 @@ use egui::{Button, Ui, Vec2, vec2};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Width of the developer panel, in points.
-pub const PANEL_WIDTH: f32 = 440.0;
+/// Width of the developer panel, in points, until the user changes it.
+pub const DEFAULT_PANEL_WIDTH: f32 = aemu_core::DEFAULT_PANEL_WIDTH as f32;
+/// The least and the most the panel can be made, in points.
+pub const MIN_PANEL_WIDTH: f32 = aemu_core::MIN_PANEL_WIDTH as f32;
+pub const MAX_PANEL_WIDTH: f32 = aemu_core::MAX_PANEL_WIDTH as f32;
 /// Seconds an info notice stays; errors stay until dismissed.
 pub const NOTICE_SECONDS: f64 = 6.0;
 /// Shown when files other than APKs are dropped outside the Files tab.
@@ -77,18 +82,17 @@ pub fn panel_availability(_kind: PanelKind, _device: DeviceKind) -> Result<(), &
     Ok(())
 }
 
-/// Window inner size for a device screen of `screen` points with the panel
-/// open or closed: the screen plus the toolbar, the panel (if open) and the
-/// navigation bar. If that is wider or higher than 90% of the monitor, the
+/// Window inner size for a device screen of `screen` points with a panel
+/// `panel` points wide (0: closed): the screen plus the toolbar, the panel
+/// and the navigation bar. If that is wider or higher than 90% of the monitor, the
 /// screen shrinks just enough, keeping its aspect (no bars beside it).
-pub fn window_size_with_panel(screen: Vec2, open: bool, monitor: Option<Vec2>) -> Vec2 {
-    fit_window(screen, chrome(open), monitor)
+pub fn window_size_with_panel(screen: Vec2, panel: f32, monitor: Option<Vec2>) -> Vec2 {
+    fit_window(screen, chrome(panel), monitor)
 }
 
-/// The bars around the device screen: the toolbar and the panel (if open)
-/// beside it, the navigation bar under it.
-pub fn chrome(panel_open: bool) -> Vec2 {
-    let panel = if panel_open { PANEL_WIDTH } else { 0.0 };
+/// The bars around the device screen: the toolbar and the panel (`panel`
+/// points wide, 0 when closed) beside it, the navigation bar under it.
+pub fn chrome(panel: f32) -> Vec2 {
     vec2(TOOLBAR_WIDTH + panel, NAV_BAR_HEIGHT)
 }
 
@@ -468,22 +472,22 @@ mod tests {
         // A 400 x 760 screen: 444 x 800 without the panel, 884 x 800 with it.
         let screen = vec2(400.0, 760.0);
         assert_eq!(
-            window_size_with_panel(screen, true, None),
+            window_size_with_panel(screen, DEFAULT_PANEL_WIDTH, None),
             vec2(884.0, 800.0)
         );
         assert_eq!(
-            window_size_with_panel(screen, false, None),
+            window_size_with_panel(screen, 0.0, None),
             vec2(444.0, 800.0)
         );
         let big = Some(vec2(2560.0, 1440.0));
         assert_eq!(
-            window_size_with_panel(screen, true, big),
+            window_size_with_panel(screen, DEFAULT_PANEL_WIDTH, big),
             vec2(884.0, 800.0)
         );
         // An 800-point-wide monitor (90% = 720): the screen shrinks, aspect kept.
-        let s = window_size_with_panel(screen, true, Some(vec2(800.0, 900.0)));
+        let s = window_size_with_panel(screen, DEFAULT_PANEL_WIDTH, Some(vec2(800.0, 900.0)));
         assert_eq!(s.x, 720.0);
-        let shrunk = s - vec2(TOOLBAR_WIDTH + PANEL_WIDTH, NAV_BAR_HEIGHT);
+        let shrunk = s - vec2(TOOLBAR_WIDTH + DEFAULT_PANEL_WIDTH, NAV_BAR_HEIGHT);
         assert!(
             (shrunk.x / shrunk.y - 400.0 / 760.0).abs() < 0.01,
             "{shrunk:?}"

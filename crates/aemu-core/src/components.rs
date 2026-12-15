@@ -120,10 +120,29 @@ pub(crate) async fn refresh(core: SharedCore) {
 }
 
 /// Saves and applies new settings.
+/// Saves the developer panel's width without touching the other settings.
+pub(crate) async fn set_panel_width(core: SharedCore, width: u16) {
+    let mut settings = core.settings();
+    settings.panel_width = crate::clamp_panel_width(width);
+    if settings == core.settings() {
+        return;
+    }
+    let (path, to_save) = (core.paths.settings_file.clone(), settings.clone());
+    match tokio::task::spawn_blocking(move || to_save.save(&path)).await {
+        Ok(Ok(())) => {
+            *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+        }
+        Ok(Err(e)) => tracing::warn!("could not save the panel width: {e}"),
+        Err(e) => tracing::warn!("could not save the panel width: {e}"),
+    }
+}
+
 pub(crate) async fn update_settings(
     core: SharedCore,
-    settings: crate::Settings,
+    mut settings: crate::Settings,
 ) -> Result<(), UserError> {
+    // Not part of the dialog: whatever was dragged since it opened stays.
+    settings.panel_width = core.settings().panel_width;
     settings.validate().map_err(|problem| {
         uerr(
             "These settings can't be used",

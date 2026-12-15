@@ -12,6 +12,16 @@ pub const DEFAULT_ADB_PORT: u16 = 0;
 const LEGACY_DEFAULT_ADB_PORT: u16 = 5137;
 /// The user's normal adb server (Android Studio's); never ours.
 const USER_ADB_PORT: u16 = 5037;
+/// The developer panel's width (points) when nothing else was chosen.
+pub const DEFAULT_PANEL_WIDTH: u16 = 440;
+/// The least and the most the developer panel can be dragged to.
+pub const MIN_PANEL_WIDTH: u16 = 320;
+pub const MAX_PANEL_WIDTH: u16 = 1000;
+
+/// `width` within the panel's limits.
+pub fn clamp_panel_width(width: u16) -> u16 {
+    width.clamp(MIN_PANEL_WIDTH, MAX_PANEL_WIDTH)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -24,6 +34,9 @@ pub struct Settings {
     /// Whether quitting stops all running devices of this app, also those
     /// found running at startup (default true).
     pub stop_devices_on_quit: bool,
+    /// The developer panel's width in points, the same for every device
+    /// (default 440). Set by dragging the window's edge, not in the dialog.
+    pub panel_width: u16,
 }
 
 impl Default for Settings {
@@ -32,6 +45,7 @@ impl Default for Settings {
             adb_port: DEFAULT_ADB_PORT,
             channel: Channel::Stable,
             stop_devices_on_quit: true,
+            panel_width: DEFAULT_PANEL_WIDTH,
         }
     }
 }
@@ -43,6 +57,7 @@ struct SettingsFile {
     adb_port: Option<u16>,
     channel: Option<String>,
     stop_devices_on_quit: Option<bool>,
+    panel_width: Option<u16>,
 }
 
 fn channel_name(c: Channel) -> &'static str {
@@ -136,6 +151,9 @@ impl Settings {
             stop_devices_on_quit: file
                 .stop_devices_on_quit
                 .unwrap_or(defaults.stop_devices_on_quit),
+            panel_width: file
+                .panel_width
+                .map_or(defaults.panel_width, clamp_panel_width),
         };
         let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         (settings, warning)
@@ -148,6 +166,7 @@ impl Settings {
             adb_port: Some(self.adb_port),
             channel: Some(channel_name(self.channel).to_string()),
             stop_devices_on_quit: Some(self.stop_devices_on_quit),
+            panel_width: Some(clamp_panel_width(self.panel_width)),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
@@ -183,5 +202,33 @@ mod tests {
         // Any other chosen port is kept.
         assert_eq!(load_text("adb_port = 5138\n").0.adb_port, 5138);
         assert_eq!(load_text("adb_port = 0\n").0.adb_port, 0);
+    }
+
+    #[test]
+    fn the_panel_width_is_saved_and_clamped_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        assert_eq!(Settings::load(&path).0.panel_width, 440);
+        let s = Settings {
+            panel_width: 612,
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).0.panel_width, 612);
+        for (stored, want) in [
+            (5, 320),
+            (319, 320),
+            (1001, 1000),
+            (65_535, 1000),
+            (320, 320),
+        ] {
+            std::fs::write(&path, format!("panel_width = {stored}\n")).unwrap();
+            assert_eq!(Settings::load(&path).0.panel_width, want, "{stored}");
+        }
+        // A value out of range for the type is a broken file, not a crash.
+        std::fs::write(&path, "panel_width = -3\n").unwrap();
+        let (s, warning) = Settings::load(&path);
+        assert_eq!(s.panel_width, 440);
+        assert!(warning.is_some());
     }
 }

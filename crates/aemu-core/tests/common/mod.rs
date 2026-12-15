@@ -244,6 +244,7 @@ impl Harness {
                 adb_port: self.adb_port,
                 channel: Channel::Stable,
                 stop_devices_on_quit: false,
+                ..Settings::default()
             }));
             self.wait_for("settings", |e| matches!(e, Event::Settings { .. }));
         }

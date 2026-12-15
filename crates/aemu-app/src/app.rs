@@ -86,6 +86,10 @@ pub struct App {
     wizard: Option<WizardState>,
     /// Open device windows by device id.
     windows: BTreeMap<String, DeviceWindow>,
+    /// The developer panel's width, shared by every device window; set from
+    /// the saved settings once they arrive.
+    panel_width: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    panel_width_loaded: bool,
     /// Devices started from the library; their windows open once they run.
     open_when_running: PendingOpens,
     /// Closing the library hid it (device windows were open).
@@ -148,6 +152,10 @@ impl App {
             dialog: None,
             wizard: None,
             windows: BTreeMap::new(),
+            panel_width: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(
+                aemu_core::DEFAULT_PANEL_WIDTH,
+            )),
+            panel_width_loaded: false,
             open_when_running: PendingOpens::default(),
             library_hidden: false,
         };
@@ -212,6 +220,7 @@ impl App {
         self.windows.insert(
             id.to_string(),
             DeviceWindow::new(device.clone(), monitor)
+                .with_panel_width(self.panel_width.clone())
                 .with_frames(std::sync::Arc::new(self.core.frames.clone())),
         );
     }
@@ -220,6 +229,15 @@ impl App {
     /// windows of devices that started and drops closed windows. Runs in
     /// `logic`, so it also runs while the main window is hidden.
     fn sync_windows(&mut self, ctx: &egui::Context) {
+        if !self.panel_width_loaded
+            && let Some(settings) = &self.state.settings
+        {
+            self.panel_width.store(
+                aemu_core::clamp_panel_width(settings.panel_width),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.panel_width_loaded = true;
+        }
         let (repaint, orphans) = hand_off_window_events(
             &self.core.frames,
             &mut self.state.window_events,

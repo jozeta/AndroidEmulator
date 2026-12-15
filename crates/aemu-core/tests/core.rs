@@ -35,6 +35,7 @@ fn settings_defaults_and_roundtrip() {
         adb_port: 6000,
         channel: Channel::Beta,
         stop_devices_on_quit: false,
+        panel_width: 700,
     };
     changed.save(&file).unwrap();
     assert_eq!(Settings::load(&file), (changed, None));
@@ -822,6 +823,38 @@ mod unix {
             adb_port: h.adb_port,
             ..Settings::default()
         }
+    }
+
+    #[test]
+    fn the_panel_width_is_saved_quietly_and_kept_by_a_settings_save() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let file = h.paths.settings_file.clone();
+        h.send(Command::SetPanelWidth(612));
+        let saved = || Settings::load(&file).0.panel_width;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while saved() != 612 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(saved(), 612);
+        // Out-of-range widths are clamped.
+        h.send(Command::SetPanelWidth(5000));
+        while saved() != 1000 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(saved(), 1000);
+        // A save from the settings dialog (which doesn't know the width)
+        // leaves it alone.
+        h.send(Command::UpdateSettings(Settings {
+            channel: Channel::Beta,
+            ..base_settings(&h)
+        }));
+        h.wait_for(
+            "settings",
+            |e| matches!(e, Event::Settings { settings, .. } if settings.channel == Channel::Beta),
+        );
+        assert_eq!(saved(), 1000);
+        h.quit(true);
     }
 
     #[test]
