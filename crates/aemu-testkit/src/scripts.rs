@@ -10,9 +10,14 @@ pub fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
-        // Write under a temporary name, close, then rename into place: a
-        // thread forking elsewhere while the file was open for writing would
-        // otherwise make a quick exec fail with "text file busy" (ETXTBSY).
+        // Write under a temporary name, then rename into place, so a reader
+        // never sees a half-written script. This does NOT prevent ETXTBSY: a
+        // child forked by another thread while the file is open for writing
+        // inherits that write descriptor (same inode, whatever the name), and
+        // an exec of the script fails with "text file busy" until the child
+        // execs or exits. Production code spawns the scripts (through
+        // `aemu-adb` and `aemu-emulator`), so no helper here can retry; the
+        // window is tiny because the file is closed right after writing.
         let p = dir.join(name);
         let tmp = dir.join(format!(".{name}.tmp"));
         let mut f = std::fs::File::create(&tmp).expect("create fake script");
