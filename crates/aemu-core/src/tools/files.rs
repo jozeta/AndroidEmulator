@@ -279,13 +279,24 @@ fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 const FILE_CAT_SCRIPT: &str = r#"cat -- "$0" && printf %s "$1""#;
 
 /// 16 hex digits, different at every call (seeded by the OS per process).
-fn fresh_marker() -> String {
+pub(super) fn fresh_marker() -> String {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
     format!("{:016x}", h.finish())
+}
+
+/// The output without its trailing `marker`; `None` when it doesn't end with
+/// it (the device command failed and the output is its error text).
+#[allow(dead_code)] // used by the file viewer and search tasks
+pub(super) fn read_marked(mut out: Vec<u8>, marker: &str) -> Option<Vec<u8>> {
+    if !out.ends_with(marker.as_bytes()) {
+        return None;
+    }
+    out.truncate(out.len() - marker.len());
+    Some(out)
 }
 
 /// Removes the trailing `marker` from the file at `path`. A file that doesn't

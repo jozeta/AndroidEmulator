@@ -23,6 +23,15 @@ const MAX_REMOTE_PATH: usize = 4096;
 pub const MAX_ITEMS: usize = 5000;
 const MAX_REASON: usize = 200;
 
+/// Output of [`Adb::exec_out_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CappedOutput {
+    /// At most `cap` bytes.
+    pub bytes: Vec<u8>,
+    /// More output was available than `cap`; the command was stopped.
+    pub truncated: bool,
+}
+
 /// How much a transfer from the device may write on this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferLimits {
@@ -425,6 +434,84 @@ impl Adb {
             guard.disarm();
         }
         result
+    }
+
+    /// Run `adb exec-out <args>` and keep at most `cap` bytes of its output.
+    pub async fn exec_out_bytes(
+        &self,
+        serial: &str,
+        args: &[&str],
+        cap: usize,
+        timeout: Duration,
+    ) -> Result<CappedOutput, AdbError> {
+        validate_serial(serial)?;
+        let mut argv = os(&["-s", serial, "exec-out"]);
+        argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
+        match tokio::time::timeout(timeout, self.read_capped(&argv, cap)).await {
+            Ok(r) => r,
+            Err(_) => Err(AdbError::Timeout),
+        }
+    }
+
+    async fn read_capped(&self, argv: &[OsString], cap: usize) -> Result<CappedOutput, AdbError> {
+        let mut child = self.command(argv).spawn().map_err(AdbError::Spawn)?;
+        let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(AdbError::Spawn(std::io::Error::other("no pipes")));
+        };
+        let mut err = Capture::default();
+        let read = async {
+            let mut bytes = Vec::new();
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    return Ok::<_, AdbError>((bytes, false));
+                }
+                let room = cap - bytes.len();
+                if n > room {
+                    bytes.extend_from_slice(&chunk[..room]);
+                    return Ok((bytes, true));
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+        };
+        // A killed adb may leave a grandchild holding stderr open: stop
+        // waiting for it shortly after stdout is done.
+        let result = {
+            let drain = err.drain(stderr);
+            tokio::pin!(read, drain);
+            let mut drained = false;
+            let result = loop {
+                tokio::select! {
+                    r = &mut read => break r,
+                    () = &mut drain, if !drained => drained = true,
+                }
+            };
+            if !drained {
+                let _ = tokio::time::timeout(DRAIN_GRACE, &mut drain).await;
+            }
+            result
+        };
+        let (bytes, truncated) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = child.kill().await;
+                return Err(e);
+            }
+        };
+        if truncated {
+            let _ = child.kill().await;
+            return Ok(CappedOutput { bytes, truncated });
+        }
+        let status = child.wait().await.map_err(AdbError::Spawn)?;
+        if status.success() {
+            Ok(CappedOutput { bytes, truncated })
+        } else {
+            Err(AdbError::Failed {
+                code: status.code(),
+                stderr: trim_to(err.text().trim(), STDERR_IN_ERROR_CAP),
+            })
+        }
     }
 
     async fn stream_to(
@@ -944,6 +1031,60 @@ mod tests {
         let err = adb.exec_out_to_file(S, &["x"], &dest, cap(4_000_000)).await;
         assert!(matches!(err, Err(AdbError::Io(_))));
         assert!(dest.exists());
+    }
+
+    #[tokio::test]
+    async fn exec_out_bytes_returns_output() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*exec-out*", "hello")]);
+        let out = adb
+            .exec_out_bytes(S, &["cat", "/x"], 1000, Duration::from_secs(10))
+            .await
+            .expect("output");
+        assert_eq!(out.bytes, b"hello");
+        assert!(!out.truncated);
+        assert_eq!(
+            argv(&log),
+            [
+                "-P",
+                "5137",
+                "-s",
+                "emulator-5554",
+                "exec-out",
+                "'cat'",
+                "'/x'"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_out_bytes_truncates_at_the_cap() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "").then("head -c 10000 /dev/zero; sleep 30")],
+        );
+        let started = std::time::Instant::now();
+        let out = adb
+            .exec_out_bytes(S, &["x"], 100, Duration::from_secs(20))
+            .await
+            .expect("truncated, not an error");
+        assert_eq!(out.bytes.len(), 100);
+        assert!(out.truncated);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn exec_out_bytes_times_out() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "").then("sleep 30")],
+        );
+        let err = adb
+            .exec_out_bytes(S, &["x"], 100, Duration::from_millis(200))
+            .await;
+        assert!(matches!(err, Err(AdbError::Timeout)), "{err:?}");
     }
 
     #[tokio::test]

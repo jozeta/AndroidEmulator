@@ -6,6 +6,9 @@
 //! never an `Event::Error`, so the tool's window can show it where it
 //! happened.
 
+// Consumed by the researcher tools that follow (files, search, app data).
+#[allow(dead_code)]
+mod access;
 mod adbcmd;
 mod adbline;
 mod apps;
