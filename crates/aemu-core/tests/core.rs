@@ -859,6 +859,34 @@ mod unix {
     }
 
     #[test]
+    fn overlapping_filter_saves_all_land_without_errors() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let file = h.paths.settings_file.clone();
+        for i in 0..12 {
+            h.send(Command::SaveFilter(SavedFilter {
+                name: format!("F{i}"),
+                query: format!("level:error tag:t{i}"),
+            }));
+        }
+        let mut last = 0;
+        while last < 12 {
+            let e = h.wait_for("filters", |e| matches!(e, Event::SavedFilters(_)));
+            let Event::SavedFilters(list) = e else {
+                unreachable!()
+            };
+            last = list.len();
+        }
+        assert!(
+            !h.seen.iter().any(|e| matches!(e, Event::Error(_))),
+            "no error notice: {:#?}",
+            h.seen
+        );
+        assert_eq!(Settings::load(&file).0.saved_filters.len(), 12);
+        h.quit(true);
+    }
+
+    #[test]
     fn saved_filters_are_saved_deleted_and_kept_by_a_settings_save() {
         let mut h = Harness::new();
         h.start(h.options(RUN_FOREVER));

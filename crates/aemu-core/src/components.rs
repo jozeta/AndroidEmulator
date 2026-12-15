@@ -122,6 +122,7 @@ pub(crate) async fn refresh(core: SharedCore) {
 /// Saves and applies new settings.
 /// Saves the developer panel's width without touching the other settings.
 pub(crate) async fn set_panel_width(core: SharedCore, width: u16) {
+    let _writing = core.settings_write.lock().await;
     let mut settings = core.settings();
     settings.panel_width = crate::clamp_panel_width(width);
     if settings == core.settings() {
@@ -143,7 +144,8 @@ async fn change_filters(
     core: SharedCore,
     change: impl FnOnce(&mut crate::Settings) -> Result<bool, UserError>,
 ) -> Result<(), UserError> {
-    // Changed in memory under the lock, so two changes at once both stick.
+    // One settings write at a time; the newest snapshot is written last.
+    let _writing = core.settings_write.lock().await;
     let (before, settings) = {
         let mut guard = core.settings.lock().unwrap_or_else(|e| e.into_inner());
         let before = guard.clone();
@@ -193,6 +195,7 @@ pub(crate) async fn update_settings(
     core: SharedCore,
     mut settings: crate::Settings,
 ) -> Result<(), UserError> {
+    let _writing = core.settings_write.lock().await;
     // Not part of the dialog: whatever was dragged or saved since it opened
     // stays.
     let live = core.settings();

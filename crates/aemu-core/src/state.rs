@@ -302,6 +302,9 @@ pub(crate) struct Core {
     /// Current settings; the adb port in them only counts after a restart
     /// (see `adb_port`).
     pub settings: Mutex<Settings>,
+    /// Held across every settings change and its write to disk, so writes
+    /// don't share the temporary file and the newest snapshot lands last.
+    pub settings_write: tokio::sync::Mutex<()>,
     /// The adb port setting this run started with (0: automatic), to tell
     /// whether a changed setting needs a restart.
     pub adb_port_setting: u16,

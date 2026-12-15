@@ -257,13 +257,27 @@ impl Settings {
         let tmp = std::path::PathBuf::from(tmp);
         // Saved queries can hold what the user is hunting for: only the user
         // reads the file (owner-only before it gets its final name).
-        std::fs::write(&tmp, text)?;
-        crate::tools::make_private(&tmp)
+        write_private(&tmp, text.as_bytes())
+            .and_then(|()| crate::tools::make_private(&tmp))
             .and_then(|()| std::fs::rename(&tmp, path))
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
             })
     }
+}
+
+/// Creates `path` readable by the owner only from the start (no window where
+/// it is world-readable), then writes `bytes`.
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 #[cfg(test)]
@@ -275,6 +289,17 @@ mod tests {
         let path = dir.path().join("settings.toml");
         std::fs::write(&path, text).unwrap();
         Settings::load(&path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_file_is_owner_only_from_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.tmp");
+        write_private(&path, b"a = 1\n").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

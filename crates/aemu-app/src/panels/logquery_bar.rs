@@ -11,11 +11,14 @@ use aemu_core::{
     Command, LineFacts, LogLevel, LogLine, LogQuery, MAX_QUERY_CHARS, QueryError, SavedFilter,
 };
 use egui::{ComboBox, RichText, TextEdit, Ui};
+use std::time::{Duration, Instant};
 
 /// What the query field says when it is empty.
 pub const QUERY_HINT: &str = "tag:Foo -message:noise level:warn age:5m is:crash";
 /// The longest saved filter name the field accepts (the core checks too).
 const NAME_LIMIT: usize = 40;
+/// How long typing must pause before the view is rebuilt.
+pub const QUERY_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Characters of a bad token shown in the hint under the field.
 const TOKEN_SHOWN: usize = 30;
 
@@ -140,8 +143,21 @@ impl ActiveFilter {
             level: self.filter.min_level,
             text: self.filter.query_text.clone(),
             context: self.context.clone(),
-            generation: if self.query.has_age() { newest_ms } else { 0 },
+            generation: self.generation(newest_ms),
         }
+    }
+
+    /// Whether `key` is [`key`](Self::key) for `newest_ms`, compared without
+    /// building one (this runs every frame).
+    pub fn is_key(&self, key: &FilterKey, newest_ms: u64) -> bool {
+        key.level == self.filter.min_level
+            && key.text == self.filter.query_text
+            && key.context == self.context
+            && key.generation == self.generation(newest_ms)
+    }
+
+    fn generation(&self, newest_ms: u64) -> u64 {
+        if self.query.has_age() { newest_ms } else { 0 }
     }
 
     /// Whether the query asks for crashes or ANRs, which show whole.
@@ -202,6 +218,14 @@ pub struct BarState {
     pub syntax: bool,
     /// A saved filter whose deletion waits for a confirmation.
     pub confirm_delete: Option<String>,
+    /// What the field shows while the user types, until the view follows.
+    draft: Option<String>,
+    /// When the draft last changed.
+    draft_at: Option<Instant>,
+    /// What is wrong with the draft (shown at once).
+    draft_errors: Vec<QueryError>,
+    /// The name sent to the core and not confirmed yet.
+    pending_name: Option<String>,
 }
 
 impl LogcatView {
@@ -210,17 +234,105 @@ impl LogcatView {
         self.active.refresh(self.context.as_deref());
     }
 
+    /// The user typed: the field shows `text` and its problems are listed
+    /// now; the view follows once typing pauses (see
+    /// [`settle_query`](Self::settle_query)).
+    pub fn edit_query(&mut self, text: &str, now: Instant) {
+        self.bar.draft_errors = LogQuery::parse(text, self.context.as_deref()).1;
+        self.bar.draft = Some(text.to_owned());
+        self.bar.draft_at = Some(now);
+    }
+
+    /// Makes the typed query the one the view uses when typing has paused for
+    /// [`QUERY_DEBOUNCE`]. True if the query changed.
+    pub fn settle_query(&mut self, now: Instant) -> bool {
+        let waited = self
+            .bar
+            .draft_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= QUERY_DEBOUNCE);
+        waited && self.settle_now()
+    }
+
+    /// [`settle_query`](Self::settle_query) without the wait.
+    fn settle_now(&mut self) -> bool {
+        self.bar.draft_at = None;
+        match self.bar.draft.take() {
+            Some(text) if text != self.active.filter.query_text => {
+                self.set_query(&text);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Sets the query the view uses (nothing is being typed any more). The
+    /// selection pointed into the old view, so it goes.
+    pub fn set_query(&mut self, text: &str) {
+        self.bar.draft = None;
+        self.bar.draft_at = None;
+        self.active.filter.query_text = text.to_owned();
+        self.nav.selected = None;
+        self.refresh_filter();
+    }
+
+    /// The text the field shows.
+    fn field_text(&self) -> &str {
+        self.bar
+            .draft
+            .as_deref()
+            .unwrap_or(&self.active.filter.query_text)
+    }
+
+    /// What is wrong with the query as it is typed.
+    pub fn query_errors(&self) -> &[QueryError] {
+        if self.bar.draft.is_some() {
+            &self.bar.draft_errors
+        } else {
+            self.active.errors()
+        }
+    }
+
+    /// Whether the query in the field can be saved: not empty, no problems.
+    pub fn can_save_query(&self) -> bool {
+        !self.field_text().trim().is_empty() && self.query_errors().is_empty()
+    }
+
+    /// Empties the log view, and the selection with it.
+    pub fn clear_view(&mut self) {
+        self.buffer.clear();
+        self.nav.selected = None;
+    }
+
+    /// The saved queries (the core's) changed. A name sent to be saved is
+    /// forgotten once the core lists it; until then, and after a refusal, it
+    /// stays in the field.
+    pub fn set_saved_filters(&mut self, filters: &[SavedFilter]) {
+        if self.saved == filters {
+            return;
+        }
+        self.saved = filters.to_vec();
+        if let Some(name) = &self.bar.pending_name
+            && self.saved.iter().any(|f| f.name.eq_ignore_ascii_case(name))
+        {
+            self.bar.pending_name = None;
+            self.bar.save_name.clear();
+        }
+    }
+
     /// Asks the core to save the current query as `name`. False (nothing
-    /// sent) when the name or the query is empty.
+    /// sent) when the name or the query is empty or the query has problems.
     pub fn save_filter(&mut self, name: &str, out: &mut Vec<Command>) -> bool {
+        self.settle_now();
+        self.refresh_filter();
         let (name, query) = (name.trim(), self.active.filter.query_text.trim());
-        if name.is_empty() || query.is_empty() {
+        if name.is_empty() || query.is_empty() || !self.active.errors().is_empty() {
             return false;
         }
         out.push(Command::SaveFilter(SavedFilter {
             name: name.to_owned(),
             query: query.to_owned(),
         }));
+        self.bar.pending_name = Some(name.to_owned());
         true
     }
 
@@ -230,7 +342,7 @@ impl LogcatView {
 
     /// Puts a saved filter's query into the field.
     pub fn apply_saved(&mut self, filter: &SavedFilter) {
-        self.active.filter.query_text.clone_from(&filter.query);
+        self.set_query(&filter.query);
     }
 
     /// Selects the next (or previous) crash or ANR in the view, from the
@@ -273,16 +385,27 @@ impl LogcatView {
                 })
                 .response
                 .on_hover_text("Show this level and above");
-            ui.add(
-                TextEdit::singleline(&mut self.active.filter.query_text)
-                    .hint_text(QUERY_HINT)
-                    .char_limit(MAX_QUERY_CHARS)
-                    .desired_width(ui.available_width().max(120.0)),
-            );
+            let mut text = self.field_text().to_owned();
+            let edited = ui
+                .add(
+                    TextEdit::singleline(&mut text)
+                        .hint_text(QUERY_HINT)
+                        .char_limit(MAX_QUERY_CHARS)
+                        .desired_width(ui.available_width().max(120.0)),
+                )
+                .changed();
+            if edited {
+                self.edit_query(&text, Instant::now());
+            }
         });
+        if self.settle_query(Instant::now()) {
+            ui.ctx().request_repaint();
+        } else if self.bar.draft_at.is_some() {
+            ui.ctx().request_repaint_after(QUERY_DEBOUNCE);
+        }
         self.refresh_filter();
-        if let Some(first) = self.active.errors().first() {
-            let more = self.active.errors().len() - 1;
+        if let Some(first) = self.query_errors().first() {
+            let more = self.query_errors().len() - 1;
             let text = format!(
                 "{}: {}{}",
                 truncate(&first.token, TOKEN_SHOWN),
@@ -299,7 +422,7 @@ impl LogcatView {
         ui.horizontal_wrapped(|ui| {
             self.app_picker(ui, id);
             self.saved_menu(ui, out);
-            let any = self.buffer.jump_crash(usize::MAX, false).is_some();
+            let any = self.buffer.has_crash();
             for (label, forward) in [("Previous crash", false), ("Next crash", true)] {
                 let button = ui
                     .add_enabled(any, egui::Button::new(label))
@@ -319,11 +442,11 @@ impl LogcatView {
     /// The app picker: sets the `package:` token of the query.
     fn app_picker(&mut self, ui: &mut Ui, id: &str) {
         let packages = self.buffer.apps_seen();
-        let mut current = package_token(&self.active.filter.query_text);
+        let mut current = package_token(self.field_text());
         ui.add_enabled_ui(!packages.is_empty() || current.is_some(), |ui| {
             if package_picker(ui, ("logcat-package", id), &packages, &mut current) {
-                self.active.filter.query_text =
-                    set_package_token(&self.active.filter.query_text, current.as_deref());
+                let text = set_package_token(self.field_text(), current.as_deref());
+                self.set_query(&text);
             }
         })
         .response
@@ -363,14 +486,20 @@ impl LogcatView {
                     .hint_text("Name for this query")
                     .char_limit(NAME_LIMIT),
             );
-            let ready = !self.bar.save_name.trim().is_empty()
-                && !self.active.filter.query_text.trim().is_empty();
+            let named = !self.bar.save_name.trim().is_empty();
+            let ready = named && self.can_save_query();
+            let why = if !named || self.field_text().trim().is_empty() {
+                "Type a query and a name first"
+            } else {
+                "Fix the query first"
+            };
             if ui
                 .add_enabled(ready, egui::Button::new("Save query"))
-                .on_disabled_hover_text("Type a query and a name first")
+                .on_disabled_hover_text(why)
                 .clicked()
             {
-                let name = std::mem::take(&mut self.bar.save_name);
+                // The name stays until the core lists the query.
+                let name = self.bar.save_name.clone();
                 self.save_filter(&name, out);
                 ui.close();
             }

@@ -301,9 +301,7 @@ impl Tools {
 
     /// The saved log queries (the core's); the Logcat tab lists them.
     pub fn set_saved_filters(&mut self, filters: &[aemu_core::SavedFilter]) {
-        if self.logcat.saved != filters {
-            self.logcat.saved = filters.to_vec();
-        }
+        self.logcat.set_saved_filters(filters);
     }
 
     /// Folds in a tool's answer for this device.

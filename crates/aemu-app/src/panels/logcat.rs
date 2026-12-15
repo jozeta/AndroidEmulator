@@ -314,12 +314,12 @@ impl LogcatView {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Clear the device's log too?");
                 if ui.button("Clear both").clicked() {
-                    self.buffer.clear();
+                    self.clear_view();
                     out.push(tool(id, ToolCommand::ClearLogcat));
                     self.confirm_clear = false;
                 }
                 if ui.button("Only this view").clicked() {
-                    self.buffer.clear();
+                    self.clear_view();
                     self.confirm_clear = false;
                 }
                 if ui.button("Cancel").clicked() {
@@ -1193,6 +1193,109 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn query_typing_waits_for_a_pause_but_errors_show_at_once() {
+        use std::time::{Duration, Instant};
+        let mut v = LogcatView::default();
+        let t0 = Instant::now();
+        v.edit_query("level:nope", t0);
+        assert!(!v.query_errors().is_empty(), "the error is shown at once");
+        assert_eq!(
+            v.active.filter.query_text, "",
+            "the view is not rebuilt yet"
+        );
+        assert!(!v.settle_query(t0 + Duration::from_millis(100)));
+        assert_eq!(v.active.filter.query_text, "");
+        // More typing restarts the wait.
+        v.edit_query("tag:a", t0 + Duration::from_millis(120));
+        assert!(v.query_errors().is_empty());
+        assert!(!v.settle_query(t0 + Duration::from_millis(200)));
+        assert!(v.settle_query(t0 + Duration::from_millis(270)));
+        assert_eq!(v.active.filter.query_text, "tag:a");
+        assert!(!v.settle_query(t0 + Duration::from_secs(5)), "nothing left");
+    }
+
+    #[test]
+    fn a_query_with_errors_cannot_be_saved() {
+        let mut v = LogcatView::default();
+        v.set_query("level:nope");
+        assert!(!v.can_save_query());
+        let mut out = vec![];
+        assert!(!v.save_filter("Bad", &mut out));
+        assert!(out.is_empty());
+        v.set_query("level:error");
+        assert!(v.can_save_query());
+        assert!(v.save_filter("Good", &mut out));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn the_save_name_stays_until_the_core_confirms() {
+        let mut v = LogcatView::default();
+        v.set_query("level:error");
+        v.bar.save_name = "Errors".into();
+        let mut out = vec![];
+        let name = v.bar.save_name.clone();
+        assert!(v.save_filter(&name, &mut out));
+        assert_eq!(v.bar.save_name, "Errors", "kept while the save is open");
+        v.set_saved_filters(&[]);
+        assert_eq!(v.bar.save_name, "Errors", "a refusal leaves it for a retry");
+        v.set_saved_filters(&[SavedFilter {
+            name: "errors".into(),
+            query: "level:error".into(),
+        }]);
+        assert_eq!(v.bar.save_name, "");
+    }
+
+    #[test]
+    fn the_selection_is_cleared_when_the_query_changes_and_on_clear() {
+        let mut v = LogcatView::default();
+        v.buffer.push(lines(0..5));
+        v.nav.selected = Some(3);
+        v.set_query("line");
+        assert_eq!(v.nav.selected, None, "a new query");
+        v.nav.selected = Some(2);
+        v.apply_saved(&SavedFilter {
+            name: "x".into(),
+            query: "tag:y".into(),
+        });
+        assert_eq!(v.nav.selected, None, "a saved query");
+        v.nav.selected = Some(2);
+        v.clear_view();
+        assert_eq!(v.nav.selected, None, "Clear");
+        assert!(v.buffer.is_empty());
+    }
+
+    #[test]
+    fn the_crash_flag_follows_the_view() {
+        let mut b = system_buffer();
+        b.push(crash_lines(4021, "one"));
+        b.ensure_filtered(&ActiveFilter::default());
+        assert!(b.has_crash());
+        b.ensure_filtered(&af("tag:nothing"));
+        assert!(!b.has_crash());
+        b.ensure_filtered(&ActiveFilter::default());
+        assert!(b.has_crash());
+        // The crash falls off the ring.
+        b.push(
+            (0..LOG_MAX_LINES + 1)
+                .map(|n| from(300, "Other", &format!("n{n}")))
+                .collect(),
+        );
+        assert!(!b.has_crash());
+    }
+
+    #[test]
+    fn a_key_is_compared_without_building_one() {
+        let a = af("tag:a");
+        let key = a.key(5);
+        assert!(a.is_key(&key, 5));
+        assert!(!af("tag:b").is_key(&key, 5));
+        let mut lower = a.clone();
+        lower.filter.min_level = LogLevel::Error;
+        assert!(!lower.is_key(&key, 5));
     }
 
     #[test]

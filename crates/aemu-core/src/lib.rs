@@ -282,6 +282,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         host,
         knobs,
         settings: Mutex::new(settings.clone()),
+        settings_write: tokio::sync::Mutex::new(()),
         adb_port_setting: settings.adb_port,
         adb_port: std::sync::atomic::AtomicU16::new(settings.adb_port),
         emitter,

@@ -173,6 +173,9 @@ struct Cache {
     /// Indices into the live queue, ascending.
     indices: Vec<usize>,
     shown: Vec<Shown>,
+    /// The lines of `indices` that open a crash or ANR group, ascending
+    /// (what the crash buttons and their enabled state read).
+    openers: Vec<usize>,
     /// Groups whose opening line matched (for `is:crash` and `is:anr`).
     groups: BTreeSet<u32>,
 }
@@ -184,6 +187,7 @@ impl Cache {
             filter,
             indices: vec![],
             shown: vec![],
+            openers: vec![],
             groups: BTreeSet::new(),
         }
     }
@@ -207,6 +211,9 @@ impl Cache {
         let member = whole && group.is_some_and(|g| self.groups.contains(&g));
         if direct || member {
             self.indices.push(i);
+            if row.opens_group() {
+                self.openers.push(i);
+            }
             if row.has_marker_row() {
                 self.shown.push(Shown {
                     index: i,
@@ -224,6 +231,10 @@ impl Cache {
     fn shift(&mut self, over: usize) {
         self.indices.retain(|i| *i >= over);
         for i in &mut self.indices {
+            *i -= over;
+        }
+        self.openers.retain(|i| *i >= over);
+        for i in &mut self.openers {
             *i -= over;
         }
         self.shown.retain(|s| s.index >= over);
@@ -498,11 +509,14 @@ impl LogBuffer {
     /// is the same and extended as lines arrive, so this is cheap to call
     /// every frame.
     pub fn ensure_filtered(&mut self, f: &ActiveFilter) {
-        let key = f.key(self.newest_ms);
-        if self.cache.as_ref().is_some_and(|c| c.key == key) {
+        if self
+            .cache
+            .as_ref()
+            .is_some_and(|c| f.is_key(&c.key, self.newest_ms))
+        {
             return;
         }
-        let mut cache = Cache::new(key, f.clone());
+        let mut cache = Cache::new(f.key(self.newest_ms), f.clone());
         for (i, row) in self.live.iter().enumerate() {
             cache.visit(i, row, self.newest_ms);
         }
@@ -557,15 +571,19 @@ impl LogBuffer {
     /// The line of the next (or previous) crash or ANR group after (before)
     /// line `from`, among the lines the view shows: its index.
     pub fn jump_crash(&self, from: usize, forward: bool) -> Option<usize> {
-        let indices = &self.cache.as_ref()?.indices;
-        let opens = |i: &usize| self.live.get(*i).is_some_and(Row::opens_group);
+        let openers = &self.cache.as_ref()?.openers;
         if forward {
-            let start = indices.partition_point(|i| *i <= from);
-            indices[start..].iter().copied().find(opens)
+            let start = openers.partition_point(|i| *i <= from);
+            openers.get(start).copied()
         } else {
-            let end = indices.partition_point(|i| *i < from);
-            indices[..end].iter().rev().copied().find(opens)
+            let end = openers.partition_point(|i| *i < from);
+            end.checked_sub(1).map(|n| openers[n])
         }
+    }
+
+    /// Whether the view shows a crash or ANR.
+    pub fn has_crash(&self) -> bool {
+        self.cache.as_ref().is_some_and(|c| !c.openers.is_empty())
     }
 
     /// The size in bytes of [`export_text`](Self::export_text) for `f`,
