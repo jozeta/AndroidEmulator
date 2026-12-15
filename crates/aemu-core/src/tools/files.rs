@@ -317,6 +317,18 @@ pub(crate) async fn pull(
     }])
 }
 
+/// The device shell script that archives one folder: `$0` is the parent (an
+/// absolute path), `$1` the operand (`./<name>`). `--` ends the options, so a
+/// folder named like a `tar` option stays a name; errors (unreadable files)
+/// go to `/dev/null` so they can't end up inside the archive.
+const FOLDER_TAR_SCRIPT: &str = r#"tar -cf - -C "$0" -- "$1" 2>/dev/null"#;
+
+/// The `exec-out` arguments that archive `parent/name` (see
+/// [`FOLDER_TAR_SCRIPT`]). `operand` is `./<name>`.
+fn folder_tar_args<'a>(parent: &'a str, operand: &'a str) -> [&'a str; 5] {
+    ["sh", "-c", FOLDER_TAR_SCRIPT, parent, operand]
+}
+
 /// Pulls a folder as `tar` output through the capped exec-out path into a
 /// private temporary folder, extracts it with our own code (see `untar`) and
 /// publishes the result. Links and unsafe names are skipped and reported.
@@ -338,13 +350,18 @@ pub(crate) async fn pull_folder(
         ));
     }
     let parent = if parent.is_empty() { "/" } else { parent };
+    // Validated paths are absolute, so `-C <parent>` can't be read as an option.
+    if !parent.starts_with('/') {
+        return Err(bad_path());
+    }
+    let operand = format!("./{name}");
     let tmp = new_private_dir(&exports, PULL_TEMP).map_err(|e| save_error(&e))?;
     let _cleanup = RemoveOnDrop::new(&tmp);
     let archive = tmp.join("folder.tar");
     t.adb
         .exec_out_to_file(
             &t.serial,
-            &["tar", "-cf", "-", "-C", parent, name],
+            &folder_tar_args(parent, &operand),
             &archive,
             TransferLimits::DEFAULT,
         )
@@ -372,6 +389,12 @@ pub(crate) async fn pull_folder(
         what: "Folder".into(),
         path,
     }];
+    if extracted.stopped_early {
+        out.push(ToolUpdate::Done(format!(
+            "The copy stopped early; {} files were saved",
+            extracted.files
+        )));
+    }
     let (links, names) = (extracted.links_skipped, extracted.names_skipped);
     if links + names > 0 {
         out.push(ToolUpdate::Done(format!(
@@ -465,6 +488,27 @@ pub(crate) async fn push(
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn the_folder_script_treats_an_option_like_name_as_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "--checkpoint-action=exec=touch pwned";
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+        std::fs::write(dir.path().join(name).join("f"), "x").unwrap();
+        let parent = dir.path().to_str().unwrap();
+        let operand = format!("./{name}");
+        let args = folder_tar_args(parent, &operand);
+        let work = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(args[0])
+            .args(&args[1..])
+            .current_dir(work.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stdout.len() >= 1024, "an archive came out");
+        assert!(!work.path().join("pwned").exists());
+        assert!(!dir.path().join("pwned").exists());
+    }
 
     #[test]
     fn pull_errors_name_the_limit() {

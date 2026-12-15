@@ -754,12 +754,60 @@ fn pull_folder_extracts_with_our_own_code_and_skips_links() {
         other => panic!("expected the skipped note, got {other:?}"),
     }
     assert!(
-        log_text(&h).contains("exec-out 'tar' '-cf' '-' '-C' '/sdcard' 'Pics'"),
+        log_text(&h).contains(
+            "exec-out 'sh' '-c' 'tar -cf - -C \"$0\" -- \"$1\" 2>/dev/null' '/sdcard' './Pics'"
+        ),
         "{}",
         log_text(&h)
     );
     // Only the folder is left in the exports folder (no temporary folders).
     assert_eq!(names(&h.exports().join("AndroidEmulator")), ["Pics"]);
+    h.quit(true);
+}
+
+#[test]
+fn a_folder_named_like_a_tar_option_is_passed_as_a_plain_operand() {
+    let mut h = Harness::new();
+    let src = h.tmp.path().join("fixture");
+    let name = "--checkpoint-action=exec=x";
+    std::fs::create_dir_all(src.join(name)).unwrap();
+    std::fs::write(src.join(name).join("a.txt"), "hi").unwrap();
+    h.with_adb(&[AdbRule::ok("*exec-out*", "")
+        .then(&format!("tar -cf - -C '{}' -- './{name}'", src.display()))]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::PullFolder(format!("/sdcard/{name}")));
+    let dir = saved(h.wait_tool(&id, any_update), "Folder");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "hi");
+    let log = log_text(&h);
+    assert!(
+        log.contains(&format!("'/sdcard' './{name}'")),
+        "the name is only ever an operand after `--`: {log}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn a_folder_stream_that_stops_early_keeps_what_arrived() {
+    let mut h = Harness::new();
+    let src = h.tmp.path().join("fixture");
+    std::fs::create_dir_all(src.join("Pics")).unwrap();
+    std::fs::write(src.join("Pics/a.txt"), "hello").unwrap();
+    std::fs::write(src.join("Pics/b.bin"), vec![7u8; 5000]).unwrap();
+    h.with_adb(&[AdbRule::ok("*exec-out*", "").then(&format!(
+        "COPYFILE_DISABLE=1 tar -cf - -C '{}' Pics/a.txt Pics/b.bin | head -c 2560",
+        src.display()
+    ))]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::PullFolder("/sdcard/Pics".into()));
+    let dir = saved(h.wait_tool(&id, any_update), "Folder");
+    assert_eq!(names(&dir), ["a.txt"]);
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Done(m) => assert!(
+            m.contains("The copy stopped early; 1 files were saved"),
+            "{m}"
+        ),
+        other => panic!("expected the early-stop note, got {other:?}"),
+    }
     h.quit(true);
 }
 

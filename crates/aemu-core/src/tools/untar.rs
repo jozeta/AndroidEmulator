@@ -22,6 +22,9 @@ pub(crate) struct Extracted {
     pub links_skipped: u64,
     /// Entries skipped for an unsafe, unexpected or clashing name.
     pub names_skipped: u64,
+    /// The archive turned unreadable or ended early after valid entries;
+    /// what was extracted before that is kept.
+    pub stopped_early: bool,
 }
 
 /// Why an extraction stopped.
@@ -64,9 +67,11 @@ fn host_component(c: &str) -> Option<String> {
 
 /// The host path parts of an archive entry's name below `top` (the leading
 /// `top` part is dropped, so an empty list is `top` itself); `None` when any
-/// part is unsafe or the entry is not below `top`.
+/// part is unsafe or the entry is not below `top`. One leading `./` is
+/// accepted (the folder is archived as `./<name>`).
 fn entry_parts(raw: &[u8], top: &str) -> Option<Vec<String>> {
     let text = std::str::from_utf8(raw).ok()?;
+    let text = text.strip_prefix("./").unwrap_or(text);
     let text = text.strip_suffix('/').unwrap_or(text);
     let mut parts = text.split('/');
     if parts.next()? != top {
@@ -108,9 +113,66 @@ fn is_clash(e: &std::io::Error) -> bool {
     )
 }
 
+/// Longest GNU long-name or PAX header the walk will read.
+const MAX_EXTENSION: u64 = 64 * 1024;
+
+/// The data of an extension entry, refused when it is larger than
+/// [`MAX_EXTENSION`] before anything is read.
+fn read_extension<R: Read>(entry: &mut tar::Entry<'_, R>) -> Result<Vec<u8>, UntarError> {
+    let size = entry.size();
+    if size > MAX_EXTENSION {
+        return Err(UntarError::Unreadable(
+            "a name header in the archive is too large".into(),
+        ));
+    }
+    let mut data = Vec::new();
+    let got = entry
+        .by_ref()
+        .take(size)
+        .read_to_end(&mut data)
+        .map_err(|e| UntarError::Unreadable(e.to_string()))?;
+    if got as u64 != size {
+        return Err(UntarError::Unreadable("the archive ends early".into()));
+    }
+    Ok(data)
+}
+
+/// The `path` of a PAX header's records (`<len> <key>=<value>\n`). Records
+/// that change the size or describe sparse files are refused: the walk must
+/// see exactly the sizes the headers state.
+fn pax_path(mut data: &[u8]) -> Result<Option<Vec<u8>>, UntarError> {
+    let bad = || UntarError::Unreadable("a PAX header is malformed".into());
+    let mut path = None;
+    while !data.is_empty() {
+        let space = data.iter().position(|b| *b == b' ').ok_or_else(bad)?;
+        let len: usize = std::str::from_utf8(&data[..space])
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(bad)?;
+        if len <= space + 1 || len > data.len() {
+            return Err(bad());
+        }
+        let record = data[space + 1..len].strip_suffix(b"\n").ok_or_else(bad)?;
+        data = &data[len..];
+        let eq = record.iter().position(|b| *b == b'=').ok_or_else(bad)?;
+        let (key, value) = (&record[..eq], &record[eq + 1..]);
+        if key == b"size" || key.starts_with(b"GNU.sparse") {
+            return Err(UntarError::Unreadable(
+                "a PAX header changes the size".into(),
+            ));
+        }
+        if key == b"path" {
+            path = Some(value.to_vec());
+        }
+    }
+    Ok(path)
+}
+
 /// Extracts the tar at `archive` into the existing folder `out`. Every entry
 /// must be below `top` (the folder that was asked for); `limits` bounds the
-/// bytes written and the free space, `max_entries` the entry count.
+/// bytes written and the free space, `max_entries` the entry count. An
+/// archive that turns unreadable after valid entries keeps what was written
+/// and says so in [`Extracted::stopped_early`].
 pub(crate) fn extract_folder(
     archive: &Path,
     top: &str,
@@ -118,26 +180,73 @@ pub(crate) fn extract_folder(
     limits: TransferLimits,
     max_entries: u64,
 ) -> Result<Extracted, UntarError> {
+    let mut done = Extracted::default();
+    let mut seen = 0u64;
+    match walk(archive, top, out, limits, max_entries, &mut done, &mut seen) {
+        Ok(()) => Ok(done),
+        Err(UntarError::Unreadable(_)) if seen > 0 => {
+            done.stopped_early = true;
+            Ok(done)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn walk(
+    archive: &Path,
+    top: &str,
+    out: &Path,
+    limits: TransferLimits,
+    max_entries: u64,
+    done: &mut Extracted,
+    seen: &mut u64,
+) -> Result<(), UntarError> {
+    let unreadable = |e: std::io::Error| UntarError::Unreadable(e.to_string());
     let file = std::fs::File::open(archive).map_err(UntarError::Io)?;
     let mut tar = tar::Archive::new(file);
-    let entries = tar
-        .entries()
-        .map_err(|e| UntarError::Unreadable(e.to_string()))?;
-    let mut done = Extracted::default();
+    // Raw entries: the name headers (GNU long name, PAX) are read here, with
+    // a size limit, and nowhere else.
+    let entries = tar.entries().map_err(unreadable)?.raw(true);
     let (mut count, mut total) = (0u64, 0u64);
+    let (mut long_name, mut path_record): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
     for entry in entries {
-        let mut entry = entry.map_err(|e| UntarError::Unreadable(e.to_string()))?;
+        let mut entry = entry.map_err(unreadable)?;
         count += 1;
         if count > max_entries {
             return Err(UntarError::TooMany);
         }
         let kind = entry.header().entry_type();
+        if kind.is_gnu_longname() {
+            let data = read_extension(&mut entry)?;
+            let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+            long_name = Some(data[..end].to_vec());
+            continue;
+        }
+        if kind.is_pax_local_extensions() {
+            path_record = pax_path(&read_extension(&mut entry)?)?;
+            continue;
+        }
+        if kind.is_gnu_longlink() || kind.is_pax_global_extensions() {
+            read_extension(&mut entry)?;
+            continue;
+        }
+        if kind.is_gnu_sparse() {
+            return Err(UntarError::Unreadable(
+                "sparse files aren't supported".into(),
+            ));
+        }
+        *seen += 1;
+        let name = path_record
+            .take()
+            .or_else(|| long_name.take())
+            .unwrap_or_else(|| entry.path_bytes().into_owned());
+        long_name = None;
         let is_dir = kind.is_dir();
         if !(is_dir || kind.is_file()) {
             done.links_skipped += 1;
             continue;
         }
-        let Some(parts) = entry_parts(&entry.path_bytes(), top) else {
+        let Some(parts) = entry_parts(&name, top) else {
             done.names_skipped += 1;
             continue;
         };
@@ -179,11 +288,13 @@ pub(crate) fn extract_folder(
         let copied =
             std::io::copy(&mut entry.by_ref().take(size), &mut dest).map_err(UntarError::Io)?;
         if copied != size {
+            drop(dest);
+            let _ = std::fs::remove_file(&target);
             return Err(UntarError::Unreadable("the archive ends early".into()));
         }
         done.files += 1;
     }
-    Ok(done)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -265,7 +376,8 @@ mod tests {
             Extracted {
                 files: 2,
                 links_skipped: 0,
-                names_skipped: 0
+                names_skipped: 0,
+                stopped_early: false
             }
         );
         assert_eq!(all(&out), ["a.txt", "deep", "deep/er", "deep/er/b.bin"]);
@@ -385,6 +497,111 @@ mod tests {
         let r = extract_folder(&tar, "top", &out, BIG, 100).unwrap();
         assert_eq!((r.files, r.names_skipped), (0, 1));
         assert!(all(&out).is_empty());
+    }
+
+    /// A PAX record `<len> <key>=<value>\n` (the length counts itself).
+    fn pax(key: &str, value: &str) -> Vec<u8> {
+        let rest = format!(" {key}={value}\n");
+        let mut len = rest.len() + 1;
+        while format!("{len}{rest}").len() != len {
+            len += 1;
+        }
+        format!("{len}{rest}").into_bytes()
+    }
+
+    #[test]
+    fn long_name_and_pax_headers_name_the_entry_and_are_checked() {
+        let (_tmp, tar, out) = setup(&[
+            dir("top/"),
+            entry("././@LongLink", b'L', b"top/../x\0", "", None),
+            file("top/innocent1", b"1"),
+            entry("././@LongLink", b'L', b"top/a\\..\\x\0", "", None),
+            file("top/innocent2", b"2"),
+            entry("pax", b'x', &pax("path", "../x"), "", None),
+            file("top/innocent3", b"3"),
+            entry("pax", b'x', &pax("path", "top/../../y"), "", None),
+            file("top/innocent4", b"4"),
+            // The long name is honoured when it is fine.
+            entry("././@LongLink", b'L', b"top/long.txt\0", "", None),
+            file("top/short", b"5"),
+            entry("pax", b'x', &pax("path", "top/viapax.txt"), "", None),
+            file("top/other", b"6"),
+        ]);
+        let r = extract_folder(&tar, "top", &out, BIG, 100).unwrap();
+        assert_eq!((r.files, r.names_skipped), (2, 4), "{r:?}");
+        assert_eq!(all(&out), ["long.txt", "viapax.txt"]);
+    }
+
+    #[test]
+    fn oversized_name_headers_are_refused_without_reading_them() {
+        for kind in *b"LxgK" {
+            // Declared size 2 GiB: refused from the header alone.
+            let (_tmp, tar, out) = setup(&[entry("h", kind, b"", "", Some(0o20_000_000_000))]);
+            let err = extract_folder(&tar, "top", &out, BIG, 100).unwrap_err();
+            assert!(
+                matches!(&err, UntarError::Unreadable(d) if d.contains("too large")),
+                "{}: {err:?}",
+                kind as char
+            );
+        }
+        // Really present, just over the limit.
+        let big = vec![b'a'; 64 * 1024 + 1];
+        let (_tmp, tar, out) = setup(&[entry("h", b'L', &big, "", None), file("top/a", b"x")]);
+        let err = extract_folder(&tar, "top", &out, BIG, 100).unwrap_err();
+        assert!(matches!(err, UntarError::Unreadable(_)), "{err:?}");
+        assert!(all(&out).is_empty());
+    }
+
+    #[test]
+    fn a_pax_size_or_sparse_record_is_refused() {
+        for key in ["size", "GNU.sparse.map"] {
+            let (_tmp, tar, out) = setup(&[
+                dir("top/"),
+                entry("pax", b'x', &pax(key, "5"), "", None),
+                file("top/a", b"hello"),
+            ]);
+            let r = extract_folder(&tar, "top", &out, BIG, 100).unwrap();
+            // The first entry was valid, so the walk stops early, with nothing from after.
+            assert!(r.stopped_early && r.files == 0, "{key}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn folder_names_may_come_with_one_leading_dot_slash() {
+        assert_eq!(
+            entry_parts(b"./top/a/b", "top"),
+            Some(vec!["a".to_owned(), "b".to_owned()])
+        );
+        assert_eq!(entry_parts(b"./top/", "top"), Some(vec![]));
+        assert_eq!(entry_parts(b"top/a", "top"), Some(vec!["a".to_owned()]));
+        for bad in ["././top/a", ".//top/a", "./top/./a", "./other/a", "./", "."] {
+            assert_eq!(entry_parts(bad.as_bytes(), "top"), None, "{bad}");
+        }
+        // A folder named like an option works the same.
+        assert_eq!(
+            entry_parts(
+                b"./--checkpoint-action=exec=x/f",
+                "--checkpoint-action=exec=x"
+            ),
+            Some(vec!["f".to_owned()])
+        );
+    }
+
+    #[test]
+    fn an_archive_that_ends_early_keeps_what_was_extracted() {
+        let mut bytes = [dir("top/"), file("top/a", b"first")].concat();
+        bytes.extend(entry("top/b", b'0', b"abc", "", Some(1000)));
+        bytes.truncate(bytes.len() - 300);
+        let tmp = tempfile::tempdir().unwrap();
+        let tar = tmp.path().join("a.tar");
+        std::fs::write(&tar, bytes).unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let r = extract_folder(&tar, "top", &out, BIG, 100).unwrap();
+        assert!(r.stopped_early, "{r:?}");
+        assert_eq!(r.files, 1);
+        // The half-written file is removed.
+        assert_eq!(all(&out), ["a"]);
     }
 
     #[test]
