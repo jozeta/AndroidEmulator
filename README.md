@@ -384,6 +384,19 @@ copies files from your computer to the folder on show, and so does dropping file
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
 Pulling a folder asks first, because its size isn't known; it is copied as files and folders only (links are skipped and the notice says how many) and stops at 2 GiB or 100,000 items. If the copy ends early (for example the device couldn't read a file), what arrived is kept and the notice says "The copy stopped early". A single file is read as one stream, so a folder can't be pulled as a file. An item whose name can't be told apart from a link's target is greyed out. A pull also stops when the free disk space can't be read. Lists show the first 5000 entries of a folder.
 
+**Manage files.** The **...** button on a file's row opens a menu with Open, Rename, Delete, Pull and
+Copy path. **Rename...** turns the name into a field in its row: Enter confirms, Escape (or clicking
+elsewhere) cancels; a name with a `/`, a control character, `.` or `..`, or one longer than 255
+bytes is refused, and an existing name is never replaced (the notice says so). **Delete...** asks
+first, naming the item (for a folder: "and everything inside it"), and can't be undone. **New
+folder** (above the list) creates a folder in the folder on show. Delete and Rename are disabled,
+with the reason as hover text, for the places that would break the device: `/`, `/data`,
+`/data/data` and an app's whole data folder, `/sdcard` and the other storage roots, and
+everything in the system folders. On a Play Store device these changes work inside a debuggable
+app's data folder (through `run-as`) and in shared storage, nowhere else. **Columns** shows each
+row's mode, owner and group, and SELinux label (the label is blank when the device's `ls` can't print it). The list is read again
+after a change and the notice says what was done.
+
 **Shell.** The Shell tab is a terminal on every device. On a Research device it is a root shell:
 everything you type runs as root, so be careful (the header says "Root shell"). On a Play Store
 device it is a normal `adb shell` as the shell user, with no root (the header says so). When the

@@ -80,8 +80,8 @@ impl<T> Batch<T> {
 
 pub use aemu_adb::{
     AppInfo, AppOp, AppOpMode, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
-    PackageInfo, PermKind, Permission, ProcessInfo, format_threadtime, valid_app_op,
-    valid_package_name, valid_permission,
+    PackageInfo, PermKind, Permission, ProcessInfo, format_threadtime, protected_path,
+    valid_app_op, valid_entry_name, valid_package_name, valid_permission,
 };
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 
@@ -105,6 +105,30 @@ pub enum AppAction {
     Launch,
     Stop,
     Restart,
+}
+
+/// A change to a file or folder of the device's file browser. Paths are
+/// absolute; names are one plain name (see [`valid_entry_name`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOpRequest {
+    /// Deletes a file, or a folder with everything in it.
+    Delete(String),
+    /// Renames `path` inside its own folder; never replaces an existing item.
+    Rename { path: String, new_name: String },
+    /// Creates the folder `name` inside `parent`.
+    NewFolder { parent: String, name: String },
+}
+
+impl FileOpRequest {
+    /// The folder whose listing the change affects.
+    fn parent(&self) -> String {
+        match self {
+            FileOpRequest::Delete(path) | FileOpRequest::Rename { path, .. } => {
+                files::parent_of(path)
+            }
+            FileOpRequest::NewFolder { parent, .. } => parent.clone(),
+        }
+    }
 }
 
 /// A request for a tool on one device. Paths on the device are absolute.
@@ -135,6 +159,9 @@ pub enum ToolCommand {
         mode: AppOpMode,
     },
     ListFiles(String),
+    /// Deletes, renames or creates a file or folder, then answers
+    /// `FileOpDone` (the Files tab reloads the folder).
+    FileOp(FileOpRequest),
     Pull(String),
     /// Pull a folder: it comes as a tar stream that is extracted by our own
     /// code, which refuses unsafe names and skips links.
@@ -197,6 +224,14 @@ impl ToolCommand {
             ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => format!("pull:{path}"),
             ToolCommand::Push { .. } => "push".to_string(),
             ToolCommand::KillProcess(pid) => format!("kill:{pid}"),
+            ToolCommand::FileOp(op) => match op {
+                FileOpRequest::Delete(path) | FileOpRequest::Rename { path, .. } => {
+                    format!("file-op:{path}")
+                }
+                FileOpRequest::NewFolder { parent, name } => {
+                    format!("file-op:{}/{name}", parent.trim_end_matches('/'))
+                }
+            },
             ToolCommand::InstallApk(_) => "install".to_string(),
             ToolCommand::SaveLog(_) => "save-log".to_string(),
             ToolCommand::ClearLogcat => "clear-log".to_string(),
@@ -245,6 +280,12 @@ pub enum ToolUpdate {
     Files {
         path: String,
         listing: DirListing,
+    },
+    /// A `FileOp` worked: `parent` is the folder to read again, `summary` a
+    /// plain sentence for the notice.
+    FileOpDone {
+        parent: String,
+        summary: String,
     },
     Processes(Vec<ProcessInfo>),
     Logcat(Vec<LogLine>),
@@ -812,6 +853,7 @@ async fn run(
         ToolCommand::ExportApk(pkg) => one(apps::export_apk(core, id, &pkg).await),
         ToolCommand::ExportAppData(pkg) => one(apps::export_app_data(core, id, &pkg).await),
         ToolCommand::ListFiles(path) => files::list(core, id, &path).await,
+        ToolCommand::FileOp(op) => files::file_op(core, id, op).await,
         ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
         ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,

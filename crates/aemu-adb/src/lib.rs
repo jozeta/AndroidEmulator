@@ -73,6 +73,12 @@ pub enum AdbError {
     /// A remote path is empty, relative, too long or has control characters.
     #[error("invalid device path")]
     InvalidPath,
+    /// The path is one the file browser never deletes or renames.
+    #[error("that path is protected")]
+    ProtectedPath,
+    /// A new file or folder name is not one plain name.
+    #[error("invalid file name")]
+    InvalidName,
     /// A log time is not `MM-DD HH:MM:SS.mmm`.
     #[error("invalid log time")]
     InvalidArgument,
@@ -113,6 +119,8 @@ pub struct Adb {
     port: u16,
     env: Vec<(OsString, OsString)>,
     timeout: Duration,
+    /// Serials whose `ls` has no `-Z` (shared by the clones of this handle).
+    no_context: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// Serial of an emulator whose console port is `port`.
@@ -270,6 +278,7 @@ impl Adb {
             port,
             env,
             timeout: DEFAULT_TIMEOUT,
+            no_context: Default::default(),
         }
     }
 

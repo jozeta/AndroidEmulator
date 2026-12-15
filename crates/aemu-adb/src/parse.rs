@@ -43,6 +43,10 @@ pub struct FileEntry {
     pub mode: String,
     pub owner: String,
     pub group: String,
+    /// The SELinux label (`ls -Z`), when the listing had one: `None` for
+    /// listings without the column and for the `?` the device prints for an
+    /// unreadable label.
+    pub context: Option<String>,
     pub modified: String,
     pub link_target: Option<String>,
     /// Whether `name` is certain. A link whose line holds more than one
@@ -205,6 +209,13 @@ pub fn parse_ps(out: &str) -> Vec<ProcessInfo> {
         .collect()
 }
 
+/// Whether `t` is what `ls -l` prints as the size column: digits, or
+/// `major,` of a device node.
+fn is_size_token(t: &str) -> bool {
+    let digits = t.strip_suffix(',').unwrap_or(t);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn parse_ls_line(l: &str) -> Option<FileEntry> {
     let (mode, r) = next_field(l)?;
     let kind = match mode.chars().next()? {
@@ -217,6 +228,15 @@ fn parse_ls_line(l: &str) -> Option<FileEntry> {
     let (_links, r) = next_field(r)?;
     let (owner, r) = next_field(r)?;
     let (group, r) = next_field(r)?;
+    // `ls -lZ` puts the SELinux label between the group and the size. The
+    // size is all digits (or `major,` of a device node), so any other token
+    // there is the label; `?` is the device's "unknown".
+    let (token, after) = next_field(r)?;
+    let (context, r) = if is_size_token(token) {
+        (None, r)
+    } else {
+        ((token != "?").then(|| cap(token)), after)
+    };
     let (size, mut r) = next_field(r)?;
     let size = if size.ends_with(',') {
         // Device node: "major," then the minor number.
@@ -258,13 +278,14 @@ fn parse_ls_line(l: &str) -> Option<FileEntry> {
         mode: cap(mode),
         owner: cap(owner),
         group: cap(group),
+        context,
         modified: cap(&format!("{date} {time}")),
         link_target,
         exact,
     })
 }
 
-/// Parses toybox `ls -la` output: directories first, then by name.
+/// Parses toybox `ls -la` or `ls -laZ` output: directories first, then by name.
 pub fn parse_ls_la(out: &str) -> Vec<FileEntry> {
     let mut v: Vec<FileEntry> = out.lines().filter_map(parse_ls_line).collect();
     v.sort_by(|a, b| (a.kind != FileKind::Dir, &a.name).cmp(&(b.kind != FileKind::Dir, &b.name)));
@@ -556,5 +577,61 @@ mod tests {
         let t = format!("12-15 10:23:45.678 1 2 I {huge}: {huge}");
         let l = parse_threadtime(&t).expect("parse");
         assert!(l.tag.len() <= MAX_LINE_BYTES && l.message.len() <= MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn parse_reads_selinux_context_after_group() {
+        let e = parse_ls_la(LS_LABZ_APPDATA);
+        let by = |n: &str| e.iter().find(|x| x.name == n).expect(n);
+        let db = by("notes.db");
+        assert_eq!(db.context.as_deref(), Some("u:object_r:app_data_file:s0"));
+        assert_eq!(
+            (db.owner.as_str(), db.group.as_str()),
+            ("u0_a190", "u0_a190")
+        );
+        assert_eq!(db.size, Some(8192));
+        assert_eq!(db.modified, "2026-12-15 10:02");
+        assert_eq!(db.mode, "-rw-rw----");
+        assert_eq!(by("databases").kind, FileKind::Dir);
+        let link = by("current");
+        assert_eq!(link.link_target.as_deref(), Some("notes.db"));
+        assert_eq!(link.context.as_deref(), Some("u:object_r:app_data_file:s0"));
+        assert!(e.iter().all(|x| x.name != "." && x.name != ".."));
+    }
+
+    #[test]
+    fn parse_old_rows_still_work() {
+        let e = parse_ls_la(LS_LA_SDCARD);
+        assert_eq!(e.len(), 6);
+        assert!(e.iter().all(|x| x.context.is_none()), "{e:?}");
+        let null = e.iter().find(|x| x.name == "null").expect("null");
+        assert_eq!(null.size, None);
+        assert_eq!(null.context, None);
+    }
+
+    #[test]
+    fn parse_question_mark_context_is_none() {
+        let e = parse_ls_la(LS_LABZ_APPDATA);
+        let odd = e.iter().find(|x| x.name == "odd label.txt").expect("odd");
+        assert_eq!(odd.context, None);
+        assert_eq!(odd.size, Some(17));
+        assert_eq!(odd.modified, "2026-12-15 10:03");
+    }
+
+    #[test]
+    fn a_device_node_with_a_context_keeps_its_size_split() {
+        let e = parse_ls_la(
+            "crw-rw-rw- 1 root root u:object_r:null_device:s0 1, 3 2026-12-15 09:58 null\n",
+        );
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert_eq!(e[0].context.as_deref(), Some("u:object_r:null_device:s0"));
+        assert_eq!(e[0].size, None);
+        assert_eq!(e[0].name, "null");
+    }
+
+    #[test]
+    fn a_hostile_context_is_plain_text() {
+        let e = parse_ls_la("-rw-r--r-- 1 root root u:obj\x1b[2Ject 3 2024-01-01 10:00 f\n");
+        assert_eq!(e[0].context.as_deref(), Some("u:obj\u{241b}[2Ject"));
     }
 }

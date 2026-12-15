@@ -40,7 +40,9 @@ async fn live_developer_tools() {
     let procs = adb.processes(&serial).await.expect("processes");
     assert!(procs.iter().any(|p| p.name.contains("system_server")));
 
-    adb.list_dir(&serial, "/sdcard").await.expect("list_dir");
+    adb.list_dir(&serial, &[], "/sdcard")
+        .await
+        .expect("list_dir");
 
     let mut log = adb.logcat(&serial, &[]).await.expect("logcat");
     let parsed = tokio::time::timeout(Duration::from_secs(10), async {

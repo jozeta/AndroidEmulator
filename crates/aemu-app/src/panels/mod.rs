@@ -340,6 +340,10 @@ impl Tools {
                 self.set_notice(Message::error(e));
             }
             ToolUpdate::Files { path, listing } => self.files.set_listing(&path, listing),
+            ToolUpdate::FileOpDone { parent, summary } => {
+                self.files.op_done(&parent);
+                self.set_notice(Message::info(summary));
+            }
             ToolUpdate::FilesFailed { path, error } => {
                 if self.files.list_failed(&path) {
                     self.set_notice(Message::error(error));
@@ -1410,6 +1414,7 @@ mod tests {
                     mode: String::new(),
                     owner: String::new(),
                     group: String::new(),
+                    context: None,
                     modified: String::new(),
                     link_target: None,
                     exact: true,

@@ -145,6 +145,140 @@ pub fn validate_remote_path(p: &str) -> Result<(), AdbError> {
     }
 }
 
+/// A change to a device file (see [`Adb::fs_op`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsOp {
+    /// `rm -rf -- <path>`.
+    Delete(String),
+    /// `mv -n -- <from> <to>` in the same folder; never replaces `to`.
+    Rename { from: String, to: String },
+    /// `mkdir -- <path>`.
+    Mkdir(String),
+}
+
+/// The components of an absolute `path` without empty parts, or `None` when
+/// the path is not absolute or has a `.` or `..` part (those are never
+/// resolved here: the device would resolve them against links we can't see).
+fn plain_components(path: &str) -> Option<Vec<&str>> {
+    let rest = path.strip_prefix('/')?;
+    let parts: Vec<&str> = rest.split('/').filter(|c| !c.is_empty()).collect();
+    if parts.iter().any(|c| *c == "." || *c == "..") {
+        return None;
+    }
+    Some(parts)
+}
+
+/// Top-level folders that are system, not user, storage: nothing inside them
+/// is deleted or renamed from the file browser.
+const SYSTEM_ROOTS: [&str; 24] = [
+    "system",
+    "system_ext",
+    "vendor",
+    "product",
+    "odm",
+    "oem",
+    "apex",
+    "bin",
+    "sbin",
+    "lib",
+    "lib64",
+    "etc",
+    "init",
+    "proc",
+    "sys",
+    "dev",
+    "config",
+    "metadata",
+    "acct",
+    "linkerconfig",
+    "debug_ramdisk",
+    "vendor_dlkm",
+    "odm_dlkm",
+    "system_dlkm",
+];
+
+/// Whether a path must never be deleted or renamed from the file browser:
+/// the root and every folder directly in it, the storage roots (`/sdcard`,
+/// `/storage/...`), `/data` and its main folders, an app's whole data folder
+/// (not what is inside it), the system folders and everything in them, and
+/// any path with `.` or `..` parts or that is not absolute. Repeated and
+/// trailing slashes don't hide a path.
+pub fn protected_path(p: &str) -> bool {
+    let Some(c) = plain_components(p) else {
+        return true;
+    };
+    if c.len() <= 1 {
+        return true;
+    }
+    match c[0] {
+        first if SYSTEM_ROOTS.contains(&first) => true,
+        // /data/<x>, /data/local/..., /data/data/<pkg>, /data/user/<n>/<pkg>
+        "data" => match c[1] {
+            "data" => c.len() <= 3,
+            "user" | "user_de" => c.len() <= 4,
+            "media" => c.len() <= 3,
+            "local" => c.len() <= 3,
+            _ => c.len() <= 2,
+        },
+        // /storage/emulated/0, /storage/self/primary, /storage/<volume>
+        "storage" => c.len() <= 3,
+        "mnt" => c.len() <= 2,
+        _ => false,
+    }
+}
+
+/// Whether `n` can be the name of one file or folder: 1 to 255 bytes, not `.`
+/// or `..`, no `/` and no control character (NUL, CR, LF and the rest).
+pub fn valid_entry_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 255
+        && n != "."
+        && n != ".."
+        && !n.contains('/')
+        && !n.chars().any(char::is_control)
+}
+
+/// `path` as the plain form the device is given (no empty parts), after the
+/// checks every file change needs: a valid remote path that is not protected.
+fn checked_target(path: &str) -> Result<String, AdbError> {
+    validate_remote_path(path)?;
+    if protected_path(path) {
+        return Err(AdbError::ProtectedPath);
+    }
+    // `protected_path` accepted it, so the components are plain.
+    let parts = plain_components(path).ok_or(AdbError::ProtectedPath)?;
+    Ok(format!("/{}", parts.join("/")))
+}
+
+/// The folder and the last part of a plain path from [`checked_target`].
+fn split_path(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some(("", name)) => ("/", name),
+        Some((dir, name)) => (dir, name),
+        None => ("/", path),
+    }
+}
+
+/// The words to put before a device command: nothing, or `run-as <package>`
+/// with a valid package name. Anything else is refused.
+fn checked_prefix(prefix: &[String]) -> Result<Vec<&str>, AdbError> {
+    match prefix {
+        [] => Ok(Vec::new()),
+        [run_as, package] if run_as == "run-as" && valid_package_name(package) => {
+            Ok(vec!["run-as", package.as_str()])
+        }
+        _ => Err(AdbError::InvalidPackage),
+    }
+}
+
+/// Whether `ls` complained about an option it doesn't have (`-Z`).
+fn ls_option_unknown(exec: &Exec) -> bool {
+    let text = format!("{}\n{}", exec.stderr, exec.stdout).to_lowercase();
+    ["unknown option", "invalid option", "unrecognized option"]
+        .iter()
+        .any(|m| text.contains(m))
+}
+
 /// Whether a failed `kill` says that the process does not exist (any other
 /// failure of it is a real error).
 fn process_gone(e: &AdbError) -> bool {
@@ -190,6 +324,32 @@ fn first_nonempty_line(s: &str) -> String {
 }
 
 impl Adb {
+    /// `shell_exec` with the words of `prefix` (`run-as <package>`) before `args`.
+    async fn shell_with(
+        &self,
+        serial: &str,
+        prefix: &[&str],
+        args: &[&str],
+    ) -> Result<Exec, AdbError> {
+        let all: Vec<&str> = prefix.iter().chain(args).copied().collect();
+        self.shell_exec(serial, &all).await
+    }
+
+    /// Whether this device's `ls` is known to lack `-Z`.
+    fn no_context(&self, serial: &str) -> bool {
+        self.no_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(serial)
+    }
+
+    fn remember_no_context(&self, serial: &str) {
+        self.no_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(serial.to_owned());
+    }
+
     /// Like `shell` but returns the whole result (a non-zero exit is not an error here).
     async fn shell_exec(&self, serial: &str, args: &[&str]) -> Result<Exec, AdbError> {
         validate_serial(serial)?;
@@ -378,14 +538,32 @@ impl Adb {
 
     /// List a directory (`ls -la`). A partly unreadable directory still
     /// returns what could be read.
-    pub async fn list_dir(&self, serial: &str, path: &str) -> Result<DirListing, AdbError> {
+    pub async fn list_dir(
+        &self,
+        serial: &str,
+        prefix: &[String],
+        path: &str,
+    ) -> Result<DirListing, AdbError> {
         validate_serial(serial)?;
         validate_remote_path(path)?;
+        let prefix = checked_prefix(prefix)?;
         let mut dir = path.to_owned();
         if !dir.ends_with('/') {
             dir.push('/');
         }
-        let exec = self.shell_exec(serial, &["ls", "-lab", &dir]).await?;
+        // `-Z` adds the SELinux label; an `ls` without it is remembered for
+        // this device so the next listing doesn't try it again.
+        let with_context = !self.no_context(serial);
+        let flags = if with_context { "-labZ" } else { "-lab" };
+        let mut exec = self
+            .shell_with(serial, &prefix, &["ls", flags, &dir])
+            .await?;
+        if with_context && !exec.success && ls_option_unknown(&exec) {
+            self.remember_no_context(serial);
+            exec = self
+                .shell_with(serial, &prefix, &["ls", "-lab", &dir])
+                .await?;
+        }
         let mut entries = parse_ls_la(&exec.stdout);
         if !exec.success && entries.is_empty() {
             let reason = first_nonempty_line(&exec.stderr);
@@ -400,6 +578,71 @@ impl Adb {
         let truncated = entries.len() > MAX_ITEMS;
         entries.truncate(MAX_ITEMS);
         Ok(DirListing { entries, truncated })
+    }
+
+    /// Changes a device file or folder (see [`FsOp`]). Paths must be valid
+    /// and not protected (see [`protected_path`]); every path and name is one
+    /// argv entry after `--`, so no name is read as an option or by a shell.
+    /// `prefix` is empty or `run-as <package>`.
+    pub async fn fs_op(&self, serial: &str, prefix: &[String], op: FsOp) -> Result<(), AdbError> {
+        validate_serial(serial)?;
+        let prefix = checked_prefix(prefix)?;
+        match op {
+            FsOp::Delete(path) => {
+                let path = checked_target(&path)?;
+                self.fs_run(serial, &prefix, &["rm", "-rf", "--", &path])
+                    .await
+            }
+            FsOp::Mkdir(path) => {
+                let path = checked_target(&path)?;
+                if !valid_entry_name(split_path(&path).1) {
+                    return Err(AdbError::InvalidName);
+                }
+                self.fs_run(serial, &prefix, &["mkdir", "--", &path]).await
+            }
+            FsOp::Rename { from, to } => {
+                let from = checked_target(&from)?;
+                let to = checked_target(&to)?;
+                let (from_dir, _) = split_path(&from);
+                let (to_dir, to_name) = split_path(&to);
+                if from_dir != to_dir || !valid_entry_name(to_name) {
+                    return Err(AdbError::InvalidName);
+                }
+                // `mv -n` skips an existing target without saying so, so look
+                // first (a dangling link counts as existing).
+                for test in ["-e", "-L"] {
+                    if self
+                        .shell_with(serial, &prefix, &["test", test, &to])
+                        .await?
+                        .success
+                    {
+                        return Err(AdbError::DeviceRefused {
+                            reason: "an item with that name already exists".to_owned(),
+                        });
+                    }
+                }
+                self.fs_run(serial, &prefix, &["mv", "-n", "--", &from, &to])
+                    .await
+            }
+        }
+    }
+
+    async fn fs_run(&self, serial: &str, prefix: &[&str], args: &[&str]) -> Result<(), AdbError> {
+        let exec = self.shell_with(serial, prefix, args).await?;
+        if exec.success {
+            return Ok(());
+        }
+        let reason = match first_nonempty_line(&exec.stderr) {
+            r if r.is_empty() => first_nonempty_line(&exec.stdout),
+            r => r,
+        };
+        Err(AdbError::DeviceRefused {
+            reason: if reason.is_empty() {
+                "the device refused the change".to_owned()
+            } else {
+                reason
+            },
+        })
     }
 
     /// Running processes (`ps -A`), at most 5 000.
@@ -723,7 +966,7 @@ pub fn first_line(path: &Path) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use aemu_testkit::fixtures::{INSTALL_NO_ABIS, INSTALL_SUCCESS, LS_LA_SDCARD};
+    use aemu_testkit::fixtures::{INSTALL_NO_ABIS, INSTALL_SUCCESS, LS_LA_SDCARD, LS_LABZ_APPDATA};
     use aemu_testkit::scripts::{AdbRule, argv, scripted_adb};
 
     const S: &str = "emulator-5554";
@@ -1197,7 +1440,7 @@ mod tests {
             Err(AdbError::InvalidPath)
         ));
         assert!(matches!(
-            adb.list_dir(S, "/a\nb").await,
+            adb.list_dir(S, &[], "/a\nb").await,
             Err(AdbError::InvalidPath)
         ));
         assert!(argv(&log).is_empty());
@@ -1212,10 +1455,10 @@ mod tests {
                 .exit(1)
                 .then("echo 'ls: /sdcard/x: Permission denied' >&2")],
         );
-        let l = adb.list_dir(S, "/sdcard").await.expect("partial");
+        let l = adb.list_dir(S, &[], "/sdcard").await.expect("partial");
         assert_eq!(l.entries.len(), 6);
         assert!(!l.truncated);
-        assert!(ends(&argv(&log), &["'ls'", "'-lab'", "'/sdcard/'"]));
+        assert!(ends(&argv(&log), &["'ls'", "'-labZ'", "'/sdcard/'"]));
 
         let tmp2 = tempfile::tempdir().expect("tempdir");
         let (adb, _) = adb_with(
@@ -1224,9 +1467,339 @@ mod tests {
                 .exit(1)
                 .then("echo 'ls: /data/: Permission denied' >&2")],
         );
-        let err = adb.list_dir(S, "/data/").await.expect_err("refused");
+        let err = adb.list_dir(S, &[], "/data/").await.expect_err("refused");
         assert!(
             matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("Permission denied")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_dir_asks_for_the_context_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*'ls'*", LS_LABZ_APPDATA)]);
+        let l = adb.list_dir(S, &[], "/sdcard").await.expect("ok");
+        assert!(ends(&argv(&log), &["'ls'", "'-labZ'", "'/sdcard/'"]));
+        let db = l.entries.iter().find(|e| e.name == "notes.db").expect("db");
+        assert_eq!(db.context.as_deref(), Some("u:object_r:app_data_file:s0"));
+    }
+
+    #[tokio::test]
+    async fn list_dir_falls_back_when_z_is_unknown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[
+                AdbRule::ok("*\"'-labZ'\"*", "")
+                    .exit(1)
+                    .then("echo \"ls: Unknown option 'Z'\" >&2"),
+                AdbRule::ok("*\"'-lab'\"*", LS_LA_SDCARD),
+            ],
+        );
+        let l = adb.list_dir(S, &[], "/sdcard").await.expect("fallback");
+        assert_eq!(l.entries.len(), 6);
+        assert!(l.entries.iter().all(|e| e.context.is_none()));
+        let a = argv(&log);
+        assert!(ends(&a, &["'ls'", "'-lab'", "'/sdcard/'"]), "{a:?}");
+        // The next listing on the same handle skips the failing try.
+        adb.list_dir(S, &[], "/sdcard").await.expect("again");
+        let z = argv(&log)
+            .iter()
+            .filter(|x| x.as_str() == "'-labZ'")
+            .count();
+        assert_eq!(z, 1, "{:?}", argv(&log));
+    }
+
+    #[tokio::test]
+    async fn another_ls_failure_does_not_retry_without_z() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*'ls'*", "")
+                .exit(1)
+                .then("echo 'ls: /data/: Permission denied' >&2")],
+        );
+        let err = adb.list_dir(S, &[], "/data/").await.expect_err("refused");
+        assert!(matches!(err, AdbError::DeviceRefused { .. }), "{err:?}");
+        assert_eq!(argv(&log).iter().filter(|x| *x == "'ls'").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_dir_goes_through_the_prefix() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*'ls'*", LS_LABZ_APPDATA)]);
+        let prefix = vec!["run-as".to_owned(), "com.x".to_owned()];
+        adb.list_dir(S, &prefix, "/data/data/com.x")
+            .await
+            .expect("ok");
+        assert!(ends(
+            &argv(&log),
+            &[
+                "'run-as'",
+                "'com.x'",
+                "'ls'",
+                "'-labZ'",
+                "'/data/data/com.x/'"
+            ]
+        ));
+        let bad = vec!["run-as".to_owned(), "x; reboot".to_owned()];
+        assert!(adb.list_dir(S, &bad, "/data/data/x").await.is_err());
+    }
+
+    #[test]
+    fn protected_paths_are_refused() {
+        for p in [
+            "/",
+            "//",
+            "",
+            "/data",
+            "/data/",
+            "/data/data",
+            "/data/data/",
+            "/data/user/0",
+            "/data/user",
+            "/data/local/tmp",
+            "/sdcard",
+            "/sdcard/",
+            "/storage",
+            "/storage/emulated",
+            "/storage/emulated/0",
+            "/storage/self/primary",
+            "/mnt/sdcard",
+            "/system",
+            "/system/bin/sh",
+            "/vendor/lib",
+            "/proc/1",
+            "/data/data/com.x",
+            "/data/user/0/com.x/",
+            "/sdcard/..",
+            "/sdcard/../data",
+            "/sdcard/./",
+            "/sdcard//",
+            "/foo",
+            "relative",
+        ] {
+            assert!(protected_path(p), "{p:?} should be protected");
+        }
+        for p in [
+            "/sdcard/Download/a.txt",
+            "/sdcard/Download",
+            "/data/data/com.x/files/a",
+            "/data/user/0/com.x/files",
+            "/data/local/tmp/a",
+            "/storage/emulated/0/DCIM",
+            "/sdcard/..hidden",
+            "/sdcard/a b'; reboot ;'",
+        ] {
+            assert!(!protected_path(p), "{p:?} should be allowed");
+        }
+    }
+
+    #[test]
+    fn rename_rejects_separators_and_controls() {
+        for bad in [
+            "../x", "a/b", "a\nb", "a\rb", "a\0b", "a\tb", "a\u{1b}b", ".", "..", "",
+        ] {
+            assert!(!valid_entry_name(bad), "{bad:?}");
+        }
+        assert!(!valid_entry_name(&"a".repeat(256)));
+        assert!(valid_entry_name(&"a".repeat(255)));
+        for good in ["a b", "-rf", "x;y", "it's", "..x", "n\u{e5}me", ".hidden"] {
+            assert!(valid_entry_name(good), "{good:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn hostile_names_stay_one_argument() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        let path = "/sdcard/a b'; reboot ;'";
+        adb.fs_op(S, &[], FsOp::Delete(path.into()))
+            .await
+            .expect("deleted");
+        let a = argv(&log);
+        assert!(
+            ends(
+                &a,
+                &["'rm'", "'-rf'", "'--'", "'/sdcard/a b'\\''; reboot ;'\\'''"]
+            ),
+            "{a:?}"
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*\"'test'\"*", "").exit(1)]);
+        adb.fs_op(
+            S,
+            &[],
+            FsOp::Rename {
+                from: "/sdcard/-rf".into(),
+                to: "/sdcard/$(reboot) `id`".into(),
+            },
+        )
+        .await
+        .expect("renamed");
+        let a = argv(&log);
+        assert!(
+            ends(
+                &a,
+                &[
+                    "'mv'",
+                    "'-n'",
+                    "'--'",
+                    "'/sdcard/-rf'",
+                    "'/sdcard/$(reboot) `id`'"
+                ]
+            ),
+            "{a:?}"
+        );
+        adb.fs_op(S, &[], FsOp::Mkdir("/sdcard/-p; x".into()))
+            .await
+            .expect("made");
+        assert!(ends(&argv(&log), &["'mkdir'", "'--'", "'/sdcard/-p; x'"]));
+    }
+
+    #[tokio::test]
+    async fn protected_paths_never_reach_adb() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for p in ["/", "/data", "/sdcard", "/sdcard/..", "/system/bin"] {
+            let err = adb
+                .fs_op(S, &[], FsOp::Delete(p.into()))
+                .await
+                .expect_err(p);
+            assert!(matches!(err, AdbError::ProtectedPath), "{p}: {err:?}");
+        }
+        let err = adb
+            .fs_op(
+                S,
+                &[],
+                FsOp::Rename {
+                    from: "/sdcard".into(),
+                    to: "/sdcard2".into(),
+                },
+            )
+            .await
+            .expect_err("rename of a protected path");
+        assert!(matches!(err, AdbError::ProtectedPath), "{err:?}");
+        for op in [
+            FsOp::Rename {
+                from: "/sdcard/a".into(),
+                to: "/sdcard/../b".into(),
+            },
+            FsOp::Rename {
+                from: "/sdcard/a".into(),
+                to: "/sdcard/x/b".into(),
+            },
+            FsOp::Rename {
+                from: "/sdcard/a".into(),
+                to: "/sdcard/b\nc".into(),
+            },
+            FsOp::Mkdir("/sdcard/a\nb".into()),
+            FsOp::Mkdir("/sdcard".into()),
+            FsOp::Delete("sdcard/a".into()),
+        ] {
+            assert!(adb.fs_op(S, &[], op.clone()).await.is_err(), "{op:?}");
+        }
+        assert!(argv(&log).is_empty(), "{:?}", argv(&log));
+    }
+
+    #[tokio::test]
+    async fn rename_never_overwrites() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // `test -e <to>` succeeds: the target exists.
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*\"'test'\"*", "")]);
+        let err = adb
+            .fs_op(
+                S,
+                &[],
+                FsOp::Rename {
+                    from: "/sdcard/a".into(),
+                    to: "/sdcard/b".into(),
+                },
+            )
+            .await
+            .expect_err("exists");
+        assert!(
+            matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("already exists")),
+            "{err:?}"
+        );
+        assert!(!argv(&log).iter().any(|x| x == "'mv'"));
+        // Otherwise `mv -n` is what runs, and a refusal of the device shows.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[
+                AdbRule::ok("*\"'test'\"*", "").exit(1),
+                AdbRule::ok("*\"'mv'\"*", "")
+                    .exit(1)
+                    .then("echo 'mv: /sdcard/a: Permission denied' >&2"),
+            ],
+        );
+        let err = adb
+            .fs_op(
+                S,
+                &[],
+                FsOp::Rename {
+                    from: "/sdcard/a".into(),
+                    to: "/sdcard/b".into(),
+                },
+            )
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("Permission denied")),
+            "{err:?}"
+        );
+        assert!(argv(&log).iter().any(|x| x == "'-n'"));
+    }
+
+    #[tokio::test]
+    async fn delete_goes_through_run_as_for_a_debuggable_app() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        let prefix = vec!["run-as".to_owned(), "com.x".to_owned()];
+        adb.fs_op(S, &prefix, FsOp::Delete("/data/data/com.x/files/a/".into()))
+            .await
+            .expect("ok");
+        assert!(ends(
+            &argv(&log),
+            &[
+                "'run-as'",
+                "'com.x'",
+                "'rm'",
+                "'-rf'",
+                "'--'",
+                "'/data/data/com.x/files/a'"
+            ]
+        ));
+        let bad = vec!["run-as".to_owned(), "x; reboot".to_owned()];
+        assert!(
+            adb.fs_op(S, &bad, FsOp::Delete("/data/data/com.x/a".into()))
+                .await
+                .is_err()
+        );
+        let odd = vec!["su".to_owned(), "0".to_owned()];
+        assert!(
+            adb.fs_op(S, &odd, FsOp::Delete("/sdcard/a".into()))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_is_the_devices_refusal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*'rm'*", "")
+                .exit(1)
+                .then("echo 'rm: /sdcard/a: Read-only file system' >&2")],
+        );
+        let err = adb
+            .fs_op(S, &[], FsOp::Delete("/sdcard/a".into()))
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("Read-only")),
             "{err:?}"
         );
     }
@@ -1239,7 +1812,7 @@ mod tests {
             out.push_str(&format!("-rw-r--r-- 1 root root 1 2026-12-15 10:00 f{n}\n"));
         }
         let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*'ls'*", &out)]);
-        let l = adb.list_dir(S, "/sdcard/").await.expect("ok");
+        let l = adb.list_dir(S, &[], "/sdcard/").await.expect("ok");
         assert_eq!(l.entries.len(), 5000);
         assert!(l.truncated);
     }

@@ -2,11 +2,12 @@
 //! saving that exports share. Everything saved from device data is readable
 //! by the owner only (unix), because it can contain an app's private data.
 
+use super::access::DataAccess;
 use super::untar::{self, UntarError};
-use super::{Target, ToolUpdate, target};
+use super::{FileOpRequest, Target, ToolUpdate, target};
 use crate::media::{exports_dir, safe_file_name};
 use crate::state::{SharedCore, uerr};
-use aemu_adb::{AdbError, TransferLimits, validate_remote_path};
+use aemu_adb::{AdbError, FsOp, TransferLimits, valid_entry_name, validate_remote_path};
 use aemu_avd::DeviceKind;
 use aemu_sdk::UserError;
 use std::path::{Path, PathBuf};
@@ -393,8 +394,21 @@ fn list_failure_next(kind: DeviceKind, path: &str) -> &'static str {
     }
 }
 
+/// What to do after a change was refused.
+fn change_failure_next(kind: DeviceKind, path: &str) -> &'static str {
+    match kind {
+        DeviceKind::PlayStore
+            if path.starts_with("/data/data/") || path.starts_with("/data/user/0/") =>
+        {
+            "Play Store devices can change an app's data folder only if the app is debuggable."
+        }
+        _ => "Check that the item still exists and that it may be changed.",
+    }
+}
+
 async fn list_files(t: &Target, path: &str) -> Result<ToolUpdate, UserError> {
-    match t.adb.list_dir(&t.serial, path).await {
+    let prefix = DataAccess::for_path(t, path).prefix();
+    match t.adb.list_dir(&t.serial, &prefix, path).await {
         Ok(listing) => Ok(ToolUpdate::Files {
             path: path.to_owned(),
             listing,
@@ -405,6 +419,104 @@ async fn list_files(t: &Target, path: &str) -> Result<ToolUpdate, UserError> {
         }
         Err(e) => Err(uerr(
             format!("Couldn't open {path}"),
+            "Try again in a moment.",
+            e.to_string(),
+        )),
+    }
+}
+
+/// The folder of `path` (the root for a top-level item).
+pub(super) fn parent_of(path: &str) -> String {
+    match path.trim_end_matches('/').rsplit_once('/') {
+        Some(("", _)) | None => "/".to_owned(),
+        Some((dir, _)) => dir.to_owned(),
+    }
+}
+
+fn bad_name() -> UserError {
+    uerr(
+        "That name can't be used",
+        "Use a name of up to 255 bytes without / or control characters.",
+        "",
+    )
+}
+
+/// The last part of `path`, short and plain for a sentence.
+fn name_for_text(path: &str) -> String {
+    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let short: String = name.chars().take(60).collect();
+    aemu_adb::sanitize_line(&short, false)
+}
+
+/// A device name as the rest of `parent` joined with `name`.
+fn join(parent: &str, name: &str) -> String {
+    format!("{}/{name}", parent.trim_end_matches('/'))
+}
+
+/// Deletes, renames or creates one item. Names and paths are checked before
+/// anything is sent; the device sees each of them as one argument.
+pub(crate) async fn file_op(
+    core: &SharedCore,
+    id: &str,
+    req: FileOpRequest,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    let parent = req.parent();
+    let (op, at, summary, verb) = match req {
+        FileOpRequest::Delete(path) => {
+            validate_remote_path(&path).map_err(|_| bad_path())?;
+            let summary = format!("Deleted {}", name_for_text(&path));
+            (FsOp::Delete(path.clone()), path, summary, "delete")
+        }
+        FileOpRequest::Rename { path, new_name } => {
+            validate_remote_path(&path).map_err(|_| bad_path())?;
+            if !valid_entry_name(&new_name) {
+                return Err(bad_name());
+            }
+            let to = join(&parent_of(&path), &new_name);
+            let summary = format!("Renamed {} to {}", name_for_text(&path), name_for_text(&to));
+            (
+                FsOp::Rename {
+                    from: path.clone(),
+                    to,
+                },
+                path,
+                summary,
+                "rename",
+            )
+        }
+        FileOpRequest::NewFolder { parent, name } => {
+            validate_remote_path(&parent).map_err(|_| bad_path())?;
+            if !valid_entry_name(&name) {
+                return Err(bad_name());
+            }
+            let path = join(&parent, &name);
+            let summary = format!("Created the folder {}", name_for_text(&path));
+            (
+                FsOp::Mkdir(path.clone()),
+                path,
+                summary,
+                "create the folder",
+            )
+        }
+    };
+    let t = target(core, id).await?;
+    let prefix = DataAccess::for_path(&t, &at).prefix();
+    match t.adb.fs_op(&t.serial, &prefix, op).await {
+        Ok(()) => Ok(vec![ToolUpdate::FileOpDone { parent, summary }]),
+        Err(AdbError::ProtectedPath) => Err(uerr(
+            "That item is protected",
+            "Folders like /, /data and /sdcard can't be deleted or renamed here. Open one and change what is inside.",
+            "",
+        )),
+        Err(AdbError::InvalidName) => Err(bad_name()),
+        Err(AdbError::InvalidPath) => Err(bad_path()),
+        Err(AdbError::DeviceRefused { reason }) => Err(uerr(
+            format!("Couldn't {verb} {}", name_for_text(&at)),
+            change_failure_next(t.kind, &at),
+            reason,
+        )),
+        Err(e) => Err(uerr(
+            format!("Couldn't {verb} {}", name_for_text(&at)),
             "Try again in a moment.",
             e.to_string(),
         )),

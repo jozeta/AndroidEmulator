@@ -2377,3 +2377,222 @@ fn root_in_the_adb_tab_ends_the_shell_because_adbd_restarted() {
     )));
     h.quit(true);
 }
+
+fn file_op_failure(u: ToolUpdate) -> UserError {
+    match u {
+        ToolUpdate::Failed(e) => e,
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn delete_runs_rm_with_the_path_as_one_argument_and_names_the_folder_to_reload() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    let path = "/sdcard/Download/a b'; reboot ;'";
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::Delete(path.into())),
+    );
+    let u = h.wait_tool(&id, any_update);
+    let ToolUpdate::FileOpDone { parent, summary } = u else {
+        panic!("expected FileOpDone, got {u:?}");
+    };
+    assert_eq!(parent, "/sdcard/Download");
+    assert!(summary.starts_with("Deleted a b"), "{summary}");
+    let a = argv(&h.adb_log);
+    let want: Vec<String> = [
+        "'rm'",
+        "'-rf'",
+        "'--'",
+        "'/sdcard/Download/a b'\\''; reboot ;'\\'''",
+    ]
+    .map(String::from)
+    .into();
+    assert!(a.windows(4).any(|w| w == want.as_slice()), "{a:?}");
+    h.quit(true);
+}
+
+#[test]
+fn protected_paths_are_refused_before_adb() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    for p in [
+        "/",
+        "/data",
+        "/sdcard",
+        "/sdcard/",
+        "/data/data",
+        "/system/bin/sh",
+    ] {
+        tool(
+            &h,
+            &id,
+            ToolCommand::FileOp(FileOpRequest::Delete(p.into())),
+        );
+        let e = file_op_failure(h.wait_tool(&id, any_update));
+        assert_eq!(e.title, "That item is protected", "{p}");
+    }
+    let text = log_text(&h);
+    assert!(!text.contains("'rm'"), "{text}");
+    h.quit(true);
+}
+
+#[test]
+fn rename_checks_the_name_and_never_overwrites() {
+    let mut h = Harness::new();
+    // `test -e` succeeds only for the name that exists.
+    h.with_adb(&[
+        AdbRule::ok("*\"'test' '-e' '/sdcard/taken'\"*", ""),
+        AdbRule::ok("*\"'test'\"*", "").exit(1),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let long = "n".repeat(256);
+    for bad in ["../x", "a/b", "a\nb", ".", "..", "", long.as_str()] {
+        tool(
+            &h,
+            &id,
+            ToolCommand::FileOp(FileOpRequest::Rename {
+                path: "/sdcard/a".into(),
+                new_name: bad.to_owned(),
+            }),
+        );
+        let e = file_op_failure(h.wait_tool(&id, any_update));
+        assert_eq!(e.title, "That name can't be used", "{bad:?}");
+    }
+    assert!(!log_text(&h).contains("'mv'"));
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::Rename {
+            path: "/sdcard/a".into(),
+            new_name: "taken".into(),
+        }),
+    );
+    let e = file_op_failure(h.wait_tool(&id, any_update));
+    assert!(e.details.contains("already exists"), "{e:?}");
+    assert!(!log_text(&h).contains("'mv'"));
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::Rename {
+            path: "/sdcard/a".into(),
+            new_name: "-b c".into(),
+        }),
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::FileOpDone { parent, summary } if parent == "/sdcard" && summary == "Renamed a to -b c"),
+        "{u:?}"
+    );
+    assert!(log_text(&h).contains("'mv' '-n' '--' '/sdcard/a' '/sdcard/-b c'"));
+    h.quit(true);
+}
+
+#[test]
+fn new_folder_name_is_validated() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    for bad in ["a/b", "..", "", "x\ry"] {
+        tool(
+            &h,
+            &id,
+            ToolCommand::FileOp(FileOpRequest::NewFolder {
+                parent: "/sdcard".into(),
+                name: bad.into(),
+            }),
+        );
+        let e = file_op_failure(h.wait_tool(&id, any_update));
+        assert_eq!(e.title, "That name can't be used", "{bad:?}");
+    }
+    assert!(!log_text(&h).contains("'mkdir'"));
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::NewFolder {
+            parent: "/sdcard/".into(),
+            name: "New folder".into(),
+        }),
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::FileOpDone { parent, .. } if parent == "/sdcard/"),
+        "{u:?}"
+    );
+    assert!(log_text(&h).contains("'mkdir' '--' '/sdcard/New folder'"));
+    h.quit(true);
+}
+
+#[test]
+fn delete_goes_through_run_as_for_a_debuggable_app_on_play_store() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::PlayStore);
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::Delete("/data/data/com.x/files/a".into())),
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::FileOpDone { .. }), "{u:?}");
+    assert!(
+        log_text(&h).contains("'run-as' 'com.x' 'rm' '-rf' '--' '/data/data/com.x/files/a'"),
+        "{}",
+        log_text(&h)
+    );
+    // Outside an app's data the plain shell does it.
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::Delete("/sdcard/a".into())),
+    );
+    h.wait_tool(&id, any_update);
+    assert!(log_text(&h).contains("'rm' '-rf' '--' '/sdcard/a'"));
+    assert!(!log_text(&h).contains("'run-as' 'com.x' 'rm' '-rf' '--' '/sdcard"));
+    h.quit(true);
+}
+
+#[test]
+fn a_failed_delete_is_a_notice_and_ends_the_busy_state() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"'rm'\"*", "")
+        .exit(1)
+        .then("echo 'rm: /sdcard/a: Read-only file system' >&2")]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::FileOp(FileOpRequest::Delete("/sdcard/a".into())),
+    );
+    let e = file_op_failure(h.wait_tool(&id, any_update));
+    assert_eq!(e.title, "Couldn't delete a");
+    assert!(e.details.contains("Read-only"), "{e:?}");
+    let ended = h.wait_tool(
+        &id,
+        |u| matches!(u, ToolUpdate::ActionEnded(k) if k == "file-op:/sdcard/a"),
+    );
+    assert!(matches!(ended, ToolUpdate::ActionEnded(_)));
+    h.quit(true);
+}
+
+#[test]
+fn files_of_an_app_are_listed_through_run_as_with_their_context() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok(
+        "*\"'ls'\"*",
+        aemu_testkit::fixtures::LS_LABZ_APPDATA,
+    )]);
+    let id = h.running(DeviceKind::PlayStore);
+    tool(&h, &id, ToolCommand::ListFiles("/data/data/com.x".into()));
+    let u = h.wait_tool(&id, any_update);
+    let ToolUpdate::Files { listing, .. } = u else {
+        panic!("expected files, got {u:?}");
+    };
+    assert!(listing.entries.iter().any(|e| e.context.is_some()));
+    assert!(log_text(&h).contains("'run-as' 'com.x' 'ls' '-labZ' '/data/data/com.x/'"));
+    h.quit(true);
+}

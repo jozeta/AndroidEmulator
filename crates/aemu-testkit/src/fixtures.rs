@@ -32,6 +32,19 @@ lrwxrwxrwx  1 root    root        21 2026-12-15 09:58 sdcard -> /storage/self/pr
 crw-rw-rw-  1 root    root      1,   3 2026-12-15 09:58 null
 ";
 
+/// `ls -labZ` of an app's data folder, written from the AOSP toybox format
+/// (`mode links owner group context size date name`). NOT captured from a
+/// device: check the column order against a live Research device.
+pub const LS_LABZ_APPDATA: &str = "\
+total 24
+drwx------  6 u0_a190 u0_a190 u:object_r:app_data_file:s0       4096 2026-12-15 09:58 .
+drwxrwx--x 98 system  system  u:object_r:system_data_file:s0   4096 2026-12-15 09:58 ..
+drwxrwx--x  4 u0_a190 u0_a190 u:object_r:app_data_file:s0       4096 2026-12-15 09:59 databases
+-rw-rw----  1 u0_a190 u0_a190 u:object_r:app_data_file:s0       8192 2026-12-15 10:02 notes.db
+lrwxrwxrwx  1 u0_a190 u0_a190 u:object_r:app_data_file:s0         12 2026-12-15 10:02 current -> notes.db
+-rw-rw----  1 u0_a190 u0_a190 ?                                   17 2026-12-15 10:03 odd label.txt
+";
+
 pub const LOGCAT_THREADTIME: &str = "\
 --------- beginning of main
 12-15 10:23:45.678  1830  1851 I ActivityManager: Start proc 4021:com.example.notes/u0a190 for pre-top-activity {com.example.notes/com.example.notes.MainActivity}

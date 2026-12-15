@@ -7,13 +7,26 @@ use super::{Busy, focus_ring, list_row};
 use crate::model::format_bytes;
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
-use aemu_core::{Command, DeviceKind, DirListing, FileEntry, FileKind, MAX_ITEMS, ToolCommand};
+use aemu_core::{
+    Command, DeviceKind, DirListing, FileEntry, FileKind, FileOpRequest, MAX_ITEMS, ToolCommand,
+    protected_path, valid_entry_name,
+};
 use egui::{Align, Button, Id, Key, Label, Layout, ScrollArea, Sense, TextEdit, Ui, vec2};
 
 /// Characters of a name, path or link target shown.
 const NAME_LIMIT: usize = 120;
 const SIZE_WIDTH: f32 = 62.0;
 const MODIFIED_WIDTH: f32 = 104.0;
+const MODE_WIDTH: f32 = 84.0;
+const OWNER_WIDTH: f32 = 116.0;
+const CONTEXT_WIDTH: f32 = 170.0;
+/// Most characters of a new name typed into a rename or new-folder field.
+const NAME_FIELD_LIMIT: usize = 255;
+/// Shown under a rename or new-folder field that holds a name the device
+/// can't take.
+const BAD_NAME: &str = "Use a name without / or control characters, up to 255 bytes.";
+/// The hover text of a disabled Delete or Rename on a protected path.
+const PROTECTED: &str = "Protected: deleting or renaming this could break the device";
 /// Most characters of a path typed into the path field.
 const PATH_LIMIT: usize = 4096;
 /// Shown under the header on Play Store devices.
@@ -90,6 +103,17 @@ pub struct FilesView {
     /// A folder (a name in the folder on show) waiting for the user to
     /// confirm its Pull: its size is unknown.
     pub confirm_pull: Option<String>,
+    /// An item (a name in the folder on show, and its kind) waiting for the
+    /// user to confirm its deletion.
+    pub confirm_delete: Option<(String, FileKind)>,
+    /// The item being renamed in its row.
+    rename: Option<NameEdit>,
+    /// The name being typed for a new folder in the folder on show.
+    new_folder: Option<NameEdit>,
+    /// Show the mode, owner and SELinux label columns.
+    pub show_columns: bool,
+    /// A folder to read again once a change in it worked.
+    refresh: Option<String>,
     /// Folders visited before and after the one on show.
     back: Vec<String>,
     forward: Vec<String>,
@@ -151,6 +175,9 @@ impl FilesView {
         self.loading = true;
         self.started = true;
         self.confirm_pull = None;
+        self.confirm_delete = None;
+        self.rename = None;
+        self.new_folder = None;
         out.push(Command::Tool {
             id: id.to_string(),
             cmd: ToolCommand::ListFiles(path),
@@ -203,6 +230,48 @@ impl FilesView {
         true
     }
 
+    /// A delete, rename or new folder worked in `parent`: the folder is read
+    /// again if it is the one on show.
+    pub fn op_done(&mut self, parent: &str) {
+        self.refresh = Some(parent.to_owned());
+    }
+
+    /// Acts on a row's button or menu item. Deleting only asks; the command
+    /// goes out when the user confirms.
+    fn apply(&mut self, id: &str, action: RowAction, out: &mut Vec<Command>) {
+        match action {
+            RowAction::Open(name) => {
+                let path = join(&self.shown, &name);
+                self.go(id, path, out);
+            }
+            RowAction::Pull(name, FileKind::Dir) => self.confirm_pull = Some(name),
+            RowAction::Pull(name, _) => out.push(Command::Tool {
+                id: id.to_string(),
+                cmd: ToolCommand::Pull(join(&self.shown, &name)),
+            }),
+            RowAction::Rename(name) => {
+                self.confirm_delete = None;
+                self.rename = Some(NameEdit::renaming(&name));
+            }
+            RowAction::Delete(name, kind) => {
+                self.rename = None;
+                self.confirm_delete = Some((name, kind));
+            }
+            RowAction::RenameTo(new_name) => {
+                if let Some(edit) = self.rename.take() {
+                    out.push(Command::Tool {
+                        id: id.to_string(),
+                        cmd: ToolCommand::FileOp(FileOpRequest::Rename {
+                            path: join(&self.shown, &edit.name),
+                            new_name,
+                        }),
+                    });
+                }
+            }
+            RowAction::CopyPath(_) => {}
+        }
+    }
+
     /// The device stopped: the folders are gone; the tab starts over.
     pub fn device_stopped(&mut self) {
         *self = FilesView::default();
@@ -233,6 +302,13 @@ impl FilesView {
         }
         if std::mem::take(&mut self.reload_pending) {
             let path = self.path.clone();
+            self.go(id, path, out);
+        }
+        if let Some(parent) = self.refresh.take()
+            && !self.shown.is_empty()
+            && parent.trim_end_matches('/') == self.shown.trim_end_matches('/')
+        {
+            let path = self.shown.clone();
             self.go(id, path, out);
         }
         let mut target = None;
@@ -269,6 +345,24 @@ impl FilesView {
                     target = Some(path);
                 }
             }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let can_create = self.listing.is_some() && !self.loading;
+            let button = ui.add_enabled(can_create, Button::new("New folder").small());
+            if can_create {
+                if button
+                    .on_hover_text("Creates a folder in the folder on show")
+                    .clicked()
+                {
+                    self.confirm_delete = None;
+                    self.rename = None;
+                    self.new_folder = Some(NameEdit::default());
+                }
+            } else {
+                button.on_disabled_hover_text("Open a folder first.");
+            }
+            ui.toggle_value(&mut self.show_columns, "Columns")
+                .on_hover_text("Show mode, owner and SELinux label");
         });
         ui.horizontal_wrapped(|ui| {
             for (label, path, needs_root) in QUICK_LINKS {
@@ -335,6 +429,29 @@ impl FilesView {
         } else if let Some(next) = target {
             self.go(id, next, out);
         }
+        if let Some(edit) = self.new_folder.as_mut() {
+            let mut answer = None;
+            ui.horizontal_wrapped(|ui| {
+                answer = edit.ui(ui, "Name of the new folder");
+            });
+            if edit.error {
+                muted(ui, BAD_NAME);
+            }
+            match answer {
+                Some(NameAnswer::Commit(name)) => {
+                    self.new_folder = None;
+                    out.push(Command::Tool {
+                        id: id.to_string(),
+                        cmd: ToolCommand::FileOp(FileOpRequest::NewFolder {
+                            parent: self.shown.clone(),
+                            name,
+                        }),
+                    });
+                }
+                Some(NameAnswer::Cancel) => self.new_folder = None,
+                None => {}
+            }
+        }
         let Some(listing) = &self.listing else {
             if self.loading {
                 ui.horizontal(|ui| {
@@ -386,6 +503,39 @@ impl FilesView {
             }
             ui.add_space(4.0);
         }
+        if let Some((name, kind)) = self.confirm_delete.clone() {
+            let mut answer = None;
+            ui.horizontal_wrapped(|ui| {
+                let shown = listing
+                    .entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .map_or(name.as_str(), |e| e.display_name.as_str());
+                ui.add(Label::new(delete_prompt(shown, kind)).wrap());
+                if ui.button("Delete").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+            if let Some(yes) = answer {
+                self.confirm_delete = None;
+                if yes {
+                    out.push(Command::Tool {
+                        id: id.to_string(),
+                        cmd: ToolCommand::FileOp(FileOpRequest::Delete(join(&self.shown, &name))),
+                    });
+                }
+            }
+            ui.add_space(4.0);
+        }
+        if self.rename.as_ref().is_some_and(|e| e.error) {
+            muted(ui, BAD_NAME);
+        }
+        if self.show_columns {
+            muted(ui, "Columns: mode, owner:group, SELinux label");
+        }
         // While the next folder loads, the old one is dimmed and takes no
         // clicks, and the keyboard is not its either.
         let loading = self.loading;
@@ -426,7 +576,12 @@ impl FilesView {
                     for (i, entry) in range.clone().zip(&listing.entries[range]) {
                         let mut row_action = None;
                         let click = list_row(ui, i, selected == Some(i), keyboard, |ui| {
-                            row_action = entry_row(ui, entry, busy, &self.shown);
+                            let env = RowEnv {
+                                busy,
+                                folder: &self.shown,
+                                columns: self.show_columns,
+                            };
+                            row_action = entry_row(ui, entry, &env, &mut self.rename);
                         });
                         if click.clicked {
                             clicked = Some(i);
@@ -451,17 +606,10 @@ impl FilesView {
             self.nav.click(i);
         }
         focus_ring(ui, list_rect, self.nav.focused && !loading);
-        match action {
-            Some(RowAction::Open(name)) => {
-                let path = join(&self.shown, &name);
-                self.go(id, path, out);
-            }
-            Some(RowAction::Pull(name, FileKind::Dir)) => self.confirm_pull = Some(name),
-            Some(RowAction::Pull(name, _)) => out.push(Command::Tool {
-                id: id.to_string(),
-                cmd: ToolCommand::Pull(join(&self.shown, &name)),
-            }),
-            None => {}
+        if let Some(RowAction::CopyPath(name)) = &action {
+            ui.ctx().copy_text(join(&self.shown, name));
+        } else if let Some(action) = action {
+            self.apply(id, action, out);
         }
     }
 }
@@ -469,6 +617,139 @@ impl FilesView {
 enum RowAction {
     Open(String),
     Pull(String, FileKind),
+    /// Start renaming (the inline field opens).
+    Rename(String),
+    /// The inline field was confirmed with this new name.
+    RenameTo(String),
+    /// Ask whether to delete.
+    Delete(String, FileKind),
+    CopyPath(String),
+}
+
+/// How a name field ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NameAnswer {
+    Commit(String),
+    Cancel,
+}
+
+/// A name being typed: the new name of a renamed item (`name` is the old
+/// one) or of a new folder (`name` is empty).
+#[derive(Debug, Default, Clone)]
+struct NameEdit {
+    name: String,
+    text: String,
+    /// The field has been given the keyboard once.
+    started: bool,
+    /// The last Enter held a name the device can't take.
+    error: bool,
+}
+
+impl NameEdit {
+    fn renaming(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            text: name.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// What Escape, Enter and (for a field without buttons) losing the
+    /// keyboard do. An unchanged name only closes the field; a name the
+    /// device can't take keeps it open with an error.
+    fn finish(&mut self, enter: bool, escape: bool, blur_cancels: bool) -> Option<NameAnswer> {
+        if escape {
+            return Some(NameAnswer::Cancel);
+        }
+        if enter {
+            if !self.name.is_empty() && self.text == self.name {
+                return Some(NameAnswer::Cancel);
+            }
+            if valid_entry_name(&self.text) {
+                return Some(NameAnswer::Commit(self.text.clone()));
+            }
+            self.error = true;
+            return None;
+        }
+        blur_cancels.then_some(NameAnswer::Cancel)
+    }
+
+    /// The field with Create and Cancel buttons (a new folder).
+    fn ui(&mut self, ui: &mut Ui, hint: &str) -> Option<NameAnswer> {
+        let field = ui.add(
+            TextEdit::singleline(&mut self.text)
+                .hint_text(hint)
+                .char_limit(NAME_FIELD_LIMIT)
+                .desired_width(200.0),
+        );
+        if !self.started {
+            field.request_focus();
+            self.started = true;
+        }
+        let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        let typing = field.lost_focus() || field.has_focus();
+        let mut answer = self.finish(enter && typing, escape && typing, false);
+        if answer.is_none() && enter && typing {
+            field.request_focus();
+        }
+        if ui.button("Create").clicked() {
+            answer = self.finish(true, false, false);
+        }
+        if ui.button("Cancel").clicked() {
+            answer = Some(NameAnswer::Cancel);
+        }
+        answer
+    }
+}
+
+/// What a row needs to know about the tab around it.
+struct RowEnv<'a> {
+    busy: &'a Busy,
+    folder: &'a str,
+    columns: bool,
+}
+
+/// The busy key of a change to the item `name` of `folder`.
+fn file_op_key(folder: &str, name: &str) -> String {
+    format!("file-op:{}", join(folder, name))
+}
+
+/// Whether Delete and Rename may run for this entry now: `Err` holds the
+/// reason shown on the disabled button.
+fn item_state(entry: &FileEntry, folder: &str, busy: &Busy) -> Result<(), &'static str> {
+    if !is_usable(entry) {
+        return Err(UNUSABLE_NAME);
+    }
+    if protected_path(&join(folder, &entry.name)) {
+        return Err(PROTECTED);
+    }
+    if busy.is(&file_op_key(folder, &entry.name)) {
+        return Err("Working on this item…");
+    }
+    Ok(())
+}
+
+/// The question before a delete: it names the item, and for a folder says
+/// that everything inside goes too.
+fn delete_prompt(name: &str, kind: FileKind) -> String {
+    let name = truncate(name, 40);
+    if kind == FileKind::Dir {
+        format!("Delete the folder {name} and everything inside it? This can't be undone.")
+    } else {
+        format!("Delete {name}? This can't be undone.")
+    }
+}
+
+/// The cells of the optional columns: mode, owner and group, SELinux label.
+fn column_cells(entry: &FileEntry) -> [String; 3] {
+    [
+        truncate(&entry.mode, 12),
+        truncate(&format!("{}:{}", entry.owner, entry.group), 24),
+        entry
+            .context
+            .as_deref()
+            .map_or_else(|| "—".to_owned(), |c| truncate(c, 40)),
+    ]
 }
 
 /// A name from the device is a single path part; anything else is refused
@@ -508,13 +789,64 @@ fn is_usable(entry: &FileEntry) -> bool {
     entry.exact && is_plain_name(&entry.name)
 }
 
-fn entry_row(ui: &mut Ui, entry: &FileEntry, busy: &Busy, folder: &str) -> Option<RowAction> {
+fn entry_row(
+    ui: &mut Ui,
+    entry: &FileEntry,
+    env: &RowEnv,
+    rename: &mut Option<NameEdit>,
+) -> Option<RowAction> {
     let plain = is_usable(entry);
     let mut action = None;
-    let pulling = busy.is(&format!("pull:{}", join(folder, &entry.name)));
+    let folder = env.folder;
+    let pulling = env.busy.is(&format!("pull:{}", join(folder, &entry.name)));
+    let changing = env.busy.is(&file_op_key(folder, &entry.name));
+    let state = item_state(entry, folder, env.busy);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let h = ui.spacing().interact_size.y;
         let pullable = plain && entry.kind != FileKind::Other && !pulling;
+        ui.add_enabled_ui(!changing, |ui| {
+            ui.menu_button("…", |ui| {
+                let opens = matches!(entry.kind, FileKind::Dir | FileKind::Symlink) && plain;
+                if opens && ui.button("Open").clicked() {
+                    action = Some(RowAction::Open(entry.name.clone()));
+                    ui.close();
+                }
+                let rename_button = ui.add_enabled(state.is_ok(), Button::new("Rename…"));
+                if let Err(reason) = state {
+                    rename_button.clone().on_disabled_hover_text(reason);
+                }
+                if rename_button.clicked() {
+                    action = Some(RowAction::Rename(entry.name.clone()));
+                    ui.close();
+                }
+                let delete_button = ui.add_enabled(state.is_ok(), Button::new("Delete…"));
+                if let Err(reason) = state {
+                    delete_button.clone().on_disabled_hover_text(reason);
+                }
+                if delete_button.clicked() {
+                    action = Some(RowAction::Delete(entry.name.clone(), entry.kind));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(pullable, Button::new("Pull"))
+                    .on_disabled_hover_text(UNUSABLE_NAME)
+                    .clicked()
+                {
+                    action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(plain, Button::new("Copy path"))
+                    .on_disabled_hover_text(UNUSABLE_NAME)
+                    .clicked()
+                {
+                    action = Some(RowAction::CopyPath(entry.name.clone()));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("Open, rename, delete, pull or copy the path");
+        });
         let pull = ui.add_enabled(pullable, Button::new("Pull").small());
         let pull = if entry.kind == FileKind::Dir {
             pull.on_hover_text("Copies the whole folder to Downloads/AndroidEmulator")
@@ -525,7 +857,7 @@ fn entry_row(ui: &mut Ui, entry: &FileEntry, busy: &Busy, folder: &str) -> Optio
         if pull.clicked() {
             action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
         }
-        if pulling {
+        if pulling || changing {
             ui.spinner();
         }
         ui.allocate_ui_with_layout(
@@ -542,7 +874,50 @@ fn entry_row(ui: &mut Ui, entry: &FileEntry, busy: &Busy, folder: &str) -> Optio
                 ui.add(Label::new(size_text(entry)));
             },
         );
+        if env.columns {
+            let [mode, owner, context] = column_cells(entry);
+            for (text, width, what) in [
+                (context, CONTEXT_WIDTH, "SELinux label"),
+                (owner, OWNER_WIDTH, "Owner:group"),
+                (mode, MODE_WIDTH, "Mode"),
+            ] {
+                ui.allocate_ui_with_layout(
+                    vec2(width, h),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.add(Label::new(&text).truncate())
+                            .on_hover_text(format!("{what}: {text}"));
+                    },
+                );
+            }
+        }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            if let Some(edit) = rename.as_mut().filter(|e| e.name == entry.name) {
+                let field = ui.add(
+                    TextEdit::singleline(&mut edit.text)
+                        .char_limit(NAME_FIELD_LIMIT)
+                        .desired_width(ui.available_width()),
+                );
+                if !edit.started {
+                    field.request_focus();
+                    edit.started = true;
+                }
+                let (enter, escape) =
+                    ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+                let ended = field.lost_focus();
+                let answer = edit.finish(enter && ended, escape && ended, ended);
+                if answer.is_none() && enter && ended {
+                    field.request_focus();
+                }
+                match answer {
+                    Some(NameAnswer::Commit(new_name)) => {
+                        action = Some(RowAction::RenameTo(new_name));
+                    }
+                    Some(NameAnswer::Cancel) => *rename = None,
+                    None => {}
+                }
+                return;
+            }
             let name = name_text(entry);
             let opens = matches!(entry.kind, FileKind::Dir | FileKind::Symlink) && plain;
             // The name of a folder opens it with one click.
@@ -579,6 +954,7 @@ mod tests {
                     mode: "-rw-r--r--".into(),
                     owner: "root".into(),
                     group: "root".into(),
+                    context: None,
                     modified: "2026-12-15 10:02".into(),
                     link_target: None,
                     exact: true,
@@ -765,5 +1141,159 @@ mod tests {
         e.kind = FileKind::Symlink;
         e.link_target = Some("/sdcard".into());
         assert_eq!(name_text(&e), "notes.txt → /sdcard");
+    }
+
+    fn tools_of(out: &[Command]) -> Vec<&ToolCommand> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Tool { cmd, .. } => Some(cmd),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn shown_view(names: &[&str]) -> FilesView {
+        let mut v = FilesView::default();
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.set_listing("/sdcard", listing(names));
+        v
+    }
+
+    #[test]
+    fn columns_show_owner_mode_and_context() {
+        let mut e = listing(&["notes.db"]).entries.remove(0);
+        e.mode = "-rw-rw----".into();
+        e.owner = "u0_a190".into();
+        e.group = "u0_a191".into();
+        e.context = Some("u:object_r:app_data_file:s0".into());
+        assert_eq!(
+            column_cells(&e),
+            [
+                "-rw-rw----".to_owned(),
+                "u0_a190:u0_a191".to_owned(),
+                "u:object_r:app_data_file:s0".to_owned()
+            ]
+        );
+        // A listing without labels shows a dash, and the columns are off by
+        // default so the narrow panel stays clean.
+        e.context = None;
+        assert_eq!(column_cells(&e)[2], "—");
+        assert!(!FilesView::default().show_columns);
+    }
+
+    #[test]
+    fn delete_asks_for_confirmation_naming_the_item_and_folders_say_everything_inside() {
+        let file = delete_prompt("notes.txt", FileKind::File);
+        assert!(file.contains("notes.txt") && file.contains("can't be undone"));
+        assert!(!file.contains("everything inside"));
+        let dir = delete_prompt("DCIM", FileKind::Dir);
+        assert!(dir.contains("folder DCIM") && dir.contains("everything inside it"));
+        // Choosing Delete only asks: no command goes out until it is confirmed.
+        let mut v = shown_view(&["a b"]);
+        let mut out = vec![];
+        v.apply(
+            "d",
+            RowAction::Delete("a b".into(), FileKind::File),
+            &mut out,
+        );
+        assert!(out.is_empty());
+        assert_eq!(v.confirm_delete, Some(("a b".into(), FileKind::File)));
+        // Moving to another folder drops the question.
+        v.go("d", "/sdcard/x".into(), &mut out);
+        assert!(v.confirm_delete.is_none());
+    }
+
+    #[test]
+    fn rename_is_inline_and_escape_cancels() {
+        let mut v = shown_view(&["old"]);
+        let mut out = vec![];
+        v.apply("d", RowAction::Rename("old".into()), &mut out);
+        assert!(out.is_empty(), "opening the field sends nothing");
+        let edit = v.rename.as_mut().expect("inline field");
+        assert_eq!(edit.text, "old");
+        edit.text = "new".into();
+        assert_eq!(edit.finish(false, true, false), Some(NameAnswer::Cancel));
+        // Enter with the same name closes without a command.
+        let mut same = NameEdit::renaming("old");
+        assert_eq!(same.finish(true, false, false), Some(NameAnswer::Cancel));
+        // Losing the keyboard cancels a row's field.
+        assert_eq!(same.finish(false, false, true), Some(NameAnswer::Cancel));
+        assert_eq!(same.finish(false, false, false), None);
+        // A name with a separator or control character stays open with an error.
+        for bad in ["a/b", "..", "", "x\ny", "../x"] {
+            let mut e = NameEdit::renaming("old");
+            e.text = bad.into();
+            assert_eq!(e.finish(true, false, false), None, "{bad:?}");
+            assert!(e.error);
+        }
+        // A good name is confirmed and goes out as a rename in the folder on show.
+        let mut e = NameEdit::renaming("old");
+        e.text = "new name".into();
+        assert_eq!(
+            e.finish(true, false, false),
+            Some(NameAnswer::Commit("new name".into()))
+        );
+        v.apply("d", RowAction::RenameTo("new name".into()), &mut out);
+        assert!(
+            matches!(
+                tools_of(&out)[..],
+                [ToolCommand::FileOp(FileOpRequest::Rename { path, new_name })]
+                    if path == "/sdcard/old" && new_name == "new name"
+            ),
+            "{out:?}"
+        );
+        assert!(v.rename.is_none());
+    }
+
+    #[test]
+    fn busy_button_blocks_a_second_delete() {
+        let e = listing(&["a"]).entries.remove(0);
+        let mut busy = Busy::default();
+        assert_eq!(item_state(&e, "/sdcard", &busy), Ok(()));
+        busy.start("file-op:/sdcard/a".into());
+        assert!(item_state(&e, "/sdcard", &busy).is_err());
+        // Another item stays free.
+        let other = listing(&["b"]).entries.remove(0);
+        assert_eq!(item_state(&other, "/sdcard", &busy), Ok(()));
+        busy.end("file-op:/sdcard/a");
+        assert_eq!(item_state(&e, "/sdcard", &busy), Ok(()));
+    }
+
+    #[test]
+    fn protected_and_unreadable_names_cannot_be_deleted_or_renamed() {
+        let busy = Busy::default();
+        let e = listing(&["data"]).entries.remove(0);
+        assert_eq!(item_state(&e, "/", &busy), Err(PROTECTED));
+        let e = listing(&["data"]).entries.remove(0);
+        assert_eq!(item_state(&e, "/data", &busy), Err(PROTECTED));
+        let mut e = listing(&["a"]).entries.remove(0);
+        e.exact = false;
+        assert_eq!(item_state(&e, "/sdcard", &busy), Err(UNUSABLE_NAME));
+        let e = listing(&["x\\nb"]).entries.remove(0);
+        assert_eq!(item_state(&e, "/sdcard", &busy), Err(UNUSABLE_NAME));
+    }
+
+    #[test]
+    fn a_change_that_worked_reads_the_folder_on_show_again() {
+        let ctx = egui::Context::default();
+        let mut v = shown_view(&["a"]);
+        let mut pick = None;
+        let busy = Busy::default();
+        let mut run = |v: &mut FilesView| {
+            let mut out = vec![];
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                v.ui(ui, "d", DeviceKind::Research, &busy, &mut pick, &mut out);
+            });
+            output.textures_delta.clear();
+            out
+        };
+        v.op_done("/sdcard/other");
+        assert!(tools_of(&run(&mut v)).is_empty(), "another folder: nothing");
+        v.op_done("/sdcard/");
+        let out = run(&mut v);
+        assert!(
+            matches!(tools_of(&out)[..], [ToolCommand::ListFiles(p)] if p == "/sdcard"),
+            "{out:?}"
+        );
     }
 }
