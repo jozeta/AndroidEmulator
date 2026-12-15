@@ -129,13 +129,6 @@ impl Attached {
     }
 }
 
-fn user_rotations(cmds: &[String]) -> Vec<String> {
-    cmds.iter()
-        .filter(|c| c.contains("'put' 'system' 'user_rotation'"))
-        .cloned()
-        .collect()
-}
-
 /// Android's settings for portrait and landscape, in order.
 fn portrait() -> Vec<String> {
     vec![

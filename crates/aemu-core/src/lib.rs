@@ -233,18 +233,19 @@ impl CoreHandle {
     }
 }
 
+/// Wakes the UI after an event: with `Some(id)` for a new frame of device
+/// `id` (its window can fetch it from the frame store itself), with `None`
+/// for every other event. Called from the core's threads.
+pub type Waker = Box<dyn Fn(Option<&str>) + Send + Sync>;
+
 /// Starts the core with default options. `repaint` is called after every
 /// event so the UI wakes up.
-pub fn start(paths: AppPaths, repaint: Box<dyn Fn() + Send + Sync>) -> CoreHandle {
+pub fn start(paths: AppPaths, repaint: Waker) -> CoreHandle {
     start_with(paths, repaint, CoreOptions::default())
 }
 
 /// Starts the core on its own thread with a multi-thread tokio runtime.
-pub fn start_with(
-    paths: AppPaths,
-    repaint: Box<dyn Fn() + Send + Sync>,
-    mut opts: CoreOptions,
-) -> CoreHandle {
+pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> CoreHandle {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Event>();
     let frames = FrameStore::default();

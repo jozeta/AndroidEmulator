@@ -95,8 +95,13 @@ pub struct App {
 /// `request_repaint` targets the viewport whose pass is running at that
 /// moment, so a wake-up during a device window's pass was lost and, with it,
 /// the frame store's one pending `FrameReady` (the window froze).
-fn core_waker(ctx: egui::Context) -> Box<dyn Fn() + Send + Sync> {
-    Box::new(move || ctx.request_repaint_of(egui::ViewportId::ROOT))
+/// A new frame wakes only its device's window, which fetches it itself (a
+/// hidden main window is repainted at most 10 times a second).
+fn core_waker(ctx: egui::Context) -> aemu_core::Waker {
+    Box::new(move |frame_of| match frame_of {
+        Some(id) => ctx.request_repaint_of(crate::device_window::viewport_for(id)),
+        None => ctx.request_repaint_of(egui::ViewportId::ROOT),
+    })
 }
 
 impl App {
@@ -181,8 +186,11 @@ impl App {
             return;
         };
         let monitor = ctx.input(|i| i.viewport().monitor_size);
-        self.windows
-            .insert(id.to_string(), DeviceWindow::new(device.clone(), monitor));
+        self.windows.insert(
+            id.to_string(),
+            DeviceWindow::new(device.clone(), monitor)
+                .with_frames(std::sync::Arc::new(self.core.frames.clone())),
+        );
     }
 
     /// Hands new frames and device states to the open windows, opens the
@@ -672,14 +680,31 @@ mod tests {
     fn the_core_wakes_the_main_window_even_during_a_device_window_pass() {
         // Events are drained only in the main window's `logic`. A wake-up
         // that lands while a device window's pass runs must still repaint
-        // the main window: otherwise the frame store's pending `FrameReady`
-        // is never read and the device window freezes.
+        // the main window: otherwise the event is never read.
+        let (by_wake, _) = woken_during_a_device_pass(None);
+        assert_eq!(by_wake, vec![egui::ViewportId::ROOT]);
+    }
+
+    #[test]
+    fn a_new_frame_wakes_its_device_window_directly() {
+        // The window fetches the frame itself, so a hidden main window
+        // (repainted at most 10 times a second) doesn't slow it down.
+        let (by_wake, device) = woken_during_a_device_pass(Some("d"));
+        assert_eq!(by_wake, vec![device]);
+        assert_ne!(device, egui::ViewportId::ROOT);
+    }
+
+    /// The viewports `core_waker` asks to repaint for `frame_of`, called
+    /// during the pass of device "d"'s window; and that window's viewport.
+    fn woken_during_a_device_pass(
+        frame_of: Option<&str>,
+    ) -> (Vec<egui::ViewportId>, egui::ViewportId) {
         let ctx = egui::Context::default();
         let asked = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let seen = asked.clone();
         ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.viewport_id));
         let wake = core_waker(ctx.clone());
-        let device = egui::ViewportId::from_hash_of("device");
+        let device = crate::device_window::viewport_for("d");
         let mut input = egui::RawInput {
             viewport_id: device,
             ..Default::default()
@@ -688,11 +713,11 @@ mod tests {
         let mut by_wake = vec![];
         let mut output = ctx.run_pass(input, |_| {
             asked.lock().unwrap().clear();
-            wake();
+            wake(frame_of);
             by_wake = std::mem::take(&mut *asked.lock().unwrap());
         });
         output.textures_delta.clear();
-        assert_eq!(by_wake, vec![egui::ViewportId::ROOT]);
+        (by_wake, device)
     }
 
     #[test]

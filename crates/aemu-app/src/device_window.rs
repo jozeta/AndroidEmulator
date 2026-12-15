@@ -485,6 +485,9 @@ pub struct WindowState {
     /// clears the "Waiting for the screen…" overlay (not if the stream
     /// ended after the frame arrived).
     new_frame: Option<(Arc<Frame>, bool)>,
+    /// The last frame taken (from the store or the main window), so the
+    /// same one isn't uploaded twice.
+    taken: Option<Arc<Frame>>,
     texture: Option<TextureHandle>,
     frame_size: Option<(u32, u32)>,
     wait: ScreenWait,
@@ -545,6 +548,15 @@ pub struct DeviceWindow {
     viewport: ViewportId,
     initial_size: Vec2,
     state: Arc<Mutex<WindowState>>,
+    /// Where the window fetches its frames in its own pass (the core's
+    /// frame store), so they don't wait for the main window.
+    frames: Option<Arc<dyn FrameSource + Send + Sync>>,
+}
+
+/// The viewport of device `id`'s window (the core's wake-up for a new frame
+/// of `id` repaints it).
+pub fn viewport_for(id: &str) -> ViewportId {
+    ViewportId::from_hash_of(id)
 }
 
 fn lock(state: &Mutex<WindowState>) -> MutexGuard<'_, WindowState> {
@@ -557,13 +569,15 @@ impl DeviceWindow {
         let initial_size = window_size_for(device.resolution, monitor);
         let landscape = device.resolution.0 > device.resolution.1;
         DeviceWindow {
-            viewport: ViewportId::from_hash_of(&id),
+            viewport: viewport_for(&id),
             id,
             initial_size,
+            frames: None,
             state: Arc::new(Mutex::new(WindowState {
                 device,
                 failure_details: None,
                 new_frame: None,
+                taken: None,
                 texture: None,
                 frame_size: None,
                 wait: ScreenWait::default(),
@@ -598,7 +612,13 @@ impl DeviceWindow {
 
     /// Hands over a frame read from the core's frame store.
     pub fn push_frame(&self, frame: Arc<Frame>) {
-        lock(&self.state).new_frame = Some((frame, true));
+        accept_frame(&mut lock(&self.state), frame);
+    }
+
+    /// Fetches frames from `source` in the window's own passes.
+    pub fn with_frames(mut self, source: Arc<dyn FrameSource + Send + Sync>) -> Self {
+        self.frames = Some(source);
+        self
     }
 
     /// The device's latest summary and failure details; true if the window
@@ -673,13 +693,10 @@ impl DeviceWindow {
             .with_title(format!("{name} — AndroidEmulator"));
         let state = self.state.clone();
         let id = self.id.clone();
+        let frames = self.frames.clone();
         ctx.show_viewport_deferred(self.viewport, builder, move |ui, _class| {
             let mut out = vec![];
-            let pick = {
-                let mut st = lock(&state);
-                draw(ui, &id, &mut st, &mut out);
-                st.pending_pick.take()
-            };
+            let pick = window_ui(ui, &id, &state, frames.as_deref(), &mut out);
             // The native picker blocks until the user chooses; the lock is
             // released, so the app keeps handing events to this window.
             if let Some(pick) = pick {
@@ -691,6 +708,33 @@ impl DeviceWindow {
             }
         });
     }
+}
+
+/// Takes `frame` for the next upload unless it is the one taken last.
+fn accept_frame(st: &mut WindowState, frame: Arc<Frame>) {
+    if st.taken.as_ref().is_some_and(|t| Arc::ptr_eq(t, &frame)) {
+        return;
+    }
+    st.taken = Some(frame.clone());
+    st.new_frame = Some((frame, true));
+}
+
+/// One pass of a device window: fetches the newest frame from `frames`,
+/// draws, and returns a file picker to show once the lock is released.
+fn window_ui(
+    ui: &mut Ui,
+    id: &str,
+    state: &Mutex<WindowState>,
+    frames: Option<&(dyn FrameSource + Send + Sync)>,
+    out: &mut Vec<Command>,
+) -> Option<Pick> {
+    let frame = frames.and_then(|f| f.latest_frame(id));
+    let mut st = lock(state);
+    if let Some(frame) = frame {
+        accept_frame(&mut st, frame);
+    }
+    draw(ui, id, &mut st, out);
+    st.pending_pick.take()
 }
 
 fn close_window(ctx: &Context, st: &mut WindowState) {
@@ -2755,6 +2799,43 @@ mod tests {
             self.asked.lock().unwrap().push(id.to_string());
             Frame::validated(2, 2, 1, vec![0; 12]).ok().map(Arc::new)
         }
+    }
+
+    /// Always hands out the same frame, counting the reads.
+    struct OneFrame {
+        frame: Arc<Frame>,
+        reads: Mutex<usize>,
+    }
+
+    impl FrameSource for OneFrame {
+        fn latest_frame(&self, _id: &str) -> Option<Arc<Frame>> {
+            *self.reads.lock().unwrap() += 1;
+            Some(self.frame.clone())
+        }
+    }
+
+    #[test]
+    fn a_window_fetches_its_own_frames_without_the_main_window() {
+        // The main window may be hidden (its passes slowed to 10 per
+        // second): the device window reads the frame store in its own pass.
+        let source = Arc::new(OneFrame {
+            frame: Arc::new(Frame::validated(4, 8, 1, vec![0; 96]).unwrap()),
+            reads: Mutex::new(0),
+        });
+        let w = DeviceWindow::new(device("d", RunState::Running), None).with_frames(source.clone());
+        assert_eq!(w.viewport(), viewport_for("d"));
+        let ctx = Context::default();
+        let mut out = vec![];
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            window_ui(ui, &w.id, &w.state, w.frames.as_deref(), &mut out);
+        });
+        output.textures_delta.clear();
+        assert_eq!(lock(&w.state).frame_size, Some((4, 8)));
+        assert_eq!(*source.reads.lock().unwrap(), 1);
+        // The same frame handed over again (the main window's path) is not
+        // uploaded twice.
+        w.push_frame(source.frame.clone());
+        assert!(lock(&w.state).new_frame.is_none());
     }
 
     #[test]

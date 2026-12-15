@@ -123,7 +123,7 @@ impl Harness {
     }
 
     pub fn start(&mut self, opts: CoreOptions) {
-        self.handle = Some(start_with(self.paths.clone(), Box::new(|| {}), opts));
+        self.handle = Some(start_with(self.paths.clone(), Box::new(|_| {}), opts));
     }
 
     pub fn handle(&self) -> &CoreHandle {

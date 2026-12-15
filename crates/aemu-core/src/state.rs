@@ -40,21 +40,22 @@ pub(crate) fn is_active(state: &RunState) -> bool {
 /// Sends events to the UI and wakes it up.
 pub(crate) struct Emitter {
     tx: std::sync::mpsc::Sender<Event>,
-    repaint: Box<dyn Fn() + Send + Sync>,
+    repaint: crate::Waker,
 }
 
 impl Emitter {
-    pub(crate) fn new(
-        tx: std::sync::mpsc::Sender<Event>,
-        repaint: Box<dyn Fn() + Send + Sync>,
-    ) -> Self {
+    pub(crate) fn new(tx: std::sync::mpsc::Sender<Event>, repaint: crate::Waker) -> Self {
         Emitter { tx, repaint }
     }
 
     pub(crate) fn emit(&self, event: Event) {
+        let frame_of = match &event {
+            Event::FrameReady(id) => Some(id.clone()),
+            _ => None,
+        };
         // A closed channel means the UI is gone; nothing to wake up then.
         if self.tx.send(event).is_ok() {
-            (self.repaint)();
+            (self.repaint)(frame_of.as_deref());
         }
     }
 }
@@ -475,5 +476,28 @@ pub(crate) async fn devices_worker(
                 let _ = done.send(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_wakes_its_device_and_other_events_wake_the_ui() {
+        let woken = Arc::new(Mutex::new(vec![]));
+        let seen = woken.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let e = Emitter::new(
+            tx,
+            Box::new(move |id| seen.lock().unwrap().push(id.map(str::to_owned))),
+        );
+        e.emit(Event::FrameReady("d".into()));
+        e.emit(Event::StreamEnded("d".into()));
+        assert_eq!(*woken.lock().unwrap(), [Some("d".to_owned()), None]);
+        // Nothing is woken once the UI is gone.
+        drop(rx);
+        e.emit(Event::FrameReady("d".into()));
+        assert_eq!(woken.lock().unwrap().len(), 2);
     }
 }
