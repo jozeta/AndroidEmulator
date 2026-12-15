@@ -8,8 +8,10 @@
 //! [`window_size_with_panel`]).
 
 pub mod apps;
+pub mod logcat;
 
 pub use apps::AppsView;
+pub use logcat::LogcatView;
 
 use crate::device_window::fit_window;
 use crate::toolbar::{NAV_BAR_HEIGHT, TOOLBAR_WIDTH};
@@ -128,6 +130,7 @@ pub struct Tools {
     /// window isn't drawn.
     pub notice_at: Option<f64>,
     pub apps: AppsView,
+    pub logcat: LogcatView,
 }
 
 impl Default for Tools {
@@ -138,6 +141,7 @@ impl Default for Tools {
             notice: None,
             notice_at: None,
             apps: AppsView::default(),
+            logcat: LogcatView::default(),
         }
     }
 }
@@ -173,11 +177,11 @@ impl Tools {
             }
             ToolUpdate::Done(text) => self.set_notice(Message::info(text)),
             ToolUpdate::Apps(apps) => self.apps.set_apps(apps),
+            ToolUpdate::Logcat(lines) => self.logcat.buffer.push(lines),
+            ToolUpdate::LogcatEnded => self.logcat.stream_ended(),
             // The tabs that show these come later.
             ToolUpdate::Files { .. }
             | ToolUpdate::Processes(_)
-            | ToolUpdate::Logcat(_)
-            | ToolUpdate::LogcatEnded
             | ToolUpdate::Shell(_)
             | ToolUpdate::ShellEnded => {}
         }
@@ -198,6 +202,7 @@ impl Tools {
     /// The device stopped: what the tabs showed is out of date.
     pub fn device_stopped(&mut self) {
         self.apps.device_stopped();
+        self.logcat.device_stopped();
     }
 
     pub fn dismiss_notice(&mut self) {
@@ -288,7 +293,8 @@ impl Tools {
         }
         match kind {
             PanelKind::Apps => self.apps.ui(ui, id, device, out),
-            PanelKind::Logcat | PanelKind::Processes | PanelKind::Files | PanelKind::Shell => {
+            PanelKind::Logcat => self.logcat.ui(ui, id, out),
+            PanelKind::Processes | PanelKind::Files | PanelKind::Shell => {
                 muted(ui, "Not available yet.");
             }
         }

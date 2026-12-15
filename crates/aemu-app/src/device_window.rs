@@ -528,6 +528,8 @@ pub struct WindowState {
     /// The pointer went down on the notice's close button: no touch until
     /// it is released.
     notice_press: bool,
+    /// A panel text field had the keyboard at the end of the last pass.
+    text_was_focused: bool,
 }
 
 /// A window size change made by a rotation or the panel.
@@ -585,6 +587,7 @@ impl DeviceWindow {
                 panel_shown: false,
                 widened: None,
                 notice_press: false,
+                text_was_focused: false,
             })),
         }
     }
@@ -720,7 +723,10 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // Decided before any widget runs: Enter in the snapshot name field must
     // not also reach the device when the field loses focus this pass.
     let popup_open = egui::Popup::is_any_open(&ctx);
-    let text_focused = ctx.text_edit_focused();
+    // Escape already took the focus off the field when this pass began: it
+    // only leaves the field and must not also reach the device as Back.
+    let escape_left_field = st.text_was_focused && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let text_focused = ctx.text_edit_focused() || escape_left_field;
     let keys_to_device = !text_focused && !popup_open && !st.asking_close;
     let running = st.device.state == RunState::Running;
     if running && !popup_open && !st.asking_close {
@@ -803,6 +809,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
                 status_ui(ui, id, st, &p, out);
             }
         });
+    st.text_was_focused = ctx.text_edit_focused();
     if !st.panel_shown {
         floating_notice(&ctx, id, st, now, &p);
     }
@@ -3285,6 +3292,101 @@ mod tests {
         out.extend(pass(&ctx, &w, vec![click(x, false)]));
         assert!(out.is_empty(), "{out:?}");
         assert!(lock(&w.state).tools.notice.is_none());
+    }
+
+    /// Clicks the centre of `pos` (a press and a release over two passes).
+    fn click_in(ctx: &Context, w: &DeviceWindow, wide: Vec2, pos: Pos2, time: f64) {
+        pass_in(
+            ctx,
+            w,
+            vec![egui::Event::PointerMoved(pos)],
+            time,
+            wide,
+            None,
+        );
+        pass_in(ctx, w, vec![click(pos, true)], time + 0.01, wide, None);
+        pass_in(ctx, w, vec![click(pos, false)], time + 0.02, wide, None);
+    }
+
+    fn escapes(out: &[Command]) -> usize {
+        out.iter()
+            .filter(|c| matches!(c, Command::Key { key: KeyPress::Named(n), .. } if n == "Escape"))
+            .count()
+    }
+
+    #[test]
+    fn escape_in_a_panel_field_only_leaves_the_field() {
+        let ctx = Context::default();
+        let (w, wide) = window_with_panel(&ctx);
+        for i in 0..3 {
+            pass_in(&ctx, &w, vec![], 1.02 + f64::from(i) * 0.01, wide, None);
+        }
+        let filter = ctx
+            .read_response(crate::panels::apps::filter_id("d"))
+            .expect("filter drawn")
+            .rect
+            .center();
+        click_in(&ctx, &w, wide, filter, 1.1);
+        pass_in(
+            &ctx,
+            &w,
+            vec![egui::Event::Text("x".into())],
+            1.15,
+            wide,
+            None,
+        );
+        assert_eq!(
+            lock(&w.state).tools.apps.filter,
+            "x",
+            "the field has the keyboard"
+        );
+        let (out, _) = pass_in(&ctx, &w, vec![key(egui::Key::Escape)], 1.2, wide, None);
+        assert_eq!(escapes(&out), 0, "Escape went to the device: {out:?}");
+        // The field let go: typing goes to the device, and so does the next Escape.
+        let (out, _) = pass_in(
+            &ctx,
+            &w,
+            vec![egui::Event::Text("y".into())],
+            1.25,
+            wide,
+            None,
+        );
+        assert_eq!(texts(&out), ["y"], "{out:?}");
+        assert_eq!(lock(&w.state).tools.apps.filter, "x");
+        let (out, _) = pass_in(&ctx, &w, vec![key(egui::Key::Escape)], 1.3, wide, None);
+        assert_eq!(escapes(&out), 1, "{out:?}");
+    }
+
+    #[test]
+    fn opening_logcat_starts_the_stream_once() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        w.open_panel(PanelKind::Logcat);
+        let mut out = vec![];
+        for i in 0..3 {
+            let (o, _) = pass_in(
+                &ctx,
+                &w,
+                vec![],
+                1.0 + f64::from(i) * 0.1,
+                vec2(884.0, 800.0),
+                None,
+            );
+            out.extend(o);
+        }
+        let starts = out
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Tool {
+                        cmd: aemu_core::ToolCommand::StartLogcat,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(starts, 1, "{out:?}");
     }
 
     #[test]

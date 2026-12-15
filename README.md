@@ -186,7 +186,7 @@ screen and the toolbar, with one tab at a time: Apps, Logcat, Processes, Files a
 window widens by the panel's width and the phone keeps its size (if the wider window wouldn't fit
 90% of the monitor, the phone shrinks just enough); closing the panel restores the window. The
 panel shows while the device runs and reopens on its last tab. Tabs a device can't use are greyed
-out with the reason on hover (Shell needs a Research device). Logcat, Processes, Files and Shell
+out with the reason on hover (Shell needs a Research device). Processes, Files and Shell
 are being built and say "Not available yet."; results of tools (saved, installed, errors) show as
 a notice at the top of the panel. Errors stay until you dismiss them, other notices go after 6
 seconds. The keyboard stays with the device while the panel is open: Tab, Enter and the arrows go
@@ -199,6 +199,15 @@ elsewhere (the list refreshes by itself after an install). Each row has **Launch
 (force-stop) and **Restart**, and a **…** menu with **Export APK** and **Export data**. Exports go
 to `Downloads/AndroidEmulator` (see Configuration). Export data saves the app's private folder as a
 `.tar`; on Play Store devices that works only for debuggable apps (no root).
+
+**Logcat.** The Logcat tab streams the device's log as it is written. Pick a level (V to F: that
+level and above), and narrow the lines by **Package** (the app and its processes), **Tag** and
+**Text** (case-insensitive; text also matches the tag). Errors and fatals are red, warnings amber.
+**Pause** stops the list (new lines are still collected and the header counts them) and **Resume**
+adds them; **Clear** empties the list. **Save** writes the lines the filters show to
+`Downloads/AndroidEmulator`. The newest 20 000 lines are kept; the header says how many older ones
+were dropped. If the stream ends while the device runs, **Restart** starts it again. In a text
+field, Escape only leaves the field; the next Escape goes to the device as Back.
 
 **Hide the library.** While a device window is open, closing the library window only hides it:
 the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)
