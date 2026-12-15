@@ -445,15 +445,19 @@ impl Tools {
         }
     }
 
-    /// The strips over the bottom of the panel, over its contents (nothing
-    /// moves when they come and go): the running transfer with its Cancel,
-    /// and the notice of the open tab. `bottom_left` is where the panel's
-    /// contents end, `width` their width.
+    /// The strips over the panel's contents (nothing moves when they come and
+    /// go): the running transfer with its Cancel, and the notice of the open
+    /// tab. They sit over the bottom, `bottom_left` being where the contents
+    /// end; over the top, `top_left` being where they begin, when the tab
+    /// can't spare room at the bottom (the terminal's grid must not change).
+    /// `width` is the contents' width.
+    #[allow(clippy::too_many_arguments)]
     pub fn overlay(
         &mut self,
         ctx: &egui::Context,
         id: &str,
-        bottom_left: egui::Pos2,
+        anchor: egui::Pos2,
+        at_top: bool,
         width: f32,
         now: f64,
         out: &mut Vec<Command>,
@@ -471,8 +475,12 @@ impl Tools {
         self.repaint_for_notice(ctx, now);
         let shown = egui::Area::new(egui::Id::unique(("panel-strips", id)))
             .order(egui::Order::Foreground)
-            .fixed_pos(bottom_left)
-            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(anchor)
+            .pivot(if at_top {
+                egui::Align2::LEFT_TOP
+            } else {
+                egui::Align2::LEFT_BOTTOM
+            })
             .interactable(true)
             .show(ctx, |ui| {
                 ui.set_width(width);
@@ -577,8 +585,14 @@ impl Tools {
         let busy = self.busy.clone();
         // The strips float over the bottom of the panel; the tab ends above
         // them, so they never cover its last rows (nothing above moves).
+        // The terminal's are not: its grid would change with them, so they
+        // float over the top of that tab instead (its header).
+        let shell = kind == PanelKind::Shell;
         let mut room = ui.available_rect_before_wrap();
-        room.max.y = (room.max.y - self.strip_height).max(room.min.y + 40.0);
+        let top_left = room.left_top();
+        if !shell {
+            room.max.y = (room.max.y - self.strip_height).max(room.min.y + 40.0);
+        }
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
         {
             let ui = &mut body;
@@ -603,7 +617,8 @@ impl Tools {
             self.set_notice(Message::error(e));
         }
         let rect = ui.max_rect();
-        self.overlay(ui.ctx(), id, rect.left_bottom(), rect.width(), now, out);
+        let anchor = if shell { top_left } else { rect.left_bottom() };
+        self.overlay(ui.ctx(), id, anchor, shell, rect.width(), now, out);
     }
 }
 
@@ -725,6 +740,11 @@ mod tests {
     /// Draws the panel with `kind` open in a tall area and returns how far
     /// the contents reach: the bottom of what was drawn and of the area.
     fn filled(setup: impl FnOnce(&mut Tools), kind: PanelKind) -> (f32, f32) {
+        drawn(setup, kind).1
+    }
+
+    /// [`filled`], with the tools as they ended up.
+    fn drawn(setup: impl FnOnce(&mut Tools), kind: PanelKind) -> (Tools, (f32, f32)) {
         let ctx = egui::Context::default();
         let mut tools = Tools::default();
         tools.open(kind);
@@ -755,7 +775,7 @@ mod tests {
             });
             output.textures_delta.clear();
         }
-        reach
+        (tools, reach)
     }
 
     #[test]
@@ -840,6 +860,27 @@ mod tests {
             );
             assert_eq!(plain, with_info, "{kind:?}");
             assert_eq!(plain, with_error, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_notice_in_the_shell_tab_never_changes_the_terminals_grid() {
+        let plain = drawn(|_| {}, PanelKind::Shell);
+        let with = |update: ToolUpdate| drawn(move |t| t.apply(update), PanelKind::Shell);
+        let info = with(ToolUpdate::Done("Opened a.b".into()));
+        let error = with(ToolUpdate::Failed(UserError {
+            title: "Couldn't".into(),
+            next_step: "Try again.".into(),
+            details: "some details".into(),
+        }));
+        for (name, (tools, reach)) in [("info", info), ("error", error)] {
+            assert!(tools.notice.is_some(), "{name}: the notice is showing");
+            assert_eq!(
+                tools.shell.term.size(),
+                plain.0.shell.term.size(),
+                "{name}: a notice resized the terminal"
+            );
+            assert_eq!(reach, plain.1, "{name}");
         }
     }
 

@@ -60,6 +60,8 @@ pub struct ShellView {
     /// Ctrl is also the command key (Windows and Linux): Ctrl+C, Ctrl+X and
     /// Ctrl+V arrive as copy, cut and paste events as well as keys.
     pub ctrl_is_command: bool,
+    /// A button was used: the terminal takes the keyboard back on the next pass.
+    refocus: bool,
     /// The session the core opened for this tab (until it says, none).
     epoch: Option<u64>,
     /// A size the shell hasn't been told yet, and since when (window time).
@@ -151,12 +153,19 @@ impl ShellView {
         }
     }
 
+    /// Opens a new session after the last one ended.
+    pub fn restart_ended(&mut self, id: &str, out: &mut Vec<Command>) {
+        self.start(id, out);
+        self.refocus = true;
+    }
+
     /// Closes the session and opens a new one.
     pub fn restart(&mut self, id: &str, out: &mut Vec<Command>) {
         if self.open {
             out.push(tool(id, ToolCommand::CloseShell));
         }
         self.start(id, out);
+        self.refocus = true;
     }
 
     /// Output bytes from the session.
@@ -167,6 +176,7 @@ impl ShellView {
     /// Clears the scrollback, and asks the shell to redraw its prompt.
     pub fn clear(&mut self, id: &str, out: &mut Vec<Command>) {
         self.term.clear_scrollback();
+        self.refocus = true;
         if self.open {
             out.push(send(id, vec![0x0c]));
         }
@@ -334,7 +344,7 @@ impl ShellView {
             ui.horizontal(|ui| {
                 ui.label(self.failure.as_deref().unwrap_or("Session ended."));
                 if ui.button("Restart").clicked() {
-                    self.start(id, out);
+                    self.restart_ended(id, out);
                 }
             });
         }
@@ -373,7 +383,8 @@ impl ShellView {
         let (rect, _) = ui.allocate_exact_size(room, Sense::hover());
         let tid = terminal_id(id);
         let response = ui.interact(rect, tid, Sense::click_and_drag().union(Sense::FOCUSABLE));
-        if (focus_input && self.open) || response.clicked() || response.drag_started() {
+        let refocus = std::mem::take(&mut self.refocus);
+        if (focus_input && self.open) || refocus || response.clicked() || response.drag_started() {
             ui.memory_mut(|m| m.request_focus(tid));
         }
         let focused = ui.memory(|m| m.has_focus(tid));
@@ -952,6 +963,34 @@ mod tests {
             ctx.memory(|m| m.has_focus(terminal_id("d"))),
             "and doesn't leave the terminal"
         );
+    }
+
+    #[test]
+    fn restart_and_clear_hand_the_keyboard_back_to_the_terminal() {
+        let ctx = egui::Context::default();
+        let mut v = ShellView::default();
+        let mut out = vec![];
+        run_ui(&mut v, &ctx, vec![], 1.0, &mut out);
+        let has_focus = |ctx: &egui::Context| ctx.memory(|m| m.has_focus(terminal_id("d")));
+        assert!(!has_focus(&ctx));
+        // A click on a button takes the focus away from the terminal.
+        v.clear("d", &mut out);
+        run_ui(&mut v, &ctx, vec![], 1.1, &mut out);
+        assert!(has_focus(&ctx), "after Clear");
+        ctx.memory_mut(|m| m.surrender_focus(terminal_id("d")));
+        run_ui(&mut v, &ctx, vec![], 1.2, &mut out);
+        assert!(!has_focus(&ctx), "only once");
+        v.restart("d", &mut out);
+        run_ui(&mut v, &ctx, vec![], 1.3, &mut out);
+        assert!(has_focus(&ctx), "after Restart shell");
+        // The Restart of an ended session too.
+        ctx.memory_mut(|m| m.surrender_focus(terminal_id("d")));
+        run_ui(&mut v, &ctx, vec![], 1.4, &mut out);
+        v.session_ended();
+        v.restart_ended("d", &mut out);
+        run_ui(&mut v, &ctx, vec![], 1.5, &mut out);
+        assert!(has_focus(&ctx), "after Restart");
+        assert!(v.open);
     }
 
     #[test]
