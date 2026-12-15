@@ -312,14 +312,17 @@ like a terminal window, with tab completion, command history of the device's she
 programs such as `top`, `vi`, `less` and `htop`. Keys go to the shell as an xterm would send them:
 Enter, Backspace, Tab, the arrows, Home and End, Page Up and Down, Delete, F1 to F12, Ctrl+letter
 (Ctrl-C interrupts a command, Ctrl-D ends the input, Ctrl-Z, Ctrl-L) and Escape. Escape stays in
-the terminal; to leave it click the device screen or a toolbar button. The app's own ⌘ shortcuts
-(⌘D, ⌘L, ...) keep working. ⌘C copies what you selected with the mouse, ⌘V pastes (in one piece,
+the terminal; to leave it click the device screen or a toolbar button. On a Mac the app's own ⌘
+shortcuts (⌘D, ⌘L, ...) keep working; on Windows and Linux, where they use Ctrl, the terminal keeps
+every Ctrl+letter for the shell while it has the keyboard (use the toolbar buttons then), Ctrl+C
+copies the selection and interrupts when nothing is selected, and Alt+Backspace deletes a word. ⌘C copies what you selected with the mouse, ⌘V pastes (in one piece,
 bracketed when the program asked for it; control characters in pasted text are dropped), and ⌘K
 clears the scrollback and asks the shell to redraw its prompt. The mouse wheel scrolls through the
 last 5000 lines (on the alternate screen of `less` or `vi` it sends the arrows instead); typing
 brings you back to the bottom. The grid fills the panel: dragging the panel wider or narrower
 changes the number of columns and rows, and the shell is told once the size has stayed the same
-for a moment, so full-screen programs redraw to fit. **Restart shell** ends the session (and
+for a moment, so full-screen programs redraw to fit. If the shell stops reading what you type, the tab says "The shell isn't reading input" and drops
+the input; if it stays stuck for 10 seconds the session ends. **Restart shell** ends the session (and
 anything still running in it) and opens a new one with an empty screen; **Clear** empties the
 scrollback. The shell opens when you open the tab, stays open while the panel is open, and
 closes with the panel. If the shell ends (for example you typed `exit`) or can't open, the tab
@@ -329,7 +332,8 @@ The device's output is never trusted. It can't write to your clipboard, set a wi
 links, change the size of the grid or draw pictures; those sequences are ignored. Only the three
 questions programs need (where the cursor is, whether the terminal is OK, and what kind of
 terminal it is) are answered, with fixed text and numbers from the app itself. Control characters
-and invisible text-direction characters are shown as plain symbols. A burst of output is read a
+and invisible text-direction characters are shown as plain symbols. Copied text is made plain the same way, and the answers to its questions are limited to a few
+per second. A burst of output is read a
 frame at a time, and what the window can't keep up with is dropped with a note saying how many
 bytes. Colours are drawn on a fixed dark background whatever the theme; bold text is drawn
 brighter (the font has no bold). How it works: the adb client runs under a pseudo-terminal of the
