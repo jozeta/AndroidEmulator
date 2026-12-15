@@ -219,7 +219,11 @@ impl Tools {
                     self.shell.session_ended();
                 }
             }
-            ToolUpdate::ShellFailed(e) => self.shell.failed(&e),
+            ToolUpdate::ShellFailed(e) => {
+                if self.shell.open {
+                    self.shell.failed(&e);
+                }
+            }
         }
     }
 
@@ -654,6 +658,8 @@ mod tests {
         assert_eq!(t.shell.output.len(), 1);
         t.apply(ToolUpdate::ShellEnded);
         assert!(t.shell.ended && !t.shell.open);
+        t.apply(ToolUpdate::ShellFailed(error("late")));
+        assert!(t.shell.failure.is_none(), "no session, nothing to fail");
         t.shell.start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellFailed(UserError {
             title: "Can't open the shell".into(),

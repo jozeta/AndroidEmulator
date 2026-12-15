@@ -3446,6 +3446,69 @@ mod tests {
         assert_eq!(lock(&w.state).tools.shell.input, "y");
     }
 
+    /// The Shell tab open and its input clicked (so it has the keyboard).
+    fn shell_input_focused(ctx: &Context) -> (DeviceWindow, Vec2) {
+        let w = running_window(ctx);
+        w.open_panel(PanelKind::Shell);
+        let (_, viewport) = pass_in(ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let wide = inner_sizes(&viewport)[0];
+        let at = |events, time| pass_in(ctx, &w, events, time, wide, None).0;
+        at(vec![], 1.01);
+        at(vec![], 1.02);
+        let field = ctx
+            .read_response(crate::panels::shell::input_id("d"))
+            .expect("input drawn")
+            .rect
+            .center();
+        at(vec![egui::Event::PointerMoved(field)], 1.1);
+        at(vec![click(field, true)], 1.11);
+        at(vec![click(field, false)], 1.12);
+        (w, wide)
+    }
+
+    #[test]
+    fn enter_on_an_empty_shell_line_keeps_the_keyboard_in_the_field() {
+        let ctx = Context::default();
+        let (w, wide) = shell_input_focused(&ctx);
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        for (i, input) in ["", "   "].into_iter().enumerate() {
+            let t = 1.2 + i as f64;
+            if !input.is_empty() {
+                at(vec![egui::Event::Text(input.into())], t);
+            }
+            let out = at(vec![key(egui::Key::Enter)], t + 0.1);
+            assert!(
+                !out.iter()
+                    .any(|c| matches!(c, Command::Tool { .. } | Command::Key { .. })),
+                "{out:?}"
+            );
+            let out = at(vec![egui::Event::Text("y".into())], t + 0.2);
+            assert!(texts(&out).is_empty(), "typed on the device: {out:?}");
+            assert_eq!(lock(&w.state).tools.shell.input.trim(), "y");
+            lock(&w.state).tools.shell.input.clear();
+        }
+    }
+
+    #[test]
+    fn tab_in_the_shell_field_does_not_leave_it() {
+        let ctx = Context::default();
+        let (w, wide) = shell_input_focused(&ctx);
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        let mut out = vec![];
+        for i in 0..3 {
+            out.extend(at(vec![key(egui::Key::Tab)], 1.2 + f64::from(i) * 0.1));
+        }
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Tool { .. })),
+            "a panel button was pressed: {out:?}"
+        );
+        let input = crate::panels::shell::input_id("d");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(input));
+        let out = at(vec![egui::Event::Text("z".into())], 1.6);
+        assert!(texts(&out).is_empty(), "{out:?}");
+        assert_eq!(lock(&w.state).tools.shell.input, "z");
+    }
+
     #[test]
     fn closing_the_panel_closes_the_shell() {
         let ctx = Context::default();

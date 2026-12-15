@@ -224,7 +224,21 @@ copies files from your computer to the folder on show, and so does dropping file
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
 Pulling a folder asks first, because its size isn't known. Lists show the first 5000 entries of a folder.
 
-**Root shell.** The Shell tab (Research devices only) is a root shell: every line you type runs as root on the device, so be careful. Type a command and press Enter; the line is echoed after a `#` and the output follows. It works one line at a time: `cd` carries over to the next line, but there is no Ctrl-C and programs that need a terminal (such as `top` or `vi`) won't work. Up and Down walk the last 100 lines. **Restart shell** ends the session (and any command still running in it) and opens a new one; **Clear** empties the output. The shell opens when you open the tab, stays open while the panel is open, and closes with the panel; opening the panel again starts a fresh session with empty output. The newest 2000 lines are kept, and escape sequences and other control characters in the output are shown as plain symbols, never interpreted. If the shell ends or can't open, the tab says so and **Reopen** tries again. Play Store devices can't run as root: use "Use with my tools" to get a normal `adb shell` from your own terminal.
+**Root shell.** The Shell tab (Research devices only) is a root shell: every line you type runs as
+root on the device, so be careful. Type a command and press Enter; your line is echoed in colour
+after a `#` and the device's output follows in plain text. It works one line at a time: `cd`
+carries over to the next line, but there is no Ctrl-C and programs that need a terminal (such as
+`top` or `vi`) won't work. Up and Down walk the last 100 lines. Pasting several lines puts them in
+the field as one line, joined with spaces (nothing is run until you press Enter), and a line
+that holds a line break or a NUL character is refused with a message. Long output lines scroll
+sideways. **Restart shell** ends the session (and any command still running in it) and opens a
+new one; **Clear** empties the output. The shell opens when you open the tab, stays open while the
+panel is open, and closes with the panel; opening the panel again starts a fresh session with
+empty output. The newest 2000 lines are kept, and escape sequences, other control characters and
+invisible text-direction characters in the output are shown as plain symbols or dropped, never
+interpreted. If the shell ends or can't open, the tab says so and **Reopen** tries again. Play
+Store devices can't run as root: use "Use with my tools" to get a normal `adb shell` from your own
+terminal.
 
 **Hide the library.** While a device window is open, closing the library window only hides it:
 the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)
