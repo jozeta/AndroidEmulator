@@ -357,14 +357,30 @@ fn start_screen_poll(core: &SharedCore, id: &str, console_port: u16, adb: Option
     }
 }
 
+/// How long after a Power key the screen state is read again.
+const SCREEN_NUDGE_DELAY: Duration = Duration::from_millis(300);
+/// Wait between quiet attempts to start the adb server.
+const ADB_RETRY: Duration = Duration::from_secs(30);
+
 /// Asks the device every `screen_poll_interval` whether its screen is on and
 /// reports the first answer and every change. A failed round (adb missing,
-/// the device busy) is only logged and tried again; it is never shown.
+/// the device busy) is only logged and tried again; it is never shown. With
+/// no adb server yet (a device that kept running while the app was closed)
+/// the poll starts it quietly, at most every [`ADB_RETRY`] after a failure.
 async fn screen_poll_task(core: SharedCore, id: String, serial: String, mut adb: Option<Adb>) {
     let mut last: Option<bool> = None;
+    let mut no_adb_before = Instant::now();
+    let nudge = core
+        .live()
+        .get(&id)
+        .map(|l| l.screen_nudge.clone())
+        .unwrap_or_default();
     loop {
-        if adb.is_none() {
-            adb = core.adb.lock().await.as_ref().map(|(a, _)| a.clone());
+        if adb.is_none() && Instant::now() >= no_adb_before {
+            adb = core.ensure_adb_quiet().await;
+            if adb.is_none() {
+                no_adb_before = Instant::now() + ADB_RETRY;
+            }
         }
         if let Some(adb) = &adb {
             match tokio::time::timeout(ADB_PROBE_TIMEOUT, adb.screen_on(&serial)).await {
@@ -385,7 +401,13 @@ async fn screen_poll_task(core: SharedCore, id: String, serial: String, mut adb:
                 Err(_) => tracing::debug!("screen state of {id} timed out"),
             }
         }
-        tokio::time::sleep(core.knobs.screen_poll_interval).await;
+        let interval = core.knobs.screen_poll_interval;
+        tokio::select! {
+            () = tokio::time::sleep(interval) => {}
+            () = nudge.notified() => {
+                tokio::time::sleep(SCREEN_NUDGE_DELAY.min(interval)).await;
+            }
+        }
     }
 }
 
@@ -785,6 +807,7 @@ async fn input_task(
         if let Input::Touch { pressed, .. } = &input {
             finger_down = *pressed;
         }
+        let power = matches!(input, Input::Key(KeyPress::Power));
         let result = match input {
             Input::Key(k) => client.send_key(k).await,
             Input::Touch { x, y, pressed } => client.send_touch(x, y, pressed).await,
@@ -799,12 +822,19 @@ async fn input_task(
                 r
             }
         };
-        if let Err(e) = result {
-            core.error(uerr(
+        match result {
+            // Power changes the screen state: read it again soon.
+            Ok(()) if power => {
+                if let Some(l) = core.live().get(&id) {
+                    l.screen_nudge.notify_one();
+                }
+            }
+            Ok(()) => {}
+            Err(e) => core.error(uerr(
                 format!("Couldn't send input to {}", core.name_of(&id)),
                 "Try again in a moment.",
                 e.to_string(),
-            ));
+            )),
         }
     }
 }

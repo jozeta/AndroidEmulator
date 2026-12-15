@@ -1898,6 +1898,102 @@ mod unix {
     }
 
     #[test]
+    fn attached_device_gets_screen_state_without_other_commands() {
+        let mut h = Harness::new();
+        adb_with_screen(&h, &["Asleep"]);
+        let id = h.create("Phone");
+        let mut child = sleeper();
+        h.plant_discovery(child.id(), &id, "");
+        h.start(h.options(RUN_FOREVER));
+        h.wait_state(&id, |s| *s == RunState::Running);
+        // Nothing but the poll starts the private adb server.
+        h.wait_for("screen off", |e| {
+            matches!(e, Event::ScreenOn { on: false, .. })
+        });
+        h.quit(true);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_failing_adb_start_stays_quiet_for_attached_devices() {
+        let mut h = Harness::new();
+        fake_adb(&h.bin(), "exit 1");
+        let id = h.create("Phone");
+        let mut child = sleeper();
+        h.plant_discovery(child.id(), &id, "");
+        h.start(h.options(RUN_FOREVER));
+        h.wait_state(&id, |s| *s == RunState::Running);
+        drain_for(&mut h, Duration::from_millis(800));
+        assert!(
+            !h.seen.iter().any(|e| matches!(e, Event::Error(_))),
+            "{:#?}",
+            h.seen
+        );
+        h.quit(true);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn a_power_key_makes_the_screen_state_catch_up_quickly() {
+        use aemu_testkit::fake_grpc::start;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (grpc, _fake, _task) = rt.block_on(start("tok"));
+        let mut h = Harness::new();
+        adb_with_screen(&h, &["Awake", "Asleep"]);
+        let id = h.create("Phone");
+        let mut opts = h.options_with_ports(free_port(), grpc);
+        // Far longer than the test waits: only the nudge can make it in time.
+        opts.screen_poll_interval = Duration::from_secs(8);
+        h.start(opts);
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_for("screen on", |e| {
+            matches!(e, Event::ScreenOn { on: true, .. })
+        });
+        let started = Instant::now();
+        h.send(Command::Key {
+            id: id.clone(),
+            key: KeyPress::Power,
+        });
+        h.wait_for("screen off", |e| {
+            matches!(e, Event::ScreenOn { on: false, .. })
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn a_stopped_device_is_not_polled_any_more() {
+        let mut h = Harness::new();
+        adb_with_screen(&h, &["Awake"]);
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_for("screen on", |e| {
+            matches!(e, Event::ScreenOn { on: true, .. })
+        });
+        h.send(Command::StopDevice(id.clone()));
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        adb_with_screen(&h, &["Asleep"]);
+        drain_for(&mut h, Duration::from_millis(500));
+        assert_eq!(screen_events(&h), vec![(id.clone(), true)]);
+        h.quit(true);
+    }
+
+    #[test]
     fn clone_with_a_bad_name_reaches_the_ui_as_an_error() {
         let mut h = Harness::new();
         let id = h.create("Phone");

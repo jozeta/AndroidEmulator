@@ -29,6 +29,9 @@ use std::time::Duration;
 /// Seconds the window size must stay the same before the stream is
 /// re-requested at the new size.
 pub const RESIZE_SETTLE: f64 = 0.3;
+/// Seconds after a wake click during which more clicks on the "Screen off"
+/// overlay are ignored (the screen state catches up within a poll).
+const WAKE_COOLDOWN: f64 = 2.5;
 /// Share of the monitor height the screen gets when a window opens.
 const SCREEN_SHARE: f32 = 0.75;
 /// Share of the monitor width a window may take.
@@ -439,6 +442,8 @@ pub struct WindowState {
     touch: TouchTracker,
     wheel: WheelAccumulator,
     asking_close: bool,
+    /// When the screen-off overlay last sent Power (window time).
+    wake_sent_at: Option<f64>,
     snapshot_name: String,
     /// The Snapshots shortcut was pressed: toggle the popup when the button
     /// is drawn.
@@ -478,6 +483,7 @@ impl DeviceWindow {
                 touch: TouchTracker::default(),
                 wheel: WheelAccumulator::default(),
                 asking_close: false,
+                wake_sent_at: None,
                 snapshot_name: String::new(),
                 toggle_snapshots: false,
                 closed: false,
@@ -866,7 +872,11 @@ fn screen_ui(
         if let Some(t) = st.touch.release() {
             out.push(t.command(id));
         }
-        if screen_off && !pointer_blocked && response.clicked() {
+        // The screen state lags the key by up to a poll: a second click in
+        // that time would turn the screen off again.
+        let settled = st.wake_sent_at.is_none_or(|t| now - t >= WAKE_COOLDOWN);
+        if screen_off && !pointer_blocked && settled && response.clicked() {
+            st.wake_sent_at = Some(now);
             out.push(Command::Key {
                 id: id.to_string(),
                 key: KeyPress::Power,
@@ -1900,6 +1910,39 @@ mod tests {
             ),
             "a click wakes the screen and touches nothing: {out:?}"
         );
+    }
+
+    #[test]
+    fn a_second_click_while_waking_does_not_turn_the_screen_off_again() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let mut off = device("d", RunState::Running);
+        off.screen_on = Some(false);
+        w.update_device(&off, None);
+        let centre = Pos2::new(200.0, 400.0);
+        pass_at(&ctx, &w, vec![egui::Event::PointerMoved(centre)], 10.0);
+        let click_at = |time: f64| {
+            let (mut out, _) = pass_at(&ctx, &w, vec![click(centre, true)], time);
+            let (more, _) = pass_at(&ctx, &w, vec![click(centre, false)], time + 0.01);
+            out.extend(more);
+            out.iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        Command::Key {
+                            key: KeyPress::Power,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(click_at(10.0), 1);
+        // The state has not caught up yet: this click is ignored.
+        assert_eq!(click_at(11.0), 0);
+        assert_eq!(click_at(12.4), 0);
+        // After the cooldown a click counts again (the screen may be off again).
+        assert_eq!(click_at(13.0), 1);
     }
 
     #[test]

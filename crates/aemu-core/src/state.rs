@@ -85,6 +85,8 @@ pub(crate) struct Live {
     pub screen_poll: Option<AbortHandle>,
     /// The last reading of that poll.
     pub screen_on: Option<bool>,
+    /// Asks the poll to look again soon (after a Power key).
+    pub screen_nudge: Arc<tokio::sync::Notify>,
 }
 
 impl Live {
@@ -101,6 +103,7 @@ impl Live {
             recording: None,
             screen_poll: None,
             screen_on: None,
+            screen_nudge: Arc::default(),
         }
     }
 
@@ -316,6 +319,17 @@ impl Core {
     /// The private adb server, started on first use. A failure is reported
     /// and retried on the next call.
     pub(crate) async fn ensure_adb(&self) -> Option<Adb> {
+        self.start_adb(false).await
+    }
+
+    /// [`Self::ensure_adb`] for background work: a failure is only logged.
+    /// Shares the start path, so a server started here is stopped at quit
+    /// under the same rule.
+    pub(crate) async fn ensure_adb_quiet(&self) -> Option<Adb> {
+        self.start_adb(true).await
+    }
+
+    async fn start_adb(&self, quiet: bool) -> Option<Adb> {
         let mut guard = self.adb.lock().await;
         if let Some((adb, _)) = guard.as_ref() {
             return Some(adb.clone());
@@ -328,6 +342,10 @@ impl Core {
             Ok(()) => {
                 *guard = Some((adb.clone(), ours));
                 Some(adb)
+            }
+            Err(e) if quiet => {
+                tracing::debug!("could not start the adb server: {e}");
+                None
             }
             Err(e) => {
                 self.error(uerr(

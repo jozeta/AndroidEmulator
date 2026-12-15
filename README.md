@@ -152,8 +152,8 @@ and Power (gaps separate the groups). The bar under the screen has Back, Home an
 up and down have no buttons, only shortcuts. Rotating the device keeps the window's size: the
 turned screen is fitted into the same area with black bars. Power turns the screen off as on a
 real phone; the device keeps running. The window then says "Screen off" (click it, or press the
-Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks whether to
-**Stop** the device or **Keep running in background**; open it again from the library.
+Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks
+whether to **Stop** the device or **Keep running in background**; open it again from the library.
 
 **Keyboard shortcuts.** Every button has a shortcut, shown in its tooltip. They use ⌘ on macOS and
 Ctrl on Windows, and never reach the device as typing.
