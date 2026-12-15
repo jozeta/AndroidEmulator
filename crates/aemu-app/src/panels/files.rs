@@ -75,6 +75,9 @@ pub fn parent(path: &str) -> String {
 
 #[derive(Debug, Default)]
 pub struct FilesView {
+    /// The package of the app context (set by the panel each frame): adds
+    /// quick links to the app's folders.
+    pub app_context: Option<String>,
     /// The folder asked for (the path field's folder).
     pub path: String,
     /// The last folder that arrived.
@@ -272,6 +275,18 @@ impl FilesView {
                     button.on_disabled_hover_text("Needs root: use a Research device.");
                 } else if button.on_hover_text(path).clicked() {
                     target = Some(path.to_string());
+                }
+            }
+            if let Some(package) = self.app_context.as_deref() {
+                for (label, path, note) in super::context::context_links(package, device) {
+                    let button = ui.add(Button::new(label).small());
+                    let button = match note {
+                        Some(n) => button.on_hover_text(format!("{path}\n{n}")),
+                        None => button.on_hover_text(&path),
+                    };
+                    if button.clicked() {
+                        target = Some(path);
+                    }
                 }
             }
         });

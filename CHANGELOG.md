@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- App context: choose Use as app context in an app's menu in the Apps tab to scope the other tabs to it. A chip next to the tabs shows the app and clears it, and the Files tab gets quick links to the app's data and storage folders. The context is per device window and ends when the device stops.
 - Local secret detection rules (JWT, bearer tokens, password and key assignments, AWS and Google keys, private key blocks, email addresses) for the researcher tools. Matches are reported as ranges, never as text, and the rules also run on the device as `grep -E`. New runtime dependency: `regex` (MIT or Apache-2.0).
 
 ## 0.2.0 (2026-12-15), milestone M2: developer tools

@@ -34,6 +34,8 @@ pub struct AppsView {
     pub loading: bool,
     /// The list's keyboard use and selected row.
     pub nav: ListNav,
+    /// An app the user chose "Use as app context" on; the panel takes it.
+    pub use_as_context: Option<String>,
 }
 
 impl AppsView {
@@ -177,7 +179,14 @@ impl AppsView {
             for i in range {
                 let app = &visible[i];
                 let click = list_row(ui, &app.package, selected == Some(i), keyboard, |ui| {
-                    app_row(ui, app, device, busy, &mut commands);
+                    app_row(
+                        ui,
+                        app,
+                        device,
+                        busy,
+                        &mut commands,
+                        &mut self.use_as_context,
+                    );
                 });
                 if click.clicked {
                     clicked = Some(i);
@@ -225,6 +234,7 @@ fn app_row(
     device: DeviceKind,
     busy: &Busy,
     out: &mut Vec<ToolCommand>,
+    use_as_context: &mut Option<String>,
 ) {
     let package = &app.package;
     let control = |action| ToolCommand::App {
@@ -237,6 +247,14 @@ fn app_row(
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.add_enabled_ui(!exporting, |ui| {
             ui.menu_button(MORE, |ui| {
+                if ui
+                    .button("Use as app context")
+                    .on_hover_text("Scopes Logcat, Files and Processes to this app")
+                    .clicked()
+                {
+                    *use_as_context = Some(package.clone());
+                    ui.close();
+                }
                 if ui.button("Export APK").clicked() {
                     out.push(ToolCommand::ExportApk(package.clone()));
                 }

@@ -11,6 +11,7 @@
 
 pub mod adb;
 pub mod apps;
+pub mod context;
 pub mod files;
 pub mod keys;
 pub mod lines;
@@ -23,6 +24,7 @@ pub mod text;
 
 pub use adb::AdbView;
 pub use apps::AppsView;
+pub use context::{AppContext, context_chip};
 pub use files::FilesView;
 pub use logcat::LogcatView;
 pub use processes::ProcessesView;
@@ -203,6 +205,11 @@ pub struct Tools {
     pub files: FilesView,
     pub shell: ShellView,
     pub adb: AdbView,
+    /// The app the Logcat, Files and Processes tabs are scoped to.
+    pub context: Option<AppContext>,
+    /// The context changed since the tabs last looked (see
+    /// [`Tools::take_context_change`]).
+    pub context_changed: bool,
     /// A file picker a tab asked for; the window opens it once its lock is
     /// released.
     pub pick: Option<Pick>,
@@ -228,6 +235,8 @@ impl Default for Tools {
             files: FilesView::default(),
             shell: ShellView::default(),
             adb: AdbView::default(),
+            context: None,
+            context_changed: false,
             pick: None,
             strip_height: 0.0,
         }
@@ -402,6 +411,7 @@ impl Tools {
     /// The device stopped: what the tabs showed is out of date.
     pub fn device_stopped(&mut self) {
         self.busy.clear();
+        self.clear_context();
         self.release_keys();
         self.apps.device_stopped();
         self.logcat.device_stopped();
@@ -582,6 +592,7 @@ impl Tools {
                     }
                 }
             }
+            context_chip(ui, self);
         });
         ui.separator();
         // The log streams while the panel is open, whatever the tab.
@@ -596,6 +607,7 @@ impl Tools {
         let first = out.len();
         let focus_input = std::mem::take(&mut self.focus_input);
         let busy = self.busy.clone();
+        self.files.app_context = self.context_package().map(str::to_owned);
         // The strips float over the bottom of the panel; the tab ends above
         // them, so they never cover its last rows (nothing above moves).
         // The terminal's are not: its grid would change with them, so they
@@ -636,6 +648,7 @@ impl Tools {
         if shell {
             self.notice_action(band_action.get(), id, out);
         }
+        self.apply_requested_context();
         if self.shell.take_started() {
             self.dismiss_stall_notice();
         }

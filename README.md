@@ -154,6 +154,12 @@ before it is unpacked.
 the Android version, the device and a name. Hardware (RAM, cores, storage) is under Advanced. The
 system image is downloaded first if needed.
 
+**Pick an app once.** In the Apps tab open an app's `...` menu and choose Use as app context. A
+chip with the package name appears next to the tabs (the x clears it; hover shows what it scopes),
+and the Files tab gains two quick links, This app's data (`/data/data/<package>`; on a Play Store
+device it opens only for debuggable apps) and This app's storage (`/sdcard/Android/data/<package>`).
+The context belongs to that device window and is cleared when the device stops.
+
 **Start and stop.** Use Start in the library; the device window opens when Android is running (or
 click Open on a running device). Stop shuts down cleanly, and Restart is a button next to it. Edit, Clone and Delete are
 in the device's menu and need the device stopped. Unavailable actions are
