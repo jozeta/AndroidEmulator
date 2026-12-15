@@ -5,10 +5,12 @@
 mod ops;
 mod parse;
 mod plain;
+mod pty;
 mod stream;
 pub use ops::*;
 pub use parse::*;
 pub use plain::{LINE_LIMIT, sanitize_line, sanitize_text};
+pub use pty::{MAX_COLS, MAX_ROWS, MAX_WRITE, PtySession};
 pub use stream::*;
 
 use std::ffi::OsString;

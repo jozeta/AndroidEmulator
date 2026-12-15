@@ -10,7 +10,7 @@ use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::{Adb, AdbError, DRAIN_GRACE, MAX_LINE_BYTES, validate_serial};
+use crate::{Adb, AdbError, DRAIN_GRACE, MAX_LINE_BYTES, device_quote, validate_serial};
 
 const CHANNEL_CAPACITY: usize = 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -230,37 +230,32 @@ impl Adb {
         self.spawn_lines(argv, false).await
     }
 
-    /// `adb -s <serial> logcat -v threadtime -T 2000`, line by line.
+    /// `adb -s <serial> shell logcat -v threadtime -T 2000`, line by line.
     pub async fn logcat(&self, serial: &str) -> Result<LineStream, AdbError> {
         self.logcat_since(serial, None).await
     }
 
     /// [`logcat`](Self::logcat), but starting at the log time `since`
     /// (`MM-DD HH:MM:SS.mmm`, as in a log line) instead of the last 2000 lines.
+    /// It runs through `adb shell`, which joins its arguments into one command
+    /// line for the device's shell: the time holds a space, so it is quoted
+    /// like every other device argument (`adb logcat` would split it in two).
     pub async fn logcat_since(
         &self,
         serial: &str,
         since: Option<&str>,
     ) -> Result<LineStream, AdbError> {
         validate_serial(serial)?;
-        let mut args: Vec<OsString> = ["-s", serial, "logcat", "-v", "threadtime", "-T"]
+        let mut args: Vec<OsString> = ["-s", serial, "shell", "logcat", "-v", "threadtime", "-T"]
             .iter()
             .map(OsString::from)
             .collect();
         match since {
-            Some(t) if valid_log_time(t) => args.push(t.into()),
+            Some(t) if valid_log_time(t) => args.push(device_quote(t).into()),
             Some(_) => return Err(AdbError::InvalidArgument),
             None => args.push("2000".into()),
         }
         self.spawn_lines(args, false).await
-    }
-
-    /// An interactive device shell (`adb -s <serial> shell -T`) with stdin.
-    pub async fn shell_session(&self, serial: &str) -> Result<LineStream, AdbError> {
-        validate_serial(serial)?;
-        let args = ["-s", serial, "shell", "-T"];
-        self.spawn_lines(args.iter().map(OsString::from).collect(), true)
-            .await
     }
 }
 
@@ -366,7 +361,7 @@ mod tests {
         assert_eq!(all(&mut s).await, Vec::<String>::new());
         assert_eq!(
             aemu_testkit::scripts::argv(&log).join(" "),
-            "-P 5137 -s emulator-5554 logcat -v threadtime -T 12-15 10:00:01.123"
+            "-P 5137 -s emulator-5554 shell logcat -v threadtime -T '12-15 10:00:01.123'"
         );
         assert!(matches!(
             adb.logcat_since("emulator-5554", Some("--help")).await,
@@ -382,7 +377,7 @@ mod tests {
         assert_eq!(all(&mut s).await, Vec::<String>::new());
         assert_eq!(
             aemu_testkit::scripts::argv(&log).join(" "),
-            "-P 5137 -s emulator-5554 logcat -v threadtime -T 2000"
+            "-P 5137 -s emulator-5554 shell logcat -v threadtime -T 2000"
         );
         assert!(matches!(
             adb.logcat("-x").await,
@@ -391,15 +386,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shell_session_round_trip() {
+    async fn stdin_lines_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let (adb, log) = adb(dir.path(), "while read -r l; do echo \"out:$l\"; done");
-        let mut s = adb.shell_session("emulator-5554").await.unwrap();
+        let mut s = adb.spawn_lines(vec!["x".into()], true).await.unwrap();
         s.send_line("echo hi").await.unwrap();
         assert_eq!(s.next_line().await.unwrap(), "out:echo hi");
-        let argv = aemu_testkit::scripts::argv(&log);
-        let i = argv.iter().position(|a| a == "shell").unwrap();
-        assert_eq!(argv[i + 1], "-T");
+        assert_eq!(aemu_testkit::scripts::argv(&log), ["-P", "5137", "x"]);
         s.kill().await;
     }
 
@@ -448,7 +441,7 @@ mod tests {
     async fn send_line_to_a_child_that_never_reads_times_out_and_kills() {
         let dir = tempfile::tempdir().unwrap();
         let (adb, _) = adb(dir.path(), "exec sleep 600");
-        let mut s = adb.shell_session("emulator-5554").await.unwrap();
+        let mut s = adb.spawn_lines(vec![], true).await.unwrap();
         s.set_write_timeout(Duration::from_millis(300));
         let big = "x".repeat(1024 * 1024);
         let started = Instant::now();

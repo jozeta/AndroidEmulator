@@ -58,11 +58,13 @@ async fn live_developer_tools() {
         "no parsable logcat line within 10 s"
     );
 
-    let mut sh = adb.shell_session(&serial).await.expect("shell_session");
-    sh.send_line("id -u").await.expect("send");
+    let mut sh = adb.shell_pty(&serial, 24, 80).await.expect("shell_pty");
+    sh.write(b"id -u\r").await.expect("write");
     let answer = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Some(line) = sh.next_line().await {
-            if line.trim() == "0" {
+        let mut text = String::new();
+        while let Some(chunk) = sh.next_chunk().await {
+            text.push_str(&String::from_utf8_lossy(&chunk));
+            if text.lines().any(|l| l.trim() == "0") {
                 return true;
             }
         }

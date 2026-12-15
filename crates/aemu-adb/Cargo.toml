@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 aemu-platform = { path = "../aemu-platform" }
+portable-pty = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
