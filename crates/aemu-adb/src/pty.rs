@@ -56,23 +56,27 @@ pub struct PtySession {
     stalled: Option<(WriteJob, Instant)>,
 }
 
-/// Threads that are ending adb clients (see [`wait_for_reapers`]).
-static REAPERS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
-    std::sync::Mutex::new(Vec::new());
+/// How many threads are ending adb clients (see [`wait_for_reapers`]). A
+/// count, not a list of handles: every caller waits for all of them, so one
+/// caller can't take away what another is waiting for.
+static ACTIVE_REAPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a reaper thread down when it ends, however it ends.
+struct ReaperGuard;
+
+impl Drop for ReaperGuard {
+    fn drop(&mut self) {
+        ACTIVE_REAPERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// Waits up to `max` for the threads that are ending adb clients, so a child
 /// that ignored the hangup is still killed when the app quits right after.
 /// Blocks: call it off the async runtime.
 pub fn wait_for_reapers(max: Duration) {
     let end = Instant::now() + max;
-    let all = REAPERS
-        .lock()
-        .map(|mut r| std::mem::take(&mut *r))
-        .unwrap_or_default();
-    for r in all {
-        while !r.is_finished() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    while ACTIVE_REAPERS.load(std::sync::atomic::Ordering::SeqCst) > 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -280,9 +284,12 @@ impl PtySession {
             return;
         };
         let _ = self.killer.kill();
-        // Off the runtime: waiting blocks. The thread is remembered, so that
+        // Off the runtime: waiting blocks. Counted before it starts, so that
         // quitting can wait for it (see `wait_for_reapers`).
-        let reaper = std::thread::spawn(move || {
+        ACTIVE_REAPERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = ReaperGuard;
+        std::thread::spawn(move || {
+            let _guard = guard;
             let end = Instant::now() + KILL_GRACE;
             while Instant::now() < end {
                 if !matches!(child.try_wait(), Ok(None)) {
@@ -298,10 +305,6 @@ impl PtySession {
             }
             let _ = child.wait();
         });
-        if let Ok(mut all) = REAPERS.lock() {
-            all.retain(|r| !r.is_finished());
-            all.push(reaper);
-        }
     }
 }
 

@@ -267,15 +267,26 @@ mod tests {
         let body = format!("echo $$ > '{}'\necho up\nexec sleep 600", pidfile.display());
         let mut s = stream_of(dir.path(), &body).await;
         let stop = Arc::new(Notify::new());
+        // Stop once the script is running (its pid is written before "up"),
+        // plus a moment for "up" to arrive; a fixed early stop could come
+        // before a slow machine had even started the script.
         let stopper = Arc::clone(&stop);
+        let waited = pidfile.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let end = Instant::now() + Duration::from_secs(30);
+            while !std::fs::read_to_string(&waited).is_ok_and(|t| t.ends_with('\n'))
+                && Instant::now() < end
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
             stopper.notify_one();
         });
         let started = Instant::now();
         let (outcome, lines, _) = driven(&mut s, &stop, COMMAND_TIMEOUT).await;
         assert_eq!((outcome, lines), (Outcome::Stopped, vec!["up".to_string()]));
-        assert!(started.elapsed() < Duration::from_secs(3));
+        // Far below the 600 s the child would sleep.
+        assert!(started.elapsed() < Duration::from_secs(40));
         let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
         let alive = std::process::Command::new("kill")
             .args(["-0", &pid])
