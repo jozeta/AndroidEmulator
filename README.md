@@ -109,6 +109,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Component channel (`channel`) | `stable` | Newest release channel offered for components: `stable`, `beta`, `dev`, `canary`. Applies at once. |
 | adb port (`adb_port`) | `0` (automatic) | Port of the app's private adb server. Automatic picks a free loopback port every time the app starts it; "Use with my tools" shows the one in use. A port you set is only a preference: if something already answers on it, another free port is used, since the app never uses a server it didn't start. 5037 (your normal adb) and ports below 1024 are rejected. Applies the next time the app starts. |
 | Stop devices when the app quits (`stop_devices_on_quit`) | `true` | Stops all of this app's running devices when you quit, also those still running from an earlier session. Off: they keep running and the app finds them again at its next start. |
+| Remember adb command history (`remember_history`) | `false` | Keeps the adb tab's typed lines in `history/adb.txt` (owner-only; lines that look like secrets are never written) so they are there after a restart. Off: the history lives in memory only. |
 | Saved log queries (`saved_filters`) | none | Named Logcat queries (at most 50; name up to 40 characters, query up to 500). Saved and deleted from the Logcat tab's **Saved** menu, not in the dialog; the file is readable only by you. |
 | Developer panel width (`panel_width`) | `440` | Set by dragging the window edge while the panel is open, not in the dialog. 320 to 1000 points, the same for all devices. |
 
@@ -576,10 +577,32 @@ at most 2 GiB) and checks that it is a zip; adb's own `bugreport` is never run. 
 Absolute paths are allowed for the files you install or push, and `..` is not. Output (standard
 output and errors) is shown as plain text, the newest 2000 lines are kept, and the last line says
 how the command ended (`exit 0`, `exit 1`, `stopped`). One command runs at a time: **Stop** ends it,
-and a command that runs for 10 minutes is stopped. Up and Down walk the last 100 lines,
-**Clear** empties the output, and closing the panel stops a running command. `root`, `unroot`
-and `reboot` restart the device's adbd, so the Shell and Logcat streams end and root is asked for
-again when needed.
+and a command that runs for 10 minutes is stopped. **Clear** empties the output, and closing the
+panel stops a running command. `root`, `unroot` and `reboot` restart the device's adbd, so the Shell
+and Logcat streams end and root is asked for again when needed.
+
+*History, completion and presets.* Up and Down in the input walk the last 500 typed lines (what you
+had typed before the first Up comes back when you walk past the newest line). **Tab** completes the
+word at the end of the line: the first word from the adb commands the tab accepts, after `shell` from
+a short list of device commands (`pm`, `am`, `dumpsys`, `cmd`, `content`, `settings`, `getprop`, `ls`,
+`cat`, `ps`, `id`, `logcat -d`), then their subcommands, and app names (from the Apps tab's list)
+after `pm path|clear|dump|list packages`, `am force-stop|start -n`, `dumpsys package` and
+`uninstall`. Tab first adds what all candidates share, then tries them one by one (the candidates are
+listed under the output). Completion only edits the line; nothing runs until you press Enter or
+**Run**. The **Presets** menu beside Run offers ready-made lines: `dumpsys package <app>`, `pm list
+packages -f`, `content query --uri content://settings/secure`, `getprop` and `dumpsys activity
+activities` run when chosen (they only read) and `am start -n <app>/<activity>` only fills the line for
+you to finish. The ones that need an app use the app context (**Use as app context** in the Apps tab)
+and are off with "Pick an app first" without one. Presets are ordinary lines: the same checks as for
+typed text apply. **Clear history** forgets the lines.
+
+*Where the history lives.* In memory only, until you turn on **Remember adb command history** in
+Settings (`remember_history`, off by default). Then the lines are kept in
+`history/adb.txt` in the data folder (readable only by you, at most 500 lines and 256 KiB; a damaged file is
+ignored) and come back at the next start; **Clear history** also deletes the file. Typed lines can hold
+secrets, so a line that matches the secret rules (`password=...`, a token, a key) or has extras such as
+`am start -e`/`--es ...` or `content ... --bind` is never written, and no history text is ever put in
+the app's log.
 
 **Hide the library.** While a device window is open, closing the library window only hides it:
 the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)

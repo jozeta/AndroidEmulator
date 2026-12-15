@@ -53,6 +53,10 @@ pub struct Settings {
     /// Named log queries (default none; at most 50). Edited from the log
     /// panel, not in the settings dialog, which must carry them through.
     pub saved_filters: Vec<SavedFilter>,
+    /// Keep the adb tab's command history in a file between runs (default
+    /// off: the history lives in memory only). Lines that look like secrets
+    /// are never written.
+    pub remember_history: bool,
 }
 
 impl Default for Settings {
@@ -63,6 +67,7 @@ impl Default for Settings {
             stop_devices_on_quit: true,
             panel_width: DEFAULT_PANEL_WIDTH,
             saved_filters: vec![],
+            remember_history: false,
         }
     }
 }
@@ -76,6 +81,7 @@ struct SettingsFile {
     stop_devices_on_quit: Option<bool>,
     panel_width: Option<u16>,
     saved_filters: Option<Vec<SavedFilter>>,
+    remember_history: Option<bool>,
 }
 
 fn channel_name(c: Channel) -> &'static str {
@@ -227,6 +233,7 @@ impl Settings {
                 .panel_width
                 .map_or(defaults.panel_width, clamp_panel_width),
             saved_filters: vec![],
+            remember_history: file.remember_history.unwrap_or(defaults.remember_history),
         };
         for f in file.saved_filters.unwrap_or_default() {
             // A hand-edited or damaged entry is dropped, not a broken file.
@@ -247,6 +254,7 @@ impl Settings {
             stop_devices_on_quit: Some(self.stop_devices_on_quit),
             panel_width: Some(clamp_panel_width(self.panel_width)),
             saved_filters: Some(self.saved_filters.clone()),
+            remember_history: Some(self.remember_history),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
@@ -268,7 +276,7 @@ impl Settings {
 
 /// Creates `path` readable by the owner only from the start (no window where
 /// it is world-readable), then writes `bytes`.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -289,6 +297,20 @@ mod tests {
         let path = dir.path().join("settings.toml");
         std::fs::write(&path, text).unwrap();
         Settings::load(&path)
+    }
+
+    #[test]
+    fn remembering_history_is_off_by_default_and_roundtrips() {
+        assert!(!Settings::default().remember_history);
+        assert!(!load_text("").0.remember_history);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let s = Settings {
+            remember_history: true,
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert!(Settings::load(&path).0.remember_history);
     }
 
     #[cfg(unix)]

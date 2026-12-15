@@ -318,6 +318,11 @@ pub(crate) struct Core {
     /// Held across every settings change and its write to disk, so writes
     /// don't share the temporary file and the newest snapshot lands last.
     pub settings_write: tokio::sync::Mutex<()>,
+    /// Held across every command-history read-modify-write (the files are
+    /// rewritten whole through one temporary name).
+    pub history_write: tokio::sync::Mutex<()>,
+    /// Command-history operations in the order they arrived.
+    pub history_queue: Mutex<std::collections::VecDeque<(String, crate::HistoryOp)>>,
     /// The adb port setting this run started with (0: automatic), to tell
     /// whether a changed setting needs a restart.
     pub adb_port_setting: u16,

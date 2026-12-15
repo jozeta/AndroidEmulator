@@ -11,6 +11,7 @@ mod commands;
 mod components;
 mod devices;
 mod frames;
+mod history;
 mod logevents;
 mod logquery;
 mod media;
@@ -33,6 +34,7 @@ pub use aemu_sdk::{
 };
 pub use commands::Command;
 pub use frames::FrameStore;
+pub use history::{History, HistoryKind, HistoryOp};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{IsKey, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError, parse_log_time_ms};
 pub use secrets::*;
@@ -299,6 +301,8 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         knobs,
         settings: Mutex::new(settings.clone()),
         settings_write: tokio::sync::Mutex::new(()),
+        history_write: tokio::sync::Mutex::new(()),
+        history_queue: Mutex::default(),
         adb_port_setting: settings.adb_port,
         adb_port: std::sync::atomic::AtomicU16::new(settings.adb_port),
         emitter,

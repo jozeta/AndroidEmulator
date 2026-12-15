@@ -10,6 +10,7 @@
 //! size (see [`window_size_with_panel`]).
 
 pub mod adb;
+pub mod adb_complete;
 pub mod app_detail;
 pub mod apps;
 pub mod context;
@@ -436,6 +437,7 @@ impl Tools {
             ToolUpdate::AdbOutput(lines) => self.adb.push_output(lines),
             ToolUpdate::AdbDone { exit, saved } => self.adb.done(exit, &saved),
             ToolUpdate::AdbFailed(e) => self.adb.failed(&e),
+            ToolUpdate::AdbHistory(lines) => self.adb.history_loaded(lines),
             ToolUpdate::ShellFailed(e) => {
                 if self.shell.open {
                     self.shell.failed(&e);
@@ -719,7 +721,11 @@ impl Tools {
                     };
                     self.shell.ui(ui, id, device, focus_input, &mut band, out);
                 }
-                PanelKind::Adb => self.adb.ui(ui, id, focus_input, out),
+                PanelKind::Adb => {
+                    let context = self.context.as_ref().map(|c| c.package.as_str());
+                    self.adb
+                        .ui(ui, id, focus_input, context, &self.apps.apps, out);
+                }
             }
         }
         if shell {

@@ -17,6 +17,7 @@ pub struct SettingsDraft {
     /// Not edited here; carried so a save keeps it (as do the saved filters).
     pub panel_width: u16,
     pub saved_filters: Vec<SavedFilter>,
+    pub remember_history: bool,
 }
 
 impl SettingsDraft {
@@ -27,6 +28,7 @@ impl SettingsDraft {
             stop_devices_on_quit: s.stop_devices_on_quit,
             panel_width: s.panel_width,
             saved_filters: s.saved_filters.clone(),
+            remember_history: s.remember_history,
         }
     }
 
@@ -37,6 +39,7 @@ impl SettingsDraft {
             stop_devices_on_quit: self.stop_devices_on_quit,
             panel_width: self.panel_width,
             saved_filters: self.saved_filters.clone(),
+            remember_history: self.remember_history,
         }
     }
 }
@@ -140,6 +143,11 @@ fn settings(
     ui.checkbox(
         &mut draft.stop_devices_on_quit,
         "Stop devices when the app quits",
+    );
+    ui.checkbox(&mut draft.remember_history, "Remember adb command history");
+    muted(
+        ui,
+        "Off: the adb tab's history lives in memory only. On: it is kept in a private file in the app's data folder; lines that look like secrets are never written. Clear it from the adb tab.",
     );
     muted(
         ui,

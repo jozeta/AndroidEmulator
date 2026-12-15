@@ -3,11 +3,12 @@
 //! output is untrusted device text, shown as plain single-line labels like the
 //! shell's, and the buffer keeps the newest [`ADB_MAX_LINES`] lines.
 
-use super::lines::{ONE_LINE, Row, SHELL_HISTORY, SHELL_INPUT_MAX, output_ui, tool};
+use super::adb_complete::{PRESETS, Preset, common_prefix, complete, fill_preset};
+use super::lines::{ONE_LINE, Row, SHELL_INPUT_MAX, output_ui, tool};
 use super::text::sanitize;
 use crate::theme;
 use crate::widgets::muted;
-use aemu_core::{AdbExit, Command, ToolCommand, UserError};
+use aemu_core::{AdbExit, Command, History, HistoryOp, PackageInfo, ToolCommand, UserError};
 use egui::{Align, Id, Key, Layout, Modifiers, RichText, TextEdit, Ui};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -26,13 +27,32 @@ pub fn input_id(device: &str) -> Id {
     Id::unique(("adb-input", device))
 }
 
+/// The candidates of the last Tab, so the next Tab can cycle through them.
+#[derive(Debug)]
+struct Completion {
+    /// The line before the word being completed.
+    base: String,
+    candidates: Vec<String>,
+    /// The candidate shown now (none until the cycle starts).
+    shown: Option<usize>,
+    /// The input as Tab left it: any other input ends the cycle.
+    line: String,
+}
+
 #[derive(Debug, Default)]
 pub struct AdbView {
     pub output: VecDeque<Row>,
     pub input: String,
-    pub history: Vec<String>,
+    /// The typed lines, in memory (the core keeps the saved copy, when the
+    /// user asked for one; this view never touches a file).
+    pub history: History,
     /// The history entry the input shows while walking it with the arrows.
     pub history_pos: Option<usize>,
+    /// What was typed before the first Up: Down past the newest brings it back.
+    draft: Option<String>,
+    completion: Option<Completion>,
+    /// The saved history was asked for (once).
+    history_requested: bool,
     /// A command was sent and hasn't ended.
     pub running: bool,
     /// Why the last typed line was refused here, if it was.
@@ -57,17 +77,110 @@ impl AdbView {
         }
         self.input.clear();
         self.history_pos = None;
+        self.draft = None;
+        self.completion = None;
         if line.is_empty() {
             return None;
         }
         self.push_row(Row::Echo(format!("adb {}", sanitize(line.clone()))));
-        if self.history.last() != Some(&line) {
-            self.history.push(line.clone());
-            let over = self.history.len().saturating_sub(SHELL_HISTORY);
-            self.history.drain(..over);
-        }
+        self.history.add(&line);
         self.running = true;
         Some(line)
+    }
+
+    /// Sends the typed line to the device (and to the core's history, which
+    /// keeps it only when the user turned that on).
+    fn send_line(&mut self, id: &str, out: &mut Vec<Command>) {
+        let line = self.submit();
+        self.forward(id, line, out);
+    }
+
+    /// Asks the core for the saved history, once.
+    pub fn request_history(&mut self, id: &str, out: &mut Vec<Command>) {
+        if !std::mem::replace(&mut self.history_requested, true) {
+            out.push(tool(id, ToolCommand::AdbHistory(HistoryOp::Load)));
+        }
+    }
+
+    /// The saved lines arrived: they go before what was typed meanwhile.
+    pub fn history_loaded(&mut self, saved: Vec<String>) {
+        let typed = self.history.lines().to_vec();
+        let mut merged = History::in_memory();
+        for l in saved.iter().chain(typed.iter()) {
+            merged.add(l);
+        }
+        self.history = merged;
+        self.history_pos = None;
+        self.draft = None;
+    }
+
+    /// Forgets the history here and in the core's file.
+    pub fn clear_history(&mut self, id: &str, out: &mut Vec<Command>) {
+        self.history.clear();
+        self.history_pos = None;
+        self.draft = None;
+        out.push(tool(id, ToolCommand::AdbHistory(HistoryOp::Clear)));
+    }
+
+    /// The user changed the text: what an arrow key showed is now a draft.
+    pub fn edited(&mut self) {
+        self.history_pos = None;
+        self.draft = None;
+    }
+
+    /// Tab: extends the word before the cursor to what all candidates share,
+    /// then tries the candidates in turn. Never sends anything.
+    pub fn tab(&mut self, packages: &[String]) {
+        if let Some(c) = self.completion.as_mut().filter(|c| c.line == self.input) {
+            let next = c.shown.map_or(0, |i| (i + 1) % c.candidates.len());
+            c.shown = Some(next);
+            self.input = format!("{}{}", c.base, c.candidates[next]);
+            c.line.clone_from(&self.input);
+            return;
+        }
+        self.completion = None;
+        let candidates = complete(&self.input, packages);
+        let word_start = self.input.rfind(char::is_whitespace).map_or(0, |i| {
+            i + self.input[i..].chars().next().map_or(1, char::len_utf8)
+        });
+        let word = self.input[word_start..].to_string();
+        let base = self.input[..word_start].to_string();
+        match candidates.as_slice() {
+            [] => {}
+            [only] => self.input = format!("{base}{only} "),
+            _ => {
+                let prefix = common_prefix(&candidates);
+                let mut shown = None;
+                if prefix.len() > word.len() {
+                    self.input = format!("{base}{prefix}");
+                } else {
+                    shown = Some(0);
+                    self.input = format!("{base}{}", candidates[0]);
+                }
+                self.completion = Some(Completion {
+                    base,
+                    candidates,
+                    shown,
+                    line: self.input.clone(),
+                });
+            }
+        }
+    }
+
+    /// A choice from the Presets menu: the line goes into the input. A
+    /// preset that only reads is sent at once (the core checks it like any
+    /// typed line); one that needs finishing, or an app that isn't picked,
+    /// is not. Returns the line to send.
+    pub fn preset(&mut self, p: &Preset, context: Option<&str>) -> Option<String> {
+        let line = fill_preset(p, context).ok()?;
+        self.input = line;
+        self.edited();
+        self.completion = None;
+        if p.runs_immediately {
+            self.submit()
+        } else {
+            None
+        }
     }
 
     /// Adds output of the running command, keeping the newest
@@ -118,27 +231,35 @@ impl AdbView {
     }
 
     /// Recalls the previous (older) history entry into the input.
+    /// What was typed before is kept as the draft.
     pub fn history_up(&mut self) {
-        let Some(last) = self.history.len().checked_sub(1) else {
+        let lines = self.history.lines();
+        let Some(last) = lines.len().checked_sub(1) else {
             return;
         };
         let pos = self.history_pos.map_or(last, |p| p.saturating_sub(1));
+        if self.history_pos.is_none() {
+            self.draft = Some(std::mem::take(&mut self.input));
+        }
+        self.input = lines[pos].clone();
         self.history_pos = Some(pos);
-        self.input = self.history[pos].clone();
+        self.completion = None;
     }
 
-    /// Recalls the next (newer) entry; past the newest, the input is empty.
+    /// Recalls the next (newer) entry; past the newest, the draft comes back.
     pub fn history_down(&mut self) {
         let Some(pos) = self.history_pos else {
             return;
         };
-        if pos + 1 < self.history.len() {
+        let lines = self.history.lines();
+        if pos + 1 < lines.len() {
+            self.input = lines[pos + 1].clone();
             self.history_pos = Some(pos + 1);
-            self.input = self.history[pos + 1].clone();
         } else {
             self.history_pos = None;
-            self.input.clear();
+            self.input = self.draft.take().unwrap_or_default();
         }
+        self.completion = None;
     }
 
     /// Stops the running command.
@@ -159,7 +280,18 @@ impl AdbView {
         self.running = false;
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: &str, focus_input: bool, out: &mut Vec<Command>) {
+    /// `context` is the app the tabs are scoped to (for the presets) and
+    /// `apps` the app list (for completing package names).
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        focus_input: bool,
+        context: Option<&str>,
+        apps: &[PackageInfo],
+        out: &mut Vec<Command>,
+    ) {
+        self.request_history(id, out);
         ui.label(RichText::new("adb \u{2014} commands run on this device").strong());
         muted(ui, ADB_HINT);
         ui.horizontal(|ui| {
@@ -171,52 +303,153 @@ impl AdbView {
             if ui.button("Clear").clicked() {
                 self.output.clear();
             }
+            let forget = ui.add_enabled(
+                !self.history.lines().is_empty(),
+                egui::Button::new("Clear history"),
+            );
+            if forget.clicked() {
+                self.clear_history(id, out);
+            }
+            forget
+                .on_hover_text(
+                    "Forgets the typed commands, and deletes the saved file if there is one.",
+                )
+                .on_disabled_hover_text("There is no history.");
         });
         ui.add_space(2.0);
         if let Some(why) = self.refused {
             let p = theme::palette_of(ui);
             ui.colored_label(p.bad_text, why);
         }
+        if let Some(c) = self.completion.as_ref().filter(|c| c.candidates.len() > 1) {
+            let shown: Vec<&str> = c.candidates.iter().take(8).map(String::as_str).collect();
+            let more = c.candidates.len().saturating_sub(shown.len());
+            let mut text = format!("Tab: {}", shown.join("  "));
+            if more > 0 {
+                text.push_str(&format!("  \u{2026} {more} more"));
+            }
+            muted(ui, sanitize(text));
+        }
         let input_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let list_height = (ui.available_height() - input_height).max(40.0);
         output_ui(ui, ("adb-output", id), &self.output, list_height, None);
-        self.input_row(ui, id, focus_input, out);
+        self.input_row(ui, id, focus_input, context, apps, out);
     }
 
-    fn input_row(&mut self, ui: &mut Ui, id: &str, focus_input: bool, out: &mut Vec<Command>) {
+    fn input_row(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        focus_input: bool,
+        context: Option<&str>,
+        apps: &[PackageInfo],
+        out: &mut Vec<Command>,
+    ) {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.label(RichText::new("adb").monospace());
             let field_id = input_id(id);
             // Taken before the field sees the keys, so the arrows don't also
-            // move the cursor.
+            // move the cursor and Tab doesn't leave the field. Only while
+            // the field has the keyboard: otherwise the device owns it.
+            let mut moved = false;
             if ui.memory(|m| m.has_focus(field_id)) {
                 if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
                     self.history_up();
+                    moved = true;
                 }
                 if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
                     self.history_down();
+                    moved = true;
+                }
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
+                    let names: Vec<String> = apps.iter().map(|a| a.package.clone()).collect();
+                    self.tab(&names);
+                    moved = true;
                 }
             }
+            let reserve = 2.0 * ui.spacing().item_spacing.x + 150.0;
+            let before = self.input.clone();
             let field = ui.add(
                 TextEdit::singleline(&mut self.input)
                     .id(field_id)
                     .font(egui::TextStyle::Monospace)
                     .char_limit(SHELL_INPUT_MAX)
-                    .desired_width(f32::INFINITY),
+                    // Tab completes here; it doesn't move the keyboard on.
+                    .lock_focus(true)
+                    .desired_width((ui.available_width() - reserve).max(80.0)),
             );
+            if moved {
+                put_cursor_at_end(ui.ctx(), field_id, self.input.chars().count());
+            } else if self.input != before {
+                // Typed by the user: no longer a recalled entry.
+                self.edited();
+            }
             if focus_input {
                 // The tab was just clicked: typing goes here.
                 field.request_focus();
             }
             if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                if let Some(line) = self.submit() {
-                    out.push(tool(id, ToolCommand::AdbRun(line)));
-                }
+                self.send_line(id, out);
                 // Enter ends the edit, even on an empty line; the next line is
                 // typed here too, not on the device.
                 field.request_focus();
             }
+            let can_run = !self.running && !self.input.trim().is_empty();
+            let run = ui.add_enabled(can_run, egui::Button::new("Run"));
+            if run.clicked() {
+                self.send_line(id, out);
+            }
+            run.on_disabled_hover_text(if self.running {
+                STILL_RUNNING
+            } else {
+                "Type a command first."
+            });
+            let mut chosen: Option<&Preset> = None;
+            ui.menu_button("Presets", |ui| {
+                for p in PRESETS {
+                    let filled = fill_preset(p, context);
+                    let item = ui.add_enabled(filled.is_ok(), egui::Button::new(p.label));
+                    let item = match &filled {
+                        Ok(line) => item.on_hover_text(if p.runs_immediately {
+                            format!("Runs: {line}")
+                        } else {
+                            format!("Fills the line, to finish and send with Enter: {line}")
+                        }),
+                        Err(why) => item.on_disabled_hover_text(*why),
+                    };
+                    if item.clicked() {
+                        chosen = Some(p);
+                        ui.close();
+                    }
+                }
+            });
+            if let Some(p) = chosen {
+                let line = self.preset(p, context);
+                self.forward(id, line, out);
+                put_cursor_at_end(ui.ctx(), field_id, self.input.chars().count());
+            }
         });
+    }
+
+    /// Sends a line `submit` took: to the device, and to the history.
+    fn forward(&mut self, id: &str, line: Option<String>, out: &mut Vec<Command>) {
+        if let Some(line) = line {
+            out.push(tool(id, ToolCommand::AdbRun(line.clone())));
+            out.push(tool(id, ToolCommand::AdbHistory(HistoryOp::Add(line))));
+        }
+    }
+}
+
+/// Puts the text cursor of the field at the end of its `chars` characters
+/// (after the app changed the text).
+fn put_cursor_at_end(ctx: &egui::Context, field_id: Id, chars: usize) {
+    if let Some(mut state) = TextEdit::load_state(ctx, field_id) {
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(chars),
+            )));
+        state.store(ctx, field_id);
     }
 }
 
@@ -251,7 +484,7 @@ mod tests {
             v.output.back(),
             Some(&Row::Echo("adb install a.apk".into()))
         );
-        assert_eq!(v.history, ["install a.apk"]);
+        assert_eq!(v.history.lines(), ["install a.apk"]);
         // An empty line is nothing, running or not.
         assert_eq!(typed(&mut v, "  "), None);
         assert_eq!(v.output.len(), 1);
@@ -277,7 +510,7 @@ mod tests {
             let mut v = AdbView::default();
             assert_eq!(typed(&mut v, bad), None);
             assert_eq!(v.refused, Some(ONE_LINE));
-            assert!(v.output.is_empty() && v.history.is_empty() && !v.running);
+            assert!(v.output.is_empty() && v.history.lines().is_empty() && !v.running);
             assert_eq!(v.input, bad);
         }
     }
@@ -365,19 +598,29 @@ mod tests {
         assert!(matches!(v.output[1], Row::Out(_)));
     }
 
-    #[test]
-    fn history_is_capped_and_walks_up_and_down() {
+    fn with_history(lines: &[&str]) -> AdbView {
         let mut v = AdbView::default();
-        for i in 0..SHELL_HISTORY + 5 {
+        for l in lines {
+            v.history.add(l);
+        }
+        v
+    }
+
+    #[test]
+    fn history_is_capped_at_500_lines() {
+        let mut v = AdbView::default();
+        for i in 0..505 {
             typed(&mut v, &format!("c{i}"));
             v.done(AdbExit::Code(0), &[]);
         }
-        assert_eq!(v.history.len(), SHELL_HISTORY);
-        assert_eq!(v.history[0], "c5");
-        let mut v = AdbView {
-            history: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
+        assert_eq!(v.history.lines().len(), 500);
+        assert_eq!(v.history.lines()[0], "c5");
+    }
+
+    #[test]
+    fn up_and_down_walk_the_history_and_keep_the_draft() {
+        let mut v = with_history(&["a", "b"]);
+        v.input = "half typed".into();
         v.history_up();
         assert_eq!(v.input, "b");
         v.history_up();
@@ -386,7 +629,149 @@ mod tests {
         v.history_down();
         assert_eq!(v.input, "b");
         v.history_down();
-        assert_eq!((v.input.as_str(), v.history_pos), ("", None));
+        // Past the newest entry the draft comes back, not an empty field.
+        assert_eq!((v.input.as_str(), v.history_pos), ("half typed", None));
+        v.history_down();
+        assert_eq!(v.input, "half typed", "nothing to walk");
+        // An empty draft stays empty.
+        v.input.clear();
+        v.history_up();
+        v.history_down();
+        assert_eq!(v.input, "");
+        // Typing while an entry is shown makes it the new draft.
+        v.history_up();
+        v.edited();
+        v.input = "b -x".into();
+        v.history_up();
+        assert_eq!(v.input, "b", "walks from the newest again");
+        v.history_down();
+        assert_eq!(v.input, "b -x");
+    }
+
+    #[test]
+    fn history_from_the_core_goes_before_what_was_typed_here() {
+        let mut v = with_history(&["new"]);
+        v.history_loaded(vec!["old1".into(), "old2".into(), "new".into()]);
+        assert_eq!(v.history.lines(), ["old1", "old2", "new"]);
+        v.history_loaded(vec![]);
+        assert_eq!(v.history.lines(), ["old1", "old2", "new"]);
+    }
+
+    #[test]
+    fn every_sent_line_is_offered_to_the_core_and_clearing_tells_it_too() {
+        let mut v = AdbView::default();
+        let mut out = vec![];
+        v.input = "shell id".into();
+        v.send_line("d", &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [
+                Command::Tool {
+                    cmd: ToolCommand::AdbRun(l),
+                    ..
+                },
+                Command::Tool {
+                    cmd: ToolCommand::AdbHistory(HistoryOp::Add(h)),
+                    ..
+                }
+            ] if l == "shell id" && h == "shell id"
+        ));
+        out.clear();
+        v.input = "devices".into();
+        v.send_line("d", &mut out);
+        assert!(out.is_empty(), "refused while running: nothing is sent");
+        v.clear_history("d", &mut out);
+        assert!(v.history.lines().is_empty() && v.history_pos.is_none());
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool {
+                cmd: ToolCommand::AdbHistory(HistoryOp::Clear),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn the_saved_history_is_asked_for_once() {
+        let mut v = AdbView::default();
+        let mut out = vec![];
+        v.request_history("d", &mut out);
+        v.request_history("d", &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool {
+                cmd: ToolCommand::AdbHistory(HistoryOp::Load),
+                ..
+            }]
+        ));
+    }
+
+    fn pk(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn tab_completes_the_common_prefix_then_cycles() {
+        let pkgs = pk(&["com.android.chrome", "com.android.settings", "org.x.y"]);
+        let mut v = AdbView {
+            input: "shell pm path c".into(),
+            ..Default::default()
+        };
+        v.tab(&pkgs);
+        assert_eq!(v.input, "shell pm path com.android.");
+        // Nothing more in common: the candidates are tried in turn.
+        v.tab(&pkgs);
+        assert_eq!(v.input, "shell pm path com.android.chrome");
+        v.tab(&pkgs);
+        assert_eq!(v.input, "shell pm path com.android.settings");
+        v.tab(&pkgs);
+        assert_eq!(v.input, "shell pm path com.android.chrome", "wraps");
+        // Typing something ends the cycle.
+        v.input.push('x');
+        v.tab(&pkgs);
+        assert_eq!(v.input, "shell pm path com.android.chromex");
+        // One candidate is completed and ends with a space.
+        let mut v = AdbView {
+            input: "sh".into(),
+            ..Default::default()
+        };
+        v.tab(&[]);
+        assert_eq!(v.input, "shell ");
+        // No candidates: the line is left alone.
+        v.input = "shell ls /sd".into();
+        v.tab(&[]);
+        assert_eq!(v.input, "shell ls /sd");
+    }
+
+    #[test]
+    fn a_preset_that_only_reads_runs_and_am_start_only_fills() {
+        use super::super::adb_complete::PRESETS;
+        let mut v = AdbView::default();
+        let props = PRESETS.iter().find(|p| p.line == "shell getprop").unwrap();
+        assert_eq!(v.preset(props, None).as_deref(), Some("shell getprop"));
+        assert!(v.running);
+        assert_eq!(
+            v.output.back(),
+            Some(&Row::Echo("adb shell getprop".into()))
+        );
+        v.done(AdbExit::Code(0), &[]);
+        let start = PRESETS
+            .iter()
+            .find(|p| p.line.contains("am start"))
+            .unwrap();
+        assert_eq!(v.preset(start, Some("com.example.notes")), None);
+        assert_eq!(v.input, "shell am start -n com.example.notes/<activity>");
+        assert!(!v.running, "only filled; Enter sends it");
+        // A preset that needs an app does nothing without one.
+        let info = PRESETS.iter().find(|p| p.needs_package).unwrap();
+        v.input.clear();
+        assert_eq!(v.preset(info, None), None);
+        assert_eq!(v.input, "");
+        // While a command runs a read-only preset is not sent either.
+        v.input = "devices".into();
+        v.submit();
+        assert_eq!(v.preset(props, None), None);
+        assert_eq!(v.refused, Some(STILL_RUNNING));
     }
 
     #[test]

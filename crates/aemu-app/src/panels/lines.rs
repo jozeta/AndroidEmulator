@@ -6,8 +6,6 @@ use aemu_core::{Command, ToolCommand};
 use egui::{Label, RichText, ScrollArea, Ui};
 use std::collections::VecDeque;
 
-/// The most lines kept in the input history.
-pub const SHELL_HISTORY: usize = 100;
 /// The longest line that can be typed (the core refuses more).
 pub const SHELL_INPUT_MAX: usize = 4_096;
 

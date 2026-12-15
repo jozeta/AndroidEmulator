@@ -18,7 +18,7 @@ pub(crate) use dbcopy::{DbCopy, STALE_DB_AGE, copies_dir, sweep_stale_copies};
 mod files;
 mod flow;
 pub use files::MAX_SAVED_TEXT_BYTES;
-pub(crate) use files::{STALE_PULL_AGE, make_private, sweep_stale_pulls};
+pub(crate) use files::{STALE_PULL_AGE, create_private_dir, make_private, sweep_stale_pulls};
 pub use flow::Credit;
 mod logcat;
 mod processes;
@@ -264,6 +264,9 @@ pub enum ToolCommand {
     AdbRun(String),
     /// Stop the adb tab's running command.
     AdbStop,
+    /// The adb tab's command history file (see [`crate::HistoryOp`]); the
+    /// core touches it only when "Remember command history" is on.
+    AdbHistory(crate::HistoryOp),
     SaveLog(String),
     /// Saves `text` as a new private file in the exports folder, named
     /// `<device>-<stem>-<time>.<ext>`; `stem` and `ext` keep only `a-z`, `0-9`
@@ -461,6 +464,9 @@ pub enum ToolUpdate {
     /// `AdbRun` was refused or couldn't start: nothing runs, and no
     /// `AdbDone` will follow.
     AdbFailed(UserError),
+    /// The answer of `AdbHistory(Load)`: the saved lines, oldest first
+    /// (none while "Remember command history" is off).
+    AdbHistory(Vec<String>),
     Saved {
         what: String,
         path: PathBuf,
@@ -816,6 +822,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             shell::queue_resize(core, &id, *rows, *cols);
             return;
         }
+        ToolCommand::AdbHistory(op) => {
+            crate::history::run(core, id, op.clone());
+            return;
+        }
         ToolCommand::AdbStop => {
             if let Some(c) = core.live().get(&id).and_then(|l| l.adb_cmd.as_ref()) {
                 c.stop.notify_one();
@@ -1091,6 +1101,7 @@ async fn run(
         | ToolCommand::StopLogcat
         | ToolCommand::CloseShell
         | ToolCommand::AdbStop
+        | ToolCommand::AdbHistory(_)
         | ToolCommand::CancelTransfer
         | ToolCommand::CancelAction(_)
         | ToolCommand::CloseDatabase(_)

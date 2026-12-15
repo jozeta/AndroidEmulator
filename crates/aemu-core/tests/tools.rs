@@ -3513,3 +3513,64 @@ fn closing_the_window_cancels_a_database_copy_in_progress() {
     );
     h.quit(true);
 }
+
+fn history_lines(h: &mut Harness, id: &str) -> Vec<String> {
+    tool(h, id, ToolCommand::AdbHistory(HistoryOp::Load));
+    match h.wait_tool(id, |u| matches!(u, ToolUpdate::AdbHistory(_))) {
+        ToolUpdate::AdbHistory(lines) => lines,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn history_stays_in_memory_unless_the_setting_is_on() {
+    let mut h = Harness::new();
+    let id = h.create("Phone");
+    h.start(h.options("sleep 600 &\nwait"));
+    tool(
+        &h,
+        &id,
+        ToolCommand::AdbHistory(HistoryOp::Add("devices".into())),
+    );
+    assert!(history_lines(&mut h, &id).is_empty());
+    assert!(!h.paths.root.join("history").exists(), "nothing written");
+    h.quit(true);
+}
+
+#[test]
+fn remembered_history_loads_adds_and_clears() {
+    let mut h = Harness::new();
+    let id = h.create("Phone");
+    h.start(h.options("sleep 600 &\nwait"));
+    h.send(Command::UpdateSettings(Settings {
+        adb_port: h.adb_port,
+        remember_history: true,
+        ..Settings::default()
+    }));
+    h.wait_for(
+        "settings",
+        |e| matches!(e, Event::Settings { settings, .. } if settings.remember_history),
+    );
+    tool(
+        &h,
+        &id,
+        ToolCommand::AdbHistory(HistoryOp::Add("devices".into())),
+    );
+    tool(
+        &h,
+        &id,
+        ToolCommand::AdbHistory(HistoryOp::Add("shell setprop x password=hunter2".into())),
+    );
+    tool(
+        &h,
+        &id,
+        ToolCommand::AdbHistory(HistoryOp::Add("shell id".into())),
+    );
+    assert_eq!(history_lines(&mut h, &id), ["devices", "shell id"]);
+    let file = h.paths.root.join("history").join("adb.txt");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("hunter2"));
+    tool(&h, &id, ToolCommand::AdbHistory(HistoryOp::Clear));
+    assert!(history_lines(&mut h, &id).is_empty());
+    assert!(!file.exists());
+    h.quit(true);
+}
