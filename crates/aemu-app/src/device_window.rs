@@ -583,7 +583,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     }
     // Shortcuts first, so their keys reach neither a widget nor the device.
     // A focused text field keeps its own ⌘ keys.
-    let shortcut = if st.asking_close || ctx.memory(|m| m.focused().is_some()) {
+    let shortcut = if st.asking_close || ctx.text_edit_focused() {
         None
     } else {
         ctx.input_mut(shortcuts::take)
@@ -591,7 +591,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // Decided before any widget runs: Enter in the snapshot name field must
     // not also reach the device when the field loses focus this pass.
     let popup_open = egui::Popup::is_any_open(&ctx);
-    let keys_to_device = ctx.memory(|m| m.focused().is_none()) && !popup_open && !st.asking_close;
+    let keys_to_device = !ctx.text_edit_focused() && !popup_open && !st.asking_close;
     // A touch can't stay down while the pointer is elsewhere.
     let pointer_blocked = popup_open || st.asking_close;
     upload_frame(&ctx, st);
@@ -1698,6 +1698,44 @@ mod tests {
                     ..
                 }]
             ),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_widget_holding_focus_blocks_neither_shortcuts_nor_typing() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        // A pass in which a focusable non-text widget (as a clicked button
+        // can be) holds the focus before the window is drawn.
+        let focused_pass = |events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(444.0, 800.0))),
+                time: Some(1.0),
+                events,
+                ..Default::default()
+            };
+            input.viewports.entry(ViewportId::ROOT).or_default().focused = Some(true);
+            let mut out = vec![];
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.allocate_response(vec2(1.0, 1.0), egui::Sense::click())
+                    .request_focus();
+                draw(ui, &w.id, &mut lock(&w.state), &mut out);
+            });
+            output.textures_delta.clear();
+            out
+        };
+        focused_pass(vec![]);
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        assert!(!ctx.text_edit_focused());
+        let out = focused_pass(command_key(egui::Key::S, false));
+        assert!(
+            out.iter().any(|c| matches!(c, Command::Screenshot(_))),
+            "{out:?}"
+        );
+        let out = focused_pass(vec![egui::Event::Text("a".into())]);
+        assert!(
+            matches!(out.as_slice(), [Command::Text { text, .. }] if text == "a"),
             "{out:?}"
         );
     }
