@@ -44,6 +44,10 @@ Fixes:
 - Errors about one device (Rotate, touch and key input, its screen) show in that device's window instead of the library, which may be hidden. A tab's own failure (its list, log or shell) no longer shows up in the library after its window closed.
 - Saving never falls back to a folder under the working directory when the Downloads or Pictures folder can't be found; it says so instead. Temporary pull folders left by an app killed during a pull are removed at the next start.
 
+Security (a hostile app on the device can't harm the computer through the tools):
+
+- Exported APK and app data files are named from the package name made a safe file name, so a package such as `com1.evil` can't name a Windows device.
+
 ## 0.1.0 (2026-12-14), milestone M1: emulator manager
 
 - Project created.

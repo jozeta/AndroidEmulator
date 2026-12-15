@@ -147,6 +147,12 @@ fn bad_package() -> UserError {
     )
 }
 
+/// The start of an export's file name: the package name made a safe file
+/// name (Windows device names such as `com1.evil` are prefixed), then `ts`.
+fn export_stem(package: &str, ts: &str) -> String {
+    format!("{}-{ts}", safe_file_name(package))
+}
+
 /// Largest app data export.
 const DATA_EXPORT_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -169,7 +175,7 @@ pub(crate) async fn export_apk(
         )
     })?;
     let exports = ensure_exports(core)?;
-    let stem = format!("{package}-{}", timestamp());
+    let stem = export_stem(package, &timestamp());
     let saved = match paths.as_slice() {
         [] => {
             return Err(uerr(
@@ -232,7 +238,10 @@ pub(crate) async fn export_app_data(
     }
     let t = target(core, id).await?;
     let exports = ensure_exports(core)?;
-    let name = format!("{package}-data-{}.tar", timestamp());
+    let name = format!(
+        "{}.tar",
+        export_stem(package, &format!("data-{}", timestamp()))
+    );
     let (args, play_store): (Vec<&str>, bool) = match t.kind {
         DeviceKind::Research => {
             t.require_root()?;
@@ -306,6 +315,20 @@ mod tests {
         ] {
             assert!(install_error("a.apk", reason).next_step.contains(part));
         }
+    }
+
+    #[test]
+    fn export_names_from_package_names_are_safe_file_names() {
+        // `com1.evil` would open the COM1 device on Windows.
+        assert_eq!(
+            export_stem("com1.evil", "20261215-101010"),
+            "_com1.evil-20261215-101010"
+        );
+        assert_eq!(export_stem("con.x", "t"), "_con.x-t");
+        assert_eq!(export_stem("com.example.notes", "t"), "com.example.notes-t");
+        // A long package name keeps its timestamp (and so its extension).
+        let long = format!("a.{}", "b".repeat(250));
+        assert!(export_stem(&long, "t").ends_with("-t"));
     }
 
     #[test]
