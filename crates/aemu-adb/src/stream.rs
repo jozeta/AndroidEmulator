@@ -90,6 +90,9 @@ pub struct LineStream {
     write_timeout: Duration,
     /// Dropping this (or sending on it) makes the supervisor kill the child.
     kill_tx: Option<oneshot::Sender<()>>,
+    /// The exit code, sent once the child has exited (`None`: killed, or
+    /// ended by a signal).
+    exit_rx: Option<oneshot::Receiver<Option<i32>>>,
     supervisor: Option<JoinHandle<()>>,
 }
 
@@ -142,6 +145,12 @@ impl LineStream {
         while self.rx.try_recv().is_ok() {}
     }
 
+    /// The child's exit code once it has exited: `None` if it was killed or
+    /// ended by a signal. Call it after the output has ended.
+    pub async fn exit_code(&mut self) -> Option<i32> {
+        self.exit_rx.take()?.await.ok().flatten()
+    }
+
     /// How long [`send_line`](Self::send_line) may take (default 5 s).
     pub fn set_write_timeout(&mut self, timeout: Duration) {
         self.write_timeout = timeout;
@@ -179,9 +188,11 @@ impl Adb {
             tokio::spawn(pump(stderr, tx)),
         ];
         let (kill_tx, kill_rx) = oneshot::channel::<()>();
+        let (exit_tx, exit_rx) = oneshot::channel::<Option<i32>>();
         let supervisor = tokio::spawn(async move {
             tokio::select! {
-                _ = child.wait() => {
+                status = child.wait() => {
+                    let _ = exit_tx.send(status.ok().and_then(|s| s.code()));
                     // A daemon may hold the pipes open after adb exited:
                     // give the readers a moment, then stop them.
                     tokio::time::sleep(DRAIN_GRACE).await;
@@ -201,8 +212,22 @@ impl Adb {
             pid,
             write_timeout: WRITE_TIMEOUT,
             kill_tx: Some(kill_tx),
+            exit_rx: Some(exit_rx),
             supervisor: Some(supervisor),
         })
+    }
+
+    /// `adb -s <serial> <args>`, line by line: a command the user typed, run
+    /// as argv (never through a host shell). The caller has checked `args`.
+    pub async fn run_user(
+        &self,
+        serial: &str,
+        args: Vec<OsString>,
+    ) -> Result<LineStream, AdbError> {
+        validate_serial(serial)?;
+        let mut argv: Vec<OsString> = vec!["-s".into(), serial.into()];
+        argv.extend(args);
+        self.spawn_lines(argv, false).await
     }
 
     /// `adb -s <serial> logcat -v threadtime -T 2000`, line by line.
@@ -414,6 +439,44 @@ mod tests {
             }
         }
         assert_eq!(n, 100_000);
+    }
+
+    #[tokio::test]
+    async fn the_exit_code_is_reported_after_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (three, _) = adb(dir.path(), "echo out\nexit 3");
+        let mut s = three.spawn_lines(vec![], false).await.unwrap();
+        assert_eq!(all(&mut s).await, ["out"]);
+        assert_eq!(s.exit_code().await, Some(3));
+        let (zero, _) = adb(dir.path(), "exit 0");
+        let mut s = zero.spawn_lines(vec![], false).await.unwrap();
+        assert_eq!(s.exit_code().await, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_killed_child_has_no_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "exec sleep 600");
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        s.kill().await;
+        assert_eq!(s.exit_code().await, None);
+    }
+
+    #[tokio::test]
+    async fn run_user_puts_the_serial_first_and_checks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, log) = adb(dir.path(), "");
+        let args = ["install", "a b.apk"].map(OsString::from).to_vec();
+        let mut s = adb.run_user("emulator-5554", args).await.unwrap();
+        assert_eq!(all(&mut s).await, Vec::<String>::new());
+        assert_eq!(
+            aemu_testkit::scripts::argv(&log),
+            ["-P", "5137", "-s", "emulator-5554", "install", "a b.apk"]
+        );
+        assert!(matches!(
+            adb.run_user("-x", vec![]).await,
+            Err(AdbError::InvalidSerial)
+        ));
     }
 
     #[tokio::test]

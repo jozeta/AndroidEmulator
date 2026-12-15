@@ -122,6 +122,18 @@ pub(crate) struct Live {
     /// instead of keeping it.
     pub logcat_epoch: u64,
     pub shell_epoch: u64,
+    /// The adb tab's command that is running (at most one per device).
+    pub adb_cmd: Option<AdbCmdHandle>,
+}
+
+/// A command of the adb tab that runs: the task that owns the adb child
+/// (aborting the task ends the child) and a way to ask it to stop.
+pub(crate) struct AdbCmdHandle {
+    pub task: AbortHandle,
+    /// Notified to stop the command and report that it was stopped.
+    pub stop: Arc<tokio::sync::Notify>,
+    /// Which command this is (see [`next_epoch`]).
+    pub epoch: u64,
 }
 
 /// An open shell session: the task that owns the adb child (aborting the
@@ -152,6 +164,7 @@ impl Live {
             shell_input: None,
             logcat_epoch: next_epoch(),
             shell_epoch: next_epoch(),
+            adb_cmd: None,
         }
     }
 
@@ -172,10 +185,19 @@ impl Live {
         }
     }
 
-    /// Ends logcat and the shell.
+    /// Ends the adb tab's command (and its adb process), also one that is
+    /// still starting.
+    pub(crate) fn stop_adb_cmd(&mut self) {
+        if let Some(c) = self.adb_cmd.take() {
+            c.task.abort();
+        }
+    }
+
+    /// Ends logcat, the shell and the adb tab's command.
     pub(crate) fn stop_tools(&mut self) {
         self.stop_logcat();
         self.stop_shell();
+        self.stop_adb_cmd();
     }
 
     /// A snapshot was loaded: adbd runs as it was saved (often not as root)

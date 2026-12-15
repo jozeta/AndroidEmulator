@@ -67,13 +67,15 @@ pub struct ShellView {
 pub enum Row {
     Echo(String),
     Out(String),
+    /// A line of ours (the adb tab's exit code, where files were saved).
+    Note(String),
 }
 
 impl Row {
     #[cfg(test)]
     pub fn text(&self) -> &str {
         match self {
-            Row::Echo(t) | Row::Out(t) => t,
+            Row::Echo(t) | Row::Out(t) | Row::Note(t) => t,
         }
     }
 }
@@ -265,7 +267,7 @@ impl ShellView {
         }
         let input_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let list_height = (ui.available_height() - input_height).max(40.0);
-        output_ui(ui, id, &self.output, list_height, None);
+        output_ui(ui, ("shell-output", id), &self.output, list_height, None);
         self.input_row(ui, id, out);
     }
 
@@ -307,9 +309,9 @@ impl ShellView {
 /// The output rows: monospace, one line each, scrolling both ways (long lines
 /// are read by scrolling sideways) and sticking to the bottom. Only the rows
 /// on screen are built. `scroll_x` scrolls sideways to that offset (tests).
-fn output_ui(
+pub(super) fn output_ui(
     ui: &mut Ui,
-    id: &str,
+    salt: (&str, &str),
     output: &VecDeque<Row>,
     height: f32,
     scroll_x: Option<f32>,
@@ -321,7 +323,7 @@ fn output_ui(
     if let Some(x) = scroll_x {
         area = area.horizontal_scroll_offset(x);
     }
-    area.id_salt(("shell-output", id))
+    area.id_salt(salt)
         .max_height(height)
         .auto_shrink([false, false])
         .stick_to_bottom(true)
@@ -333,13 +335,14 @@ fn output_ui(
                         .strong()
                         .color(p.accent),
                     Row::Out(t) => RichText::new(t.as_str()).monospace(),
+                    Row::Note(t) => RichText::new(t.as_str()).monospace().italics().weak(),
                 };
                 ui.add(Label::new(text).extend());
             }
         })
 }
 
-fn tool(id: &str, cmd: ToolCommand) -> Command {
+pub(super) fn tool(id: &str, cmd: ToolCommand) -> Command {
     Command::Tool {
         id: id.to_string(),
         cmd,
@@ -478,7 +481,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                let o = output_ui(ui, "d", &v.output, 200.0, scroll_x);
+                let o = output_ui(ui, ("shell-output", "d"), &v.output, 200.0, scroll_x);
                 content = o.content_size.x;
                 offset = o.state.clamped_offset().x;
             });

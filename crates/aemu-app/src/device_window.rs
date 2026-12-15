@@ -3734,6 +3734,129 @@ mod tests {
         assert_eq!(lock(&w.state).tools.shell.input, "z");
     }
 
+    /// The adb tab open and its input clicked (so it has the keyboard).
+    fn adb_input_focused(ctx: &Context) -> (DeviceWindow, Vec2) {
+        let w = running_window(ctx);
+        w.open_panel(PanelKind::Adb);
+        let (_, viewport) = pass_in(ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let wide = inner_sizes(&viewport)[0];
+        let at = |events, time| pass_in(ctx, &w, events, time, wide, None).0;
+        at(vec![], 1.01);
+        at(vec![], 1.02);
+        let field = ctx
+            .read_response(crate::panels::adb::input_id("d"))
+            .expect("adb input drawn")
+            .rect
+            .center();
+        at(vec![egui::Event::PointerMoved(field)], 1.1);
+        at(vec![click(field, true)], 1.11);
+        at(vec![click(field, false)], 1.12);
+        (w, wide)
+    }
+
+    #[test]
+    fn typing_in_the_adb_field_does_not_reach_the_device_and_enter_runs_the_line() {
+        let ctx = Context::default();
+        let (w, wide) = adb_input_focused(&ctx);
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        let out = at(vec![egui::Event::Text("devices".into())], 1.2);
+        assert!(texts(&out).is_empty(), "typed into the field: {out:?}");
+        assert_eq!(lock(&w.state).tools.adb.input, "devices");
+        let out = at(vec![key(egui::Key::Enter)], 1.3);
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Tool { cmd: aemu_core::ToolCommand::AdbRun(l), .. } if l == "devices"
+            )),
+            "Enter runs the line: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "Enter stays in the field: {out:?}"
+        );
+        // The field keeps the keyboard, also while the command runs.
+        let out = at(vec![egui::Event::Text("y".into())], 1.4);
+        assert!(texts(&out).is_empty(), "{out:?}");
+        assert_eq!(lock(&w.state).tools.adb.input, "y");
+        // Enter while it runs doesn't send another line, and keeps the keyboard.
+        let out = at(vec![key(egui::Key::Enter)], 1.5);
+        assert!(
+            !out.iter()
+                .any(|c| matches!(c, Command::Tool { .. } | Command::Key { .. })),
+            "{out:?}"
+        );
+        let out = at(vec![egui::Event::Text("z".into())], 1.6);
+        assert!(texts(&out).is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn enter_on_an_empty_adb_line_keeps_the_keyboard_in_the_field() {
+        let ctx = Context::default();
+        let (w, wide) = adb_input_focused(&ctx);
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        for (i, input) in ["", "   "].into_iter().enumerate() {
+            let t = 1.2 + i as f64;
+            if !input.is_empty() {
+                at(vec![egui::Event::Text(input.into())], t);
+            }
+            let out = at(vec![key(egui::Key::Enter)], t + 0.1);
+            assert!(
+                !out.iter()
+                    .any(|c| matches!(c, Command::Tool { .. } | Command::Key { .. })),
+                "{out:?}"
+            );
+            let out = at(vec![egui::Event::Text("y".into())], t + 0.2);
+            assert!(texts(&out).is_empty(), "typed on the device: {out:?}");
+            assert_eq!(lock(&w.state).tools.adb.input.trim(), "y");
+            lock(&w.state).tools.adb.input.clear();
+        }
+    }
+
+    #[test]
+    fn tab_in_the_adb_field_does_not_leave_it() {
+        let ctx = Context::default();
+        let (w, wide) = adb_input_focused(&ctx);
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        let mut out = vec![];
+        for i in 0..3 {
+            out.extend(at(vec![key(egui::Key::Tab)], 1.2 + f64::from(i) * 0.1));
+        }
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Tool { .. })),
+            "a panel button was pressed: {out:?}"
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(crate::panels::adb::input_id("d"))
+        );
+    }
+
+    #[test]
+    fn closing_the_panel_stops_a_running_adb_command() {
+        let ctx = Context::default();
+        let (w, wide) = adb_input_focused(&ctx);
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        at(vec![egui::Event::Text("bugreport".into())], 1.2);
+        at(vec![key(egui::Key::Enter)], 1.3);
+        assert!(lock(&w.state).tools.adb.running);
+        lock(&w.state).tools.panel = None;
+        let out = at(vec![], 1.4);
+        let stops = out
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Command::Tool {
+                        cmd: aemu_core::ToolCommand::AdbStop,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(stops, 1, "{out:?}");
+        assert!(!lock(&w.state).tools.adb.running);
+    }
+
     #[test]
     fn closing_the_panel_closes_the_shell() {
         let ctx = Context::default();

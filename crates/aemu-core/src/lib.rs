@@ -31,7 +31,7 @@ pub use commands::Command;
 pub use frames::FrameStore;
 pub use settings::{DEFAULT_ADB_PORT, Settings};
 pub use tools::{
-    AppAction, Credit, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
+    AdbExit, AppAction, Credit, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
     MAX_SAVED_LOG_BYTES, NO_ROOT, PackageInfo, ProcessInfo, ToolCommand, ToolUpdate,
     format_threadtime, log_too_big, valid_package_name,
 };

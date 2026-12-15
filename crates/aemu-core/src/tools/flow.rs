@@ -114,6 +114,11 @@ impl Flow {
         self.send(core, id, lines, last, shell_marker, ToolUpdate::Shell);
     }
 
+    /// Sends the output lines of an adb tab command (see the module docs).
+    pub(crate) fn adb(&mut self, core: &SharedCore, id: &str, lines: Vec<String>, last: bool) {
+        self.send(core, id, lines, last, shell_marker, ToolUpdate::AdbOutput);
+    }
+
     /// Sends logcat lines (see the module docs).
     pub(crate) fn logcat(&mut self, core: &SharedCore, id: &str, lines: Vec<LogLine>, last: bool) {
         self.send(core, id, lines, last, logcat_marker, ToolUpdate::Logcat);

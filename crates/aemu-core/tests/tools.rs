@@ -1456,3 +1456,239 @@ fn shell_end_is_reported_when_adb_exits() {
     assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
     h.quit(true);
 }
+
+/// Runs one line of the adb tab and collects what it answers with, up to the
+/// end (`AdbDone` or `AdbFailed`).
+fn adb_line(h: &mut Harness, id: &str, line: &str) -> (Vec<String>, ToolUpdate) {
+    tool(h, id, ToolCommand::AdbRun(line.into()));
+    adb_answer(h, id)
+}
+
+fn adb_answer(h: &mut Harness, id: &str) -> (Vec<String>, ToolUpdate) {
+    let mut out = vec![];
+    loop {
+        let u = h.wait_tool(id, |u| {
+            matches!(
+                u,
+                ToolUpdate::AdbOutput(_) | ToolUpdate::AdbDone { .. } | ToolUpdate::AdbFailed(_)
+            )
+        });
+        match u {
+            ToolUpdate::AdbOutput(l) => out.extend(l),
+            end => return (out, end),
+        }
+    }
+}
+
+#[test]
+fn the_adb_tab_runs_the_typed_command_on_this_device_only() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\" install \"*", INSTALL_SUCCESS)]);
+    let id = h.running(DeviceKind::Research);
+    let console = h.console_ports()[0];
+    let (out, end) = adb_line(&mut h, &id, "install -r app.apk");
+    assert!(out.iter().any(|l| l.contains("Success")), "{out:?}");
+    assert!(
+        matches!(end, ToolUpdate::AdbDone { exit: AdbExit::Code(0), ref saved } if saved.is_empty()),
+        "{end:?}"
+    );
+    let want = [
+        "-s".to_string(),
+        format!("emulator-{console}"),
+        "install".to_string(),
+        "-r".to_string(),
+        h.exports()
+            .join("AndroidEmulator")
+            .join("app.apk")
+            .display()
+            .to_string(),
+    ];
+    let lines = argv(&h.adb_log);
+    let at = lines.iter().position(|l| l == "install").unwrap() - 2;
+    assert_eq!(lines[at..at + 5], want, "{lines:?}");
+    assert_eq!(lines[at - 2], "-P");
+    // Root was never asked for by the adb tab.
+    assert_eq!(root_count(&h), 0);
+    h.quit(true);
+}
+
+#[test]
+fn the_adb_tab_refuses_what_leaves_this_device_without_running_adb() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    for line in [
+        "-s other shell id",
+        "kill-server",
+        "connect 10.0.0.1",
+        "shell",
+        "logcat",
+        "pull /sdcard/x /tmp/out",
+        "shell \"echo",
+    ] {
+        let (_, end) = adb_line(&mut h, &id, line);
+        assert!(matches!(end, ToolUpdate::AdbFailed(_)), "{line}: {end:?}");
+    }
+    let text = log_text(&h);
+    for never in ["kill-server", "connect", "other", "logcat", "/tmp/out"] {
+        assert!(!text.contains(never), "{never}: {text}");
+    }
+    h.quit(true);
+}
+
+#[test]
+fn the_adb_tab_shows_the_exit_code_and_the_error_output() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*boom*", "")
+        .then("echo 'adb: nope' >&2")
+        .exit(1)]);
+    let id = h.running(DeviceKind::PlayStore);
+    let (out, end) = adb_line(&mut h, &id, "boom");
+    assert_eq!(out, ["adb: nope"]);
+    assert!(
+        matches!(
+            end,
+            ToolUpdate::AdbDone {
+                exit: AdbExit::Code(1),
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn stop_kills_the_adb_command_and_a_second_one_waits_for_it() {
+    let mut h = Harness::new();
+    let pidfile = h.tmp.path().join("adb.pid");
+    h.with_adb(&[AdbRule::ok("*sleepy*", "").then(&format!(
+        "echo $$ > '{}'; echo started; exec sleep 600",
+        pidfile.display()
+    ))]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::AdbRun("shell sleepy".into()));
+    let pid: i32 = wait_for_file(&pidfile).trim().parse().unwrap();
+    // One at a time.
+    let (_, busy) = adb_line(&mut h, &id, "devices");
+    let ToolUpdate::AdbFailed(e) = &busy else {
+        panic!("{busy:?}");
+    };
+    assert!(e.title.contains("still running"), "{e:?}");
+    tool(&h, &id, ToolCommand::AdbStop);
+    let (out, end) = adb_answer(&mut h, &id);
+    assert!(out.iter().any(|l| l == "started"), "{out:?}");
+    assert!(
+        matches!(
+            end,
+            ToolUpdate::AdbDone {
+                exit: AdbExit::Stopped,
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    wait_until_dead(&[pid]);
+    // The slot is free again.
+    let (_, end) = adb_line(&mut h, &id, "devices");
+    assert!(
+        matches!(
+            end,
+            ToolUpdate::AdbDone {
+                exit: AdbExit::Code(0),
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn closing_the_tools_ends_the_adb_command_silently() {
+    let mut h = Harness::new();
+    let pidfile = h.tmp.path().join("adb.pid");
+    h.with_adb(&[AdbRule::ok("*sleepy*", "").then(&format!(
+        "echo $$ > '{}'; exec sleep 600",
+        pidfile.display()
+    ))]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::AdbRun("shell sleepy".into()));
+    let pid: i32 = wait_for_file(&pidfile).trim().parse().unwrap();
+    tool(&h, &id, ToolCommand::CloseAll);
+    wait_until_dead(&[pid]);
+    h.quit(true);
+}
+
+#[test]
+fn a_pull_lands_in_a_new_private_folder_of_the_exports_folder() {
+    let mut h = Harness::new();
+    // A fake pull: writes a file with a name that tries to escape into the
+    // destination folder it was given (the last argument).
+    h.with_adb(&[AdbRule::ok("*\" pull \"*", "")
+        .then("for last; do :; done; echo data > \"$last/x.txt\"; echo '1 file pulled'")]);
+    let id = h.running(DeviceKind::Research);
+    let (out, end) = adb_line(&mut h, &id, "pull /sdcard/x.txt mine");
+    assert_eq!(out, ["1 file pulled"]);
+    let ToolUpdate::AdbDone {
+        exit: AdbExit::Code(0),
+        saved,
+    } = end
+    else {
+        panic!("{end:?}");
+    };
+    assert_eq!(saved, [h.exports().join("AndroidEmulator").join("mine")]);
+    let file = saved[0].join("x.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "data\n");
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(mode(&saved[0]), 0o700);
+    // The same name again gets a new folder.
+    let (_, end) = adb_line(&mut h, &id, "pull /sdcard/x.txt mine");
+    let ToolUpdate::AdbDone { saved, .. } = end else {
+        panic!("{end:?}");
+    };
+    assert_eq!(saved, [h.exports().join("AndroidEmulator").join("mine-2")]);
+    // A pull that wrote nothing leaves no empty folder behind.
+    h.with_adb(&[AdbRule::ok("*\" pull \"*", "").exit(1)]);
+    let (_, end) = adb_line(&mut h, &id, "pull /sdcard/none gone");
+    let ToolUpdate::AdbDone {
+        exit: AdbExit::Code(1),
+        saved,
+    } = end
+    else {
+        panic!("{end:?}");
+    };
+    assert!(saved.is_empty() && !h.exports().join("AndroidEmulator").join("gone").exists());
+    h.quit(true);
+}
+
+#[test]
+fn root_in_the_adb_tab_ends_the_shell_because_adbd_restarted() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"shell -T\"*", "").then("sleep 600")]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::OpenShell);
+    shell_opened_as(&mut h, &id);
+    let (_, end) = adb_line(&mut h, &id, "root");
+    assert!(
+        matches!(
+            end,
+            ToolUpdate::AdbDone {
+                exit: AdbExit::Code(0),
+                ..
+            }
+        ),
+        "{end:?}"
+    );
+    // The shell's end came before the command's answer, which the wait above passed.
+    assert!(h.seen.iter().any(|e| matches!(
+        e,
+        Event::Tool {
+            update: ToolUpdate::ShellEnded,
+            ..
+        }
+    )));
+    h.quit(true);
+}

@@ -6,6 +6,8 @@
 //! never an `Event::Error`, so the tool's window can show it where it
 //! happened.
 
+mod adbcmd;
+mod adbline;
 mod apps;
 mod files;
 mod flow;
@@ -117,8 +119,24 @@ pub enum ToolCommand {
     OpenShell,
     ShellLine(String),
     CloseShell,
+    /// Run one line of the adb tab as `adb -s <this device> ...`.
+    AdbRun(String),
+    /// Stop the adb tab's running command.
+    AdbStop,
     SaveLog(String),
     CloseAll,
+}
+
+/// How a command of the adb tab ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdbExit {
+    Code(i32),
+    /// adb ended without an exit code (a signal).
+    NoCode,
+    /// The user stopped it.
+    Stopped,
+    /// It ran for longer than the limit and was stopped.
+    TimedOut,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +159,17 @@ pub enum ToolUpdate {
         root: bool,
     },
     ShellEnded,
+    /// Output lines of the adb tab's command (stdout and stderr).
+    AdbOutput(Vec<String>),
+    /// The adb tab's command ended; `saved` are the new folders in the
+    /// exports folder it wrote files to.
+    AdbDone {
+        exit: AdbExit,
+        saved: Vec<PathBuf>,
+    },
+    /// `AdbRun` was refused or couldn't start: nothing runs, and no
+    /// `AdbDone` will follow.
+    AdbFailed(UserError),
     Saved {
         what: String,
         path: PathBuf,
@@ -177,6 +206,28 @@ pub(crate) struct Target {
     pub generation: u64,
 }
 
+/// The adb binary and serial of running device `id`, and its adbd generation:
+/// no root is asked for.
+pub(crate) async fn plain_target(
+    core: &SharedCore,
+    id: &str,
+) -> Result<(Adb, String, u64), UserError> {
+    let (port, generation) = core
+        .live()
+        .get(id)
+        .filter(|l| l.state == RunState::Running)
+        .and_then(|l| Some((l.console_port?, l.generation)))
+        .ok_or_else(|| not_running(id))?;
+    let adb = core.ensure_adb_quiet().await.ok_or_else(|| {
+        uerr(
+            "adb isn't available",
+            "Install Android SDK Platform-Tools from Components.",
+            "",
+        )
+    })?;
+    Ok((adb, serial_for_console_port(port), generation))
+}
+
 impl Target {
     /// For tools that only work as root: a Play Store device (or any device
     /// without root) is refused here and root is never attempted.
@@ -191,21 +242,8 @@ impl Target {
 
 /// The device must be running; a Research device gets adb root once.
 pub(crate) async fn target(core: &SharedCore, id: &str) -> Result<Target, UserError> {
-    let (port, generation) = core
-        .live()
-        .get(id)
-        .filter(|l| l.state == RunState::Running)
-        .and_then(|l| Some((l.console_port?, l.generation)))
-        .ok_or_else(|| not_running(id))?;
+    let (adb, serial, generation) = plain_target(core, id).await?;
     let kind = devices::find_avd(core, id)?.meta.kind;
-    let adb = core.ensure_adb_quiet().await.ok_or_else(|| {
-        uerr(
-            "adb isn't available",
-            "Install Android SDK Platform-Tools from Components.",
-            "",
-        )
-    })?;
-    let serial = serial_for_console_port(port);
     let root = match kind {
         DeviceKind::PlayStore => false,
         DeviceKind::Research => ensure_rooted(core, &adb, id, &serial, generation).await?,
@@ -314,6 +352,15 @@ struct Ticket {
     epoch: u64,
     /// The input queue of a shell being opened.
     shell_input: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+    /// The adb tab command being started (see `Live::adb_cmd`).
+    adb: Option<(u64, std::sync::Arc<tokio::sync::Notify>)>,
+}
+
+impl Ticket {
+    /// The (epoch, stop signal) of an adb tab command, if this is one.
+    fn adb(&self) -> Option<(u64, std::sync::Arc<tokio::sync::Notify>)> {
+        self.adb.clone()
+    }
 }
 
 /// Runs a tool command in the background and answers with `Event::Tool`.
@@ -352,6 +399,29 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             }
             return;
         }
+        ToolCommand::AdbStop => {
+            if let Some(c) = core.live().get(&id).and_then(|l| l.adb_cmd.as_ref()) {
+                c.stop.notify_one();
+            }
+            return;
+        }
+        ToolCommand::AdbRun(_) => {
+            // One command at a time, settled here (commands arrive in order).
+            let busy = core.live().get(&id).is_some_and(|l| l.adb_cmd.is_some());
+            if busy {
+                emit(
+                    core,
+                    &id,
+                    ToolUpdate::AdbFailed(uerr(
+                        "A command is still running",
+                        "Wait for it to end, or press Stop.",
+                        "",
+                    )),
+                );
+                return;
+            }
+            ticket.adb = Some((next_epoch(), Default::default()));
+        }
         _ => {}
     }
     let core = core.clone();
@@ -363,22 +433,48 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::ListFiles(path) => Some(path.clone()),
         _ => None,
     };
-    tokio::spawn(async move {
-        let updates = match run(&core, &id, cmd, ticket).await {
-            Ok(u) => u,
-            Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
-            Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
-            Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
-            Err(e) if opens_shell => vec![ToolUpdate::ShellFailed(e)],
-            Err(e) => vec![match listed_path {
-                Some(path) => ToolUpdate::FilesFailed { path, error: e },
-                None => ToolUpdate::Failed(e),
-            }],
-        };
-        for update in updates {
-            emit(&core, &id, update);
+    let adb = ticket.adb();
+    let is_adb = adb.is_some();
+    // An adb tab command waits for the go-ahead, so that it cannot end before
+    // it is registered (and then leave a stale registration behind).
+    let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn({
+        let (core, id) = (core.clone(), id.clone());
+        async move {
+            if is_adb && go_rx.await.is_err() {
+                return;
+            }
+            let updates = match run(&core, &id, cmd, ticket).await {
+                Ok(u) => u,
+                Err(e) if is_adb => vec![ToolUpdate::AdbFailed(e)],
+                Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
+                Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
+                Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
+                Err(e) if opens_shell => vec![ToolUpdate::ShellFailed(e)],
+                Err(e) => vec![match listed_path {
+                    Some(path) => ToolUpdate::FilesFailed { path, error: e },
+                    None => ToolUpdate::Failed(e),
+                }],
+            };
+            for update in updates {
+                emit(&core, &id, update);
+            }
         }
     });
+    if let Some((epoch, stop)) = adb {
+        let mut live = core.live();
+        match live.get_mut(&id) {
+            Some(l) => {
+                l.adb_cmd = Some(crate::state::AdbCmdHandle {
+                    task: task.abort_handle(),
+                    stop,
+                    epoch,
+                });
+                let _ = go_tx.send(());
+            }
+            None => task.abort(),
+        }
+    }
 }
 
 /// The updates a command answers with, in order (most answer with one).
@@ -410,11 +506,16 @@ async fn run(
                 .map(|()| vec![]),
             None => Err(not_running(id)),
         },
+        ToolCommand::AdbRun(line) => match ticket.adb {
+            Some((epoch, stop)) => adbcmd::run(core, id, &line, epoch, stop).await,
+            None => Err(not_running(id)),
+        },
         ToolCommand::SaveLog(text) => one(logcat::save(core, id, text).await),
         // Done in `handle`.
         ToolCommand::ShellLine(_)
         | ToolCommand::StopLogcat
         | ToolCommand::CloseShell
+        | ToolCommand::AdbStop
         | ToolCommand::CloseAll => Ok(vec![]),
     }
 }

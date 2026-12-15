@@ -1,5 +1,5 @@
 //! The developer tools panel on the right of a device window: one tab at a
-//! time (Apps, Logcat, Processes, Files, Shell), a notice for the last tool
+//! time (Apps, Logcat, Processes, Files, Shell, adb), a notice for the last tool
 //! result, and the rules for files dropped on the window.
 //!
 //! The panel has a fixed width. The device window can't be resized by hand,
@@ -7,6 +7,7 @@
 //! narrows it again; the device screen keeps its size (see
 //! [`window_size_with_panel`]).
 
+pub mod adb;
 pub mod apps;
 pub mod files;
 pub mod logcat;
@@ -14,6 +15,7 @@ pub mod processes;
 pub mod shell;
 pub mod text;
 
+pub use adb::AdbView;
 pub use apps::AppsView;
 pub use files::FilesView;
 pub use logcat::LogcatView;
@@ -45,15 +47,17 @@ pub enum PanelKind {
     Processes,
     Files,
     Shell,
+    Adb,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 5] = [
+    pub const ALL: [PanelKind; 6] = [
         PanelKind::Apps,
         PanelKind::Logcat,
         PanelKind::Processes,
         PanelKind::Files,
         PanelKind::Shell,
+        PanelKind::Adb,
     ];
 
     pub fn label(self) -> &'static str {
@@ -63,6 +67,7 @@ impl PanelKind {
             PanelKind::Processes => "Processes",
             PanelKind::Files => "Files",
             PanelKind::Shell => "Shell",
+            PanelKind::Adb => "adb",
         }
     }
 }
@@ -136,6 +141,7 @@ pub struct Tools {
     pub processes: ProcessesView,
     pub files: FilesView,
     pub shell: ShellView,
+    pub adb: AdbView,
     /// A file picker a tab asked for; the window opens it once its lock is
     /// released.
     pub pick: Option<Pick>,
@@ -153,6 +159,7 @@ impl Default for Tools {
             processes: ProcessesView::default(),
             files: FilesView::default(),
             shell: ShellView::default(),
+            adb: AdbView::default(),
             pick: None,
         }
     }
@@ -219,6 +226,9 @@ impl Tools {
                     self.shell.session_ended();
                 }
             }
+            ToolUpdate::AdbOutput(lines) => self.adb.push_output(lines),
+            ToolUpdate::AdbDone { exit, saved } => self.adb.done(exit, &saved),
+            ToolUpdate::AdbFailed(e) => self.adb.failed(&e),
             ToolUpdate::ShellFailed(e) => {
                 if self.shell.open {
                     self.shell.failed(&e);
@@ -244,6 +254,7 @@ impl Tools {
     pub fn panel_closed(&mut self, id: &str, out: &mut Vec<Command>) {
         self.logcat.panel_closed(id, out);
         self.shell.panel_closed(id, out);
+        self.adb.panel_closed(id, out);
     }
 
     /// The device stopped: what the tabs showed is out of date.
@@ -253,6 +264,7 @@ impl Tools {
         self.processes.device_stopped();
         self.files.device_stopped();
         self.shell.device_stopped();
+        self.adb.device_stopped();
     }
 
     pub fn dismiss_notice(&mut self) {
@@ -352,6 +364,7 @@ impl Tools {
             PanelKind::Processes => self.processes.ui(ui, id, device, now, out),
             PanelKind::Files => self.files.ui(ui, id, device, &mut self.pick, out),
             PanelKind::Shell => self.shell.ui(ui, id, device, out),
+            PanelKind::Adb => self.adb.ui(ui, id, out),
         }
         if let Some(e) = self.logcat.save_error.take() {
             self.set_notice(Message::error(e));
@@ -398,7 +411,10 @@ mod tests {
             assert_eq!(panel_availability(kind, DeviceKind::PlayStore), Ok(()));
         }
         let labels: Vec<&str> = PanelKind::ALL.iter().map(|k| k.label()).collect();
-        assert_eq!(labels, ["Apps", "Logcat", "Processes", "Files", "Shell"]);
+        assert_eq!(
+            labels,
+            ["Apps", "Logcat", "Processes", "Files", "Shell", "adb"]
+        );
     }
 
     fn paths(names: &[&str]) -> Vec<PathBuf> {
@@ -678,6 +694,36 @@ mod tests {
         t.shell.start("d", &mut vec![]);
         t.apply(ToolUpdate::ShellOpened { root: false });
         assert!(t.shell.confirmed && t.shell.plain_user);
+    }
+
+    #[test]
+    fn adb_updates_fill_end_and_fail_the_command() {
+        let mut t = Tools::default();
+        t.apply(ToolUpdate::AdbOutput(vec!["late".into()]));
+        assert!(t.adb.output.is_empty(), "no command, no output");
+        t.adb.input = "devices".into();
+        assert!(t.adb.submit().is_some());
+        t.apply(ToolUpdate::AdbOutput(vec![
+            "List of devices attached".into(),
+        ]));
+        t.apply(ToolUpdate::AdbDone {
+            exit: aemu_core::AdbExit::Code(0),
+            saved: vec![],
+        });
+        assert!(!t.adb.running);
+        assert_eq!(
+            t.adb.output.len(),
+            3,
+            "the line, its output and the exit code"
+        );
+        // A refusal shows in the tab's output, not as a notice.
+        t.adb.input = "kill-server".into();
+        t.adb.submit();
+        t.apply(ToolUpdate::AdbFailed(error(
+            "kill-server isn't allowed here.",
+        )));
+        assert!(!t.adb.running);
+        assert!(t.notice(0.0).is_none());
     }
 
     #[test]
