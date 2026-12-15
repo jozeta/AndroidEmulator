@@ -175,6 +175,10 @@ cargo test --workspace          # tests needing a real emulator are #[ignore]d
 cargo deny check                # licenses and advisories
 ```
 
+Dependencies are optimised even in dev builds, so debug runs are usable; for the
+smoothest screen and touch response when testing by hand, run
+`cargo run --release -p aemu-app`.
+
 See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
 
 ## Screenshots

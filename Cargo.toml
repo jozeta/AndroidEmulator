@@ -38,5 +38,13 @@ wiremock = "0.6"
 tempfile = "3"
 
 
+# Dependencies (egui, tonic, image conversion) are slow unoptimised; our own
+# crates stay quick to rebuild.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

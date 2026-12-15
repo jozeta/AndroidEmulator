@@ -1316,6 +1316,90 @@ mod unix {
         assert!(fake.calls().contains(&"set_vm_state 5".to_string()));
     }
 
+    /// Starts a device wired to a fake emulator whose touch replies take 5 ms.
+    fn slow_touch_device() -> (Harness, String, aemu_testkit::fake_grpc::Fake) {
+        use aemu_testkit::fake_grpc::start;
+        let rt = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+        let (grpc, fake, _task) = rt.block_on(start("tok"));
+        fake.touch_delay_ms
+            .store(5, std::sync::atomic::Ordering::SeqCst);
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options_with_ports(free_port(), grpc));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        (h, id, fake)
+    }
+
+    fn touches(fake: &aemu_testkit::fake_grpc::Fake) -> Vec<String> {
+        fake.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("send_touch"))
+            .collect()
+    }
+
+    fn wait_for_release(fake: &aemu_testkit::fake_grpc::Fake) {
+        let deadline = Instant::now() + WAIT;
+        while !touches(fake).iter().any(|c| c.ends_with("pressure=0")) {
+            assert!(Instant::now() < deadline, "no release: {:?}", touches(fake));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn coalescing_keeps_press_and_release() {
+        let (mut h, id, fake) = slow_touch_device();
+        let touch = |x: i32, pressed: bool| Command::Touch {
+            id: id.clone(),
+            x,
+            y: 7,
+            pressed,
+        };
+        h.send(touch(0, true));
+        for x in 1..=200 {
+            h.send(touch(x, true));
+        }
+        h.send(touch(200, false));
+        wait_for_release(&fake);
+        let t = touches(&fake);
+        assert!(
+            t.len() < 200,
+            "moves were not coalesced: {} touches",
+            t.len()
+        );
+        assert_eq!(t.first().unwrap(), "send_touch 0 7 pressure=1024");
+        assert_eq!(t.last().unwrap(), "send_touch 200 7 pressure=0");
+        assert_eq!(
+            t[t.len() - 2],
+            "send_touch 200 7 pressure=1024",
+            "the last move must come right before the release"
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn a_tap_is_never_coalesced() {
+        let (mut h, id, fake) = slow_touch_device();
+        for pressed in [true, false] {
+            h.send(Command::Touch {
+                id: id.clone(),
+                x: 3,
+                y: 4,
+                pressed,
+            });
+        }
+        wait_for_release(&fake);
+        assert_eq!(
+            touches(&fake),
+            vec!["send_touch 3 4 pressure=1024", "send_touch 3 4 pressure=0"]
+        );
+        h.quit(true);
+    }
+
     #[test]
     fn an_ended_screen_stream_is_reported_and_reopened() {
         use aemu_testkit::fake_grpc::start;

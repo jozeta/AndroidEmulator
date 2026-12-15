@@ -662,6 +662,7 @@ pub(crate) fn send_input(core: &SharedCore, id: &str, input: Input) -> Result<()
 }
 
 /// Sends a device's input in order, so a press is never overtaken by its release.
+/// Queued touch moves are coalesced to the newest one.
 async fn input_task(
     core: SharedCore,
     id: String,
@@ -669,7 +670,33 @@ async fn input_task(
     mut rx: UnboundedReceiver<Input>,
 ) {
     let mut orientation = Orientation::Portrait;
-    while let Some(input) = rx.recv().await {
+    // A finger is down (the last touch sent was a press or a move).
+    let mut finger_down = false;
+    // An input read ahead while coalescing moves; sent next.
+    let mut held: Option<Input> = None;
+    loop {
+        let mut input = match held.take() {
+            Some(i) => i,
+            None => match rx.recv().await {
+                Some(i) => i,
+                None => break,
+            },
+        };
+        if finger_down && matches!(input, Input::Touch { pressed: true, .. }) {
+            // Moves queue up faster than the emulator takes them: keep only the
+            // newest of a run. Releases and other input are never dropped.
+            while let Ok(next) = rx.try_recv() {
+                if matches!(next, Input::Touch { pressed: true, .. }) {
+                    input = next;
+                } else {
+                    held = Some(next);
+                    break;
+                }
+            }
+        }
+        if let Input::Touch { pressed, .. } = &input {
+            finger_down = *pressed;
+        }
         let result = match input {
             Input::Key(k) => client.send_key(k).await,
             Input::Touch { x, y, pressed } => client.send_touch(x, y, pressed).await,
