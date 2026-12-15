@@ -24,8 +24,10 @@ implemented; the security toolbox below ("Planned features") comes in later mile
 - New toolbar: Library alone at the top, then Install APK and Developer tools; Rotate, Screenshot,
   Record, Snapshots, Android settings and Power at the bottom; Back, Home and Recents in a bar under
   the screen. Every button has a shortcut (Ctrl on Windows); ⌘/ lists them.
-- The device window always has the device's size and can't be resized, so no black bars; the
-  developer panel widens it.
+- The device window always has the device's size, so no black bars; the developer panel widens it,
+  and while it is open you can drag the window's right edge (or the grip on the panel's left edge)
+  to make the panel wider or narrower. The width is remembered. On macOS the panel opens and closes
+  with the system's own window animation.
 - Rotate toggles portrait and landscape (never upside down) and Android follows, including the
   home screen.
 - Closing the library while devices run hides it; Library (⌘L) brings it back.
@@ -107,6 +109,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Component channel (`channel`) | `stable` | Newest release channel offered for components: `stable`, `beta`, `dev`, `canary`. Applies at once. |
 | adb port (`adb_port`) | `0` (automatic) | Port of the app's private adb server. Automatic picks a free loopback port every time the app starts it; "Use with my tools" shows the one in use. A port you set is only a preference: if something already answers on it, another free port is used, since the app never uses a server it didn't start. 5037 (your normal adb) and ports below 1024 are rejected. Applies the next time the app starts. |
 | Stop devices when the app quits (`stop_devices_on_quit`) | `true` | Stops all of this app's running devices when you quit, also those still running from an earlier session. Off: they keep running and the app finds them again at its next start. |
+| Developer panel width (`panel_width`) | `440` | Set by dragging the window edge while the panel is open, not in the dialog. 320 to 1000 points, the same for all devices. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
@@ -211,7 +214,16 @@ closes it): "Installed <file>", or the error from Android.
 **Developer tools.** The **Developer tools** button (⌘D, Ctrl+D) opens a side panel right of the
 toolbar, with one tab at a time: Apps, Logcat, Processes, Files, Shell and adb. The window grows to
 the right by the panel's width and the phone stays where it is and keeps its size (if the wider window wouldn't fit
-90% of the monitor, the phone shrinks just enough); closing the panel restores the window. The
+90% of the monitor, the phone shrinks just enough); closing the panel restores the window. On macOS
+the system animates the window's width; elsewhere the window gets its new size at once and the panel's
+contents slide in (and out) over about 0.18 s. Nothing animates when the system's "Reduce motion"
+setting is on. **Resizing the panel:** while it is open the window can be resized in width only (the
+height is fixed): drag the window's right edge, or the thin grip on the panel's left edge (dragging it
+right makes the window wider, left narrower). The screen and the toolbar never move or scale; only the
+panel's width changes, between 320 and 1000 points (and what fits the monitor). The width is the same
+for every device, is saved in `settings.toml` as `panel_width` (default 440, not in the Settings
+dialog), and is used the next time a panel opens. Closing the panel returns the window to the exact
+device size, and rotating with the panel open keeps its width. The
 panel shows while the device runs and reopens on its last tab. Tabs a device can't use are greyed
 out with the reason on hover. Results of tools (saved, installed, errors) show as
 a notice at the top of the panel. Errors stay until you dismiss them, other notices go after 6
@@ -286,7 +298,7 @@ itself, though it is accepted) and press Enter, for example:
 | `logcat -d` | Prints the log as it is now and ends |
 | `push notes.txt /sdcard/` | Copies a file to the device |
 | `forward tcp:8080 tcp:8080` | Forwards a port on this computer (127.0.0.1 only) to the device |
-| `bugreport` | Saves a bug report in a new folder of `Downloads/AndroidEmulator` |
+| `bugreport` | Saves a bug report as `bugreport-<time>.zip` in `Downloads/AndroidEmulator` |
 
 The line is split like a shell would split it (single and double quotes, and a backslash before a
 space, a quote or another backslash; a backslash before anything else is kept, so Windows paths
@@ -303,10 +315,11 @@ only `tcp:<port>` or `localabstract:<name>` for the end on this computer (`rever
 `tcp:<port>`). A forward can be used by any program on this computer while it exists. Remember that
 `reverse tcp:9000 tcp:8000` lets apps on the device reach port 8000 on this computer.
 
-Relative file names (for `install` and `push`) start in `Downloads/AndroidEmulator`, and so do
-the destination of `bugreport`: whatever destination you type, only its last name is
-used, for a new private folder there (`bugreport` or your name, then `-2`, `-3`, ...)
-that adb writes into (only regular files with plain names are kept), and the tab says where it saved. A destination outside that folder is refused.
+Relative file names (for `install` and `push`) start in `Downloads/AndroidEmulator`. `bugreport`
+(with or without a destination, which must be inside that folder and is otherwise ignored) is taken by
+the app itself: it streams `bugreportz -s` from the device into `bugreport-<time>.zip` there (private,
+at most 2 GiB) and checks that it is a zip; adb's own `bugreport` is never run. An older system image whose
+`bugreportz` has no `-s` gets a message instead.
 Absolute paths are allowed for the files you install or push, and `..` is not. Output (standard
 output and errors) is shown as plain text, the newest 2000 lines are kept, and the last line says
 how the command ended (`exit 0`, `exit 1`, `stopped`). One command runs at a time: **Stop** ends it,
