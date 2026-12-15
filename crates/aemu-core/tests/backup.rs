@@ -398,6 +398,40 @@ fn stop_backup_kills_the_adb_child() {
     h.quit(true);
 }
 
+/// A backup stopped before it got going never says it waits for the user.
+#[test]
+fn a_backup_stopped_at_once_never_says_it_is_waiting() {
+    let mut h = Harness::new();
+    let (id, _) = waiting_device(&mut h);
+    backup(&h, &id);
+    tool(
+        &h,
+        &id,
+        ToolCommand::CancelAction(backup_key(BACKUP_PACKAGE)),
+    );
+    let stop = h.wait_tool(&id, |u| {
+        matches!(u, ToolUpdate::Done(_) | ToolUpdate::BackupWaiting { .. })
+    });
+    match stop {
+        ToolUpdate::Done(text) => assert_eq!(text, "Backup stopped"),
+        other => panic!("expected the stop note first, got {other:?}"),
+    }
+    // Whatever comes next, a waiting note isn't it: a probe answers first.
+    std::thread::sleep(Duration::from_millis(500));
+    tool(&h, &id, ToolCommand::ReadFile { path: "-x".into() });
+    let next = h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::BackupWaiting { .. } | ToolUpdate::FileReadFailed { .. }
+        )
+    });
+    assert!(
+        matches!(next, ToolUpdate::FileReadFailed { .. }),
+        "{next:?}"
+    );
+    h.quit(true);
+}
+
 #[test]
 fn close_all_stops_a_running_backup() {
     let mut h = Harness::new();

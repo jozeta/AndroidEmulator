@@ -737,22 +737,26 @@ pub(crate) async fn restart(core: SharedCore, id: String) -> Result<(), UserErro
 /// Quit: stop every device of this app (in parallel; also those found
 /// running at startup) or detach from them, cancel installs and stop adb.
 pub(crate) async fn quit(core: &SharedCore, stop_devices: bool) {
-    // Devices left running must not keep adb streams of ours open.
+    // Devices left running must not keep adb streams or transfers of ours
+    // open.
     let shells: Vec<tokio::task::AbortHandle> = core
         .live()
         .values()
         .flat_map(|l| {
-            l.shells
-                .iter()
-                .filter_map(|s| s.handle.as_ref().map(|h| h.task.clone()))
+            l.shells.iter().flat_map(|s| {
+                let open = s.handle.as_ref().map(|h| h.task.clone());
+                // One still opening registers (and ends) its session.
+                open.into_iter().chain(s.opening.clone())
+            })
         })
         .collect();
     for l in core.live().values_mut() {
         l.stop_tools();
+        l.stop_transfers();
     }
     // An aborted session ends when its task is dropped, and dropping it is
-    // what hands its adb client to a reaper: wait for that, so that quitting
-    // can wait for the reapers.
+    // what hands its adb client to a reaper: wait for that (and for opens
+    // still on their way), so that quitting can wait for the reapers.
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
         while shells.iter().any(|t| !t.is_finished()) {
             tokio::time::sleep(Duration::from_millis(5)).await;

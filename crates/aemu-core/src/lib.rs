@@ -10,6 +10,7 @@
 mod backup_format;
 mod commands;
 mod components;
+mod content;
 mod devices;
 mod frames;
 mod history;
@@ -35,6 +36,7 @@ pub use aemu_sdk::{
 };
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
 pub use commands::Command;
+pub use content::Content;
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};

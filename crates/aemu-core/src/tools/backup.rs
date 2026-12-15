@@ -76,6 +76,10 @@ pub(crate) async fn backup_app(
     let cleanup = RemoveOnDrop::new(&work);
     let stream = work.join("backup.ab");
     let cancel = cancel_signal();
+    // Stopped before it got going: the stop already said so.
+    if cancel.is_cancelled() {
+        return Ok(vec![]);
+    }
     emit(
         core,
         id,
@@ -123,6 +127,12 @@ pub(crate) async fn backup_app(
     let name = safe_file_name(&format!("backup-{package}-{}", timestamp()));
     let path = publish(&unpacked.item, &exports, &name).map_err(|e| save_error(&e))?;
     drop(cleanup);
+    // Stopped while it was being published: the stop said so, and the user
+    // doesn't want the folder.
+    if cancel.is_cancelled() {
+        remove_published(&path);
+        return Ok(vec![]);
+    }
     let mut out = vec![ToolUpdate::Saved {
         what: saved_what(&unpacked.extracted),
         path,
@@ -131,6 +141,15 @@ pub(crate) async fn backup_app(
         out.push(ToolUpdate::Done(NOT_INCLUDED.into()));
     }
     Ok(out)
+}
+
+/// Removes a published backup folder that a stop came too late for.
+pub(super) fn remove_published(path: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %e, "could not remove a stopped backup");
+    }
 }
 
 /// What the `Saved` notice calls the backup: its counts, and whether the

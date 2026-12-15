@@ -100,7 +100,10 @@ impl AdbView {
     /// Offers the line of a command that ended to the core's history (once).
     pub fn flush_history(&mut self, id: &str, out: &mut Vec<Command>) {
         if let Some(line) = self.to_save.take() {
-            out.push(tool(id, ToolCommand::AdbHistory(HistoryOp::Add(line))));
+            out.push(tool(
+                id,
+                ToolCommand::AdbHistory(HistoryOp::Add(line.into())),
+            ));
         }
     }
 
@@ -710,7 +713,7 @@ mod tests {
             [Command::Tool {
                 cmd: ToolCommand::AdbHistory(HistoryOp::Add(h)),
                 ..
-            }] if h == "shell id"
+            }] if h.as_str() == "shell id"
         ));
         out.clear();
         v.input = "devices".into();

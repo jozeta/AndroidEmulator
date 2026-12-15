@@ -132,7 +132,7 @@ impl Flow {
                 update: ToolUpdate::ShellData {
                     session,
                     epoch,
-                    bytes,
+                    bytes: bytes.into(),
                 },
                 credit,
             });
@@ -168,7 +168,9 @@ impl Flow {
 
     /// Sends the output lines of an adb tab command (see the module docs).
     pub(crate) fn adb(&mut self, core: &SharedCore, id: &str, lines: Vec<String>, last: bool) {
-        self.send(core, id, lines, last, shell_marker, ToolUpdate::AdbOutput);
+        self.send(core, id, lines, last, shell_marker, |l| {
+            ToolUpdate::AdbOutput(l.into())
+        });
     }
 
     /// Sends logcat lines (see the module docs).

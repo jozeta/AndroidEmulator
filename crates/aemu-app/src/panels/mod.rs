@@ -394,7 +394,9 @@ impl Tools {
                 path,
                 bytes,
                 truncated,
-            } => self.files.viewer_content(&path, bytes, truncated),
+            } => self
+                .files
+                .viewer_content(&path, bytes.into_inner(), truncated),
             ToolUpdate::Recent {
                 dir,
                 minutes,
@@ -425,7 +427,7 @@ impl Tools {
             } => {
                 // Only the session its tab asked for (Restart replaces it).
                 if let Some(tab) = self.shell.live_tab(session, epoch) {
-                    tab.push_data(bytes);
+                    tab.push_data(bytes.into_inner());
                 }
             }
             ToolUpdate::ShellOpened {
@@ -466,11 +468,11 @@ impl Tools {
                     }
                 }
             }
-            ToolUpdate::AdbOutput(lines) => self.adb.push_output(lines),
+            ToolUpdate::AdbOutput(lines) => self.adb.push_output(lines.into_inner()),
             ToolUpdate::AdbDone { exit, saved } => self.adb.done(exit, &saved),
             ToolUpdate::AdbFailed(e) => self.adb.failed(&e),
-            ToolUpdate::AdbHistory(lines) => self.adb.history_loaded(lines),
-            ToolUpdate::ShellHistory(lines) => self.shell.history_loaded(lines),
+            ToolUpdate::AdbHistory(lines) => self.adb.history_loaded(lines.into_inner()),
+            ToolUpdate::ShellHistory(lines) => self.shell.history_loaded(lines.into_inner()),
             ToolUpdate::ShellFailed {
                 session,
                 request,
@@ -1033,14 +1035,14 @@ mod tests {
                     t.apply(ToolUpdate::ShellData {
                         session: aemu_core::ShellId(0),
                         epoch: 1,
-                        bytes: b"a\r\nb".to_vec(),
+                        bytes: b"a\r\nb".to_vec().into(),
                     });
                 }),
             ),
             (
                 "adb",
                 PanelKind::Adb,
-                Box::new(|t| t.apply(ToolUpdate::AdbOutput(vec!["a".into(), "b".into()]))),
+                Box::new(|t| t.apply(ToolUpdate::AdbOutput(vec!["a".into(), "b".into()].into()))),
             ),
         ];
         for (name, kind, setup) in cases {
@@ -1579,7 +1581,7 @@ mod tests {
         ));
         t.apply(ToolUpdate::FileContent {
             path: "/sdcard/f0".into(),
-            bytes: b"hello".to_vec(),
+            bytes: b"hello".to_vec().into(),
             truncated: false,
         });
         let v = t.files.viewer.as_mut().expect("viewer open");
@@ -1608,7 +1610,7 @@ mod tests {
         });
         t.apply(ToolUpdate::FileContent {
             path: "/sdcard/f0".into(),
-            bytes: b"late".to_vec(),
+            bytes: b"late".to_vec().into(),
             truncated: false,
         });
         let v = t.files.viewer.as_mut().expect("viewer open");
@@ -1716,7 +1718,7 @@ mod tests {
         let data = |epoch, text: &str| ToolUpdate::ShellData {
             session: aemu_core::ShellId(0),
             epoch,
-            bytes: text.as_bytes().to_vec(),
+            bytes: text.as_bytes().to_vec().into(),
         };
         t.apply(data(1, "late"));
         assert!(
@@ -1806,7 +1808,7 @@ mod tests {
         let data = |session, epoch, text: &str| ToolUpdate::ShellData {
             session: ShellId(session),
             epoch,
-            bytes: text.as_bytes().to_vec(),
+            bytes: text.as_bytes().to_vec().into(),
         };
         // Output of session 1 reaches only its tab; with session 0's epoch
         // (or any other) it reaches none.
@@ -1871,7 +1873,7 @@ mod tests {
         let data = |epoch, text: &str| ToolUpdate::ShellData {
             session: aemu_core::ShellId(0),
             epoch,
-            bytes: text.as_bytes().to_vec(),
+            bytes: text.as_bytes().to_vec().into(),
         };
         let screen = |t: &mut Tools| {
             t.shell.active_mut().pump("d", &mut vec![]);
@@ -2090,13 +2092,13 @@ mod tests {
     #[test]
     fn adb_updates_fill_end_and_fail_the_command() {
         let mut t = Tools::default();
-        t.apply(ToolUpdate::AdbOutput(vec!["late".into()]));
+        t.apply(ToolUpdate::AdbOutput(vec!["late".into()].into()));
         assert!(t.adb.output.is_empty(), "no command, no output");
         t.adb.input = "devices".into();
         assert!(t.adb.submit().is_some());
-        t.apply(ToolUpdate::AdbOutput(vec![
-            "List of devices attached".into(),
-        ]));
+        t.apply(ToolUpdate::AdbOutput(
+            vec!["List of devices attached".into()].into(),
+        ));
         t.apply(ToolUpdate::AdbDone {
             exit: aemu_core::AdbExit::Code(0),
             saved: vec![],

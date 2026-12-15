@@ -6,8 +6,6 @@
 //! never an `Event::Error`, so the tool's window can show it where it
 //! happened.
 
-// Consumed by the researcher tools that follow (files, search, app data).
-#[allow(dead_code)]
 mod access;
 mod adbcmd;
 mod adbline;
@@ -284,7 +282,7 @@ pub enum ToolCommand {
     /// Bytes typed into session `session` (at most 64 KiB per command).
     ShellInput {
         session: ShellId,
-        bytes: Vec<u8>,
+        bytes: crate::Content<Vec<u8>>,
     },
     /// The grid of session `session` changed size.
     ShellResize {
@@ -438,7 +436,7 @@ pub enum ToolUpdate {
     /// `truncated` says the file is longer.
     FileContent {
         path: String,
-        bytes: Vec<u8>,
+        bytes: crate::Content<Vec<u8>>,
         truncated: bool,
     },
     /// The answer of `RecentFiles`: the files under `dir` changed in the
@@ -484,7 +482,7 @@ pub enum ToolUpdate {
     ShellData {
         session: ShellId,
         epoch: u64,
-        bytes: Vec<u8>,
+        bytes: crate::Content<Vec<u8>>,
     },
     /// The shell session `epoch` is open (always before its first output);
     /// `root` says whether it really runs as root (`id -u` was checked once).
@@ -512,7 +510,7 @@ pub enum ToolUpdate {
         epoch: u64,
     },
     /// Output lines of the adb tab's command (stdout and stderr).
-    AdbOutput(Vec<String>),
+    AdbOutput(crate::Content<Vec<String>>),
     /// The adb tab's command ended; `saved` are the new folders in the
     /// exports folder it wrote files to.
     AdbDone {
@@ -524,9 +522,9 @@ pub enum ToolUpdate {
     AdbFailed(UserError),
     /// The answer of `AdbHistory(Load)`: the saved lines, oldest first
     /// (none while "Remember command history" is off).
-    AdbHistory(Vec<String>),
+    AdbHistory(crate::Content<Vec<String>>),
     /// The answer of `ShellHistory(Load)`, like `AdbHistory`.
-    ShellHistory(Vec<String>),
+    ShellHistory(crate::Content<Vec<String>>),
     Saved {
         what: String,
         path: PathBuf,
@@ -859,13 +857,16 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     _ => {
                         l.stop_tools();
                         copies = std::mem::take(&mut l.db_copies);
-                        // A copy still on its way has nobody to open it,
-                        // and a backup nobody to confirm or stop it.
+                        // A copy still on its way has nobody to open it, a
+                        // backup nobody to confirm or stop it, and a search
+                        // nobody to read its findings.
                         let epochs: Vec<u64> = l
                             .transfers
                             .iter()
                             .filter(|(_, t)| {
-                                t.key.starts_with(DB_COPY_KEY) || backup::is_backup_key(&t.key)
+                                t.key.starts_with(DB_COPY_KEY)
+                                    || backup::is_backup_key(&t.key)
+                                    || t.key == SEARCH_KEY
                             })
                             .map(|(e, _)| *e)
                             .collect();
@@ -1009,6 +1010,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     };
     let adb = ticket.adb();
     let is_adb = adb.is_some();
+    let shell_epoch = ticket.epoch;
     let action_key = cmd.action_key();
     // A transfer is registered before it starts; its byte counter reaches the
     // adb call through `PROGRESS`.
@@ -1029,7 +1031,12 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     },
                 );
             }
-            None => return,
+            None => {
+                // Answered like any refusal, and the action ends.
+                emit(&core, &id, ToolUpdate::Failed(not_running(&id)));
+                emit(&core, &id, ToolUpdate::ActionEnded(key));
+                return;
+            }
         }
         Some((epoch, bytes, cancel))
     } else {
@@ -1059,10 +1066,24 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             );
             tokio::pin!(work);
             let mut every = tokio::time::interval(Duration::from_millis(500));
+            let mut ticking = ticks.is_some();
             let result = loop {
                 tokio::select! {
                     r = &mut work => break r,
-                    _ = every.tick(), if ticks.is_some() => {
+                    _ = every.tick(), if ticking => {
+                        // A cancelled transfer (one that cleans up after
+                        // itself still runs) shows no more progress.
+                        let registered = transfer.as_ref().is_some_and(|(epoch, _, cancel)| {
+                            !cancel.is_cancelled()
+                                && core
+                                    .live()
+                                    .get(&id)
+                                    .is_some_and(|l| l.transfers.contains_key(epoch))
+                        });
+                        if !registered {
+                            ticking = false;
+                            continue;
+                        }
                         if let Some(b) = &ticks {
                             emit(&core, &id, ToolUpdate::Progress {
                                 key: action_key.clone().unwrap_or_default(),
@@ -1128,6 +1149,16 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                         // A stopped search never answers.
                         return;
                     }
+                    if action_key.as_deref().is_some_and(backup::is_backup_key) {
+                        // Nor does a stopped backup; one that was published
+                        // just before the stop isn't wanted.
+                        for u in &updates {
+                            if let ToolUpdate::Saved { path, .. } = u {
+                                backup::remove_published(path);
+                            }
+                        }
+                        return;
+                    }
                 }
             }
             for update in updates {
@@ -1148,6 +1179,15 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             None => task.abort(),
         }
         return;
+    }
+    if let Some((session, _)) = opens_shell
+        && let Some(slot) = core
+            .live()
+            .get_mut(&id)
+            .and_then(|l| l.shell_mut(session))
+            .filter(|s| s.epoch == shell_epoch)
+    {
+        slot.opening = Some(task.abort_handle());
     }
     if let Some((epoch, stop)) = adb {
         let mut live = core.live();
@@ -1263,6 +1303,41 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// File contents, shell output and typed input, adb output and history
+    /// lines never show in a debug print: only their sizes do.
+    #[test]
+    fn content_shows_only_its_size_in_debug() {
+        let secret = "token=hunter2";
+        let updates = [
+            ToolUpdate::FileContent {
+                path: "/sdcard/a".into(),
+                bytes: secret.as_bytes().to_vec().into(),
+                truncated: false,
+            },
+            ToolUpdate::ShellData {
+                session: ShellId(0),
+                epoch: 1,
+                bytes: secret.as_bytes().to_vec().into(),
+            },
+            ToolUpdate::AdbOutput(vec![secret.to_owned()].into()),
+            ToolUpdate::AdbHistory(vec![secret.to_owned()].into()),
+            ToolUpdate::ShellHistory(vec![secret.to_owned()].into()),
+        ];
+        for u in &updates {
+            let text = format!("{u:?}");
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        assert!(format!("{:?}", updates[0]).contains("13 bytes"));
+        assert!(format!("{:?}", updates[2]).contains("1 lines"));
+        let input = ToolCommand::ShellInput {
+            session: ShellId(0),
+            bytes: secret.as_bytes().to_vec().into(),
+        };
+        assert!(!format!("{input:?}").contains("hunter2"));
+        let add = crate::HistoryOp::Add(secret.to_owned().into());
+        assert!(!format!("{add:?}").contains("hunter2"));
+    }
 
     fn target_of(kind: DeviceKind, root: bool) -> Target {
         Target {

@@ -158,6 +158,11 @@ pub(crate) struct ShellHandle {
 pub(crate) struct ShellSlot {
     /// The open session (none while closed or still opening).
     pub handle: Option<ShellHandle>,
+    /// The task of the latest `OpenShell` (finished once the session is
+    /// registered or refused). Quitting waits for it, so a session opened
+    /// meanwhile hands its adb client to a reaper before the reapers are
+    /// awaited.
+    pub opening: Option<AbortHandle>,
     /// Input and resizes for the session. Created when `OpenShell` arrives
     /// (commands arrive in order), so lines typed right after it queue in
     /// order; gone when the session is closed, fails to open or ends.
@@ -172,6 +177,7 @@ impl ShellSlot {
     fn new() -> Self {
         ShellSlot {
             handle: None,
+            opening: None,
             input: None,
             epoch: next_epoch(),
         }
@@ -265,6 +271,19 @@ impl Live {
         self.stop_logcat();
         self.stop_shells();
         self.stop_adb_cmd();
+    }
+
+    /// Stops every file transfer: each is told to stop, and those that don't
+    /// stop by themselves are aborted.
+    pub(crate) fn stop_transfers(&mut self) {
+        for (_, t) in self.transfers.drain() {
+            t.cancel.cancel();
+            if let Some(task) = t.task
+                && !t.graceful
+            {
+                task.abort();
+            }
+        }
     }
 
     /// A snapshot was loaded: adbd runs as it was saved (often not as root)

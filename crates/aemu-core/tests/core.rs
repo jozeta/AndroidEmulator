@@ -174,13 +174,15 @@ mod unix {
         // last_used was recorded on start.
         let avd = aemu_avd::list_avds(&h.paths.avd_home).remove(0);
         assert!(avd.meta.last_used.is_some());
-        // The private adb server was started lazily on our port.
+        // The private adb server was started lazily on the port the core
+        // chose (the preferred one may have been taken meanwhile).
         let adb = argv(&h.adb_log);
-        assert!(
-            adb.windows(3)
-                .any(|w| w == ["-P", &h.adb_port.to_string(), "start-server"]),
-            "{adb:?}"
-        );
+        let port = adb
+            .windows(3)
+            .find(|w| w[0] == "-P" && w[2] == "start-server")
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| panic!("no start-server in {adb:?}"));
+        assert!(port.parse::<u16>().is_ok_and(|p| p > 0), "{port}");
 
         h.send(Command::StopDevice(id.clone()));
         h.wait_state(&id, |s| *s == RunState::Stopping);

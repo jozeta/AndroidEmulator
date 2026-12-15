@@ -18,8 +18,6 @@ pub(crate) enum DataAccess {
 
 impl DataAccess {
     /// The access that fits `path` on this target.
-    // TODO: drop the dead_code allows (here, on `mod access` and `read_marked`)
-    // once the file and search tools use this.
     pub(crate) fn for_path(t: &Target, path: &str) -> DataAccess {
         if t.root {
             return DataAccess::Root;

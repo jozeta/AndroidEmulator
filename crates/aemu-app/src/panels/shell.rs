@@ -888,7 +888,10 @@ impl ShellView {
         for tab in &mut self.sessions {
             for line in tab.take_typed() {
                 self.history.add(&line);
-                out.push(tool(id, ToolCommand::ShellHistory(HistoryOp::Add(line))));
+                out.push(tool(
+                    id,
+                    ToolCommand::ShellHistory(HistoryOp::Add(line.into())),
+                ));
             }
         }
     }
@@ -1426,7 +1429,13 @@ impl ShellView {
 
 /// Bytes for the input of session `session`.
 fn send(id: &str, session: ShellId, bytes: Vec<u8>) -> Command {
-    tool(id, ToolCommand::ShellInput { session, bytes })
+    tool(
+        id,
+        ToolCommand::ShellInput {
+            session,
+            bytes: bytes.into(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1460,7 +1469,7 @@ mod tests {
                             bytes: b,
                         },
                     ..
-                } => Some(b.clone()),
+                } => Some(b.clone().into_inner()),
                 _ => None,
             })
             .flatten()
@@ -2141,7 +2150,7 @@ mod tests {
             [Command::Tool {
                 cmd: ToolCommand::ShellHistory(HistoryOp::Add(l)),
                 ..
-            }] if l == "ls -l"
+            }] if l.as_str() == "ls -l"
         ));
     }
 

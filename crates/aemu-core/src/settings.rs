@@ -263,9 +263,15 @@ impl Settings {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = std::path::PathBuf::from(tmp);
+        // A leftover (or a planted link) under the temporary name goes first:
+        // the file is made anew, never written through a link.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         // Saved queries can hold what the user is hunting for: only the user
         // reads the file (owner-only before it gets its final name).
-        write_private(&tmp, text.as_bytes())
+        write_private_new(&tmp, text.as_bytes())
             .and_then(|()| crate::tools::make_private(&tmp))
             .and_then(|()| std::fs::rename(&tmp, path))
             .inspect_err(|_| {
@@ -274,27 +280,13 @@ impl Settings {
     }
 }
 
-/// Creates `path` readable by the owner only from the start (no window where
-/// it is world-readable), then writes `bytes`.
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_private_with(path, bytes, false)
-}
-
-/// [`write_private`] for a file that must not exist yet (a link or a file
-/// planted under the temporary name is an error, not followed).
+/// Creates `path`, which must not exist yet (a link or a file planted under
+/// the name is an error, not followed), readable by the owner only from the
+/// start (no window where it is world-readable), then writes `bytes`.
 pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_private_with(path, bytes, true)
-}
-
-fn write_private_with(path: &Path, bytes: &[u8], must_be_new: bool) -> io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    if must_be_new {
-        options.create_new(true);
-    } else {
-        options.create(true).truncate(true);
-    }
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -306,6 +298,25 @@ fn write_private_with(path: &Path, bytes: &[u8], must_be_new: bool) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link (or a leftover file) under the temporary name is never written
+    /// through: it is removed and the file made anew.
+    #[cfg(unix)]
+    #[test]
+    fn save_never_writes_through_a_planted_temporary_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("settings.toml.tmp")).unwrap();
+        Settings::default().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert_eq!(Settings::load(&path).0, Settings::default());
+        // A leftover plain file is no obstacle either.
+        std::fs::write(dir.path().join("settings.toml.tmp"), "old").unwrap();
+        Settings::default().save(&path).unwrap();
+        assert!(!dir.path().join("settings.toml.tmp").exists());
+    }
 
     fn load_text(text: &str) -> (Settings, Option<String>) {
         let dir = tempfile::tempdir().unwrap();
@@ -334,7 +345,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.tmp");
-        write_private(&path, b"a = 1\n").unwrap();
+        write_private_new(&path, b"a = 1\n").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }

@@ -5262,7 +5262,7 @@ mod tests {
                 Command::Tool {
                     cmd: aemu_core::ToolCommand::ShellInput { bytes: b, .. },
                     ..
-                } => Some(b.clone()),
+                } => Some(b.clone().into_inner()),
                 _ => None,
             })
             .flatten()

@@ -37,7 +37,7 @@ impl HistoryKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryOp {
     Load,
-    Add(String),
+    Add(crate::Content<String>),
     Clear,
 }
 
@@ -92,8 +92,8 @@ async fn run_one(core: &crate::state::SharedCore, id: String, kind: HistoryKind,
         match done {
             Ok(Some(lines)) => {
                 let update = match kind {
-                    HistoryKind::Adb => crate::ToolUpdate::AdbHistory(lines),
-                    HistoryKind::Shell => crate::ToolUpdate::ShellHistory(lines),
+                    HistoryKind::Adb => crate::ToolUpdate::AdbHistory(lines.into()),
+                    HistoryKind::Shell => crate::ToolUpdate::ShellHistory(lines.into()),
                 };
                 crate::tools::emit(core, &id, update);
             }
@@ -447,8 +447,18 @@ impl History {
     /// history.
     pub fn open(dir: &Path, kind: HistoryKind) -> History {
         let path = dir.join("history").join(kind.file_name());
+        // What was saved goes through the write rule again: a file written
+        // by hand or by an older build can't bring back a refused line.
+        let mut lines: Vec<String> = Vec::new();
+        for line in read_lines(&path) {
+            if let Some(form) = persist_line(kind, &line)
+                && lines.last() != Some(&form)
+            {
+                lines.push(form);
+            }
+        }
         History {
-            lines: read_lines(&path),
+            lines,
             path: Some(path),
             kind,
         }
@@ -688,6 +698,28 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(leftovers.len(), 1, "no temporary file stays");
+    }
+
+    /// A file written by hand (or by an older build) is read through the same
+    /// rule as what is written: a line that may not be saved isn't loaded.
+    #[test]
+    fn loaded_lines_go_through_the_write_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("history")).unwrap();
+        std::fs::write(
+            file_of(dir.path()),
+            "devices\nshell echo password=hunter2\nshell cmd --ela x 1\nshell ls\n",
+        )
+        .unwrap();
+        let lines = History::open(dir.path(), HistoryKind::Adb).lines().to_vec();
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("hunter2") && !l.contains("--ela")),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"devices".to_string()), "{lines:?}");
+        assert!(lines.contains(&"shell ls".to_string()), "{lines:?}");
     }
 
     #[test]

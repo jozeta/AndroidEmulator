@@ -1125,6 +1125,64 @@ fn pull_folder_of_garbage_fails_and_leaves_nothing() {
     h.quit(true);
 }
 
+/// A transfer for a device that isn't running is refused, and its action ends
+/// (so the UI's busy state doesn't stay on).
+#[test]
+fn a_transfer_for_a_stopped_device_fails_and_ends_its_action() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let _running = h.running(DeviceKind::Research);
+    let stopped = h.create("Stopped");
+    tool(&h, &stopped, ToolCommand::Pull("/sdcard/a.bin".into()));
+    match h.wait_tool(&stopped, any_update) {
+        ToolUpdate::Failed(e) => assert!(e.title.contains("isn't running"), "{e:?}"),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    let ended = h.wait_tool(&stopped, |u| matches!(u, ToolUpdate::ActionEnded(_)));
+    assert!(
+        matches!(&ended, ToolUpdate::ActionEnded(k) if k == "pull:/sdcard/a.bin"),
+        "{ended:?}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn a_cancelled_push_shows_no_more_progress_while_it_cleans_up() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok("*\" push \"*", "").then("sleep 5"),
+        // Removing the partial file takes a while.
+        AdbRule::ok("*\"'rm' '-f'\"*", "").then("sleep 2"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let local = h.tmp.path().join("big.bin");
+    std::fs::write(&local, "data").unwrap();
+    tool(
+        &h,
+        &id,
+        ToolCommand::Push {
+            local: vec![local],
+            remote_dir: "/sdcard/".into(),
+        },
+    );
+    // It ticks while it runs.
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::Progress { .. }));
+    tool(&h, &id, ToolCommand::CancelTransfer);
+    let note = h.wait_tool(&id, |u| matches!(u, ToolUpdate::Done(_)));
+    assert!(
+        matches!(&note, ToolUpdate::Done(m) if m == "Cancelled"),
+        "{note:?}"
+    );
+    let next = h.wait_tool(&id, |u| {
+        matches!(u, ToolUpdate::Progress { .. } | ToolUpdate::Done(_))
+    });
+    assert!(
+        matches!(&next, ToolUpdate::Done(m) if m.starts_with("Cancelled. ")),
+        "{next:?}"
+    );
+    h.quit(true);
+}
+
 #[test]
 fn push_copies_files_into_the_folder_and_relists() {
     let mut h = Harness::new();
@@ -1273,6 +1331,23 @@ fn failed_text(u: &ToolUpdate) -> String {
 fn pid_alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn wait_for_file_within(path: &Path, limit: std::time::Duration) -> String {
+    let end = std::time::Instant::now() + limit;
+    loop {
+        if let Ok(t) = std::fs::read_to_string(path)
+            && t.ends_with('\n')
+        {
+            return t;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "{} never came",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
 
 fn wait_for_file(path: &Path) -> String {
@@ -1614,7 +1689,7 @@ fn read_until(h: &mut Harness, id: &str, text: &str) -> String {
     let mut got = Vec::new();
     while !String::from_utf8_lossy(&got).contains(text) {
         match h.wait_tool(id, |u| matches!(u, ToolUpdate::ShellData { .. })) {
-            ToolUpdate::ShellData { bytes, .. } => got.extend(bytes),
+            ToolUpdate::ShellData { bytes, .. } => got.extend(bytes.into_inner()),
             _ => unreachable!(),
         }
     }
@@ -1643,7 +1718,7 @@ fn shell_session_takes_bytes_and_streams_output() {
         &id,
         ToolCommand::ShellInput {
             session: S0,
-            bytes: b"id\n".to_vec(),
+            bytes: b"id\n".to_vec().into(),
         },
     );
     read_until(&mut h, &id, "out:id");
@@ -1703,7 +1778,7 @@ fn too_much_input_at_once_is_refused() {
         &id,
         ToolCommand::ShellInput {
             session: S0,
-            bytes: vec![b'x'; 64 * 1024 + 1],
+            bytes: vec![b'x'; 64 * 1024 + 1].into(),
         },
     );
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::Failed(_)));
@@ -1723,7 +1798,7 @@ fn drain_shell(h: &Harness, id: &str) -> Vec<u8> {
         } = e
             && i == id
         {
-            got.extend(b);
+            got.extend(b.into_inner());
         }
     }
     got
@@ -1733,8 +1808,11 @@ fn drain_shell(h: &Harness, id: &str) -> Vec<u8> {
 fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
     const TOTAL: usize = 24_000_000;
     let mut h = Harness::new();
+    // The fake notes when the whole flood has been written.
+    let flooded = h.tmp.path().join("flooded");
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then(&format!(
-        r#"stty raw -echo; head -c {TOTAL} /dev/zero | tr '\0' q; read -r l; echo "got:$l""#
+        r#"stty raw -echo; head -c {TOTAL} /dev/zero | tr '\0' q; echo done > '{}'; read -r l; echo "got:$l""#,
+        flooded.display()
     ))]);
     let id = h.running(DeviceKind::Research);
     tool(
@@ -1747,8 +1825,10 @@ fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
             request: 1,
         },
     );
-    // Nobody reads the events while the flood goes by.
-    std::thread::sleep(std::time::Duration::from_secs(4));
+    // Nobody reads the events while the flood goes by (however long that
+    // takes on a busy machine); then the core gets a moment for the tail.
+    wait_for_file_within(&flooded, std::time::Duration::from_secs(60));
+    std::thread::sleep(std::time::Duration::from_millis(300));
     let first = drain_shell(&h, &id);
     assert!(!first.is_empty());
     assert!(first.len() < TOTAL, "{} bytes were queued", first.len());
@@ -1764,7 +1844,7 @@ fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
         &id,
         ToolCommand::ShellInput {
             session: S0,
-            bytes: b"x\n".to_vec(),
+            bytes: b"x\n".to_vec().into(),
         },
     );
     let mut rest = String::new();
@@ -1854,7 +1934,7 @@ fn a_play_store_device_gets_a_shell_without_root() {
         &id,
         ToolCommand::ShellInput {
             session: S0,
-            bytes: b"id\n".to_vec(),
+            bytes: b"id\n".to_vec().into(),
         },
     );
     assert!(!shell_opened_as(&mut h, &id), "the shell user is not root");
@@ -1929,7 +2009,7 @@ fn shell_input_is_capped_per_write_and_needs_an_open_shell() {
         &id,
         ToolCommand::ShellInput {
             session: S0,
-            bytes: b"id".to_vec(),
+            bytes: b"id".to_vec().into(),
         },
     );
     let u = h.wait_tool(&id, any_update);
@@ -1949,7 +2029,7 @@ fn shell_input_is_capped_per_write_and_needs_an_open_shell() {
         &id,
         ToolCommand::ShellInput {
             session: S0,
-            bytes: vec![b'a'; 64 * 1024 + 1],
+            bytes: vec![b'a'; 64 * 1024 + 1].into(),
         },
     );
     let u = h.wait_tool(&id, |u| matches!(u, ToolUpdate::Failed(_)));
@@ -1961,7 +2041,7 @@ fn shell_input_is_capped_per_write_and_needs_an_open_shell() {
         &id,
         ToolCommand::ShellInput {
             session: S0,
-            bytes: vec![b'a'; 64 * 1024],
+            bytes: vec![b'a'; 64 * 1024].into(),
         },
     );
     read_until(&mut h, &id, "out:65536");
@@ -2054,7 +2134,7 @@ fn a_close_right_after_open_shell_leaves_no_process() {
             &id,
             ToolCommand::ShellInput {
                 session: S0,
-                bytes: b"id\n".to_vec(),
+                bytes: b"id\n".to_vec().into(),
             },
         );
         let u = h.wait_tool(&id, any_update);
@@ -2116,7 +2196,7 @@ fn shell_input_typed_right_after_open_arrives_in_order() {
             &id,
             ToolCommand::ShellInput {
                 session: S0,
-                bytes: l.as_bytes().to_vec(),
+                bytes: l.as_bytes().to_vec().into(),
             },
         );
     }
@@ -2160,7 +2240,7 @@ fn shell_output_names_the_session_it_came_from() {
             &id,
             ToolCommand::ShellInput {
                 session: S0,
-                bytes: b"x\n".to_vec(),
+                bytes: b"x\n".to_vec().into(),
             },
         );
         match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellData { .. })) {
@@ -2202,7 +2282,7 @@ fn a_shell_that_stops_reading_input_is_reported_and_the_session_stays() {
             &id,
             ToolCommand::ShellInput {
                 session: S0,
-                bytes: vec![b'x'; 64 * 1024],
+                bytes: vec![b'x'; 64 * 1024].into(),
             },
         );
     }
@@ -2246,6 +2326,48 @@ fn quitting_ends_a_shell_client_that_ignores_the_hangup_before_it_returns() {
     assert!(!pid_alive(pid), "the adb client outlived the quit");
 }
 
+/// Whether `pid` runs (a zombie waiting to be reaped doesn't count).
+fn pid_running(pid: i32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| {
+            let stat = String::from_utf8_lossy(&o.stdout);
+            !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+        })
+}
+
+#[test]
+fn quitting_stops_a_running_transfer_before_it_returns() {
+    let mut h = Harness::new();
+    let pid_file = h.tmp.path().join("pull.pid");
+    let seen = h.tmp.path().join("at-kill-server");
+    // `kill-server` comes late in the quit: it notes whether the transfer's
+    // adb client still runs then.
+    h.with_adb(&[
+        AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "").then(&format!(
+            "echo $$ > '{}'; sleep 30",
+            pid_file.display()
+        )),
+        AdbRule::ok("*kill-server*", "").then(&format!(
+            "s=$(ps -o stat= -p \"$(cat '{}')\"); case \"$s\" in ''|Z*) echo gone;; *) echo running;; esac > '{}'",
+            pid_file.display(),
+            seen.display()
+        )),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::Pull("/sdcard/a.bin".into()));
+    let pid: i32 = wait_for_file(&pid_file).trim().parse().unwrap();
+    assert!(pid_running(pid));
+    // The device is left running, so nothing stops the transfer but the quit.
+    h.quit(false);
+    assert_eq!(
+        wait_for_file(&seen),
+        "gone\n",
+        "the transfer outlived the quit"
+    );
+}
+
 #[test]
 fn shell_end_is_reported_when_adb_exits() {
     let mut h = Harness::new();
@@ -2276,7 +2398,7 @@ fn shell_end_is_reported_when_adb_exits() {
         &id,
         ToolCommand::ShellInput {
             session: S0,
-            bytes: b"id\n".to_vec(),
+            bytes: b"id\n".to_vec().into(),
         },
     );
     let u = h.wait_tool(&id, any_update);
@@ -2391,7 +2513,7 @@ fn sessions_are_independent() {
         &id,
         ToolCommand::ShellInput {
             session: S1,
-            bytes: b"one\n".to_vec(),
+            bytes: b"one\n".to_vec().into(),
         },
     );
     tool(
@@ -2399,7 +2521,7 @@ fn sessions_are_independent() {
         &id,
         ToolCommand::ShellInput {
             session: S0,
-            bytes: b"zero\n".to_vec(),
+            bytes: b"zero\n".to_vec().into(),
         },
     );
     let mut got: std::collections::HashMap<ShellId, String> = Default::default();
@@ -2455,7 +2577,7 @@ fn closing_a_session_stops_only_its_adb_child() {
         &id,
         ToolCommand::ShellInput {
             session: S1,
-            bytes: b"x\n".to_vec(),
+            bytes: b"x\n".to_vec().into(),
         },
     );
     let u = h.wait_tool(&id, |u| matches!(u, ToolUpdate::Failed(_)));
@@ -2506,7 +2628,7 @@ fn adb_answer(h: &mut Harness, id: &str) -> (Vec<String>, ToolUpdate) {
             )
         });
         match u {
-            ToolUpdate::AdbOutput(l) => out.extend(l),
+            ToolUpdate::AdbOutput(l) => out.extend(l.into_inner()),
             end => return (out, end),
         }
     }
@@ -2779,11 +2901,16 @@ fn resolves(path: &str) -> AdbRule {
 }
 
 /// The four arguments of the last device-side change script (parent, name,
-/// operation, new name), as the fake adb logged them.
+/// operation, new name), as the fake adb logged them. They end where the
+/// next adb call starts (`-P <port>`): the screen poll may run meanwhile.
 fn script_args(h: &Harness) -> Vec<String> {
     let a = argv(&h.adb_log);
     let at = a.iter().rposition(|x| x == "'sh'").expect("a script ran");
-    a[at + 1..].to_vec()
+    a[at + 1..]
+        .iter()
+        .take_while(|x| *x != "-P")
+        .cloned()
+        .collect()
 }
 
 fn file_op_failure(u: ToolUpdate) -> UserError {
@@ -3093,7 +3220,7 @@ fn read_file_of_a_small_file_is_whole_and_uses_run_as_on_play_store() {
         ToolUpdate::FileContent {
             bytes, truncated, ..
         } => {
-            assert_eq!(bytes, b"hello");
+            assert_eq!(bytes.as_slice(), b"hello");
             assert!(!truncated);
         }
         other => panic!("expected FileContent, got {other:?}"),
@@ -3510,6 +3637,25 @@ fn cancel_action_stops_only_the_search() {
     h.quit(true);
 }
 
+/// Closing the window's tools (`CloseAll`) stops a running search too: it
+/// never answers afterwards.
+#[test]
+fn close_all_stops_a_running_search() {
+    let mut h = Harness::new();
+    let id = slow_search(&mut h);
+    search(&h, &id, "/sdcard");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    tool(&h, &id, ToolCommand::CloseAll);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    tool(&h, &id, ToolCommand::ReadFile { path: "-x".into() });
+    let next = h.wait_tool(&id, |u| !matches!(u, ToolUpdate::Progress { .. }));
+    assert!(
+        matches!(next, ToolUpdate::FileReadFailed { .. }),
+        "{next:?}"
+    );
+    h.quit(true);
+}
+
 #[test]
 fn the_transfer_cancel_does_not_stop_a_search() {
     let mut h = Harness::new();
@@ -3870,7 +4016,7 @@ fn closing_the_window_cancels_a_database_copy_in_progress() {
 fn history_lines(h: &mut Harness, id: &str) -> Vec<String> {
     tool(h, id, ToolCommand::AdbHistory(HistoryOp::Load));
     match h.wait_tool(id, |u| matches!(u, ToolUpdate::AdbHistory(_))) {
-        ToolUpdate::AdbHistory(lines) => lines,
+        ToolUpdate::AdbHistory(lines) => lines.into_inner(),
         _ => unreachable!(),
     }
 }
@@ -3982,7 +4128,7 @@ fn a_line_queued_before_opting_out_never_comes_back_as_a_file() {
         tool(
             &h,
             &id,
-            ToolCommand::AdbHistory(HistoryOp::Add(format!("shell id {i}"))),
+            ToolCommand::AdbHistory(HistoryOp::Add(format!("shell id {i}").into())),
         );
     }
     h.send(Command::UpdateSettings(Settings {
@@ -4026,7 +4172,7 @@ fn remembered_shell_history_has_its_own_file_and_opting_out_deletes_it() {
     }
     tool(&h, &id, ToolCommand::ShellHistory(HistoryOp::Load));
     match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellHistory(_))) {
-        ToolUpdate::ShellHistory(lines) => assert_eq!(lines, ["ls /sdcard", "id"]),
+        ToolUpdate::ShellHistory(lines) => assert_eq!(*lines, ["ls /sdcard", "id"]),
         _ => unreachable!(),
     }
     let file = h.paths.root.join("history").join("shell.txt");

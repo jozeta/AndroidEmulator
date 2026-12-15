@@ -699,7 +699,7 @@ pub(crate) async fn read_file(
     Ok(vec![ToolUpdate::FileContent {
         path: path.to_owned(),
         truncated,
-        bytes,
+        bytes: bytes.into(),
     }])
 }
 
