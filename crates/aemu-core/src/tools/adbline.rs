@@ -245,8 +245,7 @@ pub(crate) fn plan(args: &[String], exports: &Path) -> Result<Plan, String> {
         "bugreport" => {
             if rest.iter().any(|a| a.starts_with('-')) || rest.len() > 1 {
                 return Err(
-                    "Use: bugreport (the report is saved as a zip in the exports folder)"
-                        .into(),
+                    "Use: bugreport (the report is saved as a zip in the exports folder)".into(),
                 );
             }
             // A typed destination is still checked, but the report always
