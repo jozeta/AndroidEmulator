@@ -1449,6 +1449,58 @@ mod unix {
     }
 
     #[test]
+    fn queued_wheel_events_are_merged_and_stay_before_a_later_touch() {
+        let (mut h, id, fake) = slow_touch_device();
+        fake.wheel_delay_ms
+            .store(20, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..50 {
+            h.send(Command::Scroll {
+                id: id.clone(),
+                dx: 0,
+                dy: 10,
+            });
+        }
+        h.send(Command::Touch {
+            id: id.clone(),
+            x: 9,
+            y: 9,
+            pressed: true,
+        });
+        let deadline = Instant::now() + WAIT;
+        while !fake.calls().iter().any(|c| c.starts_with("send_touch 9")) {
+            assert!(Instant::now() < deadline, "no touch: {:?}", fake.calls());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let calls = fake.calls();
+        let wheels: Vec<i32> = calls
+            .iter()
+            .filter_map(|c| {
+                c.strip_prefix("inject_wheel dx=0 dy=")?
+                    .split(' ')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        assert!(
+            wheels.len() < 10,
+            "not merged: {} wheel calls",
+            wheels.len()
+        );
+        assert_eq!(wheels.iter().sum::<i32>(), 500, "{wheels:?}");
+        let touch = calls
+            .iter()
+            .position(|c| c.starts_with("send_touch 9"))
+            .unwrap();
+        let last_wheel = calls
+            .iter()
+            .rposition(|c| c.starts_with("inject_wheel"))
+            .unwrap();
+        assert!(last_wheel < touch, "{calls:?}");
+        h.quit(true);
+    }
+
+    #[test]
     fn a_tap_is_never_coalesced() {
         let (mut h, id, fake) = slow_touch_device();
         for pressed in [true, false] {

@@ -59,6 +59,9 @@ pub(crate) enum Ctl {
     Detach(oneshot::Sender<()>),
 }
 
+/// Largest wheel value per axis in one merged wheel event.
+const MAX_WHEEL: i32 = 1200;
+
 /// Input for a device, sent in order by its input task.
 pub(crate) enum Input {
     Key(KeyPress),
@@ -700,6 +703,25 @@ async fn input_task(
                 } else {
                     held = Some(next);
                     break;
+                }
+            }
+        }
+        if let Input::Wheel { dx, dy } = &mut input {
+            // Merge queued wheel events into one while the sum stays within the
+            // cap; the next one (kept in order) starts another event.
+            while let Ok(next) = rx.try_recv() {
+                match next {
+                    Input::Wheel { dx: ndx, dy: ndy }
+                        if dx.saturating_add(ndx).abs() <= MAX_WHEEL
+                            && dy.saturating_add(ndy).abs() <= MAX_WHEEL =>
+                    {
+                        *dx += ndx;
+                        *dy += ndy;
+                    }
+                    other => {
+                        held = Some(other);
+                        break;
+                    }
                 }
             }
         }

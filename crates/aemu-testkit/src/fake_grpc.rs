@@ -26,6 +26,8 @@ pub struct Fake {
     pub hold_streams: Arc<std::sync::atomic::AtomicBool>,
     /// Milliseconds each touch reply is held back (a busy emulator).
     pub touch_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Milliseconds each wheel reply is held back.
+    pub wheel_delay_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Fake {
@@ -314,6 +316,12 @@ impl EmulatorController for Fake {
                 "inject_wheel dx={} dy={} display={}",
                 w.dx, w.dy, w.display
             ));
+            let delay = self
+                .wheel_delay_ms
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
         }
         Ok(Response::new(()))
     }

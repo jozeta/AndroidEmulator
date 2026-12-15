@@ -175,6 +175,8 @@ pub fn wheel_units(points: Vec2) -> (i32, i32) {
 }
 
 /// Collects scroll deltas and releases them as one wheel event per window.
+/// What a window leaves unsent (a fraction of a unit, or the part above the
+/// cap) stays collected, so slow scrolling and bursts lose nothing.
 #[derive(Default)]
 pub struct WheelAccumulator {
     sum: Vec2,
@@ -193,7 +195,13 @@ impl WheelAccumulator {
             return None;
         }
         let units = wheel_units(self.sum);
-        self.clear();
+        // Keep what was not sent (the fraction of a unit and anything above
+        // the cap) for the next window.
+        self.sum -= vec2(
+            units.0 as f32 / WHEEL_PER_POINT,
+            units.1 as f32 / WHEEL_PER_POINT,
+        );
+        self.since = (wheel_units(self.sum) != (0, 0)).then_some(now);
         (units != (0, 0)).then_some(units)
     }
 
@@ -1198,8 +1206,8 @@ mod tests {
         };
         let mut sent = vec![];
         sent.extend(run(vec![wheel], 1.0));
-        for step in 1..=10 {
-            sent.extend(run(vec![], 1.0 + f64::from(step) * 0.02));
+        for step in 1..=20 {
+            sent.extend(run(vec![], 1.0 + f64::from(step) * 0.05));
         }
         let total: i32 = sent
             .iter()
@@ -1208,7 +1216,44 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             })
             .sum();
-        assert!(total > 0, "{sent:?}");
+        // 40 points up the screen = 160 units, positive (content moves down).
+        assert!((total - 160).abs() <= 1, "{total} {sent:?}");
+    }
+
+    /// Runs the accumulator over `steps` passes of 8 ms; returns the sent units.
+    fn drain(w: &mut WheelAccumulator, mut ms: u32, steps: u32) -> Vec<(i32, i32)> {
+        let mut sent = vec![];
+        for _ in 0..steps {
+            ms += 8;
+            sent.extend(w.add(Vec2::ZERO, f64::from(ms) / 1000.0));
+        }
+        sent
+    }
+
+    #[test]
+    fn gentle_scrolling_is_not_lost() {
+        let mut w = WheelAccumulator::default();
+        let mut sent = vec![];
+        // 200 passes of 0.1 pt, 8 ms apart: 20 points, i.e. 80 units.
+        for i in 0..200u32 {
+            sent.extend(w.add(vec2(0.0, 0.1), f64::from(1000 + i * 8) / 1000.0));
+        }
+        sent.extend(drain(&mut w, 1000 + 200 * 8, 10));
+        let total: i32 = sent.iter().map(|u| u.1).sum();
+        assert!((total - 80).abs() <= 1, "{total} {sent:?}");
+    }
+
+    #[test]
+    fn a_burst_above_the_cap_is_sent_in_several_events() {
+        let mut w = WheelAccumulator::default();
+        let mut sent = vec![];
+        sent.extend(w.add(vec2(0.0, 400.0), 1.0));
+        sent.extend(drain(&mut w, 1000, 20));
+        assert!(sent.iter().all(|u| u.1 <= 1200), "{sent:?}");
+        assert!(sent.len() >= 2, "{sent:?}");
+        let total: i32 = sent.iter().map(|u| u.1).sum();
+        assert!((total - 1600).abs() <= 1, "{total}");
+        assert!(!w.is_pending());
     }
 
     #[test]
