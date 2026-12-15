@@ -150,7 +150,7 @@ pub(crate) async fn update_settings(
         .set_channel_max(settings.channel);
     emit_view(&core).await;
     core.emit(Event::Settings {
-        restart_required: settings.adb_port != core.adb_port,
+        restart_required: settings.adb_port != core.adb_port_setting,
         settings,
     });
     Ok(())
@@ -276,7 +276,7 @@ pub(crate) async fn check_accel(core: SharedCore, explicit: bool) {
     }
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("-accel-check")
-        .envs(emulator_env(&core.paths, core.adb_port))
+        .envs(emulator_env(&core.paths, core.adb_port()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

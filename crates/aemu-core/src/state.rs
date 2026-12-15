@@ -10,7 +10,7 @@ use aemu_platform::{AppPaths, Host};
 use aemu_sdk::{ComponentManager, UserError};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
@@ -259,16 +259,19 @@ pub(crate) struct Core {
     /// Current settings; the adb port in them only counts after a restart
     /// (see `adb_port`).
     pub settings: Mutex<Settings>,
-    /// The adb port this run uses (fixed at startup).
-    pub adb_port: u16,
+    /// The adb port setting this run started with (0: automatic), to tell
+    /// whether a changed setting needs a restart.
+    pub adb_port_setting: u16,
+    /// The port of the private adb server: a free one picked when the server
+    /// starts (the setting's own if it is free), never one that answers.
+    pub adb_port: AtomicU16,
     pub emitter: Emitter,
     pub frames: FrameStore,
     pub live: Mutex<HashMap<String, Live>>,
     pub components: tokio::sync::RwLock<ComponentManager>,
     pub installs: Mutex<HashMap<String, CancellationToken>>,
-    /// The private adb server once in use, and whether this app started it
-    /// (only then is it stopped at quit).
-    pub adb: tokio::sync::Mutex<Option<(Adb, bool)>>,
+    /// The private adb server once in use (started by this app, stopped at quit).
+    pub adb: tokio::sync::Mutex<Option<Adb>>,
     /// Requests for the device-list worker (see [`devices_worker`]).
     pub devices_tx: UnboundedSender<DevMsg>,
     /// Devices whose files are being copied or deleted.
@@ -436,35 +439,65 @@ impl Core {
         self.start_adb(true).await
     }
 
+    /// The port the private adb server uses (see `Core::adb_port`).
+    pub(crate) fn adb_port(&self) -> u16 {
+        self.adb_port.load(Ordering::Relaxed)
+    }
+
     async fn start_adb(&self, quiet: bool) -> Option<Adb> {
         let mut guard = self.adb.lock().await;
-        if let Some((adb, _)) = guard.as_ref() {
+        if let Some(adb) = guard.as_ref() {
             return Some(adb.clone());
         }
-        let port = self.adb_port;
-        // Something already listens on the port: an adb server we didn't start.
-        let ours = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok();
-        let adb = Adb::new(self.adb_bin(), port, emulator_env(&self.paths, port));
-        match adb.start_server().await {
-            Ok(()) => {
-                *guard = Some((adb.clone(), ours));
-                Some(adb)
+        let mut last = None;
+        for _ in 0..ADB_START_TRIES {
+            // A port that already answers belongs to someone else: their
+            // server is never used, so pick another.
+            let Some(port) = free_port(self.adb_port()) else {
+                break;
+            };
+            self.adb_port.store(port, Ordering::Relaxed);
+            let adb = Adb::new(self.adb_bin(), port, emulator_env(&self.paths, port));
+            match adb.start_server().await {
+                Ok(()) => {
+                    *guard = Some(adb.clone());
+                    return Some(adb);
+                }
+                Err(e) => last = Some(e.to_string()),
             }
-            Err(e) if quiet => {
-                tracing::debug!("could not start the adb server: {e}");
-                None
+            // Only a port someone took in between is worth another try.
+            if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+                break;
             }
-            Err(e) => {
-                self.error(uerr(
-                    "Couldn't start the adb server",
-                    "Install Android SDK Platform-Tools from Components. Devices still run, \
-                     but developer tools are unavailable.",
-                    e.to_string(),
-                ));
-                None
-            }
+            self.adb_port.store(0, Ordering::Relaxed);
         }
+        let details = last.unwrap_or_else(|| "no free port on this computer".into());
+        if quiet {
+            tracing::debug!("could not start the adb server: {details}");
+        } else {
+            self.error(uerr(
+                "Couldn't start the adb server",
+                "Install Android SDK Platform-Tools from Components. Devices still run, \
+                 but developer tools are unavailable.",
+                details,
+            ));
+        }
+        None
     }
+}
+
+/// How often the adb server is started on a new port before giving up.
+const ADB_START_TRIES: usize = 3;
+
+/// `preferred` if nothing listens on it (0 asks for none in particular), else
+/// a free loopback port the system hands out.
+fn free_port(preferred: u16) -> Option<u16> {
+    let lo = std::net::Ipv4Addr::LOCALHOST;
+    if preferred != 0 && std::net::TcpListener::bind((lo, preferred)).is_ok() {
+        return Some(preferred);
+    }
+    let l = std::net::TcpListener::bind((lo, 0)).ok()?;
+    l.local_addr().ok().map(|a| a.port())
 }
 
 /// Clears a device's busy mark when dropped.

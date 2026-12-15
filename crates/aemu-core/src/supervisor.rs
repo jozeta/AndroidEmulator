@@ -205,7 +205,7 @@ async fn run_spawned(
     if let Err(e) = touch_last_used(&mut avd) {
         tracing::warn!("could not record the last launch of {id}: {e}");
     }
-    let env = emulator_env(&core.paths, core.adb_port);
+    let env = emulator_env(&core.paths, core.adb_port());
     let dirs = core.discovery_dirs();
     let mut excluded: Vec<u16> = vec![];
     let mut attempt = 1;
@@ -741,9 +741,8 @@ pub(crate) async fn quit(core: &SharedCore, stop_devices: bool) {
     for token in core.installs().values() {
         token.cancel();
     }
-    // Only a server this app started is stopped; another program's server on
-    // the same port is left alone.
-    if let Some((adb, true)) = core.adb.lock().await.take()
+    // The server is always one this app started.
+    if let Some(adb) = core.adb.lock().await.take()
         && let Err(e) = adb.kill_server().await
     {
         tracing::warn!("could not stop the adb server: {e}");

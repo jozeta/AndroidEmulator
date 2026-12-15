@@ -105,7 +105,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Setting (key) | Default | What it does |
 |---|---|---|
 | Component channel (`channel`) | `stable` | Newest release channel offered for components: `stable`, `beta`, `dev`, `canary`. Applies at once. |
-| adb port (`adb_port`) | `5137` | Port of the app's private adb server. 5037 (your normal adb) and ports below 1024 are rejected. Applies the next time the app starts. |
+| adb port (`adb_port`) | `0` (automatic) | Port of the app's private adb server. Automatic picks a free loopback port every time the app starts it; "Use with my tools" shows the one in use. A port you set is only a preference: if something already answers on it, another free port is used, since the app never uses a server it didn't start. 5037 (your normal adb) and ports below 1024 are rejected. Applies the next time the app starts. |
 | Stop devices when the app quits (`stop_devices_on_quit`) | `true` | Stops all of this app's running devices when you quit, also those still running from an earlier session. Off: they keep running and the app finds them again at its next start. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),

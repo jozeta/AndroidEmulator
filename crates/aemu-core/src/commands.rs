@@ -248,7 +248,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             let c = core.clone();
             tokio::spawn(async move {
                 if c.ensure_adb().await.is_some() {
-                    c.emit(Event::Clipboard(aemu_adb::tools_env_line(c.adb_port)));
+                    c.emit(Event::Clipboard(aemu_adb::tools_env_line(c.adb_port())));
                 }
             });
         }

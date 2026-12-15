@@ -98,7 +98,25 @@ fn settings(
                 });
             ui.end_row();
             ui.label("adb port");
-            ui.add(DragValue::new(&mut draft.adb_port).range(1..=65535));
+            ui.add(
+                DragValue::new(&mut draft.adb_port)
+                    .range(0..=65535)
+                    .custom_formatter(|n, _| {
+                        if n == 0.0 {
+                            "automatic".to_owned()
+                        } else {
+                            format!("{n}")
+                        }
+                    })
+                    .custom_parser(|t| {
+                        let t = t.trim();
+                        if t.eq_ignore_ascii_case("automatic") {
+                            Some(0.0)
+                        } else {
+                            t.parse().ok()
+                        }
+                    }),
+            );
             ui.end_row();
         });
     let check = draft.to_settings().validate();

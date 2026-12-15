@@ -24,7 +24,7 @@ fn settings_defaults_and_roundtrip() {
 
     // Missing file: defaults, no warning.
     let (s, warning) = Settings::load(&file);
-    assert_eq!(s.adb_port, 5137);
+    assert_eq!(s.adb_port, 0, "automatic");
     assert_eq!(s.channel, Channel::Stable);
     assert!(s.stop_devices_on_quit);
     assert_eq!(s, Settings::default());
@@ -63,7 +63,7 @@ fn settings_defaults_and_roundtrip() {
     for bad in [5037, 80, 1023] {
         std::fs::write(&file, format!("adb_port = {bad}\n")).unwrap();
         let (s, warning) = Settings::load(&file);
-        assert_eq!(s.adb_port, 5137, "{bad}");
+        assert_eq!(s.adb_port, 0, "{bad}");
         assert!(warning.unwrap().contains(&bad.to_string()));
     }
     std::fs::write(&file, "adb_port = 5037\nchannel = \"nightly\"\n").unwrap();
@@ -701,8 +701,17 @@ mod unix {
         h.quit(true);
     }
 
+    /// The ports the fake adb was told to use (`-P <port>`).
+    fn adb_ports(h: &Harness) -> Vec<u16> {
+        let a = argv(&h.adb_log);
+        a.windows(2)
+            .filter(|w| w[0] == "-P")
+            .filter_map(|w| w[1].parse().ok())
+            .collect()
+    }
+
     #[test]
-    fn adb_server_we_did_not_start_is_left_running() {
+    fn a_port_that_already_answers_is_never_used() {
         let mut h = Harness::new();
         // Someone else's adb server already listens on the configured port.
         let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -717,9 +726,28 @@ mod unix {
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         h.quit(true);
-        let adb = argv(&h.adb_log);
-        assert!(adb.contains(&"start-server".to_string()), "{adb:?}");
-        assert!(!adb.contains(&"kill-server".to_string()), "{adb:?}");
+        let ports = adb_ports(&h);
+        assert!(!ports.is_empty(), "{:?}", argv(&h.adb_log));
+        assert!(ports.iter().all(|p| *p != port), "{ports:?} vs {port}");
+        assert!(argv(&h.adb_log).contains(&"start-server".to_string()));
+    }
+
+    #[test]
+    fn by_default_a_free_port_is_picked_and_shown_to_the_tools() {
+        let mut h = Harness::new();
+        std::fs::write(&h.paths.settings_file, "adb_port = 0\n").unwrap();
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::CopyToolsEnv);
+        let e = h.wait_for("clipboard", |e| matches!(e, Event::Clipboard(_)));
+        let Event::Clipboard(line) = e else {
+            unreachable!()
+        };
+        let ports = adb_ports(&h);
+        let port = *ports.first().expect("adb was started");
+        assert!(port >= 1024 && port != 5037 && port != 5137, "{port}");
+        assert!(ports.iter().all(|p| *p == port), "{ports:?}");
+        assert_eq!(line, format!("ADB_SERVER_SOCKET=tcp:127.0.0.1:{port}"));
+        h.quit(true);
     }
 
     #[test]

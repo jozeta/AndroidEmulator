@@ -5,14 +5,17 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
 
-/// Default port of the private adb server.
-pub const DEFAULT_ADB_PORT: u16 = 5137;
+/// Default port setting of the private adb server: 0, a free port picked
+/// whenever the app starts it.
+pub const DEFAULT_ADB_PORT: u16 = 0;
 /// The user's normal adb server (Android Studio's); never ours.
 const USER_ADB_PORT: u16 = 5037;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Port of the private adb server (default 5137; never 5037 or below 1024).
+    /// Preferred port of the private adb server (default 0: a free port is
+    /// picked at every start; otherwise 1024 or higher, never 5037). A port
+    /// that already answers is never used; another is picked.
     pub adb_port: u16,
     /// Newest release channel offered for components (default stable).
     pub channel: Channel,
@@ -61,7 +64,9 @@ fn channel_from(name: &str) -> Option<Channel> {
 
 /// Why `port` can't be the private adb server's port, if it can't.
 pub fn adb_port_problem(port: u16) -> Option<String> {
-    if port == USER_ADB_PORT {
+    if port == 0 {
+        None
+    } else if port == USER_ADB_PORT {
         Some(format!(
             "adb_port {port} is the normal adb server's port; use another"
         ))
@@ -114,7 +119,7 @@ impl Settings {
         let adb_port = match file.adb_port {
             Some(p) => match adb_port_problem(p) {
                 Some(problem) => {
-                    warnings.push(format!("{problem}; using {DEFAULT_ADB_PORT}"));
+                    warnings.push(format!("{problem}; using a free port"));
                     defaults.adb_port
                 }
                 None => p,

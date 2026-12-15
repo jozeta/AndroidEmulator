@@ -46,7 +46,7 @@ still use `adb pull` (the top name is made safe first).
   never trusts it.
 - Google's host and app: only Google's SDK host is contacted; its files are verified before use.
 
-The private adb server listens on 127.0.0.1 only, but on a shared computer other local users can connect to it, the same as with the standard adb server on port 5037.
+The private adb server listens on 127.0.0.1 only, on a free port picked at every start (a port that already answers is never used, so another local user can't pass off a server of their own as ours, apart from a race between checking the port and adb binding it), but on a shared computer other local users can connect to it, the same as with the standard adb server on port 5037.
 
 ### Top risks
 
