@@ -5,7 +5,7 @@
 use super::{Target, ToolUpdate, target};
 use crate::media::{exports_dir, safe_file_name};
 use crate::state::{SharedCore, uerr};
-use aemu_adb::{AdbError, validate_remote_path};
+use aemu_adb::{AdbError, TransferLimits, validate_remote_path};
 use aemu_avd::DeviceKind;
 use aemu_sdk::UserError;
 use std::path::{Path, PathBuf};
@@ -164,11 +164,12 @@ impl Drop for RemoveOnDrop {
 }
 
 pub(super) fn pull_error(what: &str, e: &AdbError) -> UserError {
-    uerr(
-        format!("Couldn't save {what}"),
-        "Check that the file still exists on the device and try again.",
-        e.to_string(),
-    )
+    let next = match e {
+        AdbError::TooLarge { .. } => "Pulls are limited to 2 GiB. Copy a smaller item.",
+        AdbError::DiskLow { .. } => "Free some disk space and try again.",
+        _ => "Check that the file still exists on the device and try again.",
+    };
+    uerr(format!("Couldn't save {what}"), next, e.to_string())
 }
 
 fn save_error(e: &std::io::Error) -> UserError {
@@ -253,7 +254,7 @@ pub(super) async fn pull_private(
     let _cleanup = RemoveOnDrop::new(&tmp);
     let part = tmp.join("item");
     t.adb
-        .pull(&t.serial, remote, &part)
+        .pull(&t.serial, remote, &part, &tmp, TransferLimits::DEFAULT)
         .await
         .map_err(|e| pull_error("the file", &e))?;
     make_private(&part).map_err(|e| save_error(&e))?;
@@ -371,6 +372,14 @@ pub(crate) async fn push(
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn pull_errors_name_the_limit() {
+        let big = pull_error("the file", &AdbError::TooLarge { limit: 1 });
+        assert!(big.next_step.contains("2 GiB"), "{big:?}");
+        let low = pull_error("the file", &AdbError::DiskLow { min_free: 1 });
+        assert!(low.next_step.contains("disk space"), "{low:?}");
+    }
 
     #[test]
     fn only_old_pull_folders_of_ours_are_swept() {

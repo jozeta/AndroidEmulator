@@ -31,7 +31,7 @@ Only the latest version on the `main` branch receives security fixes.
 
 All of it is shown as plain text, size-limited, never rendered as HTML or run on the computer.
 Downloads are checksum-verified before they are unpacked, and zip paths are checked for traversal.
-Folder pulls from a device land in a private temporary folder first. The app relies on Google's adb
+Folder pulls from a device land in a private temporary folder first. Every pull and export is size-watched while it runs and stopped past 2 GiB or when less than 1 GiB of disk is free. The app relies on Google's adb
 client to reject path traversal in the device-supplied names inside a pulled folder, and does not
 check them itself.
 

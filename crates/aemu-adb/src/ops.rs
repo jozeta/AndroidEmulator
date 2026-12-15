@@ -23,6 +23,70 @@ const MAX_REMOTE_PATH: usize = 4096;
 pub const MAX_ITEMS: usize = 5000;
 const MAX_REASON: usize = 200;
 
+/// How much a transfer from the device may write on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferLimits {
+    /// Most bytes written.
+    pub max_bytes: u64,
+    /// The transfer stops when less than this is free on the volume.
+    pub min_free: u64,
+}
+
+impl TransferLimits {
+    /// 2 GiB at most, and stop when less than 1 GiB is free.
+    pub const DEFAULT: TransferLimits = TransferLimits {
+        max_bytes: 2 * 1024 * 1024 * 1024,
+        min_free: 1024 * 1024 * 1024,
+    };
+}
+
+/// Bytes in the regular files at or under `path`; links are not followed.
+pub fn tree_size(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    std::fs::read_dir(path).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|e| tree_size(&e.path()))
+            .fold(0, u64::saturating_add)
+    })
+}
+
+/// How often a running transfer's size and the free disk space are checked.
+const WATCH_EVERY: Duration = Duration::from_millis(250);
+
+/// Whether `written` bytes at `path` break `limits` (free space that can't be
+/// read doesn't stop the transfer).
+fn over_limits(path: &Path, written: u64, limits: TransferLimits) -> Result<(), AdbError> {
+    if written > limits.max_bytes {
+        return Err(AdbError::TooLarge {
+            limit: limits.max_bytes,
+        });
+    }
+    if aemu_platform::free_space(path).is_ok_and(|free| free < limits.min_free) {
+        return Err(AdbError::DiskLow {
+            min_free: limits.min_free,
+        });
+    }
+    Ok(())
+}
+
+/// Checks the size of `watch` (everything under it) against `limits`.
+async fn check_tree(watch: &Path, limits: TransferLimits) -> Result<(), AdbError> {
+    let path = watch.to_path_buf();
+    let size = tokio::task::spawn_blocking(move || tree_size(&path))
+        .await
+        .unwrap_or(0);
+    over_limits(watch, size, limits)
+}
+
 /// A directory listing, capped at 5 000 entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirListing {
@@ -185,13 +249,35 @@ impl Adb {
     }
 
     /// `adb pull <remote> <local>`. `remote` is one raw argv entry (adb does
-    /// not run pull through `sh`).
-    pub async fn pull(&self, serial: &str, remote: &str, local: &Path) -> Result<(), AdbError> {
+    /// not run pull through `sh`). While adb runs, everything under `watch`
+    /// (which holds `local`) is measured every 250 ms, and adb is killed when
+    /// it passes `limits.max_bytes` or the volume's free space drops below
+    /// `limits.min_free`. The caller removes what was written.
+    pub async fn pull(
+        &self,
+        serial: &str,
+        remote: &str,
+        local: &Path,
+        watch: &Path,
+        limits: TransferLimits,
+    ) -> Result<(), AdbError> {
         validate_serial(serial)?;
         validate_remote_path(remote)?;
         let mut argv = os(&["-s", serial, "pull", remote]);
         argv.push(local_arg(local));
-        self.exec(&argv, TRANSFER_TIMEOUT).await?.into_stdout()?;
+        // Dropping the adb future kills adb (`kill_on_drop`).
+        let run = self.exec(&argv, TRANSFER_TIMEOUT);
+        tokio::pin!(run);
+        let mut every = tokio::time::interval(WATCH_EVERY);
+        let exec = loop {
+            tokio::select! {
+                exec = &mut run => break exec?,
+                _ = every.tick() => check_tree(watch, limits).await?,
+            }
+        };
+        // It may have finished between two looks.
+        check_tree(watch, limits).await?;
+        exec.into_stdout()?;
         Ok(())
     }
 
@@ -267,7 +353,9 @@ impl Adb {
     }
 
     /// Stream `adb exec-out <args>` into a new file `dest` (which must not
-    /// exist). Stops with `TooLarge` past `limit` bytes. Any error removes
+    /// exist). Stops with `TooLarge` past `limits.max_bytes` bytes, and with
+    /// `DiskLow` when less than `limits.min_free` is free (checked every
+    /// 250 ms). Any error removes
     /// `dest`, and so does dropping the future before it finishes. On unix the
     /// file is created with mode 0600. Returns the bytes written.
     pub async fn exec_out_to_file(
@@ -275,7 +363,7 @@ impl Adb {
         serial: &str,
         args: &[&str],
         dest: &Path,
-        limit: u64,
+        limits: TransferLimits,
     ) -> Result<u64, AdbError> {
         validate_serial(serial)?;
         let mut open = tokio::fs::OpenOptions::new();
@@ -287,7 +375,7 @@ impl Adb {
         let mut guard = RemoveOnDrop::new(dest);
         let mut argv = os(&["-s", serial, "exec-out"]);
         argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
-        let run = self.stream_to(&argv, file, limit);
+        let run = self.stream_to(&argv, file, dest, limits);
         let result = match tokio::time::timeout(TRANSFER_TIMEOUT, run).await {
             Ok(r) => r,
             Err(_) => Err(AdbError::Timeout),
@@ -302,7 +390,8 @@ impl Adb {
         &self,
         argv: &[OsString],
         mut file: tokio::fs::File,
-        limit: u64,
+        dest: &Path,
+        limits: TransferLimits,
     ) -> Result<u64, AdbError> {
         let mut child = self.command(argv).spawn().map_err(AdbError::Spawn)?;
         let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -313,15 +402,27 @@ impl Adb {
             let copy = async {
                 let mut total = 0u64;
                 let mut chunk = vec![0u8; 64 * 1024];
+                let mut every = tokio::time::interval(WATCH_EVERY);
                 loop {
-                    let n = stdout.read(&mut chunk).await?;
+                    let n = tokio::select! {
+                        n = stdout.read(&mut chunk) => n?,
+                        _ = every.tick() => {
+                            if let Err(e) = over_limits(dest, total, limits) {
+                                let _ = child.kill().await;
+                                return Err(e);
+                            }
+                            continue;
+                        }
+                    };
                     if n == 0 {
                         break;
                     }
                     total += n as u64;
-                    if total > limit {
+                    if total > limits.max_bytes {
                         let _ = child.kill().await;
-                        return Err(AdbError::TooLarge { limit });
+                        return Err(AdbError::TooLarge {
+                            limit: limits.max_bytes,
+                        });
                     }
                     file.write_all(&chunk[..n]).await?;
                 }
@@ -390,6 +491,13 @@ mod tests {
     fn adb_with(tmp: &Path, rules: &[AdbRule]) -> (Adb, std::path::PathBuf) {
         let (bin, log) = scripted_adb(tmp, rules);
         (Adb::new(bin, 5137, vec![]), log)
+    }
+
+    fn cap(max_bytes: u64) -> TransferLimits {
+        TransferLimits {
+            max_bytes,
+            min_free: 0,
+        }
     }
 
     fn ends(a: &[String], tail: &[&str]) -> bool {
@@ -506,9 +614,16 @@ mod tests {
     async fn pull_and_push_argv() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (adb, log) = adb_with(tmp.path(), &[]);
-        adb.pull(S, "/sdcard/My Documents/a b.txt", Path::new("/tmp/out"))
-            .await
-            .expect("pull");
+        let watch = tmp.path().join("w");
+        adb.pull(
+            S,
+            "/sdcard/My Documents/a b.txt",
+            Path::new("/tmp/out"),
+            &watch,
+            TransferLimits::DEFAULT,
+        )
+        .await
+        .expect("pull");
         adb.push(S, Path::new("/tmp/in file"), "/sdcard/Download/")
             .await
             .expect("push");
@@ -533,6 +648,100 @@ mod tests {
         );
     }
 
+    const PULL_GROWS: &str =
+        r#"for last; do :; done; head -c 3000000 /dev/zero > "$last"; sleep 30"#;
+
+    fn watched(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = tmp.join("watch");
+        std::fs::create_dir(&dir).expect("dir");
+        let local = dir.join("item");
+        (dir, local)
+    }
+
+    #[tokio::test]
+    async fn pull_is_stopped_past_the_size_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*pull*", "").then(PULL_GROWS)]);
+        let (dir, local) = watched(tmp.path());
+        let limits = TransferLimits {
+            max_bytes: 1_000_000,
+            min_free: 0,
+        };
+        let started = std::time::Instant::now();
+        let err = adb
+            .pull(S, "/sdcard/big", &local, &dir, limits)
+            .await
+            .expect_err("too large");
+        assert!(
+            matches!(err, AdbError::TooLarge { limit: 1_000_000 }),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // A pull that ends before the first look is still checked.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let quick = r#"for last; do :; done; head -c 3000000 /dev/zero > "$last""#;
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*pull*", "").then(quick)]);
+        let (dir, local) = watched(tmp.path());
+        let err = adb.pull(S, "/sdcard/big", &local, &dir, limits).await;
+        assert!(matches!(err, Err(AdbError::TooLarge { .. })), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn pull_is_stopped_when_the_disk_runs_low() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*pull*", "").then("sleep 30")]);
+        let (dir, local) = watched(tmp.path());
+        let limits = TransferLimits {
+            max_bytes: u64::MAX,
+            min_free: u64::MAX,
+        };
+        let started = std::time::Instant::now();
+        let err = adb
+            .pull(S, "/sdcard/x", &local, &dir, limits)
+            .await
+            .expect_err("disk low");
+        assert!(
+            matches!(err, AdbError::DiskLow { min_free: u64::MAX }),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn exec_out_is_stopped_when_the_disk_runs_low() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "").then("head -c 1000 /dev/zero; sleep 30")],
+        );
+        let dest = tmp.path().join("o");
+        let limits = TransferLimits {
+            max_bytes: u64::MAX,
+            min_free: u64::MAX,
+        };
+        let started = std::time::Instant::now();
+        let err = adb.exec_out_to_file(S, &["x"], &dest, limits).await;
+        assert!(matches!(err, Err(AdbError::DiskLow { .. })), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn tree_size_counts_files_and_never_follows_links() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let d = tmp.path();
+        std::fs::create_dir_all(d.join("a/b")).expect("dirs");
+        std::fs::write(d.join("a/one"), [0u8; 10]).expect("write");
+        std::fs::write(d.join("a/b/two"), [0u8; 5]).expect("write");
+        let outside = tempfile::tempdir().expect("tempdir");
+        std::fs::write(outside.path().join("big"), [0u8; 1000]).expect("write");
+        std::os::unix::fs::symlink(outside.path(), d.join("a/link")).expect("link");
+        assert_eq!(tree_size(d), 15);
+        assert_eq!(tree_size(&d.join("a/one")), 10);
+        assert_eq!(tree_size(&d.join("missing")), 0);
+    }
+
     #[tokio::test]
     async fn remote_path_validation() {
         let long = format!("/{}", "a".repeat(4096));
@@ -548,7 +757,7 @@ mod tests {
         let (adb, log) = adb_with(tmp.path(), &[]);
         let p = Path::new("/tmp/x");
         assert!(matches!(
-            adb.pull(S, "sdcard", p).await,
+            adb.pull(S, "sdcard", p, p, TransferLimits::DEFAULT).await,
             Err(AdbError::InvalidPath)
         ));
         assert!(matches!(
@@ -661,7 +870,7 @@ mod tests {
         );
         let dest = tmp.path().join("out.bin");
         let err = adb
-            .exec_out_to_file(S, &["tar", "-c", "/data"], &dest, 1_000_000)
+            .exec_out_to_file(S, &["tar", "-c", "/data"], &dest, cap(1_000_000))
             .await
             .expect_err("too large");
         assert!(
@@ -672,14 +881,14 @@ mod tests {
         assert!(ends(&argv(&log), &["'tar'", "'-c'", "'/data'"]));
 
         let n = adb
-            .exec_out_to_file(S, &["x"], &dest, 4_000_000)
+            .exec_out_to_file(S, &["x"], &dest, cap(4_000_000))
             .await
             .expect("fits");
         assert_eq!(n, 3_000_000);
         assert_eq!(std::fs::metadata(&dest).expect("meta").len(), 3_000_000);
 
         // An existing destination is refused and left alone.
-        let err = adb.exec_out_to_file(S, &["x"], &dest, 4_000_000).await;
+        let err = adb.exec_out_to_file(S, &["x"], &dest, cap(4_000_000)).await;
         assert!(matches!(err, Err(AdbError::Io(_))));
         assert!(dest.exists());
     }
@@ -689,7 +898,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*exec-out*", "partial").exit(1)]);
         let dest = tmp.path().join("o");
-        let err = adb.exec_out_to_file(S, &["x"], &dest, 100).await;
+        let err = adb.exec_out_to_file(S, &["x"], &dest, cap(100)).await;
         assert!(matches!(err, Err(AdbError::Failed { .. })), "{err:?}");
         assert!(!dest.exists());
     }
@@ -704,7 +913,10 @@ mod tests {
         let dest = tmp.path().join("partial.bin");
         let task = {
             let dest = dest.clone();
-            tokio::spawn(async move { adb.exec_out_to_file(S, &["x"], &dest, 100_000_000).await })
+            tokio::spawn(async move {
+                adb.exec_out_to_file(S, &["x"], &dest, cap(100_000_000))
+                    .await
+            })
         };
         // Wait until the copy has started writing, then cancel it.
         for _ in 0..200 {
@@ -728,7 +940,7 @@ mod tests {
             &[AdbRule::ok("*exec-out*", "").then("head -c 1000 /dev/zero")],
         );
         let dest = tmp.path().join("private.bin");
-        adb.exec_out_to_file(S, &["x"], &dest, 1_000_000)
+        adb.exec_out_to_file(S, &["x"], &dest, cap(1_000_000))
             .await
             .expect("fits");
         let mode = std::fs::metadata(&dest).expect("meta").permissions().mode();

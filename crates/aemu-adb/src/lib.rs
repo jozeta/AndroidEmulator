@@ -71,6 +71,12 @@ pub enum AdbError {
         /// The limit in bytes.
         limit: u64,
     },
+    /// The computer's free disk space fell below the minimum during a transfer.
+    #[error("less than {min_free} bytes of disk space are free on this computer")]
+    DiskLow {
+        /// The minimum free space in bytes.
+        min_free: u64,
+    },
     /// A local file operation failed.
     #[error("file error: {0}")]
     Io(#[from] std::io::Error),

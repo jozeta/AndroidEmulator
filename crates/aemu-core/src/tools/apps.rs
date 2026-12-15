@@ -6,7 +6,7 @@ use super::files::{
 use super::{AppAction, ToolUpdate, target};
 use crate::media::{safe_file_name, timestamp};
 use crate::state::{SharedCore, uerr};
-use aemu_adb::{AdbError, first_line, is_tar, valid_package_name};
+use aemu_adb::{AdbError, TransferLimits, first_line, is_tar, valid_package_name};
 use aemu_avd::DeviceKind;
 use aemu_sdk::UserError;
 use std::io::Read;
@@ -153,9 +153,6 @@ fn export_stem(package: &str, ts: &str) -> String {
     format!("{}-{ts}", safe_file_name(package))
 }
 
-/// Largest app data export.
-const DATA_EXPORT_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
-
 /// Pulls an app's APK (or every split of it, into a new folder) to the
 /// exports folder.
 pub(crate) async fn export_apk(
@@ -205,7 +202,7 @@ pub(crate) async fn export_apk(
                     )
                 })?;
                 t.adb
-                    .pull(&t.serial, remote, &dest)
+                    .pull(&t.serial, remote, &dest, &dir, TransferLimits::DEFAULT)
                     .await
                     .map_err(|e| super::files::pull_error("the APK", &e))?;
                 make_private(&dest).map_err(|e| {
@@ -258,7 +255,7 @@ pub(crate) async fn export_app_data(
         let dest = exports.join(candidate(&name, n));
         match t
             .adb
-            .exec_out_to_file(&t.serial, &args, &dest, DATA_EXPORT_LIMIT)
+            .exec_out_to_file(&t.serial, &args, &dest, TransferLimits::DEFAULT)
             .await
         {
             Ok(_) => break dest,
@@ -270,6 +267,9 @@ pub(crate) async fn export_app_data(
                     "The app's data is larger than 2 GiB. Copy its folders with the file browser instead.",
                     String::new(),
                 ));
+            }
+            Err(e @ AdbError::DiskLow { .. }) => {
+                return Err(failed("Free some disk space and try again.", e.to_string()));
             }
             Err(e) => {
                 return Err(failed(

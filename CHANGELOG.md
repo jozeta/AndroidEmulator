@@ -47,6 +47,7 @@ Fixes:
 Security (a hostile app on the device can't harm the computer through the tools):
 
 - Exported APK and app data files are named from the package name made a safe file name, so a package such as `com1.evil` can't name a Windows device.
+- Pulls (files, folders, APKs) and app data exports stop when they would write more than 2 GiB or leave less than 1 GiB free on the computer, so a device offering a huge file can't fill the disk.
 
 ## 0.1.0 (2026-12-14), milestone M1: emulator manager
 

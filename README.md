@@ -250,7 +250,7 @@ a kill signal to the process after you confirm (never to process 0 or 1); it nee
 **Files.** The Files tab browses the device's folders. Research devices start at `/` (with root);
 Play Store devices start at `/sdcard` and can't read system folders. Type a folder in the path field
 and press Enter, or use **Up**, **Refresh** and a row's **Open** (folders and links). Each row shows
-the size and the modified time; check the size before you **Pull**, which has no size limit. Pull
+the size and the modified time; a Pull stops with a message when it would write more than 2 GiB or leave less than 1 GiB free on your disk. Pull
 copies the file or folder to `Downloads/AndroidEmulator` and the notice says where. **Push files…**
 copies files from your computer to the folder on show, and so does dropping files on the window
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
