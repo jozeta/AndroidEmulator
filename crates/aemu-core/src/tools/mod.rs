@@ -153,6 +153,61 @@ impl FileOpRequest {
 pub const SEARCH_KEY: &str = "find-secrets";
 /// The start of a database copy's action key (`open-db:<path>`).
 const DB_COPY_KEY: &str = "open-db:";
+/// The action key of a push (one at a time).
+pub const PUSH_KEY: &str = "push";
+/// The action key of Find recent.
+pub const FIND_RECENT_KEY: &str = "find-recent";
+/// The action key of saving the log.
+pub const SAVE_LOG_KEY: &str = "save-log";
+/// The action key of clearing the device's log.
+pub const CLEAR_LOG_KEY: &str = "clear-log";
+
+/// The action keys the UI marks busy, written once here (see
+/// `ToolCommand::action_key`): the panels ask with the same helpers.
+pub mod keys {
+    use super::DB_COPY_KEY;
+
+    /// An app action (start, stop, clear data, uninstall) on `package`.
+    pub fn app(package: &str) -> String {
+        format!("app:{package}")
+    }
+    /// A permission or app-op change of `package` (one at a time).
+    pub fn app_setting(package: &str) -> String {
+        format!("app-setting:{package}")
+    }
+    pub fn export_apk(package: &str) -> String {
+        format!("export-apk:{package}")
+    }
+    pub fn export_data(package: &str) -> String {
+        format!("export-data:{package}")
+    }
+    /// A pull of the file or folder `path`.
+    pub fn pull(path: &str) -> String {
+        format!("pull:{path}")
+    }
+    pub fn kill(pid: u32) -> String {
+        format!("kill:{pid}")
+    }
+    /// A delete, rename or new folder at `path`.
+    pub fn file_op(path: &str) -> String {
+        format!("file-op:{path}")
+    }
+    /// The private copy of the database at `path`.
+    pub fn db_copy(path: &str) -> String {
+        format!("{DB_COPY_KEY}{path}")
+    }
+    /// Whether `key` is a database copy's.
+    pub fn is_db_copy(key: &str) -> bool {
+        key.starts_with(DB_COPY_KEY)
+    }
+    /// Whether `key` is a file transfer's (the transfer strip shows it).
+    pub fn is_transfer(key: &str) -> bool {
+        key.starts_with("pull:")
+            || is_db_copy(key)
+            || key.starts_with("export-")
+            || key == super::PUSH_KEY
+    }
+}
 
 /// Cancels the registered long commands whose action key `wanted` accepts,
 /// says `note` once and ends each one's action.
@@ -344,28 +399,31 @@ impl ToolCommand {
     /// have no such state. `ToolUpdate::ActionEnded` carries the same key.
     pub fn action_key(&self) -> Option<String> {
         Some(match self {
-            ToolCommand::App { package, .. } => format!("app:{package}"),
-            ToolCommand::ExportApk(p) => format!("export-apk:{p}"),
-            ToolCommand::ExportAppData(p) => format!("export-data:{p}"),
+            ToolCommand::App { package, .. } => keys::app(package),
+            ToolCommand::SetPermission { package, .. } | ToolCommand::SetAppOp { package, .. } => {
+                keys::app_setting(package)
+            }
+            ToolCommand::ExportApk(p) => keys::export_apk(p),
+            ToolCommand::ExportAppData(p) => keys::export_data(p),
             ToolCommand::BackupApp(p) => backup_key(p),
-            ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => format!("pull:{path}"),
-            ToolCommand::Push { .. } => "push".to_string(),
-            ToolCommand::RecentFiles { .. } => "find-recent".to_string(),
+            ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => keys::pull(path),
+            ToolCommand::Push { .. } => PUSH_KEY.to_string(),
+            ToolCommand::RecentFiles { .. } => FIND_RECENT_KEY.to_string(),
             ToolCommand::SearchSecrets { .. } => SEARCH_KEY.to_string(),
-            ToolCommand::KillProcess(pid) => format!("kill:{pid}"),
+            ToolCommand::KillProcess(pid) => keys::kill(*pid),
             ToolCommand::FileOp(op) => match op {
                 FileOpRequest::Delete(path) | FileOpRequest::Rename { path, .. } => {
-                    format!("file-op:{path}")
+                    keys::file_op(path)
                 }
                 FileOpRequest::NewFolder { parent, name } => {
-                    format!("file-op:{}/{name}", parent.trim_end_matches('/'))
+                    keys::file_op(&format!("{}/{name}", parent.trim_end_matches('/')))
                 }
             },
             ToolCommand::InstallApk(_) => "install".to_string(),
-            ToolCommand::SaveLog(_) => "save-log".to_string(),
+            ToolCommand::SaveLog(_) => SAVE_LOG_KEY.to_string(),
             ToolCommand::SaveText { .. } => "save-text".to_string(),
-            ToolCommand::PullDatabase(path) => format!("{DB_COPY_KEY}{path}"),
-            ToolCommand::ClearLogcat => "clear-log".to_string(),
+            ToolCommand::PullDatabase(path) => keys::db_copy(path),
+            ToolCommand::ClearLogcat => CLEAR_LOG_KEY.to_string(),
             _ => return None,
         })
     }
@@ -864,7 +922,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                             .transfers
                             .iter()
                             .filter(|(_, t)| {
-                                t.key.starts_with(DB_COPY_KEY)
+                                keys::is_db_copy(&t.key)
                                     || backup::is_backup_key(&t.key)
                                     || t.key == SEARCH_KEY
                             })
@@ -1303,6 +1361,24 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A permission or app-op change is an action like the others: its
+    /// control shows busy and can't be used twice at once.
+    #[test]
+    fn app_setting_changes_have_an_action_key() {
+        let grant = ToolCommand::SetPermission {
+            package: "com.a.b".into(),
+            permission: "android.permission.CAMERA".into(),
+            grant: true,
+        };
+        let op = ToolCommand::SetAppOp {
+            package: "com.a.b".into(),
+            op: "CAMERA".into(),
+            mode: AppOpMode::Deny,
+        };
+        assert!(grant.action_key().is_some());
+        assert_eq!(grant.action_key(), op.action_key(), "one change at a time");
+    }
 
     /// File contents, shell output and typed input, adb output and history
     /// lines never show in a debug print: only their sizes do.

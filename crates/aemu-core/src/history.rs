@@ -103,11 +103,22 @@ async fn run_one(core: &crate::state::SharedCore, id: String, kind: HistoryKind,
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct History {
     lines: Vec<String>,
     path: Option<PathBuf>,
     kind: HistoryKind,
+}
+
+// Typed commands may hold secrets: Debug shows how many, never which.
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("History")
+            .field("lines", &format_args!("{} lines", self.lines.len()))
+            .field("saved", &self.path.is_some())
+            .field("kind", &self.kind)
+            .finish()
+    }
 }
 
 /// Whether `line` can't be written at all: it holds, or asks for, a secret.
@@ -645,6 +656,15 @@ fn read_lines(path: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::secrets::has_secret;
+
+    #[test]
+    fn debug_shows_how_many_lines_not_the_lines() {
+        let mut h = History::in_memory();
+        h.add("cat notes-hunter2.txt");
+        let shown = format!("{h:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("1 lines"), "{shown}");
+    }
 
     fn file_of(dir: &Path) -> PathBuf {
         dir.join("history").join("adb.txt")
