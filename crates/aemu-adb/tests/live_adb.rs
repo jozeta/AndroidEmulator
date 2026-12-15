@@ -42,7 +42,7 @@ async fn live_developer_tools() {
 
     adb.list_dir(&serial, "/sdcard").await.expect("list_dir");
 
-    let mut log = adb.logcat(&serial).await.expect("logcat");
+    let mut log = adb.logcat(&serial, &[]).await.expect("logcat");
     let parsed = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(line) = log.next_line().await {
             if parse_threadtime(&line).is_some() {

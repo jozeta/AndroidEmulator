@@ -118,7 +118,11 @@ pub enum ToolCommand {
     },
     ListProcesses,
     KillProcess(u32),
-    StartLogcat,
+    /// Starts the log stream. `buffers` are the log buffers to read (empty:
+    /// main, system and crash).
+    StartLogcat {
+        buffers: Vec<aemu_adb::LogBufferKind>,
+    },
     StopLogcat,
     /// Opens the terminal session at this size (rows, columns). `request`
     /// is the caller's own number for this open; `ShellOpened` echoes it.
@@ -142,8 +146,12 @@ pub enum ToolCommand {
     SaveLog(String),
     CloseAll,
     /// Like `StartLogcat`, but only the lines from this log time on
-    /// (`MM-DD HH:MM:SS.mmm`), to continue a log after a reconnect.
-    StartLogcatSince(String),
+    /// (`MM-DD HH:MM:SS.mmm`), to continue a log after a reconnect or a change
+    /// of buffers.
+    StartLogcatSince {
+        since: String,
+        buffers: Vec<aemu_adb::LogBufferKind>,
+    },
     /// Empties the device's log buffers (`logcat -c`).
     ClearLogcat,
     /// Cancels the running pulls, pushes and exports.
@@ -519,7 +527,7 @@ impl Ticket {
 pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     let mut ticket = Ticket::default();
     match &cmd {
-        ToolCommand::StartLogcat | ToolCommand::StartLogcatSince(_) => {
+        ToolCommand::StartLogcat { .. } | ToolCommand::StartLogcatSince { .. } => {
             if let Some(l) = core.live().get_mut(&id) {
                 l.logcat_epoch = next_epoch();
                 ticket.epoch = l.logcat_epoch;
@@ -604,7 +612,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     let lists_apps = matches!(cmd, ToolCommand::ListApps { .. });
     let starts_logcat = matches!(
         cmd,
-        ToolCommand::StartLogcat | ToolCommand::StartLogcatSince(_)
+        ToolCommand::StartLogcat { .. } | ToolCommand::StartLogcatSince { .. }
     );
     let lists_processes = matches!(cmd, ToolCommand::ListProcesses);
     let opens_shell = matches!(cmd, ToolCommand::OpenShell { .. });
@@ -759,12 +767,16 @@ async fn run(
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,
         ToolCommand::KillProcess(pid) => processes::kill(core, id, pid).await,
-        ToolCommand::StartLogcat => logcat::start(core, id, ticket.epoch, None)
-            .await
-            .map(|()| vec![]),
-        ToolCommand::StartLogcatSince(since) => logcat::start(core, id, ticket.epoch, Some(&since))
-            .await
-            .map(|()| vec![]),
+        ToolCommand::StartLogcat { buffers } => {
+            logcat::start(core, id, ticket.epoch, None, &buffers)
+                .await
+                .map(|()| vec![])
+        }
+        ToolCommand::StartLogcatSince { since, buffers } => {
+            logcat::start(core, id, ticket.epoch, Some(&since), &buffers)
+                .await
+                .map(|()| vec![])
+        }
         ToolCommand::ClearLogcat => one(logcat::clear(core, id).await),
         ToolCommand::OpenShell {
             rows,

@@ -10,9 +10,11 @@ use super::{Busy, focus_ring};
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    Command, LogLevel, LogLine, SavedFilter, ToolCommand, UserError, format_threadtime,
+    Command, LogBufferKind, LogLevel, LogLine, SECRET_RULES, SavedFilter, ToolCommand, UserError,
+    format_threadtime, scan,
 };
 use egui::{RichText, ScrollArea, Sense, Ui, vec2};
+use std::collections::BTreeSet;
 
 /// Most lines drawn while wrapping (rows then differ in height).
 const WRAP_ROWS: usize = 500;
@@ -21,6 +23,60 @@ const WRAP_LINES: usize = 5;
 /// Characters of a line shown in a row (the hover text shows more).
 const ROW_LIMIT: usize = 400;
 const HOVER_LIMIT: usize = 4_000;
+/// The most lines one copy takes.
+pub const COPY_LINES_MAX: usize = 5_000;
+/// The log buffers the menu offers (the core allows more, see
+/// [`LogBufferKind`]).
+const BUFFER_CHOICES: [(LogBufferKind, &str); 4] = [
+    (LogBufferKind::Main, "main"),
+    (LogBufferKind::System, "system"),
+    (LogBufferKind::Crash, "crash"),
+    (LogBufferKind::Events, "events"),
+];
+/// The marker line after a change of buffers.
+const BUFFERS_CHANGED: &str = "— buffers changed —";
+
+/// A piece of a message: plain, or a hit of a secret rule (`label` names the
+/// rule, never the text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Segment<'a> {
+    pub text: &'a str,
+    pub label: Option<&'static str>,
+}
+
+/// `text` cut into plain pieces and secret hits, in order; joined they are
+/// `text` again. Empty for empty text.
+pub(super) fn row_segments(text: &str) -> Vec<Segment<'_>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for hit in scan(text) {
+        let (Some(plain), Some(secret)) = (text.get(at..hit.start), text.get(hit.start..hit.end))
+        else {
+            continue;
+        };
+        if !plain.is_empty() {
+            out.push(Segment {
+                text: plain,
+                label: None,
+            });
+        }
+        out.push(Segment {
+            text: secret,
+            label: SECRET_RULES
+                .iter()
+                .find(|r| r.id == hit.rule)
+                .map(|r| r.label),
+        });
+        at = hit.end;
+    }
+    if let Some(rest) = text.get(at..).filter(|r| !r.is_empty()) {
+        out.push(Segment {
+            text: rest,
+            label: None,
+        });
+    }
+    out
+}
 
 #[derive(Debug, Default)]
 pub struct LogcatView {
@@ -47,8 +103,14 @@ pub struct LogcatView {
     pub wrap: bool,
     /// Clear was pressed: asking whether the device's log goes too.
     pub confirm_clear: bool,
-    /// The list's keyboard use and selected line.
+    /// The list's keyboard use and selected line (the anchor of a range).
     pub nav: ListNav,
+    /// The log buffers read (empty: main, system and crash).
+    pub buffers: Vec<LogBufferKind>,
+    /// The selected rows of the list (indices into the rows shown).
+    pub selected: BTreeSet<usize>,
+    /// What the last copy said.
+    pub copied: Option<String>,
 }
 
 impl LogcatView {
@@ -98,18 +160,134 @@ impl LogcatView {
     /// the panel closed and opened again, doesn't wipe what the user was
     /// reading); a new log asks for the device's last lines.
     pub fn start(&mut self, id: &str, out: &mut Vec<Command>) {
+        self.start_with(id, out, "— reconnected —");
+    }
+
+    /// [`start`](Self::start), the marker of a continued log saying `note`.
+    fn start_with(&mut self, id: &str, out: &mut Vec<Command>, note: &str) {
         let since = self.buffer.last_time();
         self.buffer.set_paused(false);
         self.running = true;
         self.ended = false;
         self.failure = None;
+        let buffers = self.buffers.clone();
         match since {
-            Some(time) => {
-                self.buffer.reconnecting();
-                out.push(tool(id, ToolCommand::StartLogcatSince(time)));
+            Some(since) => {
+                self.buffer.reconnecting_with(note);
+                out.push(tool(id, ToolCommand::StartLogcatSince { since, buffers }));
             }
-            None => out.push(tool(id, ToolCommand::StartLogcat)),
+            None => out.push(tool(id, ToolCommand::StartLogcat { buffers })),
         }
+    }
+
+    /// The buffers read now.
+    fn effective_buffers(&self) -> &[LogBufferKind] {
+        if self.buffers.is_empty() {
+            &LogBufferKind::DEFAULT
+        } else {
+            &self.buffers
+        }
+    }
+
+    /// Whether `kind` is one of the buffers read.
+    pub fn buffer_on(&self, kind: LogBufferKind) -> bool {
+        self.effective_buffers().contains(&kind)
+    }
+
+    /// The buffers after `kind` is switched, or `None` if that would leave
+    /// none.
+    pub fn toggled_buffers(&self, kind: LogBufferKind) -> Option<Vec<LogBufferKind>> {
+        let mut next: BTreeSet<LogBufferKind> = self.effective_buffers().iter().copied().collect();
+        if !next.remove(&kind) {
+            next.insert(kind);
+        }
+        (!next.is_empty()).then(|| next.into_iter().collect())
+    }
+
+    /// Reads these buffers from now on. A stream that runs starts again from
+    /// the time of its newest line (the lines stay, a marker says what
+    /// happened); otherwise the next start uses them.
+    pub fn set_buffers(&mut self, id: &str, buffers: Vec<LogBufferKind>, out: &mut Vec<Command>) {
+        let same = |a: &[LogBufferKind], b: &[LogBufferKind]| {
+            a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>()
+        };
+        let unchanged = same(
+            self.effective_buffers(),
+            if buffers.is_empty() {
+                &LogBufferKind::DEFAULT
+            } else {
+                &buffers
+            },
+        );
+        if unchanged {
+            return;
+        }
+        self.buffers = buffers;
+        if self.running {
+            self.start_with(id, out, BUFFERS_CHANGED);
+        }
+    }
+
+    /// A click on `row`: selects it, or with `extend` everything from the
+    /// anchor (the row clicked before) to it.
+    pub fn select_click(&mut self, row: usize, extend: bool) {
+        self.copied = None;
+        match self.nav.selected.filter(|_| extend) {
+            Some(anchor) => {
+                let (from, to) = (anchor.min(row), anchor.max(row));
+                self.selected = (from..=to).collect();
+                self.nav.focused = true;
+            }
+            None => {
+                self.nav.click(row);
+                self.selected = BTreeSet::from([row]);
+            }
+        }
+    }
+
+    /// Nothing is selected any more.
+    pub fn clear_selection(&mut self) {
+        self.nav.selected = None;
+        self.selected.clear();
+        self.copied = None;
+    }
+
+    /// The selected log lines as plain `threadtime` text, one per line, at most
+    /// [`COPY_LINES_MAX`] (the first ones). The tab's own marker rows are not
+    /// log lines and are left out.
+    pub fn copy_selection(&self) -> String {
+        let shown = self.buffer.shown();
+        let mut text = String::new();
+        let lines = self
+            .selected
+            .iter()
+            .filter_map(|row| shown.get(*row))
+            .filter(|s| !s.marker)
+            .filter_map(|s| self.buffer.line(s.index))
+            .take(COPY_LINES_MAX);
+        for l in lines {
+            text.push_str(&aemu_core::sanitize_line(&format_threadtime(l), false));
+            text.push('\n');
+        }
+        text
+    }
+
+    /// Copies the selection to the clipboard and says how much.
+    fn copy(&mut self, ctx: &egui::Context) {
+        let text = self.copy_selection();
+        let n = text.lines().count();
+        if n == 0 {
+            return;
+        }
+        ctx.copy_text(text);
+        let total = self.selected.len();
+        self.copied = Some(if total > n {
+            format!("Copied the first {n} of {total} selected lines")
+        } else if n == 1 {
+            "Copied 1 line".into()
+        } else {
+            format!("Copied {n} lines")
+        });
     }
 
     /// Starts the stream if the panel is showing and none runs.
@@ -132,7 +310,7 @@ impl LogcatView {
     /// The app context changed (or was cleared): a selected row is a row of
     /// the old view.
     pub fn context_changed(&mut self) {
-        self.nav.selected = None;
+        self.clear_selection();
     }
 
     /// Asks the core to write the filtered lines to a file.
@@ -171,12 +349,16 @@ impl LogcatView {
             )
         };
         let dropped = self.buffer.dropped;
+        let header = if dropped > 0 {
+            format!("{header} · {dropped} oldest dropped")
+        } else {
+            header
+        };
         muted(
             ui,
-            if dropped > 0 {
-                format!("{header} · {dropped} oldest dropped")
-            } else {
-                header
+            match &self.copied {
+                Some(copied) => format!("{header} · {copied}"),
+                None => header,
             },
         );
         if self.ended {
@@ -201,7 +383,20 @@ impl LogcatView {
             muted(ui, "No lines match the filters.");
             return;
         }
+        let anchor = self.nav.selected;
         ui.input_mut(|i| self.nav.take_keys(i, total, 12));
+        if self.nav.selected != anchor {
+            // Moved by key: the selection is the row it moved to.
+            self.selected = self.nav.selected.into_iter().collect();
+            self.copied = None;
+        }
+        if self.nav.focused
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+        {
+            let ctx = ui.ctx().clone();
+            self.copy(&ctx);
+        }
         let list_rect = ui.available_rect_before_wrap();
         if self.wrap {
             self.wrapped_list(ui, total);
@@ -219,7 +414,7 @@ impl LogcatView {
         let row_height = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().item_spacing.y;
         let buffer = &self.buffer;
         let shown = buffer.shown();
-        let (selected, keyboard) = (self.nav.selected, self.nav.focused);
+        let (selection, keyboard) = (&self.selected, self.nav.focused);
         let mut clicked = None;
         let area = self.nav.scroll(
             ScrollArea::both()
@@ -232,14 +427,15 @@ impl LogcatView {
                 let Some(s) = shown.get(row) else {
                     continue;
                 };
-                if draw_row(ui, buffer, s, &p, selected == Some(row), keyboard, false) {
+                if draw_row(ui, buffer, s, &p, selection.contains(&row), keyboard, false) {
                     clicked = Some(row);
                 }
             }
         });
         self.nav.seen(&output);
         if let Some(row) = clicked {
-            self.nav.click(row);
+            let extend = ui.input(|i| i.modifiers.shift);
+            self.select_click(row, extend);
         }
     }
 
@@ -250,7 +446,7 @@ impl LogcatView {
         let buffer = &self.buffer;
         let shown = buffer.shown();
         let first = total.saturating_sub(WRAP_ROWS);
-        let (selected, keyboard) = (self.nav.selected, self.nav.focused);
+        let (selection, keyboard) = (&self.selected, self.nav.focused);
         if first > 0 {
             muted(ui, format!("Wrapping shows the newest {WRAP_ROWS} lines"));
         }
@@ -263,13 +459,14 @@ impl LogcatView {
                     let Some(s) = shown.get(row) else {
                         continue;
                     };
-                    if draw_row(ui, buffer, s, &p, selected == Some(row), keyboard, true) {
+                    if draw_row(ui, buffer, s, &p, selection.contains(&row), keyboard, true) {
                         clicked = Some(row);
                     }
                 }
             });
         if let Some(row) = clicked {
-            self.nav.click(row);
+            let extend = ui.input(|i| i.modifiers.shift);
+            self.select_click(row, extend);
         }
     }
 
@@ -309,6 +506,16 @@ impl LogcatView {
             if clearing || saving {
                 ui.spinner();
             }
+            self.secrets_badge(ui);
+            let copy = ui
+                .add_enabled(!self.selected.is_empty(), egui::Button::new("Copy"))
+                .on_hover_text("Copy the selected lines as plain text")
+                .on_disabled_hover_text("Select lines first: click, then Shift-click for a range");
+            if copy.clicked() {
+                let ctx = ui.ctx().clone();
+                self.copy(&ctx);
+            }
+            self.buffers_menu(ui, id, out);
         });
         if self.confirm_clear {
             ui.horizontal_wrapped(|ui| {
@@ -327,6 +534,46 @@ impl LogcatView {
                 }
             });
         }
+    }
+}
+
+impl LogcatView {
+    /// The badge beside Save: how many lines look like they hold a secret
+    /// (a count, never the text); a click shows only them.
+    fn secrets_badge(&mut self, ui: &mut Ui) {
+        let Some(label) = self.buffer.secret_badge() else {
+            return;
+        };
+        let p = theme::palette_of(ui);
+        let badge = ui
+            .add(egui::Button::new(
+                RichText::new(label).small().color(p.warn_text),
+            ))
+            .on_hover_text(self.buffer.secret_hover());
+        if badge.clicked() {
+            self.set_query("is:secret");
+        }
+    }
+
+    /// The buffers to read. At least one stays on.
+    fn buffers_menu(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        ui.menu_button("Buffers", |ui| {
+            for (kind, name) in BUFFER_CHOICES {
+                let mut on = self.buffer_on(kind);
+                let next = self.toggled_buffers(kind);
+                let check = ui
+                    .add_enabled(next.is_some(), egui::Checkbox::new(&mut on, name))
+                    .on_disabled_hover_text("At least one buffer stays on");
+                if check.changed()
+                    && let Some(next) = next
+                {
+                    self.set_buffers(id, next, out);
+                }
+            }
+            muted(ui, "events is shown as plain lines");
+        })
+        .response
+        .on_hover_text("Choose the log buffers to read");
     }
 }
 
@@ -451,32 +698,26 @@ fn log_row(
                     .background_color(color),
             );
         }
-        let text = RichText::new(truncate(&l.message, ROW_LIMIT))
-            .monospace()
-            .color(message_color);
-        let text = if look.stack || look.unverified {
-            text
-        } else if l.level == LogLevel::Fatal || l.message.starts_with("FATAL EXCEPTION") {
-            text.strong()
+        let message = truncate(&l.message, ROW_LIMIT);
+        if wrap || look.secret {
+            let mut job = message_job(&message, look.secret, &font, message_color, p);
+            if wrap {
+                job.wrap.max_width = message_w.max(char_width * 8.0);
+                job.wrap.max_rows = WRAP_LINES;
+                job.wrap.break_anywhere = true;
+                ui.add(egui::Label::new(job));
+            } else {
+                ui.add(egui::Label::new(job).extend());
+            }
         } else {
-            text
-        };
-        if wrap {
-            let mut job = egui::text::LayoutJob::default();
-            job.append(
-                &truncate(&l.message, ROW_LIMIT),
-                0.0,
-                egui::TextFormat {
-                    font_id: font.clone(),
-                    color: message_color,
-                    ..Default::default()
-                },
-            );
-            job.wrap.max_width = message_w.max(char_width * 8.0);
-            job.wrap.max_rows = WRAP_LINES;
-            job.wrap.break_anywhere = true;
-            ui.add(egui::Label::new(job));
-        } else {
+            let text = RichText::new(message).monospace().color(message_color);
+            let text = if !dim
+                && (l.level == LogLevel::Fatal || l.message.starts_with("FATAL EXCEPTION"))
+            {
+                text.strong()
+            } else {
+                text
+            };
             // As long as it is: the list scrolls sideways.
             ui.add(egui::Label::new(text).extend());
         }
@@ -510,7 +751,14 @@ fn log_row(
     }
     // The longer text is only built while the pointer is on the row.
     response.clone().on_hover_ui(|ui| {
-        ui.label(truncate(&format_threadtime(l), HOVER_LIMIT));
+        if look.secret {
+            // The row shows the text; the hover names the rules, never the
+            // matched text.
+            let labels = secret_labels(&l.message);
+            ui.label(format!("Looks like a secret: {}", labels.join(", ")));
+        } else {
+            ui.label(truncate(&format_threadtime(l), HOVER_LIMIT));
+        }
         if look.unverified {
             ui.label(
                 RichText::new("Not from system_server, so not counted as a process event")
@@ -519,6 +767,51 @@ fn log_row(
         }
     });
     response.clicked()
+}
+
+/// The names of the rules `message` matches, each once.
+fn secret_labels(message: &str) -> Vec<&'static str> {
+    let mut labels: Vec<&'static str> = Vec::new();
+    for label in row_segments(message).iter().filter_map(|s| s.label) {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+/// The message as one text, the parts that look like secrets on a warning
+/// background (when `secret`).
+fn message_job(
+    message: &str,
+    secret: bool,
+    font: &egui::FontId,
+    color: egui::Color32,
+    p: &theme::Palette,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let plain = egui::TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    if !secret {
+        job.append(message, 0.0, plain);
+        return job;
+    }
+    for segment in row_segments(message) {
+        let format = if segment.label.is_some() {
+            egui::TextFormat {
+                color: p.on_accent,
+                background: p.warn,
+                ..plain.clone()
+            }
+        } else {
+            plain.clone()
+        };
+        job.append(segment.text, 0.0, format);
+    }
+    job
 }
 
 /// A cell `width` wide (the contents are cut to it).
@@ -582,7 +875,8 @@ mod tests {
     use super::*;
     use crate::panels::logbuffer::{LOG_MAX_LINES, PROCESS_LIMIT, REPLAY_WINDOW};
     use crate::panels::logquery_bar::{package_token, set_package_token};
-    use aemu_core::UserError;
+    use aemu_core::{LogBufferKind, UserError};
+    use std::collections::BTreeSet;
 
     fn line(n: usize) -> LogLine {
         LogLine {
@@ -1178,8 +1472,8 @@ mod tests {
         commands(out)
             .into_iter()
             .map(|c| match c {
-                ToolCommand::StartLogcat => "start",
-                ToolCommand::StartLogcatSince(_) => "start-since",
+                ToolCommand::StartLogcat { .. } => "start",
+                ToolCommand::StartLogcatSince { .. } => "start-since",
                 ToolCommand::StopLogcat => "stop",
                 _ => "other",
             })
@@ -1298,6 +1592,281 @@ mod tests {
         assert!(!lower.is_key(&key, 5));
     }
 
+    const JWT_LINE: &str = "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl end"; // secret-scan:allow
+    const BEARER_LINE: &str = "Authorization: Bearer abcdef0123456789"; // secret-scan:allow
+    const PASSWORD_LINE: &str = "login password=hunter2hunter2 ok"; // secret-scan:allow
+
+    fn secret_buffer() -> LogBuffer {
+        let mut b = LogBuffer::default();
+        b.push(vec![
+            from(300, "Auth", JWT_LINE),
+            from(300, "Auth", "all fine"),
+            from(300, "Auth", BEARER_LINE),
+            from(300, "Auth", PASSWORD_LINE),
+        ]);
+        b
+    }
+
+    #[test]
+    fn badge_counts_lines_without_text() {
+        let b = secret_buffer();
+        assert_eq!(b.secret_lines(), 3);
+        assert_eq!(b.secret_badge().as_deref(), Some("3 secrets"));
+        let hover = b.secret_hover();
+        for secret in [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "c2lnbmF0dXJl",
+            "abcdef0123456789",
+            "hunter2hunter2",
+            "Bearer",
+            "password",
+        ] {
+            assert!(!hover.contains(secret), "{hover:?} leaks {secret:?}");
+        }
+        assert!(hover.contains('3'));
+        let mut one = LogBuffer::default();
+        one.push(vec![from(300, "Auth", PASSWORD_LINE)]);
+        assert_eq!(one.secret_badge().as_deref(), Some("1 secret"));
+        assert_eq!(LogBuffer::default().secret_badge(), None);
+    }
+
+    #[test]
+    fn badge_count_follows_the_ring() {
+        let mut b = LogBuffer::default();
+        b.push(vec![from(300, "Auth", PASSWORD_LINE)]);
+        assert_eq!(b.secret_lines(), 1);
+        b.push(
+            (0..LOG_MAX_LINES + 1)
+                .map(|n| from(300, "Other", &format!("clean {n}")))
+                .collect(),
+        );
+        assert_eq!(b.secret_lines(), 0);
+        assert_eq!(b.secret_badge(), None);
+        b.push(vec![from(300, "Auth", BEARER_LINE)]);
+        assert_eq!(b.secret_lines(), 1);
+        b.clear();
+        assert_eq!(b.secret_lines(), 0);
+    }
+
+    #[test]
+    fn is_secret_query_shows_only_those_lines() {
+        let mut b = secret_buffer();
+        assert_eq!(
+            shown(&mut b, &af("is:secret")),
+            [JWT_LINE, BEARER_LINE, PASSWORD_LINE]
+        );
+        assert_eq!(shown(&mut b, &af("-is:secret")), ["all fine"]);
+    }
+
+    #[test]
+    fn highlight_ranges_cover_exactly_the_hit() {
+        let segments = row_segments(JWT_LINE);
+        let joined: String = segments.iter().map(|s| s.text).collect();
+        assert_eq!(joined, JWT_LINE);
+        let secret: Vec<&str> = segments
+            .iter()
+            .filter(|s| s.label.is_some())
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(
+            secret,
+            ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl"]
+        );
+        assert_eq!(segments[0].text, "token ");
+        assert_eq!(segments[0].label, None);
+        assert_eq!(segments[1].label, Some("JSON Web Token"));
+        // Two hits, text between and around, multi-byte text.
+        let text = format!("é {BEARER_LINE} ü {PASSWORD_LINE} ✓");
+        let segments = row_segments(&text);
+        assert_eq!(segments.iter().map(|s| s.text).collect::<String>(), text);
+        assert!(segments.iter().filter(|s| s.label.is_some()).count() >= 2);
+        // Nothing to find: one plain piece (or none for empty text).
+        assert_eq!(row_segments("nothing here").len(), 1);
+        assert!(row_segments("").is_empty());
+    }
+
+    #[test]
+    fn changing_buffers_restarts_and_keeps_lines() {
+        let mut v = LogcatView::default();
+        let mut out = vec![];
+        v.ensure_started("d", &mut out);
+        v.buffer.push(lines(0..4));
+        let mut out = vec![];
+        v.set_buffers(
+            "d",
+            vec![LogBufferKind::Events, LogBufferKind::Main],
+            &mut out,
+        );
+        assert_eq!(kinds(&out), ["start-since"], "{out:?}");
+        let [ToolCommand::StartLogcatSince { since, buffers }] = commands(&out).as_slice() else {
+            panic!("{out:?}");
+        };
+        assert_eq!(since, "12-15 10:00:00.000");
+        assert_eq!(buffers, &[LogBufferKind::Events, LogBufferKind::Main]);
+        assert_eq!(v.buffer.len(), 5, "the 4 lines and one marker");
+        assert_eq!(
+            v.buffer.line(4).map(|l| l.message.as_str()),
+            Some("— buffers changed —")
+        );
+        assert!(v.running);
+        // The same choice again changes nothing.
+        let mut out = vec![];
+        v.set_buffers(
+            "d",
+            vec![LogBufferKind::Events, LogBufferKind::Main],
+            &mut out,
+        );
+        assert!(out.is_empty());
+        assert_eq!(v.buffer.len(), 5);
+        // A later restart keeps the choice.
+        let mut out = vec![];
+        v.start("d", &mut out);
+        let [ToolCommand::StartLogcatSince { buffers, .. }] = commands(&out).as_slice() else {
+            panic!("{out:?}");
+        };
+        assert_eq!(buffers, &[LogBufferKind::Events, LogBufferKind::Main]);
+    }
+
+    #[test]
+    fn buffers_chosen_before_the_stream_runs_start_it_with_them() {
+        let mut v = LogcatView::default();
+        let mut out = vec![];
+        v.set_buffers("d", vec![LogBufferKind::Crash], &mut out);
+        assert!(out.is_empty(), "nothing runs yet");
+        v.ensure_started("d", &mut out);
+        let [ToolCommand::StartLogcat { buffers }] = commands(&out).as_slice() else {
+            panic!("{out:?}");
+        };
+        assert_eq!(buffers, &[LogBufferKind::Crash]);
+    }
+
+    #[test]
+    fn buffer_menu_toggles_keep_at_least_one_buffer() {
+        let mut v = LogcatView::default();
+        assert!(v.buffer_on(LogBufferKind::Main) && !v.buffer_on(LogBufferKind::Events));
+        assert_eq!(
+            v.toggled_buffers(LogBufferKind::Events),
+            Some(vec![
+                LogBufferKind::Main,
+                LogBufferKind::System,
+                LogBufferKind::Crash,
+                LogBufferKind::Events
+            ])
+        );
+        v.buffers = vec![LogBufferKind::Events];
+        assert_eq!(
+            v.toggled_buffers(LogBufferKind::Events),
+            None,
+            "the last one"
+        );
+        assert_eq!(
+            v.toggled_buffers(LogBufferKind::Main),
+            Some(vec![LogBufferKind::Main, LogBufferKind::Events])
+        );
+    }
+
+    fn view_with_lines(n: usize) -> LogcatView {
+        let mut v = LogcatView::default();
+        v.buffer.push(lines(0..n));
+        v.refresh_filter();
+        v.buffer.ensure_filtered(&v.active);
+        v
+    }
+
+    #[test]
+    fn copy_selection_is_sanitized_plain_text() {
+        let mut v = LogcatView::default();
+        v.buffer.push(vec![
+            from(300, "T", "\u{1b}[31mred\u{1b}[0m"),
+            from(300, "T", "next"),
+        ]);
+        v.refresh_filter();
+        v.buffer.ensure_filtered(&v.active);
+        v.select_click(0, false);
+        let text = v.copy_selection();
+        assert!(text.contains("\u{241b}[31mred\u{241b}[0m"), "{text:?}");
+        assert!(!text.contains('\u{1b}'));
+        assert!(!text.contains("next"), "only the selected line");
+        assert!(text.ends_with('\n'));
+        assert!(text.contains(" E T: "), "threadtime text: {text:?}");
+    }
+
+    #[test]
+    fn copy_is_capped_at_5000_lines() {
+        let mut v = view_with_lines(6000);
+        v.select_click(0, false);
+        v.select_click(5999, true);
+        assert_eq!(v.selected.len(), 6000);
+        let text = v.copy_selection();
+        assert_eq!(text.lines().count(), COPY_LINES_MAX);
+        assert_eq!(COPY_LINES_MAX, 5000);
+        assert!(text.contains("line 0\n"), "starts at the first selected");
+        assert!(!text.contains("line 5000\n"));
+    }
+
+    #[test]
+    fn shift_click_selects_a_range() {
+        let mut v = view_with_lines(10);
+        v.select_click(2, false);
+        assert_eq!(v.selected, BTreeSet::from([2]));
+        v.select_click(5, true);
+        assert_eq!(v.selected, BTreeSet::from([2, 3, 4, 5]));
+        assert_eq!(v.nav.selected, Some(2), "the anchor stays");
+        v.select_click(0, true);
+        assert_eq!(v.selected, BTreeSet::from([0, 1, 2]));
+        v.select_click(7, false);
+        assert_eq!(v.selected, BTreeSet::from([7]));
+        // A new query drops the selection.
+        v.set_query("line");
+        assert!(v.selected.is_empty());
+    }
+
+    #[test]
+    fn marker_rows_are_not_copied() {
+        let mut v = LogcatView::default();
+        v.buffer.push(vec![from(300, "T", "one")]);
+        v.buffer.reconnecting();
+        v.refresh_filter();
+        v.buffer.ensure_filtered(&v.active);
+        v.select_click(0, false);
+        v.select_click(1, true);
+        let text = v.copy_selection();
+        assert!(text.contains("one") && text.contains("reconnected"));
+        assert_eq!(text.lines().count(), 2);
+    }
+
+    #[test]
+    fn the_tab_draws_secrets_the_badge_and_the_buffers_menu() {
+        let ctx = egui::Context::default();
+        let mut v = LogcatView::default();
+        v.buffer.push(vec![
+            from(300, "Auth", JWT_LINE),
+            from(300, "Auth", "all fine"),
+        ]);
+        v.running = true;
+        let busy = Busy::default();
+        for wrap in [false, true] {
+            v.wrap = wrap;
+            let mut out = vec![];
+            let mut o = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(600.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| v.ui(ui, "d", &busy, &mut out),
+            );
+            o.textures_delta.clear();
+            assert!(out.is_empty(), "{out:?}");
+        }
+        assert_eq!(v.buffer.secret_badge().as_deref(), Some("1 secret"));
+        assert!(v.buffer.look(0).secret);
+        assert!(!v.buffer.look(1).secret);
+        assert_eq!(secret_labels(JWT_LINE), ["JSON Web Token"]);
+    }
+
     #[test]
     fn pause_resume_and_clear_while_paused() {
         let mut v = LogcatView::default();
@@ -1330,7 +1899,7 @@ mod tests {
         assert!(out.is_empty());
         v.start("d", &mut out);
         assert_eq!(kinds(&out), ["start-since"]);
-        let [ToolCommand::StartLogcatSince(time)] = commands(&out).as_slice() else {
+        let [ToolCommand::StartLogcatSince { since: time, .. }] = commands(&out).as_slice() else {
             panic!("{out:?}");
         };
         assert_eq!(time, "12-15 10:00:00.000");

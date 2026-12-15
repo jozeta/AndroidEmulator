@@ -11,6 +11,7 @@ use aemu_core::{
     Command, LineFacts, LogLevel, LogLine, LogQuery, MAX_QUERY_CHARS, QueryError, SavedFilter,
 };
 use egui::{ComboBox, RichText, TextEdit, Ui};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 /// What the query field says when it is empty.
@@ -271,7 +272,7 @@ impl LogcatView {
         self.bar.draft = None;
         self.bar.draft_at = None;
         self.active.filter.query_text = text.to_owned();
-        self.nav.selected = None;
+        self.clear_selection();
         self.refresh_filter();
     }
 
@@ -300,7 +301,7 @@ impl LogcatView {
     /// Empties the log view, and the selection with it.
     pub fn clear_view(&mut self) {
         self.buffer.clear();
-        self.nav.selected = None;
+        self.clear_selection();
     }
 
     /// The saved queries (the core's) changed. A name sent to be saved is
@@ -362,6 +363,8 @@ impl LogcatView {
             return false;
         };
         self.nav.selected = Some(row);
+        self.selected = BTreeSet::from([row]);
+        self.copied = None;
         self.nav.reveal = true;
         true
     }

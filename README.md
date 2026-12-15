@@ -188,6 +188,26 @@ between them (from the selected row, or to the newest when none is selected). Pr
 lines that did not come from `system_server` (the app asks the device for its process id when the
 stream starts) are dimmed and count for nothing, since any app can write such a line.
 
+**Find secrets in the log.** Lines that look like they hold a secret (a JSON Web Token, a Bearer
+token, a `password=` or `api_key=` assignment, an AWS or Google key, a private key block, an email
+address) get the part that matched on an amber background, and their hover text names the kind of
+secret instead of repeating the line. A badge beside Save counts them (`3 secrets`; a count only, it
+never shows the text); click it to show only those lines (the query `is:secret`; `-is:secret`
+leaves them out). The check uses fixed local rules on the first 4 KiB of a message and on the
+newest 20 000 lines; nothing leaves the computer. Remember that the highlighted text is shown as it
+is in the list, in saved files and in copies.
+
+**Choose the log buffers.** The **Buffers** menu in the Logcat toolbar switches the device's log
+buffers: main, system and crash (the default), and events (the system's event log, shown as plain
+lines). At least one stays on. Changing it starts the stream again from the newest line; the lines
+you have stay and a "buffers changed" marker shows where.
+
+**Copy lines.** Click a row to select it, Shift-click another to select everything between, or move
+with the arrow keys; **Copy** (or the copy shortcut while the list has the keyboard) puts the
+selected lines on the clipboard as plain `threadtime` text, one per line, at most 5000 (the first
+ones). Control characters are shown as pictures, so what you paste is plain text. The tab's own
+marker rows are not copied.
+
 **Start and stop.** Use Start in the library; the device window opens when Android is running (or
 click Open on a running device). Stop shuts down cleanly, and Restart is a button next to it. Edit, Clone and Delete are
 in the device's menu and need the device stopped. Unavailable actions are

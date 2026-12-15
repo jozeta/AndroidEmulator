@@ -5663,7 +5663,7 @@ mod tests {
                 matches!(
                     c,
                     Command::Tool {
-                        cmd: aemu_core::ToolCommand::StartLogcat,
+                        cmd: aemu_core::ToolCommand::StartLogcat { .. },
                         ..
                     }
                 )
@@ -5724,7 +5724,7 @@ mod tests {
         assert!(
             out.iter().any(|c| matches!(
                 c,
-                Command::Tool { cmd: aemu_core::ToolCommand::StartLogcatSince(t), .. }
+                Command::Tool { cmd: aemu_core::ToolCommand::StartLogcatSince { since: t, .. }, .. }
                     if t == "12-15 10:00:00.000"
             )),
             "{out:?}"
@@ -5759,7 +5759,7 @@ mod tests {
                 matches!(
                     c,
                     Command::Tool {
-                        cmd: aemu_core::ToolCommand::StartLogcat,
+                        cmd: aemu_core::ToolCommand::StartLogcat { .. },
                         ..
                     }
                 )

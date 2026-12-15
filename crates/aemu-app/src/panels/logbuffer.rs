@@ -50,6 +50,8 @@ pub struct RowLook {
     /// A process or ANR line that did not come from `system_server`: shown
     /// dimmed, counted for nothing.
     pub unverified: bool,
+    /// The message looks like it holds a secret (highlighted).
+    pub secret: bool,
 }
 
 /// One log line with what the log says about it. The app is the one the line
@@ -60,6 +62,8 @@ struct Row {
     ann: Annotation,
     group: Option<GroupKind>,
     package: Option<Box<str>>,
+    /// The message matches a secret rule (checked once, when it arrives).
+    secret: bool,
     /// The tag and message in lower case, when that differs from the text.
     lower_tag: Option<Box<str>>,
     lower_message: Option<Box<str>>,
@@ -78,6 +82,7 @@ impl Row {
         package: Option<String>,
     ) -> Row {
         Row {
+            secret: aemu_core::has_secret(&line.message),
             lower_tag: lowered(&line.tag),
             lower_message: lowered(&line.message),
             package: package.map(String::into_boxed_str),
@@ -140,7 +145,7 @@ impl LineFacts for Row {
     }
 
     fn has_secret(&self) -> bool {
-        false
+        self.secret
     }
 
     fn pid_in_package(&self, pkg: &str) -> bool {
@@ -271,6 +276,9 @@ pub struct LogBuffer {
     group_kinds: BTreeMap<u32, GroupKind>,
     /// The time of the newest line in the live queue (what `age:` counts from).
     newest_ms: u64,
+    /// Lines of the live queue that look like they hold a secret, kept as
+    /// lines come and go.
+    secret_lines: usize,
 }
 
 /// `l` with its tag and message made plain.
@@ -353,6 +361,28 @@ impl LogBuffer {
             .map(|r| r.line.time.clone())
     }
 
+    /// How many lines of the log look like they hold a secret.
+    pub fn secret_lines(&self) -> usize {
+        self.secret_lines
+    }
+
+    /// The text of the badge beside Save: a count, never the lines.
+    pub fn secret_badge(&self) -> Option<String> {
+        match self.secret_lines() {
+            0 => None,
+            1 => Some("1 secret".into()),
+            n => Some(format!("{n} secrets")),
+        }
+    }
+
+    /// The hover text of the badge: what it counts and what a click does.
+    pub fn secret_hover(&self) -> String {
+        format!(
+            "{} of the lines in this log look like they hold a secret. Click to show only them.",
+            self.secret_lines()
+        )
+    }
+
     /// The apps lines were seen from, sorted.
     pub fn apps_seen(&self) -> Vec<String> {
         self.seen.iter().cloned().collect()
@@ -361,7 +391,14 @@ impl LogBuffer {
     /// The log continues from the time of its newest line: lines before it,
     /// and those of that time already shown, are dropped when they arrive
     /// again. Adds a marker line saying so.
+    #[cfg(test)]
     pub fn reconnecting(&mut self) {
+        self.reconnecting_with("— reconnected —");
+    }
+
+    /// [`reconnecting`](Self::reconnecting) with `note` as the marker's text
+    /// (the log also continues like this when the buffers change).
+    pub fn reconnecting_with(&mut self, note: &str) {
         let Some(time) = self.last_time() else {
             return;
         };
@@ -383,7 +420,7 @@ impl LogBuffer {
             tid: 0,
             level: LogLevel::Info,
             tag: MARKER_TAG.into(),
-            message: "— reconnected —".into(),
+            message: note.into(),
             process: None,
         });
         // Added after the skip is set up, and not counted as a seen line.
@@ -439,9 +476,10 @@ impl LogBuffer {
         {
             self.newest_ms = ms;
         }
+        self.secret_lines += rows.iter().filter(|r| r.secret).count();
         self.live.extend(rows);
         let over = self.live.len().saturating_sub(LOG_MAX_LINES);
-        self.live.drain(..over);
+        self.secret_lines -= self.live.drain(..over).filter(|r| r.secret).count();
         self.dropped += over as u64;
         if let Some(cache) = &mut self.cache {
             // Indices shift down by what fell off the front; the new lines
@@ -502,6 +540,7 @@ impl LogBuffer {
             opener: row.opens_group(),
             stack: row.ann.group.is_some() && row.ann.kind == LineKind::Normal,
             unverified: !row.ann.verified,
+            secret: row.secret,
         }
     }
 
@@ -616,6 +655,7 @@ impl LogBuffer {
     pub fn clear(&mut self) {
         self.live.clear();
         self.held.clear();
+        self.secret_lines = 0;
         self.dropped = 0;
         self.cache = None;
         self.skip = None;

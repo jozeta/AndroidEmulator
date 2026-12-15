@@ -109,16 +109,57 @@ fn logcat_can_continue_from_a_time() {
     tool(
         &h,
         &id,
-        ToolCommand::StartLogcatSince("12-15 10:00:01.123".into()),
+        ToolCommand::StartLogcatSince {
+            since: "12-15 10:00:01.123".into(),
+            buffers: vec![],
+        },
     );
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::Logcat(_)));
     assert!(
-        log_text(&h).contains("shell logcat -v threadtime -T '12-15 10:00:01.123'"),
+        log_text(&h)
+            .contains("shell logcat -b main,system,crash -v threadtime -T '12-15 10:00:01.123'"),
         "{}",
         log_text(&h)
     );
-    tool(&h, &id, ToolCommand::StartLogcatSince("--help".into()));
+    tool(
+        &h,
+        &id,
+        ToolCommand::StartLogcatSince {
+            since: "--help".into(),
+            buffers: vec![],
+        },
+    );
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::LogcatFailed(_)));
+    h.quit(true);
+}
+
+#[test]
+fn start_logcat_passes_the_buffers() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*logcat*", LOGCAT_THREADTIME)]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::StartLogcat {
+            buffers: vec![LogBufferKind::Events, LogBufferKind::Main],
+        },
+    );
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::Logcat(_)));
+    assert!(
+        log_text(&h).contains("shell logcat -b events,main -v threadtime -T 2000"),
+        "{}",
+        log_text(&h)
+    );
+    tool(
+        &h,
+        &id,
+        ToolCommand::StartLogcatSince {
+            since: "12-15 10:00:01.123".into(),
+            buffers: vec![LogBufferKind::Crash],
+        },
+    );
+    wait_for_log(&h, "logcat -b crash -v threadtime -T '12-15 10:00:01.123'");
     h.quit(true);
 }
 

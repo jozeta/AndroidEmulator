@@ -230,9 +230,14 @@ impl Adb {
         self.spawn_lines(argv, false).await
     }
 
-    /// `adb -s <serial> shell logcat -v threadtime -T 2000`, line by line.
-    pub async fn logcat(&self, serial: &str) -> Result<LineStream, AdbError> {
-        self.logcat_since(serial, None).await
+    /// `adb -s <serial> shell logcat -b <buffers> -v threadtime -T 2000`, line
+    /// by line. No buffers means the default three (main, system, crash).
+    pub async fn logcat(
+        &self,
+        serial: &str,
+        buffers: &[LogBufferKind],
+    ) -> Result<LineStream, AdbError> {
+        self.logcat_since(serial, None, buffers).await
     }
 
     /// [`logcat`](Self::logcat), but starting at the log time `since`
@@ -240,16 +245,20 @@ impl Adb {
     /// It runs through `adb shell`, which joins its arguments into one command
     /// line for the device's shell: the time holds a space, so it is quoted
     /// like every other device argument (`adb logcat` would split it in two).
+    /// The buffer names come from [`LogBufferKind`], never from text.
     pub async fn logcat_since(
         &self,
         serial: &str,
         since: Option<&str>,
+        buffers: &[LogBufferKind],
     ) -> Result<LineStream, AdbError> {
         validate_serial(serial)?;
-        let mut args: Vec<OsString> = ["-s", serial, "shell", "logcat", "-v", "threadtime", "-T"]
+        let mut args: Vec<OsString> = ["-s", serial, "shell", "logcat", "-b"]
             .iter()
             .map(OsString::from)
             .collect();
+        args.push(buffer_list(buffers).into());
+        args.extend(["-v", "threadtime", "-T"].map(OsString::from));
         match since {
             Some(t) if valid_log_time(t) => args.push(device_quote(t).into()),
             Some(_) => return Err(AdbError::InvalidArgument),
@@ -257,6 +266,76 @@ impl Adb {
         }
         self.spawn_lines(args, false).await
     }
+}
+
+/// A log buffer `logcat -b` can read. A closed list: nothing else reaches the
+/// command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LogBufferKind {
+    Main,
+    System,
+    Crash,
+    Events,
+    Radio,
+    Kernel,
+    All,
+}
+
+impl LogBufferKind {
+    /// The buffers read when none are chosen.
+    pub const DEFAULT: [LogBufferKind; 3] = [
+        LogBufferKind::Main,
+        LogBufferKind::System,
+        LogBufferKind::Crash,
+    ];
+
+    /// The name `logcat -b` takes.
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            LogBufferKind::Main => "main",
+            LogBufferKind::System => "system",
+            LogBufferKind::Crash => "crash",
+            LogBufferKind::Events => "events",
+            LogBufferKind::Radio => "radio",
+            LogBufferKind::Kernel => "kernel",
+            LogBufferKind::All => "all",
+        }
+    }
+
+    /// The buffer called `name` (exactly as `logcat -b` spells it), if it is
+    /// one of the allowed.
+    pub fn from_arg(name: &str) -> Option<LogBufferKind> {
+        [
+            LogBufferKind::Main,
+            LogBufferKind::System,
+            LogBufferKind::Crash,
+            LogBufferKind::Events,
+            LogBufferKind::Radio,
+            LogBufferKind::Kernel,
+            LogBufferKind::All,
+        ]
+        .into_iter()
+        .find(|k| k.as_arg() == name)
+    }
+}
+
+/// The `-b` value for `buffers`: each once, in the order given; the default
+/// three when empty.
+fn buffer_list(buffers: &[LogBufferKind]) -> String {
+    let mut seen: Vec<LogBufferKind> = Vec::new();
+    for b in if buffers.is_empty() {
+        &LogBufferKind::DEFAULT[..]
+    } else {
+        buffers
+    } {
+        if !seen.contains(b) {
+            seen.push(*b);
+        }
+    }
+    seen.iter()
+        .map(|b| b.as_arg())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Whether `t` looks like a logcat time, `MM-DD HH:MM:SS.mmm`: only digits
@@ -355,16 +434,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (adb, log) = adb(dir.path(), "");
         let mut s = adb
-            .logcat_since("emulator-5554", Some("12-15 10:00:01.123"))
+            .logcat_since("emulator-5554", Some("12-15 10:00:01.123"), &[])
             .await
             .unwrap();
         assert_eq!(all(&mut s).await, Vec::<String>::new());
         assert_eq!(
             aemu_testkit::scripts::argv(&log).join(" "),
-            "-P 5137 -s emulator-5554 shell logcat -v threadtime -T '12-15 10:00:01.123'"
+            "-P 5137 -s emulator-5554 shell logcat -b main,system,crash -v threadtime -T '12-15 10:00:01.123'"
         );
         assert!(matches!(
-            adb.logcat_since("emulator-5554", Some("--help")).await,
+            adb.logcat_since("emulator-5554", Some("--help"), &[]).await,
             Err(AdbError::InvalidArgument)
         ));
     }
@@ -373,16 +452,62 @@ mod tests {
     async fn logcat_argv() {
         let dir = tempfile::tempdir().unwrap();
         let (adb, log) = adb(dir.path(), "");
-        let mut s = adb.logcat("emulator-5554").await.unwrap();
+        let mut s = adb.logcat("emulator-5554", &[]).await.unwrap();
         assert_eq!(all(&mut s).await, Vec::<String>::new());
         assert_eq!(
             aemu_testkit::scripts::argv(&log).join(" "),
-            "-P 5137 -s emulator-5554 shell logcat -v threadtime -T 2000"
+            "-P 5137 -s emulator-5554 shell logcat -b main,system,crash -v threadtime -T 2000"
         );
         assert!(matches!(
-            adb.logcat("-x").await,
+            adb.logcat("-x", &[]).await,
             Err(AdbError::InvalidSerial)
         ));
+    }
+
+    #[tokio::test]
+    async fn logcat_argv_has_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, log) = adb(dir.path(), "");
+        let mut s = adb
+            .logcat(
+                "emulator-5554",
+                &[
+                    LogBufferKind::Events,
+                    LogBufferKind::Crash,
+                    LogBufferKind::Events,
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(all(&mut s).await, Vec::<String>::new());
+        assert_eq!(
+            aemu_testkit::scripts::argv(&log).join(" "),
+            "-P 5137 -s emulator-5554 shell logcat -b events,crash -v threadtime -T 2000",
+            "in the order given, once each"
+        );
+    }
+
+    #[test]
+    fn buffer_names_come_from_a_fixed_list() {
+        for name in [
+            "main", "system", "crash", "events", "radio", "kernel", "all",
+        ] {
+            assert_eq!(
+                LogBufferKind::from_arg(name).map(|k| k.as_arg()),
+                Some(name)
+            );
+        }
+        for bad in [
+            "",
+            "Main",
+            "main,system",
+            "-c",
+            "main;id",
+            "default",
+            "all ",
+        ] {
+            assert_eq!(LogBufferKind::from_arg(bad), None, "{bad:?}");
+        }
     }
 
     #[tokio::test]

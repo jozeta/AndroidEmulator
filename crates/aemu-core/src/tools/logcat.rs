@@ -40,18 +40,23 @@ pub(crate) async fn start(
     id: &str,
     epoch: u64,
     since: Option<&str>,
+    buffers: &[aemu_adb::LogBufferKind],
 ) -> Result<(), UserError> {
     let t = target(core, id).await?;
     // Asked of the device, never read from the log (an app can write any
     // line): the pid that makes process and ANR lines trustworthy.
     let system_pid = system_server_pid(&t.adb, &t.serial).await;
-    let stream = t.adb.logcat_since(&t.serial, since).await.map_err(|e| {
-        uerr(
-            "Couldn't start logcat",
-            "Try again in a moment.",
-            e.to_string(),
-        )
-    })?;
+    let stream = t
+        .adb
+        .logcat_since(&t.serial, since, buffers)
+        .await
+        .map_err(|e| {
+            uerr(
+                "Couldn't start logcat",
+                "Try again in a moment.",
+                e.to_string(),
+            )
+        })?;
     // The task waits for the go-ahead, so that it cannot end before it is
     // registered (and then be taken for a stale one).
     let (go_tx, go_rx) = oneshot::channel();

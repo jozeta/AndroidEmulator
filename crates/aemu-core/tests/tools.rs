@@ -358,7 +358,7 @@ fn a_shell_or_logcat_that_got_root_before_a_snapshot_load_is_not_opened() {
             request: 1,
         },
     );
-    tool(&a.h, &id, ToolCommand::StartLogcat);
+    tool(&a.h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !log_text(&a.h).contains("wait-for-device") {
         assert!(std::time::Instant::now() < deadline, "adb root never ran");
@@ -1172,7 +1172,7 @@ fn logcat_lines_arrive_parsed_and_tagged_with_process() {
         AdbRule::ok("*logcat*", LOGCAT_THREADTIME).then("exec sleep 600"),
     ]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     let lines: Vec<LogLine> = collect_logcat(&mut h, &id, 5)
         .into_iter()
         .flatten()
@@ -1197,7 +1197,7 @@ fn the_system_server_pid_is_asked_of_the_device_before_the_first_log_line() {
         AdbRule::ok("*logcat*", LOGCAT_THREADTIME).then("exec sleep 600"),
     ]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     let first = h.wait_tool(&id, |u| {
         matches!(u, ToolUpdate::SystemPid(_) | ToolUpdate::Logcat(_))
     });
@@ -1219,7 +1219,7 @@ fn logcat_batches_are_bounded() {
         ),
     ]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     let batches = collect_logcat(&mut h, &id, 3000);
     assert!(
         batches.iter().all(|b| b.len() <= 500),
@@ -1236,7 +1236,7 @@ fn a_failed_logcat_start_is_reported_as_such() {
     let mut h = Harness::new();
     let id = h.create("Phone");
     h.start(h.options("sleep 600 &\nwait"));
-    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     let u = h.wait_tool(&id, any_update);
     let ToolUpdate::LogcatFailed(e) = u else {
         panic!("expected a failed logcat start, got {u:?}");
@@ -1253,7 +1253,7 @@ fn logcat_end_is_reported_when_adb_exits() {
         AdbRule::ok("*logcat*", LOGCAT_THREADTIME),
     ]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::LogcatEnded));
     h.quit(true);
 }
@@ -1275,7 +1275,7 @@ fn stopping_the_device_ends_its_streams() {
         )),
     ]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     tool(
         &h,
         &id,
@@ -1307,7 +1307,7 @@ fn close_all_ends_the_streams_without_an_ended_update() {
         )),
     ]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     let pid: i32 = wait_for_file(&logcat_pid).trim().parse().unwrap();
     tool(&h, &id, ToolCommand::CloseAll);
     wait_until_dead(&[pid]);
@@ -1510,7 +1510,7 @@ fn a_logcat_flood_nobody_reads_is_bounded() {
         r#"seq 1 {TOTAL} | while read -r n; do echo "12-15 10:00:00.000  100  100 I Tag: m$n"; done; sleep 30"#
     ))]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     std::thread::sleep(std::time::Duration::from_secs(8));
     let mut seen = 0;
     while let Ok(e) = h.handle().events.try_recv() {
@@ -1697,7 +1697,7 @@ fn a_stop_right_after_start_logcat_leaves_no_process() {
         let pid_file = h.tmp.path().join("logcat.pid");
         h.with_adb(&[AdbRule::ok(PS_RULE, PS_A), logcat_rule(&pid_file)]);
         let id = h.running(DeviceKind::Research);
-        tool(&h, &id, ToolCommand::StartLogcat);
+        tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
         tool(&h, &id, stop);
         assert_no_stream_left(&pid_file);
         h.quit(true);
@@ -1740,7 +1740,7 @@ fn stop_logcat_and_close_shell_end_their_processes() {
         shell_rule(&shell_pid),
     ]);
     let id = h.running(DeviceKind::Research);
-    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
     tool(
         &h,
         &id,
