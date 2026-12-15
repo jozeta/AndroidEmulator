@@ -32,6 +32,36 @@ pub struct DirListing {
     pub truncated: bool,
 }
 
+/// Removes a partly written file when dropped, unless disarmed. It also runs
+/// when the future that owns it is cancelled.
+struct RemoveOnDrop<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> RemoveOnDrop<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoveOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(e) = std::fs::remove_file(self.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %e, "could not remove a partly written file");
+        }
+    }
+}
+
 /// A remote path must be absolute, at most 4 096 bytes and free of NUL, CR
 /// and LF. Being absolute also means it can never be read as an adb option.
 pub fn validate_remote_path(p: &str) -> Result<(), AdbError> {
@@ -238,7 +268,8 @@ impl Adb {
 
     /// Stream `adb exec-out <args>` into a new file `dest` (which must not
     /// exist). Stops with `TooLarge` past `limit` bytes. Any error removes
-    /// `dest`. Returns the bytes written.
+    /// `dest`, and so does dropping the future before it finishes. On unix the
+    /// file is created with mode 0600. Returns the bytes written.
     pub async fn exec_out_to_file(
         &self,
         serial: &str,
@@ -247,11 +278,13 @@ impl Adb {
         limit: u64,
     ) -> Result<u64, AdbError> {
         validate_serial(serial)?;
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .await?;
+        let mut open = tokio::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        // The file holds data from the device: owner-only.
+        #[cfg(unix)]
+        open.mode(0o600);
+        let file = open.open(dest).await?;
+        let mut guard = RemoveOnDrop::new(dest);
         let mut argv = os(&["-s", serial, "exec-out"]);
         argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
         let run = self.stream_to(&argv, file, limit);
@@ -259,8 +292,8 @@ impl Adb {
             Ok(r) => r,
             Err(_) => Err(AdbError::Timeout),
         };
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(dest).await;
+        if result.is_ok() {
+            guard.disarm();
         }
         result
     }
@@ -659,6 +692,47 @@ mod tests {
         let err = adb.exec_out_to_file(S, &["x"], &dest, 100).await;
         assert!(matches!(err, Err(AdbError::Failed { .. })), "{err:?}");
         assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn exec_out_cancelled_mid_copy_removes_the_partial_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "").then("head -c 3000000 /dev/zero; sleep 30")],
+        );
+        let dest = tmp.path().join("partial.bin");
+        let task = {
+            let dest = dest.clone();
+            tokio::spawn(async move { adb.exec_out_to_file(S, &["x"], &dest, 100_000_000).await })
+        };
+        // Wait until the copy has started writing, then cancel it.
+        for _ in 0..200 {
+            if std::fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(dest.exists(), "the copy never started");
+        task.abort();
+        assert!(task.await.expect_err("aborted").is_cancelled());
+        assert!(!dest.exists(), "the partial file was left behind");
+    }
+
+    #[tokio::test]
+    async fn exec_out_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "").then("head -c 1000 /dev/zero")],
+        );
+        let dest = tmp.path().join("private.bin");
+        adb.exec_out_to_file(S, &["x"], &dest, 1_000_000)
+            .await
+            .expect("fits");
+        let mode = std::fs::metadata(&dest).expect("meta").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

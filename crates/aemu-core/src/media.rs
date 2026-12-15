@@ -52,7 +52,6 @@ pub(crate) fn free_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
 /// name): only letters, digits, `.`, `_`, `-` and spaces stay, everything
 /// else becomes `_`; no leading dots or spaces (hidden files, options), no
 /// trailing dots or spaces (Windows), at most 100 characters, never empty.
-#[allow(dead_code)] // used by the export tools of later tasks
 pub(crate) fn safe_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -67,14 +66,28 @@ pub(crate) fn safe_file_name(name: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches(['.', ' ']);
     if trimmed.is_empty() {
-        "file".to_string()
+        return "file".to_string();
+    }
+    // Windows device names (`CON`, `nul.txt`, `COM1`) can't be file names.
+    let stem = trimmed.split('.').next().unwrap_or("").trim_end();
+    if is_windows_device_name(stem) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
     }
 }
 
+fn is_windows_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|p| {
+            upper
+                .strip_prefix(p)
+                .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+        })
+}
+
 /// `<Downloads>/AndroidEmulator`: where exported APKs, app data and logs go.
-#[allow(dead_code)] // used by the export tools of later tasks
 pub(crate) fn exports_dir(core: &crate::state::Core) -> PathBuf {
     let downloads = core.knobs.exports_dir.clone().unwrap_or_else(|| {
         directories::UserDirs::new()
@@ -381,6 +394,24 @@ mod tests {
         assert_eq!(t.len(), 15, "{t}");
         assert_eq!(&t[8..9], "-");
         assert!(t.chars().filter(|c| *c != '-').all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn windows_device_names_get_a_prefix() {
+        for (input, want) in [
+            ("CON", "_CON"),
+            ("nul.txt", "_nul.txt"),
+            ("Com1", "_Com1"),
+            ("LPT9.tar.gz", "_LPT9.tar.gz"),
+            ("aux", "_aux"),
+            ("PRN", "_PRN"),
+            ("COM0", "COM0"),
+            ("CONSOLE", "CONSOLE"),
+            ("com10", "com10"),
+            ("a.con", "a.con"),
+        ] {
+            assert_eq!(safe_file_name(input), want, "{input}");
+        }
     }
 
     #[test]

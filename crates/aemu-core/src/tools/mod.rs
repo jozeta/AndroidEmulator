@@ -5,6 +5,7 @@
 //! tool's window can show it where it happened.
 
 mod apps;
+mod files;
 
 use crate::state::{SharedCore, not_running, uerr};
 use crate::{Event, devices};
@@ -78,12 +79,21 @@ pub enum ToolUpdate {
 pub(crate) struct Target {
     pub adb: Adb,
     pub serial: String,
-    /// Used by the file and export tools of later tasks.
-    #[allow(dead_code)]
     pub kind: DeviceKind,
     /// adbd runs as root (Research devices only).
-    #[allow(dead_code)]
     pub root: bool,
+}
+
+impl Target {
+    /// For tools that only work as root: a Play Store device (or any device
+    /// without root) is refused here and root is never attempted.
+    pub(crate) fn require_root(&self) -> Result<(), UserError> {
+        if self.root {
+            Ok(())
+        } else {
+            Err(uerr("This needs root", NO_ROOT, ""))
+        }
+    }
 }
 
 /// The device must be running; a Research device gets adb root once.
@@ -154,23 +164,60 @@ async fn ensure_rooted(
 pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
     let core = core.clone();
     tokio::spawn(async move {
-        let update = match run(&core, &id, cmd).await {
+        let updates = match run(&core, &id, cmd).await {
             Ok(u) => u,
-            Err(e) => ToolUpdate::Failed(e),
+            Err(e) => vec![ToolUpdate::Failed(e)],
         };
-        core.emit(Event::Tool { id, update });
+        for update in updates {
+            core.emit(Event::Tool {
+                id: id.clone(),
+                update,
+            });
+        }
     });
 }
 
-async fn run(core: &SharedCore, id: &str, cmd: ToolCommand) -> Result<ToolUpdate, UserError> {
+/// The updates a command answers with, in order (most answer with one).
+async fn run(core: &SharedCore, id: &str, cmd: ToolCommand) -> Result<Vec<ToolUpdate>, UserError> {
+    let one = |u: Result<ToolUpdate, UserError>| u.map(|u| vec![u]);
     match cmd {
-        ToolCommand::InstallApk(path) => apps::install(core, id, &path).await,
-        ToolCommand::ListApps { include_system } => apps::list(core, id, include_system).await,
-        ToolCommand::App { package, action } => apps::control(core, id, &package, action).await,
+        ToolCommand::InstallApk(path) => one(apps::install(core, id, &path).await),
+        ToolCommand::ListApps { include_system } => one(apps::list(core, id, include_system).await),
+        ToolCommand::App { package, action } => {
+            one(apps::control(core, id, &package, action).await)
+        }
+        ToolCommand::ExportApk(pkg) => one(apps::export_apk(core, id, &pkg).await),
+        ToolCommand::ExportAppData(pkg) => one(apps::export_app_data(core, id, &pkg).await),
+        ToolCommand::ListFiles(path) => files::list(core, id, &path).await,
+        ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
+        ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
         _ => Err(uerr(
             "Not available yet",
             "This tool isn't part of this version.",
             "",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target_of(kind: DeviceKind, root: bool) -> Target {
+        Target {
+            adb: Adb::new(PathBuf::from("adb"), 5137, vec![]),
+            serial: "emulator-5554".into(),
+            kind,
+            root,
+        }
+    }
+
+    #[test]
+    fn root_only_tools_are_refused_without_root() {
+        let e = target_of(DeviceKind::PlayStore, false)
+            .require_root()
+            .expect_err("no root on Play Store");
+        assert_eq!(e.next_step, NO_ROOT);
+        assert!(target_of(DeviceKind::Research, true).require_root().is_ok());
     }
 }

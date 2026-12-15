@@ -1,11 +1,13 @@
 //! Developer tools through the core against a scripted fake adb: APK install,
-//! app control and adb root. Nothing here touches a real emulator or SDK.
+//! app control, adb root, exports and files. Nothing here touches a real emulator or SDK.
 #![cfg(unix)]
 
 mod common;
 
 use aemu_core::*;
-use aemu_testkit::fixtures::{INSTALL_NO_ABIS, INSTALL_SUCCESS, PM_LIST_PACKAGES_F};
+use aemu_testkit::fixtures::{
+    INSTALL_NO_ABIS, INSTALL_SUCCESS, LS_LA_SDCARD, PM_LIST_PACKAGES_F, PM_PATH_SPLIT,
+};
 use aemu_testkit::scripts::{AdbRule, argv};
 use common::Harness;
 use std::path::{Path, PathBuf};
@@ -309,5 +311,293 @@ fn tool_commands_need_a_running_device() {
         panic!("expected a failure, got {u:?}");
     };
     assert!(e.title.contains("isn't running"), "{e:?}");
+    h.quit(true);
+}
+
+const PULL_WRITES_PK: &str = r#"for last; do :; done; printf 'PK\003\004' > "$last""#;
+
+fn saved(u: ToolUpdate, what: &str) -> PathBuf {
+    match u {
+        ToolUpdate::Saved { what: w, path } if w == what => path,
+        other => panic!("expected Saved {what}, got {other:?}"),
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn export_apk_pulls_every_split() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok("*\"'pm' 'path'\"*", PM_PATH_SPLIT),
+        AdbRule::ok("*\" pull \"*", "").then(PULL_WRITES_PK),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ExportApk("com.example.notes".into()));
+    let dir = saved(h.wait_tool(&id, any_update), "APK");
+    assert!(dir.is_dir(), "{dir:?}");
+    assert_eq!(
+        dir.parent(),
+        Some(h.exports().join("AndroidEmulator").as_path())
+    );
+    assert_eq!(names(&dir), ["base.apk", "split_config.arm64_v8a.apk"]);
+
+    // A single path gives one file.
+    h.quit(true);
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(
+            "*\"'pm' 'path'\"*",
+            "package:/data/app/x/com.example.notes/base.apk\n",
+        ),
+        AdbRule::ok("*\" pull \"*", "").then(PULL_WRITES_PK),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ExportApk("com.example.notes".into()));
+    let file = saved(h.wait_tool(&id, any_update), "APK");
+    assert!(file.is_file(), "{file:?}");
+    assert_eq!(file.extension().and_then(|e| e.to_str()), Some("apk"));
+    assert_eq!(
+        file.parent(),
+        Some(h.exports().join("AndroidEmulator").as_path())
+    );
+    h.quit(true);
+}
+
+#[test]
+fn export_apk_of_a_missing_app_says_so() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ExportApk("com.example.gone".into()));
+    let ToolUpdate::Failed(e) = h.wait_tool(&id, any_update) else {
+        panic!("expected a failure");
+    };
+    assert_eq!(e.title, "That app isn't installed");
+    h.quit(true);
+}
+
+#[test]
+fn export_app_data_on_research_streams_a_tar() {
+    let mut h = Harness::new();
+    let src = h.tmp.path().join("fixture");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("prefs.xml"), "<map/>").unwrap();
+    h.with_adb(&[
+        AdbRule::ok("*exec-out*", "").then(&format!("tar -cf - -C '{}' .", src.display()))
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ExportAppData("com.example.notes".into()),
+    );
+    let file = saved(h.wait_tool(&id, any_update), "App data");
+    assert_eq!(file.extension().and_then(|e| e.to_str()), Some("tar"));
+    assert!(aemu_adb::is_tar(&file), "{file:?}");
+    assert!(
+        log_text(&h).contains("exec-out 'tar' '-cf' '-' '-C' '/data/data' 'com.example.notes'"),
+        "{}",
+        log_text(&h)
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    h.quit(true);
+}
+
+#[test]
+fn export_app_data_of_non_debuggable_app_on_play_store_explains_why() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok(
+        "*exec-out*",
+        "run-as: package not debuggable: com.example.notes\n",
+    )]);
+    let id = h.running(DeviceKind::PlayStore);
+    tool(
+        &h,
+        &id,
+        ToolCommand::ExportAppData("com.example.notes".into()),
+    );
+    let ToolUpdate::Failed(e) = h.wait_tool(&id, any_update) else {
+        panic!("expected a failure");
+    };
+    assert_eq!(e.title, "Couldn't export the app's data");
+    assert!(e.next_step.contains("debuggable"), "{e:?}");
+    assert!(e.details.contains("not debuggable"), "{e:?}");
+    assert!(
+        !names(&h.exports().join("AndroidEmulator"))
+            .iter()
+            .any(|n| n.ends_with(".tar"))
+    );
+    let text = log_text(&h);
+    assert!(
+        text.contains("'run-as' 'com.example.notes' 'tar'"),
+        "{text}"
+    );
+    assert!(!argv(&h.adb_log).iter().any(|a| a == "root"), "{text}");
+    h.quit(true);
+}
+
+#[test]
+fn files_are_listed() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"'ls'\"*", LS_LA_SDCARD)]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::ListFiles("/sdcard".into()));
+    let u = h.wait_tool(&id, any_update);
+    let ToolUpdate::Files { path, listing } = u else {
+        panic!("expected files, got {u:?}");
+    };
+    assert_eq!(path, "/sdcard");
+    assert_eq!(listing.entries.len(), 6);
+    assert!(listing.entries.iter().any(|e| e.name == "My Documents"));
+    h.quit(true);
+}
+
+#[test]
+fn a_refused_listing_explains_what_to_do() {
+    for (kind, part) in [
+        (DeviceKind::PlayStore, "Use a Research device"),
+        (DeviceKind::Research, "See Details"),
+    ] {
+        let mut h = Harness::new();
+        h.with_adb(&[AdbRule::ok("*\"'ls'\"*", "").exit(1)]);
+        let id = h.running(kind);
+        tool(&h, &id, ToolCommand::ListFiles("/data".into()));
+        let ToolUpdate::Failed(e) = h.wait_tool(&id, any_update) else {
+            panic!("expected a failure");
+        };
+        assert_eq!(e.title, "Couldn't open /data");
+        assert!(e.next_step.contains(part), "{e:?}");
+        h.quit(true);
+    }
+}
+
+#[test]
+fn pull_saves_hostile_names_inside_the_exports_dir() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\" pull \"*", "").then(PULL_WRITES_PK)]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::Pull("/sdcard/.hidden;rm -rf".into()));
+    let p = saved(h.wait_tool(&id, any_update), "File");
+    assert_eq!(
+        p.parent(),
+        Some(h.exports().join("AndroidEmulator").as_path())
+    );
+    assert_eq!(
+        p.file_name().and_then(|n| n.to_str()),
+        Some("hidden_rm -rf")
+    );
+    tool(&h, &id, ToolCommand::Pull("/sdcard/a/..".into()));
+    let p = saved(h.wait_tool(&id, any_update), "File");
+    assert_eq!(
+        p.parent(),
+        Some(h.exports().join("AndroidEmulator").as_path())
+    );
+    assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("file"));
+    // A second pull of the same name never overwrites.
+    tool(&h, &id, ToolCommand::Pull("/sdcard/a/..".into()));
+    let p2 = saved(h.wait_tool(&id, any_update), "File");
+    assert_ne!(p, p2);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // Nothing else is left in the folder (no temporary pull folders).
+    assert_eq!(
+        names(&h.exports().join("AndroidEmulator")).len(),
+        3,
+        "{:?}",
+        names(&h.exports().join("AndroidEmulator"))
+    );
+    h.quit(true);
+}
+
+#[test]
+fn push_copies_files_into_the_folder_and_relists() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"'ls'\"*", LS_LA_SDCARD)]);
+    let id = h.running(DeviceKind::Research);
+    let local = h.tmp.path().join("hello.txt");
+    std::fs::write(&local, "hi").unwrap();
+    tool(
+        &h,
+        &id,
+        ToolCommand::Push {
+            local: vec![local.clone()],
+            remote_dir: "/sdcard/".into(),
+        },
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::Done(m) if m == "Copied 1 item(s) to /sdcard/"),
+        "{u:?}"
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::Files { path, .. } if path == "/sdcard/"),
+        "{u:?}"
+    );
+    let lines = argv(&h.adb_log);
+    let want = [
+        "push".to_string(),
+        local.display().to_string(),
+        "/sdcard/".into(),
+    ];
+    assert!(lines.windows(3).any(|w| w == want), "{lines:?}");
+
+    // A missing local path is refused before anything is pushed.
+    let before = argv(&h.adb_log).len();
+    tool(
+        &h,
+        &id,
+        ToolCommand::Push {
+            local: vec![h.tmp.path().join("missing")],
+            remote_dir: "/sdcard/".into(),
+        },
+    );
+    assert!(matches!(
+        h.wait_tool(&id, any_update),
+        ToolUpdate::Failed(_)
+    ));
+    assert!(!argv(&h.adb_log)[before..].iter().any(|a| a == "push"));
+    h.quit(true);
+}
+
+#[test]
+fn remote_paths_must_be_absolute_and_single_line() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    for cmd in [
+        ToolCommand::ListFiles("sdcard".into()),
+        ToolCommand::Pull("/a\nb".into()),
+        ToolCommand::Pull("relative/x".into()),
+        ToolCommand::Push {
+            local: vec![h.tmp.path().to_path_buf()],
+            remote_dir: "sdcard/".into(),
+        },
+    ] {
+        tool(&h, &id, cmd);
+        let u = h.wait_tool(&id, any_update);
+        assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
+    }
+    let lines = argv(&h.adb_log);
+    assert!(
+        !lines
+            .iter()
+            .any(|a| a == "pull" || a == "push" || a.contains("'ls'")),
+        "{lines:?}"
+    );
     h.quit(true);
 }
