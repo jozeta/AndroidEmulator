@@ -10,6 +10,7 @@
 use crate::model::{format_bytes, is_active, valid_snapshot_name};
 use crate::theme::{self, Palette};
 use crate::toolbar::{self, TOOLBAR, TOOLBAR_WIDTH, Tool, ToolAction};
+use crate::view_state::WindowEvent;
 use crate::widgets::{muted, primary_button, state_color, truncate};
 use aemu_core::{Command, DeviceSummary, Frame, KeyPress, RunState, map_view_to_device};
 use egui::{
@@ -17,6 +18,7 @@ use egui::{
     Role, ScrollArea, Sense, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, ViewportBuilder,
     ViewportCommand, ViewportId, WidgetInfo, vec2,
 };
+use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -332,22 +334,32 @@ impl FrameSource for aemu_core::FrameStore {
     }
 }
 
-/// Reads the frame of every announced device (the frame store's contract:
-/// otherwise no further `FrameReady` comes for it), whether or not its
-/// window is open, and hands each to its window. Returns the windows to
-/// repaint.
-pub fn hand_off_frames(
+/// Applies the screen events to the open windows in the order they
+/// arrived. Reads the frame of every announced device (the frame store's
+/// contract: otherwise no further `FrameReady` comes for it), whether or
+/// not its window is open. Returns the windows to repaint.
+pub fn hand_off_window_events(
     source: &impl FrameSource,
-    pending: &mut std::collections::BTreeSet<String>,
-    windows: &std::collections::BTreeMap<String, DeviceWindow>,
+    events: &mut Vec<WindowEvent>,
+    windows: &BTreeMap<String, DeviceWindow>,
 ) -> Vec<ViewportId> {
     let mut repaint = vec![];
-    for id in std::mem::take(pending) {
-        if let Some(frame) = source.latest_frame(&id)
-            && let Some(w) = windows.get(&id)
-        {
-            w.push_frame(frame);
-            repaint.push(w.viewport());
+    for event in std::mem::take(events) {
+        match event {
+            WindowEvent::Frame(id) => {
+                if let Some(frame) = source.latest_frame(&id)
+                    && let Some(w) = windows.get(&id)
+                {
+                    w.push_frame(frame);
+                    repaint.push(w.viewport());
+                }
+            }
+            WindowEvent::StreamEnded(id) => {
+                if let Some(w) = windows.get(&id) {
+                    w.stream_ended();
+                    repaint.push(w.viewport());
+                }
+            }
         }
     }
     repaint
@@ -358,8 +370,10 @@ pub struct WindowState {
     device: DeviceSummary,
     /// Technical details of the error that made the device fail.
     failure_details: Option<String>,
-    /// A frame read from the core, not uploaded yet.
-    new_frame: Option<Arc<Frame>>,
+    /// A frame read from the core, not uploaded yet, and whether showing it
+    /// clears the "Waiting for the screen…" overlay (not if the stream
+    /// ended after the frame arrived).
+    new_frame: Option<(Arc<Frame>, bool)>,
     texture: Option<TextureHandle>,
     frame_size: Option<(u32, u32)>,
     wait: ScreenWait,
@@ -418,7 +432,7 @@ impl DeviceWindow {
 
     /// Hands over a frame read from the core's frame store.
     pub fn push_frame(&self, frame: Arc<Frame>) {
-        lock(&self.state).new_frame = Some(frame);
+        lock(&self.state).new_frame = Some((frame, true));
     }
 
     /// The device's latest summary and failure details; true if the window
@@ -440,7 +454,12 @@ impl DeviceWindow {
 
     /// The core said the screen stream ended (it reopens it).
     pub fn stream_ended(&self) {
-        lock(&self.state).wait.stream_ended();
+        let mut st = lock(&self.state);
+        if let Some((_, clears_wait)) = &mut st.new_frame {
+            // A frame that arrived before the end is from the old stream.
+            *clears_wait = false;
+        }
+        st.wait.stream_ended();
     }
 
     /// "Waiting for the screen…" is shown.
@@ -532,7 +551,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
 
 /// Uploads a new frame into the window's texture and follows rotation.
 fn upload_frame(ctx: &Context, st: &mut WindowState) {
-    let Some(frame) = st.new_frame.take() else {
+    let Some((frame, clears_wait)) = st.new_frame.take() else {
         return;
     };
     let (w, h) = (frame.width as usize, frame.height as usize);
@@ -551,7 +570,9 @@ fn upload_frame(ctx: &Context, st: &mut WindowState) {
         }
     }
     st.frame_size = Some((frame.width, frame.height));
-    st.wait.frame();
+    if clears_wait {
+        st.wait.frame();
+    }
     if frame.width != frame.height {
         let landscape = frame.width > frame.height;
         if st.landscape == Some(!landscape) {
@@ -1401,18 +1422,50 @@ mod tests {
     #[test]
     fn every_announced_frame_is_read_and_open_windows_get_it() {
         let frames = FakeFrames::default();
-        let mut windows = std::collections::BTreeMap::new();
+        let mut windows = BTreeMap::new();
         windows.insert(
             "a".to_string(),
             DeviceWindow::new(device("a", RunState::Running), None),
         );
-        let mut pending: std::collections::BTreeSet<String> =
-            ["a".to_string(), "b".to_string()].into();
-        let repaint = hand_off_frames(&frames, &mut pending, &windows);
-        assert!(pending.is_empty());
+        let mut events = vec![
+            WindowEvent::Frame("a".into()),
+            WindowEvent::Frame("b".into()),
+        ];
+        let repaint = hand_off_window_events(&frames, &mut events, &windows);
+        assert!(events.is_empty());
         // "b" has no window, but its frame is still read (the store's contract).
         assert_eq!(*frames.asked.lock().unwrap(), ["a", "b"]);
         assert_eq!(repaint, [windows["a"].viewport()]);
         assert!(lock(&windows["a"].state).new_frame.is_some());
+    }
+
+    /// Runs one batch of events through a running window and one pass.
+    fn waiting_after(events: Vec<WindowEvent>) -> bool {
+        let ctx = Context::default();
+        let w = DeviceWindow::new(device("d", RunState::Running), None);
+        pass(&ctx, &w, vec![]);
+        assert!(w.is_waiting());
+        let mut windows = BTreeMap::new();
+        windows.insert("d".to_string(), w);
+        let mut events = events;
+        hand_off_window_events(&FakeFrames::default(), &mut events, &windows);
+        pass(&ctx, &windows["d"], vec![]);
+        windows["d"].is_waiting()
+    }
+
+    #[test]
+    fn frame_then_end_in_one_batch_keeps_the_overlay() {
+        assert!(waiting_after(vec![
+            WindowEvent::Frame("d".into()),
+            WindowEvent::StreamEnded("d".into()),
+        ]));
+    }
+
+    #[test]
+    fn end_then_frame_in_one_batch_shows_the_screen() {
+        assert!(!waiting_after(vec![
+            WindowEvent::StreamEnded("d".into()),
+            WindowEvent::Frame("d".into()),
+        ]));
     }
 }

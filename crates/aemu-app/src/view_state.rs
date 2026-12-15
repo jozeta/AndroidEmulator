@@ -111,6 +111,15 @@ pub enum Effect {
     Close,
 }
 
+/// Something a device window must hear about, kept in arrival order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowEvent {
+    /// A frame waits in the core's frame store for this device.
+    Frame(String),
+    /// The device's screen stream ended.
+    StreamEnded(String),
+}
+
 pub struct ViewState {
     pub settings: Option<Settings>,
     /// Saved settings that only apply after a restart (the adb port).
@@ -128,11 +137,8 @@ pub struct ViewState {
     /// Answers to `CreateDevice` since the app last looked: `true` if created.
     pub device_answers: Vec<bool>,
     pub messages: Vec<Message>,
-    /// Devices with a frame waiting in the core's frame store (the device
-    /// window reads them).
-    pub pending_frames: BTreeSet<String>,
-    /// Devices whose screen stream ended since the windows last looked.
-    pub ended_streams: BTreeSet<String>,
+    /// Screen events for the device windows, in the order they arrived.
+    pub window_events: Vec<WindowEvent>,
     /// Technical details of the error that made a device fail, by device
     /// id, while it is failed (the device window shows them).
     pub failure_details: BTreeMap<String, String>,
@@ -160,8 +166,7 @@ impl ViewState {
             finished_installs: vec![],
             device_answers: vec![],
             messages: vec![],
-            pending_frames: BTreeSet::new(),
-            ended_streams: BTreeSet::new(),
+            window_events: vec![],
             failure_details: BTreeMap::new(),
             last_error_details: None,
             quit: Quit::new(),
@@ -255,10 +260,10 @@ impl ViewState {
                 self.devices_loaded = true;
             }
             Event::FrameReady(id) => {
-                self.pending_frames.insert(id);
+                self.window_events.push(WindowEvent::Frame(id));
             }
             Event::StreamEnded(id) => {
-                self.ended_streams.insert(id);
+                self.window_events.push(WindowEvent::StreamEnded(id));
             }
             Event::Saved { what, path } => {
                 self.push_message(Message::info(format!("{what} saved to {}", path.display())));
@@ -427,13 +432,22 @@ mod tests {
     }
 
     #[test]
-    fn ended_streams_are_kept_for_the_windows() {
+    fn window_events_keep_arrival_order() {
         let mut s = ViewState::new();
-        s.apply(Event::StreamEnded("a".into()));
-        s.apply(Event::StreamEnded("a".into()));
+        for e in [
+            Event::FrameReady("a".into()),
+            Event::StreamEnded("a".into()),
+            Event::FrameReady("b".into()),
+        ] {
+            s.apply(e);
+        }
         assert_eq!(
-            s.ended_streams.iter().collect::<Vec<_>>(),
-            vec![&"a".to_string()]
+            s.window_events,
+            vec![
+                WindowEvent::Frame("a".into()),
+                WindowEvent::StreamEnded("a".into()),
+                WindowEvent::Frame("b".into()),
+            ]
         );
     }
 

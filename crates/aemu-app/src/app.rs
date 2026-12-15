@@ -2,7 +2,7 @@
 //! [`ViewState`], routes between first run and the library, and quits.
 
 use crate::components_view::ComponentsDialogView;
-use crate::device_window::{DeviceWindow, PendingOpens, hand_off_frames};
+use crate::device_window::{DeviceWindow, PendingOpens, hand_off_window_events};
 use crate::dialogs::{self, SettingsDraft};
 use crate::first_run::{self, FirstRunView};
 use crate::library::{self, LibraryView};
@@ -173,15 +173,9 @@ impl App {
     /// windows of devices that started and drops closed windows. Runs in
     /// `logic`, so it also runs while the main window is hidden.
     fn sync_windows(&mut self, ctx: &egui::Context) {
-        for id in std::mem::take(&mut self.state.ended_streams) {
-            if let Some(w) = self.windows.get(&id) {
-                w.stream_ended();
-                ctx.request_repaint_of(w.viewport());
-            }
-        }
-        for viewport in hand_off_frames(
+        for viewport in hand_off_window_events(
             &self.core.frames,
-            &mut self.state.pending_frames,
+            &mut self.state.window_events,
             &self.windows,
         ) {
             ctx.request_repaint_of(viewport);
