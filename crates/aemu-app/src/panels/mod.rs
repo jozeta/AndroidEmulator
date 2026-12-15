@@ -13,6 +13,7 @@ pub mod adb;
 pub mod adb_complete;
 pub mod app_detail;
 pub mod apps;
+pub mod clipboard;
 pub mod context;
 pub mod database;
 pub mod files;
@@ -330,7 +331,11 @@ impl Tools {
     /// Folds in a tool's answer for this device.
     pub fn apply(&mut self, update: ToolUpdate) {
         match update {
-            ToolUpdate::Failed(e) => self.set_notice(Message::error(e)),
+            ToolUpdate::Failed(e) => {
+                self.adb.clipboard.failed();
+                self.set_notice(Message::error(e));
+            }
+            ToolUpdate::Clipboard(state) => self.adb.clipboard.answered(state),
             ToolUpdate::FileReadFailed { path, error } => {
                 self.files.viewer_failed(&path);
                 self.set_notice(Message::error(error));

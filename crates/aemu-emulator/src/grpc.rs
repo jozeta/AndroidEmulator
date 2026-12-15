@@ -26,6 +26,10 @@ const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
 const FRAME_SLACK: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most bytes of text the host sets as the device clipboard.
+pub const MAX_CLIPBOARD_SET: usize = 4 * 1024;
+/// Most bytes of clipboard text accepted from the emulator; the rest is cut.
+pub const MAX_CLIPBOARD_GET: usize = 64 * 1024;
 /// Saving or loading a snapshot can take a while.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -257,6 +261,49 @@ impl EmulatorClient {
         };
         let mut c = self.controller.clone();
         call(CALL_TIMEOUT, c.send_key(event)).await?;
+        Ok(())
+    }
+
+    /// The device's primary clipboard text (untrusted). Text over
+    /// [`MAX_CLIPBOARD_GET`] bytes is cut at a character boundary.
+    pub async fn get_clipboard(&self) -> Result<String, EmuError> {
+        let mut c = self.controller.clone();
+        let mut text = call(CALL_TIMEOUT, c.get_clipboard(()))
+            .await?
+            .into_inner()
+            .text;
+        if text.len() > MAX_CLIPBOARD_GET {
+            let mut end = MAX_CLIPBOARD_GET;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        Ok(text)
+    }
+
+    /// Sets the device's primary clipboard text: at most
+    /// [`MAX_CLIPBOARD_SET`] bytes, no NUL. The caller makes sure the user
+    /// asked for it; nothing here reads the host's clipboard.
+    pub async fn set_clipboard(&self, text: &str) -> Result<(), EmuError> {
+        if text.len() > MAX_CLIPBOARD_SET {
+            return Err(EmuError::InvalidArgument(format!(
+                "clipboard text is over {MAX_CLIPBOARD_SET} bytes"
+            )));
+        }
+        if text.contains('\0') {
+            return Err(EmuError::InvalidArgument(
+                "clipboard text holds a NUL character".into(),
+            ));
+        }
+        let mut c = self.controller.clone();
+        call(
+            CALL_TIMEOUT,
+            c.set_clipboard(pb::ClipData {
+                text: text.to_string(),
+            }),
+        )
+        .await?;
         Ok(())
     }
 

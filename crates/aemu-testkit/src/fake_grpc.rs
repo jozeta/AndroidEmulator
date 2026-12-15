@@ -33,6 +33,12 @@ pub struct Fake {
     /// The ROTATION sensor's z angle (degrees): set by `setPhysicalModel`,
     /// read by `getPhysicalModel`.
     pub rotation_z: Arc<Mutex<f32>>,
+    /// The device clipboard: set by `setClipboard`, read by `getClipboard`.
+    pub clipboard: Arc<Mutex<String>>,
+    /// When set, clipboard calls fail (an image without a clipboard service).
+    pub fail_clipboard: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, `setClipboard` answers but the text is not kept.
+    pub drop_clipboard_sets: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Fake {
@@ -253,20 +259,40 @@ impl EmulatorController for Fake {
 
     async fn set_clipboard(
         &self,
-        _request: tonic::Request<pb::ClipData>,
+        request: tonic::Request<pb::ClipData>,
     ) -> Result<tonic::Response<()>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        let text = request.into_inner().text;
+        // Only the size is logged: the text never goes into a log.
+        self.record(format!("set_clipboard len={}", text.len()));
+        if self
+            .fail_clipboard
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(tonic::Status::unimplemented("no clipboard service"));
+        }
+        if !self
+            .drop_clipboard_sets
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && let Ok(mut c) = self.clipboard.lock()
+        {
+            *c = text;
+        }
+        Ok(tonic::Response::new(()))
     }
 
     async fn get_clipboard(
         &self,
         _request: tonic::Request<()>,
     ) -> Result<tonic::Response<pb::ClipData>, tonic::Status> {
-        Err(tonic::Status::unimplemented(
-            "not part of the fake emulator",
-        ))
+        self.record("get_clipboard".to_string());
+        if self
+            .fail_clipboard
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(tonic::Status::unimplemented("no clipboard service"));
+        }
+        let text = self.clipboard.lock().map(|c| c.clone()).unwrap_or_default();
+        Ok(tonic::Response::new(pb::ClipData { text }))
     }
 
     async fn stream_clipboard(

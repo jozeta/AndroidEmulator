@@ -14,7 +14,11 @@ mod adbline;
 pub(crate) use adbline::split_line;
 mod apps;
 mod backup;
+mod clipboard;
 pub use backup::{BACKUP_CAP, BACKUP_KEY_PREFIX, NOT_INCLUDED, backup_key};
+pub use clipboard::{
+    ClipboardState, MAX_SHOWN_BYTES as MAX_CLIPBOARD_SHOWN, UNAVAILABLE as CLIPBOARD_UNAVAILABLE,
+};
 mod dbcopy;
 pub use dbcopy::DB_COPY_CAP;
 pub(crate) use dbcopy::{DbCopy, STALE_DB_AGE, copies_dir, sweep_stale_copies};
@@ -246,6 +250,12 @@ pub enum ToolCommand {
         local: Vec<PathBuf>,
         remote_dir: String,
     },
+    /// Reads the device clipboard (through the emulator, only when asked);
+    /// answers `Clipboard`.
+    ClipboardGet,
+    /// Sets the device clipboard to this text (at most 4 KiB, set only on an
+    /// explicit user action) and reads it back; answers `Clipboard`.
+    ClipboardSet(String),
     ListProcesses,
     /// What one process has open (answered by `ProcessDetail`).
     ProcessDetail(u32),
@@ -452,6 +462,8 @@ pub enum ToolUpdate {
         path: String,
         resolved: String,
     },
+    /// The answer of `ClipboardGet` and `ClipboardSet`.
+    Clipboard(ClipboardState),
     Processes(Vec<ProcessInfo>),
     /// The answer of `ProcessDetail`.
     ProcessDetail(Box<ProcessDetail>),
@@ -1185,6 +1197,8 @@ async fn run(
         ToolCommand::Pull(remote) => files::pull(core, id, &remote).await,
         ToolCommand::PullFolder(remote) => files::pull_folder(core, id, &remote).await,
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
+        ToolCommand::ClipboardGet => clipboard::get(core, id).await,
+        ToolCommand::ClipboardSet(text) => clipboard::set(core, id, &text).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,
         ToolCommand::ProcessDetail(pid) => processes::detail(core, id, pid).await,
         ToolCommand::KillProcess(pid) => processes::kill(core, id, pid).await,

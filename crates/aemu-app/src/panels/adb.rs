@@ -4,6 +4,7 @@
 //! shell's, and the buffer keeps the newest [`ADB_MAX_LINES`] lines.
 
 use super::adb_complete::{PRESETS, Preset, common_prefix, complete, fill_preset};
+use super::clipboard::ClipboardView;
 use super::lines::{ONE_LINE, Row, SHELL_INPUT_MAX, output_ui, tool};
 use super::text::sanitize;
 use crate::theme;
@@ -61,6 +62,8 @@ pub struct AdbView {
     pub running: bool,
     /// Why the last typed line was refused here, if it was.
     pub refused: Option<&'static str>,
+    /// The Clipboard section.
+    pub clipboard: ClipboardView,
 }
 
 impl AdbView {
@@ -302,6 +305,7 @@ impl AdbView {
     pub fn device_stopped(&mut self) {
         self.running = false;
         self.pending = None;
+        self.clipboard.device_stopped();
     }
 
     /// `context` is the app the tabs are scoped to (for the presets) and
@@ -337,6 +341,7 @@ impl AdbView {
             );
         });
         self.flush_history(id, out);
+        self.clipboard.ui(ui, id, out);
         ui.add_space(2.0);
         if let Some(why) = self.refused {
             let p = theme::palette_of(ui);
