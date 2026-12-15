@@ -4,16 +4,15 @@
 //! 10-minute limit end the adb child.
 
 use super::adbline::{plan, split_line};
-use super::files::{ensure_exports, make_private};
+use super::files::{candidate, ensure_exports};
 use super::flow::Flow;
 use super::{
     AdbExit, Batch, SHELL_BATCH_MAX, SHELL_BATCH_WAIT, ToolUpdate, adbd_restarted, plain_target,
 };
-use crate::media::safe_file_name;
+use crate::media::timestamp;
 use crate::state::{SharedCore, uerr};
-use aemu_adb::LineStream;
+use aemu_adb::{AdbError, LineStream, TransferLimits};
 use aemu_sdk::UserError;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -58,17 +57,10 @@ async fn run_command(
     let exports = ensure_exports(core)?;
     let plan = plan(&args, &exports).map_err(|e| refused(&e))?;
     let (adb, serial, _) = plain_target(core, id).await?;
-    let (argv, outputs) = plan.materialize(&exports).map_err(|e| {
-        uerr(
-            "Couldn't prepare the exports folder",
-            "Check that your Downloads folder exists and is writable.",
-            e.to_string(),
-        )
-    })?;
-    // Whatever ends this function (also a cancelled command), the folders end
-    // up private and the empty ones are gone.
-    let mut folders = OutputFolders::new(outputs);
-    let started = adb.run_user(&serial, argv).await;
+    if plan.bugreport {
+        return bugreport(&adb, &serial, &exports, &stop).await;
+    }
+    let started = adb.run_user(&serial, plan.argv()).await;
     let mut stream = match started {
         Ok(s) => s,
         Err(e) => {
@@ -92,90 +84,85 @@ async fn run_command(
         Outcome::Stopped => AdbExit::Stopped,
         Outcome::TimedOut => AdbExit::TimedOut,
     };
-    // Files that came from the device are for the owner only.
-    let (notes, saved) = folders.finish();
     if plan.restarts_adbd && exit == AdbExit::Code(0) {
         adbd_restarted(core, id);
     }
-    let mut updates = vec![];
-    if !notes.is_empty() {
-        updates.push(ToolUpdate::AdbOutput(notes));
-    }
-    updates.push(ToolUpdate::AdbDone { exit, saved });
-    Ok(updates)
+    Ok(vec![ToolUpdate::AdbDone {
+        exit,
+        saved: vec![],
+    }])
 }
 
-/// The folders a command writes into. Once it is over, or dropped before
-/// (the command was cancelled), they are cleaned of anything but regular
-/// files with safe names, made private, and removed if nothing is left.
-struct OutputFolders {
-    dirs: Vec<PathBuf>,
-}
-
-impl OutputFolders {
-    fn new(dirs: Vec<PathBuf>) -> Self {
-        Self { dirs }
-    }
-
-    /// Does the work now and disarms the guard. Returns notes for the user
-    /// and the folders that hold something.
-    fn finish(&mut self) -> (Vec<String>, Vec<PathBuf>) {
-        let mut notes = vec![];
-        let mut kept = vec![];
-        for dir in std::mem::take(&mut self.dirs) {
-            let dropped = drop_unsafe_entries(&dir);
-            if dropped > 0 {
-                notes.push(format!(
-                    "[left out {dropped} item(s) the device named unsafely in {}]",
-                    dir.display()
-                ));
+/// The bug report, taken by the app: `bugreportz -s` streamed through the
+/// capped exec-out path into `bugreport-<time>.zip` in the exports folder
+/// (0600), and checked to be a zip. adb's own `bugreport` is never used: it
+/// writes the files the device names. A device whose `bugreportz` has no `-s`
+/// (an old image) gets a message, not the other way.
+async fn bugreport(
+    adb: &aemu_adb::Adb,
+    serial: &str,
+    exports: &std::path::Path,
+    stop: &Notify,
+) -> Result<Vec<ToolUpdate>, UserError> {
+    let failed = |next: &str, details: String| uerr("Couldn't take the bug report", next, details);
+    let name = format!("bugreport-{}.zip", timestamp());
+    // The file is created exclusively; a clash moves on to the next name. A
+    // stop (or the future being dropped) ends adb and removes the file.
+    let mut n = 1;
+    let dest = loop {
+        let dest = exports.join(candidate(&name, n));
+        let copy = adb.exec_out_to_file(
+            serial,
+            &["bugreportz", "-s"],
+            &dest,
+            TransferLimits::DEFAULT,
+        );
+        let result = tokio::select! {
+            r = copy => r,
+            () = stop.notified() => {
+                return Ok(vec![ToolUpdate::AdbDone { exit: AdbExit::Stopped, saved: vec![] }]);
             }
-            if let Err(e) = make_private(&dir) {
-                notes.push(format!("[couldn't make {} private: {e}]", dir.display()));
-            }
-            // Only an empty folder can be removed this way.
-            if std::fs::remove_dir(&dir).is_err() {
-                kept.push(dir);
-            }
-        }
-        (notes, kept)
-    }
-}
-
-impl Drop for OutputFolders {
-    fn drop(&mut self) {
-        let _ = self.finish();
-    }
-}
-
-/// Removes from `dir` everything but regular files whose name is already a
-/// safe file name (adb names a bug report file after what the device says).
-/// Returns how many items were removed.
-fn drop_unsafe_entries(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut dropped = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let safe = std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file())
-            && name.to_str().is_some_and(|n| safe_file_name(n) == n);
-        if safe {
-            continue;
-        }
-        let path = entry.path();
-        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-        let removed = if is_dir {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
         };
-        match removed {
-            Ok(()) => dropped += 1,
-            Err(e) => tracing::warn!(error = %e, "could not remove an unsafe output item"),
+        match result {
+            Ok(_) => break dest,
+            Err(AdbError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {
+                n += 1;
+            }
+            Err(AdbError::TooLarge { .. }) => {
+                return Err(failed("The report is larger than 2 GiB.", String::new()));
+            }
+            Err(e @ AdbError::DiskLow { .. }) => {
+                return Err(failed("Free some disk space and try again.", e.to_string()));
+            }
+            Err(e) => {
+                return Err(failed("Try again in a moment.", e.to_string()));
+            }
         }
+    };
+    if !is_zip(&dest) {
+        let line = aemu_adb::first_line(&dest);
+        if let Err(e) = std::fs::remove_file(&dest) {
+            tracing::warn!(error = %e, "could not remove a failed bug report");
+        }
+        return Err(failed(
+            "This device's bugreportz doesn't support streaming (-s), so the report can't be taken here. Use a newer system image.",
+            line,
+        ));
     }
-    dropped
+    Ok(vec![ToolUpdate::AdbDone {
+        exit: AdbExit::Code(0),
+        saved: vec![dest],
+    }])
+}
+
+/// Whether the file starts like a zip (`PK\x03\x04`).
+fn is_zip(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && head == *b"PK\x03\x04"
 }
 
 /// Why [`drive`] stopped.
@@ -328,57 +315,17 @@ mod tests {
     }
 
     #[test]
-    fn empty_output_folders_are_removed_and_the_others_kept() {
+    fn only_a_real_zip_counts_as_a_bug_report() {
         let dir = tempfile::tempdir().unwrap();
-        let empty = dir.path().join("empty");
-        let full = dir.path().join("full");
-        std::fs::create_dir(&empty).unwrap();
-        std::fs::create_dir(&full).unwrap();
-        std::fs::write(full.join("f"), "x").unwrap();
-        let (notes, kept) = OutputFolders::new(vec![empty.clone(), full.clone()]).finish();
-        assert_eq!((notes, kept), (vec![], vec![full]));
-        assert!(!empty.exists());
-    }
-
-    #[test]
-    fn a_cancelled_command_still_leaves_private_files_and_no_empty_folder() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let full = dir.path().join("full");
-        let empty = dir.path().join("empty");
-        std::fs::create_dir(&full).unwrap();
-        std::fs::create_dir(&empty).unwrap();
-        let file = full.join("report.zip");
-        std::fs::write(&file, "x").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        // The guard is dropped without `finish`, as when the task is aborted.
-        drop(OutputFolders::new(vec![full.clone(), empty.clone()]));
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&file), 0o600);
-        assert_eq!(mode(&full), 0o700);
-        assert!(!empty.exists());
-    }
-
-    #[test]
-    fn only_regular_files_with_safe_names_stay_in_an_output_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out");
-        std::fs::create_dir(&out).unwrap();
-        std::fs::write(out.join("bugreport-2026-12-15.zip"), "ok").unwrap();
-        std::fs::write(out.join("bad name?.zip"), "x").unwrap();
-        std::fs::write(out.join("con.txt"), "x").unwrap();
-        std::fs::write(out.join(".hidden"), "x").unwrap();
-        std::fs::create_dir(out.join("sub")).unwrap();
-        std::fs::write(out.join("sub/inner"), "x").unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", out.join("link")).unwrap();
-        let (notes, kept) = OutputFolders::new(vec![out.clone()]).finish();
-        assert_eq!(kept, std::slice::from_ref(&out));
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("5 item(s)"), "{notes:?}");
-        let left: Vec<_> = std::fs::read_dir(&out)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(left, ["bugreport-2026-12-15.zip"]);
+        let (ok, bad, short) = (
+            dir.path().join("ok"),
+            dir.path().join("bad"),
+            dir.path().join("short"),
+        );
+        std::fs::write(&ok, b"PK\x03\x04rest").unwrap();
+        std::fs::write(&bad, b"usage: bugreportz").unwrap();
+        std::fs::write(&short, b"PK").unwrap();
+        assert!(is_zip(&ok) && !is_zip(&bad) && !is_zip(&short));
+        assert!(!is_zip(&dir.path().join("missing")));
     }
 }

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 pub const ADB_MAX_LINES: usize = 2_000;
 
 /// Shown under the header.
-pub const ADB_HINT: &str = "Type adb arguments and press Enter, for example: devices, install app.apk, shell dumpsys battery, forward tcp:8080 tcp:8080. Commands run on this device only. Relative file names start in Downloads/AndroidEmulator, and bug reports are saved there in a new folder.";
+pub const ADB_HINT: &str = "Type adb arguments and press Enter, for example: devices, install app.apk, shell dumpsys battery, forward tcp:8080 tcp:8080. Commands run on this device only. Relative file names start in Downloads/AndroidEmulator, and bug reports are saved there as a zip.";
 
 /// Shown when Enter is pressed while a command runs.
 pub const STILL_RUNNING: &str = "A command is still running. Press Stop, or wait for it to end.";

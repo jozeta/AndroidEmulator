@@ -3,9 +3,8 @@
 //! run. The command always runs on this device, against the app's own adb
 //! server; local files are read from and written to the exports folder only
 //! (installs and pushes may also read absolute paths the user typed). Nothing
-//! here touches the disk except [`Plan::materialize`].
+//! here touches the disk.
 
-use super::files::reserve;
 use crate::media::safe_file_name;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -110,9 +109,6 @@ fn push_escaped(
 pub(crate) enum Part {
     /// Passed as it is.
     Lit(OsString),
-    /// A new folder in the exports folder, named `name` (made unique when the
-    /// command is run): a bugreport writes into it.
-    OutDir(String),
 }
 
 /// A checked command, ready to run as `adb -s <serial> <parts>`.
@@ -122,28 +118,20 @@ pub(crate) struct Plan {
     /// The command restarts adbd (root, unroot, reboot): what the app knows
     /// about the device's adbd is out of date afterwards.
     pub restarts_adbd: bool,
+    /// A bug report: adb's own `bugreport` is never run (it lets the device
+    /// name the files it writes); the app streams `bugreportz -s` itself.
+    pub bugreport: bool,
 }
 
 impl Plan {
-    /// The arguments to run, with the output folders created (private, new
-    /// names) in `exports`; and those folders.
-    pub(crate) fn materialize(
-        &self,
-        exports: &Path,
-    ) -> std::io::Result<(Vec<OsString>, Vec<PathBuf>)> {
-        let mut args = Vec::with_capacity(self.parts.len());
-        let mut outputs = Vec::new();
-        for part in &self.parts {
-            match part {
-                Part::Lit(a) => args.push(a.clone()),
-                Part::OutDir(name) => {
-                    let dir = reserve(exports, name, true)?;
-                    args.push(dir.clone().into_os_string());
-                    outputs.push(dir);
-                }
-            }
-        }
-        Ok((args, outputs))
+    /// The arguments to run.
+    pub(crate) fn argv(&self) -> Vec<OsString> {
+        self.parts
+            .iter()
+            .map(|p| match p {
+                Part::Lit(a) => a.clone(),
+            })
+            .collect()
     }
 }
 
@@ -169,6 +157,7 @@ pub(crate) fn plan(args: &[String], exports: &Path) -> Result<Plan, String> {
     let lits = |a: &[String]| a.iter().map(|s| Part::Lit(s.into())).collect::<Vec<_>>();
     let mut parts = vec![Part::Lit(cmd.into())];
     let mut restarts_adbd = false;
+    let mut bugreport = false;
     match cmd {
         "shell" => {
             let mut k = 0;
@@ -256,15 +245,16 @@ pub(crate) fn plan(args: &[String], exports: &Path) -> Result<Plan, String> {
         "bugreport" => {
             if rest.iter().any(|a| a.starts_with('-')) || rest.len() > 1 {
                 return Err(
-                    "Use: bugreport (the report is saved in a new folder of the exports folder)"
+                    "Use: bugreport (the report is saved as a zip in the exports folder)"
                         .into(),
                 );
             }
-            let name = match rest.first() {
-                Some(d) => dest_name(d, exports)?,
-                None => None,
-            };
-            parts.push(Part::OutDir(name.unwrap_or_else(|| "bugreport".into())));
+            // A typed destination is still checked, but the report always
+            // goes to `bugreport-<time>.zip` in the exports folder.
+            if let Some(d) = rest.first() {
+                dest_name(d, exports)?;
+            }
+            bugreport = true;
         }
         "forward" | "reverse" => {
             check_forward(cmd, rest)?;
@@ -279,6 +269,7 @@ pub(crate) fn plan(args: &[String], exports: &Path) -> Result<Plan, String> {
     Ok(Plan {
         parts,
         restarts_adbd,
+        bugreport,
     })
 }
 
@@ -385,9 +376,8 @@ fn local_file(arg: &str, exports: &Path) -> Result<PathBuf, String> {
     Ok(exports.join(p))
 }
 
-/// The folder name for a typed destination of a bugreport: its last
-/// name, made safe; `None` for `.` (no name). A destination outside the
-/// exports folder is refused.
+/// Checks a typed destination of a bugreport: it must be inside the exports
+/// folder. Returns its last name, made safe (`None` for `.`).
 fn dest_name(arg: &str, exports: &Path) -> Result<Option<String>, String> {
     let p = Path::new(arg);
     let outside = || {
@@ -487,7 +477,6 @@ mod tests {
             .iter()
             .map(|p| match p {
                 Part::Lit(a) => a.to_string_lossy().into_owned(),
-                Part::OutDir(n) => format!("<out:{n}>"),
             })
             .collect()
     }
@@ -729,42 +718,24 @@ mod tests {
     }
 
     #[test]
-    fn bugreport_always_writes_into_a_new_exports_folder() {
-        let p = plan_of("bugreport").unwrap();
-        assert_eq!(lits(&p), ["bugreport", "<out:bugreport>"]);
-        let p = plan_of("bugreport report1").unwrap();
-        assert_eq!(lits(&p), ["bugreport", "<out:report1>"]);
-        let p = plan_of("bugreport .").unwrap();
-        assert_eq!(lits(&p), ["bugreport", "<out:bugreport>"]);
-        let p = plan_of("bugreport \"..hidden:name\"").unwrap();
-        assert_eq!(lits(&p), ["bugreport", "<out:hidden_name>"]);
+    fn bugreport_is_ours_with_or_without_a_destination() {
+        for line in [
+            "bugreport",
+            "bugreport report1",
+            "bugreport .",
+            "bugreport \"..hidden:name\"",
+        ] {
+            let p = plan_of(line).unwrap();
+            assert!(p.bugreport, "{line}");
+            assert_eq!(lits(&p), ["bugreport"], "{line}");
+        }
+        assert!(!plan_of("devices").unwrap().bugreport);
         for outside in ["/tmp/x", "../x", "a/../../x", "/exports/../etc"] {
             let why = refused(&format!("bugreport {outside}"));
             assert!(why.contains("exports folder"), "{outside}: {why}");
         }
         assert!(refused("bugreport /etc/x").contains("exports folder"));
         assert!(refused("bugreport -x").contains("Use: bugreport"));
-    }
-
-    #[test]
-    fn output_folders_are_new_private_and_unique() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = plan(&args("bugreport"), tmp.path()).unwrap();
-        let (a, out_a) = p.materialize(tmp.path()).unwrap();
-        let (b, out_b) = p.materialize(tmp.path()).unwrap();
-        assert_eq!(out_a, [tmp.path().join("bugreport")]);
-        assert_eq!(out_b, [tmp.path().join("bugreport-2")]);
-        assert_eq!(a.last().unwrap(), tmp.path().join("bugreport").as_os_str());
-        assert_eq!(
-            b.last().unwrap(),
-            tmp.path().join("bugreport-2").as_os_str()
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&out_a[0]).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o700);
-        }
     }
 
     #[test]

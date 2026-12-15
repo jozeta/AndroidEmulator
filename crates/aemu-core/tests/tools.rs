@@ -1785,47 +1785,70 @@ fn closing_the_tools_ends_the_adb_command_silently() {
     h.quit(true);
 }
 
+/// A fake device whose `bugreportz -s` streams a (tiny) zip.
+fn bugreportz_zip() -> AdbRule {
+    AdbRule::ok("*exec-out*\"'bugreportz' '-s'\"*", "PK\u{3}\u{4}report")
+}
+
 #[test]
-fn a_bugreport_lands_in_a_new_private_folder_of_the_exports_folder() {
-    let mut h = Harness::new();
-    // A fake bugreport: writes a file into the destination folder it was
-    // given (the last argument).
-    h.with_adb(&[AdbRule::ok("*bugreport*", "")
-        .then("for last; do :; done; echo data > \"$last/x.txt\"; echo 'done'")]);
-    let id = h.running(DeviceKind::Research);
-    let (out, end) = adb_line(&mut h, &id, "bugreport mine");
-    assert_eq!(out, ["done"]);
-    let ToolUpdate::AdbDone {
-        exit: AdbExit::Code(0),
-        saved,
-    } = end
-    else {
-        panic!("{end:?}");
-    };
-    assert_eq!(saved, [h.exports().join("AndroidEmulator").join("mine")]);
-    let file = saved[0].join("x.txt");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "data\n");
+fn a_bugreport_is_streamed_by_us_into_a_private_zip_and_adbs_bugreport_never_runs() {
     use std::os::unix::fs::PermissionsExt;
-    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&file), 0o600);
-    assert_eq!(mode(&saved[0]), 0o700);
-    // The same name again gets a new folder.
-    let (_, end) = adb_line(&mut h, &id, "bugreport mine");
-    let ToolUpdate::AdbDone { saved, .. } = end else {
+    let mut h = Harness::new();
+    // adb's own `bugreport` would let a hostile device name the files it
+    // writes; this one drops a file outside to prove it never runs.
+    let evil = h.tmp.path().join("evil");
+    h.with_adb(&[
+        bugreportz_zip(),
+        AdbRule::ok("*bugreport*", "").then(&format!("echo no > '{}'", evil.display())),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    // With and without a typed destination the same thing happens.
+    for line in ["bugreport", "bugreport mine"] {
+        let (_, end) = adb_line(&mut h, &id, line);
+        let ToolUpdate::AdbDone {
+            exit: AdbExit::Code(0),
+            saved,
+        } = end
+        else {
+            panic!("{end:?}");
+        };
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        let name = saved[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("bugreport-") && name.ends_with(".zip"),
+            "{name}"
+        );
+        assert_eq!(
+            saved[0].parent().unwrap(),
+            h.exports().join("AndroidEmulator")
+        );
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), b"PK\x03\x04report");
+        let mode = std::fs::metadata(&saved[0]).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert!(!evil.exists());
+    assert!(!argv(&h.adb_log).iter().any(|a| a == "bugreport"));
+    h.quit(true);
+}
+
+#[test]
+fn a_device_that_cannot_stream_a_bugreport_gets_a_clear_message_and_no_fallback() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(
+            "*exec-out*\"'bugreportz' '-s'\"*",
+            "usage: bugreportz [-h | -v]\n",
+        ),
+        AdbRule::ok("*bugreport*", ""),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    let (_, end) = adb_line(&mut h, &id, "bugreport");
+    let ToolUpdate::AdbFailed(e) = end else {
         panic!("{end:?}");
     };
-    assert_eq!(saved, [h.exports().join("AndroidEmulator").join("mine-2")]);
-    // A command that wrote nothing leaves no empty folder behind.
-    h.with_adb(&[AdbRule::ok("*bugreport*", "").exit(1)]);
-    let (_, end) = adb_line(&mut h, &id, "bugreport gone");
-    let ToolUpdate::AdbDone {
-        exit: AdbExit::Code(1),
-        saved,
-    } = end
-    else {
-        panic!("{end:?}");
-    };
-    assert!(saved.is_empty() && !h.exports().join("AndroidEmulator").join("gone").exists());
+    assert!(e.next_step.contains("doesn't support"), "{e:?}");
+    assert!(names(&h.exports().join("AndroidEmulator")).is_empty());
+    assert!(!argv(&h.adb_log).iter().any(|a| a == "bugreport"));
     h.quit(true);
 }
 
