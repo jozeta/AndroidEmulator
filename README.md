@@ -359,21 +359,46 @@ dropped. The newest 20 000 lines are kept; the header says how many older ones
 were dropped. If the stream can't start, the tab says so and **Reconnect** starts it again. In a text
 field, Escape only leaves the field; the next Escape goes to the device as Back.
 
-**Processes.** The Processes tab lists the device's processes (PID, PPID, state, user, name) and
-refreshes every 3 seconds while the tab shows; **Refresh** asks at once, and if a refresh fails the
-list stops refreshing until you press it. While the pointer is on the list a newer list waits, so
-rows don't move under it (the header says so) and shows when the pointer leaves. Click a column's
-title to sort by it and click it again to reverse (equal rows stay in pid order); filter by name,
-user or an exact pid. Click a row to select it (the selection follows the process). **Stop app**
-(on app processes) force-stops the app after you confirm. **Kill** sends SIGTERM after you confirm
-(never to process 0 or 1); a process that is still there after two seconds gets SIGKILL, and the
-notice says what happened ("Process N didn't stop" if even that failed). It needs root, so it works
-on Research devices only (on Play Store devices it is disabled, with the reason on hover). CPU,
-memory and a process tree are not shown.
+**Processes.** The Processes tab shows the device's processes in a table and refreshes every 3
+seconds while the tab shows; **Refresh** asks at once, and if a refresh fails the list stops
+refreshing until you press it. The columns are **PID**, **Name** (app processes in normal text,
+system and native ones dimmed), **User**, **S** (the state letter; hover the title for what R, S,
+D, Z and T mean, or a cell for its meaning), **CPU %** (averaged since the process started, as
+`ps` reports it, not its use right now), **Mem MB** (resident memory, RSS) and **PPID**. Numbers
+are right-aligned in a fixed-width font so digits line up. Click a column's title to sort by it
+(an arrow shows the direction) and click it again to reverse; equal rows stay in pid order and an
+unknown CPU or memory value counts as the least. Drag the line between two titles to make a column
+wider or narrower (the widths are kept while the app runs); **Name** takes the rest of the room.
+Rows are striped, as high as the Logcat rows, and only the rows on screen are drawn, so thousands
+of processes stay smooth. Filter by name, user or an exact pid. **Tree** shows each process under
+the one that started it, with a triangle to expand or collapse it; the first time it is turned on
+every process with children is expanded, and what you collapse stays collapsed across refreshes.
+While a filter is on, the tree shows the matches with all their parents. A process whose parent
+isn't listed, or that is (on a hostile device) its own parent or in a loop of parents, is shown at
+the top level, so every process appears once; the tree shows at most 5000 rows and stops indenting
+at 64 levels. **This app only** (enabled once an app context is chosen; otherwise the hover says
+"Pick an app first") shows only the context app's processes (`com.example.notes` and
+`com.example.notes:sync`) and the processes they started. While the pointer is on the table a
+newer list waits, so rows don't move under it (the count line says so), and shows when the pointer
+leaves. Click a row to select it (the selection follows the process; Up and Down move it once the
+list has the keyboard); the bar above the table then offers **Stop app…** (on app processes:
+force-stops the app after you confirm) and **Kill…** (sends SIGTERM after you confirm, never to
+process 0 or 1; a process that is still there after two seconds gets SIGKILL, and the notice says
+what happened, "Process N didn't stop" if even that failed). Kill needs root, so it works on
+Research devices only (on Play Store devices it is disabled, with the reason on hover). The memory
+and CPU columns need a `ps` that knows `RSS` and `%CPU`; an older one is asked for the other
+columns and those two show "—".
 
-**Files.** The Files tab browses the device's folders. Both kinds of device start at `/sdcard`
-(Play Store devices can't read system folders). Click a folder's name, or double-click anywhere on
-its row, to open it; click a row to select it and press Enter to open the selected folder. Each
+**Files.** The Files tab browses the device's folders in a table like the Processes one: **Name**
+(with a small glyph for a folder, file, link or other item; a link shows "→ target" dimmed when the
+device said where it points; hidden dot-files are slightly dimmed), **Size** (right-aligned, KB,
+MB, GB; "—" for folders) and **Modified**, plus **Mode**, **Owner**, **Group** and **SELinux
+label** with **Columns** on. Folders always come first; click a title to sort by it (Name at first)
+and again to reverse, and drag the lines between titles to resize the columns. Both kinds of device
+start at `/sdcard` (Play Store devices can't read system folders). Click a row to select it; the bar
+above the table then offers **Open** (a folder or link) or **View** (a file), **Pull**,
+**Rename…**, **Delete…** and a **…** menu with Copy path. Double-click a row, or press Enter on
+the selected one, to open the folder or view the file. Each
 part of the path is a button, **Back**, **Forward**, **Up** and **Refresh** walk the folders you
 visited, and the quick links jump to Storage, Download, `/data/local/tmp` and (Research devices
 only, with root) `/data/data`; or type a folder in the path field and press Enter. While a folder
@@ -384,8 +409,8 @@ copies files from your computer to the folder on show, and so does dropping file
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
 Pulling a folder asks first, because its size isn't known; it is copied as files and folders only (links are skipped and the notice says how many) and stops at 2 GiB or 100,000 items. If the copy ends early (for example the device couldn't read a file), what arrived is kept and the notice says "The copy stopped early". A single file is read as one stream, so a folder can't be pulled as a file. An item whose name can't be told apart from a link's target is greyed out. A pull also stops when the free disk space can't be read. Lists show the first 5000 entries of a folder.
 
-**View a file.** Double-click a file's row (or select it and press Enter, or choose **View** in its
-**...** menu) to read it in the Files tab; **Back** (or Escape) returns to the list. The viewer reads
+**View a file.** Double-click a file's row (or select it and press Enter, or choose **View** in
+the bar above the list) to read it in the Files tab; **Back** (or Escape) returns to the list. The viewer reads
 the first 4 MiB of the file on the device (with `run-as` inside a debuggable app's data on a Play
 Store device) and says "Showing the first 4 MiB" when the file is longer. It picks a view by the
 file's start and name: **Text** for UTF-8 text, **Hex** (offset, bytes and characters, 16 per row)
@@ -415,8 +440,8 @@ and "Some files couldn't be read" when the device refused some. On Play Store de
 work only where the Files tab can read: shared storage, and a debuggable app's data folder (they
 are disabled, with the reason as hover text, for an app that isn't debuggable).
 
-**Manage files.** The **...** button on a file's row opens a menu with Open, Rename, Delete, Pull and
-Copy path. **Rename...** turns the name into a field in its row: Enter confirms, Escape (or clicking
+**Manage files.** Select a row, then use the bar above the list: Open or View, Pull, Rename,
+Delete, and Copy path in its **…** menu. **Rename...** turns the name into a field in its row: Enter confirms, Escape (or clicking
 elsewhere) cancels; a name with a `/`, a control character, `.` or `..`, or one longer than 255
 bytes is refused, and an existing name is never replaced (the notice says so). **Delete...** asks
 first, naming the item (for a folder: "and everything inside it"), and can't be undone. **New
