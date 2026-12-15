@@ -535,10 +535,15 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             }
             return;
         }
-        ToolCommand::ShellLine(line) => {
-            if let Err(e) = shell::queue(core, &id, line) {
+        ToolCommand::ShellInput(bytes) => {
+            if let Err(e) = shell::queue_input(core, &id, bytes) {
                 emit(core, &id, ToolUpdate::Failed(e));
             }
+            return;
+        }
+        ToolCommand::ShellResize { rows, cols } => {
+            // A resize with no session open is nothing to report.
+            shell::queue_resize(core, &id, *rows, *cols);
             return;
         }
         ToolCommand::AdbStop => {
