@@ -8,7 +8,7 @@ use super::Busy;
 use crate::model::format_bytes;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    Command, DeviceKind, LIKELY_RULE, MAX_FINDINGS, MAX_RECENT_MINUTES, RecentListing,
+    Command, DeviceKind, LIKELY_RULE, MAX_FINDINGS, MAX_RECENT_MINUTES, RecentListing, SEARCH_KEY,
     SECRET_RULES, SecretFinding, ToolCommand, sanitize_line,
 };
 use egui::{Button, CollapsingHeader, Label, RichText, ScrollArea, TextEdit, TextStyle, Ui};
@@ -20,7 +20,7 @@ const PATH_LIMIT: usize = 120;
 /// Most rows shown at a time before the list scrolls.
 const LIST_HEIGHT: f32 = 260.0;
 /// Shown for a finding the host rules can't confirm.
-const LIKELY_LABEL: &str = "Likely secret (long line)";
+const LIKELY_LABEL: &str = "Likely secret (start of a long line)";
 /// Shown on Play Store devices where nothing of `/data` is readable as a whole.
 const PLAY_STORE_DATA: &str = "Play Store devices can't read this folder: open one app's folder (a debuggable app) or use a Research device.";
 /// Shown when the app that owns the folder isn't debuggable.
@@ -243,7 +243,7 @@ impl FindView {
                     if searching {
                         ui.spinner();
                         if ui.small_button("Stop").clicked() {
-                            ask(ToolCommand::CancelTransfer, out);
+                            ask(ToolCommand::CancelAction(SEARCH_KEY.to_owned()), out);
                         }
                     }
                 });
@@ -372,7 +372,12 @@ fn secret_list(ui: &mut Ui, id: &str, s: &SecretResult) -> Option<FindAction> {
                 );
                 // No hover text: the path is the only thing a row says twice,
                 // and the excerpt must not be copied anywhere else.
-                if ui.add(Button::new(head).frame(false)).clicked() {
+                let row = ui.add_enabled(f.openable, Button::new(head).frame(false));
+                if !f.openable {
+                    row.on_disabled_hover_text(
+                        "This file's name has characters that can't be shown or opened safely.",
+                    );
+                } else if row.clicked() {
                     action = Some(FindAction::Open(f.path.clone()));
                 }
                 ui.add(Label::new(RichText::new(&f.excerpt).monospace().small()).truncate());
@@ -443,6 +448,7 @@ mod tests {
             "/sdcard".into(),
             vec![SecretFinding {
                 path: "/sdcard/a\u{1b}.txt".into(),
+                openable: false,
                 line: 3,
                 rule: LIKELY_RULE,
                 excerpt: "password=abcdefgh".into(),
@@ -466,6 +472,7 @@ mod tests {
             "/sdcard".into(),
             vec![SecretFinding {
                 path: "/sdcard/a.txt".into(),
+                openable: true,
                 line: 1,
                 rule: "password",
                 excerpt: "password=abcdefgh".into(),

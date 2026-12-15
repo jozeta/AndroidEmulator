@@ -2758,7 +2758,7 @@ fn read_file_refuses_a_path_that_could_be_an_option() {
 // ---- Files: recently modified, and the secret search ----
 
 fn grep_rule(out: &str) -> AdbRule {
-    AdbRule::ok("*exec-out*\"grep -rIniEH\"*", out)
+    AdbRule::ok("*exec-out*\"find -P\"*", out)
 }
 
 /// Prints the marker (the argument after the folder `dir`) and then `status`
@@ -2804,7 +2804,7 @@ fn search_confirms_hits_on_the_host_and_names_the_folder() {
 fn empty_output_means_no_findings_not_an_error() {
     let mut h = Harness::new();
     // grep exits 1 when nothing matched; the script still prints the marker.
-    h.with_adb(&[grep_rule("").then(&marker_and_status("/sdcard", "1"))]);
+    h.with_adb(&[grep_rule("").then(&marker_and_status("/sdcard", "0"))]);
     let id = h.running(DeviceKind::Research);
     search(&h, &id, "/sdcard");
     match h.wait_tool(&id, any_update) {
@@ -2821,10 +2821,7 @@ fn empty_output_means_no_findings_not_an_error() {
 #[test]
 fn unreadable_files_make_a_note_but_not_a_failure() {
     let mut h = Harness::new();
-    h.with_adb(
-        &[grep_rule("grep: /sdcard/Android/data: Permission denied\n")
-            .then(&marker_and_status("/sdcard", "2"))],
-    );
+    h.with_adb(&[grep_rule("").then(&marker_and_status("/sdcard", "1"))]);
     let id = h.running(DeviceKind::Research);
     search(&h, &id, "/sdcard");
     assert!(matches!(
@@ -2862,15 +2859,18 @@ fn search_errors_do_not_echo_matches() {
     // No marker: the script never ran to its end. The output holds a hit
     // line (a secret) and then the device's error.
     h.with_adb(&[grep_rule(
-        "/sdcard/a.txt:1:password=hunter2hunter2\ngrep: /sdcard/b: Permission denied\n",
+        "\0/sdcard/a\n.txt\x001:password=hunter2hunter2\ngrep: /sdcard/b: Permission denied\n",
     )]);
     let id = h.running(DeviceKind::Research);
     search(&h, &id, "/sdcard");
     match h.wait_tool(&id, any_update) {
         ToolUpdate::Failed(e) => {
-            assert_eq!(e.details.trim(), "grep: /sdcard/b: Permission denied");
+            // Fixed text only: nothing of the device's output is shown.
+            assert_eq!(e.details.trim(), "The search stopped before it finished.");
             let all = format!("{e:?}");
             assert!(!all.contains("hunter2"), "{all}");
+            assert!(!all.contains("Permission denied"), "{all}");
+            assert!(!all.contains("a\\n.txt"), "{all}");
         }
         other => panic!("expected a failure, got {other:?}"),
     }
@@ -2881,7 +2881,7 @@ fn search_errors_do_not_echo_matches() {
 fn a_grep_that_failed_to_run_reports_its_status_and_not_the_hits() {
     let mut h = Harness::new();
     h.with_adb(&[grep_rule(
-        "/sdcard/a.txt:1:password=hunter2hunter2\nsh: grep: inaccessible or not found\n",
+        "\0/sdcard/a.txt\x001:password=hunter2hunter2\nsh: grep: inaccessible or not found\n",
     )
     .then(&marker_and_status("/sdcard", "127"))]);
     let id = h.running(DeviceKind::Research);
@@ -2889,7 +2889,7 @@ fn a_grep_that_failed_to_run_reports_its_status_and_not_the_hits() {
     match h.wait_tool(&id, any_update) {
         ToolUpdate::Failed(e) => {
             assert!(e.details.contains("127"), "{e:?}");
-            assert!(e.details.contains("inaccessible or not found"), "{e:?}");
+            assert!(!e.details.contains("inaccessible"), "{e:?}");
             assert!(!format!("{e:?}").contains("hunter2"), "{e:?}");
         }
         other => panic!("expected a failure, got {other:?}"),
@@ -2906,7 +2906,7 @@ fn search_in_a_non_debuggable_app_says_so() {
     match h.wait_tool(&id, any_update) {
         ToolUpdate::Failed(e) => {
             assert!(e.next_step.contains("Only debuggable apps"), "{e:?}");
-            assert!(e.details.contains("not debuggable"), "{e:?}");
+            assert!(!e.details.contains("run-as"), "{e:?}");
         }
         other => panic!("expected a failure, got {other:?}"),
     }
@@ -3000,6 +3000,81 @@ fn a_file_of_exactly_the_cap_is_not_flagged_truncated() {
             assert!(!truncated);
         }
         other => panic!("expected FileContent, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+#[test]
+fn system_roots_are_not_searched() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    for dir in ["/", "/proc", "/proc/1/fd", "/sys", "/dev/block"] {
+        search(&h, &id, dir);
+        match h.wait_tool(&id, any_update) {
+            ToolUpdate::Failed(e) => {
+                assert_eq!(e.title, "Pick a folder with app or user files", "{dir}")
+            }
+            other => panic!("expected a failure for {dir}, got {other:?}"),
+        }
+    }
+    assert!(!log_text(&h).contains("exec-out"));
+    h.quit(true);
+}
+
+#[test]
+fn the_device_script_refusing_a_root_is_a_plain_message() {
+    let mut h = Harness::new();
+    // A link led to /proc: the script answers status 98.
+    h.with_adb(&[grep_rule("").then(&marker_and_status("/sdcard/link", "98"))]);
+    let id = h.running(DeviceKind::Research);
+    search(&h, &id, "/sdcard/link");
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Failed(e) => assert_eq!(e.title, "Pick a folder with app or user files"),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    h.quit(true);
+}
+
+/// A search that takes a second to answer (the fake sleeps before printing).
+fn slow_search(h: &mut Harness) -> String {
+    h.with_adb(&[grep_rule("").then(&format!("sleep 1; {}", marker_and_status("/sdcard", "0")))]);
+    h.running(DeviceKind::Research)
+}
+
+#[test]
+fn cancel_action_stops_only_the_search() {
+    let mut h = Harness::new();
+    let id = slow_search(&mut h);
+    search(&h, &id, "/sdcard");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    tool(&h, &id, ToolCommand::CancelAction("find-secrets".into()));
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Done(text) => assert!(text.contains("stopped"), "{text}"),
+        other => panic!("expected the stop note, got {other:?}"),
+    }
+    // No result follows a stopped search: the next answer is the next
+    // command's (a refused path fails at once).
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    tool(&h, &id, ToolCommand::ReadFile { path: "-x".into() });
+    let next = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(next, ToolUpdate::FileReadFailed { .. }),
+        "{next:?}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn the_transfer_cancel_does_not_stop_a_search() {
+    let mut h = Harness::new();
+    let id = slow_search(&mut h);
+    search(&h, &id, "/sdcard");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    tool(&h, &id, ToolCommand::CancelTransfer);
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::SecretFindings { .. } => {}
+        other => panic!("the search should finish, got {other:?}"),
     }
     h.quit(true);
 }

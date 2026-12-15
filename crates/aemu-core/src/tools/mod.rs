@@ -134,6 +134,42 @@ impl FileOpRequest {
     }
 }
 
+/// The action key of the secret search (see `ToolCommand::action_key`).
+pub const SEARCH_KEY: &str = "find-secrets";
+
+/// Cancels the registered long commands whose action key `wanted` accepts,
+/// says `note` once and ends each one's action.
+fn cancel_registered(core: &SharedCore, id: &str, wanted: impl Fn(&str) -> bool, note: &str) {
+    let cancelled: Vec<_> = core
+        .live()
+        .get_mut(id)
+        .map(|l| {
+            let epochs: Vec<u64> = l
+                .transfers
+                .iter()
+                .filter(|(_, t)| wanted(&t.key))
+                .map(|(e, _)| *e)
+                .collect();
+            epochs
+                .into_iter()
+                .filter_map(|e| l.transfers.remove(&e))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !cancelled.is_empty() {
+        emit(core, id, ToolUpdate::Done(note.into()));
+    }
+    for t in cancelled {
+        t.cancel.cancel();
+        if let Some(task) = t.task
+            && !t.graceful
+        {
+            task.abort();
+        }
+        emit(core, id, ToolUpdate::ActionEnded(t.key));
+    }
+}
+
 /// A request for a tool on one device. Paths on the device are absolute.
 #[derive(Debug, Clone)]
 pub enum ToolCommand {
@@ -231,8 +267,11 @@ pub enum ToolCommand {
     },
     /// Empties the device's log buffers (`logcat -c`).
     ClearLogcat,
-    /// Cancels the running pulls, pushes and exports.
+    /// Cancels the running pulls, pushes and exports (not a search).
     CancelTransfer,
+    /// Stops the running command with this action key (see
+    /// `ToolCommand::action_key`), for now the secret search (`find-secrets`).
+    CancelAction(String),
 }
 
 impl ToolCommand {
@@ -247,7 +286,7 @@ impl ToolCommand {
             ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => format!("pull:{path}"),
             ToolCommand::Push { .. } => "push".to_string(),
             ToolCommand::RecentFiles { .. } => "find-recent".to_string(),
-            ToolCommand::SearchSecrets { .. } => "find-secrets".to_string(),
+            ToolCommand::SearchSecrets { .. } => SEARCH_KEY.to_string(),
             ToolCommand::KillProcess(pid) => format!("kill:{pid}"),
             ToolCommand::FileOp(op) => match op {
                 FileOpRequest::Delete(path) | FileOpRequest::Rename { path, .. } => {
@@ -687,23 +726,17 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             return;
         }
         ToolCommand::CancelTransfer => {
-            let cancelled: Vec<_> = core
-                .live()
-                .get_mut(&id)
-                .map(|l| l.transfers.drain().map(|(_, t)| t).collect())
-                .unwrap_or_default();
-            if !cancelled.is_empty() {
-                emit(core, &id, ToolUpdate::Done("Cancelled".into()));
-            }
-            for t in cancelled {
-                t.cancel.cancel();
-                if let Some(task) = t.task
-                    && !t.graceful
-                {
-                    task.abort();
-                }
-                emit(core, &id, ToolUpdate::ActionEnded(t.key));
-            }
+            // The file transfers; a search has its own stop (`CancelAction`).
+            cancel_registered(core, &id, |key| key != SEARCH_KEY, "Cancelled");
+            return;
+        }
+        ToolCommand::CancelAction(key) => {
+            let note = if key == SEARCH_KEY {
+                "Search stopped"
+            } else {
+                "Stopped"
+            };
+            cancel_registered(core, &id, |k| k == key, note);
             return;
         }
         ToolCommand::ShellInput(bytes) => {
@@ -858,6 +891,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 if !mine {
                     // Cancelled: the cancel already said so.
                     ended = false;
+                    if action_key.as_deref() == Some(SEARCH_KEY) {
+                        // A stopped search never answers.
+                        return;
+                    }
                 }
             }
             for update in updates {
@@ -966,6 +1003,7 @@ async fn run(
         | ToolCommand::CloseShell
         | ToolCommand::AdbStop
         | ToolCommand::CancelTransfer
+        | ToolCommand::CancelAction(_)
         | ToolCommand::CloseAll => Ok(vec![]),
     }
 }

@@ -121,10 +121,32 @@ pub struct RecentListing {
 /// Most minutes back [`Adb::find_recent`] looks: one week.
 pub const MAX_RECENT_MINUTES: u32 = 10_080;
 
-/// The device script of [`Adb::grep_secrets`]: `$1` is the folder (after `--`
-/// it can't be an option), `$2` the marker, the rest are `grep`'s own
-/// arguments. The marker and `grep`'s exit status follow its output.
-const GREP_SCRIPT: &str = r#"d="$1"; m="$2"; shift 2; grep -rIniEH "$@" -- "$d"; printf %s "$m$?""#;
+/// The device script of [`Adb::grep_secrets`]: `$1` is the folder, `$2` the
+/// marker, the rest are the arguments `secrets::grep_args()` makes (`-i`, then
+/// `-e <pattern>` pairs), which are joined into one newline-separated pattern.
+/// The folder is entered with `cd -P` and its real path (`pwd -P`) is used; `/`,
+/// `/proc`, `/sys` and `/dev` end the script with status 98 and an unopenable
+/// folder with 97. `find -P` (never through links) hands the files to one
+/// `sh`, which prints, for each file with a hit, a NUL, its path, a NUL and
+/// `grep -n`'s rows (NULs are removed from them, so a file can't forge a frame);
+/// errors go to `/dev/null`. `timeout 55` bounds the search where the device
+/// has it. The marker and the exit status end the output.
+const GREP_SCRIPT: &str = r#"d="$1"; m="$2"; shift 2
+P=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = -e ]; then
+    if [ -z "$P" ]; then P=$2; else P="$P
+$2"; fi
+    shift
+  fi
+  shift
+done
+cd -P -- "$d" 2>/dev/null || { printf %s "${m}97"; exit 0; }
+d=$(pwd -P)
+case "$d" in /|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*) printf %s "${m}98"; exit 0;; esac
+t=""; command -v timeout >/dev/null 2>&1 && t="timeout 55"
+$t find -P "$d" -type f -exec sh -c 'p=$1; shift; for f; do h=$(grep -InEi -e "$p" -- "$f" 2>/dev/null | tr -d "\000"); [ -n "$h" ] && printf "\0%s\0%s\n" "$f" "$h"; done; :' sh "$P" {} + 2>/dev/null
+printf %s "$m$?""#;
 
 /// Most output bytes of [`Adb::grep_secrets`] kept.
 pub const GREP_CAP: usize = 1024 * 1024;
@@ -716,7 +738,8 @@ impl Adb {
                 return Err(AdbError::DeviceRefused { reason });
             }
         }
-        let truncated = entries.len() > MAX_ITEMS;
+        // Output that hit the capture limit ends in a note: more files exist.
+        let truncated = entries.len() > MAX_ITEMS || exec.stdout.ends_with("[output truncated]");
         entries.truncate(MAX_ITEMS);
         Ok(RecentListing {
             entries,
@@ -1804,6 +1827,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn find_recent_says_when_the_output_hit_its_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cut = format!("{FIND_RECENT_LS}\n[output truncated]");
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*'find'*", &cut)]);
+        let l = adb.find_recent(S, &[], "/sdcard", 5).await.expect("ok");
+        assert!(l.truncated);
+        assert_eq!(l.entries.len(), 4);
+    }
+
+    #[tokio::test]
     async fn find_recent_uses_the_prefix_and_keeps_partial_output() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (adb, log) = adb_with(
@@ -1862,10 +1895,15 @@ mod tests {
         let a = argv(&log);
         let at = a.iter().position(|x| x == "'run-as'").expect("run-as");
         assert_eq!(&a[at..at + 4], ["'run-as'", "'com.x'", "'sh'", "'-c'"]);
-        assert!(a[at + 4].contains("grep -rIniEH"), "{a:?}");
-        assert!(a[at + 4].contains("-- \"$d\""), "{a:?}");
+        // The log has one line per line of the script (it holds line breaks).
+        let tail = a.len() - 6;
+        let script = a[at + 4..tail].join("\n");
+        assert!(script.contains("find -P \"$d\" -type f"), "{a:?}");
+        assert!(script.contains("cd -P -- \"$d\""), "{a:?}");
+        assert!(script.contains("command -v timeout"), "{a:?}");
+        assert!(script.contains("grep -InEi"), "{a:?}");
         assert_eq!(
-            &a[at + 5..],
+            &a[tail..],
             [
                 "'sh'",
                 "'/data/data/com.x/-r'",
@@ -1875,6 +1913,66 @@ mod tests {
                 "'a b;c'"
             ]
         );
+    }
+
+    /// Runs the search script for real on this computer's `sh`, `find` and
+    /// `grep`; returns (output bytes, marker).
+    #[cfg(unix)]
+    fn run_search_script(dir: &Path, root: &str) -> Vec<u8> {
+        let out = std::process::Command::new("sh")
+            .args(["-c", GREP_SCRIPT, "sh", root, "MK", "-i", "-e"])
+            .arg("password[:=][a-z0-9]{6,}")
+            .arg("-e")
+            .arg("token=[a-z0-9]{6,}")
+            .current_dir(dir)
+            .output()
+            .expect("sh runs");
+        out.stdout
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_search_script_frames_each_file_and_forged_names_stay_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let d = tmp.path();
+        std::fs::write(d.join("plain.txt"), "x\npassword=abcdefgh\n").expect("write");
+        std::fs::write(d.join("none.txt"), "nothing\n").expect("write");
+        let forged = "a\nsecret.txt:1:password=abcdefgh";
+        std::fs::write(d.join(forged), "token=zzzzzzzz\n").expect("write");
+        let out = run_search_script(d, d.to_str().expect("utf8"));
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let (framed, tail) = text.split_at(text.len() - 3);
+        assert_eq!(tail, "MK0", "{text:?}");
+        // A file with no hit has no frame; the others are NUL, path, NUL, rows.
+        let frames: Vec<&str> = framed.split('\0').collect();
+        assert_eq!(frames.len(), 5, "{text:?}");
+        assert!(frames[0].is_empty());
+        assert!(!text.contains("none.txt"), "{text:?}");
+        let by = |suffix: &str| {
+            let i = frames
+                .iter()
+                .position(|f| f.ends_with(suffix))
+                .expect(suffix);
+            frames[i + 1]
+        };
+        assert_eq!(by("plain.txt"), "2:password=abcdefgh\n");
+        // The name holds a newline and a colon, and stays one framed name.
+        assert_eq!(by(forged), "1:token=zzzzzzzz\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_search_script_refuses_system_roots_and_missing_folders() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for (root, status) in [
+            ("/", "MK98"),
+            ("/dev", "MK98"),
+            ("/dev/../dev", "MK98"),
+            ("/no/such/folder/at/all", "MK97"),
+        ] {
+            let out = run_search_script(tmp.path(), root);
+            assert_eq!(String::from_utf8_lossy(&out), status, "{root}");
+        }
     }
 
     #[tokio::test]

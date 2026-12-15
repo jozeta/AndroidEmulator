@@ -3,6 +3,10 @@
 //! case-insensitive and look at whole lines); every hit is checked again here
 //! with the exact rules, and what a secret looks like is shown only in the
 //! finding's excerpt, never in a notice, an error or a log.
+//!
+//! The device script frames its output per file (`NUL path NUL rows`), so a
+//! file name can't forge another file's hit: no path is ever read out of
+//! free text, and no text of the device's own errors is shown.
 
 use super::access::DataAccess;
 use super::files::{bad_path, fresh_marker, list_failure_next, name_for_text, read_marked};
@@ -14,90 +18,130 @@ use aemu_sdk::UserError;
 
 /// Most findings of one search.
 pub const MAX_FINDINGS: usize = 2000;
+/// Most findings of one file.
+const MAX_PER_FILE: usize = 50;
 /// Longest excerpt, in characters.
 const EXCERPT_CHARS: usize = 120;
 /// The rule of a finding the host can't confirm: its line is longer than
-/// the part the host rules read, and the device's rules matched.
+/// the part the host rules read, and the device's rules matched. Its
+/// excerpt is the start of the line.
 pub const LIKELY_RULE: &str = "likely";
 
 /// One line of a file that looks like a secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretFinding {
-    /// The file's device path, as grep printed it. Never draw it as it is.
+    /// The file's device path, exactly as the device named it. Never draw it
+    /// as it is.
     pub path: String,
+    /// Whether `path` is safe to open: an absolute path of plain characters
+    /// (a name with control characters or invalid UTF-8 is not).
+    pub openable: bool,
     /// The line number in the file, from 1.
     pub line: u32,
     /// The id of the rule that matched (one of `SECRET_RULES`), or
     /// [`LIKELY_RULE`].
     pub rule: &'static str,
-    /// The line cut to 120 characters around the first hit, as plain text.
-    /// This is the secret in its context: it is shown only in the findings
-    /// list.
+    /// The line cut to 120 characters around the first hit (the start of the
+    /// line for a likely one), as plain text. This is the secret in its
+    /// context: it is shown only in the findings list.
     pub excerpt: String,
 }
 
-/// The findings in the output of the device's `grep -rIniEH`
-/// (`path:line:text`), at most [`MAX_FINDINGS`]. Every line is checked again
-/// with the host rules; lines they refuse are dropped.
-pub fn parse_grep_hits(out: &str) -> Vec<SecretFinding> {
+impl std::fmt::Debug for SecretFinding {
+    /// Never prints the excerpt: a `{:?}` of an update must not leak a secret
+    /// into a log.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretFinding")
+            .field("path", &self.path)
+            .field("openable", &self.openable)
+            .field("line", &self.line)
+            .field("rule", &self.rule)
+            .field(
+                "excerpt",
+                &format_args!("<{} chars>", self.excerpt.chars().count()),
+            )
+            .finish()
+    }
+}
+
+/// Whether `dir` is a place a search never starts in: the root, `/proc`,
+/// `/sys` and `/dev` (and below). The device script checks the resolved
+/// folder again, so a link can't lead there.
+pub fn search_root_refused(dir: &str) -> bool {
+    match dir.split('/').find(|p| !p.is_empty()) {
+        None => true,
+        Some(first) => matches!(first, "proc" | "sys" | "dev"),
+    }
+}
+
+/// The findings in the output of the search script (`NUL path NUL` and the
+/// file's `line:text` rows, per file), at most [`MAX_FINDINGS`]. Every row is
+/// checked again with the host rules; rows they refuse are dropped.
+pub fn parse_grep_hits(out: &[u8]) -> Vec<SecretFinding> {
     parse_hits(out).0
 }
 
 /// [`parse_grep_hits`], and whether more findings were left out.
-fn parse_hits(out: &str) -> (Vec<SecretFinding>, bool) {
+fn parse_hits(out: &[u8]) -> (Vec<SecretFinding>, bool) {
     let mut found = Vec::new();
-    for line in out.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let Some((path, number, text)) = split_hit(line) else {
+    let mut more = false;
+    let mut parts = out.split(|b| *b == 0);
+    // What comes before the first frame is not a file's.
+    parts.next();
+    while let (Some(path), Some(body)) = (parts.next(), parts.next()) {
+        let path = String::from_utf8_lossy(path).into_owned();
+        if !path.starts_with('/') || path.len() > 4096 {
             continue;
-        };
-        let Some(finding) = confirm(path, number, text) else {
-            continue;
-        };
-        if found.len() == MAX_FINDINGS {
-            return (found, true);
         }
-        found.push(finding);
+        let openable = validate_remote_path(&path).is_ok()
+            && !path.chars().any(|c| c.is_control() || c == '\u{fffd}');
+        let mut in_file = 0;
+        for row in body.split(|b| *b == b'\n') {
+            let Some((number, text)) = split_row(row) else {
+                continue;
+            };
+            let Some((rule, excerpt)) = confirm(&text) else {
+                continue;
+            };
+            if in_file == MAX_PER_FILE || found.len() == MAX_FINDINGS {
+                more = true;
+                break;
+            }
+            in_file += 1;
+            found.push(SecretFinding {
+                path: path.clone(),
+                openable,
+                line: number,
+                rule,
+                excerpt,
+            });
+        }
     }
-    (found, false)
+    (found, more)
 }
 
-/// `path:line:text` as (path, line, text). The line number is the first
-/// all-digit field between two colons, so a colon in the path stays in the
-/// path and a colon in the text stays in the text. The path must be an
-/// absolute device path.
-fn split_hit(line: &str) -> Option<(&str, u32, &str)> {
-    for (colon, _) in line.match_indices(':').skip_while(|(i, _)| *i == 0) {
-        let rest = &line[colon + 1..];
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || digits > 9 || rest.as_bytes().get(digits) != Some(&b':') {
-            continue;
-        }
-        let number: u32 = rest[..digits].parse().ok()?;
-        let path = &line[..colon];
-        if number == 0 || validate_remote_path(path).is_err() {
-            return None;
-        }
-        return Some((path, number, &rest[digits + 1..]));
+/// One `line:text` row of grep's output.
+fn split_row(row: &[u8]) -> Option<(u32, String)> {
+    let colon = row.iter().position(|b| *b == b':')?;
+    let digits = &row[..colon];
+    if digits.is_empty() || digits.len() > 9 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
     }
-    None
+    let number: u32 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    let text = String::from_utf8_lossy(&row[colon + 1..]);
+    let text = text.strip_suffix('\r').unwrap_or(&text).to_owned();
+    (number > 0).then_some((number, text))
 }
 
-/// The finding for one hit line of the device's `grep`, or `None` when the
-/// host rules don't confirm it. A line longer than the part of it the host
+/// The rule and excerpt for one row of the device's `grep`, or `None` when
+/// the host rules don't confirm it. A line longer than the part of it the host
 /// rules read is "likely" instead: the device matched, and the host can't tell.
-fn confirm(path: &str, line: u32, text: &str) -> Option<SecretFinding> {
-    let (rule, at) = match secrets::scan(text).first() {
-        Some(hit) => (hit.rule, hit.start),
-        None if text.len() > secrets::SCAN_LIMIT => (LIKELY_RULE, 0),
-        None => return None,
-    };
-    Some(SecretFinding {
-        path: path.to_owned(),
-        line,
-        rule,
-        excerpt: excerpt(text, at),
-    })
+fn confirm(text: &str) -> Option<(&'static str, String)> {
+    match secrets::scan(text).first() {
+        Some(hit) => Some((hit.rule, excerpt(text, hit.start))),
+        None if text.len() > secrets::SCAN_LIMIT => Some((LIKELY_RULE, excerpt(text, 0))),
+        None => None,
+    }
 }
 
 /// Characters shown before the hit in an excerpt.
@@ -157,7 +201,7 @@ pub(crate) async fn recent_files(
     }
 }
 
-/// The text after the marker of a finished script: grep's exit status.
+/// The text after the marker of a finished script: the script's exit status.
 fn marked_status(bytes: &[u8], marker: &str) -> Option<(Vec<u8>, u32)> {
     // The status is one to three digits. The marker itself may end in
     // digits, so each length is tried against the marker's exact position.
@@ -172,16 +216,10 @@ fn marked_status(bytes: &[u8], marker: &str) -> Option<(Vec<u8>, u32)> {
     })
 }
 
-/// The first line of the device's error text: a line that isn't a hit (hits
-/// start with the folder's path, so they can never be this line).
-fn first_error_line(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('/'))
-        .map(|l| l.chars().take(200).collect())
-        .unwrap_or_default()
-}
+/// Exit statuses of the search script (see `GREP_SCRIPT` in aemu-adb).
+const STATUS_NO_FOLDER: u32 = 97;
+const STATUS_REFUSED: u32 = 98;
+const STATUS_TIMED_OUT: u32 = 124;
 
 pub(crate) async fn search_secrets(
     core: &SharedCore,
@@ -189,11 +227,19 @@ pub(crate) async fn search_secrets(
     dir: &str,
 ) -> Result<Vec<ToolUpdate>, UserError> {
     validate_remote_path(dir).map_err(|_| bad_path())?;
+    if search_root_refused(dir) {
+        return Err(uerr(
+            "Pick a folder with app or user files",
+            "A search doesn't run on /, /proc, /sys or /dev.",
+            "",
+        ));
+    }
     let t = target(core, id).await?;
     let prefix = DataAccess::for_path(&t, dir).prefix();
     let name = name_for_text(dir);
-    let failed =
-        |next: &str, details: String| uerr(format!("Couldn't search {name}"), next, details);
+    // No text of the device's own output is ever put in an error: it holds
+    // the files' contents.
+    let failed = |next: &str, details: &str| uerr(format!("Couldn't search {name}"), next, details);
     let marker = fresh_marker();
     let out = t
         .adb
@@ -202,13 +248,12 @@ pub(crate) async fn search_secrets(
         .map_err(|e| match e {
             AdbError::Timeout => failed(
                 "The search stops after 60 seconds. Search a smaller folder.",
-                String::new(),
+                "",
             ),
-            e => failed("Try again in a moment.", e.to_string()),
+            e => failed("Try again in a moment.", &e.to_string()),
         })?;
-    // Without a marker the script never ran to its end: what came is the
-    // device's error text (`run-as` refusing, for one), unless the output
-    // was cut at its limit.
+    // Without a marker the script never ran to its end (`run-as` refusing,
+    // for one), unless the output was cut at its limit.
     let (body, status) = match marked_status(&out.bytes, &marker) {
         Some((body, status)) => (body, Some(status)),
         None if out.truncated => (out.bytes.clone(), None),
@@ -218,29 +263,48 @@ pub(crate) async fn search_secrets(
             } else {
                 "Only debuggable apps' data can be searched on a Play Store device."
             };
-            return Err(failed(next, first_error_line(&out.bytes)));
+            return Err(failed(next, "The search stopped before it finished."));
         }
     };
-    // grep: 0 hits, 1 none, 2 some files unreadable. A script that couldn't
-    // start grep ends with 126 or 127.
-    if let Some(code) = status.filter(|c| *c > 2) {
-        return Err(failed(
-            "The device's search tool didn't run.",
-            format!("Exit status {code}. {}", first_error_line(&body)),
-        ));
+    match status {
+        Some(STATUS_NO_FOLDER) => {
+            return Err(failed(
+                "Check that the folder exists and may be read.",
+                "The folder couldn't be opened on the device.",
+            ));
+        }
+        Some(STATUS_REFUSED) => {
+            return Err(uerr(
+                "Pick a folder with app or user files",
+                "That folder is on /, /proc, /sys or /dev.",
+                "",
+            ));
+        }
+        Some(0 | 1 | STATUS_TIMED_OUT) | None => {}
+        Some(code) => {
+            return Err(failed(
+                "Try again in a moment.",
+                &format!("The search stopped before it finished (status {code})."),
+            ));
+        }
     }
-    let mut text = String::from_utf8_lossy(&body).into_owned();
+    let mut body = body;
     if out.truncated {
-        // The last line was cut off.
-        text.truncate(text.rfind('\n').map_or(0, |i| i + 1));
+        // The last row was cut off.
+        body.truncate(body.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
     }
-    let (findings, more) = parse_hits(&text);
+    let (findings, more) = parse_hits(&body);
+    let timed_out = status == Some(STATUS_TIMED_OUT);
     let mut updates = vec![ToolUpdate::SecretFindings {
         dir: dir.to_owned(),
         findings,
-        truncated: more || out.truncated,
+        truncated: more || out.truncated || timed_out,
     }];
-    if status == Some(2) {
+    if timed_out {
+        updates.push(ToolUpdate::Done(
+            "The search stopped after 55 seconds; the results may be incomplete".to_owned(),
+        ));
+    } else if status == Some(1) {
         updates.push(ToolUpdate::Done(
             "Some files couldn't be read, so the search may be incomplete".to_owned(),
         ));
@@ -253,9 +317,13 @@ mod tests {
     use super::*;
     use aemu_testkit::fixtures::GREP_SECRET_OUT;
 
+    fn hits(out: &str) -> Vec<SecretFinding> {
+        parse_grep_hits(out.as_bytes())
+    }
+
     #[test]
     fn grep_hits_are_rechecked_on_the_host() {
-        let f = parse_grep_hits(GREP_SECRET_OUT);
+        let f = hits(GREP_SECRET_OUT);
         let at = |p: &str| f.iter().find(|x| x.path == p);
         let json = at("/sdcard/Download/config.json").expect("password hit");
         assert_eq!((json.line, json.rule), (12, "password"));
@@ -266,27 +334,44 @@ mod tests {
     }
 
     #[test]
-    fn grep_paths_with_colons_split_from_the_right_of_the_line_number() {
-        let f = parse_grep_hits(GREP_SECRET_OUT);
+    fn paths_come_from_the_frame_never_from_the_text() {
+        let f = hits(GREP_SECRET_OUT);
         let colon = f
             .iter()
             .find(|x| x.path == "/sdcard/Download/a:b.txt")
             .expect("path with a colon");
         assert_eq!(colon.line, 7);
         assert!(colon.excerpt.contains("api_key=abcd1234efgh"));
-        // A colon and digits in the text don't move the split.
-        let f = parse_grep_hits("/sdcard/x/y.txt:3:host:8080:password=abcdefgh\n");
-        assert_eq!((f[0].path.as_str(), f[0].line), ("/sdcard/x/y.txt", 3));
-        // Lines that aren't `path:number:text` are not findings.
-        let none = parse_grep_hits(
-            "grep: /sdcard/x: Permission denied\n/sdcard/a:notanumber:password=abcdefgh\nrel/p.txt:1:password=abcdefgh\n:1:password=abcdefgh\n",
+        // A name that looks like a log time keeps its whole path and the
+        // right line number.
+        let f = hits("\0/sdcard/2026-12-15 10:30:45.log\x003:password=abcdefgh\n");
+        assert_eq!(
+            (f[0].path.as_str(), f[0].line),
+            ("/sdcard/2026-12-15 10:30:45.log", 3)
         );
-        assert!(none.is_empty(), "{none:?}");
+        // A name with a line break and a forged hit line in it forges nothing:
+        // one finding, whose path is the whole name, and it can't be opened.
+        let forged = "\0/sdcard/x\n/sdcard/secret.txt:1:password=abcdefgh\x002:password=abcdefgh\n";
+        let f = hits(forged);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].line, 2);
+        assert!(f[0].path.starts_with("/sdcard/x\n"));
+        assert!(!f[0].openable);
+        assert!(f.iter().all(|x| x.path != "/sdcard/secret.txt"));
+        // A line of the text that looks like a hit of another file is not one.
+        let f = hits("\0/sdcard/a.txt\x001:password=abcdefgh\n/sdcard/s.txt:2:password=abcdefgh\n");
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].path, "/sdcard/a.txt");
+        // Text before the first frame, and a relative path, are not findings.
+        assert!(hits("junk 1:password=abcdefgh\n").is_empty());
+        assert!(hits("\0rel/p.txt\x001:password=abcdefgh\n").is_empty());
+        // A normal name can be opened.
+        assert!(hits("\0/sdcard/a.txt\x001:password=abcdefgh\n")[0].openable);
     }
 
     #[test]
     fn excerpt_is_bounded_and_sanitized() {
-        let f = parse_grep_hits(GREP_SECRET_OUT);
+        let f = hits(GREP_SECRET_OUT);
         let blob = f
             .iter()
             .find(|x| x.path == "/sdcard/Download/blob.dat")
@@ -299,11 +384,11 @@ mod tests {
         assert!(blob.excerpt.contains("token=abcdef123456"));
         // A long line is cut around the hit, with marks where it was cut.
         let long = format!(
-            "/sdcard/l.txt:1:{}password=abcdefgh{}\n",
+            "\0/sdcard/l.txt\x001:{}password=abcdefgh{}\n",
             "a".repeat(500),
             "b".repeat(500)
         );
-        let f = parse_grep_hits(&long);
+        let f = hits(&long);
         let e = &f[0].excerpt;
         assert!(
             e.chars().count() <= EXCERPT_CHARS + 2,
@@ -318,29 +403,76 @@ mod tests {
     fn search_caps_at_2000_findings() {
         let mut out = String::new();
         for n in 1..=2500 {
-            out.push_str(&format!("/sdcard/f.txt:{n}:password=abcdefgh\n"));
+            out.push_str(&format!("\0/sdcard/f{n}.txt\x001:password=abcdefgh\n"));
         }
-        assert_eq!(parse_grep_hits(&out).len(), MAX_FINDINGS);
-        let (_, more) = parse_hits(&out);
-        assert!(more);
-        let (_, more) = parse_hits("/sdcard/f.txt:1:password=abcdefgh\n");
-        assert!(!more);
+        assert_eq!(parse_grep_hits(out.as_bytes()).len(), MAX_FINDINGS);
+        assert!(parse_hits(out.as_bytes()).1);
+        assert!(!parse_hits(b"\0/sdcard/f.txt\x001:password=abcdefgh\n").1);
     }
 
     #[test]
-    fn a_hit_beyond_the_host_window_is_likely_not_dropped() {
-        let line = format!("/sdcard/min.js:4:{}password=abcdefgh\n", "x".repeat(5000));
-        let f = parse_grep_hits(&line);
+    fn one_file_gives_at_most_fifty_findings() {
+        let mut out = String::from("\0/sdcard/f.txt\0");
+        for n in 1..=80 {
+            out.push_str(&format!("{n}:password=abcdefgh\n"));
+        }
+        let (f, more) = parse_hits(out.as_bytes());
+        assert_eq!(f.len(), MAX_PER_FILE);
+        assert!(more);
+    }
+
+    #[test]
+    fn a_hit_beyond_the_host_window_is_likely_and_shows_the_line_start() {
+        let line = format!(
+            "\0/sdcard/min.js\x004:{}password=abcdefgh\n",
+            "x".repeat(5000)
+        );
+        let f = hits(&line);
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].rule, LIKELY_RULE);
+        assert!(f[0].excerpt.starts_with("xxx"));
         assert!(f[0].excerpt.chars().count() <= EXCERPT_CHARS + 2);
         // A short line the host rules refuse stays dropped.
-        assert!(parse_grep_hits("/sdcard/a.txt:1:nothing here\n").is_empty());
+        assert!(hits("\0/sdcard/a.txt\x001:nothing here\n").is_empty());
     }
 
     #[test]
     fn empty_output_means_no_findings_not_an_error() {
-        assert!(parse_grep_hits("").is_empty());
-        assert_eq!(parse_hits("\n\n"), (vec![], false));
+        assert!(hits("").is_empty());
+        assert_eq!(parse_hits(b"\n\n"), (vec![], false));
+        // A file with no hit rows is no finding either.
+        assert!(hits("\0/sdcard/a.txt\0").is_empty());
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_excerpt() {
+        let f = hits("\0/sdcard/a.txt\x001:password=hunter2hunter2\n");
+        let text = format!("{f:?}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("chars"), "{text}");
+    }
+
+    #[test]
+    fn roots_and_system_folders_are_not_search_roots() {
+        for dir in [
+            "/",
+            "//",
+            "/proc",
+            "/proc/1/fd",
+            "/sys/",
+            "/dev",
+            "/dev/block",
+        ] {
+            assert!(search_root_refused(dir), "{dir}");
+        }
+        for dir in [
+            "/sdcard",
+            "/data/data/com.x",
+            "/processing",
+            "/system",
+            "/data",
+        ] {
+            assert!(!search_root_refused(dir), "{dir}");
+        }
     }
 }

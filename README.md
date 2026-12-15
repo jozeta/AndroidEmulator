@@ -410,7 +410,7 @@ secret". Each finding shows the rule, the path and line number and, below, the l
 characters around the match: the secret itself, shown only in this list (it is never put in a
 notice, a hover text, a log or a file), and kept only in memory until you press **Clear results**
 or the device stops. A search is bounded: at most 2,000 findings and 1 MiB of device output, it
-stops after 60 seconds, and **Stop** ends it earlier; the summary says when a limit was reached,
+stops after 60 seconds (the device is asked to stop at 55), and **Stop** ends it earlier without touching a running pull or push; it never starts at `/`, `/proc`, `/sys` or `/dev` (the folder is resolved on the device first); a file whose name has control characters is listed but can't be opened; the summary says when a limit was reached,
 and "Some files couldn't be read" when the device refused some. On Play Store devices both tools
 work only where the Files tab can read: shared storage, and a debuggable app's data folder (they
 are disabled, with the reason as hover text, for an app that isn't debuggable).
