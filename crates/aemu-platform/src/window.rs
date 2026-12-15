@@ -23,6 +23,23 @@ pub fn widened(frame: Frame, delta: f64) -> Frame {
     }
 }
 
+/// The content size limits to hold while a window goes from `from_width` to
+/// `to_width` (content widths) at `height`: wide enough for both, so AppKit
+/// doesn't clamp the animation to limits the window had (the panel's
+/// left + minimum width) and stall. Returns `(min, max)` as (width, height).
+pub fn animation_limits(from_width: f64, to_width: f64, height: f64) -> ((f64, f64), (f64, f64)) {
+    (
+        (from_width.min(to_width), height),
+        (from_width.max(to_width), height),
+    )
+}
+
+/// Whether [`animate_window_width`] can animate the window titled `title`
+/// (macOS, the main thread, the window exists). Cheap and has no effect.
+pub fn can_animate(title: &str) -> bool {
+    imp::can_animate(title)
+}
+
 /// Animates the window titled exactly `title` to be `delta` points wider
 /// (negative: narrower) and returns true, or returns false when that isn't
 /// possible here (not macOS, not the main thread, no such window): the
@@ -39,14 +56,26 @@ mod imp {
     use objc2_app_kit::{NSApplication, NSWorkspace};
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    pub fn animate_window_width(title: &str, delta: f64) -> bool {
+    /// The window titled `title`, on the main thread only.
+    fn find(
+        title: &str,
+    ) -> Option<(
+        MainThreadMarker,
+        objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    )> {
         // AppKit windows belong to the main thread.
-        let Some(mtm) = MainThreadMarker::new() else {
-            return false;
-        };
-        let app = NSApplication::sharedApplication(mtm);
-        let windows = app.windows();
-        let Some(window) = windows.iter().find(|w| w.title().to_string() == title) else {
+        let mtm = MainThreadMarker::new()?;
+        let windows = NSApplication::sharedApplication(mtm).windows();
+        let window = windows.iter().find(|w| w.title().to_string() == title)?;
+        Some((mtm, window))
+    }
+
+    pub fn can_animate(title: &str) -> bool {
+        find(title).is_some()
+    }
+
+    pub fn animate_window_width(title: &str, delta: f64) -> bool {
+        let Some((_mtm, window)) = find(title) else {
             return false;
         };
         let now = window.frame();
@@ -64,13 +93,31 @@ mod imp {
             NSSize::new(frame.width, frame.height),
         );
         let reduce = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        // The window may still hold the panel's size limits (they are only
+        // released after the frame): hold limits that cover both widths for
+        // the animation, then none; the app locks its own again when settled.
+        let content = window.contentRectForFrameRect(now);
+        let chrome = now.size.width - content.size.width;
+        let ((min_w, min_h), (max_w, max_h)) = super::animation_limits(
+            content.size.width,
+            frame.width - chrome,
+            content.size.height,
+        );
+        window.setContentMinSize(NSSize::new(min_w, min_h));
+        window.setContentMaxSize(NSSize::new(max_w, max_h));
         window.setFrame_display_animate(rect, true, !reduce);
+        window.setContentMinSize(NSSize::new(0.0, 0.0));
+        window.setContentMaxSize(NSSize::new(f64::from(f32::MAX), f64::from(f32::MAX)));
         true
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    pub fn can_animate(_title: &str) -> bool {
+        false
+    }
+
     pub fn animate_window_width(_title: &str, _delta: f64) -> bool {
         false
     }
@@ -100,7 +147,20 @@ mod tests {
     }
 
     #[test]
+    fn animation_limits_cover_both_widths_at_a_fixed_height() {
+        assert_eq!(
+            animation_limits(884.0, 444.0, 800.0),
+            ((444.0, 800.0), (884.0, 800.0))
+        );
+        assert_eq!(
+            animation_limits(444.0, 884.0, 800.0),
+            ((444.0, 800.0), (884.0, 800.0))
+        );
+    }
+
+    #[test]
     fn without_a_window_or_the_main_thread_nothing_is_animated() {
+        assert!(!can_animate("No such window — AndroidEmulator"));
         assert!(!animate_window_width(
             "No such window — AndroidEmulator",
             100.0

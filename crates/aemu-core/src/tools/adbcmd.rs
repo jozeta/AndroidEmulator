@@ -58,7 +58,7 @@ async fn run_command(
     let plan = plan(&args, &exports).map_err(|e| refused(&e))?;
     let (adb, serial, _) = plain_target(core, id).await?;
     if plan.bugreport {
-        return bugreport(&adb, &serial, &exports, &stop).await;
+        return bugreport(&adb, &serial, &exports, &stop, COMMAND_TIMEOUT).await;
     }
     let started = adb.run_user(&serial, plan.argv()).await;
     let mut stream = match started {
@@ -96,18 +96,21 @@ async fn run_command(
 /// The bug report, taken by the app: `bugreportz -s` streamed through the
 /// capped exec-out path into `bugreport-<time>.zip` in the exports folder
 /// (0600), and checked to be a zip. adb's own `bugreport` is never used: it
-/// writes the files the device names. A device whose `bugreportz` has no `-s`
+/// writes the files the device names. Like any command it is stopped (and its
+/// partial file removed) after `timeout`. A device whose `bugreportz` has no `-s`
 /// (an old image) gets a message, not the other way.
 async fn bugreport(
     adb: &aemu_adb::Adb,
     serial: &str,
     exports: &std::path::Path,
     stop: &Notify,
+    timeout: Duration,
 ) -> Result<Vec<ToolUpdate>, UserError> {
     let failed = |next: &str, details: String| uerr("Couldn't take the bug report", next, details);
     let name = format!("bugreport-{}.zip", timestamp());
     // The file is created exclusively; a clash moves on to the next name. A
     // stop (or the future being dropped) ends adb and removes the file.
+    let deadline = Instant::now() + timeout;
     let mut n = 1;
     let dest = loop {
         let dest = exports.join(candidate(&name, n));
@@ -121,6 +124,9 @@ async fn bugreport(
             r = copy => r,
             () = stop.notified() => {
                 return Ok(vec![ToolUpdate::AdbDone { exit: AdbExit::Stopped, saved: vec![] }]);
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                return Ok(vec![ToolUpdate::AdbDone { exit: AdbExit::TimedOut, saved: vec![] }]);
             }
         };
         match result {
@@ -312,6 +318,36 @@ mod tests {
         assert_eq!(outcome, Outcome::Ended);
         assert_eq!(sizes.iter().sum::<usize>(), 1000);
         assert!(sizes.iter().all(|n| *n <= SHELL_BATCH_MAX), "{sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_bug_report_that_runs_too_long_is_stopped_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, _) = aemu_testkit::scripts::fake_adb(dir.path(), "exec sleep 600");
+        let adb = Adb::new(bin, 5137, vec![]);
+        let exports = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        let stop = Notify::new();
+        let run = bugreport(
+            &adb,
+            "emulator-5554",
+            exports.path(),
+            &stop,
+            Duration::from_millis(300),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the time limit applies to the bug report");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let updates = result.expect("a timeout is an answer, not an error");
+        assert!(
+            matches!(
+                updates.as_slice(),
+                [ToolUpdate::AdbDone { exit: AdbExit::TimedOut, saved }] if saved.is_empty()
+            ),
+            "{updates:?}"
+        );
+        assert_eq!(std::fs::read_dir(exports.path()).unwrap().count(), 0);
     }
 
     #[test]

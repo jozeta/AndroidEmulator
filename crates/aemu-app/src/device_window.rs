@@ -549,6 +549,13 @@ pub struct WindowState {
     tools: Tools,
     /// A file picker to show once the window's lock is released.
     pending_pick: Option<Pick>,
+    /// A native window animation (the width change in points) to run once
+    /// the window's lock is released: it runs a nested event loop, during
+    /// which a pass of this window must not find its state locked.
+    pending_animation: Option<f64>,
+    /// Whether the system can animate this window itself (see
+    /// `aemu_platform::window::can_animate`); tests set it.
+    native_ok: bool,
     /// The window is sized for the developer panel (it shows while the panel
     /// is open and the device runs).
     panel_shown: bool,
@@ -686,6 +693,8 @@ impl DeviceWindow {
                 closed: false,
                 tools: Tools::default(),
                 pending_pick: None,
+                pending_animation: None,
+                native_ok: false,
                 panel_shown: false,
                 widened: None,
                 panel_left: None,
@@ -854,8 +863,18 @@ fn window_ui(
     if let Some(frame) = frame {
         accept_frame(&mut st, frame);
     }
+    st.native_ok = aemu_platform::window::can_animate(&st.title);
     draw(ui, id, &mut st, out);
-    st.pending_pick.take().or_else(|| st.tools.pick.take())
+    let pick = st.pending_pick.take().or_else(|| st.tools.pick.take());
+    let animation = st.pending_animation.take();
+    let title = st.title.clone();
+    // Unlocked first: the animation blocks while AppKit runs it, and that
+    // loop can run a pass of this window.
+    drop(st);
+    if let Some(delta) = animation {
+        aemu_platform::window::animate_window_width(&title, delta);
+    }
+    pick
 }
 
 fn close_window(ctx: &Context, st: &mut WindowState) {
@@ -1228,8 +1247,10 @@ fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool, now: f64) {
     if !want && running && animated && !finishing {
         // Start closing: the window keeps its size (and `widened` its way
         // back) until the contents are out.
-        let native =
-            aemu_platform::window::animate_window_width(&st.title, f64::from(size.x - window.x));
+        let native = st.native_ok;
+        if native {
+            st.pending_animation = Some(f64::from(size.x - window.x));
+        }
         st.widened = Some(Turn {
             from: size,
             to: window,
@@ -1257,9 +1278,10 @@ fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool, now: f64) {
     // Only the size: the window keeps its left and top edges, so it grows
     // and shrinks on the right.
     if want && animated {
-        let native =
-            aemu_platform::window::animate_window_width(&st.title, f64::from(size.x - window.x));
-        if !native {
+        let native = st.native_ok;
+        if native {
+            st.pending_animation = Some(f64::from(size.x - window.x));
+        } else {
             st.content_slide = Some(ContentSlide { start: now });
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
@@ -4584,6 +4606,45 @@ mod tests {
         let st = lock(&w.state);
         assert!(!st.panel_visible && !st.panel_shown && st.closing.is_none());
         assert_eq!(st.panel_left, None, "closed width reached: nothing is kept");
+    }
+
+    #[test]
+    fn a_native_close_releases_the_size_limits_in_the_same_pass_and_animates_after_the_lock() {
+        let ctx = Context::default();
+        let (w, monitor, portrait, wide, _) = panel_window(&ctx);
+        w.slide_panel();
+        run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            1.1,
+            portrait,
+            monitor,
+        );
+        slide_passes(&ctx, &w, monitor, wide, 1.116, 30);
+        // The panel settled, so the window is locked to its width range.
+        run_pass(&ctx, &w, vec![], 1.8, wide, monitor);
+        assert!(lock(&w.state).resize_locked);
+        lock(&w.state).native_ok = true;
+        let (_, output) = run_pass(
+            &ctx,
+            &w,
+            command_key(egui::Key::D, false),
+            2.0,
+            wide,
+            monitor,
+        );
+        let commands = viewport_of(&output);
+        assert!(
+            commands.contains(&ViewportCommand::MinInnerSize(Vec2::ZERO)),
+            "the limits are released in the pass that starts the animation: {commands:?}"
+        );
+        // The animation is only requested; `window_ui` runs it with the lock
+        // released (it blocks), after the pass.
+        let st = lock(&w.state);
+        assert_eq!(st.pending_animation, Some(f64::from(portrait.x - wide.x)));
+        assert!(st.closing.is_some_and(|c| c.native));
+        assert!(inner_sizes(&commands).is_empty());
     }
 
     #[test]
