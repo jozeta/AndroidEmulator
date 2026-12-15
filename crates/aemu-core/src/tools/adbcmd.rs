@@ -9,10 +9,11 @@ use super::flow::Flow;
 use super::{
     AdbExit, Batch, SHELL_BATCH_MAX, SHELL_BATCH_WAIT, ToolUpdate, adbd_restarted, plain_target,
 };
+use crate::media::safe_file_name;
 use crate::state::{SharedCore, uerr};
 use aemu_adb::LineStream;
 use aemu_sdk::UserError;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -64,11 +65,13 @@ async fn run_command(
             e.to_string(),
         )
     })?;
+    // Whatever ends this function (also a cancelled command), the folders end
+    // up private and the empty ones are gone.
+    let mut folders = OutputFolders::new(outputs);
     let started = adb.run_user(&serial, argv).await;
     let mut stream = match started {
         Ok(s) => s,
         Err(e) => {
-            discard_empty(&outputs);
             return Err(uerr(
                 "Couldn't run the command",
                 "Try again in a moment.",
@@ -90,13 +93,7 @@ async fn run_command(
         Outcome::TimedOut => AdbExit::TimedOut,
     };
     // Files that came from the device are for the owner only.
-    let mut notes = vec![];
-    for dir in &outputs {
-        if let Err(e) = make_private(dir) {
-            notes.push(format!("[couldn't make {} private: {e}]", dir.display()));
-        }
-    }
-    let saved = keep_nonempty(&outputs);
+    let (notes, saved) = folders.finish();
     if plan.restarts_adbd && exit == AdbExit::Code(0) {
         adbd_restarted(core, id);
     }
@@ -108,20 +105,77 @@ async fn run_command(
     Ok(updates)
 }
 
-/// Removes the output folders that nothing was written to (a command that
-/// failed); returns the others.
-fn keep_nonempty(outputs: &[PathBuf]) -> Vec<PathBuf> {
-    outputs
-        .iter()
-        .filter(|d| std::fs::remove_dir(d).is_err())
-        .cloned()
-        .collect()
+/// The folders a command writes into. Once it is over, or dropped before
+/// (the command was cancelled), they are cleaned of anything but regular
+/// files with safe names, made private, and removed if nothing is left.
+struct OutputFolders {
+    dirs: Vec<PathBuf>,
 }
 
-fn discard_empty(outputs: &[PathBuf]) {
-    for d in outputs {
-        let _ = std::fs::remove_dir(d);
+impl OutputFolders {
+    fn new(dirs: Vec<PathBuf>) -> Self {
+        Self { dirs }
     }
+
+    /// Does the work now and disarms the guard. Returns notes for the user
+    /// and the folders that hold something.
+    fn finish(&mut self) -> (Vec<String>, Vec<PathBuf>) {
+        let mut notes = vec![];
+        let mut kept = vec![];
+        for dir in std::mem::take(&mut self.dirs) {
+            let dropped = drop_unsafe_entries(&dir);
+            if dropped > 0 {
+                notes.push(format!(
+                    "[left out {dropped} item(s) the device named unsafely in {}]",
+                    dir.display()
+                ));
+            }
+            if let Err(e) = make_private(&dir) {
+                notes.push(format!("[couldn't make {} private: {e}]", dir.display()));
+            }
+            // Only an empty folder can be removed this way.
+            if std::fs::remove_dir(&dir).is_err() {
+                kept.push(dir);
+            }
+        }
+        (notes, kept)
+    }
+}
+
+impl Drop for OutputFolders {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+/// Removes from `dir` everything but regular files whose name is already a
+/// safe file name (adb names a bug report file after what the device says).
+/// Returns how many items were removed.
+fn drop_unsafe_entries(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut dropped = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let safe = std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file())
+            && name.to_str().is_some_and(|n| safe_file_name(n) == n);
+        if safe {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+        let removed = if is_dir {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => dropped += 1,
+            Err(e) => tracing::warn!(error = %e, "could not remove an unsafe output item"),
+        }
+    }
+    dropped
 }
 
 /// Why [`drive`] stopped.
@@ -281,7 +335,50 @@ mod tests {
         std::fs::create_dir(&empty).unwrap();
         std::fs::create_dir(&full).unwrap();
         std::fs::write(full.join("f"), "x").unwrap();
-        assert_eq!(keep_nonempty(&[empty.clone(), full.clone()]), [full]);
+        let (notes, kept) = OutputFolders::new(vec![empty.clone(), full.clone()]).finish();
+        assert_eq!((notes, kept), (vec![], vec![full]));
         assert!(!empty.exists());
+    }
+
+    #[test]
+    fn a_cancelled_command_still_leaves_private_files_and_no_empty_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("full");
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&full).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        let file = full.join("report.zip");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // The guard is dropped without `finish`, as when the task is aborted.
+        drop(OutputFolders::new(vec![full.clone(), empty.clone()]));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(&full), 0o700);
+        assert!(!empty.exists());
+    }
+
+    #[test]
+    fn only_regular_files_with_safe_names_stay_in_an_output_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("bugreport-2026-12-15.zip"), "ok").unwrap();
+        std::fs::write(out.join("bad name?.zip"), "x").unwrap();
+        std::fs::write(out.join("con.txt"), "x").unwrap();
+        std::fs::write(out.join(".hidden"), "x").unwrap();
+        std::fs::create_dir(out.join("sub")).unwrap();
+        std::fs::write(out.join("sub/inner"), "x").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", out.join("link")).unwrap();
+        let (notes, kept) = OutputFolders::new(vec![out.clone()]).finish();
+        assert_eq!(kept, std::slice::from_ref(&out));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("5 item(s)"), "{notes:?}");
+        let left: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["bugreport-2026-12-15.zip"]);
     }
 }

@@ -104,25 +104,54 @@ pub(super) fn new_private_dir(dir: &Path, stem: &str) -> std::io::Result<PathBuf
     }
 }
 
-/// Files 0600 and folders 0700, links left alone. A failure is an error: the
-/// export must not be left readable by others. No-op off unix.
+/// Files 0600 and folders 0700, links left alone. Every entry is tried even
+/// when one fails; the first failure is returned at the end: the export must
+/// not be left readable by others. No-op off unix.
 pub(super) fn make_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.is_dir() {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-            for e in std::fs::read_dir(path)? {
-                make_private(&e?.path())?;
-            }
-        } else if meta.is_file() {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        private_walk(path, &mut |p, mode| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+        })
     }
     #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// [`make_private`] with the permission change given, so tests can fail one.
+#[cfg(unix)]
+fn private_walk(
+    path: &Path,
+    set: &mut dyn FnMut(&Path, u32) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    let mut first: Option<std::io::Error> = None;
+    let mut note = |r: std::io::Result<()>| {
+        if let Err(e) = r {
+            first.get_or_insert(e);
+        }
+    };
+    if meta.is_dir() {
+        note(set(path, 0o700));
+        match std::fs::read_dir(path) {
+            Ok(entries) => {
+                for e in entries {
+                    match e {
+                        Ok(e) => note(private_walk(&e.path(), set)),
+                        Err(e) => note(Err(e)),
+                    }
+                }
+            }
+            Err(e) => note(Err(e)),
+        }
+    } else if meta.is_file() {
+        note(set(path, 0o600));
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// Removes a file or folder (a temporary or partial export) when dropped,
@@ -516,6 +545,32 @@ mod tests {
         assert!(out.stdout.len() >= 1024, "an archive came out");
         assert!(!work.path().join("pwned").exists());
         assert!(!dir.path().join("pwned").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn making_private_goes_on_after_a_failure_and_reports_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir(d.join("a")).unwrap();
+        for f in ["a/one", "a/two", "three"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let mut seen: Vec<String> = vec![];
+        let r = private_walk(d, &mut |p, mode| {
+            let name = p.strip_prefix(d).unwrap().display().to_string();
+            seen.push(format!("{name}:{mode:o}"));
+            if name == "a/one" {
+                return Err(std::io::Error::other("refused"));
+            }
+            Ok(())
+        });
+        assert_eq!(r.unwrap_err().to_string(), "refused");
+        seen.sort();
+        assert_eq!(
+            seen,
+            [":700", "a/one:600", "a/two:600", "a:700", "three:600"]
+        );
     }
 
     #[test]
