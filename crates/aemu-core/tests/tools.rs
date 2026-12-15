@@ -1734,6 +1734,10 @@ fn stop_kills_the_adb_command_and_a_second_one_waits_for_it() {
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::AdbRun("shell sleepy".into()));
     let pid: i32 = wait_for_file(&pidfile).trim().parse().unwrap();
+    // Wait until the app has the command's first output: it is running.
+    h.wait_tool(&id, |u| {
+        matches!(u, ToolUpdate::AdbOutput(l) if l.iter().any(|l| l == "started"))
+    });
     // One at a time.
     let (_, busy) = adb_line(&mut h, &id, "devices");
     let ToolUpdate::AdbFailed(e) = &busy else {
@@ -1741,8 +1745,7 @@ fn stop_kills_the_adb_command_and_a_second_one_waits_for_it() {
     };
     assert!(e.title.contains("still running"), "{e:?}");
     tool(&h, &id, ToolCommand::AdbStop);
-    let (out, end) = adb_answer(&mut h, &id);
-    assert!(out.iter().any(|l| l == "started"), "{out:?}");
+    let (_, end) = adb_answer(&mut h, &id);
     assert!(
         matches!(
             end,

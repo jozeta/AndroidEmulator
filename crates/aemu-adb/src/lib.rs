@@ -260,6 +260,11 @@ impl Adb {
         }
     }
 
+    /// The port of the server this adb talks to.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Override the per-invocation timeout (default 30 s).
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {

@@ -204,7 +204,7 @@ async fn run_spawned(
     // Without our own adb server the emulator would look for one on the
     // default port 5037 (the user's own): never launch it then.
     let adb = match core.try_start_adb().await {
-        Ok(adb) => Some(adb),
+        Ok(adb) => adb,
         Err(details) => {
             fail(
                 &core,
@@ -223,7 +223,9 @@ async fn run_spawned(
     if let Err(e) = touch_last_used(&mut avd) {
         tracing::warn!("could not record the last launch of {id}: {e}");
     }
-    let env = emulator_env(&core.paths, core.adb_port());
+    // From the server that answered, not from a value another start may change.
+    let env = emulator_env(&core.paths, adb.port());
+    let adb = Some(adb);
     let dirs = core.discovery_dirs();
     let mut excluded: Vec<u16> = vec![];
     let mut attempt = 1;
