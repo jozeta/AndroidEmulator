@@ -597,9 +597,29 @@ mod tests {
     }
 
     #[test]
+    fn a_push_answers_with_the_folder_again_and_it_replaces_the_listing() {
+        let mut t = Tools::default();
+        t.files.go("d", "/sdcard".into(), &mut vec![]);
+        t.apply(ToolUpdate::Files {
+            path: "/sdcard".into(),
+            listing: listing_of(1),
+        });
+        t.apply(ToolUpdate::Done("Copied 1 item(s) to /sdcard".into()));
+        t.apply(ToolUpdate::Files {
+            path: "/sdcard".into(),
+            listing: listing_of(2),
+        });
+        assert_eq!(t.files.listing.as_ref().map(|l| l.entries.len()), Some(2));
+    }
+
+    #[test]
     fn files_dropped_go_to_the_folder_on_show() {
         let mut t = Tools::default();
         t.files.go("d", "/sdcard/x".into(), &mut vec![]);
+        t.apply(ToolUpdate::Files {
+            path: "/sdcard/x".into(),
+            listing: listing_of(1),
+        });
         assert_eq!(t.drop_folder(), None, "another tab shows");
         t.open(PanelKind::Files);
         assert_eq!(t.drop_folder().as_deref(), Some("/sdcard/x"));

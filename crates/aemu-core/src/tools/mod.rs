@@ -69,7 +69,7 @@ impl<T> Batch<T> {
 }
 
 pub use aemu_adb::{
-    DirListing, FileEntry, FileKind, LogLevel, LogLine, PackageInfo, ProcessInfo,
+    DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS, PackageInfo, ProcessInfo,
     format_threadtime, valid_package_name,
 };
 
@@ -305,11 +305,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
             Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
             Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
-            Err(e) if listed_path.is_some() => vec![ToolUpdate::FilesFailed {
-                path: listed_path.unwrap_or_default(),
-                error: e,
+            Err(e) => vec![match listed_path {
+                Some(path) => ToolUpdate::FilesFailed { path, error: e },
+                None => ToolUpdate::Failed(e),
             }],
-            Err(e) => vec![ToolUpdate::Failed(e)],
         };
         for update in updates {
             emit(&core, &id, update);

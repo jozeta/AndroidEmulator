@@ -20,7 +20,7 @@ const WAIT_FOR_DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest remote path accepted.
 const MAX_REMOTE_PATH: usize = 4096;
 /// Most packages, processes or directory entries returned.
-const MAX_ITEMS: usize = 5000;
+pub const MAX_ITEMS: usize = 5000;
 const MAX_REASON: usize = 200;
 
 /// A directory listing, capped at 5 000 entries.

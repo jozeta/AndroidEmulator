@@ -5,7 +5,7 @@
 use crate::model::format_bytes;
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
-use aemu_core::{Command, DeviceKind, DirListing, FileEntry, FileKind, ToolCommand};
+use aemu_core::{Command, DeviceKind, DirListing, FileEntry, FileKind, MAX_ITEMS, ToolCommand};
 use egui::{Align, Button, Id, Key, Label, Layout, ScrollArea, TextEdit, Ui, vec2};
 
 /// Characters of a name, path or link target shown.
@@ -54,6 +54,9 @@ pub struct FilesView {
     pub listing: Option<DirListing>,
     /// A `ListFiles` is on its way.
     pub loading: bool,
+    /// A folder (a name in the folder on show) waiting for the user to
+    /// confirm its Pull: its size is unknown.
+    pub confirm_pull: Option<String>,
     /// The folder `listing` is of.
     shown: String,
     /// The path field's text.
@@ -69,6 +72,7 @@ impl FilesView {
         self.path.clone_from(&path);
         self.loading = true;
         self.started = true;
+        self.confirm_pull = None;
         out.push(Command::Tool {
             id: id.to_string(),
             cmd: ToolCommand::ListFiles(path),
@@ -106,9 +110,15 @@ impl FilesView {
         *self = FilesView::default();
     }
 
-    /// Where files dropped on the window go: the folder asked for.
+    /// The folder files pushed to the device go to: the one on show, once
+    /// one has arrived.
+    pub fn push_folder(&self) -> Option<String> {
+        self.listing.is_some().then(|| self.shown.clone())
+    }
+
+    /// Where files dropped on the window go.
     pub fn drop_folder(&self) -> Option<String> {
-        self.started.then(|| self.path.clone())
+        self.push_folder()
     }
 
     pub fn ui(
@@ -133,9 +143,9 @@ impl FilesView {
             );
             if field.lost_focus()
                 && ui.input(|i| i.key_pressed(Key::Enter))
-                && !self.edit.trim().is_empty()
+                && !self.edit.is_empty()
             {
-                target = Some(self.edit.trim().to_string());
+                target = Some(self.edit.clone());
             }
             if ui.button("Up").clicked() {
                 target = Some(parent(&self.path));
@@ -145,10 +155,13 @@ impl FilesView {
             }
         });
         ui.horizontal(|ui| {
-            if ui.button("Push files…").clicked() {
-                *pick = Some(Pick::Push {
-                    remote_dir: self.path.clone(),
-                });
+            let push = ui.add_enabled(self.listing.is_some(), Button::new("Push files…"));
+            if let Some(remote_dir) = self.push_folder() {
+                if push.clicked() {
+                    *pick = Some(Pick::Push { remote_dir });
+                }
+            } else {
+                push.on_disabled_hover_text("Open a folder first.");
             }
             if self.loading {
                 ui.spinner();
@@ -168,20 +181,48 @@ impl FilesView {
             return;
         };
         if listing.truncated {
-            muted(ui, "Showing the first 5000 entries");
+            muted(ui, format!("Showing the first {MAX_ITEMS} entries"));
         }
         if listing.entries.is_empty() {
             muted(ui, "This folder is empty.");
             return;
         }
         let row_height = ui.spacing().interact_size.y;
+        if let Some(name) = self.confirm_pull.clone() {
+            let mut answer = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    Label::new(format!(
+                        "Copy the whole folder {} to Downloads/AndroidEmulator? Its size is unknown.",
+                        truncate(&name, 40)
+                    ))
+                    .wrap(),
+                );
+                if ui.button("Pull").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+            if let Some(yes) = answer {
+                self.confirm_pull = None;
+                if yes {
+                    out.push(Command::Tool {
+                        id: id.to_string(),
+                        cmd: ToolCommand::Pull(join(&self.shown, &name)),
+                    });
+                }
+            }
+            ui.add_space(4.0);
+        }
         let mut action = None;
         ScrollArea::vertical()
             .id_salt(("files", &self.shown))
             .auto_shrink([false, false])
             .show_rows(ui, row_height, listing.entries.len(), |ui, range| {
-                for entry in &listing.entries[range] {
-                    if let Some(a) = entry_row(ui, entry) {
+                for (i, entry) in range.clone().zip(&listing.entries[range]) {
+                    if let Some(a) = entry_row(ui, i, entry) {
                         action = Some(a);
                     }
                 }
@@ -191,7 +232,8 @@ impl FilesView {
                 let path = join(&self.shown, &name);
                 self.go(id, path, out);
             }
-            Some(RowAction::Pull(name)) => out.push(Command::Tool {
+            Some(RowAction::Pull(name, FileKind::Dir)) => self.confirm_pull = Some(name),
+            Some(RowAction::Pull(name, _)) => out.push(Command::Tool {
                 id: id.to_string(),
                 cmd: ToolCommand::Pull(join(&self.shown, &name)),
             }),
@@ -202,7 +244,7 @@ impl FilesView {
 
 enum RowAction {
     Open(String),
-    Pull(String),
+    Pull(String, FileKind),
 }
 
 /// A name from the device is a single path part; anything else is refused
@@ -229,10 +271,10 @@ fn name_text(entry: &FileEntry) -> String {
     }
 }
 
-fn entry_row(ui: &mut Ui, entry: &FileEntry) -> Option<RowAction> {
+fn entry_row(ui: &mut Ui, index: usize, entry: &FileEntry) -> Option<RowAction> {
     let plain = is_plain_name(&entry.name);
     let mut action = None;
-    ui.push_id(&entry.name, |ui| {
+    ui.push_id(index, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let h = ui.spacing().interact_size.y;
             let pullable = plain && entry.kind != FileKind::Other;
@@ -243,7 +285,7 @@ fn entry_row(ui: &mut Ui, entry: &FileEntry) -> Option<RowAction> {
                 pull.on_hover_text("Copies the file to Downloads/AndroidEmulator")
             };
             if pull.clicked() {
-                action = Some(RowAction::Pull(entry.name.clone()));
+                action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
             }
             if matches!(entry.kind, FileKind::Dir | FileKind::Symlink) {
                 let open = ui.add_enabled(plain, Button::new("Open").small());
@@ -334,6 +376,15 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_pull_needs_confirming_and_navigating_cancels_it() {
+        let mut v = FilesView::default();
+        v.go("d", "/sdcard".into(), &mut vec![]);
+        v.confirm_pull = Some("DCIM".into());
+        v.go("d", "/sdcard/DCIM".into(), &mut vec![]);
+        assert!(v.confirm_pull.is_none());
+    }
+
+    #[test]
     fn a_failed_folder_goes_back_to_the_one_on_show() {
         let mut v = FilesView::default();
         let mut out = vec![];
@@ -344,18 +395,23 @@ mod tests {
         assert!(!v.loading);
         assert_eq!(v.path, "/sdcard");
         assert_eq!(v.drop_folder().as_deref(), Some("/sdcard"));
+        assert_eq!(v.push_folder().as_deref(), Some("/sdcard"));
         // A first folder that fails leaves no listing, and no spinner.
         let mut v = FilesView::default();
         v.go("d", "/".into(), &mut out);
         assert!(v.list_failed("/"));
         assert!(!v.loading && v.listing.is_none());
+        assert_eq!(v.push_folder(), None, "no push into a folder never seen");
+        assert_eq!(v.drop_folder(), None);
     }
 
     #[test]
-    fn dropped_files_have_a_folder_only_once_the_tab_started() {
+    fn dropped_files_have_a_folder_only_once_one_has_arrived() {
         let mut v = FilesView::default();
         assert_eq!(v.drop_folder(), None);
         v.go("d", "/sdcard".into(), &mut vec![]);
+        assert_eq!(v.drop_folder(), None, "still loading");
+        v.set_listing("/sdcard", listing(&["a"]));
         assert_eq!(v.drop_folder().as_deref(), Some("/sdcard"));
         v.device_stopped();
         assert_eq!(v.drop_folder(), None);

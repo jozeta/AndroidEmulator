@@ -560,7 +560,11 @@ fn now_unix() -> i64 {
 /// failures and saved or installed files; streamed output is dropped.
 pub fn banner_for(update: &ToolUpdate) -> Option<Message> {
     match update {
-        ToolUpdate::Failed(e) | ToolUpdate::AppsFailed(e) => Some(Message::error(e.clone())),
+        ToolUpdate::Failed(e)
+        | ToolUpdate::AppsFailed(e)
+        | ToolUpdate::LogcatFailed(e)
+        | ToolUpdate::ProcessesFailed(e)
+        | ToolUpdate::FilesFailed { error: e, .. } => Some(Message::error(e.clone())),
         ToolUpdate::Saved { what, path } => Some(Message::info(saved_text(what, path))),
         ToolUpdate::Installed { file_name } => {
             Some(Message::info(format!("Installed {file_name}")))
@@ -827,6 +831,22 @@ mod tests {
             banner_for(&installed).map(|m| m.title),
             Some("Installed a.apk".to_string())
         );
+        let err = || aemu_core::UserError {
+            title: "Couldn't".into(),
+            next_step: String::new(),
+            details: String::new(),
+        };
+        for update in [
+            ToolUpdate::LogcatFailed(err()),
+            ToolUpdate::ProcessesFailed(err()),
+            ToolUpdate::FilesFailed {
+                path: "/sdcard".into(),
+                error: err(),
+            },
+        ] {
+            let m = banner_for(&update).expect("a banner");
+            assert_eq!(m.kind, MessageKind::Error, "{update:?}");
+        }
         assert!(banner_for(&ToolUpdate::Logcat(vec![])).is_none());
         assert!(banner_for(&ToolUpdate::Done("x".into())).is_none());
         assert!(banner_for(&ToolUpdate::Apps(vec![])).is_none());

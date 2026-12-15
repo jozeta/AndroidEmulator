@@ -3352,6 +3352,48 @@ mod tests {
     }
 
     #[test]
+    fn enter_in_the_files_path_field_opens_the_folder() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        w.open_panel(PanelKind::Files);
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let wide = inner_sizes(&viewport)[0];
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        at(vec![], 1.01);
+        at(vec![], 1.02);
+        let field = ctx
+            .read_response(crate::panels::files::path_id("d"))
+            .expect("path field drawn")
+            .rect
+            .center();
+        at(vec![egui::Event::PointerMoved(field)], 1.1);
+        at(vec![click(field, true)], 1.11);
+        at(vec![click(field, false)], 1.12);
+        let out = at(vec![egui::Event::Text("x".into())], 1.13);
+        assert!(texts(&out).is_empty(), "typed into the field: {out:?}");
+        let out = at(vec![key(egui::Key::Enter)], 1.2);
+        let listed: Vec<&str> = out
+            .iter()
+            .filter_map(|c| match c {
+                Command::Tool {
+                    cmd: aemu_core::ToolCommand::ListFiles(p),
+                    ..
+                } => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            listed.iter().any(|p| p.contains('x')),
+            "Enter navigates to the typed path: {out:?}"
+        );
+        assert!(
+            !out.iter()
+                .any(|c| matches!(c, Command::Key { key: KeyPress::Named(n), .. } if n == "Enter")),
+            "Enter stays in the field: {out:?}"
+        );
+    }
+
+    #[test]
     fn the_notice_over_the_screen_lets_touches_through() {
         let ctx = Context::default();
         let w = running_window(&ctx);

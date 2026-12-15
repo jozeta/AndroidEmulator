@@ -30,7 +30,7 @@ pub use commands::Command;
 pub use frames::FrameStore;
 pub use settings::{DEFAULT_ADB_PORT, Settings};
 pub use tools::{
-    AppAction, DirListing, FileEntry, FileKind, LogLevel, LogLine, NO_ROOT, PackageInfo,
+    AppAction, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS, NO_ROOT, PackageInfo,
     ProcessInfo, ToolCommand, ToolUpdate, format_threadtime, valid_package_name,
 };
 

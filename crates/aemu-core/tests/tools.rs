@@ -612,12 +612,14 @@ fn remote_paths_must_be_absolute_and_single_line() {
             remote_dir: "sdcard/".into(),
         },
     ] {
+        let is_listing = matches!(cmd, ToolCommand::ListFiles(_));
         tool(&h, &id, cmd);
         let u = h.wait_tool(&id, any_update);
-        assert!(
-            matches!(u, ToolUpdate::Failed(_) | ToolUpdate::FilesFailed { .. }),
-            "{u:?}"
-        );
+        if is_listing {
+            assert!(matches!(u, ToolUpdate::FilesFailed { .. }), "{u:?}");
+        } else {
+            assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
+        }
     }
     let lines = argv(&h.adb_log);
     assert!(
