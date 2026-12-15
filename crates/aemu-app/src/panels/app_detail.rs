@@ -5,8 +5,13 @@
 use super::context::{ContextLink, context_links};
 use crate::theme::palette_of;
 use crate::widgets::{muted, truncate};
-use aemu_core::{AppDetail, AppInfo, DeviceKind, UserError};
-use egui::{Button, CollapsingHeader, Color32, Frame, Grid, Label, Margin, RichText, Ui};
+use aemu_core::{
+    AppDetail, AppInfo, AppOp, AppOpMode, DeviceKind, PermKind, Permission, UserError,
+    valid_app_op, valid_permission,
+};
+use egui::{
+    Button, Checkbox, CollapsingHeader, Color32, ComboBox, Frame, Grid, Label, Margin, RichText, Ui,
+};
 
 /// Shown for a value the dump did not give.
 pub const UNKNOWN: &str = "–";
@@ -21,11 +26,31 @@ pub enum DetailState {
     Failed(UserError),
 }
 
+/// A change of the app waiting for the user's yes: permission and app-op
+/// changes alter what the app may do, so they are confirmed first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pending {
+    Permission { name: String, grant: bool },
+    AppOp { name: String, mode: AppOpMode },
+}
+
 /// The app whose detail view is open.
 #[derive(Debug)]
 pub struct DetailView {
     pub package: String,
     pub state: DetailState,
+    /// The change the user asked for and has not confirmed.
+    pub pending: Option<Pending>,
+}
+
+impl DetailView {
+    pub fn new(package: &str) -> Self {
+        Self {
+            package: package.to_owned(),
+            state: DetailState::Loading,
+            pending: None,
+        }
+    }
 }
 
 /// What the user asked for in one pass of the view.
@@ -36,6 +61,48 @@ pub struct DetailActions {
     pub use_as_context: bool,
     /// A folder of the app to open in the Files tab.
     pub open_folder: Option<String>,
+    /// A confirmed permission change: name and whether to grant.
+    pub set_permission: Option<(String, bool)>,
+    /// A confirmed app-op change.
+    pub set_op: Option<(String, AppOpMode)>,
+}
+
+/// Why a permission's switch is disabled, or `Ok` when it can be changed.
+/// Only runtime permissions can be (the device refuses the rest).
+pub fn can_change(p: &Permission) -> Result<(), &'static str> {
+    if !valid_permission(&p.name) {
+        return Err("Not a valid permission name");
+    }
+    match p.kind {
+        PermKind::Runtime => Ok(()),
+        PermKind::Install => Err("Only runtime permissions can be changed"),
+    }
+}
+
+/// The name without the `android.permission.` prefix.
+pub fn short_permission(name: &str) -> &str {
+    name.strip_prefix("android.permission.").unwrap_or(name)
+}
+
+/// The question asked before a change.
+pub fn pending_text(package: &str, pending: &Pending) -> String {
+    match pending {
+        Pending::Permission { name, grant } => {
+            let verb = if *grant { "Grant" } else { "Revoke" };
+            let prep = if *grant { "to" } else { "from" };
+            format!(
+                "{verb} {} {prep} {}?",
+                truncate(short_permission(name), 60),
+                truncate(package, 60)
+            )
+        }
+        Pending::AppOp { name, mode } => format!(
+            "Set {} to {} for {}?",
+            truncate(name, 40),
+            mode.as_arg(),
+            truncate(package, 60)
+        ),
+    }
 }
 
 fn text_or_dash(s: &str) -> String {
@@ -158,7 +225,7 @@ pub fn data_links(
 }
 
 /// Draws the view; the caller acts on the returned [`DetailActions`].
-pub fn ui(ui: &mut Ui, view: &DetailView, device: DeviceKind) -> DetailActions {
+pub fn ui(ui: &mut Ui, view: &mut DetailView, device: DeviceKind) -> DetailActions {
     let mut actions = DetailActions::default();
     ui.horizontal_wrapped(|ui| {
         if ui
@@ -190,14 +257,22 @@ pub fn ui(ui: &mut Ui, view: &DetailView, device: DeviceKind) -> DetailActions {
         DetailState::Loaded(detail) => {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show(ui, |ui| loaded(ui, detail, device, &mut actions))
+                .show(ui, |ui| {
+                    loaded(ui, detail, &mut view.pending, device, &mut actions)
+                })
                 .inner
         }
     }
     actions
 }
 
-fn loaded(ui: &mut Ui, detail: &AppDetail, device: DeviceKind, actions: &mut DetailActions) {
+fn loaded(
+    ui: &mut Ui,
+    detail: &AppDetail,
+    pending: &mut Option<Pending>,
+    device: DeviceKind,
+    actions: &mut DetailActions,
+) {
     let info = &detail.info;
     if info.tampered {
         let bad = palette_of(ui).bad;
@@ -246,6 +321,111 @@ fn loaded(ui: &mut Ui, detail: &AppDetail, device: DeviceKind, actions: &mut Det
                 }
             });
             muted(ui, "Opens the folder in the Files tab.");
+        });
+    confirm_bar(ui, &info.package, pending, actions);
+    permissions_section(ui, &detail.permissions, pending);
+    ops_section(ui, &detail.ops, pending);
+}
+
+/// The yes/no line for the change waiting to be confirmed.
+fn confirm_bar(
+    ui: &mut Ui,
+    package: &str,
+    pending: &mut Option<Pending>,
+    actions: &mut DetailActions,
+) {
+    let Some(p) = pending.clone() else {
+        return;
+    };
+    let mut answer = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.add(Label::new(pending_text(package, &p)).wrap());
+        if ui.button("Change").clicked() {
+            answer = Some(true);
+        }
+        if ui.button("Cancel").clicked() {
+            answer = Some(false);
+        }
+    });
+    let Some(yes) = answer else {
+        return;
+    };
+    *pending = None;
+    if yes {
+        match p {
+            Pending::Permission { name, grant } => actions.set_permission = Some((name, grant)),
+            Pending::AppOp { name, mode } => actions.set_op = Some((name, mode)),
+        }
+    }
+}
+
+fn permissions_section(ui: &mut Ui, permissions: &[Permission], pending: &mut Option<Pending>) {
+    CollapsingHeader::new(format!("Permissions ({})", permissions.len()))
+        .default_open(false)
+        .show(ui, |ui| {
+            if permissions.is_empty() {
+                muted(ui, "This app asks for no permissions.");
+            }
+            for p in permissions {
+                ui.horizontal(|ui| {
+                    let mut on = p.granted;
+                    let can = can_change(p);
+                    let check = ui.add_enabled(can.is_ok(), Checkbox::new(&mut on, ""));
+                    let check = match can {
+                        Err(reason) => check.on_disabled_hover_text(reason),
+                        Ok(()) => check.on_hover_text(if p.granted { "Revoke" } else { "Grant" }),
+                    };
+                    if check.changed() {
+                        *pending = Some(Pending::Permission {
+                            name: p.name.clone(),
+                            grant: on,
+                        });
+                    }
+                    ui.add(Label::new(truncate(short_permission(&p.name), VALUE_LIMIT)).truncate())
+                        .on_hover_text(&p.name);
+                    if p.kind == PermKind::Install {
+                        muted(ui, "install-time");
+                    }
+                });
+            }
+        });
+}
+
+fn ops_section(ui: &mut Ui, ops: &[AppOp], pending: &mut Option<Pending>) {
+    CollapsingHeader::new(format!("App ops ({})", ops.len()))
+        .default_open(false)
+        .show(ui, |ui| {
+            if ops.is_empty() {
+                muted(ui, "No app-ops are set or used.");
+            }
+            for op in ops {
+                ui.horizontal(|ui| {
+                    let current = AppOpMode::from_arg(&op.mode);
+                    let can = valid_app_op(&op.name);
+                    let shown = truncate(&op.mode, 20);
+                    ui.add_enabled_ui(can, |ui| {
+                        ComboBox::from_id_salt(("op", &op.name))
+                            .selected_text(shown)
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for m in AppOpMode::ALL {
+                                    if ui
+                                        .selectable_label(current == Some(m), m.as_arg())
+                                        .clicked()
+                                        && current != Some(m)
+                                    {
+                                        *pending = Some(Pending::AppOp {
+                                            name: op.name.clone(),
+                                            mode: m,
+                                        });
+                                    }
+                                }
+                            });
+                    });
+                    ui.add(Label::new(truncate(&op.name, VALUE_LIMIT)).truncate())
+                        .on_hover_text(&op.name);
+                });
+            }
         });
 }
 
@@ -347,18 +527,95 @@ mod tests {
             DetailState::Loaded(Box::new(detail)),
         ];
         for state in states {
-            let view = DetailView {
-                package: "com.example.notes".into(),
+            let mut view = DetailView {
                 state,
+                ..DetailView::new("com.example.notes")
             };
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                assert_eq!(ui_actions(ui, &view), DetailActions::default());
+                assert_eq!(ui_actions(ui, &mut view), DetailActions::default());
             });
             output.textures_delta.clear();
         }
     }
 
-    fn ui_actions(u: &mut Ui, view: &DetailView) -> DetailActions {
+    fn ui_actions(u: &mut Ui, view: &mut DetailView) -> DetailActions {
         super::ui(u, view, DeviceKind::Research)
+    }
+
+    fn perm(name: &str, kind: PermKind) -> Permission {
+        Permission {
+            name: name.into(),
+            kind,
+            granted: false,
+        }
+    }
+
+    #[test]
+    fn only_runtime_permissions_can_be_changed() {
+        let cam = perm("android.permission.CAMERA", PermKind::Runtime);
+        assert_eq!(can_change(&cam), Ok(()));
+        let net = perm("android.permission.INTERNET", PermKind::Install);
+        assert_eq!(
+            can_change(&net),
+            Err("Only runtime permissions can be changed")
+        );
+        let odd = perm("CAMERA;reboot", PermKind::Runtime);
+        assert!(can_change(&odd).is_err());
+    }
+
+    #[test]
+    fn the_question_names_the_change_and_the_app() {
+        let p = Pending::Permission {
+            name: "android.permission.CAMERA".into(),
+            grant: true,
+        };
+        assert_eq!(
+            pending_text("com.example.notes", &p),
+            "Grant CAMERA to com.example.notes?"
+        );
+        let p = Pending::Permission {
+            name: "android.permission.CAMERA".into(),
+            grant: false,
+        };
+        assert!(pending_text("a.b", &p).starts_with("Revoke CAMERA from"));
+        let p = Pending::AppOp {
+            name: "COARSE_LOCATION".into(),
+            mode: AppOpMode::Deny,
+        };
+        assert_eq!(
+            pending_text("com.example.notes", &p),
+            "Set COARSE_LOCATION to deny for com.example.notes?"
+        );
+    }
+
+    #[test]
+    fn the_view_draws_permissions_ops_and_a_question() {
+        let ctx = egui::Context::default();
+        let detail = AppDetail {
+            info: empty(),
+            debuggable: Some(true),
+            permissions: vec![
+                perm("android.permission.CAMERA", PermKind::Runtime),
+                perm("android.permission.INTERNET", PermKind::Install),
+            ],
+            ops: vec![AppOp {
+                name: "CAMERA".into(),
+                mode: "allow".into(),
+            }],
+        };
+        let mut view = DetailView {
+            state: DetailState::Loaded(Box::new(detail)),
+            pending: Some(Pending::AppOp {
+                name: "CAMERA".into(),
+                mode: AppOpMode::Deny,
+            }),
+            ..DetailView::new("com.example.notes")
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(ui_actions(ui, &mut view), DetailActions::default());
+        });
+        output.textures_delta.clear();
+        // Nothing is sent until the user says yes.
+        assert!(view.pending.is_some());
     }
 }

@@ -172,7 +172,21 @@ opens the app's data or storage folder in the Files tab. On a Play Store device 
 disabled, with the reason as hover text, for an app that isn't debuggable (there is no root to open
 it); the same link in the Files tab follows once the app's details have been read. Everything shown
 comes from the device's own report (an app can influence what is said about itself), as plain text
-cut to a safe length.
+cut to a safe length. Whether an app is debuggable is decided by asking the device (`run-as`), not by
+the flag in the report, which an app can influence; if the report has repeated or extra lines the
+card says "This app's report contains extra lines; values may be forged" and shows none of its flags.
+
+**Permissions and app ops.** In an app's detail view, open **Permissions** to see what the app asks
+for: install-time permissions (always on, shown as "install-time") and runtime ones, each with a
+checkbox for granted or not. Tick or untick a runtime permission to grant or revoke it (`pm grant`
+and `pm revoke`); you are asked to confirm first, and the list is read again afterwards. Install-time
+permissions can't be changed (the box is disabled with the reason as hover text). If the device
+refuses a change (for example a permission that is fixed by policy) its own message is shown.
+**App ops** lists the operations the system tracks for the app (`cmd appops`), such as
+`COARSE_LOCATION` or `READ_CLIPBOARD`, each with a mode menu: allow, ignore, deny, default or
+foreground; changing one asks first (`cmd appops set`). Both work on Play Store and Research
+devices, because the shell user may change runtime permissions and app-ops of any app. Names and
+modes are checked before anything is sent to the device.
 
 **Filter the log.** In the Logcat tab type a query in the field under the level; the words are
 separated by spaces and all must match. Examples:

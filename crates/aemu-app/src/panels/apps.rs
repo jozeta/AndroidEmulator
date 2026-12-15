@@ -2,7 +2,7 @@
 //! of an app's APK and data. Package names come from the device: shown as
 //! plain, truncated labels only.
 
-use super::app_detail::{self, DetailState, DetailView};
+use super::app_detail::{self, DetailActions, DetailState, DetailView};
 use super::listnav::ListNav;
 use super::{Busy, focus_ring, list_row};
 use crate::pickers::Pick;
@@ -108,10 +108,7 @@ impl AppsView {
         if !valid_package_name(package) {
             return;
         }
-        self.detail = Some(DetailView {
-            package: package.to_owned(),
-            state: DetailState::Loading,
-        });
+        self.detail = Some(DetailView::new(package));
         out.push(Command::Tool {
             id: id.to_string(),
             cmd: ToolCommand::AppDetail(package.to_owned()),
@@ -140,6 +137,7 @@ impl AppsView {
             && view.package == detail.info.package
         {
             view.state = DetailState::Loaded(Box::new(detail));
+            view.pending = None;
         }
     }
 
@@ -297,11 +295,12 @@ impl AppsView {
 impl AppsView {
     /// The detail view in place of the list.
     fn detail_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, out: &mut Vec<Command>) {
-        let Some(view) = self.detail.as_ref() else {
+        let Some(view) = self.detail.as_mut() else {
             return;
         };
         let package = view.package.clone();
         let actions = app_detail::ui(ui, view, device);
+        detail_commands(id, &package, &actions, out);
         if actions.back {
             self.close_detail();
         }
@@ -314,6 +313,30 @@ impl AppsView {
         if let Some(path) = actions.open_folder {
             self.open_in_files = Some(path);
         }
+    }
+}
+
+/// The commands for the changes the user confirmed in the detail view.
+fn detail_commands(id: &str, package: &str, actions: &DetailActions, out: &mut Vec<Command>) {
+    if let Some((permission, grant)) = &actions.set_permission {
+        out.push(Command::Tool {
+            id: id.to_owned(),
+            cmd: ToolCommand::SetPermission {
+                package: package.to_owned(),
+                permission: permission.clone(),
+                grant: *grant,
+            },
+        });
+    }
+    if let Some((op, mode)) = &actions.set_op {
+        out.push(Command::Tool {
+            id: id.to_owned(),
+            cmd: ToolCommand::SetAppOp {
+                package: package.to_owned(),
+                op: op.clone(),
+                mode: *mode,
+            },
+        });
     }
 }
 
@@ -647,5 +670,44 @@ mod tests {
         let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
         let mut view = fonts.with_pixels_per_point(1.0);
         assert!(view.has_glyphs(&egui::FontId::proportional(13.0), MORE));
+    }
+
+    #[test]
+    fn confirmed_changes_become_commands_for_the_open_app() {
+        let actions = DetailActions {
+            set_permission: Some(("android.permission.CAMERA".into(), true)),
+            set_op: Some(("COARSE_LOCATION".into(), aemu_core::AppOpMode::Deny)),
+            ..Default::default()
+        };
+        let mut out = vec![];
+        detail_commands("d", "com.example.notes", &actions, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [
+                Command::Tool { cmd: ToolCommand::SetPermission { package, permission, grant: true }, .. },
+                Command::Tool { cmd: ToolCommand::SetAppOp { op, mode: aemu_core::AppOpMode::Deny, .. }, .. },
+            ] if package == "com.example.notes" && permission == "android.permission.CAMERA" && op == "COARSE_LOCATION"
+        ));
+        let mut none = vec![];
+        detail_commands(
+            "d",
+            "com.example.notes",
+            &DetailActions::default(),
+            &mut none,
+        );
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_fresh_card_clears_an_unanswered_question() {
+        let mut v = fixture();
+        let mut out = vec![];
+        v.open_detail("d", "com.example.notes", &mut out);
+        v.detail.as_mut().unwrap().pending = Some(super::app_detail::Pending::Permission {
+            name: "android.permission.CAMERA".into(),
+            grant: true,
+        });
+        v.set_detail(detail_of("com.example.notes", true));
+        assert!(v.detail.as_ref().unwrap().pending.is_none());
     }
 }

@@ -37,18 +37,226 @@ pub struct AppInfo {
     pub tampered: bool,
 }
 
-/// One permission of an app (filled in by the permissions task).
+/// Whether a permission is granted at install time or asked at run time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermKind {
+    Install,
+    Runtime,
+}
+
+/// One permission an app asks for. A requested permission with no state in
+/// the dump is listed as a runtime permission that is not granted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Permission {
     pub name: String,
+    pub kind: PermKind,
     pub granted: bool,
 }
 
-/// One app-op of an app (filled in by the permissions task).
+/// One app-op of an app and its mode as the device prints it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppOp {
     pub name: String,
     pub mode: String,
+}
+
+/// The modes `cmd appops set` is given: a fixed list, never device text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppOpMode {
+    Allow,
+    Ignore,
+    Deny,
+    Default,
+    Foreground,
+}
+
+impl AppOpMode {
+    pub const ALL: [Self; 5] = [
+        Self::Allow,
+        Self::Ignore,
+        Self::Deny,
+        Self::Default,
+        Self::Foreground,
+    ];
+
+    /// The argument `cmd appops set` takes.
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ignore => "ignore",
+            Self::Deny => "deny",
+            Self::Default => "default",
+            Self::Foreground => "foreground",
+        }
+    }
+
+    /// The mode a device printed, when it is one of the five.
+    pub fn from_arg(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_arg() == s)
+    }
+}
+
+/// Most permissions and app-ops read of one app.
+pub const MAX_PERMISSIONS: usize = 500;
+pub const MAX_APP_OPS: usize = 200;
+const MAX_NAME_BYTES: usize = 255;
+
+/// A permission name: letters, digits, `_` and `.`, starting with a letter
+/// (so it can't be read as an option and can't carry shell or line syntax).
+pub fn valid_permission(s: &str) -> bool {
+    s.len() <= MAX_NAME_BYTES
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// An app-op name as `cmd appops` prints it: `COARSE_LOCATION`.
+pub fn valid_app_op(s: &str) -> bool {
+    s.len() <= 64
+        && s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// The app-ops of `cmd appops get <package>` (`CAMERA: allow; time=...`), at
+/// most [`MAX_APP_OPS`]; lines that aren't one op are skipped.
+pub fn parse_app_ops(out: &str) -> Vec<AppOp> {
+    let mut ops = vec![];
+    for line in out.lines() {
+        let Some((name, rest)) = line.split_once(": ") else {
+            continue;
+        };
+        if !valid_app_op(name) {
+            continue;
+        }
+        let mode = rest.split(';').next().unwrap_or("").trim();
+        let mode = mode.split_whitespace().next().unwrap_or("");
+        ops.push(AppOp {
+            name: name.to_owned(),
+            mode: cap(mode).chars().take(32).collect(),
+        });
+        if ops.len() >= MAX_APP_OPS {
+            break;
+        }
+    }
+    ops
+}
+
+enum Block {
+    None,
+    Requested,
+    Install,
+    Runtime,
+}
+
+/// The permissions of a package section and whether its permission lines
+/// look forged. Blocks are read only at the framework's indents; a header
+/// that appears twice, a state line in the list of requested names, a name
+/// that can't be a permission or a name given twice is tampering. Only the
+/// first user's runtime block counts.
+fn scan_permissions(lines: &[&str]) -> (Vec<Permission>, bool) {
+    let mut tampered = false;
+    let mut block = Block::None;
+    let mut in_user0 = false;
+    let (mut n_req, mut n_install, mut n_user0, mut n_runtime) = (0, 0, 0, 0);
+    let mut requested: Vec<String> = vec![];
+    let mut states: Vec<Permission> = vec![];
+    let mut seen = std::collections::HashSet::new();
+    let mut state = |t: &str, kind: PermKind, tampered: &mut bool| {
+        let Some((name, rest)) = t.split_once(':') else {
+            *tampered = true;
+            return;
+        };
+        let rest = rest.trim_start();
+        let granted = rest.starts_with("granted=true");
+        if !valid_permission(name)
+            || !(granted || rest.starts_with("granted=false"))
+            || !seen.insert(name.to_owned())
+        {
+            *tampered = true;
+            return;
+        }
+        if states.len() < MAX_PERMISSIONS {
+            states.push(Permission {
+                name: name.to_owned(),
+                kind,
+                granted,
+            });
+        }
+    };
+    for raw in lines {
+        let t = raw.trim();
+        match leading_spaces(raw) {
+            FIELD_INDENT => {
+                in_user0 = false;
+                block = Block::None;
+                if t == "requested permissions:" {
+                    n_req += 1;
+                    block = Block::Requested;
+                } else if t == "install permissions:" {
+                    n_install += 1;
+                    block = Block::Install;
+                } else if t.starts_with("User 0:") {
+                    n_user0 += 1;
+                    in_user0 = true;
+                }
+            }
+            6 if in_user0 => {
+                if t == "runtime permissions:" {
+                    n_runtime += 1;
+                    block = Block::Runtime;
+                } else {
+                    block = Block::None;
+                }
+            }
+            6 => match block {
+                Block::Requested => {
+                    if valid_permission(t) {
+                        if requested.len() < MAX_PERMISSIONS {
+                            requested.push(t.to_owned());
+                        }
+                    } else {
+                        tampered = true;
+                    }
+                }
+                Block::Install => state(t, PermKind::Install, &mut tampered),
+                _ => {}
+            },
+            8 if matches!(block, Block::Runtime) => state(t, PermKind::Runtime, &mut tampered),
+            _ => {}
+        }
+    }
+    tampered |= n_req > 1 || n_install > 1 || n_user0 > 1 || n_runtime > 1;
+    let mut out: Vec<Permission> = vec![];
+    for name in requested {
+        if out.iter().any(|p| p.name == name) {
+            continue;
+        }
+        out.push(match states.iter().find(|p| p.name == name) {
+            Some(p) => p.clone(),
+            None => Permission {
+                name,
+                kind: PermKind::Runtime,
+                granted: false,
+            },
+        });
+    }
+    for p in states {
+        if out.len() < MAX_PERMISSIONS && !out.iter().any(|o| o.name == p.name) {
+            out.push(p);
+        }
+    }
+    (out, tampered)
+}
+
+/// The permissions of the package's section in `dumpsys package` output
+/// (empty when there is none).
+pub fn parse_permissions(dump: &str, package: &str) -> Vec<Permission> {
+    let mut end = dump.len().min(MAX_DUMP_BYTES);
+    while !dump.is_char_boundary(end) {
+        end -= 1;
+    }
+    section(&dump[..end], package).map_or_else(Vec::new, |(lines, _)| scan_permissions(&lines).0)
 }
 
 fn cap(s: &str) -> String {
@@ -168,7 +376,8 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Option<AppInfo> {
     // names) comes later in the section or deeper, never first at that indent.
     let mut seen = std::collections::HashSet::new();
     let mut after_version = false;
-    for raw in lines {
+    tampered |= scan_permissions(&lines).1;
+    for raw in lines.iter().copied() {
         let field = leading_spaces(raw) == FIELD_INDENT;
         let raw_key = raw.trim().split_once('=').map(|(k, _)| k);
         let known = field && raw_key.is_some_and(|k| KNOWN_KEYS.contains(&k));
@@ -413,5 +622,150 @@ mod tests {
         assert!(tampered(&block));
         let two = parse_dumpsys_package(DUMPSYS_PACKAGE_TWO_USERS, PKG).expect("section");
         assert!(two.tampered);
+    }
+
+    fn perms() -> Vec<Permission> {
+        parse_permissions(DUMPSYS_PACKAGE_NOTES, PKG)
+    }
+
+    fn find<'a>(p: &'a [Permission], name: &str) -> &'a Permission {
+        p.iter()
+            .find(|x| x.name == format!("android.permission.{name}"))
+            .expect(name)
+    }
+
+    #[test]
+    fn permissions_are_split_by_kind_and_state() {
+        let p = perms();
+        assert_eq!(p.len(), 4);
+        let net = find(&p, "INTERNET");
+        assert_eq!((net.kind, net.granted), (PermKind::Install, true));
+        let cam = find(&p, "CAMERA");
+        assert_eq!((cam.kind, cam.granted), (PermKind::Runtime, true));
+        let loc = find(&p, "ACCESS_FINE_LOCATION");
+        assert_eq!((loc.kind, loc.granted), (PermKind::Runtime, false));
+        // Requested, no state printed: not granted.
+        let contacts = find(&p, "READ_CONTACTS");
+        assert_eq!(
+            (contacts.kind, contacts.granted),
+            (PermKind::Runtime, false)
+        );
+        assert!(!notes().tampered);
+    }
+
+    #[test]
+    fn permission_names_and_app_op_names_are_checked() {
+        assert!(valid_permission("android.permission.CAMERA"));
+        assert!(valid_permission("com.example.notes.permission.C2D_MESSAGE"));
+        for bad in ["", "-x", "CAMERA;reboot", "a b", "a\nb", ".x", "x$y", "é"] {
+            assert!(!valid_permission(bad), "{bad:?}");
+        }
+        assert!(!valid_permission(&format!("a{}", "b".repeat(300))));
+        assert!(valid_app_op("COARSE_LOCATION") && valid_app_op("READ_CLIPBOARD"));
+        for bad in ["", "camera", "-X", "A B", "A;B", "1A", "A\n"] {
+            assert!(!valid_app_op(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn app_op_modes_map_to_arguments() {
+        let all = [
+            (AppOpMode::Allow, "allow"),
+            (AppOpMode::Ignore, "ignore"),
+            (AppOpMode::Deny, "deny"),
+            (AppOpMode::Default, "default"),
+            (AppOpMode::Foreground, "foreground"),
+        ];
+        for (m, arg) in all {
+            assert_eq!(m.as_arg(), arg);
+            assert_eq!(AppOpMode::from_arg(arg), Some(m));
+        }
+        assert_eq!(AppOpMode::from_arg("reboot"), None);
+        assert_eq!(AppOpMode::from_arg("Allow"), None);
+    }
+
+    #[test]
+    fn app_ops_parse() {
+        let ops = parse_app_ops(aemu_testkit::fixtures::APPOPS_GET_NOTES);
+        let got: Vec<(&str, &str)> = ops.iter().map(|o| (&*o.name, &*o.mode)).collect();
+        assert_eq!(
+            got,
+            [
+                ("CAMERA", "allow"),
+                ("COARSE_LOCATION", "ignore"),
+                ("READ_CLIPBOARD", "allow")
+            ]
+        );
+        assert!(parse_app_ops("No operations.\n").is_empty());
+        let many: String = (0..500).map(|n| format!("OP_{n}: allow\n")).collect();
+        assert_eq!(parse_app_ops(&many).len(), 200);
+    }
+
+    #[test]
+    fn a_forged_permission_line_marks_the_card_tampered() {
+        let last = "      android.permission.READ_CONTACTS\n";
+        // A permission name with line breaks that forges a framework header.
+        let forged = DUMPSYS_PACKAGE_NOTES.replace(
+            last,
+            &format!(
+                "{last}    install permissions:\n      android.permission.CAMERA: granted=true\n"
+            ),
+        );
+        assert!(tampered(&forged));
+        // A state line inside the requested block.
+        let state = DUMPSYS_PACKAGE_NOTES.replace(
+            last,
+            &format!("{last}      android.permission.CAMERA: granted=true\n"),
+        );
+        assert!(tampered(&state));
+        // A forged field line from a later permission name.
+        let field =
+            DUMPSYS_PACKAGE_NOTES.replace(last, &format!("{last}    pkgFlags=[ SYSTEM ]\n"));
+        assert!(tampered(&field));
+        // A name that cannot be a permission, and a second state for one.
+        let odd =
+            DUMPSYS_PACKAGE_NOTES.replace("android.permission.INTERNET: granted", "a;b: granted");
+        assert!(tampered(&odd));
+        let net = "      android.permission.INTERNET: granted=true\n";
+        let dup = DUMPSYS_PACKAGE_NOTES.replace(
+            net,
+            &format!("{net}      android.permission.INTERNET: granted=false\n"),
+        );
+        assert!(tampered(&dup));
+        // A second runtime block.
+        let rt = DUMPSYS_PACKAGE_NOTES.replace(
+            "      gids=[3003]\n",
+            "      runtime permissions:\n      gids=[3003]\n",
+        );
+        assert!(tampered(&rt));
+    }
+
+    #[test]
+    fn only_the_first_users_runtime_state_is_read() {
+        let two = DUMPSYS_PACKAGE_NOTES.replace(
+            "      gids=[3003]\n",
+            "      gids=[3003]\n    User 10: x=1\n      runtime permissions:\n        android.permission.READ_CONTACTS: granted=true\n",
+        );
+        let p = parse_permissions(&two, PKG);
+        assert!(!find(&p, "READ_CONTACTS").granted);
+    }
+
+    #[test]
+    fn hostile_permission_text_is_handled_without_panics() {
+        let text = format!(
+            "Packages:\n  Package [com.example.notes] (x):\n    requested permissions:\n      \u{202e}é\n{DUMPSYS_PACKAGE_NOTES}"
+        );
+        for n in 0..text.len().min(3000) {
+            let mut end = n;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let _ = parse_permissions(&text[..end], PKG);
+        }
+        let many: String = (0..2000)
+            .map(|n| format!("      android.permission.P{n}\n"))
+            .collect();
+        let big = DUMPSYS_PACKAGE_NOTES.replace("      android.permission.INTERNET\n", &many);
+        assert!(parse_permissions(&big, PKG).len() <= MAX_PERMISSIONS);
     }
 }

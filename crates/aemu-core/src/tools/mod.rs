@@ -79,8 +79,9 @@ impl<T> Batch<T> {
 }
 
 pub use aemu_adb::{
-    AppInfo, AppOp, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS, PackageInfo,
-    Permission, ProcessInfo, format_threadtime, valid_package_name,
+    AppInfo, AppOp, AppOpMode, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
+    PackageInfo, PermKind, Permission, ProcessInfo, format_threadtime, valid_app_op,
+    valid_package_name, valid_permission,
 };
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 
@@ -121,6 +122,18 @@ pub enum ToolCommand {
     ExportAppData(String),
     /// The info card of an app (`dumpsys package`).
     AppDetail(String),
+    /// Grants or revokes a runtime permission, then reads the card again.
+    SetPermission {
+        package: String,
+        permission: String,
+        grant: bool,
+    },
+    /// Sets an app-op's mode, then reads the card again.
+    SetAppOp {
+        package: String,
+        op: String,
+        mode: AppOpMode,
+    },
     ListFiles(String),
     Pull(String),
     /// Pull a folder: it comes as a tar stream that is extracted by our own
@@ -785,6 +798,14 @@ async fn run(
         ToolCommand::InstallApk(path) => one(apps::install(core, id, &path).await),
         ToolCommand::ListApps { include_system } => one(apps::list(core, id, include_system).await),
         ToolCommand::AppDetail(pkg) => one(apps::detail(core, id, &pkg).await),
+        ToolCommand::SetPermission {
+            package,
+            permission,
+            grant,
+        } => one(apps::set_permission(core, id, &package, &permission, grant).await),
+        ToolCommand::SetAppOp { package, op, mode } => {
+            one(apps::set_app_op(core, id, &package, &op, mode).await)
+        }
         ToolCommand::App { package, action } => {
             one(apps::control(core, id, &package, action).await)
         }

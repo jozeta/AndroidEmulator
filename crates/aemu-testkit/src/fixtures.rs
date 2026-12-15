@@ -110,10 +110,29 @@ Packages:
     installerPackageName=null
     signatures=PackageSignatures{4f3a1c2 version:3, signatures:[9d8e7f6a], past signatures:[]}
     installPermissionsFixed=true
+    requested permissions:
+      android.permission.INTERNET
+      android.permission.CAMERA
+      android.permission.ACCESS_FINE_LOCATION
+      android.permission.READ_CONTACTS
+    install permissions:
+      android.permission.INTERNET: granted=true
     User 0: ceDataInode=131247 installed=true hidden=false suspended=false distractionFlags=0 stopped=false notLaunched=false enabled=0 instant=false virtual=false
+      gids=[3003]
+      runtime permissions:
+        android.permission.CAMERA: granted=true, flags=[ USER_SET]
+        android.permission.ACCESS_FINE_LOCATION: granted=false, flags=[ USER_SET]
 Shared users:
   SharedUser [android.uid.system] (1c2d3e):
     userId=1000
+";
+
+/// `cmd appops get com.example.notes`: one line per op that was used or set.
+pub const APPOPS_GET_NOTES: &str = "\
+Uid mode: RUN_IN_BACKGROUND: allow
+CAMERA: allow; time=+2h3m ago
+COARSE_LOCATION: ignore
+READ_CLIPBOARD: allow; rejectTime=+1d ago
 ";
 
 /// The same package seen by two users: the first section is the one to read.

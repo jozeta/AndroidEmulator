@@ -9,14 +9,16 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
-    Adb, AdbError, Capture, DRAIN_GRACE, Exec, FileEntry, PackageInfo, ProcessInfo,
+    Adb, AdbError, AppOpMode, Capture, DRAIN_GRACE, Exec, FileEntry, PackageInfo, ProcessInfo,
     STDERR_IN_ERROR_CAP, device_quote, install_failure_reason, parse_apk_paths, parse_ls_la,
-    parse_package_list, parse_ps, trim_to, valid_package_name, validate_serial,
+    parse_package_list, parse_ps, trim_to, valid_app_op, valid_package_name, valid_permission,
+    validate_serial,
 };
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 /// Longest wait for `dumpsys package`.
+const MAX_APP_OPS_BYTES: usize = 256 * 1024;
 const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
 const WAIT_FOR_DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest remote path accepted.
@@ -172,6 +174,16 @@ fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
+/// The last line that is not blank or a stack frame: the exception message
+/// (`java.lang.SecurityException: ... not a changeable permission type`).
+fn last_message_line(s: &str) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.starts_with("at "));
+    trim_to(line.unwrap_or(""), MAX_REASON)
+}
+
 fn first_nonempty_line(s: &str) -> String {
     let line = s.lines().map(str::trim).find(|l| !l.is_empty());
     trim_to(line.unwrap_or(""), MAX_REASON)
@@ -273,6 +285,72 @@ impl Adb {
             )
             .await?;
         Ok(String::from_utf8_lossy(&out.bytes).into_owned())
+    }
+
+    /// `pm grant|revoke <pkg> <permission>`. The device refuses permissions
+    /// that are not runtime permissions of the app, or are fixed by policy;
+    /// its answer is the [`AdbError::DeviceRefused`] reason.
+    pub async fn set_permission(
+        &self,
+        serial: &str,
+        pkg: &str,
+        permission: &str,
+        grant: bool,
+    ) -> Result<(), AdbError> {
+        validate_serial(serial)?;
+        validate_package(pkg)?;
+        if !valid_permission(permission) {
+            return Err(AdbError::InvalidPermission);
+        }
+        let verb = if grant { "grant" } else { "revoke" };
+        self.refuse_on_failure(
+            self.shell_exec(serial, &["pm", verb, pkg, permission])
+                .await?,
+        )
+    }
+
+    /// `cmd appops set <pkg> <op> <mode>`.
+    pub async fn set_app_op(
+        &self,
+        serial: &str,
+        pkg: &str,
+        op: &str,
+        mode: AppOpMode,
+    ) -> Result<(), AdbError> {
+        validate_serial(serial)?;
+        validate_package(pkg)?;
+        if !valid_app_op(op) {
+            return Err(AdbError::InvalidAppOp);
+        }
+        let args = ["cmd", "appops", "set", pkg, op, mode.as_arg()];
+        self.refuse_on_failure(self.shell_exec(serial, &args).await?)
+    }
+
+    /// `cmd appops get <pkg>`, at most 256 KiB of it (lossy text).
+    pub async fn app_ops(&self, serial: &str, pkg: &str) -> Result<String, AdbError> {
+        validate_serial(serial)?;
+        validate_package(pkg)?;
+        let out = self
+            .exec_out_bytes(
+                serial,
+                &["cmd", "appops", "get", pkg],
+                MAX_APP_OPS_BYTES,
+                DUMP_TIMEOUT,
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&out.bytes).into_owned())
+    }
+
+    /// A failed run, or one that printed an exception (older `pm` exits 0
+    /// after printing it), is the device refusing: its first line is the reason.
+    fn refuse_on_failure(&self, exec: Exec) -> Result<(), AdbError> {
+        let text = format!("{}\n{}", exec.stderr, exec.stdout);
+        if exec.success && !text.contains("Exception") && !text.contains("Error:") {
+            return Ok(());
+        }
+        Err(AdbError::DeviceRefused {
+            reason: last_message_line(&text),
+        })
     }
 
     /// Whether `run-as <pkg>` works, which only a debuggable app allows: the
@@ -776,6 +854,134 @@ mod tests {
         assert!(ends(
             &argv(&log),
             &["'dumpsys'", "'package'", "'com.example.notes'"]
+        ));
+    }
+
+    const GRANT_REFUSAL: &str = "Exception occurred while executing 'grant':\njava.lang.SecurityException: Permission android.permission.INTERNET requested by com.example.notes is not a changeable permission type\n";
+
+    #[tokio::test]
+    async fn grant_argv_is_one_entry_per_value() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        let perm = "android.permission.CAMERA";
+        adb.set_permission(S, "com.example.notes", perm, true)
+            .await
+            .expect("ok");
+        assert!(ends(
+            &argv(&log),
+            &[
+                "'pm'",
+                "'grant'",
+                "'com.example.notes'",
+                "'android.permission.CAMERA'"
+            ]
+        ));
+        adb.set_permission(S, "com.example.notes", perm, false)
+            .await
+            .expect("ok");
+        assert!(ends(
+            &argv(&log),
+            &[
+                "'pm'",
+                "'revoke'",
+                "'com.example.notes'",
+                "'android.permission.CAMERA'"
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn bad_permission_names_are_refused_before_adb() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for bad in ["CAMERA;reboot", "-x", "", "a b", "a\nb"] {
+            assert!(
+                matches!(
+                    adb.set_permission(S, "com.example.notes", bad, true).await,
+                    Err(AdbError::InvalidPermission)
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            adb.set_permission(S, "x; sh", "android.permission.CAMERA", true)
+                .await,
+            Err(AdbError::InvalidPackage)
+        ));
+        assert!(argv(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_grant_carries_the_devices_reason() {
+        for exit in [0, 255] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let (adb, _) = adb_with(
+                tmp.path(),
+                &[AdbRule::ok("*\"'pm' 'grant'\"*", GRANT_REFUSAL).exit(exit)],
+            );
+            let err = adb
+                .set_permission(S, "com.example.notes", "android.permission.INTERNET", true)
+                .await
+                .expect_err("refused");
+            assert!(
+                matches!(&err, AdbError::DeviceRefused { reason } if reason.contains("not a changeable permission type")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn set_op_argv_and_name_checks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        adb.set_app_op(S, "com.example.notes", "COARSE_LOCATION", AppOpMode::Deny)
+            .await
+            .expect("ok");
+        assert!(ends(
+            &argv(&log),
+            &[
+                "'cmd'",
+                "'appops'",
+                "'set'",
+                "'com.example.notes'",
+                "'COARSE_LOCATION'",
+                "'deny'"
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_op_refuses_lowercase_or_odd_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for bad in ["camera", "CAMERA;reboot", "-A", "", "A B"] {
+            assert!(
+                matches!(
+                    adb.set_app_op(S, "com.example.notes", bad, AppOpMode::Allow)
+                        .await,
+                    Err(AdbError::InvalidAppOp)
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(argv(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn app_ops_asks_cmd_appops_get() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok(
+                "*exec-out*",
+                aemu_testkit::fixtures::APPOPS_GET_NOTES,
+            )],
+        );
+        let text = adb.app_ops(S, "com.example.notes").await.expect("ops");
+        assert!(text.contains("COARSE_LOCATION: ignore"));
+        assert!(ends(
+            &argv(&log),
+            &["'cmd'", "'appops'", "'get'", "'com.example.notes'"]
         ));
     }
 

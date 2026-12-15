@@ -79,6 +79,12 @@ pub enum AdbError {
     /// A package name does not look like an Android package name.
     #[error("invalid package name")]
     InvalidPackage,
+    /// A permission name has characters Android permissions don't have.
+    #[error("invalid permission name")]
+    InvalidPermission,
+    /// An app-op name is not like `COARSE_LOCATION`.
+    #[error("invalid app-op name")]
+    InvalidAppOp,
     /// More data than the allowed limit.
     #[error("the output is larger than the limit of {limit} bytes")]
     TooLarge {

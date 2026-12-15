@@ -568,10 +568,7 @@ fn export_apk_pulls_every_split() {
 #[test]
 fn app_detail_reads_the_info_card_from_dumpsys() {
     let mut h = Harness::new();
-    h.with_adb(&[AdbRule::ok(
-        "*exec-out*\"'dumpsys' 'package'\"*",
-        aemu_testkit::fixtures::DUMPSYS_PACKAGE_NOTES,
-    )]);
+    h.with_adb(&permission_rules(AdbRule::ok("*\"'never'\"*", "")));
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::AppDetail("com.example.notes".into()));
     let ToolUpdate::AppDetail(detail) = h.wait_tool(&id, any_update) else {
@@ -581,8 +578,132 @@ fn app_detail_reads_the_info_card_from_dumpsys() {
     assert!(detail.info.debuggable && !detail.info.tampered);
     assert_eq!(detail.debuggable, Some(true));
     assert!(log_text(&h).contains("'run-as' 'com.example.notes' 'true'"));
-    assert!(detail.permissions.is_empty() && detail.ops.is_empty());
+    assert_eq!(detail.permissions.len(), 4);
+    assert_eq!(detail.ops.len(), 3);
     assert!(log_text(&h).contains("'dumpsys' 'package' 'com.example.notes'"));
+    h.quit(true);
+}
+
+fn permission_rules(extra: AdbRule) -> Vec<AdbRule> {
+    vec![
+        extra,
+        AdbRule::ok(
+            "*exec-out*\"'cmd' 'appops' 'get'\"*",
+            aemu_testkit::fixtures::APPOPS_GET_NOTES,
+        ),
+        AdbRule::ok(
+            "*exec-out*\"'dumpsys' 'package'\"*",
+            aemu_testkit::fixtures::DUMPSYS_PACKAGE_NOTES,
+        ),
+    ]
+}
+
+#[test]
+fn set_permission_refreshes_the_detail() {
+    let mut h = Harness::new();
+    h.with_adb(&permission_rules(AdbRule::ok("*\"'pm' 'grant'\"*", "")));
+    let id = h.running(DeviceKind::PlayStore);
+    tool(
+        &h,
+        &id,
+        ToolCommand::SetPermission {
+            package: "com.example.notes".into(),
+            permission: "android.permission.READ_CONTACTS".into(),
+            grant: true,
+        },
+    );
+    let ToolUpdate::AppDetail(detail) = h.wait_tool(&id, any_update) else {
+        panic!("expected a fresh detail");
+    };
+    assert_eq!(detail.info.package, "com.example.notes");
+    assert!(
+        log_text(&h)
+            .contains("'pm' 'grant' 'com.example.notes' 'android.permission.READ_CONTACTS'")
+    );
+    h.quit(true);
+}
+
+#[test]
+fn set_app_op_refreshes_the_detail() {
+    let mut h = Harness::new();
+    h.with_adb(&permission_rules(AdbRule::ok("*\"'appops' 'set'\"*", "")));
+    let id = h.running(DeviceKind::Research);
+    tool(
+        &h,
+        &id,
+        ToolCommand::SetAppOp {
+            package: "com.example.notes".into(),
+            op: "COARSE_LOCATION".into(),
+            mode: AppOpMode::Deny,
+        },
+    );
+    let ToolUpdate::AppDetail(detail) = h.wait_tool(&id, any_update) else {
+        panic!("expected a fresh detail");
+    };
+    assert_eq!(detail.ops[1].name, "COARSE_LOCATION");
+    assert!(
+        log_text(&h).contains("'cmd' 'appops' 'set' 'com.example.notes' 'COARSE_LOCATION' 'deny'")
+    );
+    h.quit(true);
+}
+
+#[test]
+fn failed_grant_shows_the_devices_reason() {
+    let mut h = Harness::new();
+    let refusal = AdbRule::ok(
+        "*\"'pm' 'grant'\"*",
+        "Exception occurred while executing 'grant':\njava.lang.SecurityException: Permission android.permission.INTERNET requested by com.example.notes is not a changeable permission type\n",
+    )
+    .exit(255);
+    h.with_adb(&permission_rules(refusal));
+    let id = h.running(DeviceKind::PlayStore);
+    tool(
+        &h,
+        &id,
+        ToolCommand::SetPermission {
+            package: "com.example.notes".into(),
+            permission: "android.permission.INTERNET".into(),
+            grant: true,
+        },
+    );
+    let ToolUpdate::Failed(e) = h.wait_tool(&id, any_update) else {
+        panic!("expected a failure");
+    };
+    assert!(
+        e.details.contains("not a changeable permission type"),
+        "{e:?}"
+    );
+    h.quit(true);
+}
+
+#[test]
+fn bad_permission_and_op_names_never_reach_adb() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    for (permission, op) in [
+        ("CAMERA;reboot", "CAMERA"),
+        ("android.permission.CAMERA", "camera"),
+    ] {
+        let cmd = if op == "CAMERA" {
+            ToolCommand::SetPermission {
+                package: "com.example.notes".into(),
+                permission: permission.into(),
+                grant: true,
+            }
+        } else {
+            ToolCommand::SetAppOp {
+                package: "com.example.notes".into(),
+                op: op.into(),
+                mode: AppOpMode::Allow,
+            }
+        };
+        tool(&h, &id, cmd);
+        let u = h.wait_tool(&id, any_update);
+        assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
+    }
+    let log = log_text(&h);
+    assert!(!log.contains("'pm' 'grant'") && !log.contains("'appops' 'set'"));
     h.quit(true);
 }
 

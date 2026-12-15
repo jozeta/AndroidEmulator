@@ -5,7 +5,8 @@ use super::{AppAction, AppDetail, ToolUpdate, target};
 use crate::media::{safe_file_name, timestamp};
 use crate::state::{SharedCore, uerr};
 use aemu_adb::{
-    AdbError, TransferLimits, first_line, is_tar, parse_dumpsys_package, valid_package_name,
+    AdbError, AppOpMode, TransferLimits, first_line, is_tar, parse_app_ops, parse_dumpsys_package,
+    parse_permissions, valid_app_op, valid_package_name, valid_permission,
 };
 use aemu_avd::DeviceKind;
 use aemu_sdk::UserError;
@@ -125,12 +126,91 @@ pub(crate) async fn detail(
         )
     })?;
     let debuggable = t.adb.is_debuggable(&t.serial, package).await.ok();
+    // The app-ops are a bonus: when they can't be read the card has none.
+    let ops = match t.adb.app_ops(&t.serial, package).await {
+        Ok(out) => parse_app_ops(&out),
+        Err(_) => vec![],
+    };
     Ok(ToolUpdate::AppDetail(Box::new(AppDetail {
         info,
         debuggable,
-        permissions: vec![],
-        ops: vec![],
+        permissions: parse_permissions(&dump, package),
+        ops,
     })))
+}
+
+/// Grants or revokes one permission of an app and answers with the card read
+/// again. The device decides what may change; its refusal is the details.
+pub(crate) async fn set_permission(
+    core: &SharedCore,
+    id: &str,
+    package: &str,
+    permission: &str,
+    grant: bool,
+) -> Result<ToolUpdate, UserError> {
+    if !valid_package_name(package) {
+        return Err(bad_package());
+    }
+    if !valid_permission(permission) {
+        return Err(uerr(
+            "That isn't a permission name",
+            "Choose a permission from the list.",
+            "",
+        ));
+    }
+    let t = target(core, id).await?;
+    let verb = if grant { "grant" } else { "revoke" };
+    t.adb
+        .set_permission(&t.serial, package, permission, grant)
+        .await
+        .map_err(|e| {
+            uerr(
+                format!("Couldn't {verb} the permission"),
+                "Only runtime permissions of the app can be changed.",
+                refusal(&e),
+            )
+        })?;
+    detail(core, id, package).await
+}
+
+/// Sets one app-op of an app and answers with the card read again.
+pub(crate) async fn set_app_op(
+    core: &SharedCore,
+    id: &str,
+    package: &str,
+    op: &str,
+    mode: AppOpMode,
+) -> Result<ToolUpdate, UserError> {
+    if !valid_package_name(package) {
+        return Err(bad_package());
+    }
+    if !valid_app_op(op) {
+        return Err(uerr(
+            "That isn't an app-op name",
+            "Choose an operation from the list.",
+            "",
+        ));
+    }
+    let t = target(core, id).await?;
+    t.adb
+        .set_app_op(&t.serial, package, op, mode)
+        .await
+        .map_err(|e| {
+            uerr(
+                "Couldn't change the app-op",
+                "The device refused it.",
+                refusal(&e),
+            )
+        })?;
+    detail(core, id, package).await
+}
+
+/// The device's own words for a refusal, or the error's text.
+fn refusal(e: &AdbError) -> String {
+    match e {
+        AdbError::DeviceRefused { reason } => reason.clone(),
+        e => e.to_string(),
+    }
 }
 
 pub(crate) async fn control(
