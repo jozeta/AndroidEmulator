@@ -387,6 +387,16 @@ async fn run(
     core.emit_devices();
     components::emit_view(&core).await;
     tokio::spawn(components::check_accel(core.clone(), false));
+    // Temporary pull folders left by an app that was killed during a pull.
+    if let Ok(exports) = media::exports_dir(&core) {
+        tokio::task::spawn_blocking(move || {
+            tools::sweep_stale_pulls(
+                &exports,
+                std::time::SystemTime::now(),
+                tools::STALE_PULL_AGE,
+            );
+        });
+    }
 
     loop {
         match rx.recv().await {

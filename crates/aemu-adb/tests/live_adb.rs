@@ -10,18 +10,26 @@ use std::time::Duration;
 
 use aemu_adb::{Adb, parse_threadtime};
 
-fn var(name: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| panic!("set {name} to run this test"))
+/// The adb binary, port and serial to use, or which variable is missing.
+fn settings() -> Result<(String, u16, String), &'static str> {
+    let var = |name: &'static str| std::env::var(name).map_err(|_| name);
+    let bin = var("AEMU_LIVE_ADB")?;
+    let port = var("AEMU_LIVE_ADB_PORT")?
+        .parse()
+        .map_err(|_| "AEMU_LIVE_ADB_PORT (a port number)")?;
+    Ok((bin, port, var("AEMU_LIVE_SERIAL")?))
 }
 
 #[tokio::test]
 #[ignore = "needs a running Research device; see the module docs"]
 async fn live_developer_tools() {
-    let bin = var("AEMU_LIVE_ADB");
-    let port: u16 = var("AEMU_LIVE_ADB_PORT")
-        .parse()
-        .expect("AEMU_LIVE_ADB_PORT is a port number");
-    let serial = var("AEMU_LIVE_SERIAL");
+    let (bin, port, serial) = match settings() {
+        Ok(s) => s,
+        Err(name) => {
+            eprintln!("live_developer_tools skipped: set {name} (see the module docs)");
+            return;
+        }
+    };
     let adb = Adb::new(bin.into(), port, Vec::new());
 
     assert!(adb.ensure_root(&serial).await.expect("ensure_root"));

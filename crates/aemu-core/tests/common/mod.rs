@@ -27,6 +27,20 @@ pub struct Harness {
     pub seen: Vec<Event>,
 }
 
+fn free_port() -> Option<u16> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    l.local_addr().ok().map(|a| a.port())
+}
+
+/// Console and gRPC ports for a fake emulator, from the OS: tests never use
+/// the emulator's own range (5554 and up), where a real one may run.
+fn os_ports(in_use: &[u16]) -> Option<(u16, u16)> {
+    (0..20).find_map(|_| {
+        let pair = (free_port()?, free_port()?);
+        (pair.0 != pair.1 && !in_use.contains(&pair.0) && !in_use.contains(&pair.1)).then_some(pair)
+    })
+}
+
 pub fn private_dir(p: &Path) {
     std::fs::create_dir_all(p).unwrap();
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -83,7 +97,7 @@ impl Harness {
             console_token_home: Some(self.tmp.path().join("home")),
             check_accel: false,
             sources: Some(vec![]),
-            pick_ports: None,
+            pick_ports: Some(Box::new(os_ports)),
             screen_poll_interval: Duration::from_millis(50),
             exports_dir: Some(self.exports()),
         }
@@ -266,12 +280,48 @@ impl Harness {
     }
 }
 
+impl Harness {
+    /// Kills the fake emulators of this harness that still run (a device
+    /// the test left running, or a test that failed). Each fake writes its
+    /// pid to `<run>/<id>.pid` and leads its own process group; a pid is
+    /// only signalled while it still runs this harness's fake.
+    fn kill_fakes(&self) {
+        let Ok(dir) = std::fs::read_dir(&self.run) else {
+            return;
+        };
+        let fake = self.bin().join("fake-emulator").display().to_string();
+        for entry in dir.flatten() {
+            let p = entry.path();
+            if p.extension().is_none_or(|e| e != "pid") {
+                continue;
+            }
+            let Some(pid) = std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let running = std::process::Command::new("ps")
+                .args(["-o", "command=", "-p", &pid.to_string()])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains(&fake))
+                .unwrap_or(false);
+            if running {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pid}")])
+                    .status();
+            }
+        }
+    }
+}
+
 impl Drop for Harness {
     fn drop(&mut self) {
         if let Some(h) = self.handle.take() {
             let _ = h.commands.send(Command::Quit);
             h.join();
         }
+        self.kill_fakes();
     }
 }
 

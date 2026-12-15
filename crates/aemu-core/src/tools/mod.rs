@@ -8,6 +8,7 @@
 
 mod apps;
 mod files;
+pub(crate) use files::{STALE_PULL_AGE, sweep_stale_pulls};
 mod logcat;
 mod processes;
 mod shell;

@@ -25,15 +25,43 @@ pub(crate) fn timestamp() -> String {
     }
 }
 
+/// `<base>/AndroidEmulator`, where `base` is `chosen` (tests), else the
+/// user's own folder (`user`), else `<home>/<name>`. Never a relative path
+/// (it would land in the working directory): if no absolute one is known,
+/// the error says so.
+fn app_folder(
+    chosen: Option<PathBuf>,
+    user: Option<PathBuf>,
+    home: Option<PathBuf>,
+    name: &str,
+) -> Result<PathBuf, UserError> {
+    let base = chosen
+        .or_else(|| user.filter(|p| p.is_absolute()))
+        .or_else(|| home.filter(|p| p.is_absolute()).map(|h| h.join(name)))
+        .ok_or_else(|| {
+            uerr(
+                format!("Couldn't find your {name} folder"),
+                "Check that your user folder exists, then try again.",
+                "",
+            )
+        })?;
+    Ok(base.join("AndroidEmulator"))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+}
+
 /// `<Pictures>/AndroidEmulator`.
-fn output_dir(core: &SharedCore) -> PathBuf {
-    let pictures = core.knobs.pictures_dir.clone().unwrap_or_else(|| {
-        directories::UserDirs::new()
-            .and_then(|u| u.picture_dir().map(Path::to_path_buf))
-            .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join("Pictures")))
-            .unwrap_or_else(|| PathBuf::from("Pictures"))
-    });
-    pictures.join("AndroidEmulator")
+fn output_dir(core: &SharedCore) -> Result<PathBuf, UserError> {
+    let user = directories::UserDirs::new();
+    app_folder(
+        core.knobs.pictures_dir.clone(),
+        user.as_ref()
+            .and_then(|u| u.picture_dir().map(Path::to_path_buf)),
+        home_dir(),
+        "Pictures",
+    )
 }
 
 /// A path in `dir` named `<stem>.<ext>` that does not exist yet (adds `-2`,
@@ -88,14 +116,15 @@ fn is_windows_device_name(stem: &str) -> bool {
 }
 
 /// `<Downloads>/AndroidEmulator`: where exported APKs, app data and logs go.
-pub(crate) fn exports_dir(core: &crate::state::Core) -> PathBuf {
-    let downloads = core.knobs.exports_dir.clone().unwrap_or_else(|| {
-        directories::UserDirs::new()
-            .and_then(|u| u.download_dir().map(Path::to_path_buf))
-            .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join("Downloads")))
-            .unwrap_or_else(|| PathBuf::from("Downloads"))
-    });
-    downloads.join("AndroidEmulator")
+pub(crate) fn exports_dir(core: &crate::state::Core) -> Result<PathBuf, UserError> {
+    let user = directories::UserDirs::new();
+    app_folder(
+        core.knobs.exports_dir.clone(),
+        user.as_ref()
+            .and_then(|u| u.download_dir().map(Path::to_path_buf)),
+        home_dir(),
+        "Downloads",
+    )
 }
 
 fn save_error(e: impl std::fmt::Display) -> UserError {
@@ -115,7 +144,7 @@ pub(crate) async fn screenshot(core: SharedCore, id: String) -> Result<(), UserE
             e.to_string(),
         )
     })?;
-    let dir = output_dir(&core);
+    let dir = output_dir(&core)?;
     std::fs::create_dir_all(&dir).map_err(save_error)?;
     let path = free_path(&dir, &format!("{id}-{}", timestamp()), "png");
     std::fs::write(&path, png).map_err(save_error)?;
@@ -294,7 +323,7 @@ async fn finish_recording(core: &SharedCore, id: &str, port: u16) -> Result<(), 
     };
     core.emit_devices();
     wait_for_file(&staging).await?;
-    let dir = output_dir(core);
+    let dir = output_dir(core)?;
     let name = staging
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -491,5 +520,30 @@ mod tests {
         move_file(&a, &b).unwrap();
         assert!(!a.exists());
         assert_eq!(std::fs::read(&b).unwrap(), b"data");
+    }
+
+    #[test]
+    fn the_app_folder_is_never_relative() {
+        let abs = |p: &str| std::env::temp_dir().join(p);
+        let got = |chosen, user, home| app_folder(chosen, user, home, "Downloads");
+        // A chosen folder wins, then the user's own, then one in the home.
+        assert_eq!(
+            got(Some(abs("t")), Some(abs("u")), Some(abs("h"))).unwrap(),
+            abs("t").join("AndroidEmulator")
+        );
+        assert_eq!(
+            got(None, Some(abs("u")), Some(abs("h"))).unwrap(),
+            abs("u").join("AndroidEmulator")
+        );
+        assert_eq!(
+            got(None, None, Some(abs("h"))).unwrap(),
+            abs("h").join("Downloads").join("AndroidEmulator")
+        );
+        // Nothing known (or only relative paths): an error, never a folder
+        // under the working directory.
+        let e = got(None, None, None).unwrap_err();
+        assert_eq!(e.title, "Couldn't find your Downloads folder");
+        assert!(got(None, Some(PathBuf::from("Downloads")), None).is_err());
+        assert!(got(None, None, Some(PathBuf::from("home"))).is_err());
     }
 }
