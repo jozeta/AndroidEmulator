@@ -530,6 +530,10 @@ pub struct WindowState {
     scale: Option<f32>,
     /// The screen area of the last pass.
     screen_area: Option<Rect>,
+    /// Where a press on the blank part of the nav bar began. It becomes a
+    /// touch at the screen's bottom edge only once the pointer moves; a click
+    /// without movement sends nothing.
+    nav_press: Option<Pos2>,
     monitor: Option<Vec2>,
     /// The window should go away; the app drops it on its next pass.
     closed: bool,
@@ -638,6 +642,7 @@ impl DeviceWindow {
                 turned: None,
                 scale: None,
                 screen_area: None,
+                nav_press: None,
                 monitor,
                 closed: false,
                 tools: Tools::default(),
@@ -1256,18 +1261,52 @@ fn toolbar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command
     }
 }
 
-/// Back, Home and Recents, centred under the screen.
-fn nav_bar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
-    const GAP: f32 = 24.0;
+/// Space between the nav bar's buttons.
+const NAV_GAP: f32 = 24.0;
+
+/// The rects of Back, Home and Recents, centred in the nav bar `bar`.
+fn nav_button_rects(bar: Rect) -> Vec<Rect> {
     let n = NAV_BAR.len() as f32;
-    let width = n * BUTTON_SIZE + (n - 1.0).max(0.0) * GAP;
-    let rect = Rect::from_center_size(ui.max_rect().center(), vec2(width, BUTTON_SIZE));
+    let width = n * BUTTON_SIZE + (n - 1.0).max(0.0) * NAV_GAP;
+    let left = bar.center().x - width / 2.0;
+    let top = bar.center().y - BUTTON_SIZE / 2.0;
+    (0..NAV_BAR.len())
+        .map(|i| {
+            let x = left + i as f32 * (BUTTON_SIZE + NAV_GAP);
+            Rect::from_min_size(Pos2::new(x, top), Vec2::splat(BUTTON_SIZE))
+        })
+        .collect()
+}
+
+/// Back, Home and Recents, centred under the screen. A press on the blank
+/// rest of the bar is remembered: a swipe-up gesture can start there (see
+/// `nav_gesture_input`).
+fn nav_bar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    let bar = ui.max_rect();
+    let (pressed, origin) = ui.ctx().input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.press_origin().or(i.pointer.interact_pos()),
+        )
+    });
+    let buttons = nav_button_rects(bar);
+    if let Some(at) = origin.filter(|_| pressed)
+        && st.device.state == RunState::Running
+        && bar.contains(at)
+        && !buttons.iter().any(|r| r.contains(at))
+    {
+        st.nav_press = Some(at);
+    }
+    let rect = buttons
+        .first()
+        .zip(buttons.last())
+        .map_or(bar, |(a, b)| a.union(*b));
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
+            ui.spacing_mut().item_spacing.x = NAV_GAP;
             for b in NAV_BAR {
                 tool_button(ui, id, st, b, BUTTON_SIZE, out);
             }
@@ -1434,6 +1473,7 @@ fn screen_ui(
         if let Some(t) = st.touch.release() {
             out.push(t.command(id));
         }
+        st.nav_press = None;
         // The screen state lags the key by up to a poll: a second click in
         // that time would turn the screen off again.
         let settled = st.wake_sent_at.is_none_or(|t| now - t >= WAKE_COOLDOWN);
@@ -1450,6 +1490,7 @@ fn screen_ui(
             });
         }
     } else {
+        nav_gesture_input(&ctx, area, display, id, st, out);
         pointer_input(&ctx, &response, area, display, id, st, out);
     }
     scroll_input(
@@ -1532,7 +1573,8 @@ fn pointer_input(
         |pos: Pos2| map_view_to_device((pos - area.min).into(), area.size().into(), display);
     // At most one touch per pass: the press, or the drag to the newest position.
     if pressed && response.hovered() {
-        if let Some(at) = pos.and_then(to_device) {
+        if let (Some(p), Some(at)) = (pos, pos.and_then(to_device)) {
+            let at = snap_to_edge(at, p, fit_rect(area, display), display);
             out.push(st.touch.press(at).command(id));
         }
     } else if down && st.touch.is_down() {
@@ -1548,6 +1590,65 @@ fn pointer_input(
         out.push(t.command(id));
     }
 }
+
+/// A press this close (in points) to the screen's top or bottom edge starts
+/// the touch at the exact edge row, so a swipe from the status bar or the
+/// gesture area starts where Android expects it.
+const EDGE_ZONE: f32 = 12.0;
+
+/// `at` (device pixels of a press at `pos`), moved to the first or last row
+/// when `pos` lies within [`EDGE_ZONE`] of the picture's top or bottom edge.
+fn snap_to_edge(at: (i32, i32), pos: Pos2, picture: Rect, display: (u32, u32)) -> (i32, i32) {
+    if pos.y - picture.top() < EDGE_ZONE {
+        (at.0, 0)
+    } else if picture.bottom() - pos.y < EDGE_ZONE {
+        (at.0, display.1 as i32 - 1)
+    } else {
+        at
+    }
+}
+
+/// A press that began on the blank part of the nav bar becomes a touch at the
+/// bottom edge of the screen (below the pointer's column) once the pointer
+/// moves or enters the screen; the drag then continues as any other. Released
+/// without movement it is just a click: nothing is sent.
+fn nav_gesture_input(
+    ctx: &Context,
+    area: Rect,
+    display: (u32, u32),
+    id: &str,
+    st: &mut WindowState,
+    out: &mut Vec<Command>,
+) {
+    let Some(start) = st.nav_press else {
+        return;
+    };
+    let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+    if !down {
+        st.nav_press = None;
+        return;
+    }
+    let picture = fit_rect(area, display);
+    let moved = pos.is_some_and(|p| p.y < area.bottom() || p.distance(start) >= NAV_DRAG_START);
+    if st.touch.is_down() || !moved {
+        return;
+    }
+    st.nav_press = None;
+    let column = Pos2::new(
+        start.x.clamp(picture.left(), picture.right() - 0.5),
+        picture.bottom() - 0.5,
+    );
+    let to_device =
+        |pos: Pos2| map_view_to_device((pos - area.min).into(), area.size().into(), display);
+    if let Some(at) = to_device(column) {
+        let at = (at.0, display.1 as i32 - 1);
+        out.push(st.touch.press(at).command(id));
+    }
+}
+
+/// How far (in points) the pointer must move from a press on the blank nav
+/// bar before it counts as a swipe rather than a click.
+const NAV_DRAG_START: f32 = 4.0;
 
 /// Two-finger scrolling and the mouse wheel over the screen scroll the device.
 fn scroll_input(
@@ -2951,6 +3052,99 @@ mod tests {
 
     fn is_release(out: &[Command]) -> bool {
         matches!(out, [Command::Touch { pressed: false, .. }])
+    }
+
+    /// The screen's picture rect and the device's size in pixels.
+    fn picture(w: &DeviceWindow) -> (Rect, (u32, u32)) {
+        let st = lock(&w.state);
+        let display = layout_display(&st);
+        (
+            fit_rect(st.screen_area.expect("screen drawn"), display),
+            display,
+        )
+    }
+
+    fn touches(out: &[Command]) -> Vec<(i32, i32, bool)> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Touch { x, y, pressed, .. } => Some((*x, *y, *pressed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_press_near_the_top_or_bottom_edge_starts_at_the_exact_edge_row() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let (pic, display) = picture(&w);
+        let x = pic.center().x;
+        // 5 pt below the top edge.
+        let at = Pos2::new(x, pic.top() + 5.0);
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(at)]);
+        let out = pass(&ctx, &w, vec![click(at, true)]);
+        let t = touches(&out);
+        assert_eq!(t.len(), 1, "{out:?}");
+        assert_eq!((t[0].1, t[0].2), (0, true), "{t:?}");
+        pass(&ctx, &w, vec![click(at, false)]);
+        // 5 pt above the bottom edge.
+        let at = Pos2::new(x, pic.bottom() - 5.0);
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(at)]);
+        let out = pass(&ctx, &w, vec![click(at, true)]);
+        let t = touches(&out);
+        assert_eq!(t[0].1, display.1 as i32 - 1, "{t:?}");
+        pass(&ctx, &w, vec![click(at, false)]);
+        // Further in, the position maps normally and the drag after an edge
+        // press maps normally too.
+        let at = Pos2::new(x, pic.top() + 40.0);
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(at)]);
+        let out = pass(&ctx, &w, vec![click(at, true)]);
+        let y = touches(&out)[0].1;
+        assert!(y > 20, "{y}");
+    }
+
+    /// A point in the blank part of the nav bar, left of the buttons.
+    fn nav_gap(w: &DeviceWindow) -> Pos2 {
+        let a = lock(&w.state).screen_area.expect("screen drawn");
+        Pos2::new(a.left() + 8.0, a.bottom() + NAV_BAR_HEIGHT / 2.0)
+    }
+
+    #[test]
+    fn a_drag_up_from_the_blank_nav_bar_starts_at_the_bottom_edge() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let (pic, display) = picture(&w);
+        let gap = nav_gap(&w);
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(gap)]);
+        // The press alone sends nothing: it may be a plain click.
+        let out = pass(&ctx, &w, vec![click(gap, true)]);
+        assert!(touches(&out).is_empty(), "{out:?}");
+        // Moving up into the screen puts the touch down at the bottom edge,
+        // then moves it.
+        let up = Pos2::new(gap.x, pic.bottom() - 80.0);
+        let out = pass(&ctx, &w, vec![egui::Event::PointerMoved(up)]);
+        let t = touches(&out);
+        assert!(t.len() >= 2, "{t:?}");
+        assert_eq!((t[0].1, t[0].2), (display.1 as i32 - 1, true), "{t:?}");
+        assert!(t[1].1 < display.1 as i32 - 1 && t[1].2, "{t:?}");
+        let out = pass(&ctx, &w, vec![click(up, false)]);
+        assert!(
+            matches!(touches(&out).as_slice(), [(_, _, false)]),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_click_on_the_blank_nav_bar_sends_nothing() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let gap = nav_gap(&w);
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(gap)]);
+        let mut all = pass(&ctx, &w, vec![click(gap, true)]);
+        all.extend(pass(&ctx, &w, vec![]));
+        all.extend(pass(&ctx, &w, vec![click(gap, false)]));
+        all.extend(pass(&ctx, &w, vec![]));
+        assert!(all.is_empty(), "{all:?}");
     }
 
     #[test]
