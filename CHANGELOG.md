@@ -4,6 +4,11 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+Milestone M2, developer tools:
+
+- Stopping a recording while its device stops no longer reports a lost recording.
+- The emulator console token is only sent after checking that the device's emulator is still running on that port.
+
 Milestone M1, emulator manager:
 
 - First run: shows the Android SDK license (accepted by a deliberate click), checks hardware acceleration, and downloads the emulator and platform-tools from Google with progress and checksum verification. Nothing from Google is bundled.

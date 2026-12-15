@@ -3,7 +3,7 @@
 
 use crate::Event;
 use crate::state::{Recording, SharedCore, not_running, uerr};
-use aemu_emulator::{ConsoleClient, RunState};
+use aemu_emulator::{ConsoleClient, RunState, scan_running};
 use aemu_sdk::UserError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -97,7 +97,26 @@ fn staging_dir() -> Result<tempfile::TempDir, UserError> {
     Ok(dir)
 }
 
-async fn console(core: &SharedCore, port: u16) -> Result<ConsoleClient, UserError> {
+/// Ok only while a live emulator of device `id` still owns console `port`
+/// (checked against the discovery files, which drops dead processes), so the
+/// console token is never sent to whatever else took the port.
+pub(crate) fn verify_console(core: &SharedCore, id: &str, port: u16) -> Result<(), UserError> {
+    let alive = scan_running(&core.discovery_dirs(), &core.paths.avd_home)
+        .iter()
+        .any(|d| d.avd_id.as_deref() == Some(id) && d.console_port == Some(port));
+    if alive {
+        Ok(())
+    } else {
+        Err(uerr(
+            "Can't reach the emulator console",
+            "The device may have stopped. Wait a moment and try again.",
+            format!("no live emulator of this device on console port {port}"),
+        ))
+    }
+}
+
+async fn console(core: &SharedCore, id: &str, port: u16) -> Result<ConsoleClient, UserError> {
+    verify_console(core, id, port)?;
     let home = core
         .console_token_home()
         .ok_or_else(|| uerr("Can't reach the emulator console", "", "no home folder"))?;
@@ -134,7 +153,7 @@ pub(crate) async fn start_recording(core: SharedCore, id: String) -> Result<(), 
     }
     let dir = staging_dir()?;
     let file = free_path(dir.path(), &format!("{id}-{}", timestamp()), "webm");
-    let mut c = console(&core, port).await?;
+    let mut c = console(&core, &id, port).await?;
     c.start_recording(&file).await.map_err(|e| {
         uerr(
             "Couldn't start recording",
@@ -191,29 +210,38 @@ pub(crate) fn report_lost_recording(core: &SharedCore, name: &str, details: Stri
     ));
 }
 
+fn has_recording(core: &SharedCore, id: &str) -> bool {
+    core.live().get(id).is_some_and(|l| l.recording.is_some())
+}
+
 /// `screenrecord stop`, then moves the file into the Pictures folder and
 /// sends `Event::Saved`.
 async fn finish_recording(core: &SharedCore, id: &str, port: u16) -> Result<(), UserError> {
-    let staging = core
+    // A recording that is already gone was saved by another path (a stop
+    // that raced with a device stop): nothing left to do.
+    let Some(staging) = core
         .live()
         .get(id)
         .and_then(|l| l.recording.as_ref().map(|r| r.file.clone()))
-        .ok_or_else(|| uerr("Not recording", "", ""))?;
-    let mut c = console(core, port).await?;
-    c.stop_recording().await.map_err(|e| {
-        uerr(
+    else {
+        return Ok(());
+    };
+    let mut c = console(core, id, port).await?;
+    if let Err(e) = c.stop_recording().await {
+        if !has_recording(core, id) {
+            return Ok(());
+        }
+        return Err(uerr(
             "Couldn't stop recording",
             "Try again in a moment.",
             e.to_string(),
-        )
-    })?;
+        ));
+    }
     // Stopped: from here on the recording belongs to this task; its staging
     // folder is removed when `rec` is dropped.
-    let rec = core
-        .live()
-        .get_mut(id)
-        .and_then(|l| l.recording.take())
-        .ok_or_else(|| uerr("Not recording", "", ""))?;
+    let Some(rec) = core.live().get_mut(id).and_then(|l| l.recording.take()) else {
+        return Ok(());
+    };
     core.emit_devices();
     wait_for_file(&staging).await?;
     let dir = output_dir(core);

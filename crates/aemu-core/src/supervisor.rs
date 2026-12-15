@@ -529,7 +529,13 @@ async fn stop_attached(
     let port = core.live().get(id).and_then(|l| l.console_port);
     let mut why = String::from("no console port");
     if let (Some(port), Some(home)) = (port, core.console_token_home()) {
-        match ConsoleClient::connect_with_home(port, &home).await {
+        let connected = match crate::media::verify_console(core, id, port) {
+            Ok(()) => ConsoleClient::connect_with_home(port, &home)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.details),
+        };
+        match connected {
             Ok(mut console) => {
                 // The emulator may drop the connection while answering.
                 let _ = console.command(&ConsoleCommand::Kill).await;
@@ -538,7 +544,7 @@ async fn stop_attached(
                 }
                 why = "still running after the console kill command".into();
             }
-            Err(e) => why = e.to_string(),
+            Err(e) => why = e,
         }
     }
     let name = core.name_of(id);

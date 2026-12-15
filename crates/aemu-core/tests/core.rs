@@ -1508,6 +1508,64 @@ mod unix {
     }
 
     #[test]
+    fn a_concurrent_stop_and_stop_recording_save_once_without_error() {
+        let (mut h, id, console, _rt) = recording_device(false);
+        // The device's stop reaches the console while the first is unanswered.
+        console
+            .stop_delay_ms
+            .store(300, std::sync::atomic::Ordering::SeqCst);
+        h.send(Command::StopRecording(id.clone()));
+        let deadline = Instant::now() + WAIT;
+        while console.stops_received() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the stop never reached the console"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.send(Command::StopDevice(id.clone()));
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        // The save may land before or after the device is Stopped.
+        let is_saved = |e: &Event| matches!(e, Event::Saved { what, .. } if what == "Recording");
+        if !h.seen.iter().any(is_saved) {
+            h.wait_for("the saved recording", is_saved);
+        }
+        h.quit(true);
+        let saved = h
+            .seen
+            .iter()
+            .filter(|e| matches!(e, Event::Saved { what, .. } if what == "Recording"))
+            .count();
+        assert_eq!(saved, 1, "{:#?}", h.seen);
+        assert!(
+            !h.seen.iter().any(|e| matches!(e, Event::Error(u)
+                if u.title.contains("couldn't be saved") || u.title.contains("Not recording"))),
+            "{:#?}",
+            h.seen
+        );
+    }
+
+    #[test]
+    fn console_token_is_not_sent_when_the_emulator_is_gone() {
+        let (mut h, id, console, _rt) = recording_device(false);
+        h.send(Command::StopRecording(id.clone()));
+        h.wait_for("the saved recording", |e| matches!(e, Event::Saved { .. }));
+        for e in std::fs::read_dir(&h.run).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("pid_") && name.ends_with(".ini") {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+        let before = console.auth_attempts();
+        h.send(Command::StartRecording(id.clone()));
+        let e = h.wait_error("console");
+        assert_eq!(e.title, "Can't reach the emulator console");
+        assert_eq!(console.auth_attempts(), before);
+        h.quit(false);
+    }
+
+    #[test]
     fn quit_also_stops_devices_found_running() {
         use aemu_testkit::fake_grpc::start;
         let rt = tokio::runtime::Runtime::new().unwrap();

@@ -3,7 +3,7 @@
 //! (the recording file is written when the recording stops).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -22,12 +22,27 @@ pub struct FakeConsole {
     recording: Arc<Mutex<Option<PathBuf>>>,
     /// When set, `screenrecord stop` fails and nothing is written.
     pub fail_stop: Arc<AtomicBool>,
+    /// Milliseconds `screenrecord stop` waits before it is handled, so tests
+    /// can make two stops overlap.
+    pub stop_delay_ms: Arc<AtomicU64>,
+    stops_received: Arc<AtomicUsize>,
+    auths: Arc<AtomicUsize>,
 }
 
 impl FakeConsole {
     /// The command lines received after authentication, in order.
     pub fn commands(&self) -> Vec<String> {
         self.log.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    /// How many `screenrecord stop` lines arrived (counted before any delay).
+    pub fn stops_received(&self) -> usize {
+        self.stops_received.load(Ordering::SeqCst)
+    }
+
+    /// How many `auth ...` lines were received, right or wrong.
+    pub fn auth_attempts(&self) -> usize {
+        self.auths.load(Ordering::SeqCst)
     }
 
     fn reply(&self, line: &str) -> &'static [u8] {
@@ -75,6 +90,9 @@ pub async fn start(token: &str) -> (u16, FakeConsole, tokio::task::JoinHandle<()
                 if r.read_line(&mut line).await.unwrap_or(0) == 0 {
                     return;
                 }
+                if line.trim_end().starts_with("auth ") {
+                    fake.auths.fetch_add(1, Ordering::SeqCst);
+                }
                 if line.trim_end() != auth {
                     let _ = w.write_all(b"KO: authentication failed\r\n").await;
                     return;
@@ -86,6 +104,13 @@ pub async fn start(token: &str) -> (u16, FakeConsole, tokio::task::JoinHandle<()
                     line.clear();
                     if r.read_line(&mut line).await.unwrap_or(0) == 0 {
                         return;
+                    }
+                    if line.trim_end() == "screenrecord stop" {
+                        fake.stops_received.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let delay = fake.stop_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 && line.trim_end() == "screenrecord stop" {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     }
                     let reply = fake.reply(line.trim_end());
                     if w.write_all(reply).await.is_err() {
