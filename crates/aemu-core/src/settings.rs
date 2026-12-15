@@ -8,6 +8,8 @@ use std::path::Path;
 /// Default port setting of the private adb server: 0, a free port picked
 /// whenever the app starts it.
 pub const DEFAULT_ADB_PORT: u16 = 0;
+/// The port earlier versions stored as the default; read as automatic (0).
+const LEGACY_DEFAULT_ADB_PORT: u16 = 5137;
 /// The user's normal adb server (Android Studio's); never ours.
 const USER_ADB_PORT: u16 = 5037;
 
@@ -117,6 +119,8 @@ impl Settings {
             }),
         };
         let adb_port = match file.adb_port {
+            // The fixed default of earlier versions: now picked automatically.
+            Some(LEGACY_DEFAULT_ADB_PORT) => defaults.adb_port,
             Some(p) => match adb_port_problem(p) {
                 Some(problem) => {
                     warnings.push(format!("{problem}; using a free port"));
@@ -156,5 +160,28 @@ impl Settings {
         std::fs::rename(&tmp, path).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_text(text: &str) -> (Settings, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, text).unwrap();
+        Settings::load(&path)
+    }
+
+    #[test]
+    fn the_old_fixed_port_means_automatic() {
+        // 5137 was the default before the port was picked at every start.
+        let (s, warning) = load_text("adb_port = 5137\n");
+        assert_eq!(s.adb_port, 0);
+        assert_eq!(warning, None);
+        // Any other chosen port is kept.
+        assert_eq!(load_text("adb_port = 5138\n").0.adb_port, 5138);
+        assert_eq!(load_text("adb_port = 0\n").0.adb_port, 0);
     }
 }

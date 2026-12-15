@@ -1736,6 +1736,70 @@ mod unix {
     }
 
     #[test]
+    fn a_device_is_not_launched_when_the_private_adb_server_did_not_start() {
+        let mut h = Harness::new();
+        fake_adb(&h.bin(), "echo 'adb: boom' >&2\nexit 1");
+        let id = h.create("Phone");
+        let seen_port = h.tmp.path().join("adb-port-seen");
+        h.start(h.options(&format!(
+            "echo \"$ANDROID_ADB_SERVER_PORT\" > '{}'\nsleep 600 &\nwait",
+            seen_port.display()
+        )));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        let failed = h.wait_state(&id, |s| matches!(s, RunState::Failed(_)));
+        assert_eq!(
+            failed,
+            RunState::Failed("The private adb server didn't start".into())
+        );
+        let e = h
+            .seen
+            .iter()
+            .find_map(|e| match e {
+                Event::Error(u) if u.title == "Couldn't start Phone" => Some(u.clone()),
+                _ => None,
+            })
+            .expect("an error naming the device");
+        assert!(e.next_step.contains("private adb server"), "{e:?}");
+        assert!(e.details.contains("adb: boom"), "{e:?}");
+        assert!(!seen_port.exists(), "the emulator must not be launched");
+        assert!(h.console_ports().is_empty());
+        h.quit(true);
+    }
+
+    #[test]
+    fn a_launch_gets_the_port_of_the_server_that_started() {
+        let mut h = Harness::new();
+        let seen_port = h.tmp.path().join("adb-port-seen");
+        let id = h.create("Phone");
+        h.start(h.options(&format!(
+            "echo \"$ANDROID_ADB_SERVER_PORT\" > '{}'\nsleep 600 &\nwait",
+            seen_port.display()
+        )));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        let port: u16 = std::fs::read_to_string(&seen_port)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(port, 0);
+        let log = aemu_testkit::scripts::argv(&h.adb_log);
+        assert!(
+            log.windows(2).any(|w| w == ["-P", &port.to_string()]),
+            "{log:?}"
+        );
+        h.quit(true);
+    }
+
+    #[test]
     fn a_power_key_makes_the_screen_state_catch_up_quickly() {
         use aemu_testkit::fake_grpc::start;
         let rt = tokio::runtime::Runtime::new().unwrap();

@@ -467,23 +467,46 @@ impl Core {
     }
 
     async fn start_adb(&self, quiet: bool) -> Option<Adb> {
+        match self.try_start_adb().await {
+            Ok(adb) => Some(adb),
+            Err(details) => {
+                if quiet {
+                    tracing::debug!("could not start the adb server: {details}");
+                } else {
+                    self.error(uerr(
+                        "Couldn't start the adb server",
+                        "Install Android SDK Platform-Tools from Components. Devices still run, \
+                         but developer tools are unavailable.",
+                        details,
+                    ));
+                }
+                None
+            }
+        }
+    }
+
+    /// Starts the private adb server (or returns the running one). The port
+    /// is stored for the emulator's environment only once a server answers on
+    /// it; a failed start leaves nothing behind that a launch could pick up.
+    pub(crate) async fn try_start_adb(&self) -> Result<Adb, String> {
         let mut guard = self.adb.lock().await;
         if let Some(adb) = guard.as_ref() {
-            return Some(adb.clone());
+            return Ok(adb.clone());
         }
         let mut last = None;
+        let mut preferred = self.adb_port();
         for _ in 0..ADB_START_TRIES {
             // A port that already answers belongs to someone else: their
             // server is never used, so pick another.
-            let Some(port) = free_port(self.adb_port()) else {
+            let Some(port) = free_port(preferred) else {
                 break;
             };
-            self.adb_port.store(port, Ordering::Relaxed);
             let adb = Adb::new(self.adb_bin(), port, emulator_env(&self.paths, port));
             match adb.start_server().await {
                 Ok(()) => {
+                    self.adb_port.store(port, Ordering::Relaxed);
                     *guard = Some(adb.clone());
-                    return Some(adb);
+                    return Ok(adb);
                 }
                 Err(e) => last = Some(e.to_string()),
             }
@@ -491,20 +514,9 @@ impl Core {
             if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
                 break;
             }
-            self.adb_port.store(0, Ordering::Relaxed);
+            preferred = 0;
         }
-        let details = last.unwrap_or_else(|| "no free port on this computer".into());
-        if quiet {
-            tracing::debug!("could not start the adb server: {details}");
-        } else {
-            self.error(uerr(
-                "Couldn't start the adb server",
-                "Install Android SDK Platform-Tools from Components. Devices still run, \
-                 but developer tools are unavailable.",
-                details,
-            ));
-        }
-        None
+        Err(last.unwrap_or_else(|| "no free port on this computer".into()))
     }
 }
 

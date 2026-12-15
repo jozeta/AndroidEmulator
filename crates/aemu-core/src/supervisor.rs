@@ -201,7 +201,25 @@ async fn run_spawned(
             details,
         )
     };
-    let adb = core.ensure_adb().await;
+    // Without our own adb server the emulator would look for one on the
+    // default port 5037 (the user's own): never launch it then.
+    let adb = match core.try_start_adb().await {
+        Ok(adb) => Some(adb),
+        Err(details) => {
+            fail(
+                &core,
+                &id,
+                "The private adb server didn't start",
+                uerr(
+                    format!("Couldn't start {name}"),
+                    "The private adb server didn't start. Install Android SDK Platform-Tools \
+                     from Components and try again.",
+                    details,
+                ),
+            );
+            return;
+        }
+    };
     if let Err(e) = touch_last_used(&mut avd) {
         tracing::warn!("could not record the last launch of {id}: {e}");
     }
