@@ -179,7 +179,7 @@ impl Live {
     /// and the streams of the old adbd are gone, so root is asked for again
     /// and a running logcat and shell are ended. Returns whether each was
     /// running, so their ends can be reported. A start still on its way is
-    /// left alone: it reaches the new adbd.
+    /// refused when it registers (its target is of the old generation).
     pub(crate) fn adbd_restarted(&mut self) -> (bool, bool) {
         self.rooted = false;
         self.generation = next_epoch();

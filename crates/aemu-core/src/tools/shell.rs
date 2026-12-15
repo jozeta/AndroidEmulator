@@ -2,7 +2,7 @@
 //! device, kept in `Live::shell`. It ends when the tool closes, the device
 //! stops or disconnects, or the app quits, and its adb child dies with it.
 
-use super::{Batch, SHELL_BATCH_MAX, SHELL_BATCH_WAIT, ToolUpdate, emit, target};
+use super::{Batch, SHELL_BATCH_MAX, SHELL_BATCH_WAIT, ToolUpdate, device_reset, emit, target};
 use crate::state::{SharedCore, ShellHandle, not_running, uerr};
 use aemu_adb::LineStream;
 use aemu_avd::DeviceKind;
@@ -71,6 +71,11 @@ async fn open_session(
         Some(l) if l.shell_epoch != epoch => {
             task.abort();
             Ok(())
+        }
+        // adbd restarted (a snapshot load) since root was obtained.
+        Some(l) if l.generation != t.generation || !l.rooted => {
+            task.abort();
+            Err(device_reset())
         }
         Some(l) => {
             let handle = ShellHandle {

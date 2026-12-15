@@ -3,7 +3,7 @@
 //! disconnects, or the app quits, and its adb child dies with it.
 
 use super::files::{RemoveOnDrop, ensure_exports, reserve};
-use super::{Batch, LOG_BATCH_MAX, LOG_BATCH_WAIT, ToolUpdate, emit, target};
+use super::{Batch, LOG_BATCH_MAX, LOG_BATCH_WAIT, ToolUpdate, device_reset, emit, target};
 use crate::media::{safe_file_name, timestamp};
 use crate::state::{SharedCore, not_running, uerr};
 use aemu_adb::{Adb, AdbError, LineStream, ProcessInfo, parse_threadtime};
@@ -44,6 +44,7 @@ pub(crate) async fn start(core: &SharedCore, id: &str, epoch: u64) -> Result<(),
     // The task waits for the go-ahead, so that it cannot end before it is
     // registered (and then be taken for a stale one).
     let (go_tx, go_rx) = oneshot::channel();
+    let generation = t.generation;
     let task = tokio::spawn(stream_task(
         core.clone(),
         id.to_owned(),
@@ -59,6 +60,11 @@ pub(crate) async fn start(core: &SharedCore, id: &str, epoch: u64) -> Result<(),
         Some(l) if l.logcat_epoch != epoch => {
             task.abort();
             Ok(())
+        }
+        // adbd restarted (a snapshot load) since the target was taken.
+        Some(l) if l.generation != generation => {
+            task.abort();
+            Err(device_reset())
         }
         Some(l) => {
             if let Some(old) = l.logcat.replace(task.abort_handle()) {

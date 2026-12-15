@@ -162,6 +162,8 @@ pub(crate) struct Target {
     pub kind: DeviceKind,
     /// adbd runs as root (Research devices only).
     pub root: bool,
+    /// The adbd generation the target was taken in (see `Live`).
+    pub generation: u64,
 }
 
 impl Target {
@@ -202,7 +204,19 @@ pub(crate) async fn target(core: &SharedCore, id: &str) -> Result<Target, UserEr
         serial,
         kind,
         root,
+        generation,
     })
+}
+
+/// A logcat or shell start whose target was taken before a snapshot load
+/// restarted adbd: it would reach the new adbd (not root yet), so it is
+/// refused instead.
+pub(crate) fn device_reset() -> UserError {
+    uerr(
+        "The device was reset",
+        "Open it again.",
+        "A snapshot was loaded while it opened.",
+    )
 }
 
 /// Restarts adbd as root once per adbd `generation` (a run of the device, or
@@ -402,6 +416,7 @@ mod tests {
             serial: "emulator-5554".into(),
             kind,
             root,
+            generation: 0,
         }
     }
 

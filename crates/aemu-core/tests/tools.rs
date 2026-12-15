@@ -323,6 +323,65 @@ fn loading_a_snapshot_asks_for_root_again_and_ends_the_shell() {
 }
 
 #[test]
+fn a_shell_or_logcat_that_got_root_before_a_snapshot_load_is_not_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell_pid = dir.path().join("shell.pid");
+    let logcat_pid = dir.path().join("logcat.pid");
+    // Getting root takes 2 s: a snapshot is loaded meanwhile, so the
+    // shell and logcat would reach the snapshot's adbd, which isn't root.
+    let mut a = Attached::new(&[
+        AdbRule::ok("*wait-for-device*", "").then("sleep 2"),
+        AdbRule::ok("*\"'ps' '-A'\"*", PS_A),
+        shell_rule(&shell_pid),
+        logcat_rule(&logcat_pid),
+    ]);
+    let id = a.id.clone();
+    a.android(3);
+    tool(&a.h, &id, ToolCommand::OpenShell);
+    tool(&a.h, &id, ToolCommand::StartLogcat);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !log_text(&a.h).contains("wait-for-device") {
+        assert!(std::time::Instant::now() < deadline, "adb root never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    a.fake.snapshots.lock().unwrap().push("before-root".into());
+    a.h.send(Command::LoadSnapshot {
+        id: id.clone(),
+        name: "before-root".into(),
+    });
+    // Both are refused, in either order, and neither starts.
+    let (mut shell, mut logcat) = (false, false);
+    while !(shell && logcat) {
+        let u = a.h.wait_tool(&id, |u| {
+            matches!(
+                u,
+                ToolUpdate::ShellFailed(_) | ToolUpdate::LogcatFailed(_) | ToolUpdate::Logcat(_)
+            )
+        });
+        let e = match &u {
+            ToolUpdate::ShellFailed(e) => {
+                shell = true;
+                e
+            }
+            ToolUpdate::LogcatFailed(e) => {
+                logcat = true;
+                e
+            }
+            _ => panic!("expected a failed start, got {u:?}"),
+        };
+        assert_eq!(e.title, "The device was reset", "{e:?}");
+    }
+    // Any adb child that was started went with the refused start.
+    let pids: Vec<i32> = [&shell_pid, &logcat_pid]
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .filter_map(|t| t.trim().parse().ok())
+        .collect();
+    wait_until_dead(&pids);
+    a.end();
+}
+
+#[test]
 fn root_from_an_earlier_run_does_not_count_for_the_next() {
     let mut h = Harness::new();
     // `adb root` takes 2 s: the device stops and starts again meanwhile.

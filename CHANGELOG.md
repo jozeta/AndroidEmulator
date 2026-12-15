@@ -40,7 +40,7 @@ Fixes:
 - Turning back and forth no longer shrinks the window.
 - Stopping a recording while its device stops no longer reports a lost recording.
 - The emulator console token is only sent after checking that the device's emulator is still running on that port.
-- After a snapshot is loaded, a Research device is made root again before the next tool runs (the snapshot's adb daemon isn't root), and a running Logcat stream or shell shows that it ended.
+- After a snapshot is loaded, a Research device is made root again before the next tool runs (the snapshot's adb daemon isn't root), and a running Logcat stream or shell shows that it ended; one that was still opening when the snapshot loaded is refused with "The device was reset" instead of opening without root.
 - Errors about one device (Rotate, touch and key input, its screen) show in that device's window instead of the library, which may be hidden. A tab's own failure (its list, log or shell) no longer shows up in the library after its window closed.
 - Saving never falls back to a folder under the working directory when the Downloads or Pictures folder can't be found; it says so instead. Temporary pull folders left by an app killed during a pull are removed at the next start.
 
