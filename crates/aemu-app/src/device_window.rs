@@ -901,7 +901,10 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // A focused text field keeps its own ⌘ keys.
     let shortcut = if st.asking_close {
         None
-    } else if ctx.text_edit_focused() || terminal_focused(&ctx, id) {
+    } else if terminal_focused(&ctx, id) {
+        // The terminal keeps every Ctrl+letter where Ctrl is the command key.
+        ctx.input_mut(shortcuts::take_in_terminal)
+    } else if ctx.text_edit_focused() {
         // App commands work in a text field too; its own ⌘ keys stay its.
         ctx.input_mut(shortcuts::take_in_text)
     } else {
@@ -5329,6 +5332,39 @@ mod tests {
         let out = pass_in(&ctx, &w, command_key(egui::Key::D, false), 1.3, wide, None).0;
         assert_eq!(lock(&w.state).tools.panel, None, "⌘D closes the panel");
         assert!(shell_bytes(&out).is_empty(), "{out:?}");
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn where_ctrl_is_the_command_key_the_terminal_gets_ctrl_d_i_and_l() {
+        let ctx = Context::default();
+        let (w, wide, _) = terminal_focused_window(&ctx);
+        // Windows and Linux report Ctrl as both `ctrl` and `command`.
+        let win_ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let events = [egui::Key::D, egui::Key::I, egui::Key::L]
+            .into_iter()
+            .map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: win_ctrl,
+            })
+            .collect();
+        let out = pass_in(&ctx, &w, events, 1.2, wide, None).0;
+        assert_eq!(shell_bytes(&out), [4, 9, 12]);
+        assert_eq!(
+            lock(&w.state).tools.panel,
+            Some(PanelKind::Shell),
+            "Ctrl+D didn't close the panel"
+        );
         assert!(
             !out.iter().any(|c| matches!(c, Command::Key { .. })),
             "{out:?}"

@@ -49,6 +49,8 @@ pub fn key_bytes(key: Key, m: Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     };
     Some(match key {
         Key::Enter => b"\r".to_vec(),
+        // Alt+Backspace deletes a word: ESC in front, as xterm sends it.
+        Key::Backspace if m.alt => vec![0x1b, 0x7f],
         Key::Backspace => vec![0x7f],
         Key::Tab if m.shift => b"\x1b[Z".to_vec(),
         Key::Tab => b"\t".to_vec(),
@@ -207,6 +209,24 @@ mod tests {
         assert_eq!(ctrl(Key::L), Some(vec![12]));
         assert_eq!(ctrl(Key::A), Some(vec![1]));
         assert_eq!(ctrl(Key::OpenBracket), Some(vec![0x1b]));
+    }
+
+    #[test]
+    fn alt_backspace_deletes_a_word_and_the_other_control_letters_stay() {
+        assert_eq!(
+            key_bytes(Key::Backspace, Modifiers::ALT, false),
+            Some(b"\x1b\x7f".to_vec())
+        );
+        assert_eq!(plain(Key::Backspace), Some(vec![0x7f]));
+        // Ctrl as Windows and Linux report it (also the command key there).
+        let win_ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        for (key, byte) in [(Key::D, 4), (Key::I, 9), (Key::L, 12), (Key::C, 3)] {
+            assert_eq!(key_bytes(key, win_ctrl, false), Some(vec![byte]), "{key:?}");
+        }
     }
 
     #[test]

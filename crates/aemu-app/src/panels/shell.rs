@@ -57,6 +57,9 @@ pub struct ShellView {
     pub plain_user: bool,
     /// The core reported what the session really is.
     pub confirmed: bool,
+    /// Ctrl is also the command key (Windows and Linux): Ctrl+C, Ctrl+X and
+    /// Ctrl+V arrive as copy, cut and paste events as well as keys.
+    pub ctrl_is_command: bool,
     /// The session the core opened for this tab (until it says, none).
     epoch: Option<u64>,
     /// A size the shell hasn't been told yet, and since when (window time).
@@ -201,6 +204,11 @@ impl ShellView {
         out: &mut Vec<Command>,
     ) -> Option<String> {
         let mut copy = None;
+        // Where Ctrl is the command key, one Ctrl+C press is a key and a
+        // copy event (Ctrl+X: a key and a cut event): it copies a selection
+        // and otherwise interrupts, once (never both, never twice).
+        let mut interrupted = false;
+        let mut cancelled = false;
         for event in events {
             match event {
                 Event::Text(text) => self.type_bytes(id, text_bytes(text), out),
@@ -208,7 +216,14 @@ impl ShellView {
                     let bytes = paste_bytes(text, self.term.bracketed_paste());
                     self.type_bytes(id, bytes, out);
                 }
+                Event::Copy if self.ctrl_is_command => {
+                    self.ctrl_c(&mut interrupted, &mut copy, id, out);
+                }
                 Event::Copy => copy = copy.or_else(|| self.term.selected_text()),
+                Event::Cut if self.ctrl_is_command && !cancelled => {
+                    cancelled = true;
+                    self.type_bytes(id, vec![0x18], out);
+                }
                 Event::Key {
                     key,
                     pressed: true,
@@ -217,15 +232,53 @@ impl ShellView {
                 } => {
                     if modifiers.mac_cmd && *key == egui::Key::K {
                         self.clear(id, out);
-                    } else if let Some(bytes) = key_bytes(*key, *modifiers, self.term.app_cursor())
-                    {
-                        self.type_bytes(id, bytes, out);
+                    } else if self.ctrl_is_command && modifiers.ctrl && !modifiers.alt {
+                        match key {
+                            // Ctrl+Shift+C is copy only; Ctrl+C copies or interrupts.
+                            egui::Key::C if modifiers.shift => {
+                                copy = copy.or_else(|| self.term.selected_text());
+                            }
+                            egui::Key::C => self.ctrl_c(&mut interrupted, &mut copy, id, out),
+                            egui::Key::X if !cancelled => {
+                                cancelled = true;
+                                self.type_bytes(id, vec![0x18], out);
+                            }
+                            // The paste event brings the text (no ^V next to it).
+                            egui::Key::X | egui::Key::V => {}
+                            _ => self.type_key(id, *key, *modifiers, out),
+                        }
+                    } else {
+                        self.type_key(id, *key, *modifiers, out);
                     }
                 }
                 _ => {}
             }
         }
         copy
+    }
+
+    /// One Ctrl+C press where Ctrl is the command key: copies the selection,
+    /// or interrupts the program when nothing is selected.
+    fn ctrl_c(
+        &mut self,
+        done: &mut bool,
+        copy: &mut Option<String>,
+        id: &str,
+        out: &mut Vec<Command>,
+    ) {
+        if std::mem::replace(done, true) {
+            return;
+        }
+        match self.term.selected_text() {
+            Some(text) => *copy = copy.take().or(Some(text)),
+            None => self.type_bytes(id, vec![3], out),
+        }
+    }
+
+    fn type_key(&mut self, id: &str, key: egui::Key, m: egui::Modifiers, out: &mut Vec<Command>) {
+        if let Some(bytes) = key_bytes(key, m, self.term.app_cursor()) {
+            self.type_bytes(id, bytes, out);
+        }
     }
 
     /// Typing goes to the end of the output; nothing is sent to a session
@@ -337,9 +390,10 @@ impl ShellView {
                     },
                 );
             });
+            self.ctrl_is_command = ui.ctx().os() != egui::os::OperatingSystem::Mac;
             let events: Vec<Event> = ui.input_mut(|i| {
                 let is_mine = |e: &Event| match e {
-                    Event::Text(_) | Event::Paste(_) | Event::Copy => true,
+                    Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => true,
                     // ⌘ keys are the app's, except ⌘K.
                     Event::Key { key, modifiers, .. } => !modifiers.mac_cmd || *key == egui::Key::K,
                     _ => false,
@@ -609,6 +663,77 @@ mod tests {
         v.handle_events("d", &[key(Key::K, cmd)], &mut out);
         assert_eq!(v.term.screen().scrollback_len(), 0);
         assert_eq!(sent(&out), [0x0c]);
+    }
+
+    fn win_ctrl() -> Modifiers {
+        Modifiers {
+            ctrl: true,
+            command: true,
+            ..Modifiers::NONE
+        }
+    }
+
+    fn windows_view() -> ShellView {
+        let mut v = open_view();
+        v.ctrl_is_command = true;
+        v.term.process(b"hello world");
+        v
+    }
+
+    #[test]
+    fn ctrl_c_with_a_selection_copies_and_never_interrupts() {
+        let mut v = windows_view();
+        v.term.selection = Some(((0, 0), (0, 4)));
+        let mut out = vec![];
+        // egui reports the press as a key and as a copy event.
+        let copied = v.handle_events("d", &[key(Key::C, win_ctrl()), Event::Copy], &mut out);
+        assert_eq!(copied.as_deref(), Some("hello"));
+        assert!(out.is_empty(), "no ^C: {out:?}");
+    }
+
+    #[test]
+    fn ctrl_c_without_a_selection_sends_one_interrupt() {
+        for events in [
+            vec![key(Key::C, win_ctrl()), Event::Copy],
+            vec![key(Key::C, win_ctrl())],
+            vec![Event::Copy],
+        ] {
+            let mut v = windows_view();
+            let mut out = vec![];
+            let copied = v.handle_events("d", &events, &mut out);
+            assert_eq!(copied, None, "{events:?}");
+            assert_eq!(sent(&out), [3], "{events:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_v_pastes_once_and_ctrl_x_is_one_cancel() {
+        let mut v = windows_view();
+        let mut out = vec![];
+        v.handle_events(
+            "d",
+            &[key(Key::V, win_ctrl()), Event::Paste("hi".into())],
+            &mut out,
+        );
+        assert_eq!(sent(&out), b"hi", "no ^V next to the paste");
+        let mut out = vec![];
+        v.handle_events("d", &[key(Key::X, win_ctrl()), Event::Cut], &mut out);
+        assert_eq!(sent(&out), [0x18]);
+    }
+
+    #[test]
+    fn on_a_mac_copy_and_cut_events_never_reach_the_shell() {
+        let mut v = open_view();
+        v.term.process(b"hello");
+        let mut out = vec![];
+        assert_eq!(
+            v.handle_events("d", &[Event::Copy, Event::Cut], &mut out),
+            None
+        );
+        assert!(out.is_empty(), "{out:?}");
+        // Ctrl+C is the interrupt on its own.
+        v.handle_events("d", &[key(Key::C, Modifiers::CTRL)], &mut out);
+        assert_eq!(sent(&out), [3]);
     }
 
     #[test]

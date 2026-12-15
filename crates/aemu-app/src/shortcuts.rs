@@ -179,6 +179,23 @@ pub fn take_in_text(input: &mut egui::InputState) -> Option<ShortcutAction> {
     action
 }
 
+/// [`take_in_text`] while the Shell tab's terminal has the keyboard. Where
+/// Ctrl is the command key (Windows, Linux) the shell has every Ctrl+letter
+/// (Ctrl+D ends input, Ctrl+L clears, Ctrl+I is Tab): the app's shortcuts
+/// stay reachable through the toolbar. ⌘ on a Mac is still the app's.
+pub fn take_in_terminal(input: &mut egui::InputState) -> Option<ShortcutAction> {
+    let ctrl_event = |e: &egui::Event| matches!(e, egui::Event::Key { modifiers, .. } if modifiers.ctrl && !modifiers.mac_cmd);
+    let action = input.events.iter().find_map(|e| {
+        let s = of_event(e).filter(|s| !edits_text(s) && !ctrl_event(e))?;
+        let repeat = matches!(e, egui::Event::Key { repeat: true, .. });
+        (!repeat || repeats(s)).then_some(s.action)
+    });
+    input
+        .events
+        .retain(|e| of_event(e).is_none_or(edits_text) || ctrl_event(e));
+    action
+}
+
 /// [`matched`], and removes every shortcut key event of this pass (key
 /// repeats included) so none of them reaches a widget or the device.
 pub fn take(input: &mut egui::InputState) -> Option<ShortcutAction> {
@@ -233,6 +250,42 @@ mod tests {
             "copy and paste are not shortcuts"
         );
         assert_eq!(i.events.len(), 2);
+    }
+
+    #[test]
+    fn a_terminal_keeps_ctrl_letters_where_ctrl_is_the_command_key() {
+        // Windows and Linux: Ctrl is both `ctrl` and `command`.
+        let key_with = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let win = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let mut i = input_with(vec![
+            key_with(Key::D, win),
+            key_with(Key::I, win),
+            key_with(Key::L, win),
+        ]);
+        assert_eq!(take_in_terminal(&mut i), None, "Ctrl+D is the shell's");
+        assert_eq!(i.events.len(), 3, "and stays in the events for the shell");
+        // On a Mac the command key is still the app's.
+        let mac = egui::Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Default::default()
+        };
+        let mut i = input_with(vec![key_with(Key::D, mac)]);
+        assert_eq!(
+            take_in_terminal(&mut i),
+            Some(ShortcutAction::Tool(Tool::Tools))
+        );
+        assert!(i.events.is_empty());
     }
 
     #[test]
