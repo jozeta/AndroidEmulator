@@ -49,7 +49,7 @@ impl Annotation {
     pub fn kind_is(&self, key: IsKey) -> bool {
         match key {
             IsKey::Crash => matches!(self.kind, LineKind::Crash | LineKind::NativeCrash),
-            IsKey::Anr => self.kind == LineKind::Anr,
+            IsKey::Anr => self.kind == LineKind::Anr && self.verified,
             IsKey::Stacktrace => self.group.is_some() && self.kind == LineKind::Normal,
             IsKey::Secret | IsKey::Marker => false,
         }
@@ -97,6 +97,10 @@ impl Annotator {
         }
     }
 
+    /// The pid must come from `pidof system_server` run on the device (trusted),
+    /// never from log lines: anything read from the log can be forged by an app.
+    /// Residual risk: an app that forges a `crash_dump*` tag or process name with
+    /// a matching message can only mis-group up to 200 lines (cosmetic).
     pub fn set_system_pid(&mut self, pid: Option<u32>) {
         self.system_pid = pid;
     }
@@ -126,10 +130,14 @@ impl Annotator {
                 return self.open_group(line, LineKind::Anr, GroupType::Anr);
             }
         }
-        if line.tag == "AndroidRuntime" && line.message.starts_with("FATAL EXCEPTION") {
+        // A crash line from another pid does not take over a group that is still
+        // open (it would let an app cut a real trace short); it counts as a
+        // foreign line until that group closes.
+        let may_open = self.open.as_ref().is_none_or(|g| g.pid == line.pid);
+        if may_open && line.tag == "AndroidRuntime" && line.message.starts_with("FATAL EXCEPTION") {
             return self.open_group(line, LineKind::Crash, GroupType::Java);
         }
-        if line.tag == "libc" && line.message.starts_with("Fatal signal ") {
+        if may_open && line.tag == "libc" && line.message.starts_with("Fatal signal ") {
             return self.open_group(line, LineKind::NativeCrash, GroupType::Native);
         }
         if let Some(g) = self.open.as_mut() {
@@ -192,45 +200,59 @@ impl OpenGroup {
     }
 
     /// The dump of a native crash is written by the crash dumper under its own
-    /// pid, mixed with `crash_dump*` and `tombstoned` lines.
+    /// pid. The dumper is learned only from a `crash_dump*` line that names the
+    /// crashing pid, comes from another pid and, when the process name is known,
+    /// from a process called `crash_dump*`. `tombstoned` lines join only when
+    /// the dumper is known and they name the crashing pid (or the process is
+    /// `tombstoned`).
     fn fit_native(&mut self, line: &LogLine, own: bool) -> Fit {
         if own {
             return Fit::Member;
         }
         if line.tag.starts_with("crash_dump") {
             return match self.dumper {
-                None => {
+                None if line.pid != self.pid
+                    && dump_target(&line.message) == Some(self.pid)
+                    && line
+                        .process
+                        .as_deref()
+                        .is_none_or(|p| p.starts_with("crash_dump")) =>
+                {
                     self.dumper = Some(line.pid);
                     Fit::Member
                 }
                 Some(p) if p == line.pid => Fit::Member,
-                Some(_) => Fit::Foreign,
+                _ => Fit::Foreign,
             };
         }
+        let Some(dumper) = self.dumper else {
+            return Fit::Foreign;
+        };
         if line.tag == "tombstoned" {
-            return Fit::Member;
+            let named = mentions_pid(&line.message, self.pid)
+                || line.process.as_deref() == Some("tombstoned");
+            return if named { Fit::Member } else { Fit::Foreign };
         }
-        if line.tag == "DEBUG" {
-            let learns = match self.dumper {
-                Some(p) => {
-                    return if p == line.pid {
-                        Fit::Member
-                    } else {
-                        Fit::Foreign
-                    };
-                }
-                None => {
-                    line.message.starts_with("*** *** ***")
-                        || pid_field(&line.message) == Some(self.pid)
-                }
-            };
-            if learns {
-                self.dumper = Some(line.pid);
-                return Fit::Member;
-            }
+        if line.tag == "DEBUG" && line.pid == dumper {
+            return Fit::Member;
         }
         Fit::Foreign
     }
+}
+
+/// The pid in `performing dump of process <pid>` / `dump of process <pid>`.
+fn dump_target(msg: &str) -> Option<u32> {
+    let rest = msg
+        .strip_prefix("performing dump of process ")
+        .or_else(|| msg.strip_prefix("dump of process "))?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    parse_pid(&rest[..digits])
+}
+
+/// Whether `pid` appears as a whole number in `msg`.
+fn mentions_pid(msg: &str, pid: u32) -> bool {
+    msg.split(|c: char| !c.is_ascii_digit())
+        .any(|t| parse_pid(t) == Some(pid))
 }
 
 /// Whether a line of the ActivityManager looks like part of an ANR report.
@@ -248,12 +270,6 @@ fn anr_block_line(msg: &str) -> bool {
     msg.starts_with(char::is_whitespace)
         || PREFIXES.iter().any(|p| msg.starts_with(p))
         || (digits > 0 && msg[digits..].starts_with('%'))
-}
-
-/// `pid: 4021, tid: ...` in a tombstone header.
-fn pid_field(msg: &str) -> Option<u32> {
-    let rest = msg.strip_prefix("pid: ")?;
-    parse_pid(rest.split(',').next()?)
 }
 
 /// ASCII digits only (no sign, no spaces).
@@ -554,6 +570,11 @@ mod tests {
         assert_eq!(r[j + 5].group, None);
     }
 
+    fn proc(mut l: LogLine, name: &str) -> LogLine {
+        l.process = Some(name.into());
+        l
+    }
+
     #[test]
     fn debug_lines_from_another_pid_do_not_join_a_native_group() {
         let mut a = sys();
@@ -568,16 +589,114 @@ mod tests {
             a.annotate(&ll(4300, "DEBUG", "pid: 4021, tid: 1")).group,
             None
         );
-        // Without a crash_dump line, the "pid:" field or the banner names the dumper.
-        let mut b = sys();
-        let open = b.annotate(&ll(4021, "libc", "Fatal signal 11 (SIGSEGV)"));
+    }
+
+    #[test]
+    fn debug_lines_without_a_dumper_never_join() {
+        let mut a = sys();
+        let open = a.annotate(&ll(4021, "libc", "Fatal signal 11 (SIGSEGV)"));
+        assert!(open.group.is_some());
+        for m in ["*** *** ***", "pid: 4021, tid: 4033, name: x", "#00 pc 1"] {
+            assert_eq!(a.annotate(&ll(4150, "DEBUG", m)).group, None, "{m}");
+        }
+    }
+
+    #[test]
+    fn forged_dumper_does_not_take_the_group() {
+        let mut a = sys();
+        let open = a.annotate(&ll(4021, "libc", "Fatal signal 11 (SIGSEGV)"));
+        // Wrong message, right message from the crashing pid, wrong process name
+        // (each on its own group: three foreign lines in a row close one).
+        for l in [
+            ll(4300, "crash_dump64", "hello"),
+            ll(4300, "crash_dump64", "pid: 4021"),
+            ll(4300, "crash_dump64", "performing dump of process 9999"),
+            ll(4021, "crash_dump64", "performing dump of process 4021"),
+            proc(
+                ll(4300, "crash_dump64", "performing dump of process 4021"),
+                "com.evil.app",
+            ),
+        ] {
+            let mut b = sys();
+            b.annotate(&ll(4021, "libc", "Fatal signal 11 (SIGSEGV)"));
+            assert_eq!(b.annotate(&l).group, None, "{}", l.message);
+            assert_eq!(b.annotate(&ll(4300, "DEBUG", "x")).group, None);
+        }
+        // The real dumper still joins, and a later forgery cannot replace it.
+        let real = proc(
+            ll(4150, "crash_dump64", "performing dump of process 4021"),
+            "crash_dump64",
+        );
+        assert_eq!(a.annotate(&real).group, open.group);
         assert_eq!(
-            b.annotate(&ll(4150, "DEBUG", "pid: 4021, tid: 4033, name: x"))
+            a.annotate(&ll(4150, "DEBUG", "backtrace:")).group,
+            open.group
+        );
+        a.annotate(&ll(4300, "crash_dump64", "performing dump of process 4021"));
+        assert_eq!(a.annotate(&ll(4300, "DEBUG", "x")).group, None);
+    }
+
+    #[test]
+    fn tombstoned_joins_only_when_it_names_the_crash() {
+        let mut a = sys();
+        let open = a.annotate(&ll(4021, "libc", "Fatal signal 11 (SIGSEGV)"));
+        // Dumper not known yet.
+        assert_eq!(
+            a.annotate(&ll(
+                1840,
+                "tombstoned",
+                "received crash request for pid 4021"
+            ))
+            .group,
+            None
+        );
+        a.annotate(&ll(4150, "crash_dump64", "performing dump of process 4021"));
+        assert_eq!(a.annotate(&ll(4300, "tombstoned", "hello")).group, None);
+        assert_eq!(a.annotate(&ll(4300, "tombstoned", "pid 40210")).group, None);
+        assert_eq!(
+            a.annotate(&ll(
+                1840,
+                "tombstoned",
+                "received crash request for pid 4021"
+            ))
+            .group,
+            open.group
+        );
+        assert_eq!(
+            a.annotate(&proc(ll(1840, "tombstoned", "done"), "tombstoned"))
                 .group,
             open.group
         );
-        assert_eq!(b.annotate(&ll(4150, "DEBUG", "#00 pc 1")).group, open.group);
-        assert_eq!(b.annotate(&ll(4300, "DEBUG", "#01 pc 2")).group, None);
+    }
+
+    #[test]
+    fn anr_needs_verification_for_is_anr() {
+        let mut a = sys();
+        let forged = a.annotate(&ll(4300, "ActivityManager", "ANR in x"));
+        assert!(!forged.kind_is(IsKey::Anr));
+        let real = a.annotate(&ll(SYS, "ActivityManager", "ANR in x"));
+        assert!(real.kind_is(IsKey::Anr));
+    }
+
+    #[test]
+    fn crash_line_from_another_pid_does_not_replace_an_open_group() {
+        let mut a = sys();
+        let open = a.annotate(&ll(4021, "AndroidRuntime", "FATAL EXCEPTION: main"));
+        let forged = a.annotate(&ll(4300, "AndroidRuntime", "FATAL EXCEPTION: main"));
+        assert_eq!(forged.kind, LineKind::Normal);
+        assert_eq!(forged.group, None);
+        assert_eq!(
+            a.annotate(&ll(4021, "AndroidRuntime", "\tat x")).group,
+            open.group
+        );
+        let sig = a.annotate(&ll(4300, "libc", "Fatal signal 11 (SIGSEGV)"));
+        assert_eq!(sig.kind, LineKind::Normal);
+        // Once the group has closed, the other pid opens its own.
+        for _ in 0..4 {
+            a.annotate(&ll(4022, "Other", "noise"));
+        }
+        let own = a.annotate(&ll(4300, "AndroidRuntime", "FATAL EXCEPTION: main"));
+        assert_eq!(own.kind, LineKind::Crash);
     }
 
     #[test]
