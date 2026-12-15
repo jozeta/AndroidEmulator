@@ -8,24 +8,36 @@ use aemu_adb::LineStream;
 use aemu_avd::DeviceKind;
 use aemu_emulator::RunState;
 use aemu_sdk::UserError;
-use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 /// The longest line that can be typed into the shell.
 const MAX_LINE_CHARS: usize = 4096;
 
-/// Opens the shell session (replacing a running one). `Live::shell_opening`
-/// was set when the command arrived; it ends here either way.
-pub(crate) async fn open(core: &SharedCore, id: &str) -> Result<(), UserError> {
-    let result = open_session(core, id).await;
-    if let Some(l) = core.live().get_mut(id) {
-        l.shell_opening = false;
+/// Opens the shell for the `OpenShell` command that got `epoch` and the input
+/// queue `input` (see `Live`). A failure drops the queue, so later lines are
+/// refused.
+pub(crate) async fn open(
+    core: &SharedCore,
+    id: &str,
+    epoch: u64,
+    input: mpsc::UnboundedReceiver<String>,
+) -> Result<(), UserError> {
+    let result = open_session(core, id, epoch, input).await;
+    if result.is_err()
+        && let Some(l) = core.live().get_mut(id).filter(|l| l.shell_epoch == epoch)
+    {
+        l.shell_input = None;
     }
     result
 }
 
-async fn open_session(core: &SharedCore, id: &str) -> Result<(), UserError> {
+async fn open_session(
+    core: &SharedCore,
+    id: &str,
+    epoch: u64,
+    input: mpsc::UnboundedReceiver<String>,
+) -> Result<(), UserError> {
     let t = target(core, id).await?;
     if t.kind == DeviceKind::PlayStore {
         return Err(uerr(
@@ -42,7 +54,6 @@ async fn open_session(core: &SharedCore, id: &str) -> Result<(), UserError> {
             e.to_string(),
         )
     })?;
-    let (lines_tx, lines_rx) = mpsc::unbounded_channel();
     // The task waits for the go-ahead, so that it cannot end before it is
     // registered (and then be taken for a stale one).
     let (go_tx, go_rx) = oneshot::channel();
@@ -50,14 +61,19 @@ async fn open_session(core: &SharedCore, id: &str) -> Result<(), UserError> {
         core.clone(),
         id.to_owned(),
         stream,
-        lines_rx,
+        input,
         go_rx,
     ));
     let mut live = core.live();
     match live.get_mut(id).filter(|l| l.state == RunState::Running) {
+        // A close or a newer open came in meanwhile: this session is not
+        // wanted, and its child dies with the task.
+        Some(l) if l.shell_epoch != epoch => {
+            task.abort();
+            Ok(())
+        }
         Some(l) => {
             let handle = ShellHandle {
-                lines: lines_tx,
                 task: task.abort_handle(),
             };
             if let Some(old) = l.shell.replace(handle) {
@@ -73,40 +89,21 @@ async fn open_session(core: &SharedCore, id: &str) -> Result<(), UserError> {
     }
 }
 
-pub(crate) fn close(core: &SharedCore, id: &str) {
-    if let Some(s) = core.live().get_mut(id).and_then(|l| l.shell.take()) {
-        s.task.abort();
+/// Queues one line of input for the shell (already opening or open). Runs in
+/// command order, so lines reach the shell in the order they were typed.
+pub(crate) fn queue(core: &SharedCore, id: &str, line: &str) -> Result<(), UserError> {
+    if line.chars().count() > MAX_LINE_CHARS || line.contains(['\n', '\r', '\0']) {
+        return Err(uerr(
+            "Enter one line of at most 4096 characters",
+            "Run several commands one after another.",
+            "",
+        ));
     }
-}
-
-/// How long a line typed right after `OpenShell` waits for the session.
-const OPEN_WAIT: Duration = Duration::from_secs(10);
-
-/// Sends one line of input to the open shell. A line that arrives while the
-/// shell is still opening waits for it.
-pub(crate) async fn send(core: &SharedCore, id: &str, line: &str) -> Result<(), UserError> {
-    let not_open = || uerr("The shell isn't open", "Open the shell first.", "");
-    let give_up = Instant::now() + OPEN_WAIT;
-    loop {
-        {
-            let live = core.live();
-            let entry = live.get(id);
-            if let Some(shell) = entry.and_then(|l| l.shell.as_ref()) {
-                if line.chars().count() > MAX_LINE_CHARS || line.contains(['\n', '\r', '\0']) {
-                    return Err(uerr(
-                        "Enter one line of at most 4096 characters",
-                        "Run several commands one after another.",
-                        "",
-                    ));
-                }
-                return shell.lines.send(line.to_owned()).map_err(|_| not_open());
-            }
-            if !entry.is_some_and(|l| l.shell_opening) || Instant::now() >= give_up {
-                return Err(not_open());
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    core.live()
+        .get(id)
+        .and_then(|l| l.shell_input.as_ref())
+        .and_then(|tx| tx.send(line.to_owned()).ok())
+        .ok_or_else(|| uerr("The shell isn't open", "Open the shell first.", ""))
 }
 
 async fn session_task(
@@ -121,6 +118,7 @@ async fn session_task(
     }
     let me = tokio::task::id();
     let mut batch = Batch::new(SHELL_BATCH_MAX, SHELL_BATCH_WAIT);
+    let mut input_open = true;
     loop {
         let due = batch.due().unwrap_or_else(Instant::now);
         tokio::select! {
@@ -133,8 +131,10 @@ async fn session_task(
             () = tokio::time::sleep_until(due), if batch.due().is_some() => {
                 emit(&core, &id, ToolUpdate::Shell(batch.take()));
             }
-            line = input.recv() => {
-                let Some(line) = line else { break };
+            line = input.recv(), if input_open => {
+                // The queue closing (a newer open replaced it) does not end
+                // the session; closing it is done by aborting the task.
+                let Some(line) = line else { input_open = false; continue };
                 // A write that times out kills the session.
                 if let Err(e) = stream.send_line(&line).await {
                     tracing::debug!("the shell session ended: {e}");
@@ -151,7 +151,12 @@ async fn session_task(
     // Only the registered session reports its end: one that was replaced or
     // closed stays silent.
     let current = core.live().get_mut(&id).is_some_and(|l| {
-        l.shell.as_ref().is_some_and(|s| s.task.id() == me) && l.shell.take().is_some()
+        let mine = l.shell.as_ref().is_some_and(|s| s.task.id() == me);
+        if mine {
+            // The queue's receiver goes with this task, so later lines are refused.
+            l.shell = None;
+        }
+        mine
     });
     if current {
         emit(&core, &id, ToolUpdate::ShellEnded);

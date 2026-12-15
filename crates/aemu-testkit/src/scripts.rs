@@ -92,7 +92,8 @@ pub fn fake_adb(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
     // own `printf` builtin writes in pieces (measured with 300 parallel runs),
     // so the text is built first and written by the external `printf`, which
     // buffers it into one `O_APPEND` write (the `x` keeps trailing empty
-    // arguments).
+    // arguments). One write is only guaranteed while the argv is smaller than
+    // the stdio buffer (about 4 KiB), which holds for every test here.
     let script = format!(
         "if [ $# -gt 0 ]; then _argv=$(printf '%s\\n' \"$@\"; echo x); /usr/bin/printf '%s' \"${{_argv%x}}\" >> '{}'; fi\n{body}",
         log.display()

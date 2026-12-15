@@ -869,7 +869,6 @@ fn quitting_the_app_ends_streams_of_devices_left_running() {
     let pid: i32 = wait_for_file(&shell_pid).trim().parse().unwrap();
     h.quit(false);
     wait_until_dead(&[pid]);
-    let _ = id;
 }
 
 #[test]
@@ -953,5 +952,120 @@ fn save_log_writes_a_text_file() {
     tool(&h, &id, ToolCommand::SaveLog("later".into()));
     let q = saved(h.wait_tool(&id, any_update), "Logcat");
     assert_ne!(p, q);
+    h.quit(true);
+}
+
+/// After a start that was overtaken by a stop: whatever adb child the start
+/// spawned (it writes its pid to `pid_file`) must be gone, and a started one
+/// must not be reported.
+fn assert_no_stream_left(pid_file: &Path) {
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    if let Ok(t) = std::fs::read_to_string(pid_file)
+        && let Ok(pid) = t.trim().parse::<i32>()
+    {
+        wait_until_dead(&[pid]);
+    }
+}
+
+fn logcat_rule(pid_file: &Path) -> AdbRule {
+    AdbRule::ok("*logcat*", "").then(&format!(
+        "echo $$ > '{}'; exec sleep 600",
+        pid_file.display()
+    ))
+}
+
+fn shell_rule(pid_file: &Path) -> AdbRule {
+    AdbRule::ok("*\"shell -T\"*", "").then(&format!(
+        "echo $$ > '{}'; exec sleep 600",
+        pid_file.display()
+    ))
+}
+
+#[test]
+fn a_stop_right_after_start_logcat_leaves_no_process() {
+    for stop in [ToolCommand::CloseAll, ToolCommand::StopLogcat] {
+        let mut h = Harness::new();
+        let pid_file = h.tmp.path().join("logcat.pid");
+        h.with_adb(&[AdbRule::ok(PS_RULE, PS_A), logcat_rule(&pid_file)]);
+        let id = h.running(DeviceKind::Research);
+        tool(&h, &id, ToolCommand::StartLogcat);
+        tool(&h, &id, stop);
+        assert_no_stream_left(&pid_file);
+        h.quit(true);
+    }
+}
+
+#[test]
+fn a_close_right_after_open_shell_leaves_no_process() {
+    for stop in [ToolCommand::CloseShell, ToolCommand::CloseAll] {
+        let mut h = Harness::new();
+        let pid_file = h.tmp.path().join("shell.pid");
+        h.with_adb(&[shell_rule(&pid_file)]);
+        let id = h.running(DeviceKind::Research);
+        tool(&h, &id, ToolCommand::OpenShell);
+        tool(&h, &id, stop);
+        assert_no_stream_left(&pid_file);
+        tool(&h, &id, ToolCommand::ShellLine("id".into()));
+        let u = h.wait_tool(&id, any_update);
+        assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
+        h.quit(true);
+    }
+}
+
+#[test]
+fn stop_logcat_and_close_shell_end_their_processes() {
+    let mut h = Harness::new();
+    let logcat_pid = h.tmp.path().join("logcat.pid");
+    let shell_pid = h.tmp.path().join("shell.pid");
+    h.with_adb(&[
+        AdbRule::ok(PS_RULE, PS_A),
+        logcat_rule(&logcat_pid),
+        shell_rule(&shell_pid),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::StartLogcat);
+    tool(&h, &id, ToolCommand::OpenShell);
+    let logcat: i32 = wait_for_file(&logcat_pid).trim().parse().unwrap();
+    let shell: i32 = wait_for_file(&shell_pid).trim().parse().unwrap();
+    tool(&h, &id, ToolCommand::StopLogcat);
+    wait_until_dead(&[logcat]);
+    assert!(pid_alive(shell));
+    tool(&h, &id, ToolCommand::CloseShell);
+    wait_until_dead(&[shell]);
+    h.quit(true);
+}
+
+#[test]
+fn shell_lines_typed_right_after_open_arrive_in_order() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok("*\"shell -T\"*", "").then(r#"while read -r l; do echo "out:$l"; done"#)
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::OpenShell);
+    for l in ["a", "b", "c"] {
+        tool(&h, &id, ToolCommand::ShellLine(l.into()));
+    }
+    let mut got: Vec<String> = vec![];
+    while got.len() < 3 {
+        match h.wait_tool(&id, |u| matches!(u, ToolUpdate::Shell(_))) {
+            ToolUpdate::Shell(l) => got.extend(l),
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(got, ["out:a", "out:b", "out:c"]);
+    h.quit(true);
+}
+
+#[test]
+fn shell_end_is_reported_when_adb_exits() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"shell -T\"*", "bye\n")]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::OpenShell);
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellEnded));
+    tool(&h, &id, ToolCommand::ShellLine("id".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(failed_text(&u).contains("The shell isn't open"), "{u:?}");
     h.quit(true);
 }

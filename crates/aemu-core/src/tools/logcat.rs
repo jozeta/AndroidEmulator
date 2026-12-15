@@ -21,7 +21,8 @@ const NAMES_EVERY: Duration = Duration::from_secs(2);
 /// The biggest log that is saved to a file.
 const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
 
-pub(crate) async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
+/// Starts logcat for the start command that got `epoch` (see `Live`).
+pub(crate) async fn start(core: &SharedCore, id: &str, epoch: u64) -> Result<(), UserError> {
     let t = target(core, id).await?;
     let stream = t.adb.logcat(&t.serial).await.map_err(|e| {
         uerr(
@@ -43,6 +44,12 @@ pub(crate) async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> 
     ));
     let mut live = core.live();
     match live.get_mut(id).filter(|l| l.state == RunState::Running) {
+        // A stop or a newer start came in meanwhile: this stream is not
+        // wanted, and its child dies with the task.
+        Some(l) if l.logcat_epoch != epoch => {
+            task.abort();
+            Ok(())
+        }
         Some(l) => {
             if let Some(old) = l.logcat.replace(task.abort_handle()) {
                 old.abort();
@@ -51,16 +58,9 @@ pub(crate) async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> 
             Ok(())
         }
         None => {
-            // Stopped meanwhile: the task never started, its child dies with it.
             task.abort();
             Err(not_running(id))
         }
-    }
-}
-
-pub(crate) fn stop(core: &SharedCore, id: &str) {
-    if let Some(t) = core.live().get_mut(id).and_then(|l| l.logcat.take()) {
-        t.abort();
     }
 }
 
@@ -121,8 +121,9 @@ async fn stream_task(
                 }
             }, if refresh.is_some() => {
                 refresh = None;
-                if let Ok(list) = result {
-                    names = names_of(list);
+                match result {
+                    Ok(list) => names = names_of(list),
+                    Err(e) => tracing::debug!("could not refresh process names: {e}"),
                 }
             }
         }

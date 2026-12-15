@@ -93,15 +93,20 @@ pub(crate) struct Live {
     pub logcat: Option<AbortHandle>,
     /// The open root shell session (at most one per device).
     pub shell: Option<ShellHandle>,
-    /// An `OpenShell` is being carried out (set when the command arrives, so
-    /// a line typed right after it waits for the session instead of failing).
-    pub shell_opening: bool,
+    /// Input lines for the shell. Created when `OpenShell` arrives (commands
+    /// arrive in order), so lines typed right after it queue in order; gone
+    /// when the shell is closed, fails to open or ends.
+    pub shell_input: Option<UnboundedSender<String>>,
+    /// Bumped by every start, stop and close of logcat / the shell, in command
+    /// order. A start that finds a newer number when it registers was
+    /// overtaken by a stop: it ends its stream instead of keeping it.
+    pub logcat_epoch: u64,
+    pub shell_epoch: u64,
 }
 
-/// An open shell session: the lines to send, and the task that owns the adb
-/// child (aborting the task ends the child).
+/// An open shell session: the task that owns the adb child (aborting the
+/// task ends the child).
 pub(crate) struct ShellHandle {
-    pub lines: UnboundedSender<String>,
     pub task: AbortHandle,
 }
 
@@ -123,18 +128,33 @@ impl Live {
             rooted: false,
             logcat: None,
             shell: None,
-            shell_opening: false,
+            shell_input: None,
+            logcat_epoch: 0,
+            shell_epoch: 0,
         }
     }
 
-    /// Ends logcat and the shell, and with them their adb processes.
-    pub(crate) fn stop_tools(&mut self) {
+    /// Ends logcat (and its adb process), also one that is still starting.
+    pub(crate) fn stop_logcat(&mut self) {
+        self.logcat_epoch += 1;
         if let Some(t) = self.logcat.take() {
             t.abort();
         }
+    }
+
+    /// Ends the shell (and its adb process), also one that is still opening.
+    pub(crate) fn stop_shell(&mut self) {
+        self.shell_epoch += 1;
+        self.shell_input = None;
         if let Some(s) = self.shell.take() {
             s.task.abort();
         }
+    }
+
+    /// Ends logcat and the shell.
+    pub(crate) fn stop_tools(&mut self) {
+        self.stop_logcat();
+        self.stop_shell();
     }
 
     /// Drops everything that talks to the emulator.

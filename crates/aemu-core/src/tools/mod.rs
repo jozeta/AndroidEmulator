@@ -219,32 +219,74 @@ pub(crate) fn emit(core: &SharedCore, id: &str, update: ToolUpdate) {
     });
 }
 
+/// What a command takes from the moment it arrives. Commands arrive in order
+/// but run as separate tasks, so anything that depends on that order is
+/// settled here, synchronously.
+#[derive(Default)]
+struct Ticket {
+    /// The logcat or shell epoch this start belongs to (see `Live`).
+    epoch: u64,
+    /// The input queue of a shell being opened.
+    shell_input: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
+}
+
 /// Runs a tool command in the background and answers with `Event::Tool`.
+/// Stopping, closing and typing into the shell are done right here.
 pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
-    // Commands are run as separate tasks, so a line sent right after
-    // `OpenShell` has to know that the shell is on its way.
-    if matches!(cmd, ToolCommand::OpenShell)
-        && let Some(l) = core.live().get_mut(&id)
-    {
-        l.shell_opening = true;
+    let mut ticket = Ticket::default();
+    match &cmd {
+        ToolCommand::StartLogcat => {
+            if let Some(l) = core.live().get_mut(&id) {
+                l.logcat_epoch += 1;
+                ticket.epoch = l.logcat_epoch;
+            }
+        }
+        ToolCommand::OpenShell => {
+            if let Some(l) = core.live().get_mut(&id) {
+                l.shell_epoch += 1;
+                ticket.epoch = l.shell_epoch;
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                l.shell_input = Some(tx);
+                ticket.shell_input = Some(rx);
+            }
+        }
+        ToolCommand::StopLogcat | ToolCommand::CloseShell | ToolCommand::CloseAll => {
+            if let Some(l) = core.live().get_mut(&id) {
+                match cmd {
+                    ToolCommand::StopLogcat => l.stop_logcat(),
+                    ToolCommand::CloseShell => l.stop_shell(),
+                    _ => l.stop_tools(),
+                }
+            }
+            return;
+        }
+        ToolCommand::ShellLine(line) => {
+            if let Err(e) = shell::queue(core, &id, line) {
+                emit(core, &id, ToolUpdate::Failed(e));
+            }
+            return;
+        }
+        _ => {}
     }
     let core = core.clone();
     tokio::spawn(async move {
-        let updates = match run(&core, &id, cmd).await {
+        let updates = match run(&core, &id, cmd, ticket).await {
             Ok(u) => u,
             Err(e) => vec![ToolUpdate::Failed(e)],
         };
         for update in updates {
-            core.emit(Event::Tool {
-                id: id.clone(),
-                update,
-            });
+            emit(&core, &id, update);
         }
     });
 }
 
 /// The updates a command answers with, in order (most answer with one).
-async fn run(core: &SharedCore, id: &str, cmd: ToolCommand) -> Result<Vec<ToolUpdate>, UserError> {
+async fn run(
+    core: &SharedCore,
+    id: &str,
+    cmd: ToolCommand,
+    ticket: Ticket,
+) -> Result<Vec<ToolUpdate>, UserError> {
     let one = |u: Result<ToolUpdate, UserError>| u.map(|u| vec![u]);
     match cmd {
         ToolCommand::InstallApk(path) => one(apps::install(core, id, &path).await),
@@ -259,24 +301,19 @@ async fn run(core: &SharedCore, id: &str, cmd: ToolCommand) -> Result<Vec<ToolUp
         ToolCommand::Push { local, remote_dir } => files::push(core, id, &local, &remote_dir).await,
         ToolCommand::ListProcesses => processes::list(core, id).await,
         ToolCommand::KillProcess(pid) => processes::kill(core, id, pid).await,
-        ToolCommand::StartLogcat => logcat::start(core, id).await.map(|()| vec![]),
-        ToolCommand::OpenShell => shell::open(core, id).await.map(|()| vec![]),
-        ToolCommand::ShellLine(line) => shell::send(core, id, &line).await.map(|()| vec![]),
+        ToolCommand::StartLogcat => logcat::start(core, id, ticket.epoch).await.map(|()| vec![]),
+        ToolCommand::OpenShell => match ticket.shell_input {
+            Some(rx) => shell::open(core, id, ticket.epoch, rx)
+                .await
+                .map(|()| vec![]),
+            None => Err(not_running(id)),
+        },
         ToolCommand::SaveLog(text) => one(logcat::save(core, id, text).await),
-        ToolCommand::StopLogcat => {
-            logcat::stop(core, id);
-            Ok(vec![])
-        }
-        ToolCommand::CloseShell => {
-            shell::close(core, id);
-            Ok(vec![])
-        }
-        ToolCommand::CloseAll => {
-            if let Some(l) = core.live().get_mut(id) {
-                l.stop_tools();
-            }
-            Ok(vec![])
-        }
+        // Done in `handle`.
+        ToolCommand::ShellLine(_)
+        | ToolCommand::StopLogcat
+        | ToolCommand::CloseShell
+        | ToolCommand::CloseAll => Ok(vec![]),
     }
 }
 
