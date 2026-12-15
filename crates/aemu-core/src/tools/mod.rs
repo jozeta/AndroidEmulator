@@ -11,6 +11,7 @@
 mod access;
 mod adbcmd;
 mod adbline;
+pub(crate) use adbline::split_line;
 mod apps;
 mod dbcopy;
 pub use dbcopy::DB_COPY_CAP;

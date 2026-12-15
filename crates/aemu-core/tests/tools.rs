@@ -3920,6 +3920,45 @@ fn turning_remembering_off_deletes_the_saved_history() {
 }
 
 #[test]
+fn a_line_queued_before_opting_out_never_comes_back_as_a_file() {
+    let mut h = Harness::new();
+    let id = h.create("Phone");
+    h.start(h.options("sleep 600 &\nwait"));
+    let on = Settings {
+        adb_port: h.adb_port,
+        remember_history: true,
+        ..Settings::default()
+    };
+    h.send(Command::UpdateSettings(on.clone()));
+    h.wait_for(
+        "settings",
+        |e| matches!(e, Event::Settings { settings, .. } if settings.remember_history),
+    );
+    for i in 0..20 {
+        tool(
+            &h,
+            &id,
+            ToolCommand::AdbHistory(HistoryOp::Add(format!("shell id {i}"))),
+        );
+    }
+    h.send(Command::UpdateSettings(Settings {
+        remember_history: false,
+        ..on
+    }));
+    h.wait_for(
+        "settings",
+        |e| matches!(e, Event::Settings { settings, .. } if !settings.remember_history),
+    );
+    // Everything queued has run once a Load is answered.
+    assert!(history_lines(&mut h, &id).is_empty());
+    assert!(
+        !h.paths.root.join("history").join("adb.txt").exists(),
+        "no write after the opt-out"
+    );
+    h.quit(true);
+}
+
+#[test]
 fn remembered_shell_history_has_its_own_file_and_opting_out_deletes_it() {
     let mut h = Harness::new();
     let id = h.create("Phone");

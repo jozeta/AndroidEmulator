@@ -277,9 +277,24 @@ impl Settings {
 /// Creates `path` readable by the owner only from the start (no window where
 /// it is world-readable), then writes `bytes`.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_with(path, bytes, false)
+}
+
+/// [`write_private`] for a file that must not exist yet (a link or a file
+/// planted under the temporary name is an error, not followed).
+pub(crate) fn write_private_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_with(path, bytes, true)
+}
+
+fn write_private_with(path: &Path, bytes: &[u8], must_be_new: bool) -> io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true);
+    if must_be_new {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

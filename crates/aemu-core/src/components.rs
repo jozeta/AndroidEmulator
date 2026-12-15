@@ -220,18 +220,30 @@ pub(crate) async fn update_settings(
                 e.to_string(),
             )
         })?;
+    // The new value is live first: a history write that starts after this
+    // sees "off" and writes nothing.
+    *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
     if live.remember_history && !settings.remember_history {
-        // Opting out also forgets what was saved (after any queued history
-        // write has finished).
+        // Opting out also forgets what was saved, once the write that may be
+        // running has finished.
         let _history = core.history_write.lock().await;
         let root = core.paths.root.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::History::forget(&root, crate::HistoryKind::Adb);
-            crate::History::forget(&root, crate::HistoryKind::Shell);
+        let failed = tokio::task::spawn_blocking(move || {
+            let adb = crate::History::forget(&root, crate::HistoryKind::Adb);
+            let shell = crate::History::forget(&root, crate::HistoryKind::Shell);
+            adb.and(shell).err()
         })
-        .await;
+        .await
+        .ok()
+        .flatten();
+        if let Some(e) = failed {
+            core.error(uerr(
+                format!("Couldn't delete the saved history: {}", e.kind()),
+                "Delete the history folder in the app's data folder yourself.",
+                "",
+            ));
+        }
     }
-    *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
     core.components
         .write()
         .await

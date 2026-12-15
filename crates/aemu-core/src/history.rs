@@ -110,12 +110,6 @@ pub struct History {
     kind: HistoryKind,
 }
 
-/// `am` flags that carry extra data (values the secret rules can't see).
-const EXTRA_FLAGS: [&str; 17] = [
-    "-e", "--es", "--ei", "--ez", "--el", "--ef", "--eu", "--esa", "--eia", "--ela", "--efa",
-    "--ecn", "--esn", "--bind", "-d", "--data", "--extra",
-];
-
 /// Whether `line` can't be written at all: it holds, or asks for, a secret.
 fn refused(line: &str) -> bool {
     if crate::secrets::has_secret(line) {
@@ -162,46 +156,78 @@ fn refused(line: &str) -> bool {
             return true;
         }
     }
-    // Anything shaped like a key or token.
-    line.split_whitespace().any(|w| {
-        w.len() >= 24
-            && w.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
-    })
+    // Anything shaped like a key or token: a long run of key characters
+    // anywhere (inside a word, next to quotes or punctuation).
+    let mut run = 0;
+    for b in line.bytes() {
+        if b.is_ascii_alphanumeric() || b"+/=_-".contains(&b) {
+            run += 1;
+            if run >= 24 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
 }
 
-/// What of `line` may be written: nothing for a refused line; for a command
-/// whose arguments are free data (`input text`, `settings put`, `content
-/// insert`, `am start` with extras ...) only the command up to its verb;
-/// otherwise the whole line. Memory keeps the full line either way.
+/// The device commands whose whole line is written (they only read, and
+/// every argument is a name or a value the user chose to look at).
+fn safe_device_command(words: &[String]) -> bool {
+    let w = |i: usize| words.get(i).map(|s| s.to_ascii_lowercase());
+    let Some(verb) = w(0) else {
+        return true;
+    };
+    match verb.as_str() {
+        "dumpsys" | "getprop" | "ps" | "ls" | "cat" | "logcat" | "id" | "whoami" | "uname"
+        | "df" | "top" => true,
+        "pm" => w(1).as_deref() == Some("list"),
+        "wm" => w(1).as_deref() == Some("size"),
+        "settings" => w(1).as_deref() == Some("get"),
+        "cmd" => w(1).as_deref() == Some("package") && w(2).as_deref() == Some("list"),
+        _ => false,
+    }
+}
+
+/// What of `line` may be written: nothing for a refused line (or one that
+/// can't be read as words); for `shell`, `exec-out` and `exec-in` only a
+/// short list of reading commands is written whole, any other device command
+/// as `<adb command> <verb> \u{2026}`; other adb commands whole. Memory keeps
+/// the full line either way.
 fn persist_form(line: &str) -> Option<String> {
     if refused(line) {
         return None;
     }
-    let words: Vec<&str> = line.split_whitespace().collect();
-    let Some(shell) = words.iter().position(|w| *w == "shell") else {
+    let words = crate::tools::split_line(line).ok()?;
+    // What the runner will see: quotes gone.
+    if refused(&words.join(" ")) {
+        return None;
+    }
+    let first = usize::from(words.first().is_some_and(|w| w == "adb"));
+    let Some(head) = words.get(first) else {
         return Some(line.to_string());
     };
-    let rest = &words[shell + 1..];
-    // The number of words to keep (up to and including the verb), when the
-    // line has more than that and is one of the risky kinds.
-    let keep = match rest {
-        ["input", "text", ..] => Some(2),
-        ["locksettings", ..] => Some(1),
-        ["cmd", "lock_settings", ..] => Some(2),
-        ["settings", "put", ..] => Some(2),
-        ["content", "insert" | "update" | "call" | "delete", ..] => Some(2),
-        [
-            "am",
-            "start" | "broadcast" | "startservice" | "instrument",
-            args @ ..,
-        ] if args.iter().any(|a| EXTRA_FLAGS.contains(a)) => Some(2),
-        _ => None,
-    };
-    match keep {
-        Some(n) if rest.len() > n => Some(words[..shell + 1 + n].join(" ")),
-        _ => Some(line.to_string()),
+    let kind = head.to_ascii_lowercase();
+    if !matches!(kind.as_str(), "shell" | "exec-out" | "exec-in") {
+        return Some(line.to_string());
     }
+    let mut i = first + 1;
+    if kind == "shell" {
+        while let Some(o) = words.get(i).map(String::as_str) {
+            match o {
+                "-e" => i += 2,
+                "-n" | "-T" | "-t" | "-tt" | "-x" => i += 1,
+                _ => break,
+            }
+        }
+    }
+    let device = words.get(i..).unwrap_or(&[]);
+    if safe_device_command(device) {
+        return Some(line.to_string());
+    }
+    // The verb is unsafe, so there is one.
+    Some(format!("{head} {} \u{2026}", device.first()?))
 }
 
 /// What of `line` of a history of `kind` may be written (see [`persist_form`]).
@@ -258,8 +284,8 @@ impl History {
 
     /// Removes the saved file and any leftover temporary file of `kind`
     /// under `dir`, without reading it.
-    pub fn forget(dir: &Path, kind: HistoryKind) {
-        remove_files(&dir.join("history").join(kind.file_name()));
+    pub fn forget(dir: &Path, kind: HistoryKind) -> std::io::Result<()> {
+        remove_files(&dir.join("history").join(kind.file_name()))
     }
 
     pub fn lines(&self) -> &[String] {
@@ -284,8 +310,10 @@ impl History {
     /// Forgets every line and removes the file.
     pub fn clear(&mut self) {
         self.lines.clear();
-        if let Some(path) = &self.path {
-            remove_files(path);
+        if let Some(path) = &self.path
+            && let Err(e) = remove_files(path)
+        {
+            tracing::warn!("couldn't remove the command history file: {}", e.kind());
         }
     }
 
@@ -304,6 +332,13 @@ impl History {
     /// temporary file.
     fn write(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
+            // Never write through a link in place of the folder.
+            match std::fs::symlink_metadata(dir) {
+                Ok(m) if !m.is_dir() => {
+                    return Err(std::io::Error::other("the history path is not a folder"));
+                }
+                _ => {}
+            }
             match crate::tools::create_private_dir(dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -345,7 +380,7 @@ impl History {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let tmp = PathBuf::from(tmp);
-        crate::settings::write_private(&tmp, text.as_bytes())
+        crate::settings::write_private_new(&tmp, text.as_bytes())
             .and_then(|()| crate::tools::make_private(&tmp))
             .and_then(|()| std::fs::rename(&tmp, path))
             .inspect_err(|_| {
@@ -356,33 +391,41 @@ impl History {
 
 /// Removes the history file `path` and its leftover temporary files
 /// (`<name>.<pid>-<n>.tmp`). A failure is logged without any text.
-fn remove_files(path: &Path) {
-    let warn = |e: std::io::Error| {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!("couldn't remove a command history file: {}", e.kind());
+/// Every file is tried; the first failure (other than "not there") is
+/// returned.
+fn remove_files(path: &Path) -> std::io::Result<()> {
+    let mut first: Option<std::io::Error> = None;
+    let mut note = |r: std::io::Result<()>| {
+        if let Err(e) = r
+            && e.kind() != std::io::ErrorKind::NotFound
+            && first.is_none()
+        {
+            first = Some(e);
         }
     };
-    if let Err(e) = std::fs::remove_file(path) {
-        warn(e);
-    }
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let f = e.file_name();
-        let f = f.to_string_lossy();
-        if f.starts_with(&format!("{name}.")) && f.ends_with(".tmp") {
-            let _ = std::fs::remove_file(e.path());
+    note(std::fs::remove_file(path));
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for e in entries.flatten() {
+            let f = e.file_name();
+            let f = f.to_string_lossy();
+            if f.starts_with(&format!("{name}.")) && f.ends_with(".tmp") {
+                note(std::fs::remove_file(e.path()));
+            }
         }
     }
+    first.map_or(Ok(()), Err)
 }
 
 /// The lines of the history file; nothing for a missing, too big, unreadable
 /// or non-text file.
 fn read_lines(path: &Path) -> Vec<String> {
+    if let Some(dir) = path.parent()
+        && !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+    {
+        return vec![];
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return vec![];
     };
@@ -519,31 +562,110 @@ mod tests {
     }
 
     #[test]
-    fn risky_verbs_keep_only_the_command_in_the_file() {
+    fn only_safe_device_commands_keep_their_arguments_in_the_file() {
+        let cases: [(&str, Option<&str>); 31] = [
+            // Safe verbs are written whole.
+            (
+                "shell pm list packages -f",
+                Some("shell pm list packages -f"),
+            ),
+            ("shell dumpsys battery", Some("shell dumpsys battery")),
+            ("shell getprop ro.x", Some("shell getprop ro.x")),
+            (
+                "shell settings get global x",
+                Some("shell settings get global x"),
+            ),
+            (
+                "shell cmd package list packages",
+                Some("shell cmd package list packages"),
+            ),
+            ("shell wm size", Some("shell wm size")),
+            ("shell cat /sdcard/x", Some("shell cat /sdcard/x")),
+            ("devices", Some("devices")),
+            ("install a.apk", Some("install a.apk")),
+            // Everything else is cut to the verb.
+            ("shell input text hunter22", Some("shell input \u{2026}")),
+            ("exec-out input text x", Some("exec-out input \u{2026}")),
+            ("exec-in input text x", Some("exec-in input \u{2026}")),
+            ("shell input keyboard text x", Some("shell input \u{2026}")),
+            ("shell input -d 1 text x", Some("shell input \u{2026}")),
+            ("shell cmd input text x", Some("shell cmd \u{2026}")),
+            ("shell sh -c 'input text x'", Some("shell sh \u{2026}")),
+            ("SHELL INPUT TEXT X", Some("SHELL INPUT \u{2026}")),
+            ("shell -t input text X", Some("shell input \u{2026}")),
+            ("shell -n input text X", Some("shell input \u{2026}")),
+            ("shell -T input text X", Some("shell input \u{2026}")),
+            ("shell -x input text X", Some("shell input \u{2026}")),
+            ("shell -e ^ input text X", Some("shell input \u{2026}")),
+            ("shell su -c 'input text x'", Some("shell su \u{2026}")),
+            (
+                "shell /system/bin/input text x",
+                Some("shell /system/bin/input \u{2026}"),
+            ),
+            (
+                "shell am start-activity -n a/.B --es k v",
+                Some("shell am \u{2026}"),
+            ),
+            (
+                // "start-foreground-service" is itself 24 key-like characters.
+                "shell am start-foreground-service -n a/.S",
+                None,
+            ),
+            (
+                "shell am --user 0 start -n a/.B -d x",
+                Some("shell am \u{2026}"),
+            ),
+            (
+                "shell settings --user 0 put global a b",
+                Some("shell settings \u{2026}"),
+            ),
+            ("shell 'input' text x", Some("shell input \u{2026}")),
+            (
+                "shell content call --uri content://x --method m",
+                Some("shell content \u{2026}"),
+            ),
+            // An unbalanced quote can't be read, so it isn't written.
+            ("shell input text 'x", None),
+        ];
         let dir = tempfile::tempdir().unwrap();
-        let mut h = History::open(dir.path(), HistoryKind::Adb);
-        for line in [
-            "shell input text hunter22",
-            "shell settings put global a b",
-            "shell content update --uri content://x --bind a:i:1",
-            "shell content call --uri content://x --method m",
-            "shell cmd lock_settings foo",
-            "shell am start -n a/.B --es name value",
-            "shell am start -n a/.B -d http://x/y",
-            "shell am broadcast -a X --ei n 1",
-            "shell am start -n a/.B",
-            "shell pm list packages",
-        ] {
+        for (line, want) in cases {
+            let mut h = History::open(dir.path(), HistoryKind::Adb);
+            h.clear();
             h.add(line);
+            let got = written(dir.path());
+            let want = want.map(|w| format!("{w}\n")).unwrap_or_default();
+            assert_eq!(got, want, "{line}");
+            assert_eq!(h.lines().len(), 1, "memory keeps {line}");
         }
-        let text = written(dir.path());
-        assert_eq!(
-            text,
-            "shell input text\nshell settings put\nshell content call\nshell cmd lock_settings\nshell am start\nshell am start\nshell am broadcast\nshell am start -n a/.B\nshell pm list packages\n"
-        );
-        assert!(!text.contains("hunter22"));
-        // Memory keeps the full line for the arrow keys.
-        assert_eq!(h.lines()[0], "shell input text hunter22");
+    }
+
+    #[test]
+    fn key_like_runs_inside_words_and_quotes_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for line in [
+            "shell cat x=AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "shell cat 'AAAAAAAAAAAAAAAAAAAAAAAA'",
+            "shell cat \"a:AAAAAAAAAAAAAAAAAAAAAAAAB\"",
+            "shell cat 'AAAAAAAAAAAA'AAAAAAAAAAAAAAAA",
+        ] {
+            let mut h = History::open(dir.path(), HistoryKind::Adb);
+            h.clear();
+            h.add(line);
+            assert_eq!(written(dir.path()), "", "{line}");
+        }
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_history_folder_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(other.path(), dir.path().join("history")).unwrap();
+            let mut h = History::open(dir.path(), HistoryKind::Adb);
+            h.add("shell id");
+            assert_eq!(std::fs::read_dir(other.path()).unwrap().count(), 0);
+        }
     }
 
     #[test]
@@ -564,15 +686,15 @@ mod tests {
             "shell x http://h/p?a=1&session=abc",
             "shell x http://h/p?code=abc",
             "shell x Basic dXNlcjpwdw",
-            "shell echo AAAAAAAAAAAAAAAAAAAAAAAA",
-            "shell echo abcdEFGH0123+/=_-abcdEFGH0123",
+            "shell cat AAAAAAAAAAAAAAAAAAAAAAAA",
+            "shell cat abcdEFGH0123+/=_-abcdEFGH0123",
         ] {
             h.add(line);
         }
         assert_eq!(written(dir.path()), "", "nothing from the list is written");
         assert_eq!(h.lines().len(), 15, "all stay in memory");
-        h.add("shell echo AAAAAAAAAAAAAAAAAAAAAAA");
-        assert_eq!(written(dir.path()), "shell echo AAAAAAAAAAAAAAAAAAAAAAA\n");
+        h.add("shell cat AAAAAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(written(dir.path()), "shell cat AAAAAAAAAAAAAAAAAAAAAAA\n");
     }
 
     #[test]
@@ -594,7 +716,7 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert_eq!(
             text,
-            "ls -l /sdcard\ninput text\nsettings put\necho shell input text x\n"
+            "ls -l /sdcard\ninput \u{2026}\nsettings \u{2026}\necho \u{2026}\n"
         );
         assert!(!text.contains("hunter2"));
         assert_eq!(h.lines().len(), 7, "memory keeps every line");
@@ -611,7 +733,7 @@ mod tests {
         h.add("devices");
         let leftover = dir.path().join("history").join("adb.txt.123-4.tmp");
         std::fs::write(&leftover, "shell input text hunter22\n").unwrap();
-        History::forget(dir.path(), HistoryKind::Adb);
+        History::forget(dir.path(), HistoryKind::Adb).unwrap();
         assert!(!file_of(dir.path()).exists() && !leftover.exists());
         // Clear does the same, also for a history that never loaded it.
         std::fs::write(&leftover, "x").unwrap();
@@ -675,12 +797,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut h = History::open(dir.path(), HistoryKind::Adb);
         for i in 0..200 {
-            h.add(&format!("shell echo {i} {}", "x ".repeat(1500)));
+            h.add(&format!("shell cat {i} {}", "x.".repeat(1500)));
         }
         let len = std::fs::metadata(file_of(dir.path())).unwrap().len() as usize;
         assert!(len <= MAX_FILE_BYTES, "{len}");
         let back = History::open(dir.path(), HistoryKind::Adb);
-        assert!(back.lines().last().unwrap().starts_with("shell echo 199 "));
+        assert!(back.lines().last().unwrap().starts_with("shell cat 199 "));
         // A huge file from outside is not read whole.
         std::fs::write(file_of(dir.path()), vec![b'a'; MAX_FILE_BYTES * 3]).unwrap();
         assert!(
