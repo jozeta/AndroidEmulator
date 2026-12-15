@@ -265,6 +265,9 @@ impl ViewState {
             Event::StreamEnded(id) => {
                 self.window_events.push(WindowEvent::StreamEnded(id));
             }
+            // The device list carries the screen state; windows and the
+            // library read it from there.
+            Event::ScreenOn { .. } => {}
             Event::Saved { what, path } => {
                 self.push_message(Message::info(format!("{what} saved to {}", path.display())));
             }
@@ -590,6 +593,7 @@ mod tests {
             ram_mb: None,
             cores: None,
             storage_gb: None,
+            screen_on: None,
         }
     }
 

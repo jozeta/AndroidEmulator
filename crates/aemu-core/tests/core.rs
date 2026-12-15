@@ -144,6 +144,7 @@ mod unix {
                 check_accel: false,
                 sources: Some(vec![]),
                 pick_ports: None,
+                screen_poll_interval: Duration::from_millis(50),
             }
         }
 
@@ -1793,6 +1794,107 @@ mod unix {
             "{:?}",
             fake.calls()
         );
+    }
+
+    /// A fake adb that answers `dumpsys power` with `answers` in turn (the
+    /// last one repeats), or fails when `answers` is empty.
+    fn adb_with_screen(h: &Harness, answers: &[&str]) {
+        let counter = h.tmp.path().join("power-count");
+        let mut body = String::from("case \"$*\" in\n*\"'dumpsys' 'power'\"*)\n");
+        if answers.is_empty() {
+            body.push_str("echo 'boom' >&2; exit 1;;\n");
+        } else {
+            body.push_str(&format!(
+                "n=$(cat '{c}' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{c}'\ncase $n in\n",
+                c = counter.display()
+            ));
+            for (i, a) in answers.iter().enumerate() {
+                let pat = if i + 1 == answers.len() {
+                    "*".to_string()
+                } else {
+                    (i + 1).to_string()
+                };
+                body.push_str(&format!("{pat}) echo '  mWakefulness={a}';;\n"));
+            }
+            body.push_str("esac;;\n");
+        }
+        body.push_str("esac\nexit 0");
+        fake_adb(&h.bin(), &body);
+    }
+
+    /// Every `ScreenOn` seen so far, as `(id, on)`.
+    fn screen_events(h: &Harness) -> Vec<(String, bool)> {
+        h.seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::ScreenOn { id, on } => Some((id.clone(), *on)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Reads events for `span` (they all land in `seen`).
+    fn drain_for(h: &mut Harness, span: Duration) {
+        let end = Instant::now() + span;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            if let Ok(e) = h.handle().events.recv_timeout(left) {
+                h.seen.push(e);
+            }
+        }
+    }
+
+    #[test]
+    fn screen_state_changes_are_reported_once() {
+        let mut h = Harness::new();
+        adb_with_screen(&h, &["Awake", "Awake", "Asleep"]);
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_for("screen off", |e| {
+            matches!(e, Event::ScreenOn { on: false, .. })
+        });
+        // Many more polls answer Asleep; none of them is reported again.
+        drain_for(&mut h, Duration::from_millis(600));
+        assert_eq!(
+            screen_events(&h),
+            vec![(id.clone(), true), (id.clone(), false)]
+        );
+        // The device list carries the state too.
+        assert!(
+            h.seen.iter().any(|e| matches!(
+                e,
+                Event::Devices(l) if l.iter().any(|d| d.screen_on == Some(false))
+            )),
+            "{:#?}",
+            h.seen
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn screen_poll_failures_are_quiet() {
+        let mut h = Harness::new();
+        adb_with_screen(&h, &[]);
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        drain_for(&mut h, Duration::from_secs(2));
+        assert!(
+            !h.seen.iter().any(|e| matches!(e, Event::Error(_))),
+            "{:#?}",
+            h.seen
+        );
+        assert!(screen_events(&h).is_empty());
+        h.quit(true);
     }
 
     #[test]

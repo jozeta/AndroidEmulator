@@ -323,6 +323,7 @@ async fn run_spawned(
     // Running: watch for an unexpected exit.
     tracing::info!("{id} is running");
     core.set_state(&id, RunState::Running);
+    start_screen_poll(&core, &id, console_port, adb);
     loop {
         match or_ctl(&mut ctl, tokio::time::sleep(EXIT_POLL)).await {
             Step::Done(()) => {
@@ -332,6 +333,59 @@ async fn run_spawned(
             }
             Step::Ctl(cmd) => return on_ctl_spawned(&core, &id, proc, client, cmd).await,
         }
+    }
+}
+
+/// Starts the screen poll of a running device (see [`Live::screen_poll`]).
+/// `adb` is the private server if it is already known; otherwise each round
+/// uses the server once something has started it.
+fn start_screen_poll(core: &SharedCore, id: &str, console_port: u16, adb: Option<Adb>) {
+    let task = tokio::spawn(screen_poll_task(
+        core.clone(),
+        id.to_string(),
+        serial_for_console_port(console_port),
+        adb,
+    ));
+    let mut live = core.live();
+    match live.get_mut(id) {
+        Some(l) => {
+            if let Some(old) = l.screen_poll.replace(task.abort_handle()) {
+                old.abort();
+            }
+        }
+        None => task.abort(),
+    }
+}
+
+/// Asks the device every `screen_poll_interval` whether its screen is on and
+/// reports the first answer and every change. A failed round (adb missing,
+/// the device busy) is only logged and tried again; it is never shown.
+async fn screen_poll_task(core: SharedCore, id: String, serial: String, mut adb: Option<Adb>) {
+    let mut last: Option<bool> = None;
+    loop {
+        if adb.is_none() {
+            adb = core.adb.lock().await.as_ref().map(|(a, _)| a.clone());
+        }
+        if let Some(adb) = &adb {
+            match tokio::time::timeout(ADB_PROBE_TIMEOUT, adb.screen_on(&serial)).await {
+                Ok(Ok(on)) if last != Some(on) => {
+                    last = Some(on);
+                    let known = core.live().get_mut(&id).is_some_and(|l| {
+                        l.screen_on = Some(on);
+                        true
+                    });
+                    if !known {
+                        return;
+                    }
+                    core.emit(Event::ScreenOn { id: id.clone(), on });
+                    core.emit_devices();
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::debug!("screen state of {id} unavailable: {e}"),
+                Err(_) => tracing::debug!("screen state of {id} timed out"),
+            }
+        }
+        tokio::time::sleep(core.knobs.screen_poll_interval).await;
     }
 }
 
@@ -458,6 +512,9 @@ pub(crate) async fn rediscover(core: &SharedCore) {
         core.live().insert(avd.id.clone(), live);
         if let Some(c) = &client {
             attach_client(core, &avd.id, c.clone());
+        }
+        if let Some(port) = info.console_port {
+            start_screen_poll(core, &avd.id, port, None);
         }
         tokio::spawn(run_attached(
             core.clone(),

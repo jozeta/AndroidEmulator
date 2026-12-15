@@ -12,8 +12,15 @@ use aemu_sdk::UserError;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Run state and recording flag of each device with an emulator process.
-pub(crate) type LiveStates = HashMap<String, (RunState, bool)>;
+/// What the core knows about a device with an emulator process.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveState {
+    pub state: RunState,
+    pub recording: bool,
+    pub screen_on: Option<bool>,
+}
+
+pub(crate) type LiveStates = HashMap<String, LiveState>;
 
 const LOCKED_TITLE: &str = "This device's files are still in use";
 const LOCKED_NEXT: &str = "If no emulator is running, wait a moment and try again.";
@@ -22,7 +29,14 @@ const LOCKED_NEXT: &str = "If no emulator is running, wait a moment and try agai
 pub(crate) fn live_states(core: &Core) -> LiveStates {
     core.live()
         .iter()
-        .map(|(id, l)| (id.clone(), (l.state.clone(), l.recording.is_some())))
+        .map(|(id, l)| {
+            let live = LiveState {
+                state: l.state.clone(),
+                recording: l.recording.is_some(),
+                screen_on: l.screen_on,
+            };
+            (id.clone(), live)
+        })
         .collect()
 }
 
@@ -32,11 +46,18 @@ pub(crate) fn summaries(avd_home: &Path, states: &LiveStates) -> Vec<DeviceSumma
     list_avds(avd_home)
         .into_iter()
         .map(|a| {
-            let (state, recording) = states
-                .get(&a.id)
-                .cloned()
-                .unwrap_or((RunState::Stopped, false));
+            let LiveState {
+                state,
+                recording,
+                screen_on,
+            } = states.get(&a.id).cloned().unwrap_or(LiveState {
+                state: RunState::Stopped,
+                recording: false,
+                screen_on: None,
+            });
             let api_level = a.api_level();
+            // The screen only matters while the device runs.
+            let screen_on = screen_on.filter(|_| state == RunState::Running);
             DeviceSummary {
                 android_version: android_version_name(&api_level),
                 kind: a.meta.kind,
@@ -57,6 +78,7 @@ pub(crate) fn summaries(avd_home: &Path, states: &LiveStates) -> Vec<DeviceSumma
                 api_level,
                 state,
                 recording,
+                screen_on,
             }
         })
         .collect()

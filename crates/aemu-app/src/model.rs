@@ -1,7 +1,7 @@
 //! UI-free helpers: formatting and which actions a device state allows.
 //! Everything here is pure so it can be tested without a window.
 
-use aemu_core::RunState;
+use aemu_core::{DeviceSummary, RunState};
 
 /// Why an action isn't available, shown as the disabled button's tooltip.
 pub type Availability = Result<(), &'static str>;
@@ -182,6 +182,17 @@ pub fn state_label(state: &RunState) -> &'static str {
         RunState::Running => "Running",
         RunState::Stopping => "Stopping",
         RunState::Failed(_) => "Failed",
+    }
+}
+
+/// The state text of a device row: the run state, and "Screen off" while a
+/// running device's screen is off.
+pub fn state_text(d: &DeviceSummary) -> String {
+    let label = state_label(&d.state);
+    if d.state == RunState::Running && d.screen_on == Some(false) {
+        format!("{label} · Screen off")
+    } else {
+        label.to_string()
     }
 }
 
@@ -388,6 +399,37 @@ mod tests {
         assert_eq!(state_label(&RunState::Running), "Running");
         assert_eq!(state_label(&RunState::Stopped), "Stopped");
         assert_eq!(state_label(&RunState::Failed("x".into())), "Failed");
+    }
+
+    #[test]
+    fn library_shows_screen_off() {
+        let mut d = DeviceSummary {
+            id: "d".into(),
+            display_name: "d".into(),
+            kind: aemu_core::DeviceKind::Research,
+            form_factor: aemu_core::FormFactor::Phone,
+            android_version: "16".into(),
+            api_level: "36".into(),
+            abi: "arm64-v8a".into(),
+            resolution: (1080, 2400),
+            state: RunState::Running,
+            last_used: None,
+            disk_bytes: 0,
+            snapshots: vec![],
+            recording: false,
+            ram_mb: None,
+            cores: None,
+            storage_gb: None,
+            screen_on: None,
+        };
+        assert_eq!(state_text(&d), "Running");
+        d.screen_on = Some(true);
+        assert_eq!(state_text(&d), "Running");
+        d.screen_on = Some(false);
+        assert_eq!(state_text(&d), "Running · Screen off");
+        // A stopped device has no screen state to show.
+        d.state = RunState::Stopped;
+        assert_eq!(state_text(&d), "Stopped");
     }
 
     #[test]

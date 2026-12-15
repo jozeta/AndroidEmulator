@@ -859,20 +859,38 @@ fn screen_ui(
             .image(texture.id(), fit_rect(area, size), uv, Color32::WHITE);
     }
 
-    if pointer_blocked {
-        // A popup or the close dialog has the pointer: end any touch.
+    let screen_off = st.device.state == RunState::Running && st.device.screen_on == Some(false);
+    if pointer_blocked || screen_off {
+        // A popup or the close dialog has the pointer, or the screen is off
+        // and a click only wakes it: end any touch.
         if let Some(t) = st.touch.release() {
             out.push(t.command(id));
+        }
+        if screen_off && !pointer_blocked && response.clicked() {
+            out.push(Command::Key {
+                id: id.to_string(),
+                key: KeyPress::Power,
+            });
         }
     } else {
         pointer_input(&ctx, &response, area, display, id, st, out);
     }
-    scroll_input(&ctx, &response, pointer_blocked, now, id, st, out);
+    scroll_input(
+        &ctx,
+        &response,
+        pointer_blocked || screen_off,
+        now,
+        id,
+        st,
+        out,
+    );
     if keys_to_device {
         keyboard_input(&ctx, id, out);
     }
 
-    if st.wait.waiting() {
+    if screen_off {
+        screen_off_overlay(ui, area);
+    } else if st.wait.waiting() {
         waiting_overlay(ui, area);
     }
 }
@@ -981,6 +999,43 @@ fn keyboard_input(ctx: &Context, id: &str, out: &mut Vec<Command>) {
             _ => {}
         }
     }
+}
+
+/// The second line of the "Screen off" overlay.
+pub fn screen_off_hint() -> String {
+    let key = shortcuts::shortcut_for(Tool::Power)
+        .map(shortcuts::shortcut_text)
+        .unwrap_or_default();
+    format!("Click to wake it, or press {key}.")
+}
+
+/// Dims the screen and says it is off. The click that wakes it is handled
+/// with the screen's input.
+fn screen_off_overlay(ui: &mut Ui, area: Rect) {
+    // Light text on a dark veil, whatever the theme.
+    let (strong, soft) = (Color32::WHITE, Color32::from_gray(210));
+    let painter = ui.painter();
+    painter.rect_filled(area, 0.0, Color32::BLACK.gamma_multiply(0.6));
+    let title = painter.layout_no_wrap(
+        "Screen off".into(),
+        egui::FontId::proportional(20.0),
+        strong,
+    );
+    let hint = painter.layout(
+        screen_off_hint(),
+        egui::FontId::proportional(13.0),
+        soft,
+        (area.width() - 32.0).max(40.0),
+    );
+    let gap = 6.0;
+    let top = area.center().y - (title.size().y + gap + hint.size().y) / 2.0;
+    let title_pos = Pos2::new(area.center().x - title.size().x / 2.0, top);
+    let hint_pos = Pos2::new(
+        area.center().x - hint.size().x / 2.0,
+        top + title.size().y + gap,
+    );
+    painter.galley(title_pos, title, strong);
+    painter.galley(hint_pos, hint, soft);
 }
 
 fn waiting_overlay(ui: &mut Ui, area: Rect) {
@@ -1434,6 +1489,7 @@ mod tests {
             ram_mb: None,
             cores: None,
             storage_gb: None,
+            screen_on: None,
         }
     }
 
@@ -1813,6 +1869,37 @@ mod tests {
         w.push_frame(Arc::new(frame));
         pass(ctx, &w, vec![]);
         w
+    }
+
+    #[test]
+    fn screen_off_overlay_and_click_wakes() {
+        let hint = screen_off_hint();
+        assert!(hint.starts_with("Click to wake it, or press "), "{hint}");
+        assert!(hint.ends_with('P') || hint.ends_with("P."), "{hint}");
+
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        // Screen on: a click on the screen touches the device.
+        assert_eq!(press_centre(&ctx, &w).len(), 1);
+        pass(&ctx, &w, vec![click(Pos2::new(200.0, 400.0), false)]);
+
+        let mut off = device("d", RunState::Running);
+        off.screen_on = Some(false);
+        assert!(w.update_device(&off, None));
+        let centre = Pos2::new(200.0, 400.0);
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(centre)]);
+        let mut out = pass(&ctx, &w, vec![click(centre, true)]);
+        out.extend(pass(&ctx, &w, vec![click(centre, false)]));
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Key {
+                    key: KeyPress::Power,
+                    ..
+                }]
+            ),
+            "a click wakes the screen and touches nothing: {out:?}"
+        );
     }
 
     #[test]

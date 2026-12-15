@@ -291,10 +291,41 @@ pub fn install_failure_reason(text: &str) -> String {
     cap_to(last, 200)
 }
 
+/// Whether the screen is on, from `dumpsys power` output: the
+/// `mWakefulness=` line (`Awake` is on; `Asleep`, `Dozing` and `Dreaming`
+/// are off). `None` if the line or its value is missing or unknown.
+pub fn parse_wakefulness(out: &str) -> Option<bool> {
+    let value = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("mWakefulness="))?;
+    match value.trim() {
+        "Awake" => Some(true),
+        "Asleep" | "Dozing" | "Dreaming" => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use aemu_testkit::fixtures::*;
+
+    #[test]
+    fn screen_on_parses_wakefulness() {
+        let dump = |v: &str| {
+            format!(
+                "Power Manager State:\n  mWakefulnessChanging=false\n  mWakefulness={v}\n  mWakeLockSummary=0x0\n"
+            )
+        };
+        assert_eq!(parse_wakefulness(&dump("Awake")), Some(true));
+        assert_eq!(parse_wakefulness(&dump("Asleep")), Some(false));
+        assert_eq!(parse_wakefulness(&dump("Dozing")), Some(false));
+        assert_eq!(parse_wakefulness(&dump("Dreaming")), Some(false));
+        assert_eq!(parse_wakefulness("  mWakefulness=Awake"), Some(true));
+        assert_eq!(parse_wakefulness(&dump("Sideways")), None);
+        assert_eq!(parse_wakefulness("  mWakefulnessChanging=false\n"), None);
+        assert_eq!(parse_wakefulness(""), None);
+    }
 
     #[test]
     fn packages_split_at_the_last_equals() {

@@ -150,7 +150,9 @@ Enter, Tab, Escape and the arrow keys are passed on. The toolbar on the right ha
 top; at the bottom, from top to bottom: Rotate; Screenshot and Record; Snapshots; Android settings
 and Power (gaps separate the groups). The bar under the screen has Back, Home and Recents. Volume
 up and down have no buttons, only shortcuts. Rotating the device keeps the window's size: the
-turned screen is fitted into the same area with black bars. Closing the window asks whether to
+turned screen is fitted into the same area with black bars. Power turns the screen off as on a
+real phone; the device keeps running. The window then says "Screen off" (click it, or press the
+Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks whether to
 **Stop** the device or **Keep running in background**; open it again from the library.
 
 **Keyboard shortcuts.** Every button has a shortcut, shown in its tooltip. They use ⌘ on macOS and

@@ -81,6 +81,10 @@ pub(crate) struct Live {
     pub grpc_port: Option<u16>,
     pub stream: Option<AbortHandle>,
     pub recording: Option<Recording>,
+    /// Polls whether the screen is on while the device runs.
+    pub screen_poll: Option<AbortHandle>,
+    /// The last reading of that poll.
+    pub screen_on: Option<bool>,
 }
 
 impl Live {
@@ -95,6 +99,8 @@ impl Live {
             grpc_port: None,
             stream: None,
             recording: None,
+            screen_poll: None,
+            screen_on: None,
         }
     }
 
@@ -106,7 +112,11 @@ impl Live {
         self.console_port = None;
         self.grpc_port = None;
         self.recording = None;
+        self.screen_on = None;
         if let Some(s) = self.stream.take() {
+            s.abort();
+        }
+        if let Some(s) = self.screen_poll.take() {
             s.abort();
         }
     }
@@ -124,6 +134,7 @@ pub(crate) struct Knobs {
     pub console_token_home: Option<PathBuf>,
     pub check_accel: bool,
     pub pick_ports: Option<crate::PortPicker>,
+    pub screen_poll_interval: Duration,
 }
 
 impl Knobs {
@@ -140,6 +151,7 @@ impl Knobs {
             console_token_home: o.console_token_home.clone(),
             check_accel: o.check_accel,
             pick_ports: o.pick_ports.take(),
+            screen_poll_interval: o.screen_poll_interval,
         }
     }
 }

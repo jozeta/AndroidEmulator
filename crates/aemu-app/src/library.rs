@@ -3,7 +3,7 @@
 use crate::app::{Action, Dialog};
 use crate::first_run;
 use crate::model::{
-    Actions, action_availability, android_label, format_bytes, format_last_used, state_label,
+    Actions, action_availability, android_label, format_bytes, format_last_used, state_text,
     valid_snapshot_name,
 };
 use crate::theme;
@@ -124,7 +124,7 @@ fn row(
             );
             muted(ui, format!("· {}", kind_label(d.kind)));
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(state_label(&d.state)).color(state_color(&p, &d.state)));
+                ui.label(RichText::new(state_text(d)).color(state_color(&p, &d.state)));
                 status_dot(ui, state_color(&p, &d.state));
             });
         });

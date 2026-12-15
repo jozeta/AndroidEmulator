@@ -57,6 +57,9 @@ pub struct DeviceSummary {
     pub ram_mb: Option<u32>,
     pub cores: Option<u32>,
     pub storage_gb: Option<u32>,
+    /// Whether the screen is on (`None` until known, and while the device
+    /// isn't running). Power turns the screen off; the device keeps running.
+    pub screen_on: Option<bool>,
 }
 
 /// What the components screen and the new-device wizard show.
@@ -120,6 +123,12 @@ pub enum Event {
     /// core opens it again on its own while the device runs; until the next
     /// `FrameReady` the screen shown is stale.
     StreamEnded(String),
+    /// The screen of a running device went on or off (also sent for the
+    /// first reading after the device starts).
+    ScreenOn {
+        id: String,
+        on: bool,
+    },
     /// A screenshot or recording was saved.
     Saved {
         what: String,
@@ -162,6 +171,9 @@ pub struct CoreOptions {
     /// use (default: the first free pair from 5554/8554). Tests use it to
     /// start a fake emulator on the ports of their in-process fakes.
     pub pick_ports: Option<PortPicker>,
+    /// How often a running device is asked whether its screen is on
+    /// (default 2 s; tests make it shorter).
+    pub screen_poll_interval: Duration,
 }
 
 /// See [`CoreOptions::pick_ports`]: `in_use` -> `(console, grpc)`.
@@ -181,6 +193,7 @@ impl Default for CoreOptions {
             check_accel: true,
             sources: None,
             pick_ports: None,
+            screen_poll_interval: Duration::from_secs(2),
         }
     }
 }

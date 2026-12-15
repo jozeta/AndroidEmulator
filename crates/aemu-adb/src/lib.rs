@@ -342,6 +342,15 @@ impl Adb {
             .map_err(|_| AdbError::Timeout)?
     }
 
+    /// Whether the device's screen is on (`dumpsys power`, `mWakefulness=`).
+    pub async fn screen_on(&self, serial: &str) -> Result<bool, AdbError> {
+        let out = self.shell(serial, &["dumpsys", "power"]).await?;
+        parse_wakefulness(&out).ok_or_else(|| AdbError::Failed {
+            code: None,
+            stderr: "no known mWakefulness value in the dumpsys power output".into(),
+        })
+    }
+
     /// Open the Android settings screen.
     pub async fn open_android_settings(&self, serial: &str) -> Result<(), AdbError> {
         self.shell(serial, &["am", "start", "-a", "android.settings.SETTINGS"])
@@ -394,6 +403,30 @@ mod tests {
             let (bin, log) = aemu_testkit::scripts::fake_adb(dir, body);
             (Adb::new(bin, port, vec![]), log)
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn screen_on_asks_dumpsys_power() {
+        use aemu_testkit::scripts::{AdbRule, scripted_adb};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (bin, log) = scripted_adb(
+            tmp.path(),
+            &[AdbRule::ok(
+                "*\"'dumpsys' 'power'\"*",
+                "  mWakefulness=Asleep\n",
+            )],
+        );
+        let adb = Adb::new(bin, 5137, vec![]);
+        assert!(!adb.screen_on("emulator-5554").await.expect("answer"));
+        let lines = fake::argv(&log);
+        assert!(
+            lines.ends_with(&["'dumpsys'".to_owned(), "'power'".to_owned()]),
+            "{lines:?}"
+        );
+        let (bin, _) = scripted_adb(tmp.path(), &[]);
+        let adb = Adb::new(bin, 5137, vec![]);
+        assert!(adb.screen_on("emulator-5554").await.is_err());
     }
 
     #[test]
