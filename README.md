@@ -9,8 +9,8 @@ capture, root shell, Frida and API call recording.
 **Version:** 0.1.0 · **Status:** milestone M1 (emulator manager) is implemented; the security
 toolbox below ("Planned features") comes in later milestones. Started 2026-12-14.
 
-> M1 is code-complete but has not had its first live run with a real device yet, and there are no
-> installers. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
+> M1 is code-complete and has passed a live end-to-end run on macOS (Apple Silicon, Android 16
+> Research device). Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
 
@@ -163,7 +163,7 @@ saves it first; if that isn't possible, the app says so.
   spaces (macOS: `TMPDIR`). Screenshots are not affected.
 - **File names use UTC.** Screenshot and recording names carry the time in UTC, not local time.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
-- **No live run yet.** M1 has not been run against a real emulator and device end to end.
+- **"Last used" shows UTC.** The library's "today HH:MM" uses UTC, not local time.
 
 ## Development
 
@@ -183,11 +183,11 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
 <table>
   <tr>
     <td align="center"><img src="docs/screenshots/first-run.png" alt="First run" width="360"><br>First run: license, acceleration check and downloads</td>
-    <td align="center"><!-- TODO: library screenshot --><em>Device library<br>(to be added after the first live run)</em></td>
+    <td align="center"><img src="docs/screenshots/library.png" alt="Device library" width="360"><br>Device library: start, stop, snapshots and more per device</td>
   </tr>
   <tr>
-    <td align="center"><!-- TODO: wizard screenshot --><em>New-device wizard<br>(to be added after the first live run)</em></td>
-    <td align="center"><!-- TODO: device window screenshot --><em>Device window with toolbar<br>(to be added after the first live run)</em></td>
+    <td align="center"><img src="docs/screenshots/wizard.png" alt="New-device wizard" width="360"><br>New-device wizard: Play Store or Research</td>
+    <td align="center"><img src="docs/screenshots/device-window.png" alt="Device window" width="240"><br>Device window with the right-hand toolbar</td>
   </tr>
 </table>
 

@@ -10,10 +10,11 @@ toolbox for developers and security researchers. The approved design is
 `docs/superpowers/specs/2026-12-14-androidemulator-design.md`; read it before planning any work.
 The research behind it is in `reports/Android emulator wrapper research.md` (local, gitignored).
 
-Status: milestone M1 (emulator manager) is implemented on branch `m1-emulator-manager`; the live
-end-to-end check with a real device is still pending (the owner runs it), and the README's
-screenshots other than first run are to be added after it. Only macOS has been exercised so far;
-Windows is untested.
+Status: milestone M1 (emulator manager) is implemented on branch `m1-emulator-manager` and passed
+a live end-to-end run on macOS 2026-12-15 (emulator 37.3.10, Android 16 Research image: boot ~40 s,
+stream, touch, rotate, keys, snapshots, screenshot, recording, stop, quit; gRPC/console/adb on
+loopback only; `~/.android` untouched). Windows is untested. Automating the egui UI with macOS
+accessibility needs the app frontmost and CGEvent mouse-move + click.
 
 **Open release blocker:** third-party license notices (egui fonts OFL-1.1/Ubuntu-font-1.0 and all
 crate licenses) must ship with any distributed binary. Generate a notices file and link it from
