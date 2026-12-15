@@ -1614,7 +1614,7 @@ fn snap_to_edge(at: (i32, i32), pos: Pos2, picture: Rect, display: (u32, u32)) -
 
 /// A press that began on the blank part of the nav bar becomes a touch at the
 /// bottom edge of the screen (below the pointer's column) once the pointer
-/// moves or enters the screen; the drag then continues as any other. Released
+/// moves up into the screen (sideways movement on the bar sends nothing); the drag then continues as any other. Released
 /// without movement it is just a click: nothing is sent.
 fn nav_gesture_input(
     ctx: &Context,
@@ -1633,7 +1633,7 @@ fn nav_gesture_input(
         return;
     }
     let picture = fit_rect(area, display);
-    let moved = pos.is_some_and(|p| p.y < area.bottom() || p.distance(start) >= NAV_DRAG_START);
+    let moved = pos.is_some_and(|p| p.y < area.bottom());
     if st.touch.is_down() || !moved {
         return;
     }
@@ -1649,10 +1649,6 @@ fn nav_gesture_input(
         out.push(st.touch.press(at).command(id));
     }
 }
-
-/// How far (in points) the pointer must move from a press on the blank nav
-/// bar before it counts as a swipe rather than a click.
-const NAV_DRAG_START: f32 = 4.0;
 
 /// Two-finger scrolling and the mouse wheel over the screen scroll the device.
 fn scroll_input(
@@ -3136,6 +3132,26 @@ mod tests {
             matches!(touches(&out).as_slice(), [(_, _, false)]),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn sideways_jitter_on_the_blank_nav_bar_sends_nothing_until_the_pointer_rises() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let (pic, _) = picture(&w);
+        let gap = nav_gap(&w);
+        pass(&ctx, &w, vec![egui::Event::PointerMoved(gap)]);
+        let mut all = pass(&ctx, &w, vec![click(gap, true)]);
+        for dx in [12.0, -12.0, 25.0] {
+            let to = Pos2::new(gap.x + dx, gap.y);
+            all.extend(pass(&ctx, &w, vec![egui::Event::PointerMoved(to)]));
+        }
+        assert!(touches(&all).is_empty(), "{all:?}");
+        // Rising into the screen then starts the gesture.
+        let up = Pos2::new(gap.x, pic.bottom() - 40.0);
+        let out = pass(&ctx, &w, vec![egui::Event::PointerMoved(up)]);
+        assert!(!touches(&out).is_empty(), "{out:?}");
+        pass(&ctx, &w, vec![click(up, false)]);
     }
 
     #[test]
