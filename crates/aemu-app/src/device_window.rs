@@ -1118,10 +1118,14 @@ fn sync_panel(ctx: &Context, st: &mut WindowState, running: bool, now: f64) {
         _ => {
             let size = window_size_with_panel(natural_screen(ctx, st), want, st.monitor);
             if want {
-                st.widened = Some(Turn {
-                    from: window,
-                    to: size,
-                });
+                // While a slide runs the window is somewhere in between: the
+                // way back is the true closed layout, not that width.
+                let from = if st.panel_slide.is_some() {
+                    window_size_with_panel(natural_screen(ctx, st), false, st.monitor)
+                } else {
+                    window
+                };
+                st.widened = Some(Turn { from, to: size });
             }
             size
         }
@@ -3981,6 +3985,43 @@ mod tests {
         let st = lock(&w.state);
         assert!(!st.panel_visible && !st.panel_shown && st.panel_slide.is_none());
         assert_eq!(st.panel_left, None, "closed width reached: nothing is kept");
+    }
+
+    #[test]
+    fn reopening_the_panel_during_the_close_slide_still_closes_to_the_true_closed_width() {
+        let ctx = Context::default();
+        let (w, monitor, portrait, wide, before) = panel_window(&ctx);
+        w.slide_panel();
+        let win = std::cell::Cell::new(portrait);
+        let t = std::cell::Cell::new(1.1);
+        let screens = std::cell::RefCell::new(vec![]);
+        let go = |events: Vec<egui::Event>, passes: u32| {
+            for i in 0..passes {
+                let events = if i == 0 { events.clone() } else { vec![] };
+                let (_, output) = run_pass(&ctx, &w, events, t.get(), win.get(), monitor);
+                screens
+                    .borrow_mut()
+                    .push(lock(&w.state).screen_area.expect("screen drawn"));
+                if let Some(size) = inner_sizes(&viewport_of(&output)).last() {
+                    win.set(*size);
+                }
+                t.set(t.get() + 0.016);
+            }
+        };
+        let toggle = command_key(egui::Key::D, false);
+        // Open, close half way up, open again (all within 0.18 s), let it finish.
+        go(toggle.clone(), 4);
+        go(toggle.clone(), 3);
+        go(toggle.clone(), 20);
+        assert_eq!(win.get().x, wide.x, "the panel is open");
+        // Close: back to the true closed width.
+        go(toggle, 40);
+        assert_eq!(win.get().x, portrait.x, "closed width, not a mid-slide one");
+        assert!(
+            screens.borrow().iter().all(|s| *s == before),
+            "the screen never moves: {:?}",
+            screens.borrow()
+        );
     }
 
     #[test]
