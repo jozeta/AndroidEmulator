@@ -119,6 +119,8 @@ pub enum Event {
         settings: Settings,
         restart_required: bool,
     },
+    /// The saved log filters after a `SaveFilter` or `DeleteFilter`.
+    SavedFilters(Vec<SavedFilter>),
     ComponentProgress(ComponentEvent),
     /// `InstallComponent` was refused before it started (for example the
     /// package is already being installed). Nothing else follows for it.

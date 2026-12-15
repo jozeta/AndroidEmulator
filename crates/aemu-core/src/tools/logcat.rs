@@ -42,6 +42,9 @@ pub(crate) async fn start(
     since: Option<&str>,
 ) -> Result<(), UserError> {
     let t = target(core, id).await?;
+    // Asked of the device, never read from the log (an app can write any
+    // line): the pid that makes process and ANR lines trustworthy.
+    let system_pid = system_server_pid(&t.adb, &t.serial).await;
     let stream = t.adb.logcat_since(&t.serial, since).await.map_err(|e| {
         uerr(
             "Couldn't start logcat",
@@ -78,6 +81,8 @@ pub(crate) async fn start(
             if let Some(old) = l.logcat.replace(task.abort_handle()) {
                 old.abort();
             }
+            // Before the first line, so the UI knows whose lines to trust.
+            emit(core, id, ToolUpdate::SystemPid(system_pid));
             let _ = go_tx.send(());
             Ok(())
         }
@@ -86,6 +91,26 @@ pub(crate) async fn start(
             Err(not_running(id))
         }
     }
+}
+
+/// The pid of `system_server` on the device, if exactly one process has
+/// that name.
+async fn system_server_pid(adb: &Adb, serial: &str) -> Option<u32> {
+    match adb.shell(serial, &["pidof", "system_server"]).await {
+        Ok(out) => parse_system_pid(&out),
+        Err(e) => {
+            tracing::debug!("could not read the system_server pid: {e}");
+            None
+        }
+    }
+}
+
+/// The pid in the output of `pidof system_server`. More than one answer
+/// means an app took the name: then none is trusted.
+fn parse_system_pid(out: &str) -> Option<u32> {
+    let mut words = out.split_whitespace();
+    let pid: u32 = words.next()?.parse().ok()?;
+    (words.next().is_none() && pid > 0).then_some(pid)
 }
 
 type Names = HashMap<u32, String>;
@@ -500,5 +525,17 @@ mod tests {
         let out = r.release(t0 + NAME_WAIT);
         assert_eq!(pids(&out), [7]);
         assert_eq!(out[0].process, None);
+    }
+
+    #[test]
+    fn the_system_server_pid_is_taken_only_when_unambiguous() {
+        assert_eq!(parse_system_pid("1830\n"), Some(1830));
+        assert_eq!(parse_system_pid("  1830  "), Some(1830));
+        // An app can rename itself: two answers mean none can be trusted.
+        assert_eq!(parse_system_pid("1830 4021\n"), None);
+        assert_eq!(parse_system_pid(""), None);
+        assert_eq!(parse_system_pid("0"), None);
+        assert_eq!(parse_system_pid("system_server: not found"), None);
+        assert_eq!(parse_system_pid("-5"), None);
     }
 }

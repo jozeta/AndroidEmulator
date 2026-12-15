@@ -1189,6 +1189,27 @@ fn logcat_lines_arrive_parsed_and_tagged_with_process() {
 }
 
 #[test]
+fn the_system_server_pid_is_asked_of_the_device_before_the_first_log_line() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok(PS_RULE, PS_A),
+        AdbRule::ok("*pidof*", "1830\n"),
+        AdbRule::ok("*logcat*", LOGCAT_THREADTIME).then("exec sleep 600"),
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::StartLogcat);
+    let first = h.wait_tool(&id, |u| {
+        matches!(u, ToolUpdate::SystemPid(_) | ToolUpdate::Logcat(_))
+    });
+    assert!(
+        matches!(first, ToolUpdate::SystemPid(Some(1830))),
+        "{first:?}"
+    );
+    tool(&h, &id, ToolCommand::StopLogcat);
+    h.quit(true);
+}
+
+#[test]
 fn logcat_batches_are_bounded() {
     let mut h = Harness::new();
     h.with_adb(&[

@@ -319,6 +319,7 @@ impl Tools {
             ToolUpdate::Done(text) => self.set_notice(Message::info(text)),
             ToolUpdate::Apps(apps) => self.apps.set_apps(apps),
             ToolUpdate::Logcat(lines) => self.logcat.buffer.push(lines),
+            ToolUpdate::SystemPid(_) => {}
             ToolUpdate::LogcatEnded => self.logcat.stream_ended(),
             ToolUpdate::LogcatFailed(e) => self.logcat.failed(&e),
             ToolUpdate::Processes(list) => self.processes.set_list(list),

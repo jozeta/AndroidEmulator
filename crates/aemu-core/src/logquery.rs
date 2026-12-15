@@ -40,6 +40,15 @@ pub trait LineFacts {
     fn has_secret(&self) -> bool;
     /// Whether the line's process belongs to the package `pkg`.
     fn pid_in_package(&self, pkg: &str) -> bool;
+    /// The line's tag in lower case, when the caller keeps it (saves a copy
+    /// per test). `None`: the query lower-cases the tag itself.
+    fn lower_tag(&self) -> Option<&str> {
+        None
+    }
+    /// Like [`lower_tag`](Self::lower_tag), for the message.
+    fn lower_message(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A token that could not be used, and why.
@@ -57,10 +66,12 @@ enum Matcher {
 }
 
 impl Matcher {
-    fn is_match(&self, field: &str) -> bool {
-        match self {
-            Matcher::Sub(s) => field.to_lowercase().contains(s.as_str()),
-            Matcher::Re(r) => r.is_match(field),
+    /// `lower` is `field` in lower case, when already known.
+    fn is_match(&self, field: &str, lower: Option<&str>) -> bool {
+        match (self, lower) {
+            (Matcher::Sub(s), Some(l)) => l.contains(s.as_str()),
+            (Matcher::Sub(s), None) => field.to_lowercase().contains(s.as_str()),
+            (Matcher::Re(r), _) => r.is_match(field),
         }
     }
 }
@@ -124,6 +135,22 @@ impl LogQuery {
         (LogQuery { conditions }, errors)
     }
 
+    /// Whether a condition measures the age of lines against the newest line:
+    /// the result of a line then changes as new lines arrive.
+    pub fn has_age(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|c| matches!(c.test, Test::AgeMs(_)))
+    }
+
+    /// Whether the query asks for crashes or ANRs (`is:crash`, `is:anr`, not
+    /// negated): the view then shows the whole group of such a line.
+    pub fn selects_groups(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|c| !c.negated && matches!(c.test, Test::Is(IsKey::Crash | IsKey::Anr)))
+    }
+
     /// Whether the query has no usable condition (everything matches).
     pub fn is_empty(&self) -> bool {
         self.conditions.is_empty()
@@ -141,9 +168,12 @@ impl LogQuery {
 impl Test {
     fn holds(&self, line: &LogLine, facts: &dyn LineFacts, newest_ms: u64) -> bool {
         match self {
-            Test::Tag(m) => m.is_match(&line.tag),
-            Test::Message(m) => m.is_match(&line.message),
-            Test::Any(m) => m.is_match(&line.tag) || m.is_match(&line.message),
+            Test::Tag(m) => m.is_match(&line.tag, facts.lower_tag()),
+            Test::Message(m) => m.is_match(&line.message, facts.lower_message()),
+            Test::Any(m) => {
+                m.is_match(&line.tag, facts.lower_tag())
+                    || m.is_match(&line.message, facts.lower_message())
+            }
             Test::Level(min) => line.level >= *min,
             Test::AgeMs(max) => match parse_log_time_ms(&line.time) {
                 Some(t) if t <= newest_ms => newest_ms - t <= *max,
@@ -650,5 +680,51 @@ mod tests {
         assert_eq!(parse_log_time_ms("01-01 24:00:00.000"), None);
         assert_eq!(parse_log_time_ms("nope"), None);
         assert_eq!(parse_log_time_ms("01-01 00:00:00.00é"), None);
+    }
+
+    #[test]
+    fn the_query_says_whether_it_needs_the_newest_time_or_whole_groups() {
+        let q = |t: &str| LogQuery::parse(t, None).0;
+        assert!(q("age:5m tag:x").has_age());
+        assert!(!q("tag:x").has_age());
+        assert!(q("is:crash").selects_groups());
+        assert!(q("tag:x is:anr").selects_groups());
+        assert!(!q("-is:crash").selects_groups());
+        assert!(!q("is:stacktrace").selects_groups());
+        assert!(!q("tag:x").selects_groups());
+    }
+
+    #[test]
+    fn precomputed_lower_case_text_gives_the_same_answer() {
+        struct Lowered(String, String);
+        impl LineFacts for Lowered {
+            fn kind_is(&self, _: IsKey) -> bool {
+                false
+            }
+            fn has_secret(&self) -> bool {
+                false
+            }
+            fn pid_in_package(&self, _: &str) -> bool {
+                false
+            }
+            fn lower_tag(&self) -> Option<&str> {
+                Some(&self.0)
+            }
+            fn lower_message(&self) -> Option<&str> {
+                Some(&self.1)
+            }
+        }
+        let ln = l("NotesApp", "A SLOW Query");
+        let facts = Lowered("notesapp".into(), "a slow query".into());
+        for (q, want) in [
+            ("notesapp", true),
+            ("tag:NOTES", true),
+            ("message:slow", true),
+            ("-slow", false),
+            ("zzz", false),
+        ] {
+            let (query, _) = LogQuery::parse(q, None);
+            assert_eq!(query.matches(&ln, &facts, 0), want, "{q}");
+        }
     }
 }

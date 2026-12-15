@@ -95,6 +95,12 @@ pub enum Command {
     /// Remember the developer panel's width (points; kept within its limits)
     /// for every device. Saved quietly: no answer, a failure is only logged.
     SetPanelWidth(u16),
+    /// Save a named log query (see `Settings::add_saved_filter` for what is
+    /// refused). Answered with `Event::SavedFilters`, or an `Event::Error`.
+    SaveFilter(crate::SavedFilter),
+    /// Delete the saved log query with this name (ignoring case); answered
+    /// with `Event::SavedFilters` when there was one.
+    DeleteFilter(String),
     /// A developer tool command for a running device; answered with
     /// `Event::Tool` (see [`crate::ToolCommand`]).
     Tool {
@@ -241,6 +247,12 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::CloseStream(id) => supervisor::close_stream(core, &id),
         Command::UpdateSettings(settings) => {
             background(core, components::update_settings(core.clone(), settings));
+        }
+        Command::SaveFilter(filter) => {
+            background(core, components::save_filter(core.clone(), filter));
+        }
+        Command::DeleteFilter(name) => {
+            background(core, components::delete_filter(core.clone(), name));
         }
         Command::SetPanelWidth(width) => {
             tokio::spawn(components::set_panel_width(core.clone(), width));

@@ -165,6 +165,15 @@ impl Settings {
         Ok(())
     }
 
+    /// Removes the saved filter called `name` (ignoring case); whether there
+    /// was one.
+    pub fn remove_saved_filter(&mut self, name: &str) -> bool {
+        let before = self.saved_filters.len();
+        self.saved_filters
+            .retain(|f| f.name.to_lowercase() != name.trim().to_lowercase());
+        self.saved_filters.len() != before
+    }
+
     /// Reads the settings. A missing file gives the defaults; an unreadable or
     /// invalid file gives the defaults plus a warning for the user.
     pub fn load(path: &Path) -> (Settings, Option<String>) {
@@ -246,10 +255,14 @@ impl Settings {
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
         let tmp = std::path::PathBuf::from(tmp);
+        // Saved queries can hold what the user is hunting for: only the user
+        // reads the file (owner-only before it gets its final name).
         std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        crate::tools::make_private(&tmp)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
     }
 }
 
@@ -346,5 +359,33 @@ mod tests {
         let (back, warning) = Settings::load(&path);
         assert_eq!(back.saved_filters.len(), 1);
         assert!(warning.is_some());
+    }
+
+    #[test]
+    fn a_saved_filter_is_removed_by_name_ignoring_case() {
+        let mut s = Settings::default();
+        s.add_saved_filter("Errors", "level:error").unwrap();
+        s.add_saved_filter("Crashes", "is:crash").unwrap();
+        assert!(!s.remove_saved_filter("nothing"));
+        assert!(s.remove_saved_filter("errors"));
+        assert_eq!(s.saved_filters.len(), 1);
+        assert_eq!(s.saved_filters[0].name, "Crashes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_settings_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut s = Settings::default();
+        s.add_saved_filter("Tokens", "message:secret").unwrap();
+        s.save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Saved again over the old file: still private.
+        s.save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

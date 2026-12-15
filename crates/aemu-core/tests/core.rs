@@ -859,6 +859,47 @@ mod unix {
     }
 
     #[test]
+    fn saved_filters_are_saved_deleted_and_kept_by_a_settings_save() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let file = h.paths.settings_file.clone();
+        h.send(Command::SaveFilter(SavedFilter {
+            name: "Errors".into(),
+            query: "level:error".into(),
+        }));
+        let e = h.wait_for("filters", |e| matches!(e, Event::SavedFilters(_)));
+        let Event::SavedFilters(list) = e else {
+            unreachable!()
+        };
+        assert_eq!(list.len(), 1);
+        assert_eq!(Settings::load(&file).0.saved_filters, list);
+        // A duplicate name is refused with an error and changes nothing.
+        h.send(Command::SaveFilter(SavedFilter {
+            name: "ERRORS".into(),
+            query: "x".into(),
+        }));
+        h.wait_for("refusal", |e| matches!(e, Event::Error(_)));
+        // A save from the settings dialog (built from defaults) keeps them.
+        h.send(Command::UpdateSettings(Settings {
+            channel: Channel::Beta,
+            ..base_settings(&h)
+        }));
+        h.wait_for(
+            "settings",
+            |e| matches!(e, Event::Settings { settings, .. } if settings.channel == Channel::Beta && settings.saved_filters.len() == 1),
+        );
+        assert_eq!(Settings::load(&file).0.saved_filters.len(), 1);
+        h.send(Command::DeleteFilter("errors".into()));
+        let e = h.wait_for("filters", |e| matches!(e, Event::SavedFilters(_)));
+        let Event::SavedFilters(list) = e else {
+            unreachable!()
+        };
+        assert!(list.is_empty());
+        assert!(Settings::load(&file).0.saved_filters.is_empty());
+        h.quit(true);
+    }
+
+    #[test]
     fn settings_event_at_startup() {
         let mut h = Harness::new();
         h.start(h.options(RUN_FOREVER));

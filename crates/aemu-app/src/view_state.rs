@@ -254,6 +254,11 @@ impl ViewState {
                 self.settings = Some(settings);
                 self.restart_required = restart_required;
             }
+            Event::SavedFilters(filters) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.saved_filters = filters;
+                }
+            }
             Event::ComponentProgress(ev) => self.on_component_event(ev),
             Event::InstallRejected { path, error } => {
                 self.finished_installs.push((path, false));
@@ -711,5 +716,20 @@ mod tests {
         // Started again: forgotten.
         s.apply(Event::Devices(vec![with_state(RunState::Starting)]));
         assert!(s.failure_details.is_empty());
+    }
+
+    #[test]
+    fn saved_filters_update_the_settings_quietly() {
+        let mut s = ViewState::new();
+        s.apply(Event::Settings {
+            settings: Settings::default(),
+            restart_required: false,
+        });
+        s.apply(Event::SavedFilters(vec![aemu_core::SavedFilter {
+            name: "Errors".into(),
+            query: "level:error".into(),
+        }]));
+        assert_eq!(s.settings.as_ref().map(|x| x.saved_filters.len()), Some(1));
+        assert!(s.messages.is_empty(), "no 'Settings saved.' for a filter");
     }
 }

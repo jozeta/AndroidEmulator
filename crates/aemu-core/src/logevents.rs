@@ -58,7 +58,7 @@ impl Annotation {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GroupType {
     Java,
     Anr,
@@ -72,6 +72,7 @@ enum Fit {
     Stop,
 }
 
+#[derive(Debug)]
 struct OpenGroup {
     pid: u32,
     tag: String,
@@ -83,7 +84,7 @@ struct OpenGroup {
     id: u32,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Annotator {
     /// Open groups, oldest first; at most `OPEN_MAX`, one per pid.
     open: Vec<OpenGroup>,
@@ -335,7 +336,7 @@ fn valid_name(s: &str) -> Option<String> {
 }
 
 /// Which package each live pid belongs to, from the verified start and death lines.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct PidTracker {
     by_pid: HashMap<u32, (String, u64)>,
     /// Insertion order (sequence number -> pid) for dropping the oldest.

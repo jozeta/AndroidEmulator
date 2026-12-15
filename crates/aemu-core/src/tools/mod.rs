@@ -14,7 +14,7 @@ mod adbline;
 mod apps;
 mod files;
 mod flow;
-pub(crate) use files::{STALE_PULL_AGE, sweep_stale_pulls};
+pub(crate) use files::{STALE_PULL_AGE, make_private, sweep_stale_pulls};
 pub use flow::Credit;
 mod logcat;
 mod processes;
@@ -212,6 +212,10 @@ pub enum ToolUpdate {
     },
     Processes(Vec<ProcessInfo>),
     Logcat(Vec<LogLine>),
+    /// The pid of `system_server`, read from the device when a log stream
+    /// starts (before its first line); `None` when it could not be told
+    /// apart. It is what makes process and ANR lines of the log trustworthy.
+    SystemPid(Option<u32>),
     LogcatEnded,
     /// Terminal output bytes (raw: the UI's terminal parses them) of the
     /// session `epoch` (the one `ShellOpened` named: output of an older

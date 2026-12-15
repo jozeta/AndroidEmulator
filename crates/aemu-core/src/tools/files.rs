@@ -107,7 +107,7 @@ pub(super) fn new_private_dir(dir: &Path, stem: &str) -> std::io::Result<PathBuf
 /// Files 0600 and folders 0700, links left alone. Every entry is tried even
 /// when one fails; the first failure is returned at the end: the export must
 /// not be left readable by others. No-op off unix.
-pub(super) fn make_private(path: &Path) -> std::io::Result<()> {
+pub(crate) fn make_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -378,6 +378,21 @@ pub(crate) async fn list(
     Ok(vec![list_files(&t, path).await?])
 }
 
+/// What to do after a folder could not be opened.
+fn list_failure_next(kind: DeviceKind, path: &str) -> &'static str {
+    match kind {
+        DeviceKind::PlayStore
+            if path.starts_with("/data/data/") || path.starts_with("/data/user/0/") =>
+        {
+            "Play Store devices can read an app's data folder only if the app is debuggable. Use a Research device for other apps."
+        }
+        DeviceKind::PlayStore => {
+            "Play Store devices can't read system folders. Use a Research device."
+        }
+        DeviceKind::Research => "See Details.",
+    }
+}
+
 async fn list_files(t: &Target, path: &str) -> Result<ToolUpdate, UserError> {
     match t.adb.list_dir(&t.serial, path).await {
         Ok(listing) => Ok(ToolUpdate::Files {
@@ -385,12 +400,7 @@ async fn list_files(t: &Target, path: &str) -> Result<ToolUpdate, UserError> {
             listing,
         }),
         Err(AdbError::DeviceRefused { reason }) => {
-            let next = match t.kind {
-                DeviceKind::PlayStore => {
-                    "Play Store devices can't read system folders. Use a Research device."
-                }
-                DeviceKind::Research => "See Details.",
-            };
+            let next = list_failure_next(t.kind, path);
             Err(uerr(format!("Couldn't open {path}"), next, reason))
         }
         Err(e) => Err(uerr(
@@ -733,5 +743,17 @@ mod tests {
         assert_eq!(names(), [".pull-2", ".pull-x", ".pullish", "kept", "pull"]);
         // A missing folder is fine.
         sweep_stale_pulls(&d.join("missing"), later, Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn a_failed_app_data_folder_on_play_store_says_the_app_must_be_debuggable() {
+        let play = list_failure_next(DeviceKind::PlayStore, "/data/data/com.example.app/files");
+        assert!(play.contains("debuggable"), "{play}");
+        let other = list_failure_next(DeviceKind::PlayStore, "/data/data");
+        assert!(!other.contains("debuggable"), "{other}");
+        assert_eq!(
+            list_failure_next(DeviceKind::Research, "/data/data/com.example.app"),
+            "See Details."
+        );
     }
 }

@@ -137,12 +137,67 @@ pub(crate) async fn set_panel_width(core: SharedCore, width: u16) {
     }
 }
 
+/// Changes the saved filters in the settings in use and on disk, then tells
+/// the UI. `change` runs on the current settings; its refusal is reported.
+async fn change_filters(
+    core: SharedCore,
+    change: impl FnOnce(&mut crate::Settings) -> Result<bool, UserError>,
+) -> Result<(), UserError> {
+    // Changed in memory under the lock, so two changes at once both stick.
+    let (before, settings) = {
+        let mut guard = core.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.clone();
+        let mut next = before.clone();
+        if !change(&mut next)? {
+            return Ok(());
+        }
+        *guard = next.clone();
+        (before, next)
+    };
+    let (path, to_save) = (core.paths.settings_file.clone(), settings.clone());
+    let saved = tokio::task::spawn_blocking(move || to_save.save(&path))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    if let Err(details) = saved {
+        let mut guard = core.settings.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.saved_filters == settings.saved_filters {
+            guard.saved_filters = before.saved_filters;
+        }
+        return Err(uerr(
+            "Couldn't save the filters",
+            "Check that the app's data folder is writable.",
+            details,
+        ));
+    }
+    core.emit(Event::SavedFilters(settings.saved_filters));
+    Ok(())
+}
+
+pub(crate) async fn save_filter(
+    core: SharedCore,
+    filter: crate::SavedFilter,
+) -> Result<(), UserError> {
+    change_filters(core, |s| {
+        s.add_saved_filter(&filter.name, &filter.query)?;
+        Ok(true)
+    })
+    .await
+}
+
+pub(crate) async fn delete_filter(core: SharedCore, name: String) -> Result<(), UserError> {
+    change_filters(core, |s| Ok(s.remove_saved_filter(&name))).await
+}
+
 pub(crate) async fn update_settings(
     core: SharedCore,
     mut settings: crate::Settings,
 ) -> Result<(), UserError> {
-    // Not part of the dialog: whatever was dragged since it opened stays.
-    settings.panel_width = core.settings().panel_width;
+    // Not part of the dialog: whatever was dragged or saved since it opened
+    // stays.
+    let live = core.settings();
+    settings.panel_width = live.panel_width;
+    settings.saved_filters = live.saved_filters;
     settings.validate().map_err(|problem| {
         uerr(
             "These settings can't be used",
