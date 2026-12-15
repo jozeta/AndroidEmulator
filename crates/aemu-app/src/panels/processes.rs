@@ -1,37 +1,131 @@
-//! The Processes tab: the device's processes, refreshed every few seconds
-//! while the tab shows, with Stop app and (on Research devices) Kill.
-//! Process names and users come from the device: plain, truncated labels only.
+//! The Processes tab: the device's processes in a table (or a tree by
+//! parent), refreshed every few seconds while the tab shows, with Stop app
+//! and (on Research devices) Kill for the selected one. Process names and
+//! users come from the device: plain, truncated labels only.
 
 use super::listnav::ListNav;
-use super::{Busy, focus_ring, list_row};
+use super::table::{self, Col, Spec, mono};
+use super::{Busy, focus_ring};
 use crate::widgets::{muted, truncate};
 use aemu_core::{
     AppAction, Command, DeviceKind, NO_ROOT, ProcessInfo, ToolCommand, valid_package_name,
 };
-use egui::{Align, Button, Id, Label, Layout, ScrollArea, TextEdit, Ui, vec2};
+use egui::{Button, Id, Label, RichText, TextEdit, Ui};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 /// Seconds between automatic refreshes while the tab shows.
 pub const PROCESS_REFRESH: f64 = 3.0;
-/// Characters of a process name or user shown in a row.
+/// Characters of a process name or user shown in a cell.
 const NAME_LIMIT: usize = 80;
-const PID_WIDTH: f32 = 46.0;
-const STATE_WIDTH: f32 = 22.0;
-const USER_WIDTH: f32 = 72.0;
+/// Most rows a tree (or list) shows.
+pub const MAX_ROWS: usize = 5000;
+/// Deepest indentation of a tree row; deeper processes stay at it.
+pub const MAX_DEPTH: u16 = 64;
+/// Points a tree level is indented by.
+const INDENT: f32 = 12.0;
+/// Shown on the disabled "This app only" box.
+pub const PICK_AN_APP: &str = "Pick an app first";
 
 /// The id of the filter field of device `device`'s Processes tab.
 pub fn filter_id(device: &str) -> Id {
     Id::unique(("processes-filter", device))
 }
 
+/// The columns a list can be sorted by, in the order the table shows them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProcSort {
     #[default]
     Pid,
-    Ppid,
-    State,
     Name,
     User,
+    State,
+    Cpu,
+    Memory,
+    Ppid,
+}
+
+impl ProcSort {
+    /// The table's columns, in order.
+    pub const ALL: [ProcSort; 7] = [
+        ProcSort::Pid,
+        ProcSort::Name,
+        ProcSort::User,
+        ProcSort::State,
+        ProcSort::Cpu,
+        ProcSort::Memory,
+        ProcSort::Ppid,
+    ];
+
+    fn column(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+}
+
+/// The table's columns (in [`ProcSort::ALL`] order).
+pub const COLUMNS: [Col; 7] = [
+    Col::new("PID", 56.0).numeric(),
+    Col::fill("Name"),
+    Col::new("User", 76.0),
+    Col::new("S", 26.0).hover(STATE_HOVER),
+    Col::new("CPU %", 54.0)
+        .numeric()
+        .hover("CPU use averaged since the process started, not its use right now."),
+    Col::new("Mem MB", 64.0)
+        .numeric()
+        .hover("Resident memory (RSS) in MB."),
+    Col::new("PPID", 48.0)
+        .numeric()
+        .hover("The process that started this one."),
+];
+
+const STATE_HOVER: &str =
+    "State: R running, S sleeping, D waiting for the disk, Z zombie, T stopped.";
+
+/// What a `ps` state letter means.
+pub fn state_meaning(state: &str) -> &'static str {
+    match state {
+        "R" => "Running",
+        "S" => "Sleeping",
+        "D" => "Waiting for the disk",
+        "Z" => "Zombie (ended, not yet collected)",
+        "T" | "t" => "Stopped",
+        "I" => "Idle",
+        _ => "Unknown state",
+    }
+}
+
+/// The order of the rows: a column and its direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SortKey {
+    pub column: ProcSort,
+    pub descending: bool,
+}
+
+/// Which processes show.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProcessFilter {
+    /// Part of a name or user (any case), or an exact pid.
+    pub text: String,
+    /// Only this app's processes and the ones they started.
+    pub app: Option<String>,
+}
+
+impl ProcessFilter {
+    fn active(&self) -> bool {
+        !self.text.trim().is_empty() || self.app.is_some()
+    }
+}
+
+/// One row of the table: a process, how deep in the tree it is, and whether
+/// it has children shown (or to show when expanded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeRow {
+    pub pid: u32,
+    pub depth: u16,
+    pub has_children: bool,
+    pub expanded: bool,
 }
 
 #[derive(Debug, Default)]
@@ -41,6 +135,14 @@ pub struct ProcessesView {
     pub sort: ProcSort,
     /// The sort runs from the biggest (clicking the active column again).
     pub descending: bool,
+    /// Show the processes as a tree by parent.
+    pub tree: bool,
+    /// Show only the app context's processes (when there is a context).
+    pub this_app_only: bool,
+    /// The package of the app context (set by the panel each pass).
+    pub app_context: Option<String>,
+    /// The processes whose children show in the tree (kept across refreshes).
+    pub expanded: BTreeSet<u32>,
     /// When the list was last asked for (window time).
     pub last_request: Option<f64>,
     /// A list has arrived (or the request failed) since the tab first showed.
@@ -64,9 +166,24 @@ pub struct ProcessesView {
     deferred: Option<Vec<ProcessInfo>>,
     /// The pointer was on the list in the last pass.
     pub hovered: bool,
-    /// Rows to show, as indices into `list`, for `shown_for`.
-    shown: Vec<usize>,
-    shown_for: Option<(String, ProcSort, bool)>,
+    /// Rows to show, for `shown_for`.
+    shown: Vec<TreeRow>,
+    shown_for: Option<RowsKey>,
+    /// The table of the last pass (tests look at it).
+    #[cfg(test)]
+    pub last_table: Option<table::TableOut>,
+    /// Where the action bar's buttons were drawn (tests click them).
+    #[cfg(test)]
+    pub bar: Vec<(&'static str, egui::Rect)>,
+}
+
+/// What the rows on show were made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowsKey {
+    filter: ProcessFilter,
+    sort: SortKey,
+    tree: bool,
+    expanded: BTreeSet<u32>,
 }
 
 /// Whether Kill works on this kind of device, or why not.
@@ -96,46 +213,262 @@ fn contains_ci(haystack: &str, needle: &str) -> bool {
     n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-impl ProcessesView {
-    fn matches(p: &ProcessInfo, needle: &str, pid: Option<u32>) -> bool {
-        needle.is_empty()
-            || pid == Some(p.pid)
-            || contains_ci(&p.name, needle)
-            || contains_ci(&p.user, needle)
-    }
+/// Whether `p` matches the filter text (lower case, trimmed).
+fn matches_text(p: &ProcessInfo, needle: &str, pid: Option<u32>) -> bool {
+    needle.is_empty()
+        || pid == Some(p.pid)
+        || contains_ci(&p.name, needle)
+        || contains_ci(&p.user, needle)
+}
 
-    fn compare(&self, a: &ProcessInfo, b: &ProcessInfo) -> std::cmp::Ordering {
-        let main = match self.sort {
-            ProcSort::Pid => a.pid.cmp(&b.pid),
-            ProcSort::Ppid => a.ppid.cmp(&b.ppid),
-            ProcSort::State => a.state.cmp(&b.state),
-            ProcSort::Name => a.name.cmp(&b.name),
-            ProcSort::User => a.user.cmp(&b.user),
-        };
-        // Ties always by pid, ascending, so equal rows keep their places.
-        (if self.descending {
-            main.reverse()
-        } else {
-            main
+/// The order of two processes by `sort`; ties always by pid, ascending, so
+/// equal rows keep their places. Unknown CPU or memory counts as least.
+pub fn compare(a: &ProcessInfo, b: &ProcessInfo, sort: SortKey) -> Ordering {
+    let main = match sort.column {
+        ProcSort::Pid => a.pid.cmp(&b.pid),
+        ProcSort::Ppid => a.ppid.cmp(&b.ppid),
+        ProcSort::State => a.state.cmp(&b.state),
+        ProcSort::Name => a.name.cmp(&b.name),
+        ProcSort::User => a.user.cmp(&b.user),
+        ProcSort::Cpu => a.cpu_tenths.cmp(&b.cpu_tenths),
+        ProcSort::Memory => a.rss_kb.cmp(&b.rss_kb),
+    };
+    (if sort.descending {
+        main.reverse()
+    } else {
+        main
+    })
+    .then(a.pid.cmp(&b.pid))
+}
+
+/// The processes of `list` as rows. Without the tree: the ones the filter
+/// keeps, sorted. See [`build_tree`] for the tree.
+pub fn flat_rows(list: &[ProcessInfo], sort: SortKey, filter: &ProcessFilter) -> Vec<TreeRow> {
+    let forest = Forest::new(list, sort);
+    let keep = forest.keep(filter, false);
+    let mut rows: Vec<usize> = (0..forest.list.len())
+        .filter(|&i| keep.as_ref().is_none_or(|k| k.contains(&i)))
+        .collect();
+    rows.sort_by(|&a, &b| compare(forest.list[a], forest.list[b], sort));
+    rows.truncate(MAX_ROWS);
+    rows.into_iter()
+        .map(|i| TreeRow {
+            pid: forest.list[i].pid,
+            depth: 0,
+            has_children: false,
+            expanded: false,
         })
-        .then(a.pid.cmp(&b.pid))
-    }
+        .collect()
+}
 
-    fn matching(&self) -> Vec<usize> {
-        let filter = self.filter.trim().to_lowercase();
-        let pid = filter.parse::<u32>().ok();
-        let mut rows: Vec<usize> = (0..self.list.len())
-            .filter(|&i| Self::matches(&self.list[i], &filter, pid))
+/// The processes of `list` as a tree by parent, as rows top to bottom.
+/// Siblings are sorted by `sort` (ties by pid); a process whose parent isn't
+/// listed is a root; a process that is its own parent, or in a loop of
+/// parents (hostile output), is cut loose as a root so every process shows
+/// once. Children show only under an expanded process, except while a filter
+/// is on: then the matches show with all their ancestors. At most
+/// [`MAX_ROWS`] rows; depth stops growing at [`MAX_DEPTH`].
+pub fn build_tree(
+    list: &[ProcessInfo],
+    expanded: &BTreeSet<u32>,
+    sort: SortKey,
+    filter: &ProcessFilter,
+) -> Vec<TreeRow> {
+    let forest = Forest::new(list, sort);
+    let keep = forest.keep(filter, true);
+    let kept = |i: usize| keep.as_ref().is_none_or(|k| k.contains(&i));
+    let open_all = filter.active();
+    let mut roots: Vec<usize> = (0..forest.list.len())
+        .filter(|&i| kept(i) && forest.parent[i].is_none_or(|p| !kept(p)))
+        .collect();
+    forest.sort(&mut roots);
+    let mut rows = Vec::new();
+    // Depth-first, children in order: the stack holds them reversed.
+    let mut stack: Vec<(usize, u16)> = roots.into_iter().rev().map(|i| (i, 0)).collect();
+    while let Some((i, depth)) = stack.pop() {
+        if rows.len() >= MAX_ROWS {
+            break;
+        }
+        let pid = forest.list[i].pid;
+        let children: Vec<usize> = forest.children[i]
+            .iter()
+            .copied()
+            .filter(|&c| kept(c))
             .collect();
-        rows.sort_by(|&a, &b| self.compare(&self.list[a], &self.list[b]));
-        rows
+        let open = open_all || expanded.contains(&pid);
+        rows.push(TreeRow {
+            pid,
+            depth,
+            has_children: !children.is_empty(),
+            expanded: open,
+        });
+        if open {
+            let next = (depth + 1).min(MAX_DEPTH);
+            stack.extend(children.into_iter().rev().map(|c| (c, next)));
+        }
+    }
+    rows
+}
+
+/// The processes with their parents and children, loops cut.
+struct Forest<'a> {
+    /// The processes, each pid once (later duplicates are left out).
+    list: Vec<&'a ProcessInfo>,
+    /// Index of each process's parent in `list`.
+    parent: Vec<Option<usize>>,
+    /// Indices of each process's children, sorted.
+    children: Vec<Vec<usize>>,
+    sort: SortKey,
+}
+
+impl<'a> Forest<'a> {
+    fn new(all: &'a [ProcessInfo], sort: SortKey) -> Forest<'a> {
+        let mut index: HashMap<u32, usize> = HashMap::new();
+        let mut list = Vec::new();
+        for p in all {
+            if let std::collections::hash_map::Entry::Vacant(e) = index.entry(p.pid) {
+                e.insert(list.len());
+                list.push(p);
+            }
+        }
+        let mut parent: Vec<Option<usize>> = list
+            .iter()
+            .map(|p| {
+                (p.ppid != p.pid)
+                    .then(|| index.get(&p.ppid).copied())
+                    .flatten()
+            })
+            .collect();
+        cut_loops(&mut parent);
+        let mut children = vec![Vec::new(); list.len()];
+        for (i, p) in parent.iter().enumerate() {
+            if let Some(p) = p {
+                children[*p].push(i);
+            }
+        }
+        let mut forest = Forest {
+            list,
+            parent,
+            children,
+            sort,
+        };
+        let mut children = std::mem::take(&mut forest.children);
+        for c in &mut children {
+            forest.sort(c);
+        }
+        forest.children = children;
+        forest
     }
 
-    /// The processes whose name or user contains the filter (ignoring case)
-    /// or whose pid is the filter, in the chosen order.
+    fn sort(&self, rows: &mut [usize]) {
+        rows.sort_by(|&a, &b| compare(self.list[a], self.list[b], self.sort));
+    }
+
+    /// The processes the filter keeps (`None`: all of them). The app filter
+    /// keeps the app's processes and everything they started; the text keeps
+    /// its matches among those, and in a tree (`ancestors`) their parents up
+    /// to the top of what the app filter keeps.
+    fn keep(&self, filter: &ProcessFilter, ancestors: bool) -> Option<HashSet<usize>> {
+        if !filter.active() {
+            return None;
+        }
+        let base: Option<HashSet<usize>> = filter.app.as_deref().map(|package| {
+            let mut set = HashSet::new();
+            let mut stack: Vec<usize> = (0..self.list.len())
+                .filter(|&i| app_package(&self.list[i].name) == Some(package))
+                .collect();
+            while let Some(i) = stack.pop() {
+                if set.insert(i) {
+                    stack.extend(self.children[i].iter().copied());
+                }
+            }
+            set
+        });
+        let in_base = |i: usize| base.as_ref().is_none_or(|b| b.contains(&i));
+        let needle = filter.text.trim().to_lowercase();
+        let pid = needle.parse::<u32>().ok();
+        let mut keep = HashSet::new();
+        for i in 0..self.list.len() {
+            if !in_base(i) || !matches_text(self.list[i], &needle, pid) {
+                continue;
+            }
+            keep.insert(i);
+            if ancestors {
+                let mut at = self.parent[i];
+                while let Some(p) = at.filter(|&p| in_base(p)) {
+                    if !keep.insert(p) {
+                        break;
+                    }
+                    at = self.parent[p];
+                }
+            }
+        }
+        Some(keep)
+    }
+}
+
+/// Cuts every loop of parents: a process whose chain of parents comes back
+/// to itself becomes a root. Afterwards every chain ends at a root.
+fn cut_loops(parent: &mut [Option<usize>]) {
+    // 0: not seen; 1: on the chain being walked; 2: known to end at a root.
+    let mut state = vec![0u8; parent.len()];
+    let mut chain = Vec::new();
+    for start in 0..parent.len() {
+        let mut at = Some(start);
+        while let Some(i) = at {
+            match state[i] {
+                2 => break,
+                1 => {
+                    // Back on the chain: `i` closes a loop.
+                    parent[i] = None;
+                    break;
+                }
+                _ => {
+                    state[i] = 1;
+                    chain.push(i);
+                    at = parent[i];
+                }
+            }
+        }
+        for i in chain.drain(..) {
+            state[i] = 2;
+        }
+    }
+}
+
+impl ProcessesView {
+    fn sort_key(&self) -> SortKey {
+        SortKey {
+            column: self.sort,
+            descending: self.descending,
+        }
+    }
+
+    /// The filter in force: the text, and the app when "This app only" is
+    /// ticked and there is an app context.
+    pub fn process_filter(&self) -> ProcessFilter {
+        ProcessFilter {
+            text: self.filter.clone(),
+            app: self.app_context.clone().filter(|_| self.this_app_only),
+        }
+    }
+
+    fn make_rows(&self) -> Vec<TreeRow> {
+        let filter = self.process_filter();
+        if self.tree {
+            build_tree(&self.list, &self.expanded, self.sort_key(), &filter)
+        } else {
+            flat_rows(&self.list, self.sort_key(), &filter)
+        }
+    }
+
+    /// The processes shown, in order.
     #[cfg(test)]
     pub fn visible(&self) -> Vec<&ProcessInfo> {
-        self.matching().into_iter().map(|i| &self.list[i]).collect()
+        self.make_rows()
+            .into_iter()
+            .filter_map(|r| self.list.iter().find(|p| p.pid == r.pid))
+            .collect()
     }
 
     /// Whether the list is due: never asked for, or `PROCESS_REFRESH` ago.
@@ -208,6 +541,8 @@ impl ProcessesView {
             filter: std::mem::take(&mut self.filter),
             sort: self.sort,
             descending: self.descending,
+            tree: self.tree,
+            this_app_only: self.this_app_only,
             ..Default::default()
         };
     }
@@ -222,15 +557,46 @@ impl ProcessesView {
         });
     }
 
-    /// The row indices to draw, recomputed only when the list, filter or
-    /// sort changed.
-    fn rows(&mut self) -> &[usize] {
-        let key = (self.filter.clone(), self.sort, self.descending);
+    /// The rows to draw, made again only when the list, filter, sort, tree
+    /// or expanded processes changed.
+    fn rows(&mut self) -> &[TreeRow] {
+        let key = RowsKey {
+            filter: self.process_filter(),
+            sort: self.sort_key(),
+            tree: self.tree,
+            expanded: if self.tree {
+                self.expanded.clone()
+            } else {
+                BTreeSet::new()
+            },
+        };
         if self.shown_for.as_ref() != Some(&key) {
-            self.shown = self.matching();
+            self.shown = self.make_rows();
             self.shown_for = Some(key);
         }
         &self.shown
+    }
+
+    /// Turns the tree on or off. The first time it goes on, every process
+    /// with children starts expanded.
+    pub fn set_tree(&mut self, on: bool) {
+        if on && !self.tree && self.expanded.is_empty() {
+            let parents: HashSet<u32> = self.list.iter().map(|p| p.ppid).collect();
+            self.expanded = self
+                .list
+                .iter()
+                .map(|p| p.pid)
+                .filter(|pid| parents.contains(pid))
+                .collect();
+        }
+        self.tree = on;
+    }
+
+    /// Expands or collapses the children of `pid`.
+    pub fn toggle(&mut self, pid: u32) {
+        if !self.expanded.remove(&pid) {
+            self.expanded.insert(pid);
+        }
     }
 
     pub fn ui(
@@ -251,16 +617,35 @@ impl ProcessesView {
             ui.ctx()
                 .request_repaint_after(Duration::from_secs_f64(next.max(0.05)));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.filter)
                     .id(filter_id(id))
                     .hint_text("Filter by name, user or pid")
                     .char_limit(255)
-                    .desired_width(220.0),
+                    .desired_width(200.0),
             );
             if ui.button("Refresh").clicked() {
                 self.request(id, now, out);
+            }
+            let mut tree = self.tree;
+            if ui
+                .toggle_value(&mut tree, "Tree")
+                .on_hover_text("Show each process under the one that started it")
+                .changed()
+            {
+                self.set_tree(tree);
+            }
+            let has_context = self.app_context.is_some();
+            let mut only = self.this_app_only && has_context;
+            let response =
+                ui.add_enabled(has_context, egui::Checkbox::new(&mut only, "This app only"));
+            if has_context {
+                if response.changed() {
+                    self.this_app_only = only;
+                }
+            } else {
+                response.on_disabled_hover_text(PICK_AN_APP);
             }
         });
         ui.add_space(4.0);
@@ -313,7 +698,7 @@ impl ProcessesView {
             }
             ui.add_space(4.0);
         }
-        self.header(ui);
+        self.action_bar(ui, device, busy);
         if self.rows().is_empty() {
             if !self.loaded {
                 ui.horizontal(|ui| {
@@ -330,86 +715,148 @@ impl ProcessesView {
             } else {
                 muted(ui, "No processes match the filter.");
             }
+            self.hovered = false;
             return;
         }
-        let kill = kill_availability(device);
-        let row_height = ui.spacing().interact_size.y;
         let total = self.shown.len();
         // The selection follows the process, not the row.
         self.nav.selected = self
             .selected_pid
-            .and_then(|pid| self.shown.iter().position(|&i| self.list[i].pid == pid));
+            .and_then(|pid| self.shown.iter().position(|r| r.pid == pid));
         let before = self.nav.selected;
-        let keys = ui.input_mut(|i| self.nav.take_keys(i, total, 8));
+        ui.input_mut(|i| self.nav.take_keys(i, total, 8));
         if self.nav.selected != before {
-            self.selected_pid = self.nav.selected.map(|i| self.list[self.shown[i]].pid);
+            self.selected_pid = self.nav.selected.map(|i| self.shown[i].pid);
         }
-        let _ = keys;
         let count = if self.has_deferred() {
             format!("{total} processes · updating paused while you point at the list")
         } else {
             format!("{total} processes")
         };
         muted(ui, count);
-        let commands = vec![];
-        let mut confirm = None;
-        let mut confirm_stop = None;
-        let mut clicked = None;
-        let list_rect = ui.available_rect_before_wrap();
-        let area = self.nav.scroll(
-            ScrollArea::vertical().auto_shrink([false, false]),
-            row_height + ui.spacing().item_spacing.y,
-        );
-        let (selected, keyboard) = (self.nav.selected, self.nav.focused);
-        let shown = area.show_rows(ui, row_height, total, |ui, range| {
-            for (n, &i) in self.shown[range.clone()].iter().enumerate() {
-                let p = &self.list[i];
-                let row = range.start + n;
-                let click = list_row(ui, p.pid, selected == Some(row), keyboard, |ui| {
-                    process_row(ui, p, kill, busy, &mut confirm, &mut confirm_stop);
-                });
-                if click.clicked {
-                    clicked = Some(row);
-                }
+        let index: HashMap<u32, usize> = self
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.pid, i))
+            .rev()
+            .collect();
+        let sort = self.sort.column();
+        let spec = Spec {
+            id: Id::unique(("processes-table", id, self.tree)),
+            columns: &COLUMNS,
+            sort: Some((sort, self.descending)),
+            rows: total,
+            keyboard: self.nav.focused,
+        };
+        let (list, shown) = (&self.list, &self.shown);
+        let mut toggled = None;
+        let t = table::show(ui, &spec, &mut self.nav, |ui, row, col| {
+            let r = shown[row];
+            let Some(p) = index.get(&r.pid).map(|&i| &list[i]) else {
+                return;
+            };
+            if process_cell(ui, p, &r, ProcSort::ALL[col]) {
+                toggled = Some(r.pid);
             }
         });
-        self.nav.seen(&shown);
-        self.hovered = ui.rect_contains_pointer(shown.inner_rect);
-        if let Some(row) = clicked {
+        self.hovered = t.hovered;
+        if let Some(pid) = toggled {
+            self.toggle(pid);
+        }
+        if let Some(i) = t.header_clicked {
+            self.click_column(ProcSort::ALL[i]);
+        }
+        if let Some(row) = t.clicked {
             self.nav.click(row);
-            self.selected_pid = Some(self.list[self.shown[row]].pid);
+            self.selected_pid = self.shown.get(row).map(|r| r.pid);
         }
-        focus_ring(ui, list_rect, self.nav.focused);
-        out.extend(commands.into_iter().map(tool));
-        if confirm.is_some() {
-            self.confirm_kill = confirm;
-        }
-        if confirm_stop.is_some() {
-            self.confirm_stop = confirm_stop;
+        focus_ring(ui, t.rect, self.nav.focused);
+        #[cfg(test)]
+        {
+            self.last_table = Some(t);
         }
     }
 
-    fn header(&mut self, ui: &mut Ui) {
+    /// The selected process, if it is still listed.
+    fn selected(&self) -> Option<&ProcessInfo> {
+        let pid = self.selected_pid?;
+        self.list.iter().find(|p| p.pid == pid)
+    }
+
+    /// The buttons for the selected process: Stop app (an app's process)
+    /// and Kill. Both only ask; the confirmation strip acts.
+    fn action_bar(&mut self, ui: &mut Ui, device: DeviceKind, busy: &Busy) {
+        #[cfg(test)]
+        self.bar.clear();
+        let Some(p) = self.selected().cloned() else {
+            muted(ui, "Select a process to stop or kill it.");
+            return;
+        };
+        let mut kill = false;
+        let mut stop = None;
+        #[cfg(test)]
+        let mut bar = Vec::new();
         ui.horizontal(|ui| {
-            for (sort, label, width) in [
-                (ProcSort::Pid, "PID", PID_WIDTH),
-                (ProcSort::Ppid, "PPID", PID_WIDTH),
-                (ProcSort::State, "S", STATE_WIDTH),
-                (ProcSort::User, "User", USER_WIDTH),
-                (ProcSort::Name, "Name", 80.0),
-            ] {
-                let active = self.sort == sort;
-                let arrow = match (active, self.descending) {
-                    (false, _) => "",
-                    (true, false) => " ↑",
-                    (true, true) => " ↓",
-                };
-                let button = Button::selectable(active, format!("{label}{arrow}"));
-                if ui.add_sized(vec2(width, 20.0), button).clicked() {
-                    self.click_column(sort);
+            let allowed = kill_availability(device).and_then(|()| {
+                if can_kill(p.pid) {
+                    Ok(())
+                } else {
+                    Err("This process can't be stopped.")
+                }
+            });
+            let killing = busy.is(&format!("kill:{}", p.pid));
+            let button = ui.add_enabled(allowed.is_ok() && !killing, Button::new("Kill…"));
+            #[cfg(test)]
+            bar.push(("Kill", button.rect));
+            match allowed {
+                Err(reason) => {
+                    button.on_disabled_hover_text(reason);
+                }
+                Ok(()) => {
+                    if button
+                        .on_hover_text("Ends the process (asks first)")
+                        .clicked()
+                    {
+                        kill = true;
+                    }
                 }
             }
+            if let Some(package) = app_package(&p.name) {
+                let working = busy.is(&format!("app:{package}"));
+                let button = ui.add_enabled(!working, Button::new("Stop app…"));
+                #[cfg(test)]
+                bar.push(("Stop app", button.rect));
+                if button
+                    .on_hover_text("Force-stops the whole app (asks first)")
+                    .clicked()
+                {
+                    stop = Some(package.to_owned());
+                }
+            }
+            if killing {
+                ui.spinner();
+            }
+            ui.add(
+                Label::new(
+                    RichText::new(format!("{} · {}", p.pid, truncate(&p.name, NAME_LIMIT)))
+                        .color(crate::theme::palette_of(ui).muted),
+                )
+                .truncate(),
+            );
         });
+        #[cfg(test)]
+        {
+            self.bar = bar;
+        }
+        if kill {
+            self.confirm_stop = None;
+            self.confirm_kill = Some((p.pid, p.name.clone()));
+        }
+        if stop.is_some() {
+            self.confirm_kill = None;
+            self.confirm_stop = stop;
+        }
     }
 
     /// A click on a column's title: sorts by it, or turns the order round
@@ -424,81 +871,92 @@ impl ProcessesView {
     }
 }
 
-fn cell(ui: &mut Ui, width: f32, text: &str) {
-    let text = truncate(text, NAME_LIMIT);
-    ui.allocate_ui_with_layout(
-        vec2(width, ui.spacing().interact_size.y),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.add(Label::new(text.clone()).truncate())
-                .on_hover_text(text);
-        },
-    );
+/// CPU tenths of a percent as text (`125` is `12.5`).
+pub fn cpu_text(tenths: Option<u32>) -> String {
+    tenths.map_or_else(|| "—".to_owned(), |t| format!("{}.{}", t / 10, t % 10))
 }
 
-fn process_row(
-    ui: &mut Ui,
-    p: &ProcessInfo,
-    kill: Result<(), &'static str>,
-    busy: &Busy,
-    confirm: &mut Option<(u32, String)>,
-    confirm_stop: &mut Option<String>,
-) {
-    let killing = busy.is(&format!("kill:{}", p.pid));
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let allowed = kill.and_then(|()| {
-            if can_kill(p.pid) {
-                Ok(())
-            } else {
-                Err("This process can't be stopped.")
-            }
-        });
-        let button = ui.add_enabled(allowed.is_ok() && !killing, Button::new("Kill").small());
-        match allowed {
-            Err(reason) => {
-                button.on_disabled_hover_text(reason);
-            }
-            Ok(()) => {
-                if button.clicked() {
-                    *confirm = Some((p.pid, p.name.clone()));
-                }
-            }
+/// Resident memory in KiB as MB with one decimal.
+pub fn memory_text(kib: Option<u64>) -> String {
+    kib.map_or_else(
+        || "—".to_owned(),
+        |k| {
+            let tenths = k.saturating_mul(10) / 1024;
+            format!("{}.{}", tenths / 10, tenths % 10)
+        },
+    )
+}
+
+/// Fills one cell of a process's row; returns whether its tree triangle was
+/// clicked.
+fn process_cell(ui: &mut Ui, p: &ProcessInfo, r: &TreeRow, col: ProcSort) -> bool {
+    let palette = crate::theme::palette_of(ui);
+    match col {
+        ProcSort::Pid => {
+            ui.label(mono(p.pid.to_string()));
         }
-        if killing {
-            ui.spinner();
+        ProcSort::Ppid => {
+            ui.label(mono(p.ppid.to_string()).color(palette.muted));
         }
-        if let Some(package) = app_package(&p.name) {
-            let working = busy.is(&format!("app:{package}"));
-            if ui
-                .add_enabled(!working, Button::new("Stop app").small())
-                .clicked()
-            {
-                *confirm_stop = Some(package.to_string());
+        ProcSort::Cpu => {
+            ui.label(mono(cpu_text(p.cpu_tenths)));
+        }
+        ProcSort::Memory => {
+            ui.label(mono(memory_text(p.rss_kb)));
+        }
+        ProcSort::State => {
+            ui.add(Label::new(mono(truncate(&p.state, 2))).truncate())
+                .on_hover_text(state_meaning(&p.state));
+        }
+        ProcSort::User => {
+            let user = truncate(&p.user, NAME_LIMIT);
+            ui.add(Label::new(user.clone()).truncate())
+                .on_hover_text(user);
+        }
+        ProcSort::Name => {
+            let mut clicked = false;
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if r.depth > 0 {
+                ui.add_space(f32::from(r.depth) * INDENT);
             }
-        }
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            cell(ui, PID_WIDTH, &p.pid.to_string());
-            cell(ui, PID_WIDTH, &p.ppid.to_string());
-            cell(ui, STATE_WIDTH, &p.state);
-            cell(ui, USER_WIDTH, &p.user);
+            if r.has_children {
+                clicked = table::disclosure(ui, r.expanded);
+            } else if r.depth > 0 || r.has_children {
+                ui.add_space(14.0);
+            }
             let name = truncate(&p.name, NAME_LIMIT);
-            ui.add(Label::new(name.clone()).truncate())
+            // App processes in the text colour; system and native ones dimmed.
+            let color = if app_package(&p.name).is_some() {
+                palette.text
+            } else {
+                palette.muted
+            };
+            ui.add(Label::new(RichText::new(name.clone()).color(color)).truncate())
                 .on_hover_text(name);
-        });
-    });
+            return clicked;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panels::table::testing::{click_at, input};
 
     fn p(pid: u32, user: &str, name: &str) -> ProcessInfo {
+        pp(pid, 1, user, name)
+    }
+
+    fn pp(pid: u32, ppid: u32, user: &str, name: &str) -> ProcessInfo {
         ProcessInfo {
             pid,
-            ppid: 1,
+            ppid,
             user: user.into(),
             state: "S".into(),
             name: name.into(),
+            rss_kb: None,
+            cpu_tenths: None,
         }
     }
 
@@ -513,6 +971,40 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    fn key(column: ProcSort) -> SortKey {
+        SortKey {
+            column,
+            descending: false,
+        }
+    }
+
+    fn pids(rows: &[TreeRow]) -> Vec<u32> {
+        rows.iter().map(|r| r.pid).collect()
+    }
+
+    fn depths(rows: &[TreeRow]) -> Vec<(u32, u16)> {
+        rows.iter().map(|r| (r.pid, r.depth)).collect()
+    }
+
+    /// init(1) ─ zygote(300) ─ notes(4021) ─ helper(5000)
+    ///                       └ sync(4100)
+    ///         └ adbd(612)
+    fn family() -> Vec<ProcessInfo> {
+        vec![
+            pp(1, 0, "root", "init"),
+            pp(300, 1, "root", "zygote64"),
+            pp(612, 1, "root", "adbd"),
+            pp(4021, 300, "u0_a190", "com.example.notes"),
+            pp(4100, 300, "u0_a190", "com.example.notes:sync"),
+            pp(5000, 4021, "u0_a190", "/data/local/tmp/helper"),
+            pp(1700, 300, "system", "system_server"),
+        ]
+    }
+
+    fn all_open(list: &[ProcessInfo]) -> BTreeSet<u32> {
+        list.iter().map(|p| p.pid).collect()
     }
 
     #[test]
@@ -539,6 +1031,219 @@ mod tests {
         v.last_request = Some(10.0);
         assert!(!v.due(12.0));
         assert!(v.due(13.0));
+    }
+
+    #[test]
+    fn tree_nests_children_under_parents() {
+        let list = family();
+        let rows = build_tree(
+            &list,
+            &all_open(&list),
+            key(ProcSort::Pid),
+            &Default::default(),
+        );
+        assert_eq!(
+            depths(&rows),
+            [
+                (1, 0),
+                (300, 1),
+                (1700, 2),
+                (4021, 2),
+                (5000, 3),
+                (4100, 2),
+                (612, 1)
+            ]
+        );
+        assert!(rows[0].has_children && rows[0].expanded);
+        assert!(!rows[6].has_children);
+        // A collapsed process hides its children.
+        let mut open = all_open(&list);
+        open.remove(&300);
+        let rows = build_tree(&list, &open, key(ProcSort::Pid), &Default::default());
+        assert_eq!(pids(&rows), [1, 300, 612]);
+        assert!(rows[1].has_children && !rows[1].expanded);
+    }
+
+    #[test]
+    fn tree_orphans_become_roots() {
+        let list = vec![
+            pp(1, 0, "root", "init"),
+            pp(50, 999, "root", "orphan"),
+            pp(60, 50, "root", "child"),
+        ];
+        let rows = build_tree(
+            &list,
+            &all_open(&list),
+            key(ProcSort::Pid),
+            &Default::default(),
+        );
+        assert_eq!(depths(&rows), [(1, 0), (50, 0), (60, 1)]);
+    }
+
+    #[test]
+    fn tree_survives_cycles_and_self_parent() {
+        let list = vec![
+            pp(7, 7, "root", "self"),
+            pp(10, 11, "root", "a"),
+            pp(11, 12, "root", "b"),
+            pp(12, 10, "root", "c"),
+            pp(13, 12, "root", "under the loop"),
+            // A duplicate pid (hostile) shows once.
+            pp(7, 1, "root", "again"),
+        ];
+        let rows = build_tree(
+            &list,
+            &all_open(&list),
+            key(ProcSort::Pid),
+            &Default::default(),
+        );
+        let mut seen = pids(&rows);
+        seen.sort_unstable();
+        assert_eq!(seen, [7, 10, 11, 12, 13], "each process exactly once");
+        assert_eq!(
+            rows[0],
+            TreeRow {
+                pid: 7,
+                depth: 0,
+                has_children: false,
+                expanded: true
+            }
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.depth == 0 && [10, 11, 12].contains(&r.pid))
+        );
+        assert!(flat_rows(&list, key(ProcSort::Pid), &Default::default()).len() == 5);
+    }
+
+    #[test]
+    fn filter_keeps_ancestors_of_matches() {
+        let list = family();
+        let filter = ProcessFilter {
+            text: "helper".into(),
+            app: None,
+        };
+        // Collapsed or not: the way to a match is open.
+        let rows = build_tree(&list, &BTreeSet::new(), key(ProcSort::Pid), &filter);
+        assert_eq!(depths(&rows), [(1, 0), (300, 1), (4021, 2), (5000, 3)]);
+        // Without the tree only the match shows.
+        assert_eq!(pids(&flat_rows(&list, key(ProcSort::Pid), &filter)), [5000]);
+    }
+
+    #[test]
+    fn this_app_only_keeps_the_app_and_its_descendants() {
+        let list = family();
+        let filter = ProcessFilter {
+            text: String::new(),
+            app: Some("com.example.notes".into()),
+        };
+        let flat = flat_rows(&list, key(ProcSort::Pid), &filter);
+        assert_eq!(pids(&flat), [4021, 4100, 5000]);
+        let rows = build_tree(&list, &BTreeSet::new(), key(ProcSort::Pid), &filter);
+        assert_eq!(depths(&rows), [(4021, 0), (5000, 1), (4100, 0)]);
+        // The text filter works inside the app's processes.
+        let filter = ProcessFilter {
+            text: "sync".into(),
+            app: Some("com.example.notes".into()),
+        };
+        assert_eq!(pids(&flat_rows(&list, key(ProcSort::Pid), &filter)), [4100]);
+        // The view applies it only with a context and the box ticked.
+        let mut v = ProcessesView {
+            list: family(),
+            this_app_only: true,
+            ..Default::default()
+        };
+        assert_eq!(v.visible().len(), 7, "no context: everything");
+        v.app_context = Some("com.example.notes".into());
+        assert_eq!(v.visible().len(), 3);
+        v.this_app_only = false;
+        assert_eq!(v.visible().len(), 7);
+    }
+
+    #[test]
+    fn sorting_by_memory_keeps_siblings_ordered_and_stable() {
+        let mut list = family();
+        let mem = [
+            (300, Some(1000)),
+            (612, Some(5000)),
+            (4021, Some(2000)),
+            (4100, Some(2000)),
+            (1700, None),
+            (5000, Some(10)),
+        ];
+        for (pid, kb) in mem {
+            if let Some(p) = list.iter_mut().find(|p| p.pid == pid) {
+                p.rss_kb = kb;
+            }
+        }
+        let sort = SortKey {
+            column: ProcSort::Memory,
+            descending: true,
+        };
+        let rows = build_tree(&list, &all_open(&list), sort, &Default::default());
+        // Siblings biggest first; the 2000 tie by pid; unknown last.
+        assert_eq!(pids(&rows), [1, 612, 300, 4021, 5000, 4100, 1700]);
+        let again = build_tree(&list, &all_open(&list), sort, &Default::default());
+        assert_eq!(rows, again, "stable");
+        let flat = flat_rows(&list, key(ProcSort::Memory), &Default::default());
+        assert_eq!(pids(&flat)[..2], [1, 1700], "unknown first when ascending");
+    }
+
+    #[test]
+    fn tree_is_bounded_at_5000_rows_and_depth_64() {
+        let list: Vec<ProcessInfo> = (1..=6000u32)
+            .map(|pid| pp(pid, pid - 1, "root", "p"))
+            .collect();
+        let rows = build_tree(
+            &list,
+            &all_open(&list),
+            key(ProcSort::Pid),
+            &Default::default(),
+        );
+        assert_eq!(rows.len(), MAX_ROWS);
+        assert_eq!(rows.iter().map(|r| r.depth).max(), Some(MAX_DEPTH));
+        assert_eq!(rows[100].depth, MAX_DEPTH);
+        let flat = flat_rows(&list, key(ProcSort::Pid), &Default::default());
+        assert_eq!(flat.len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn cpu_header_hover_says_average_since_start() {
+        let cpu = COLUMNS[ProcSort::Cpu.column()];
+        assert_eq!(cpu.title, "CPU %");
+        assert!(
+            cpu.hover.is_some_and(|h| h
+                .to_lowercase()
+                .contains("averaged since the process started")),
+            "{:?}",
+            cpu.hover
+        );
+        assert_eq!(cpu_text(Some(125)), "12.5");
+        assert_eq!(cpu_text(None), "—");
+        assert_eq!(memory_text(Some(312_448)), "305.1");
+        assert_eq!(state_meaning("Z"), "Zombie (ended, not yet collected)");
+        assert!(COLUMNS.iter().filter(|c| c.width.is_none()).count() == 1);
+    }
+
+    #[test]
+    fn the_tree_starts_expanded_and_keeps_what_was_collapsed() {
+        let mut v = ProcessesView {
+            list: family(),
+            ..Default::default()
+        };
+        v.set_tree(true);
+        assert_eq!(v.visible().len(), 7, "everything open the first time");
+        v.toggle(300);
+        assert_eq!(v.visible().len(), 3);
+        v.set_list(family());
+        assert_eq!(
+            v.visible().len(),
+            3,
+            "collapsed stays collapsed after a refresh"
+        );
+        v.set_tree(false);
+        v.set_tree(true);
+        assert_eq!(v.visible().len(), 3);
     }
 
     #[test]
@@ -660,6 +1365,154 @@ mod tests {
         v.filter = "root".into();
         assert_eq!(v.rows().len(), 2);
         v.set_list(vec![p(9, "root", "a")]);
-        assert_eq!(v.rows(), [0]);
+        assert_eq!(pids(v.rows()), [9]);
+    }
+
+    /// Draws the tab in a 600×500 window with `events`; returns the commands.
+    fn pass(ctx: &egui::Context, v: &mut ProcessesView, events: Vec<egui::Event>) -> Vec<Command> {
+        let mut out = vec![];
+        let mut output = ctx.run_ui(input((600.0, 500.0), events), |ui| {
+            v.ui(
+                ui,
+                "d",
+                DeviceKind::Research,
+                1.0,
+                &Busy::default(),
+                &mut out,
+            );
+        });
+        output.textures_delta.clear();
+        out
+    }
+
+    fn click(ctx: &egui::Context, v: &mut ProcessesView, pos: egui::Pos2) -> Vec<Command> {
+        let [press, release] = click_at(pos);
+        let mut out = pass(ctx, v, press);
+        out.extend(pass(ctx, v, release));
+        out
+    }
+
+    fn loaded() -> ProcessesView {
+        let mut v = ProcessesView {
+            last_request: Some(1.0),
+            ..Default::default()
+        };
+        v.set_list(family());
+        v
+    }
+
+    #[test]
+    fn the_table_has_a_header_and_its_columns_line_up() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        let t = v.last_table.as_ref().expect("a table");
+        assert_eq!(t.header.len(), COLUMNS.len(), "one title per column");
+        for col in 0..COLUMNS.len() {
+            let xs: Vec<(f32, f32)> = t
+                .cells
+                .iter()
+                .filter(|(_, c, _)| *c == col)
+                .map(|(_, _, r)| (r.left(), r.right()))
+                .collect();
+            assert_eq!(xs.len(), family().len(), "column {col}: a cell per row");
+            assert!(
+                xs.iter().all(|x| *x == xs[0]),
+                "column {col} moves between rows: {xs:?}"
+            );
+            assert_eq!(xs[0].0, t.header[col].left(), "title over its cells");
+        }
+        // Rows are as high as the Logcat rows, and the header above them.
+        let rows: Vec<&egui::Rect> = t
+            .cells
+            .iter()
+            .filter(|(_, c, _)| *c == 0)
+            .map(|(_, _, r)| r)
+            .collect();
+        assert!(rows.windows(2).all(|w| w[1].top() > w[0].top()));
+        assert!(t.header[0].bottom() <= rows[0].top());
+    }
+
+    #[test]
+    fn clicking_a_title_sorts_by_it() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        let name = v.last_table.as_ref().expect("table").header[ProcSort::Name.column()];
+        click(&ctx, &mut v, name.center());
+        assert_eq!((v.sort, v.descending), (ProcSort::Name, false));
+        pass(&ctx, &mut v, vec![]);
+        let name = v.last_table.as_ref().expect("table").header[ProcSort::Name.column()];
+        click(&ctx, &mut v, name.center());
+        assert_eq!(
+            (v.sort, v.descending),
+            (ProcSort::Name, true),
+            "again: the other way"
+        );
+        assert_eq!(v.visible()[0].name, "zygote64");
+    }
+
+    #[test]
+    fn the_action_bar_acts_on_the_selected_row() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        assert!(v.bar.is_empty(), "nothing selected: no buttons");
+        // Click the row of com.example.notes (pid 4021, the fifth by pid).
+        let row = v
+            .last_table
+            .as_ref()
+            .expect("table")
+            .cells
+            .iter()
+            .find(|(r, c, _)| *r == 4 && *c == ProcSort::User.column())
+            .map(|(_, _, rect)| *rect)
+            .expect("row 4");
+        click(&ctx, &mut v, row.center());
+        assert_eq!(v.selected_pid, Some(4021));
+        pass(&ctx, &mut v, vec![]);
+        let stop = v
+            .bar
+            .iter()
+            .find(|(n, _)| *n == "Stop app")
+            .map(|(_, r)| *r)
+            .expect("Stop app");
+        let out = click(&ctx, &mut v, stop.center());
+        assert!(out.is_empty(), "it only asks: {out:?}");
+        assert_eq!(v.confirm_stop.as_deref(), Some("com.example.notes"));
+        pass(&ctx, &mut v, vec![]);
+        let kill = v
+            .bar
+            .iter()
+            .find(|(n, _)| *n == "Kill")
+            .map(|(_, r)| *r)
+            .expect("Kill");
+        click(&ctx, &mut v, kill.center());
+        assert_eq!(v.confirm_kill, Some((4021, "com.example.notes".into())));
+        assert!(v.confirm_stop.is_none(), "one question at a time");
+    }
+
+    #[test]
+    fn arrow_keys_move_the_selection_through_the_table() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        pass(&ctx, &mut v, vec![]);
+        v.nav.focused = true;
+        v.selected_pid = Some(1);
+        let down = egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pass(&ctx, &mut v, vec![down]);
+        assert_eq!(v.selected_pid, Some(300));
     }
 }

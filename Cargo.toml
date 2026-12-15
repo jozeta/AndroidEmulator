@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 eframe = "0.38"
 egui = "0.38"
+egui_extras = { version = "0.38", default-features = false }
 tokio = { version = "1.54", features = ["full"] }
 tonic = "0.14"
 tonic-prost = "0.14"

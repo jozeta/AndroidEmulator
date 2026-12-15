@@ -906,11 +906,21 @@ impl Adb {
         self.resolve_target(serial, &prefix, &path).await
     }
 
-    /// Running processes (`ps -A`), at most 5 000.
+    /// Running processes (`ps -A`) with their memory and average CPU, at
+    /// most 5 000. A `ps` that refuses the `RSS` or `%CPU` field (it exits
+    /// with an error) is asked again for the old columns.
     pub async fn processes(&self, serial: &str) -> Result<Vec<ProcessInfo>, AdbError> {
-        let out = self
-            .shell(serial, &["ps", "-A", "-o", "PID,PPID,USER,S,NAME"])
-            .await?;
+        let extended = self
+            .shell(serial, &["ps", "-A", "-o", "PID,PPID,USER,S,RSS,%CPU,NAME"])
+            .await;
+        let out = match extended {
+            Ok(out) => out,
+            Err(AdbError::Failed { .. }) => {
+                self.shell(serial, &["ps", "-A", "-o", "PID,PPID,USER,S,NAME"])
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
         let mut v = parse_ps(&out);
         v.truncate(MAX_ITEMS);
         Ok(v)
@@ -2460,6 +2470,51 @@ drwxr-xr-x root root 4096 2024-01-01 10:00 d\n\
             assert!(!valid_entry_name(bad), "{bad:?}");
         }
         assert!(valid_entry_name("n\u{e5}me \u{1f600}"));
+    }
+
+    #[tokio::test]
+    async fn processes_ask_for_memory_and_cpu() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok(
+                "*'PID,PPID,USER,S,RSS,%CPU,NAME'*",
+                aemu_testkit::fixtures::PS_A_EXTENDED,
+            )],
+        );
+        let list = adb.processes(S).await.expect("ok");
+        assert_eq!(list.len(), 6);
+        assert!(list.iter().all(|p| p.rss_kb.is_some()));
+        assert!(ends(
+            &argv(&log),
+            &["'ps'", "'-A'", "'-o'", "'PID,PPID,USER,S,RSS,%CPU,NAME'"]
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_field_falls_back_to_old_columns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[
+                AdbRule::ok("*'PID,PPID,USER,S,RSS,%CPU,NAME'*", "bad -o RSS\n").exit(1),
+                AdbRule::ok("*'PID,PPID,USER,S,NAME'*", aemu_testkit::fixtures::PS_A),
+            ],
+        );
+        let list = adb.processes(S).await.expect("the old columns");
+        assert_eq!(list.len(), 6);
+        assert!(
+            list.iter()
+                .all(|p| p.rss_kb.is_none() && p.cpu_tenths.is_none())
+        );
+        assert!(ends(
+            &argv(&log),
+            &["'ps'", "'-A'", "'-o'", "'PID,PPID,USER,S,NAME'"]
+        ));
+        // When the old columns fail too, the error comes back.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*", "").exit(1)]);
+        assert!(adb.processes(S).await.is_err());
     }
 
     #[tokio::test]

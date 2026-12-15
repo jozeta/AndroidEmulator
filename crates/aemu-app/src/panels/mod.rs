@@ -23,6 +23,7 @@ pub mod logcat;
 pub mod logquery_bar;
 pub mod processes;
 pub mod shell;
+pub mod table;
 pub mod terminal;
 pub mod text;
 pub mod viewer;
@@ -652,6 +653,7 @@ impl Tools {
         let focus_input = std::mem::take(&mut self.focus_input);
         let busy = self.busy.clone();
         self.files.app_context = self.context_package().map(str::to_owned);
+        self.processes.app_context = self.context_package().map(str::to_owned);
         self.files.app_debuggable = self.context_package().and_then(|p| self.apps.debuggable(p));
         if self.logcat.context.as_deref() != self.context_package() {
             self.logcat.context = self.context_package().map(str::to_owned);
@@ -925,6 +927,8 @@ mod tests {
                                 user: "root".into(),
                                 state: "S".into(),
                                 name: format!("p{i}"),
+                                rss_kb: None,
+                                cpu_tenths: None,
                             })
                             .collect(),
                     ));

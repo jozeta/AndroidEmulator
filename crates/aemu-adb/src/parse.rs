@@ -21,6 +21,11 @@ pub struct ProcessInfo {
     /// The state letter of `ps` (R running, S sleeping, ...).
     pub state: String,
     pub name: String,
+    /// Resident memory in KiB (`RSS`), when the device reported it.
+    pub rss_kb: Option<u64>,
+    /// CPU use averaged since the process started (`%CPU`), in tenths of a
+    /// percent (`125` is 12.5 %), when the device reported it.
+    pub cpu_tenths: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,24 +191,121 @@ pub fn parse_apk_paths(out: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parses `ps -A -o PID,PPID,USER,S,NAME` output.
+/// The columns of a `ps` listing, in the order the device printed them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsCol {
+    Pid,
+    Ppid,
+    User,
+    State,
+    Rss,
+    Cpu,
+    /// A column this parser doesn't read (its value is skipped).
+    Other,
+}
+
+/// The column order of the old listing (`PID PPID USER S NAME`), used when
+/// no header line came.
+const PS_OLD_COLUMNS: [PsCol; 4] = [PsCol::Pid, PsCol::Ppid, PsCol::User, PsCol::State];
+
+/// The columns a header line names (all but the last, `NAME`, which keeps
+/// its spaces), or `None` if `line` isn't a `ps` header.
+fn ps_header(line: &str) -> Option<Vec<PsCol>> {
+    let names: Vec<&str> = line.split_whitespace().collect();
+    if names.first() != Some(&"PID") || names.last() != Some(&"NAME") || names.len() > 16 {
+        return None;
+    }
+    let cols: Vec<PsCol> = names[..names.len() - 1]
+        .iter()
+        .map(|n| match *n {
+            "PID" => PsCol::Pid,
+            "PPID" => PsCol::Ppid,
+            "USER" => PsCol::User,
+            "S" => PsCol::State,
+            "RSS" => PsCol::Rss,
+            "%CPU" => PsCol::Cpu,
+            _ => PsCol::Other,
+        })
+        .collect();
+    let has = |c| cols.contains(&c);
+    (has(PsCol::Ppid) && has(PsCol::User) && has(PsCol::State)).then_some(cols)
+}
+
+/// A memory size as `ps` prints it, in KiB: plain digits are KiB; toybox
+/// shortens wide values with a unit (`1.5M`). `None` for anything else.
+fn parse_kib(t: &str) -> Option<u64> {
+    let (number, unit) = match t.char_indices().last()? {
+        (i, c) if c.is_ascii_alphabetic() => (&t[..i], c),
+        _ => (t, 'K'),
+    };
+    let scale: u64 = match unit.to_ascii_uppercase() {
+        'K' => 1,
+        'M' => 1 << 10,
+        'G' => 1 << 20,
+        'T' => 1 << 30,
+        _ => return None,
+    };
+    let tenths = parse_tenths(number)?;
+    u64::from(tenths).checked_mul(scale).map(|v| v / 10)
+}
+
+/// A non-negative decimal (`12.5`, `100`) in tenths (`125`, `1000`); further
+/// digits are cut. `None` for anything else or a value past `u32`.
+fn parse_tenths(t: &str) -> Option<u32> {
+    let (whole, frac) = t.split_once('.').unwrap_or((t, ""));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || !(frac.is_empty() || digits(frac)) {
+        return None;
+    }
+    let tenth = frac.bytes().next().map_or(0, |b| u32::from(b - b'0'));
+    whole
+        .parse::<u32>()
+        .ok()?
+        .checked_mul(10)?
+        .checked_add(tenth)
+}
+
+/// Parses `ps -A -o PID,PPID,USER,S,RSS,%CPU,NAME` output, or the old
+/// `-o PID,PPID,USER,S,NAME` one: a header line says which columns came
+/// (rows before one, or without one, are read in the old order). `RSS` and
+/// `%CPU` that can't be read stay unknown; a row without a pid, parent or
+/// name is skipped.
 pub fn parse_ps(out: &str) -> Vec<ProcessInfo> {
+    let mut cols: Vec<PsCol> = PS_OLD_COLUMNS.to_vec();
     out.lines()
         .filter_map(|l| {
-            let (pid, r) = next_field(l)?;
-            let (ppid, r) = next_field(r)?;
-            let (user, r) = next_field(r)?;
-            let (state, name) = next_field(r)?;
-            let name = name.trim();
+            if let Some(header) = ps_header(l) {
+                cols = header;
+                return None;
+            }
+            let mut rest = l;
+            let (mut pid, mut ppid, mut user, mut state) = (None, None, "", "");
+            let (mut rss_kb, mut cpu_tenths) = (None, None);
+            for col in &cols {
+                let (value, r) = next_field(rest)?;
+                rest = r;
+                match col {
+                    PsCol::Pid => pid = value.parse::<u32>().ok(),
+                    PsCol::Ppid => ppid = value.parse::<u32>().ok(),
+                    PsCol::User => user = value,
+                    PsCol::State => state = value,
+                    PsCol::Rss => rss_kb = parse_kib(value),
+                    PsCol::Cpu => cpu_tenths = parse_tenths(value),
+                    PsCol::Other => {}
+                }
+            }
+            let name = rest.trim();
             if name.is_empty() {
                 return None;
             }
             Some(ProcessInfo {
-                pid: pid.parse().ok()?,
-                ppid: ppid.parse().ok()?,
+                pid: pid?,
+                ppid: ppid?,
                 user: cap(user),
                 state: cap(state),
                 name: cap(name),
+                rss_kb,
+                cpu_tenths,
             })
         })
         .collect()
@@ -597,6 +699,45 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert!(p[0].ends_with("base.apk"));
         assert!(p[1].ends_with("split_config.arm64_v8a.apk"));
+    }
+
+    #[test]
+    fn ps_extended_columns_parse() {
+        let p = parse_ps(PS_A_EXTENDED);
+        assert_eq!(p.len(), 6, "{p:?}");
+        let s = p.iter().find(|x| x.pid == 1830).expect("1830");
+        assert_eq!(
+            (s.ppid, s.user.as_str(), s.state.as_str()),
+            (412, "system", "S")
+        );
+        assert_eq!(s.name, "system_server");
+        assert_eq!(s.rss_kb, Some(312_448));
+        assert_eq!(s.cpu_tenths, Some(125));
+        let n = p.iter().find(|x| x.pid == 4100).expect("4100");
+        assert_eq!(n.name, "com.example.notes:sync");
+        assert_eq!((n.rss_kb, n.cpu_tenths), (Some(51_200), Some(0)));
+        // Odd values stay unknown; the row stays.
+        let odd = parse_ps(
+            "PID PPID USER S RSS %CPU NAME\n 7 1 root S 1.5M 100 a b\n 8 1 root S x -3 c\n 9 1 root S 99999999999999999999 1.25 d\n",
+        );
+        assert_eq!(odd.len(), 3, "{odd:?}");
+        assert_eq!(odd[0].name, "a b");
+        assert_eq!((odd[0].rss_kb, odd[0].cpu_tenths), (Some(1536), Some(1000)));
+        assert_eq!((odd[1].rss_kb, odd[1].cpu_tenths), (None, None));
+        assert_eq!((odd[2].rss_kb, odd[2].cpu_tenths), (None, Some(12)));
+    }
+
+    #[test]
+    fn ps_old_columns_still_parse() {
+        let p = parse_ps(PS_A);
+        assert_eq!(p.len(), 6);
+        assert!(
+            p.iter()
+                .all(|x| x.rss_kb.is_none() && x.cpu_tenths.is_none())
+        );
+        // Without any header, rows are read in the old column order.
+        let p = parse_ps("  12   1 root S adbd\n");
+        assert_eq!((p[0].pid, p[0].name.as_str()), (12, "adbd"));
     }
 
     #[test]

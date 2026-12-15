@@ -20,6 +20,18 @@ pub const PS_A: &str = "  PID  PPID USER           S NAME
  4377     1 shell          S adbd
 ";
 
+/// `ps -A -o PID,PPID,USER,S,RSS,%CPU,NAME`, written from the toybox format
+/// (RSS in KiB, %CPU averaged over the process's life). NOT captured from a
+/// device: check the columns against a live device.
+pub const PS_A_EXTENDED: &str = "  PID  PPID USER           S    RSS %CPU NAME
+    1     0 root           S  11204  0.0 init
+  412     1 root           S 145820  0.3 zygote64
+ 1830   412 system         S 312448 12.5 system_server
+ 4021   412 u0_a190        R  98304  3.1 com.example.notes
+ 4100   412 u0_a190        S  51200  0.0 com.example.notes:sync
+ 4377     1 shell          S   8192  0.0 adbd
+";
+
 pub const LS_LA_SDCARD: &str = "\
 total 52
 drwxrws--- 10 u0_a181 media_rw  3452 2026-12-15 10:02 .
