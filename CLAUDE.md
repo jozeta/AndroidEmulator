@@ -35,7 +35,8 @@ About before the first release.
   `streamScreenshot` at display size. Several devices at once, one window each.
 - **Private adb server** (own port, own `ANDROID_USER_HOME`) plus a "Use with my tools" handoff.
 - M1 shells out to the downloaded `adb` binary on the private port (`-P <port>`) instead of using the
-  `adb_client` crate (revisit for M2 logcat streaming).
+  `adb_client` crate. M2 keeps the adb CLI: logcat and the root shell are streamed from `adb` child
+  processes (`aemu-adb` `stream.rs`); no `adb_client` crate.
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
 - Signing/notarization set up in M1; CA private keys in the OS keystore.
 - Milestones: M1 emulator manager · M2 developer tools · M3a traffic + certificates (= v1.0) ·

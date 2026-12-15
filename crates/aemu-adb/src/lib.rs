@@ -4,8 +4,10 @@
 
 mod ops;
 mod parse;
+mod stream;
 pub use ops::*;
 pub use parse::*;
+pub use stream::*;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

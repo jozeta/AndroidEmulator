@@ -1,0 +1,339 @@
+//! Long-running adb output (logcat, an interactive shell) read line by line.
+//! Device output is untrusted: lossy UTF-8, every line capped, bounded memory.
+
+use std::ffi::OsString;
+use std::process::Stdio;
+
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::ChildStdin;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::{Adb, AdbError, DRAIN_GRACE, MAX_LINE_BYTES, validate_serial};
+
+const CHANNEL_CAPACITY: usize = 1024;
+
+/// Reads one line (without `\n` or a trailing `\r`), keeping at most `max`
+/// bytes in `buf`: the rest of a longer line is read and thrown away, and `…`
+/// is appended. `None` at end of stream with nothing pending.
+async fn read_capped_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let mut cut = false;
+    let mut any = false;
+    loop {
+        let (used, done) = {
+            let chunk = reader.fill_buf().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            any = true;
+            let (line, done) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(i) => (&chunk[..i], true),
+                None => (chunk, false),
+            };
+            let room = max.saturating_sub(buf.len());
+            if line.len() > room {
+                cut = true;
+            }
+            buf.extend_from_slice(&line[..line.len().min(room)]);
+            (line.len() + usize::from(done), done)
+        };
+        reader.consume(used);
+        if done {
+            break;
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    if !cut && buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let mut s = String::from_utf8_lossy(buf).into_owned();
+    if cut {
+        s.push('…');
+    }
+    Ok(Some(s))
+}
+
+async fn pump<R: AsyncRead + Unpin>(reader: R, tx: mpsc::Sender<String>) {
+    let mut reader = BufReader::with_capacity(8192, reader);
+    let mut buf = Vec::new();
+    while let Ok(Some(line)) = read_capped_line(&mut reader, &mut buf, MAX_LINE_BYTES).await {
+        if tx.send(line).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Merged stdout and stderr lines of an adb child process.
+#[derive(Debug)]
+pub struct LineStream {
+    rx: mpsc::Receiver<String>,
+    stdin: Option<ChildStdin>,
+    pid: Option<u32>,
+    /// Dropping this (or sending on it) makes the supervisor kill the child.
+    kill_tx: Option<oneshot::Sender<()>>,
+    supervisor: Option<JoinHandle<()>>,
+}
+
+impl LineStream {
+    /// The next line, or `None` once both pipes are closed.
+    pub async fn next_line(&mut self) -> Option<String> {
+        self.rx.recv().await
+    }
+
+    /// Write `line` and a newline to the child's stdin (streams opened with
+    /// stdin only).
+    pub async fn send_line(&mut self, line: &str) -> Result<(), AdbError> {
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            AdbError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "the stream has no stdin",
+            ))
+        })?;
+        let mut data = Vec::with_capacity(line.len() + 1);
+        data.extend_from_slice(line.as_bytes());
+        data.push(b'\n');
+        stdin.write_all(&data).await?;
+        stdin.flush().await?;
+        Ok(())
+    }
+
+    /// Kill the child and wait until it is gone and the readers have stopped.
+    /// Never waits for a grandchild that kept a pipe open.
+    pub async fn kill(&mut self) {
+        self.stdin = None;
+        if let Some(tx) = self.kill_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.supervisor.take() {
+            let _ = h.await;
+        }
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
+    }
+
+    /// Process id of the child, if it was known at spawn.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+}
+
+impl Adb {
+    /// Start adb with `args` (same setup as every other call) and read its
+    /// output line by line. With `with_stdin` the child's stdin is piped for
+    /// [`LineStream::send_line`].
+    pub async fn spawn_lines(
+        &self,
+        args: Vec<OsString>,
+        with_stdin: bool,
+    ) -> Result<LineStream, AdbError> {
+        let mut cmd = self.command(&args);
+        if with_stdin {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd.spawn().map_err(AdbError::Spawn)?;
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            let _ = child.kill().await;
+            return Err(AdbError::Spawn(std::io::Error::other("no pipes")));
+        };
+        let stdin = child.stdin.take();
+        let pid = child.id();
+        let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let readers = [
+            tokio::spawn(pump(stdout, tx.clone())),
+            tokio::spawn(pump(stderr, tx)),
+        ];
+        let (kill_tx, kill_rx) = oneshot::channel::<()>();
+        let supervisor = tokio::spawn(async move {
+            tokio::select! {
+                _ = child.wait() => {
+                    // A daemon may hold the pipes open after adb exited:
+                    // give the readers a moment, then stop them.
+                    tokio::time::sleep(DRAIN_GRACE).await;
+                }
+                // A message or a dropped handle both mean: stop now.
+                _ = kill_rx => {
+                    let _ = child.kill().await;
+                }
+            }
+            for r in &readers {
+                r.abort();
+            }
+        });
+        Ok(LineStream {
+            rx,
+            stdin,
+            pid,
+            kill_tx: Some(kill_tx),
+            supervisor: Some(supervisor),
+        })
+    }
+
+    /// `adb -s <serial> logcat -v threadtime -T 2000`, line by line.
+    pub async fn logcat(&self, serial: &str) -> Result<LineStream, AdbError> {
+        validate_serial(serial)?;
+        let args = ["-s", serial, "logcat", "-v", "threadtime", "-T", "2000"];
+        self.spawn_lines(args.iter().map(OsString::from).collect(), false)
+            .await
+    }
+
+    /// An interactive device shell (`adb -s <serial> shell -T`) with stdin.
+    pub async fn shell_session(&self, serial: &str) -> Result<LineStream, AdbError> {
+        validate_serial(serial)?;
+        let args = ["-s", serial, "shell", "-T"];
+        self.spawn_lines(args.iter().map(OsString::from).collect(), true)
+            .await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn adb(dir: &Path, body: &str) -> (Adb, std::path::PathBuf) {
+        let (bin, log) = aemu_testkit::scripts::fake_adb(dir, body);
+        (Adb::new(bin, 5137, vec![]), log)
+    }
+
+    async fn all(s: &mut LineStream) -> Vec<String> {
+        let mut v = Vec::new();
+        while let Some(l) = tokio::time::timeout(Duration::from_secs(5), s.next_line())
+            .await
+            .expect("stream hung")
+        {
+            v.push(l);
+        }
+        v
+    }
+
+    #[tokio::test]
+    async fn spawn_lines_yields_stdout_and_stderr_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "echo a\necho b >&2");
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        let mut lines = all(&mut s).await;
+        lines.sort();
+        assert_eq!(lines, ["a", "b"]);
+        assert!(s.pid().is_some());
+    }
+
+    #[tokio::test]
+    async fn long_lines_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "head -c 100000 /dev/zero | tr '\\0' 'x'; echo; echo next";
+        let (adb, _) = adb(dir.path(), body);
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        let first = s.next_line().await.unwrap();
+        assert!(first.len() <= MAX_LINE_BYTES + 3, "{}", first.len());
+        assert!(first.ends_with('…'));
+        assert_eq!(s.next_line().await.unwrap(), "next");
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_is_replaced_and_cr_stripped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "printf '\\377ok\\r\\n'");
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        let l = s.next_line().await.unwrap();
+        assert!(l.contains("ok") && l.contains('\u{FFFD}'));
+        assert!(!l.contains('\r'));
+        assert_eq!(s.next_line().await, None);
+    }
+
+    #[tokio::test]
+    async fn final_line_without_newline_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "printf 'tail'");
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        assert_eq!(all(&mut s).await, ["tail"]);
+    }
+
+    #[tokio::test]
+    async fn logcat_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, log) = adb(dir.path(), "");
+        let mut s = adb.logcat("emulator-5554").await.unwrap();
+        assert_eq!(all(&mut s).await, Vec::<String>::new());
+        assert_eq!(
+            aemu_testkit::scripts::argv(&log).join(" "),
+            "-P 5137 -s emulator-5554 logcat -v threadtime -T 2000"
+        );
+        assert!(matches!(
+            adb.logcat("-x").await,
+            Err(AdbError::InvalidSerial)
+        ));
+    }
+
+    #[tokio::test]
+    async fn shell_session_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, log) = adb(dir.path(), "while read -r l; do echo \"out:$l\"; done");
+        let mut s = adb.shell_session("emulator-5554").await.unwrap();
+        s.send_line("echo hi").await.unwrap();
+        assert_eq!(s.next_line().await.unwrap(), "out:echo hi");
+        let argv = aemu_testkit::scripts::argv(&log);
+        let i = argv.iter().position(|a| a == "shell").unwrap();
+        assert_eq!(argv[i + 1], "-T");
+        s.kill().await;
+    }
+
+    #[tokio::test]
+    async fn send_line_without_stdin_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "");
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        assert!(s.send_line("x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn kill_ends_the_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "exec sleep 600");
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        let started = Instant::now();
+        s.kill().await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(s.next_line().await, None);
+    }
+
+    #[tokio::test]
+    async fn kill_does_not_wait_for_a_child_holding_the_pipes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "echo up\nsleep 30 &\nwait");
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        assert_eq!(s.next_line().await.unwrap(), "up");
+        let started = Instant::now();
+        s.kill().await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(s.next_line().await, None);
+    }
+
+    #[tokio::test]
+    async fn end_of_stream_is_not_held_by_a_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "sleep 30 &\necho done");
+        let mut s = adb.spawn_lines(vec![], false).await.unwrap();
+        let started = Instant::now();
+        assert_eq!(all(&mut s).await, ["done"]);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn read_capped_line_bounds_memory() {
+        let data = vec![b'y'; 1_000_000];
+        let mut r = BufReader::with_capacity(4096, &data[..]);
+        let mut buf = Vec::new();
+        let l = read_capped_line(&mut r, &mut buf, 100).await.unwrap();
+        assert_eq!(l.unwrap().len(), 100 + 3);
+        assert!(buf.capacity() < 10_000);
+        assert_eq!(read_capped_line(&mut r, &mut buf, 100).await.unwrap(), None);
+    }
+}
