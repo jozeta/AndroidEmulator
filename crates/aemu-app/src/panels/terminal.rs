@@ -1,0 +1,617 @@
+//! The terminal's state: a character grid fed with the shell's output bytes.
+//!
+//! The output is untrusted. `vt100` does the parsing; this wrapper decides
+//! what the device may cause:
+//! - clipboard writes and reads (OSC 52), window titles and icons (OSC 0/1/2),
+//!   hyperlinks, working-directory reports, DCS/sixel/graphics, resize
+//!   requests (`CSI 8 ; r ; c t`) and mouse reporting are ignored;
+//! - the only answers sent back are the cursor-position report, the
+//!   "terminal OK" status and the primary device attributes, which programs
+//!   like `vi` and `less` wait for. They hold numbers from our own state and
+//!   fixed text, never anything the device chose, and are capped;
+//! - how much is parsed per frame, how much waits, the grid size and the
+//!   scrollback are all capped;
+//! - control and invisible characters never reach the drawn text.
+
+use egui::Color32;
+use std::collections::VecDeque;
+use std::num::NonZeroU16;
+use vt100::{Callbacks, Color, Parser, Screen};
+
+/// The largest grid (see the spec: columns, rows).
+pub const MAX_COLS: u16 = 500;
+pub const MAX_ROWS: u16 = 200;
+/// The smallest grid the panel is laid out for.
+pub const MIN_COLS: u16 = 20;
+pub const MIN_ROWS: u16 = 4;
+/// Lines kept above the screen.
+pub const SCROLLBACK: usize = 5_000;
+/// The most output bytes parsed in one frame.
+pub const FRAME_BYTES: usize = 256 * 1024;
+/// The most output bytes waiting to be parsed; more is dropped and counted.
+pub const PENDING_MAX: usize = 2 * 1024 * 1024;
+/// The most reply bytes kept per parse (answers to the device's queries).
+const REPLY_MAX: usize = 256;
+
+pub const DEFAULT_FG: Color32 = Color32::from_rgb(0xe4, 0xe6, 0xe8);
+pub const DEFAULT_BG: Color32 = Color32::from_rgb(0x0f, 0x12, 0x17);
+
+const ANSI: [(u8, u8, u8); 16] = [
+    (0x2e, 0x34, 0x36),
+    (0xcc, 0x33, 0x33),
+    (0x4e, 0x9a, 0x06),
+    (0xc4, 0xa0, 0x00),
+    (0x34, 0x65, 0xa4),
+    (0x75, 0x50, 0x7b),
+    (0x06, 0x98, 0x9a),
+    (0xd3, 0xd7, 0xcf),
+    (0x55, 0x57, 0x53),
+    (0xef, 0x29, 0x29),
+    (0x8a, 0xe2, 0x34),
+    (0xfc, 0xe9, 0x4f),
+    (0x72, 0x9f, 0xcf),
+    (0xad, 0x7f, 0xa8),
+    (0x34, 0xe2, 0xe2),
+    (0xee, 0xee, 0xec),
+];
+
+/// Collects the answers the device's queries get (see the module docs). Every
+/// other callback keeps its default: it does nothing.
+#[derive(Default)]
+pub struct Responder {
+    replies: Vec<u8>,
+}
+
+impl Responder {
+    fn reply(&mut self, bytes: &[u8]) {
+        if self.replies.len() + bytes.len() <= REPLY_MAX {
+            self.replies.extend_from_slice(bytes);
+        }
+    }
+}
+
+impl Callbacks for Responder {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut Screen,
+        i1: Option<u8>,
+        _i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+        match (i1, c) {
+            // Device status: "OK", and where the cursor is.
+            (None, 'n') if first == 5 => self.reply(b"\x1b[0n"),
+            (None, 'n') if first == 6 => {
+                let (row, col) = screen.cursor_position();
+                self.reply(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
+            }
+            // Primary device attributes: a VT100 with advanced video.
+            (None, 'c') if first == 0 => self.reply(b"\x1b[?1;2c"),
+            _ => {}
+        }
+    }
+}
+
+/// One stretch of cells in a row that is drawn the same way.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    pub col: u16,
+    /// How many cells it covers.
+    pub cells: u16,
+    pub text: String,
+    pub fg: Color32,
+    /// `None` is the terminal's own background.
+    pub bg: Option<Color32>,
+    pub underline: bool,
+    pub italic: bool,
+}
+
+/// A selection in viewport cells, as (row, column) of its two ends.
+pub type Selection = ((u16, u16), (u16, u16));
+
+pub struct Terminal {
+    parser: Parser<Responder>,
+    pending: VecDeque<Vec<u8>>,
+    pending_bytes: usize,
+    skipped: usize,
+    pub selection: Option<Selection>,
+}
+
+impl std::fmt::Debug for Terminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (rows, cols) = self.size();
+        write!(f, "Terminal({rows}x{cols})")
+    }
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        Self::new(24, 80)
+    }
+}
+
+fn nz(n: u16, min: u16, max: u16) -> NonZeroU16 {
+    NonZeroU16::new(n.clamp(min, max)).unwrap_or(NonZeroU16::MIN)
+}
+
+impl Terminal {
+    pub fn new(rows: u16, cols: u16) -> Self {
+        Terminal {
+            parser: Parser::new_with_callbacks(
+                nz(rows, MIN_ROWS, MAX_ROWS),
+                nz(cols, MIN_COLS, MAX_COLS),
+                SCROLLBACK,
+                Responder::default(),
+            ),
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            skipped: 0,
+            selection: None,
+        }
+    }
+
+    /// (rows, columns).
+    pub fn size(&self) -> (u16, u16) {
+        let (r, c) = self.parser.screen().size();
+        (r.get(), c.get())
+    }
+
+    /// The grid that fits `width` x `height` points of cells `cell` big,
+    /// within the caps: (rows, columns).
+    pub fn fit(width: f32, height: f32, cell: egui::Vec2) -> (u16, u16) {
+        let cols = (width / cell.x.max(1.0))
+            .floor()
+            .clamp(0.0, f32::from(MAX_COLS)) as u16;
+        let rows = (height / cell.y.max(1.0))
+            .floor()
+            .clamp(0.0, f32::from(MAX_ROWS)) as u16;
+        (
+            rows.clamp(MIN_ROWS, MAX_ROWS),
+            cols.clamp(MIN_COLS, MAX_COLS),
+        )
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        self.parser
+            .set_size(nz(rows, MIN_ROWS, MAX_ROWS), nz(cols, MIN_COLS, MAX_COLS));
+        self.selection = None;
+    }
+
+    /// Queues output bytes for [`pump`](Self::pump). Past [`PENDING_MAX`] they
+    /// are dropped and counted.
+    pub fn feed(&mut self, bytes: Vec<u8>) {
+        if self.pending_bytes + bytes.len() > PENDING_MAX {
+            self.skipped += bytes.len();
+            return;
+        }
+        self.pending_bytes += bytes.len();
+        self.pending.push_back(bytes);
+    }
+
+    /// Whether output waits to be parsed.
+    #[cfg(test)]
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || self.skipped > 0
+    }
+
+    /// Parses up to `budget` queued bytes; true if more are waiting.
+    pub fn pump(&mut self, budget: usize) -> bool {
+        let mut left = budget;
+        if self.skipped > 0 && left > 0 {
+            let note = format!(
+                "\x18\x1b[0m\r\n[{} bytes skipped, the screen was too slow]\r\n",
+                self.skipped
+            );
+            self.skipped = 0;
+            self.parser.process(note.as_bytes());
+        }
+        while left > 0 {
+            let Some(mut chunk) = self.pending.pop_front() else {
+                break;
+            };
+            self.selection = None;
+            if chunk.len() > left {
+                let rest = chunk.split_off(left);
+                self.pending.push_front(rest);
+            }
+            left -= chunk.len();
+            self.pending_bytes -= chunk.len();
+            self.parser.process(&chunk);
+        }
+        !self.pending.is_empty()
+    }
+
+    /// Parses `bytes` now, past the queue.
+    #[cfg(test)]
+    pub fn process(&mut self, bytes: &[u8]) {
+        self.parser.process(bytes);
+    }
+
+    /// The answers to the queries seen since the last call.
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.parser.callbacks_mut().replies)
+    }
+
+    pub fn screen(&self) -> &Screen {
+        self.parser.screen()
+    }
+
+    /// Whether the program wants arrows as `ESC O A` (application cursor).
+    pub fn app_cursor(&self) -> bool {
+        self.screen().application_cursor()
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.screen().bracketed_paste()
+    }
+
+    pub fn alternate_screen(&self) -> bool {
+        self.screen().alternate_screen()
+    }
+
+    /// Scrolls the view `rows` up (negative: down); 0 follows the output.
+    pub fn scroll_by(&mut self, rows: i32) {
+        let now = self.screen().scrollback() as i64;
+        let to = (now + i64::from(rows)).max(0) as usize;
+        self.parser.screen_mut().set_scrollback(to);
+        self.selection = None;
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.parser.screen_mut().set_scrollback(0);
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        self.parser.screen_mut().clear_scrollback();
+        self.selection = None;
+    }
+
+    /// The text of the selection, rows joined by line breaks.
+    pub fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.selection?;
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let text = self
+            .screen()
+            .contents_between(start.0, start.1, end.0, end.1.saturating_add(1));
+        let text = text
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The runs of viewport row `row` (see [`Run`]), left to right.
+    pub fn row_runs(&self, row: u16) -> Vec<Run> {
+        let screen = self.screen();
+        let (_, cols) = self.size();
+        let mut runs: Vec<Run> = Vec::new();
+        let mut col = 0;
+        while col < cols {
+            let Some(cell) = screen.cell(row, col) else {
+                break;
+            };
+            if cell.is_wide_continuation() {
+                col += 1;
+                continue;
+            }
+            let (mut fg, mut bg) = (
+                resolve(cell.fgcolor(), true, cell.bold()),
+                resolve(cell.bgcolor(), false, false),
+            );
+            if cell.inverse() {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if cell.dim() {
+                fg = fg.gamma_multiply(0.6);
+            }
+            let bg = (bg != DEFAULT_BG).then_some(bg);
+            let wide = cell.is_wide();
+            let text = plain_cell(cell.contents());
+            let ascii = text.len() == 1 && !wide;
+            let cells = if wide { 2 } else { 1 };
+            let join = ascii
+                && runs.last().is_some_and(|r| {
+                    r.col + r.cells == col
+                        && r.fg == fg
+                        && r.bg == bg
+                        && r.underline == cell.underline()
+                        && r.italic == cell.italic()
+                        && r.text.len() == usize::from(r.cells)
+                        && r.text.is_ascii()
+                });
+            if join && let Some(last) = runs.last_mut() {
+                last.text.push_str(&text);
+                last.cells += 1;
+            } else {
+                runs.push(Run {
+                    col,
+                    cells,
+                    text,
+                    fg,
+                    bg,
+                    underline: cell.underline(),
+                    italic: cell.italic(),
+                });
+            }
+            col += cells;
+        }
+        runs
+    }
+}
+
+/// A cell's text as it may be drawn: a blank cell is a space, control
+/// characters show as their pictures, and invisible and direction-changing
+/// characters are replaced by a visible placeholder (so a cell never shows
+/// nothing, and never changes how its neighbours read).
+fn plain_cell(contents: &str) -> String {
+    if contents.is_empty() {
+        return " ".to_string();
+    }
+    let mut out = String::with_capacity(contents.len());
+    for c in contents.chars() {
+        let one = c.to_string();
+        let plain = aemu_core::sanitize_line(&one, false);
+        if plain.is_empty() {
+            out.push('\u{fffd}');
+        } else {
+            out.push_str(&plain);
+        }
+    }
+    out
+}
+
+fn resolve(c: Color, foreground: bool, bold: bool) -> Color32 {
+    match c {
+        Color::Default => {
+            if foreground {
+                DEFAULT_FG
+            } else {
+                DEFAULT_BG
+            }
+        }
+        Color::Idx(i) => {
+            // Bold brightens the eight base colours.
+            let i = if bold && foreground && i < 8 {
+                i + 8
+            } else {
+                i
+            };
+            indexed(i)
+        }
+        Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+fn indexed(i: u8) -> Color32 {
+    match i {
+        0..=15 => {
+            let (r, g, b) = ANSI[usize::from(i)];
+            Color32::from_rgb(r, g, b)
+        }
+        16..=231 => {
+            let n = i - 16;
+            let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+            Color32::from_rgb(level(n / 36), level((n / 6) % 6), level(n % 6))
+        }
+        232..=255 => {
+            let v = 8 + 10 * (i - 232);
+            Color32::from_rgb(v, v, v)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term(bytes: &[u8]) -> Terminal {
+        let mut t = Terminal::new(24, 80);
+        t.process(bytes);
+        t
+    }
+
+    fn row_text(t: &Terminal, row: u16) -> String {
+        t.row_runs(row)
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn text_lands_in_the_grid_and_the_cursor_follows() {
+        let t = term(b"hello\r\nworld");
+        assert_eq!(row_text(&t, 0), "hello");
+        assert_eq!(row_text(&t, 1), "world");
+        assert_eq!(t.screen().cursor_position(), (1, 5));
+    }
+
+    #[test]
+    fn colours_16_256_and_truecolor_and_attributes() {
+        let t = term(b"\x1b[31mR\x1b[38;5;21mB\x1b[38;2;1;2;3mT\x1b[0m\x1b[1;32mG\x1b[0m\x1b[4mU\x1b[0m\x1b[7mI\x1b[0m");
+        let runs = t.row_runs(0);
+        let by = |c: u16| runs.iter().find(|r| r.col == c).unwrap().clone();
+        assert_eq!(by(0).fg, indexed(1));
+        assert_eq!(by(1).fg, Color32::from_rgb(0, 0, 255), "256-colour cube");
+        assert_eq!(by(2).fg, Color32::from_rgb(1, 2, 3));
+        assert_eq!(by(3).fg, indexed(10), "bold brightens");
+        assert!(by(4).underline);
+        // Inverse swaps the defaults.
+        assert_eq!(by(5).bg, Some(DEFAULT_FG));
+        assert_eq!(by(5).fg, DEFAULT_BG);
+        // Same style joins into one run.
+        let t = term(b"abc");
+        assert_eq!(t.row_runs(0).iter().filter(|r| r.text != " ").count(), 1);
+    }
+
+    #[test]
+    fn cursor_movement_and_erasing() {
+        let t = term(b"abcdef\x1b[3D\x1b[KXY\x1b[2;5Hz");
+        assert_eq!(row_text(&t, 0), "abcXY");
+        assert_eq!(row_text(&t, 1), "    z");
+        let t = term(b"one\r\ntwo\x1b[2J\x1b[Hnew");
+        assert_eq!(row_text(&t, 0), "new");
+        assert_eq!(row_text(&t, 1), "");
+    }
+
+    #[test]
+    fn alternate_screen_comes_and_goes() {
+        let mut t = term(b"main");
+        assert!(!t.alternate_screen());
+        t.process(b"\x1b[?1049hvi here");
+        assert!(t.alternate_screen());
+        assert_eq!(row_text(&t, 0), "vi here");
+        t.process(b"\x1b[?1049l");
+        assert!(!t.alternate_screen());
+        assert_eq!(row_text(&t, 0), "main");
+    }
+
+    #[test]
+    fn modes_programs_ask_for_are_tracked() {
+        let mut t = term(b"");
+        assert!(!t.app_cursor() && !t.bracketed_paste());
+        t.process(b"\x1b[?1h\x1b[?2004h");
+        assert!(t.app_cursor() && t.bracketed_paste());
+    }
+
+    #[test]
+    fn lines_scroll_into_a_capped_scrollback() {
+        let mut t = Terminal::new(10, 40);
+        for i in 0..(SCROLLBACK + 50) {
+            t.process(format!("line{i}\r\n").as_bytes());
+        }
+        assert_eq!(t.screen().scrollback_len(), SCROLLBACK);
+        t.scroll_by(3);
+        assert_eq!(t.screen().scrollback(), 3);
+        t.scroll_to_bottom();
+        assert_eq!(t.screen().scrollback(), 0);
+        t.clear_scrollback();
+        assert_eq!(t.screen().scrollback_len(), 0);
+    }
+
+    #[test]
+    fn the_grid_is_capped() {
+        let mut t = Terminal::new(10_000, 10_000);
+        assert_eq!(t.size(), (MAX_ROWS, MAX_COLS));
+        t.resize(1, 1);
+        assert_eq!(t.size(), (MIN_ROWS, MIN_COLS));
+        // The device can't ask for a size.
+        t.process(b"\x1b[8;100;200t");
+        assert_eq!(t.size(), (MIN_ROWS, MIN_COLS));
+        assert_eq!(
+            Terminal::fit(8.0 * 100.0, 16.0 * 30.0, egui::vec2(8.0, 16.0)),
+            (30, 100)
+        );
+        assert_eq!(
+            Terminal::fit(1e6, 1e6, egui::vec2(8.0, 16.0)),
+            (MAX_ROWS, MAX_COLS)
+        );
+    }
+
+    #[test]
+    fn only_the_known_queries_are_answered_with_our_own_numbers() {
+        let mut t = term(b"\x1b[3;7H");
+        t.process(b"\x1b[6n");
+        assert_eq!(t.take_replies(), b"\x1b[3;7R");
+        t.process(b"\x1b[5n\x1b[c");
+        assert_eq!(t.take_replies(), b"\x1b[0n\x1b[?1;2c");
+        assert!(t.take_replies().is_empty(), "taken once");
+        // Everything else gets no answer: other reports, version and
+        // title queries, window reports, secondary attributes.
+        t.process(b"\x1b[>c\x1b[=c\x1b[18t\x1b[21t\x1b[?6n\x1b[1x\x1bZ\x1b]4;1;?\x07\x1b]10;?\x07\x1bP$qm\x1b\\");
+        assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn a_flood_of_queries_cannot_make_a_flood_of_answers() {
+        let mut t = term(b"");
+        t.process(&b"\x1b[6n".repeat(10_000));
+        assert!(t.take_replies().len() <= REPLY_MAX);
+    }
+
+    #[test]
+    fn clipboard_titles_links_and_other_osc_do_nothing() {
+        let mut t = term(b"a");
+        t.process(b"\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07\x1b]0;evil title\x07\x1b]2;x\x1b\\\x1b]8;;http://evil.example\x07link\x1b]8;;\x07\x1b]7;file:///etc\x07");
+        // Only the link's visible text is drawn; nothing is answered.
+        assert_eq!(row_text(&t, 0), "alink");
+        assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn graphics_strings_draw_nothing() {
+        let t = term(b"x\x1bPq#0;2;0;0;0#0~~~~\x1b\\y\x1b_Gf=24;AAAA\x1b\\z");
+        assert_eq!(row_text(&t, 0), "xyz");
+    }
+
+    #[test]
+    fn control_and_direction_characters_never_reach_the_text() {
+        let t = term("a\u{202e}b\u{200b}c\u{2066}d\u{85}e\u{7}f".as_bytes());
+        let text: String = t.row_runs(0).iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            !text.contains(['\u{202e}', '\u{200b}', '\u{2066}', '\u{85}', '\u{7}']),
+            "{text:?}"
+        );
+        for r in t.row_runs(0) {
+            assert!(!r.text.chars().any(char::is_control), "{:?}", r.text);
+        }
+        assert_eq!(plain_cell("\u{1b}"), "\u{241b}");
+        assert_eq!(plain_cell("\u{202e}"), "\u{fffd}");
+        assert_eq!(plain_cell(""), " ");
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells_and_their_own_run() {
+        let t = term("a日b".as_bytes());
+        let runs = t.row_runs(0);
+        let wide = runs.iter().find(|r| r.text == "日").unwrap();
+        assert_eq!((wide.col, wide.cells), (1, 2));
+        assert!(runs.iter().any(|r| r.text.starts_with('b') && r.col == 3));
+    }
+
+    #[test]
+    fn parsing_is_capped_per_frame_and_the_rest_waits() {
+        let mut t = Terminal::new(24, 80);
+        t.feed(vec![b'x'; FRAME_BYTES * 3]);
+        assert!(t.has_pending());
+        assert!(t.pump(FRAME_BYTES), "two thirds are left");
+        assert!(t.pump(FRAME_BYTES), "one third is left");
+        assert!(!t.pump(FRAME_BYTES));
+        assert!(!t.has_pending());
+    }
+
+    #[test]
+    fn what_waits_is_capped_and_the_drop_is_shown() {
+        let mut t = Terminal::new(24, 80);
+        for _ in 0..(PENDING_MAX / FRAME_BYTES + 4) {
+            t.feed(vec![b'x'; FRAME_BYTES]);
+        }
+        assert!(t.pending_bytes <= PENDING_MAX);
+        assert!(t.skipped > 0);
+        // The note is the first thing parsed after the drop.
+        t.pump(1);
+        let text = t.screen().contents();
+        assert!(text.contains("bytes skipped"), "{text:?}");
+    }
+
+    #[test]
+    fn a_selection_copies_its_text() {
+        let mut t = term(b"hello world\r\nsecond line");
+        t.selection = Some(((0, 6), (1, 5)));
+        assert_eq!(t.selected_text().as_deref(), Some("world\nsecond"));
+        t.selection = Some(((0, 0), (0, 4)));
+        assert_eq!(t.selected_text().as_deref(), Some("hello"));
+        t.selection = Some(((0, 4), (0, 0)));
+        assert_eq!(
+            t.selected_text().as_deref(),
+            Some("hello"),
+            "either direction"
+        );
+        t.selection = None;
+        assert_eq!(t.selected_text(), None);
+    }
+}

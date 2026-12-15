@@ -60,7 +60,7 @@ pub fn shortcut_text(s: &Shortcut) -> String {
     text_for(s, cfg!(target_os = "macos"))
 }
 
-fn text_for(s: &Shortcut, mac: bool) -> String {
+pub(crate) fn text_for(s: &Shortcut, mac: bool) -> String {
     let key = match (s.key, mac) {
         (Key::ArrowUp, true) => "↑",
         (Key::ArrowDown, true) => "↓",

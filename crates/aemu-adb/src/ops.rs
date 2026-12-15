@@ -132,6 +132,12 @@ pub fn validate_remote_path(p: &str) -> Result<(), AdbError> {
     }
 }
 
+/// Whether a failed `kill` says that the process does not exist (any other
+/// failure of it is a real error).
+fn process_gone(e: &AdbError) -> bool {
+    matches!(e, AdbError::Failed { stderr, .. } if stderr.contains("No such process"))
+}
+
 fn validate_package(pkg: &str) -> Result<(), AdbError> {
     if valid_package_name(pkg) {
         Ok(())
@@ -307,14 +313,23 @@ impl Adb {
         grace: Duration,
     ) -> Result<KillOutcome, AdbError> {
         let pid = pid.to_string();
-        self.shell(serial, &["kill", &pid]).await?;
-        if !self.alive_within(serial, &pid, grace).await {
+        match self.shell(serial, &["kill", &pid]).await {
+            Ok(_) => {}
+            // Already gone.
+            Err(e) if process_gone(&e) => return Ok(KillOutcome::Stopped),
+            Err(e) => return Err(e),
+        }
+        if !self.alive_within(serial, &pid, grace).await? {
             return Ok(KillOutcome::Stopped);
         }
-        self.shell(serial, &["kill", "-9", &pid]).await?;
+        match self.shell(serial, &["kill", "-9", &pid]).await {
+            Ok(_) => {}
+            Err(e) if process_gone(&e) => return Ok(KillOutcome::Stopped),
+            Err(e) => return Err(e),
+        }
         if self
             .alive_within(serial, &pid, grace.min(KILL_RECHECK))
-            .await
+            .await?
         {
             Ok(KillOutcome::StillRunning)
         } else {
@@ -323,15 +338,23 @@ impl Adb {
     }
 
     /// Whether the process is still alive after up to `wait`, checked every
-    /// 250 ms (`kill -0` fails once it is gone).
-    async fn alive_within(&self, serial: &str, pid: &str, wait: Duration) -> bool {
+    /// 250 ms (`kill -0` fails with "No such process" once it is gone). Any
+    /// other failure (adb, the device) is an error, not an answer.
+    async fn alive_within(
+        &self,
+        serial: &str,
+        pid: &str,
+        wait: Duration,
+    ) -> Result<bool, AdbError> {
         let end = tokio::time::Instant::now() + wait;
         loop {
-            if self.shell(serial, &["kill", "-0", pid]).await.is_err() {
-                return false;
+            match self.shell(serial, &["kill", "-0", pid]).await {
+                Ok(_) => {}
+                Err(e) if process_gone(&e) => return Ok(false),
+                Err(e) => return Err(e),
             }
             if tokio::time::Instant::now() >= end {
-                return true;
+                return Ok(true);
             }
             tokio::time::sleep(Duration::from_millis(250).min(wait)).await;
         }
@@ -636,11 +659,13 @@ mod tests {
     }
 
     const ALIVE: &str = "*\"'kill' '-0' '42'\"*";
+    /// What the device prints when `kill` finds no such process.
+    const GONE: &str = "echo 'kill: 42: No such process' >&2";
 
     #[tokio::test]
     async fn a_process_that_ends_after_sigterm_is_stopped() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok(ALIVE, "").exit(1)]);
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok(ALIVE, "").then(GONE).exit(1)]);
         let out = adb
             .terminate_process(S, 42, Duration::from_millis(300))
             .await;
@@ -659,7 +684,8 @@ mod tests {
         let flag = tmp.path().join("killed");
         let rules = [
             AdbRule::ok("*\"'kill' '-9' '42'\"*", "").then(&format!("touch '{}'", flag.display())),
-            AdbRule::ok(ALIVE, "").then(&format!("[ -e '{}' ] && exit 1", flag.display())),
+            AdbRule::ok(ALIVE, "")
+                .then(&format!("[ -e '{}' ] && {GONE} && exit 1", flag.display())),
         ];
         let (adb, log) = adb_with(tmp.path(), &rules);
         let out = adb
@@ -677,6 +703,34 @@ mod tests {
             .terminate_process(S, 42, Duration::from_millis(300))
             .await;
         assert_eq!(out.expect("kill"), KillOutcome::StillRunning);
+    }
+
+    #[tokio::test]
+    async fn a_failing_check_that_is_not_about_the_process_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // The check itself fails (the device went away): not "Stopped".
+        let rules = [AdbRule::ok(ALIVE, "")
+            .then("echo 'error: device offline' >&2")
+            .exit(1)];
+        let (adb, _) = adb_with(tmp.path(), &rules);
+        let out = adb
+            .terminate_process(S, 42, Duration::from_millis(300))
+            .await;
+        assert!(
+            matches!(&out, Err(AdbError::Failed { stderr, .. }) if stderr.contains("offline")),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_process_that_is_already_gone_when_killed_counts_as_stopped() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rules = [AdbRule::ok("*\"'kill' '42'\"*", "").then(GONE).exit(1)];
+        let (adb, _) = adb_with(tmp.path(), &rules);
+        let out = adb
+            .terminate_process(S, 42, Duration::from_millis(300))
+            .await;
+        assert_eq!(out.expect("kill"), KillOutcome::Stopped);
     }
 
     #[tokio::test]

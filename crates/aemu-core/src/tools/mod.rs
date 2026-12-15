@@ -164,6 +164,12 @@ impl ToolCommand {
         })
     }
 
+    /// Whether a cancelled transfer is left to stop by itself (it cleans up
+    /// what it left behind) instead of being aborted.
+    fn stops_itself(&self) -> bool {
+        matches!(self, ToolCommand::PullFolder(_) | ToolCommand::Push { .. })
+    }
+
     /// Whether this is a file transfer (one at a time, with progress and Cancel).
     fn is_transfer(&self) -> bool {
         matches!(
@@ -261,6 +267,49 @@ pub enum ToolUpdate {
 tokio::task_local! {
     /// The byte counter of the transfer a task runs (see `Target::progress`).
     static PROGRESS: std::sync::Arc<std::sync::atomic::AtomicU64>;
+    /// The cancel signal of the transfer a task runs.
+    static CANCEL: std::sync::Arc<Cancel>;
+}
+
+/// A request to stop a transfer: a flag for blocking code and a wake-up for
+/// async code.
+#[derive(Default)]
+pub(crate) struct Cancel {
+    flag: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Cancel {
+    pub(crate) fn cancel(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// The flag, for blocking code to look at between steps.
+    pub(crate) fn flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.flag
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Completes once the transfer is cancelled.
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            let waiting = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            waiting.await;
+        }
+    }
+}
+
+/// The cancel signal of the running transfer (a fresh, never-set one when the
+/// code doesn't run as a transfer).
+pub(crate) fn cancel_signal() -> std::sync::Arc<Cancel> {
+    CANCEL.try_with(Clone::clone).unwrap_or_default()
 }
 
 /// A running device as the tools reach it.
@@ -476,7 +525,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 emit(core, &id, ToolUpdate::Done("Cancelled".into()));
             }
             for t in cancelled {
-                if let Some(task) = t.task {
+                t.cancel.cancel();
+                if let Some(task) = t.task
+                    && !t.graceful
+                {
                     task.abort();
                 }
                 emit(core, &id, ToolUpdate::ActionEnded(t.key));
@@ -535,14 +587,22 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         let epoch = next_epoch();
         let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let key = action_key.clone().unwrap_or_default();
+        let cancel = std::sync::Arc::new(Cancel::default());
         match core.live().get_mut(&id) {
             Some(l) => {
-                l.transfers
-                    .insert(epoch, crate::state::TransferHandle { task: None, key });
+                l.transfers.insert(
+                    epoch,
+                    crate::state::TransferHandle {
+                        task: None,
+                        key,
+                        cancel: cancel.clone(),
+                        graceful: cmd.stops_itself(),
+                    },
+                );
             }
             None => return,
         }
-        Some((epoch, bytes))
+        Some((epoch, bytes, cancel))
     } else {
         None
     };
@@ -558,9 +618,16 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             if needs_go && go_rx.await.is_err() {
                 return;
             }
-            let ticks = transfer.as_ref().map(|(_, bytes)| bytes.clone());
+            let ticks = transfer.as_ref().map(|(_, bytes, _)| bytes.clone());
             let counter = ticks.clone().unwrap_or_default();
-            let work = PROGRESS.scope(counter, run(&core, &id, cmd, ticket));
+            let signal = transfer
+                .as_ref()
+                .map(|(_, _, c)| c.clone())
+                .unwrap_or_default();
+            let work = CANCEL.scope(
+                signal,
+                PROGRESS.scope(counter, run(&core, &id, cmd, ticket)),
+            );
             tokio::pin!(work);
             let mut every = tokio::time::interval(Duration::from_millis(500));
             let result = loop {
@@ -591,7 +658,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             // The slot is freed before the answer goes out (a cancel that
             // came first already took it and said so).
             let mut ended = true;
-            if let Some((epoch, _)) = &transfer {
+            if let Some((epoch, _, _)) = &transfer {
                 let mut live = core.live();
                 let mine = live
                     .get_mut(&id)
@@ -609,7 +676,7 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
             }
         }
     });
-    if let Some((epoch, _)) = &transfer {
+    if let Some((epoch, _, _)) = &transfer {
         let mut live = core.live();
         match live.get_mut(&id).and_then(|l| l.transfers.get_mut(epoch)) {
             Some(t) => {

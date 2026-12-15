@@ -12,10 +12,13 @@
 pub mod adb;
 pub mod apps;
 pub mod files;
+pub mod keys;
+pub mod lines;
 pub mod listnav;
 pub mod logcat;
 pub mod processes;
 pub mod shell;
+pub mod terminal;
 pub mod text;
 
 pub use adb::AdbView;
@@ -314,9 +317,9 @@ impl Tools {
                 }
             }
             // Output of a session that was closed may still arrive.
-            ToolUpdate::Shell(lines) => {
+            ToolUpdate::ShellData(bytes) => {
                 if self.shell.open {
-                    self.shell.push_output(lines);
+                    self.shell.push_data(bytes);
                 }
             }
             ToolUpdate::ShellOpened { root } => {
@@ -759,7 +762,7 @@ mod tests {
             (
                 "shell",
                 PanelKind::Shell,
-                Box::new(|t| t.apply(ToolUpdate::Shell(vec!["a".into(), "b".into()]))),
+                Box::new(|t| t.apply(ToolUpdate::ShellData(b"a\r\nb".to_vec()))),
             ),
             (
                 "adb",
@@ -1195,11 +1198,11 @@ mod tests {
     #[test]
     fn shell_updates_fill_end_and_fail_the_session() {
         let mut t = Tools::default();
-        t.apply(ToolUpdate::Shell(vec!["late".into()]));
-        assert!(t.shell.output.is_empty(), "no session, no output");
+        t.apply(ToolUpdate::ShellData(b"late".to_vec()));
+        assert!(!t.shell.term.has_pending(), "no session, no output");
         t.shell.start("d", &mut vec![]);
-        t.apply(ToolUpdate::Shell(vec!["uid=0(root)".into()]));
-        assert_eq!(t.shell.output.len(), 1);
+        t.apply(ToolUpdate::ShellData(b"uid=0(root)".to_vec()));
+        assert!(t.shell.term.has_pending());
         t.apply(ToolUpdate::ShellEnded);
         assert!(t.shell.ended && !t.shell.open);
         t.apply(ToolUpdate::ShellFailed(error("late")));

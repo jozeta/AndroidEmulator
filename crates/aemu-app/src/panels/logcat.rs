@@ -27,6 +27,11 @@ const MAX_SEEN: usize = 200;
 
 /// The most lines kept (live, and again while paused).
 pub const LOG_MAX_LINES: usize = 20_000;
+/// The longest process name kept (names come from the device).
+const PROCESS_LIMIT: usize = 200;
+/// How long a reconnected log skips lines it already has: the replay comes in
+/// the first moments, so a clock that went back can't hide lines for long.
+const REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 /// Characters of a line shown in a row (the hover text shows more).
 const ROW_LIMIT: usize = 400;
 const HOVER_LIMIT: usize = 4_000;
@@ -102,14 +107,22 @@ pub struct LogBuffer {
     seen: BTreeSet<String>,
     /// After a reconnect: the time the log continues from and the lines of
     /// that very time already in the buffer, so a line that comes again isn't
-    /// shown twice.
-    skip: Option<(String, Vec<LogLine>)>,
+    /// shown twice; and when the skipping began (it is given up after
+    /// [`REPLAY_WINDOW`]).
+    skip: Option<(String, Vec<LogLine>, std::time::Instant)>,
+    /// The device was reset: the next reconnect skips nothing (its clock may
+    /// have gone back, so old times say nothing).
+    no_skip_next: bool,
 }
 
 /// `l` with its tag and message made plain.
 fn plain(mut l: LogLine) -> LogLine {
     l.tag = sanitize(std::mem::take(&mut l.tag));
     l.message = sanitize(std::mem::take(&mut l.message));
+    l.process = l
+        .process
+        .take()
+        .map(|p| truncate(&sanitize(p), PROCESS_LIMIT));
     l
 }
 
@@ -163,7 +176,11 @@ impl LogBuffer {
             .filter(|l| l.time == time && l.tag != MARKER_TAG)
             .cloned()
             .collect();
-        self.skip = Some((time.clone(), same));
+        self.skip = if std::mem::take(&mut self.no_skip_next) {
+            None
+        } else {
+            Some((time.clone(), same, std::time::Instant::now()))
+        };
         let marker = LogLine {
             time,
             pid: 0,
@@ -182,10 +199,25 @@ impl LogBuffer {
         }
     }
 
+    /// The device was reset (a snapshot was loaded): its clock may have gone
+    /// back, so nothing is skipped as a replay any more.
+    pub fn device_reset(&mut self) {
+        self.skip = None;
+        self.no_skip_next = true;
+    }
+
     fn drop_replayed(&mut self, lines: &mut Vec<LogLine>) {
-        let Some((time, same)) = &self.skip else {
+        self.drop_replayed_at(lines, std::time::Instant::now());
+    }
+
+    fn drop_replayed_at(&mut self, lines: &mut Vec<LogLine>, now: std::time::Instant) {
+        let Some((time, same, since)) = &self.skip else {
             return;
         };
+        if now.saturating_duration_since(*since) >= REPLAY_WINDOW {
+            self.skip = None;
+            return;
+        }
         // Log times sort as text within a year.
         lines.retain(|l| {
             l.time.as_str() > time.as_str()
@@ -348,6 +380,7 @@ impl LogcatView {
         self.running = false;
         self.ended = false;
         self.failure = None;
+        self.buffer.device_reset();
     }
 
     /// The device stopped: the stream starts again when the panel shows on
@@ -1083,6 +1116,67 @@ mod tests {
         // After the first newer line, nothing is dropped any more.
         b.push(vec![line(5)]);
         assert_eq!(b.len(), 5);
+    }
+
+    #[test]
+    fn replay_skipping_is_given_up_after_a_few_seconds() {
+        let mut b = LogBuffer::default();
+        let mut a = line(0);
+        a.time = "12-15 10:00:01.000".into();
+        b.push(vec![a]);
+        b.reconnecting();
+        // A clock that went back: the new lines are older than the skip time.
+        let mut back = line(7);
+        back.time = "12-15 09:00:00.000".into();
+        let later = std::time::Instant::now() + REPLAY_WINDOW;
+        let mut lines = vec![back];
+        b.drop_replayed_at(&mut lines, later);
+        assert_eq!(lines.len(), 1, "kept");
+        assert!(b.skip.is_none());
+        // Within the window the same line is still dropped.
+        b.reconnecting();
+        let mut again = vec![line_at(7, "12-15 09:00:00.000")];
+        b.drop_replayed_at(&mut again, std::time::Instant::now());
+        assert!(again.is_empty());
+    }
+
+    fn line_at(n: usize, time: &str) -> LogLine {
+        let mut l = line(n);
+        l.time = time.into();
+        l
+    }
+
+    #[test]
+    fn a_device_reset_stops_the_replay_skipping_for_the_next_reconnect() {
+        let mut b = LogBuffer::default();
+        b.push(vec![line_at(0, "12-15 10:00:01.000")]);
+        b.device_reset();
+        b.reconnecting();
+        b.push(vec![line_at(5, "12-15 09:00:00.000")]);
+        let messages: Vec<&str> = (0..b.len())
+            .filter_map(|i| b.line(i))
+            .map(|l| l.message.as_str())
+            .collect();
+        assert_eq!(messages, ["line 0", "— reconnected —", "line 5"]);
+        // Only that one reconnect skips nothing.
+        b.reconnecting();
+        assert!(b.skip.is_some());
+    }
+
+    #[test]
+    fn the_process_name_of_a_line_is_made_plain_and_short() {
+        let mut b = LogBuffer::default();
+        let mut l = line(0);
+        l.process = Some(format!("com.evil\x1b[31m{}", "x".repeat(500)));
+        b.push(vec![l]);
+        let p = b.line(0).and_then(|l| l.process.clone()).unwrap();
+        assert!(!p.contains('\x1b'), "{p:?}");
+        assert!(
+            p.chars().count() <= PROCESS_LIMIT + 1,
+            "{}",
+            p.chars().count()
+        );
+        assert!(p.starts_with("com.evil"));
     }
 
     #[test]

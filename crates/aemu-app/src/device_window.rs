@@ -901,7 +901,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // A focused text field keeps its own ⌘ keys.
     let shortcut = if st.asking_close {
         None
-    } else if ctx.text_edit_focused() {
+    } else if ctx.text_edit_focused() || terminal_focused(&ctx, id) {
         // App commands work in a text field too; its own ⌘ keys stay its.
         ctx.input_mut(shortcuts::take_in_text)
     } else {
@@ -921,7 +921,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     // Escape already took the focus off the field when this pass began: it
     // only leaves the field and must not also reach the device as Back.
     let escape_left_field = st.text_was_focused && ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    let text_focused = ctx.text_edit_focused() || escape_left_field;
+    let text_focused = ctx.text_edit_focused() || terminal_focused(&ctx, id) || escape_left_field;
     let keys_to_device =
         !text_focused && !popup_open && !st.asking_close && !st.tools.has_list_keys();
     let running = st.device.state == RunState::Running;
@@ -1051,7 +1051,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
                 status_ui(ui, id, st, &p, out);
             }
         });
-    st.text_was_focused = ctx.text_edit_focused();
+    st.text_was_focused = ctx.text_edit_focused() || terminal_focused(&ctx, id);
     if !st.panel_visible {
         floating_notice(&ctx, id, st, now, &p);
     }
@@ -2028,6 +2028,12 @@ fn veil(ui: &mut Ui, area: Rect, title: &str, hint: &str) {
     );
     painter.galley(title_pos, title, strong);
     painter.galley(hint_pos, hint, soft);
+}
+
+/// Whether the Shell tab's terminal has the keyboard: like a text field, it
+/// keeps keys from the device screen, and Escape, Tab and the arrows are its.
+fn terminal_focused(ctx: &Context, id: &str) -> bool {
+    ctx.memory(|m| m.has_focus(crate::panels::shell::terminal_id(id)))
 }
 
 /// The id of the device screen, which owns the keyboard.
@@ -5159,120 +5165,133 @@ mod tests {
         );
     }
 
-    #[test]
-    fn typing_in_the_shell_does_not_reach_the_device() {
-        let ctx = Context::default();
-        let w = running_window(&ctx);
+    /// The Shell tab open and its terminal clicked (so it has the keyboard).
+    fn terminal_focused_window(ctx: &Context) -> (DeviceWindow, Vec2, Vec<Command>) {
+        let w = running_window(ctx);
         w.open_panel(PanelKind::Shell);
-        let (opened, viewport) = pass_in(&ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let (mut out, viewport) = pass_in(ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
         let wide = inner_sizes(&viewport)[0];
-        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
-        let mut out = opened;
+        let at = |events, time| pass_in(ctx, &w, events, time, wide, None).0;
         out.extend(at(vec![], 1.01));
         out.extend(at(vec![], 1.02));
-        let opens = out
+        let term = ctx
+            .read_response(crate::panels::shell::terminal_id("d"))
+            .expect("terminal drawn")
+            .rect
+            .center();
+        at(vec![egui::Event::PointerMoved(term)], 1.1);
+        at(vec![click(term, true)], 1.11);
+        at(vec![click(term, false)], 1.12);
+        (w, wide, out)
+    }
+
+    fn shell_bytes(out: &[Command]) -> Vec<u8> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Tool {
+                    cmd: aemu_core::ToolCommand::ShellInput(b),
+                    ..
+                } => Some(b.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn typing_in_the_terminal_goes_to_the_shell_not_the_device() {
+        let ctx = Context::default();
+        let (w, wide, opened) = terminal_focused_window(&ctx);
+        let opens = opened
             .iter()
             .filter(|c| {
                 matches!(
                     c,
                     Command::Tool {
-                        cmd: aemu_core::ToolCommand::OpenShell,
+                        cmd: aemu_core::ToolCommand::OpenShell { .. },
                         ..
                     }
                 )
             })
             .count();
-        assert_eq!(opens, 1, "{out:?}");
-        let field = ctx
-            .read_response(crate::panels::shell::input_id("d"))
-            .expect("input drawn")
-            .rect
-            .center();
-        at(vec![egui::Event::PointerMoved(field)], 1.1);
-        at(vec![click(field, true)], 1.11);
-        at(vec![click(field, false)], 1.12);
-        let out = at(vec![egui::Event::Text("x".into())], 1.13);
-        assert!(texts(&out).is_empty(), "typed into the field: {out:?}");
-        assert_eq!(lock(&w.state).tools.shell.input, "x");
-        let out = at(vec![key(egui::Key::Enter)], 1.2);
-        assert!(
-            out.iter().any(|c| matches!(
-                c,
-                Command::Tool { cmd: aemu_core::ToolCommand::ShellLine(l), .. } if l == "x"
-            )),
-            "Enter sends the line: {out:?}"
-        );
+        assert_eq!(opens, 1, "{opened:?}");
+        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
+        let out = at(vec![egui::Event::Text("ls".into())], 1.2);
+        assert_eq!(shell_bytes(&out), b"ls");
+        assert!(texts(&out).is_empty(), "typed on the device: {out:?}");
+        let out = at(vec![key(egui::Key::Enter)], 1.3);
+        assert_eq!(shell_bytes(&out), b"\r");
         assert!(
             !out.iter().any(|c| matches!(c, Command::Key { .. })),
-            "Enter stays in the field: {out:?}"
+            "Enter stays with the shell: {out:?}"
         );
-        // The field keeps the keyboard for the next line.
-        let out = at(vec![egui::Event::Text("y".into())], 1.3);
-        assert!(texts(&out).is_empty(), "{out:?}");
-        assert_eq!(lock(&w.state).tools.shell.input, "y");
-    }
-
-    /// The Shell tab open and its input clicked (so it has the keyboard).
-    fn shell_input_focused(ctx: &Context) -> (DeviceWindow, Vec2) {
-        let w = running_window(ctx);
-        w.open_panel(PanelKind::Shell);
-        let (_, viewport) = pass_in(ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
-        let wide = inner_sizes(&viewport)[0];
-        let at = |events, time| pass_in(ctx, &w, events, time, wide, None).0;
-        at(vec![], 1.01);
-        at(vec![], 1.02);
-        let field = ctx
-            .read_response(crate::panels::shell::input_id("d"))
-            .expect("input drawn")
-            .rect
-            .center();
-        at(vec![egui::Event::PointerMoved(field)], 1.1);
-        at(vec![click(field, true)], 1.11);
-        at(vec![click(field, false)], 1.12);
-        (w, wide)
-    }
-
-    #[test]
-    fn enter_on_an_empty_shell_line_keeps_the_keyboard_in_the_field() {
-        let ctx = Context::default();
-        let (w, wide) = shell_input_focused(&ctx);
-        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
-        for (i, input) in ["", "   "].into_iter().enumerate() {
-            let t = 1.2 + i as f64;
-            if !input.is_empty() {
-                at(vec![egui::Event::Text(input.into())], t);
-            }
-            let out = at(vec![key(egui::Key::Enter)], t + 0.1);
-            assert!(
-                !out.iter()
-                    .any(|c| matches!(c, Command::Tool { .. } | Command::Key { .. })),
-                "{out:?}"
-            );
-            let out = at(vec![egui::Event::Text("y".into())], t + 0.2);
-            assert!(texts(&out).is_empty(), "typed on the device: {out:?}");
-            assert_eq!(lock(&w.state).tools.shell.input.trim(), "y");
-            lock(&w.state).tools.shell.input.clear();
-        }
-    }
-
-    #[test]
-    fn tab_in_the_shell_field_does_not_leave_it() {
-        let ctx = Context::default();
-        let (w, wide) = shell_input_focused(&ctx);
-        let at = |events, time| pass_in(&ctx, &w, events, time, wide, None).0;
-        let mut out = vec![];
-        for i in 0..3 {
-            out.extend(at(vec![key(egui::Key::Tab)], 1.2 + f64::from(i) * 0.1));
-        }
+        // The arrows, Tab and Escape are the shell's too, and the terminal
+        // keeps the keyboard through them.
+        let out = at(
+            vec![
+                key(egui::Key::ArrowUp),
+                key(egui::Key::Tab),
+                key(egui::Key::Escape),
+            ],
+            1.4,
+        );
+        assert_eq!(shell_bytes(&out), b"\x1b[A\t\x1b");
         assert!(
-            !out.iter().any(|c| matches!(c, Command::Tool { .. })),
-            "a panel button was pressed: {out:?}"
+            !out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "{out:?}"
         );
-        let input = crate::panels::shell::input_id("d");
-        assert_eq!(ctx.memory(|m| m.focused()), Some(input));
-        let out = at(vec![egui::Event::Text("z".into())], 1.6);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(crate::panels::shell::terminal_id("d"))
+        );
+        let out = at(vec![egui::Event::Text("z".into())], 1.5);
+        assert_eq!(shell_bytes(&out), b"z");
         assert!(texts(&out).is_empty(), "{out:?}");
-        assert_eq!(lock(&w.state).tools.shell.input, "z");
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_the_shell_and_command_keys_stay_with_the_app() {
+        let ctx = Context::default();
+        let (w, wide, _) = terminal_focused_window(&ctx);
+        let ctrl_c = egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        let out = pass_in(&ctx, &w, vec![ctrl_c], 1.2, wide, None).0;
+        assert_eq!(shell_bytes(&out), [3]);
+        // ⌘D still closes the panel, and reaches neither the shell nor the device.
+        let out = pass_in(&ctx, &w, command_key(egui::Key::D, false), 1.3, wide, None).0;
+        assert_eq!(lock(&w.state).tools.panel, None, "⌘D closes the panel");
+        assert!(shell_bytes(&out).is_empty(), "{out:?}");
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_press_on_the_device_screen_takes_the_keyboard_from_the_terminal() {
+        let ctx = Context::default();
+        let (w, wide, _) = terminal_focused_window(&ctx);
+        click_at(&ctx, &w, wide, Pos2::new(100.0, 300.0), 1.2);
+        let out = pass_in(
+            &ctx,
+            &w,
+            vec![egui::Event::Text("q".into())],
+            1.4,
+            wide,
+            None,
+        )
+        .0;
+        assert!(shell_bytes(&out).is_empty(), "{out:?}");
+        assert_eq!(
+            texts(&out),
+            ["q"],
+            "the device screen has the keyboard again"
+        );
     }
 
     /// The adb tab open and its input clicked (so it has the keyboard).

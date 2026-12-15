@@ -113,11 +113,83 @@ fn logcat_can_continue_from_a_time() {
     );
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::Logcat(_)));
     assert!(
-        log_text(&h).contains("logcat -v threadtime -T 12-15 10:00:01.123"),
+        log_text(&h).contains("shell logcat -v threadtime -T '12-15 10:00:01.123'"),
         "{}",
         log_text(&h)
     );
     tool(&h, &id, ToolCommand::StartLogcatSince("--help".into()));
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::LogcatFailed(_)));
+    h.quit(true);
+}
+
+/// Waits until the fake adb has been asked to run something with `word` in it.
+fn wait_for_log(h: &Harness, word: &str) {
+    for _ in 0..100 {
+        if log_text(h).contains(word) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("adb never ran {word}: {}", log_text(h));
+}
+
+#[test]
+fn cancelling_a_folder_pull_leaves_no_temporary_folder() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*exec-out*", "x").then("sleep 30")]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::PullFolder("/sdcard/Pics".into()));
+    wait_for_log(&h, "exec-out");
+    tool(&h, &id, ToolCommand::CancelTransfer);
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::Done(m) if m == "Cancelled"),
+        "{u:?}"
+    );
+    h.wait_tool(&id, ended("pull:/sdcard/Pics"));
+    let dir = h.exports().join("AndroidEmulator");
+    let count = || std::fs::read_dir(&dir).map(|r| r.count()).unwrap_or(0);
+    for _ in 0..40 {
+        if count() == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(count(), 0, "{dir:?}");
+    h.quit(true);
+}
+
+#[test]
+fn cancelling_a_push_removes_the_partial_file_on_the_device() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*push*", "").then("sleep 30")]);
+    let id = h.running(DeviceKind::Research);
+    let local = h.tmp.path().join("big.bin");
+    std::fs::write(&local, "x").unwrap();
+    tool(
+        &h,
+        &id,
+        ToolCommand::Push {
+            local: vec![local],
+            remote_dir: "/sdcard/".into(),
+        },
+    );
+    wait_for_log(&h, "push");
+    tool(&h, &id, ToolCommand::CancelTransfer);
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::Done(m) if m == "Cancelled"),
+        "{u:?}"
+    );
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::Done(m) if m.contains("Removed the partly copied /sdcard/big.bin")),
+        "{u:?}"
+    );
+    assert!(
+        log_text(&h).contains("'rm' '-f' '--' '/sdcard/big.bin'"),
+        "{}",
+        log_text(&h)
+    );
     h.quit(true);
 }

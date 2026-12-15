@@ -3,7 +3,7 @@
 //! output is untrusted device text, shown as plain single-line labels like the
 //! shell's, and the buffer keeps the newest [`ADB_MAX_LINES`] lines.
 
-use super::shell::{ONE_LINE, Row, SHELL_HISTORY, SHELL_INPUT_MAX, output_ui, tool};
+use super::lines::{ONE_LINE, Row, SHELL_HISTORY, SHELL_INPUT_MAX, output_ui, tool};
 use super::text::sanitize;
 use crate::theme;
 use crate::widgets::muted;

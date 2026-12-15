@@ -92,69 +92,147 @@ type Names = HashMap<u32, String>;
 
 /// Lines of a pid that has no name yet wait this long for one.
 const NAME_WAIT: Duration = Duration::from_secs(2);
-/// The most lines waiting for a name (the oldest go out unnamed beyond it).
+/// The most lines waiting for a name (the oldest group goes out unnamed beyond it).
 const MAX_WAITING: usize = 5_000;
+/// A name is kept this long after its process left the process list, so the
+/// last lines of a process that just died still get it.
+const DEAD_KEEP: Duration = Duration::from_secs(60);
+/// A pid that got no name within [`NAME_WAIT`] passes through unnamed this long.
+const NEGATIVE_KEEP: Duration = Duration::from_secs(10);
 
-/// Gives lines the process name of their pid. A line whose pid isn't known
-/// yet (an app that just started) waits, in order with the lines behind it,
-/// for up to [`NAME_WAIT`] and is checked again whenever the names change,
-/// instead of going out unnamed (which would hide it from a package filter).
+type Held = std::collections::VecDeque<(Instant, aemu_adb::LogLine)>;
+
+/// Gives lines the process name of their pid. The lines of a pid that has no
+/// name yet (an app that just started) wait, in order, for up to
+/// [`NAME_WAIT`] and are checked again whenever the names change, instead of
+/// going out unnamed (which would hide them from a package filter). Lines of
+/// other pids are not held up behind them, and a pid that never gets a name
+/// passes through unnamed for a while instead of holding every new line.
 pub(crate) struct Resolver {
     names: Names,
-    waiting: std::collections::VecDeque<(Instant, aemu_adb::LogLine)>,
+    /// When each name was last seen in the process list.
+    last_seen: HashMap<u32, Instant>,
+    /// Pids that timed out unnamed, and when.
+    negative: HashMap<u32, Instant>,
+    held: HashMap<u32, Held>,
+    held_count: usize,
 }
 
 impl Resolver {
     pub(crate) fn new(names: Names) -> Self {
+        let now = Instant::now();
         Self {
+            last_seen: names.keys().map(|p| (*p, now)).collect(),
             names,
-            waiting: Default::default(),
+            negative: HashMap::new(),
+            held: HashMap::new(),
+            held_count: 0,
         }
     }
 
-    /// Takes a line; returns the lines now ready, oldest first.
+    /// Takes a line; returns the lines now ready, oldest group first.
     pub(crate) fn push(
         &mut self,
         mut line: aemu_adb::LogLine,
         now: Instant,
     ) -> Vec<aemu_adb::LogLine> {
-        if self.waiting.is_empty()
-            && let Some(n) = self.names.get(&line.pid)
-        {
+        let pid = line.pid;
+        if let Some(group) = self.held.get_mut(&pid) {
+            group.push_back((now, line));
+            self.held_count += 1;
+        } else if let Some(n) = self.names.get(&pid) {
             line.process = Some(n.clone());
             return vec![line];
+        } else if self
+            .negative
+            .get(&pid)
+            .is_some_and(|t| now.duration_since(*t) < NEGATIVE_KEEP)
+        {
+            return vec![line];
+        } else {
+            self.held.entry(pid).or_default().push_back((now, line));
+            self.held_count += 1;
         }
-        self.waiting.push_back((now, line));
-        self.release(now)
-    }
-
-    /// New names arrived.
-    pub(crate) fn set_names(&mut self, names: Names, now: Instant) -> Vec<aemu_adb::LogLine> {
-        self.names = names;
-        self.release(now)
-    }
-
-    /// Lines that waited long enough go out, named or not.
-    pub(crate) fn release(&mut self, now: Instant) -> Vec<aemu_adb::LogLine> {
         let mut ready = vec![];
-        while let Some((since, line)) = self.waiting.front() {
-            let known = self.names.contains_key(&line.pid);
-            let old = now.duration_since(*since) >= NAME_WAIT || self.waiting.len() > MAX_WAITING;
-            if !(known || old) {
-                break;
-            }
-            let Some((_, mut line)) = self.waiting.pop_front() else {
+        while self.held_count > MAX_WAITING {
+            let Some(oldest) = self.oldest_group() else {
                 break;
             };
-            line.process = self.names.get(&line.pid).cloned();
-            ready.push(line);
+            ready.extend(self.flush(oldest, now, false));
+        }
+        ready.extend(self.release(now));
+        ready
+    }
+
+    /// New names arrived: they are merged into the known ones.
+    pub(crate) fn set_names(&mut self, names: Names, now: Instant) -> Vec<aemu_adb::LogLine> {
+        for (pid, name) in names {
+            self.last_seen.insert(pid, now);
+            self.negative.remove(&pid);
+            self.names.insert(pid, name);
+        }
+        let seen = &self.last_seen;
+        self.names.retain(|p, _| {
+            seen.get(p)
+                .is_some_and(|t| now.duration_since(*t) < DEAD_KEEP)
+        });
+        self.last_seen
+            .retain(|_, t| now.duration_since(*t) < DEAD_KEEP);
+        self.release(now)
+    }
+
+    /// Groups that got their name or waited long enough go out, named or not.
+    pub(crate) fn release(&mut self, now: Instant) -> Vec<aemu_adb::LogLine> {
+        self.negative
+            .retain(|_, t| now.duration_since(*t) < NEGATIVE_KEEP);
+        let mut due: Vec<(Instant, u32, bool)> = self
+            .held
+            .iter()
+            .filter_map(|(pid, g)| {
+                let first = g.front()?.0;
+                let known = self.names.contains_key(pid);
+                (known || now.duration_since(first) >= NAME_WAIT).then_some((first, *pid, known))
+            })
+            .collect();
+        due.sort_by_key(|(first, pid, _)| (*first, *pid));
+        let mut ready = vec![];
+        for (_, pid, known) in due {
+            ready.extend(self.flush(pid, now, known));
         }
         ready
     }
 
+    /// The pid whose group has waited longest.
+    fn oldest_group(&self) -> Option<u32> {
+        self.held
+            .iter()
+            .filter_map(|(pid, g)| Some((g.front()?.0, *pid)))
+            .min()
+            .map(|(_, pid)| pid)
+    }
+
+    /// Takes a group out; an unnamed one is remembered as not nameable.
+    fn flush(&mut self, pid: u32, now: Instant, known: bool) -> Vec<aemu_adb::LogLine> {
+        let Some(group) = self.held.remove(&pid) else {
+            return vec![];
+        };
+        self.held_count -= group.len();
+        if !known {
+            self.negative.insert(pid, now);
+        }
+        let name = self.names.get(&pid).cloned();
+        group
+            .into_iter()
+            .map(|(_, mut l)| {
+                l.process = name.clone();
+                l
+            })
+            .collect()
+    }
+
     /// Whether lines wait for a name, so the names should be read again now.
     pub(crate) fn waiting(&self) -> bool {
-        !self.waiting.is_empty()
+        self.held_count > 0
     }
 }
 
@@ -341,17 +419,73 @@ mod tests {
     }
 
     #[test]
-    fn a_line_of_a_new_pid_waits_for_its_name_and_keeps_its_order() {
+    fn a_line_of_a_new_pid_waits_for_its_name_and_a_known_pid_is_not_held_up() {
         let t0 = Instant::now();
         let mut r = Resolver::new(names(&[(10, "com.a.b")]));
         assert!(r.push(line(20), t0).is_empty(), "held");
-        // A known pid behind it waits too: the order stays.
-        assert!(r.push(line(10), t0).is_empty());
+        // A known pid behind it comes out at once.
+        let out = r.push(line(10), t0);
+        assert_eq!(pids(&out), [10]);
+        assert_eq!(out[0].process.as_deref(), Some("com.a.b"));
         assert!(r.waiting());
         let out = r.set_names(names(&[(10, "com.a.b"), (20, "com.new")]), t0);
-        assert_eq!(pids(&out), [20, 10]);
+        assert_eq!(pids(&out), [20]);
         assert_eq!(out[0].process.as_deref(), Some("com.new"));
         assert!(!r.waiting());
+    }
+
+    #[test]
+    fn the_lines_of_one_waiting_pid_keep_their_order() {
+        let t0 = Instant::now();
+        let mut r = Resolver::new(Names::new());
+        let mut a = line(20);
+        a.message = "first".into();
+        let mut b = line(20);
+        b.message = "second".into();
+        assert!(r.push(a, t0).is_empty());
+        assert!(r.push(b, t0).is_empty());
+        let out = r.set_names(names(&[(20, "com.new")]), t0);
+        let msgs: Vec<_> = out.iter().map(|l| l.message.as_str()).collect();
+        assert_eq!(msgs, ["first", "second"]);
+    }
+
+    #[test]
+    fn a_pid_that_timed_out_passes_through_unnamed_until_named_or_expired() {
+        let t0 = Instant::now();
+        let mut r = Resolver::new(Names::new());
+        assert!(r.push(line(7), t0).is_empty());
+        assert_eq!(pids(&r.release(t0 + NAME_WAIT)), [7]);
+        // Now not held any more.
+        let t1 = t0 + NAME_WAIT;
+        let out = r.push(line(7), t1);
+        assert_eq!(pids(&out), [7]);
+        assert_eq!(out[0].process, None);
+        assert!(!r.waiting());
+        // Named later: the negative entry goes away.
+        assert!(r.set_names(names(&[(7, "late")]), t1).is_empty());
+        assert_eq!(r.push(line(7), t1)[0].process.as_deref(), Some("late"));
+        // After the negative time a new unknown pid waits again.
+        let mut r = Resolver::new(Names::new());
+        assert!(r.push(line(8), t0).is_empty());
+        let _ = r.release(t0 + NAME_WAIT);
+        assert!(r.push(line(8), t0 + NAME_WAIT + NEGATIVE_KEEP).is_empty());
+    }
+
+    #[test]
+    fn a_name_is_kept_for_a_while_after_the_process_left_the_list() {
+        let t0 = Instant::now();
+        let mut r = Resolver::new(names(&[(10, "com.a.b")]));
+        let _ = r.set_names(names(&[(11, "com.c.d")]), t0 + Duration::from_secs(1));
+        let out = r.push(line(10), t0 + Duration::from_secs(2));
+        assert_eq!(out[0].process.as_deref(), Some("com.a.b"));
+        let _ = r.set_names(
+            names(&[(11, "com.c.d")]),
+            t0 + DEAD_KEEP + Duration::from_secs(5),
+        );
+        assert!(
+            r.push(line(10), t0 + DEAD_KEEP + Duration::from_secs(5))
+                .is_empty()
+        );
     }
 
     #[test]

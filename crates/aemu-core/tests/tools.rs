@@ -1103,7 +1103,9 @@ fn kill_process_needs_a_research_device() {
 
     let mut h = Harness::new();
     h.with_adb(&[
-        AdbRule::ok("*\"'kill' '-0' '4021'\"*", "").exit(1),
+        AdbRule::ok("*\"'kill' '-0' '4021'\"*", "")
+            .then("echo 'kill: 4021: No such process' >&2")
+            .exit(1),
         AdbRule::ok(PS_RULE, PS_A),
     ]);
     let id = h.running(DeviceKind::Research);

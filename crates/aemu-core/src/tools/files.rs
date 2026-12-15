@@ -449,35 +449,50 @@ pub(crate) async fn pull_folder(
     }
     let operand = format!("./{name}");
     let tmp = new_private_dir(&exports, PULL_TEMP).map_err(|e| save_error(&e))?;
-    let _cleanup = RemoveOnDrop::new(&tmp);
+    let cleanup = RemoveOnDrop::new(&tmp);
     let archive = tmp.join("folder.tar");
-    t.adb
-        .exec_out_to_file_counted(
-            &t.serial,
-            &folder_tar_args(parent, &operand),
-            &archive,
-            TransferLimits::DEFAULT,
-            &t.progress,
-        )
-        .await
-        .map_err(|e| pull_error("the folder", &e))?;
+    let cancel = super::cancel_signal();
+    let tar_args = folder_tar_args(parent, &operand);
+    let download = t.adb.exec_out_to_file_counted(
+        &t.serial,
+        &tar_args,
+        &archive,
+        TransferLimits::DEFAULT,
+        &t.progress,
+    );
+    tokio::select! {
+        r = download => { r.map_err(|e| pull_error("the folder", &e))?; }
+        // The cleanup guard removes the temporary folder as this returns.
+        () = cancel.cancelled() => return Ok(vec![]),
+    }
     let item = tmp.join("item");
     create_private_dir(&item).map_err(|e| save_error(&e))?;
     let (top, to) = (name.to_owned(), item.clone());
-    let extracted = tokio::task::spawn_blocking(move || {
-        let r = untar::extract_folder(
+    let signal = cancel.clone();
+    // The cleanup guard goes with the extraction thread: it is removed only
+    // after the thread has stopped writing, even if this task is dropped.
+    let (extracted, mut cleanup) = tokio::task::spawn_blocking(move || {
+        let r = untar::extract_folder_cancellable(
             &archive,
             &top,
             &to,
             TransferLimits::DEFAULT,
             untar::MAX_ENTRIES,
+            signal.flag(),
         );
         let _ = std::fs::remove_file(&archive);
-        r
+        (r, cleanup)
     })
     .await
-    .map_err(|e| save_error(&std::io::Error::other(e)))?
-    .map_err(|e| untar_error(&e))?;
+    .map_err(|e| save_error(&std::io::Error::other(e)))?;
+    let extracted = match extracted {
+        Err(UntarError::Cancelled) => return Ok(vec![]),
+        r => r.map_err(|e| untar_error(&e))?,
+    };
+    if cancel.is_cancelled() {
+        return Ok(vec![]);
+    }
+    let _ = &mut cleanup;
     let path = publish(&item, &exports, &safe_file_name(name)).map_err(|e| save_error(&e))?;
     let mut out = vec![ToolUpdate::Saved {
         what: "Folder".into(),
@@ -530,6 +545,7 @@ fn untar_error(e: &UntarError) -> UserError {
             "Check that your Downloads folder is writable.".to_owned(),
             e.to_string(),
         ),
+        UntarError::Cancelled => ("The copy was cancelled.".to_owned(), String::new()),
     };
     uerr("Couldn't save the folder", next, details)
 }
@@ -556,26 +572,33 @@ pub(crate) async fn push(
         ));
     }
     let t = target(core, id).await?;
+    let cancel = super::cancel_signal();
     for p in local {
         let name = p.file_name().map_or_else(
             || p.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        t.adb
-            .push(&t.serial, p, remote_dir)
-            .await
-            .map_err(|e| match e {
-                AdbError::DeviceRefused { reason } => uerr(
-                    format!("Couldn't copy {name}"),
-                    "The device refused. See Details.",
-                    reason,
-                ),
-                e => uerr(
-                    format!("Couldn't copy {name}"),
-                    "Check that the folder exists and can be written to.",
-                    e.to_string(),
-                ),
-            })?;
+        let copying = t.adb.push(&t.serial, p, remote_dir);
+        let done = tokio::select! {
+            r = copying => r,
+            // The adb child dies with the dropped future; what it had written
+            // on the device is removed.
+            () = cancel.cancelled() => {
+                return Ok(vec![remove_partial(&t, remote_dir, p).await]);
+            }
+        };
+        done.map_err(|e| match e {
+            AdbError::DeviceRefused { reason } => uerr(
+                format!("Couldn't copy {name}"),
+                "The device refused. See Details.",
+                reason,
+            ),
+            e => uerr(
+                format!("Couldn't copy {name}"),
+                "Check that the folder exists and can be written to.",
+                e.to_string(),
+            ),
+        })?;
     }
     let mut out = vec![ToolUpdate::Done(format!(
         "Copied {} item(s) to {remote_dir}",
@@ -586,6 +609,30 @@ pub(crate) async fn push(
         Err(e) => ToolUpdate::Failed(e),
     });
     Ok(out)
+}
+
+/// After a cancelled push: removes the file that was being written on the
+/// device (`rm -f -- <dir>/<name>`) and says what happened. A folder that was
+/// being pushed is not removed: it may have existed before.
+async fn remove_partial(t: &Target, remote_dir: &str, local: &Path) -> ToolUpdate {
+    let Some(name) = local.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return ToolUpdate::Done("Cancelled".into());
+    };
+    if local.is_dir() {
+        return ToolUpdate::Done(format!(
+            "Cancelled. A partly copied {name} folder may remain in {remote_dir}"
+        ));
+    }
+    let remote = format!("{}/{name}", remote_dir.trim_end_matches('/'));
+    if validate_remote_path(&remote).is_err() {
+        return ToolUpdate::Done("Cancelled".into());
+    }
+    match t.adb.shell(&t.serial, &["rm", "-f", "--", &remote]).await {
+        Ok(_) => ToolUpdate::Done(format!("Cancelled. Removed the partly copied {remote}")),
+        Err(e) => ToolUpdate::Done(format!(
+            "Cancelled. Couldn't remove the partly copied {remote}: {e}"
+        )),
+    }
 }
 
 #[cfg(test)]

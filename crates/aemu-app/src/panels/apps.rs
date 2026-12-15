@@ -145,7 +145,7 @@ impl AppsView {
                     muted(ui, "Loading apps…");
                 });
             } else if self.apps.is_empty() {
-                muted(ui, EMPTY_APPS);
+                muted(ui, empty_apps());
                 ui.add_space(4.0);
                 if ui.button("Install APK").clicked() {
                     *pick = Some(Pick::Apks);
@@ -194,8 +194,17 @@ impl AppsView {
 }
 
 /// Shown when the device has no app the user installed.
-pub const EMPTY_APPS: &str =
-    "No apps you installed yet. Drop an APK on the screen or press Install APK (⌘I).";
+pub fn empty_apps() -> String {
+    empty_apps_for(cfg!(target_os = "macos"))
+}
+
+/// [`empty_apps`] with the shortcut written for macOS or for Windows.
+fn empty_apps_for(mac: bool) -> String {
+    let keys = crate::shortcuts::shortcut_for(crate::toolbar::Tool::InstallApk)
+        .map(|s| format!(" ({})", crate::shortcuts::text_for(s, mac)))
+        .unwrap_or_default();
+    format!("No apps you installed yet. Drop an APK on the screen or press Install APK{keys}.")
+}
 
 fn count_text(n: usize, system: bool) -> String {
     let what = if system { "app" } else { "installed app" };
@@ -354,7 +363,10 @@ mod tests {
 
     #[test]
     fn the_empty_state_says_what_to_do_and_counts_read_well() {
-        assert!(EMPTY_APPS.contains("Install APK"));
+        assert!(empty_apps().contains("Install APK"));
+        // The shortcut is written for the platform, from the shortcut table.
+        assert!(empty_apps_for(true).ends_with("Install APK (⌘I)."));
+        assert!(empty_apps_for(false).ends_with("Install APK (Ctrl+I)."));
         assert_eq!(count_text(1, false), "1 installed app");
         assert_eq!(count_text(34, true), "34 apps");
     }

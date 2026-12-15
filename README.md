@@ -230,7 +230,9 @@ a slim strip over the bottom of the panel (nothing moves when it comes or goes) 
 tab they came from: a result doesn't follow you to another tab, and an error waits for its tab
 until you dismiss it. A result never replaces an error you haven't dismissed. Other notices go after
 6 seconds. A saved or pulled file's notice has **Show in Finder** (**Show in Explorer** on Windows).
-A running copy (Pull, Push, Export) shows a strip with the bytes copied so far and **Cancel**; every
+A running copy (Pull, Push, Export) shows a strip with the bytes copied so far and **Cancel**
+(cancelling a folder pull removes what was copied; cancelling a push removes the partly written
+file on the device); every
 button of a running action shows a spinner and can't be pressed again. If the window was closed meanwhile, saved files, installs and failed commands show in the
 library instead; a tab's own failure (its list, log or shell) goes away with the window. The
 keyboard stays with the device while the panel is open: Tab, Enter and the arrows go to Android,

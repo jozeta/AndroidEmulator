@@ -133,6 +133,11 @@ pub(crate) struct Live {
 pub(crate) struct TransferHandle {
     pub task: Option<AbortHandle>,
     pub key: String,
+    /// Asked to stop; a transfer that cleans up after itself (a folder pull,
+    /// a push) sees it and is not aborted.
+    pub cancel: Arc<crate::tools::Cancel>,
+    /// Whether the transfer stops by itself when cancelled (see `cancel`).
+    pub graceful: bool,
 }
 
 /// A command of the adb tab that runs: the task that owns the adb child

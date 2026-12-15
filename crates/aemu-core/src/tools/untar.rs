@@ -9,6 +9,7 @@ use crate::media::{is_windows_device_name, safe_file_name};
 use aemu_adb::TransferLimits;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Most entries (files, folders and links) one archive may hold.
 pub(crate) const MAX_ENTRIES: u64 = 100_000;
@@ -44,6 +45,8 @@ pub(crate) enum UntarError {
     Unreadable(String),
     /// A local file operation failed.
     Io(std::io::Error),
+    /// The extraction was cancelled.
+    Cancelled,
 }
 
 /// `c` as a path part on the host, or `None` when the device's name is not a
@@ -191,6 +194,7 @@ fn parent_blocked(out: &Path, target: &Path) -> bool {
 /// bytes written and the free space, `max_entries` the entry count. An
 /// archive that turns unreadable after valid entries keeps what was written
 /// and says so in [`Extracted::stopped_early`].
+#[cfg(test)]
 pub(crate) fn extract_folder(
     archive: &Path,
     top: &str,
@@ -198,9 +202,30 @@ pub(crate) fn extract_folder(
     limits: TransferLimits,
     max_entries: u64,
 ) -> Result<Extracted, UntarError> {
+    extract_folder_cancellable(
+        archive,
+        top,
+        out,
+        limits,
+        max_entries,
+        &AtomicBool::new(false),
+    )
+}
+
+/// [`extract_folder`] that stops with [`UntarError::Cancelled`] soon after
+/// `cancel` is set: between entries and every [`CHECK_EVERY`] bytes of a file.
+pub(crate) fn extract_folder_cancellable(
+    archive: &Path,
+    top: &str,
+    out: &Path,
+    limits: TransferLimits,
+    max_entries: u64,
+    cancel: &AtomicBool,
+) -> Result<Extracted, UntarError> {
     let env = Env {
         free: &aemu_platform::free_space,
         chunk: CHECK_EVERY,
+        cancel: Some(cancel),
     };
     extract_folder_with(archive, top, out, limits, max_entries, &env)
 }
@@ -214,6 +239,17 @@ pub(crate) struct Env<'a> {
     pub free: aemu_adb::FreeSpace<'a>,
     /// Bytes copied between two looks at the free space.
     pub chunk: u64,
+    /// Set to stop the extraction.
+    pub cancel: Option<&'a AtomicBool>,
+}
+
+impl Env<'_> {
+    fn check_cancel(&self) -> Result<(), UntarError> {
+        match self.cancel {
+            Some(c) if c.load(Ordering::SeqCst) => Err(UntarError::Cancelled),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// What the walk has done so far.
@@ -288,6 +324,7 @@ fn copy_checked<R: Read>(
 ) -> Result<u64, UntarError> {
     let mut copied = 0u64;
     while copied < size {
+        env.check_cancel()?;
         check_room(env, out, limits, size - copied)?;
         let step = (size - copied).min(env.chunk.max(1));
         let n = std::io::copy(&mut entry.by_ref().take(step), dest).map_err(UntarError::Io)?;
@@ -318,6 +355,7 @@ fn walk(
     let (mut count, mut total) = (0u64, 0u64);
     let (mut long_name, mut path_record): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
     for entry in entries {
+        env.check_cancel()?;
         let mut entry = entry.map_err(unreadable)?;
         count += 1;
         if count > max_entries {
@@ -752,7 +790,11 @@ mod tests {
     }
 
     fn with_free<'a>(free: aemu_adb::FreeSpace<'a>, chunk: u64) -> Env<'a> {
-        Env { free, chunk }
+        Env {
+            free,
+            chunk,
+            cancel: None,
+        }
     }
 
     #[test]
@@ -822,5 +864,56 @@ mod tests {
         std::fs::create_dir(&out).unwrap();
         let err = extract_folder(&tar, "top", &out, BIG, 100).unwrap_err();
         assert!(matches!(err, UntarError::Unreadable(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_cancel_before_the_start_writes_nothing() {
+        let (_tmp, tar, out) = setup(&[dir("top/"), file("top/a", b"x")]);
+        let flag = AtomicBool::new(true);
+        let err = extract_folder_cancellable(&tar, "top", &out, BIG, 100, &flag).unwrap_err();
+        assert!(matches!(err, UntarError::Cancelled), "{err:?}");
+        assert!(all(&out).is_empty(), "{:?}", all(&out));
+    }
+
+    #[test]
+    fn a_cancel_stops_between_entries() {
+        let (_tmp, tar, out) = setup(&[file("top/a", b"x"), file("top/b", b"y")]);
+        let flag = AtomicBool::new(false);
+        // The cancel arrives while the first file is being written.
+        let cancelling = |_: &Path| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(u64::MAX)
+        };
+        let env = Env {
+            free: &cancelling,
+            chunk: 1 << 20,
+            cancel: Some(&flag),
+        };
+        let err = extract_folder_with(&tar, "top", &out, BIG, 100, &env).unwrap_err();
+        assert!(matches!(err, UntarError::Cancelled), "{err:?}");
+        assert!(!out.join("top/b").exists() && !out.join("b").exists());
+    }
+
+    #[test]
+    fn a_cancel_stops_inside_a_big_file_at_the_next_chunk() {
+        let (_tmp, tar, out) = setup(&[file("top/big", &[1u8; 3000])]);
+        let flag = AtomicBool::new(false);
+        let calls = std::cell::Cell::new(0u32);
+        let free = |_: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(u64::MAX)
+        };
+        let env = Env {
+            free: &free,
+            chunk: 1000,
+            cancel: Some(&flag),
+        };
+        let err = extract_folder_with(&tar, "top", &out, BIG, 100, &env).unwrap_err();
+        assert!(matches!(err, UntarError::Cancelled), "{err:?}");
+        // The first chunks were looked at, the rest never copied.
+        assert!(calls.get() <= 3, "{}", calls.get());
     }
 }
