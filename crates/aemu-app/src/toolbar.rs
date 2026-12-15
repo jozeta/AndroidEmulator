@@ -8,6 +8,8 @@ use std::f32::consts::{PI, TAU};
 
 /// Width of the toolbar on the right of the screen, in points.
 pub const TOOLBAR_WIDTH: f32 = 44.0;
+/// Height of the navigation bar under the screen, in points.
+pub const NAV_BAR_HEIGHT: f32 = 40.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -25,35 +27,53 @@ pub enum Tool {
     Library,
 }
 
+/// Where a toolbar button sits: from the top, or in the stack at the bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Top,
+    Bottom,
+}
+
 pub struct ToolButton {
     pub tool: Tool,
     pub tooltip: &'static str,
+    pub slot: Slot,
     /// Buttons of one group sit together; a gap separates groups.
     pub group: u8,
 }
 
-const fn button(tool: Tool, tooltip: &'static str, group: u8) -> ToolButton {
+const fn button(tool: Tool, tooltip: &'static str, slot: Slot, group: u8) -> ToolButton {
     ToolButton {
         tool,
         tooltip,
+        slot,
         group,
     }
 }
 
-/// The toolbar, top to bottom.
+/// The toolbar on the right, top to bottom: the `Top` buttons from the top,
+/// the `Bottom` ones as a stack at the bottom. Volume up/down have no
+/// button, only shortcuts.
 pub const TOOLBAR: &[ToolButton] = &[
-    button(Tool::Power, "Power", 0),
-    button(Tool::VolumeUp, "Volume up", 0),
-    button(Tool::VolumeDown, "Volume down", 0),
-    button(Tool::Rotate, "Rotate", 1),
-    button(Tool::Back, "Back", 2),
-    button(Tool::Home, "Home", 2),
-    button(Tool::Recents, "Recents", 2),
-    button(Tool::Screenshot, "Screenshot (saved to Pictures)", 3),
-    button(Tool::Record, "Record the screen", 3),
-    button(Tool::Snapshot, "Snapshots", 3),
-    button(Tool::Settings, "Android settings", 4),
-    button(Tool::Library, "Library", 4),
+    button(Tool::Library, "Library", Slot::Top, 0),
+    button(Tool::Rotate, "Rotate", Slot::Bottom, 1),
+    button(
+        Tool::Screenshot,
+        "Screenshot (saved to Pictures)",
+        Slot::Bottom,
+        2,
+    ),
+    button(Tool::Record, "Record the screen", Slot::Bottom, 2),
+    button(Tool::Snapshot, "Snapshots", Slot::Bottom, 3),
+    button(Tool::Settings, "Android settings", Slot::Bottom, 4),
+    button(Tool::Power, "Power", Slot::Bottom, 4),
+];
+
+/// The navigation bar under the screen, left to right (Android's order).
+pub const NAV_BAR: &[ToolButton] = &[
+    button(Tool::Back, "Back", Slot::Bottom, 0),
+    button(Tool::Home, "Home", Slot::Bottom, 0),
+    button(Tool::Recents, "Recents", Slot::Bottom, 0),
 ];
 
 /// Tooltip of the Record button while a recording runs.
@@ -91,6 +111,14 @@ pub fn action_for(tool: Tool, id: &str, recording: bool) -> ToolAction {
         Tool::Snapshot => ToolAction::ToggleSnapshots,
         Tool::Settings => ToolAction::Send(Command::OpenAndroidSettings(id)),
         Tool::Library => ToolAction::ShowLibrary,
+    }
+}
+
+/// A button's tooltip with its shortcut, e.g. "Power (⌘P)".
+pub fn tooltip(tool: Tool, text: &str) -> String {
+    match crate::shortcuts::shortcut_for(tool) {
+        Some(s) => format!("{text} ({})", crate::shortcuts::shortcut_text(s)),
+        None => text.to_string(),
     }
 }
 
@@ -247,16 +275,73 @@ mod tests {
 
     #[test]
     fn toolbar_buttons_have_tooltips() {
-        assert_eq!(TOOLBAR.len(), 12, "every tool has a button");
-        for b in TOOLBAR {
+        for b in TOOLBAR.iter().chain(NAV_BAR) {
             assert!(!b.tooltip.trim().is_empty(), "{:?} has no tooltip", b.tool);
+            let shortcut = crate::shortcuts::shortcut_for(b.tool).expect("shortcut");
+            let text = tooltip(b.tool, b.tooltip);
+            assert!(
+                text.starts_with(b.tooltip)
+                    && text.ends_with(&format!(" ({})", crate::shortcuts::shortcut_text(shortcut))),
+                "{text}"
+            );
         }
         assert!(!STOP_RECORDING.is_empty());
     }
 
     #[test]
+    fn toolbar_order_matches_the_owner_layout() {
+        let layout = |bar: &[ToolButton]| -> Vec<(Slot, u8, Tool)> {
+            bar.iter().map(|b| (b.slot, b.group, b.tool)).collect()
+        };
+        let top: Vec<Tool> = TOOLBAR
+            .iter()
+            .filter(|b| b.slot == Slot::Top)
+            .map(|b| b.tool)
+            .collect();
+        assert_eq!(top, [Tool::Library]);
+        // The bottom stack, top to bottom; a new group number is a gap.
+        let bottom: Vec<Vec<Tool>> = TOOLBAR
+            .iter()
+            .filter(|b| b.slot == Slot::Bottom)
+            .fold(Vec::<(u8, Vec<Tool>)>::new(), |mut groups, b| {
+                match groups.last_mut() {
+                    Some((g, tools)) if *g == b.group => tools.push(b.tool),
+                    _ => groups.push((b.group, vec![b.tool])),
+                }
+                groups
+            })
+            .into_iter()
+            .map(|(_, tools)| tools)
+            .collect();
+        assert_eq!(
+            bottom,
+            [
+                vec![Tool::Rotate],
+                vec![Tool::Screenshot, Tool::Record],
+                vec![Tool::Snapshot],
+                vec![Tool::Settings, Tool::Power],
+            ]
+        );
+        // Top slot first, so the toolbar reads top to bottom.
+        let slots: Vec<Slot> = layout(TOOLBAR).iter().map(|l| l.0).collect();
+        assert!(
+            slots
+                .windows(2)
+                .all(|w| !(w[0] == Slot::Bottom && w[1] == Slot::Top))
+        );
+        assert!(
+            TOOLBAR
+                .iter()
+                .all(|b| !matches!(b.tool, Tool::VolumeUp | Tool::VolumeDown)),
+            "volume has shortcuts only"
+        );
+        let nav: Vec<Tool> = NAV_BAR.iter().map(|b| b.tool).collect();
+        assert_eq!(nav, [Tool::Back, Tool::Home, Tool::Recents]);
+    }
+
+    #[test]
     fn every_tool_appears_once_and_groups_are_contiguous() {
-        let tools: Vec<Tool> = TOOLBAR.iter().map(|b| b.tool).collect();
+        let tools: Vec<Tool> = TOOLBAR.iter().chain(NAV_BAR).map(|b| b.tool).collect();
         for (i, t) in tools.iter().enumerate() {
             assert!(!tools[i + 1..].contains(t), "{t:?} twice");
         }

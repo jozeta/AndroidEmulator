@@ -8,6 +8,9 @@ Milestone M2, developer tools:
 
 - Smoother touch input; faster development builds.
 - Two-finger trackpad scrolling and the mouse wheel scroll the device.
+- Reorganised device toolbar: Library at the top; Rotate, Screenshot and Record, Snapshots, Android settings and Power at the bottom. Back, Home and Recents moved to a new bar under the screen; the volume buttons are gone.
+- Keyboard shortcuts for every button and for volume up/down (⌘ on macOS, Ctrl on Windows), shown in the tooltips; they never reach the device as typing.
+- Rotating the device no longer resizes the window; the turned screen is fitted into the same area.
 - Stopping a recording while its device stops no longer reports a lost recording.
 - The emulator console token is only sent after checking that the device's emulator is still running on that port.
 

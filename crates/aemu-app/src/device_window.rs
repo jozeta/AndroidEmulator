@@ -8,8 +8,11 @@
 //! while the lock is held and sent after it is released.
 
 use crate::model::{format_bytes, is_active, valid_snapshot_name};
+use crate::shortcuts::{self, ShortcutAction};
 use crate::theme::{self, Palette};
-use crate::toolbar::{self, TOOLBAR, TOOLBAR_WIDTH, Tool, ToolAction};
+use crate::toolbar::{
+    self, NAV_BAR, NAV_BAR_HEIGHT, Slot, TOOLBAR, TOOLBAR_WIDTH, Tool, ToolAction, ToolButton,
+};
 use crate::view_state::WindowEvent;
 use crate::widgets::{muted, primary_button, state_color, truncate};
 use aemu_core::{Command, DeviceSummary, Frame, KeyPress, RunState, map_view_to_device};
@@ -85,7 +88,7 @@ pub fn fit_rect(area: Rect, content: (u32, u32)) -> Rect {
 
 /// Window inner size for a display of `display` pixels (in its current
 /// orientation): the screen at 75% of the monitor height, not wider than 90%
-/// of the monitor, plus the toolbar.
+/// of the monitor, plus the toolbar and the navigation bar.
 pub fn window_size_for(display: (u32, u32), monitor: Option<Vec2>) -> Vec2 {
     let aspect = display.0.max(1) as f32 / display.1.max(1) as f32;
     let (mut h, max_w) = match monitor {
@@ -99,7 +102,7 @@ pub fn window_size_for(display: (u32, u32), monitor: Option<Vec2>) -> Vec2 {
     }
     vec2(
         w.max(MIN_SCREEN_WIDTH).round() + TOOLBAR_WIDTH,
-        h.max(MIN_HEIGHT).round(),
+        (h.round() + NAV_BAR_HEIGHT).max(MIN_HEIGHT),
     )
 }
 
@@ -437,9 +440,9 @@ pub struct WindowState {
     wheel: WheelAccumulator,
     asking_close: bool,
     snapshot_name: String,
-    /// The frames are landscape (to resize the window when they turn).
-    landscape: Option<bool>,
-    monitor: Option<Vec2>,
+    /// The Snapshots shortcut was pressed: toggle the popup when the button
+    /// is drawn.
+    toggle_snapshots: bool,
     /// The window should go away; the app drops it on its next pass.
     closed: bool,
 }
@@ -476,8 +479,7 @@ impl DeviceWindow {
                 wheel: WheelAccumulator::default(),
                 asking_close: false,
                 snapshot_name: String::new(),
-                landscape: None,
-                monitor,
+                toggle_snapshots: false,
                 closed: false,
             })),
         }
@@ -557,9 +559,6 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
     let p = theme::palette_of(ui);
-    if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
-        st.monitor = Some(m);
-    }
     if ctx.input(|i| i.viewport().close_requested()) {
         if close_needs_confirmation(&st.device.state) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -568,6 +567,13 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
             close_window(&ctx, st);
         }
     }
+    // Shortcuts first, so their keys reach neither a widget nor the device.
+    // A focused text field keeps its own ⌘ keys.
+    let shortcut = if st.asking_close || ctx.memory(|m| m.focused().is_some()) {
+        None
+    } else {
+        ctx.input_mut(shortcuts::take)
+    };
     // Decided before any widget runs: Enter in the snapshot name field must
     // not also reach the device when the field loses focus this pass.
     let popup_open = egui::Popup::is_any_open(&ctx);
@@ -584,6 +590,13 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         st.frame_size = None;
         st.touch.release();
     }
+    match shortcut {
+        Some(ShortcutAction::Tool(tool)) if running || !toolbar::needs_running(tool) => {
+            run_tool(&ctx, id, st, tool, true, out);
+        }
+        // ⌘/ (the Shortcuts window) does nothing until that window exists.
+        _ => {}
+    }
 
     Panel::right("toolbar")
         .exact_size(TOOLBAR_WIDTH)
@@ -591,6 +604,12 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         .show_separator_line(false)
         .frame(egui::Frame::new().fill(p.sidebar))
         .show(ui, |ui| toolbar_ui(ui, id, st, out));
+    Panel::bottom("nav")
+        .exact_size(NAV_BAR_HEIGHT)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::new().fill(p.sidebar))
+        .show(ui, |ui| nav_bar_ui(ui, id, st, out));
     let fill = if running { Color32::BLACK } else { p.bg };
     CentralPanel::default()
         .frame(egui::Frame::new().fill(fill))
@@ -606,7 +625,8 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     }
 }
 
-/// Uploads a new frame into the window's texture and follows rotation.
+/// Uploads a new frame into the window's texture. A rotated device keeps
+/// the window's size: the screen area letterboxes the turned frame.
 fn upload_frame(ctx: &Context, st: &mut WindowState) {
     let Some((frame, clears_wait)) = st.new_frame.take() else {
         return;
@@ -630,77 +650,126 @@ fn upload_frame(ctx: &Context, st: &mut WindowState) {
     if clears_wait {
         st.wait.frame();
     }
-    if frame.width != frame.height {
-        let landscape = frame.width > frame.height;
-        if st.landscape == Some(!landscape) {
-            // The device turned: turn the window with it.
-            let display = oriented_size(st.device.resolution, st.frame_size);
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size_for(
-                display, st.monitor,
-            )));
+}
+
+/// Does what a click on `tool` (or its shortcut, `from_key`) does.
+fn run_tool(
+    ctx: &Context,
+    id: &str,
+    st: &mut WindowState,
+    tool: Tool,
+    from_key: bool,
+    out: &mut Vec<Command>,
+) {
+    match toolbar::action_for(tool, id, st.device.recording) {
+        ToolAction::Send(command) => out.push(command),
+        ToolAction::ShowLibrary => {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
         }
-        st.landscape = Some(landscape);
+        // A click toggles the popup itself (it is the popup's button).
+        ToolAction::ToggleSnapshots => st.toggle_snapshots |= from_key,
     }
 }
 
+/// The toolbar: the `Top` buttons from the top, the `Bottom` stack at the
+/// bottom.
 fn toolbar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    let in_slot = |slot| TOOLBAR.iter().filter(move |b| b.slot == slot);
+    ui.add_space(6.0);
+    ui.vertical_centered(|ui| button_stack(ui, id, st, in_slot(Slot::Top), out));
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+        ui.add_space(6.0);
+        // Bottom-up layout: draw the stack from its last button.
+        button_stack(ui, id, st, in_slot(Slot::Bottom).rev(), out);
+    });
+}
+
+/// Buttons one after the other, with a gap where the group changes.
+fn button_stack<'a>(
+    ui: &mut Ui,
+    id: &str,
+    st: &mut WindowState,
+    buttons: impl Iterator<Item = &'a ToolButton>,
+    out: &mut Vec<Command>,
+) {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let mut group = None;
+    for b in buttons {
+        if group.is_some_and(|g| g != b.group) {
+            ui.add_space(10.0);
+        }
+        group = Some(b.group);
+        tool_button(ui, id, st, b, out);
+    }
+}
+
+/// Back, Home and Recents, centred under the screen.
+fn nav_bar_ui(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
+    const GAP: f32 = 24.0;
+    let n = NAV_BAR.len() as f32;
+    let width = n * BUTTON_SIZE + (n - 1.0).max(0.0) * GAP;
+    let rect = Rect::from_center_size(ui.max_rect().center(), vec2(width, BUTTON_SIZE));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for b in NAV_BAR {
+                tool_button(ui, id, st, b, out);
+            }
+        },
+    );
+}
+
+fn tool_button(
+    ui: &mut Ui,
+    id: &str,
+    st: &mut WindowState,
+    b: &ToolButton,
+    out: &mut Vec<Command>,
+) {
     let p = theme::palette_of(ui);
     let running = st.device.state == RunState::Running;
-    ui.add_space(6.0);
-    ui.vertical_centered(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let mut group = TOOLBAR.first().map_or(0, |b| b.group);
-        for b in TOOLBAR {
-            if b.group != group {
-                ui.add_space(10.0);
-                group = b.group;
-            }
-            let enabled = running || !toolbar::needs_running(b.tool);
-            let recording = b.tool == Tool::Record && st.device.recording;
-            let tooltip = if recording {
-                toolbar::STOP_RECORDING
-            } else {
-                b.tooltip
-            };
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(BUTTON_SIZE), Sense::CLICK);
-            response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
-            if enabled && (response.hovered() || response.has_focus()) {
-                let fill = ui.style().interact(&response).bg_fill;
-                ui.painter().rect_filled(rect, 8.0, fill);
-            }
-            let color = if enabled { p.text } else { p.muted };
-            toolbar::paint_icon(ui.painter(), rect.shrink(8.0), b.tool, color, recording);
-            let response = if enabled {
-                response.on_hover_text(tooltip)
-            } else {
-                response.on_hover_text(format!("{tooltip} · {WAIT}"))
-            };
-            if !enabled {
-                continue;
-            }
-            if response.clicked() {
-                match toolbar::action_for(b.tool, id, st.device.recording) {
-                    ToolAction::Send(command) => out.push(command),
-                    ToolAction::ShowLibrary => {
-                        let ctx = ui.ctx();
-                        ctx.send_viewport_cmd_to(
-                            ViewportId::ROOT,
-                            ViewportCommand::Minimized(false),
-                        );
-                        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
-                    }
-                    // The popup below opens on the click.
-                    ToolAction::ToggleSnapshots => {}
-                }
-            }
-            if b.tool == Tool::Snapshot {
-                egui::Popup::menu(&response)
-                    .align(RectAlign::LEFT_START)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| snapshot_popup(ui, id, st, out));
-            }
+    let enabled = running || !toolbar::needs_running(b.tool);
+    let recording = b.tool == Tool::Record && st.device.recording;
+    let tooltip = toolbar::tooltip(
+        b.tool,
+        if recording {
+            toolbar::STOP_RECORDING
+        } else {
+            b.tooltip
+        },
+    );
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(BUTTON_SIZE), Sense::CLICK);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &tooltip));
+    if enabled && (response.hovered() || response.has_focus()) {
+        let fill = ui.style().interact(&response).bg_fill;
+        ui.painter().rect_filled(rect, 8.0, fill);
+    }
+    let color = if enabled { p.text } else { p.muted };
+    toolbar::paint_icon(ui.painter(), rect.shrink(8.0), b.tool, color, recording);
+    let response = if enabled {
+        response.on_hover_text(tooltip)
+    } else {
+        response.on_hover_text(format!("{tooltip} · {WAIT}"))
+    };
+    if !enabled {
+        return;
+    }
+    if response.clicked() {
+        run_tool(ui.ctx(), id, st, b.tool, false, out);
+    }
+    if b.tool == Tool::Snapshot {
+        if std::mem::take(&mut st.toggle_snapshots) {
+            egui::Popup::toggle_id(ui.ctx(), egui::Popup::default_response_id(&response));
         }
-    });
+        egui::Popup::menu(&response)
+            .align(RectAlign::LEFT_START)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| snapshot_popup(ui, id, st, out));
+    }
 }
 
 fn snapshot_popup(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
@@ -767,8 +836,10 @@ fn screen_ui(
     let response = ui.allocate_rect(area, Sense::CLICK | Sense::DRAG);
     let display = oriented_size(st.device.resolution, st.frame_size);
 
-    // Stream at the on-screen pixel size, re-requested once a resize settles.
-    if let Some(wanted) = stream_size(area.size() * ctx.pixels_per_point(), display)
+    // Stream at the on-screen pixel size of the letterboxed screen,
+    // re-requested once a resize or a rotation settles.
+    let fitted = fit_rect(area, display).size();
+    if let Some(wanted) = stream_size(fitted * ctx.pixels_per_point(), display)
         && let Some((width, height)) = st.sizer.update(wanted, now)
     {
         out.push(Command::OpenStream {
@@ -1081,18 +1152,28 @@ mod tests {
 
     #[test]
     fn window_size_fits_the_monitor() {
-        // Portrait phone: 75% of a 1000-point-high monitor, plus the toolbar.
+        // Portrait phone: 75% of a 1000-point-high monitor, plus the toolbar
+        // and the navigation bar.
         let s = window_size_for((1080, 2400), Some(vec2(1600.0, 1000.0)));
-        assert_eq!(s, vec2((750.0f32 * 0.45).round() + TOOLBAR_WIDTH, 750.0));
+        assert_eq!(
+            s,
+            vec2(
+                (750.0f32 * 0.45).round() + TOOLBAR_WIDTH,
+                750.0 + NAV_BAR_HEIGHT
+            )
+        );
         // Landscape would be 1687 wide: capped at 90% of the width.
         let s = window_size_for((2400, 1080), Some(vec2(1600.0, 1000.0)));
         assert_eq!(s.x, 1440.0);
         assert_eq!(
             s.y,
-            MIN_HEIGHT.max(((1440.0 - TOOLBAR_WIDTH) / 2400.0 * 1080.0).round())
+            MIN_HEIGHT.max(((1440.0 - TOOLBAR_WIDTH) / 2400.0 * 1080.0).round() + NAV_BAR_HEIGHT)
         );
-        // Unknown monitor: 900 points high.
-        assert_eq!(window_size_for((1080, 2400), None).y, 900.0);
+        // Unknown monitor: a 900-point-high screen.
+        assert_eq!(
+            window_size_for((1080, 2400), None).y,
+            900.0 + NAV_BAR_HEIGHT
+        );
     }
 
     #[test]
@@ -1421,6 +1502,201 @@ mod tests {
         out
     }
 
+    /// One pass at `time` seconds; returns the commands and the window's
+    /// viewport commands.
+    fn pass_at(
+        ctx: &Context,
+        w: &DeviceWindow,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) -> (Vec<Command>, Vec<ViewportCommand>) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(444.0, 800.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        input.viewports.entry(ViewportId::ROOT).or_default().focused = Some(true);
+        let mut out = vec![];
+        let mut output = ctx.run_ui(input, |ui| draw(ui, &w.id, &mut lock(&w.state), &mut out));
+        output.textures_delta.clear();
+        let viewport = output
+            .viewport_output
+            .remove(&ViewportId::ROOT)
+            .map(|v| v.commands)
+            .unwrap_or_default();
+        (out, viewport)
+    }
+
+    /// Presses and releases `key` with ⌘ (Ctrl on Windows), and Shift if
+    /// `shift` (without the release egui would call the next press a repeat).
+    fn command_key(key: egui::Key, shift: bool) -> Vec<egui::Event> {
+        let mut modifiers = egui::Modifiers::COMMAND;
+        modifiers.shift = shift;
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        vec![event(true), event(false)]
+    }
+
+    #[test]
+    fn shortcuts_never_reach_the_device() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let out = pass(&ctx, &w, command_key(egui::Key::S, false));
+        assert!(
+            matches!(out.as_slice(), [Command::Screenshot(id)] if id == "d"),
+            "{out:?}"
+        );
+        let out = pass(&ctx, &w, command_key(egui::Key::ArrowUp, false));
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Key {
+                    key: KeyPress::VolumeUp,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        let out = pass(&ctx, &w, command_key(egui::Key::Backspace, false));
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Key {
+                    key: KeyPress::Back,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        // Plain typing still reaches the device.
+        let out = pass(
+            &ctx,
+            &w,
+            vec![egui::Event::Text("s".into()), key(egui::Key::Backspace)],
+        );
+        assert!(
+            matches!(out.as_slice(), [Command::Text { text, .. }, Command::Key { key: KeyPress::Named(k), .. }] if text == "s" && k == "Backspace"),
+            "{out:?}"
+        );
+        // ⌘⇧S opens the snapshots popup, sends nothing.
+        assert!(pass(&ctx, &w, command_key(egui::Key::S, true)).is_empty());
+        pass(&ctx, &w, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx), "snapshots popup is open");
+    }
+
+    #[test]
+    fn home_is_in_the_nav_bar_and_power_at_the_bottom_of_the_toolbar() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        let click_at = |pos: Pos2| {
+            pass(&ctx, &w, vec![egui::Event::PointerMoved(pos)]);
+            pass(&ctx, &w, vec![click(pos, true)]);
+            pass(&ctx, &w, vec![click(pos, false)])
+        };
+        // The nav bar is the 40 points under the 400-point-wide screen.
+        let out = click_at(Pos2::new(200.0, 800.0 - NAV_BAR_HEIGHT / 2.0));
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Key {
+                    key: KeyPress::Home,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        // Power is the lowest toolbar button (6-point margin, 36-point button).
+        let out = click_at(Pos2::new(400.0 + TOOLBAR_WIDTH / 2.0, 800.0 - 6.0 - 18.0));
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Key {
+                    key: KeyPress::Power,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn device_shortcuts_wait_for_a_running_device_but_library_works() {
+        let ctx = Context::default();
+        let w = DeviceWindow::new(device("d", RunState::Stopped), None);
+        let (out, _) = pass_at(&ctx, &w, command_key(egui::Key::P, false), 1.0);
+        assert!(out.is_empty(), "{out:?}");
+        let (out, viewport) = pass_at(&ctx, &w, command_key(egui::Key::L, false), 1.1);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(
+            viewport.iter().any(|c| matches!(c, ViewportCommand::Focus)),
+            "{viewport:?}"
+        );
+    }
+
+    #[test]
+    fn rotated_screen_letterboxes_without_resizing() {
+        let ctx = Context::default();
+        let w = running_window(&ctx);
+        // The device turns: a landscape frame arrives in the portrait window.
+        let frame = Frame::validated(400, 180, 1, vec![0; 400 * 180 * 3]).expect("frame");
+        w.push_frame(Arc::new(frame));
+        let (_, viewport) = pass_at(&ctx, &w, vec![], 10.0);
+        assert!(
+            !viewport
+                .iter()
+                .any(|c| matches!(c, ViewportCommand::InnerSize(_))),
+            "{viewport:?}"
+        );
+        // Once the new size settles the stream is re-requested at the
+        // letterboxed size: 400 points wide, 2400:1080 high.
+        let (out, _) = pass_at(&ctx, &w, vec![], 10.1);
+        assert!(out.is_empty(), "{out:?}");
+        let (out, _) = pass_at(&ctx, &w, vec![], 10.5);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::OpenStream {
+                    width: 400,
+                    height: 180,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+        // The centre of the letterboxed screen is the device's centre.
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 800.0 - NAV_BAR_HEIGHT));
+        let screen = fit_rect(area, (2400, 1080));
+        assert_eq!(
+            map_view_to_device(
+                (screen.center() - area.min).into(),
+                area.size().into(),
+                (2400, 1080)
+            ),
+            Some((1200, 540))
+        );
+        let centre = screen.center();
+        pass_at(&ctx, &w, vec![egui::Event::PointerMoved(centre)], 10.6);
+        let (out, _) = pass_at(&ctx, &w, vec![click(centre, true)], 10.7);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Touch {
+                    x: 1200,
+                    y: 540,
+                    pressed: true,
+                    ..
+                }]
+            ),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn a_running_window_streams_and_turns_clicks_and_typing_into_input() {
         let ctx = Context::default();
@@ -1432,16 +1708,17 @@ mod tests {
             matches!(
                 out.as_slice(),
                 [Command::OpenStream {
-                    width: 400,
-                    height: 800,
+                    width: 342,
+                    height: 760,
                     ..
                 }]
             ),
             "{out:?}"
         );
-        let frame = Frame::validated(360, 800, 1, vec![0; 360 * 800 * 3]).expect("frame");
+        let frame = Frame::validated(342, 760, 1, vec![0; 342 * 760 * 3]).expect("frame");
         w.push_frame(Arc::new(frame));
-        let centre = Pos2::new(200.0, 400.0);
+        // The screen area is 400 x 760 (window minus toolbar and nav bar).
+        let centre = Pos2::new(200.0, 380.0);
         let button = |pressed| egui::Event::PointerButton {
             pos: centre,
             button: egui::PointerButton::Primary,

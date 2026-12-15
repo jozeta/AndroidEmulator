@@ -1,0 +1,279 @@
+//! Keyboard shortcuts of the device window: ⌘ on macOS, Ctrl on Windows
+//! (egui's `Modifiers::COMMAND`). A matched shortcut is consumed, so it never
+//! reaches the device as typing.
+
+use crate::toolbar::Tool;
+use egui::Key;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutAction {
+    /// What the toolbar button of the tool does (volume up/down have no
+    /// button, only their shortcut).
+    Tool(Tool),
+    /// Opens the Shortcuts window.
+    ShowShortcuts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortcut {
+    pub action: ShortcutAction,
+    pub key: Key,
+    pub shift: bool,
+    pub label: &'static str,
+}
+
+const fn tool(tool: Tool, key: Key, shift: bool, label: &'static str) -> Shortcut {
+    Shortcut {
+        action: ShortcutAction::Tool(tool),
+        key,
+        shift,
+        label,
+    }
+}
+
+/// Every shortcut, in the order the Shortcuts window lists them.
+pub const SHORTCUTS: &[Shortcut] = &[
+    tool(Tool::Power, Key::P, false, "Power"),
+    tool(Tool::VolumeUp, Key::ArrowUp, false, "Volume up"),
+    tool(Tool::VolumeDown, Key::ArrowDown, false, "Volume down"),
+    tool(Tool::Rotate, Key::R, false, "Rotate"),
+    tool(Tool::Back, Key::Backspace, false, "Back"),
+    tool(Tool::Home, Key::H, true, "Home"),
+    tool(Tool::Recents, Key::O, false, "Recents"),
+    tool(Tool::Screenshot, Key::S, false, "Screenshot"),
+    tool(Tool::Record, Key::R, true, "Record / stop recording"),
+    tool(Tool::Snapshot, Key::S, true, "Snapshots"),
+    tool(Tool::Settings, Key::A, true, "Android settings"),
+    tool(Tool::Library, Key::L, false, "Library"),
+    Shortcut {
+        action: ShortcutAction::ShowShortcuts,
+        key: Key::Slash,
+        shift: false,
+        label: "Shortcuts",
+    },
+];
+
+/// The shortcut as the platform writes it.
+pub fn shortcut_text(s: &Shortcut) -> String {
+    text_for(s, cfg!(target_os = "macos"))
+}
+
+fn text_for(s: &Shortcut, mac: bool) -> String {
+    let key = match (s.key, mac) {
+        (Key::ArrowUp, true) => "↑",
+        (Key::ArrowDown, true) => "↓",
+        (Key::Backspace, true) => "⌫",
+        (Key::ArrowUp, false) => "Up",
+        (Key::ArrowDown, false) => "Down",
+        (key, _) => key.symbol_or_name(),
+    };
+    match (mac, s.shift) {
+        (true, false) => format!("⌘{key}"),
+        (true, true) => format!("⌘⇧{key}"),
+        (false, false) => format!("Ctrl+{key}"),
+        (false, true) => format!("Ctrl+Shift+{key}"),
+    }
+}
+
+/// The shortcut of a tool, if it has one.
+pub fn shortcut_for(tool: Tool) -> Option<&'static Shortcut> {
+    SHORTCUTS
+        .iter()
+        .find(|s| s.action == ShortcutAction::Tool(tool))
+}
+
+/// The shortcut of a key event: pressed, ⌘/Ctrl held, Alt not held and
+/// Shift exactly as the shortcut wants.
+pub fn of_event(event: &egui::Event) -> Option<&'static Shortcut> {
+    let egui::Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    SHORTCUTS.iter().find(|s| {
+        let mut want = egui::Modifiers::COMMAND;
+        want.shift = s.shift;
+        s.key == *key && modifiers.matches_exact(want)
+    })
+}
+
+/// Whether holding the keys repeats the shortcut (only the volume keys do;
+/// a held ⌘S must not take a screenshot per key repeat).
+fn repeats(s: &Shortcut) -> bool {
+    matches!(
+        s.action,
+        ShortcutAction::Tool(Tool::VolumeUp | Tool::VolumeDown)
+    )
+}
+
+/// The first shortcut pressed in this pass, if any.
+pub fn matched(input: &egui::InputState) -> Option<ShortcutAction> {
+    input.events.iter().find_map(|e| {
+        let s = of_event(e)?;
+        let repeat = matches!(e, egui::Event::Key { repeat: true, .. });
+        (!repeat || repeats(s)).then_some(s.action)
+    })
+}
+
+/// [`matched`], and removes every shortcut key event of this pass (key
+/// repeats included) so none of them reaches a widget or the device.
+pub fn take(input: &mut egui::InputState) -> Option<ShortcutAction> {
+    let action = matched(input);
+    input.events.retain(|e| of_event(e).is_none());
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::toolbar::{NAV_BAR, TOOLBAR};
+
+    #[test]
+    fn every_button_has_a_shortcut() {
+        for b in TOOLBAR.iter().chain(NAV_BAR) {
+            assert!(
+                shortcut_for(b.tool).is_some(),
+                "{:?} has no shortcut",
+                b.tool
+            );
+        }
+        assert!(shortcut_for(Tool::VolumeUp).is_some());
+        assert!(shortcut_for(Tool::VolumeDown).is_some());
+        assert!(
+            SHORTCUTS
+                .iter()
+                .any(|s| s.action == ShortcutAction::ShowShortcuts)
+        );
+        for (i, a) in SHORTCUTS.iter().enumerate() {
+            assert!(!a.label.is_empty());
+            for b in &SHORTCUTS[i + 1..] {
+                assert!(
+                    (a.key, a.shift) != (b.key, b.shift),
+                    "{} and {} share a key",
+                    a.label,
+                    b.label
+                );
+                assert_ne!(a.action, b.action, "{} twice", a.label);
+            }
+        }
+    }
+
+    #[test]
+    fn the_table_matches_the_decisions() {
+        let got: Vec<(&str, String)> = SHORTCUTS
+            .iter()
+            .map(|s| (s.label, text_for(s, true)))
+            .collect();
+        let want = [
+            ("Power", "⌘P"),
+            ("Volume up", "⌘↑"),
+            ("Volume down", "⌘↓"),
+            ("Rotate", "⌘R"),
+            ("Back", "⌘⌫"),
+            ("Home", "⌘⇧H"),
+            ("Recents", "⌘O"),
+            ("Screenshot", "⌘S"),
+            ("Record / stop recording", "⌘⇧R"),
+            ("Snapshots", "⌘⇧S"),
+            ("Android settings", "⌘⇧A"),
+            ("Library", "⌘L"),
+            ("Shortcuts", "⌘/"),
+        ];
+        let want: Vec<(&str, String)> = want.iter().map(|(l, t)| (*l, t.to_string())).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn shortcut_text_per_platform() {
+        let record = shortcut_for(Tool::Record).expect("record");
+        assert_eq!(text_for(record, true), "⌘⇧R");
+        assert_eq!(text_for(record, false), "Ctrl+Shift+R");
+        let back = shortcut_for(Tool::Back).expect("back");
+        assert_eq!(text_for(back, true), "⌘⌫");
+        assert_eq!(text_for(back, false), "Ctrl+Backspace");
+        let up = shortcut_for(Tool::VolumeUp).expect("volume up");
+        assert_eq!(text_for(up, false), "Ctrl+Up");
+        assert_eq!(
+            shortcut_text(back),
+            text_for(back, cfg!(target_os = "macos"))
+        );
+    }
+
+    #[test]
+    fn windows_shortcut_texts_render_in_the_default_fonts() {
+        // The macOS symbols (⌘ ⇧ ⌫ ↑ ↓) are in none of egui's own fonts;
+        // eframe's system font provider (its default `system_fonts`
+        // feature) finds them in the macOS system fonts.
+        use egui::epaint::text::{FontDefinitions, Fonts, TextOptions};
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let mut view = fonts.with_pixels_per_point(1.0);
+        for s in SHORTCUTS {
+            let text = text_for(s, false);
+            assert!(
+                view.has_glyphs(&egui::FontId::proportional(13.0), &text),
+                "{text}"
+            );
+        }
+    }
+
+    fn event(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn events_match_with_the_exact_shift_state() {
+        use egui::Modifiers as M;
+        let action = |e| of_event(&e).map(|s| s.action);
+        assert_eq!(
+            action(event(Key::S, M::COMMAND)),
+            Some(ShortcutAction::Tool(Tool::Screenshot))
+        );
+        assert_eq!(
+            action(event(Key::S, M::COMMAND | M::SHIFT)),
+            Some(ShortcutAction::Tool(Tool::Snapshot))
+        );
+        assert_eq!(action(event(Key::S, M::NONE)), None, "plain typing");
+        assert_eq!(action(event(Key::S, M::SHIFT)), None);
+        assert_eq!(action(event(Key::P, M::COMMAND | M::ALT)), None);
+        assert_eq!(action(event(Key::H, M::COMMAND)), None, "⌘H is not Home");
+        assert_eq!(action(event(Key::Q, M::COMMAND)), None);
+        assert_eq!(action(event(Key::W, M::COMMAND)), None);
+        let released = egui::Event::Key {
+            key: Key::P,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: M::COMMAND,
+        };
+        assert_eq!(action(released), None);
+    }
+
+    #[test]
+    fn take_consumes_shortcuts_and_only_volume_repeats() {
+        use egui::Modifiers as M;
+        let repeat = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: true,
+            modifiers: M::COMMAND,
+        };
+        let mut input = egui::InputState::default();
+        input.events = vec![repeat(Key::S), egui::Event::Text("x".into())];
+        assert_eq!(take(&mut input), None, "a held ⌘S takes one screenshot");
+        assert_eq!(input.events, vec![egui::Event::Text("x".into())]);
+        input.events = vec![repeat(Key::ArrowUp)];
+        assert_eq!(take(&mut input), Some(ShortcutAction::Tool(Tool::VolumeUp)));
+        assert!(input.events.is_empty());
+    }
+}

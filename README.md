@@ -146,10 +146,35 @@ objection reach the app's devices without touching your normal adb server.
 
 **Use a device window.** Click and drag on the screen to touch; two-finger scrolling on the trackpad
 and the mouse wheel scroll the device. Type to enter text; Backspace,
-Enter, Tab, Escape and the arrow keys are passed on. The toolbar on the right has, top to bottom:
-Power, Volume up/down, Rotate, Back, Home, Recents, Screenshot, Record, Snapshots, Android settings
-and Library. Closing the window asks whether to **Stop** the device or **Keep running in
-background**; open it again from the library.
+Enter, Tab, Escape and the arrow keys are passed on. The toolbar on the right has Library at the
+top; at the bottom, from top to bottom: Rotate; Screenshot and Record; Snapshots; Android settings
+and Power (gaps separate the groups). The bar under the screen has Back, Home and Recents. Volume
+up and down have no buttons, only shortcuts. Rotating the device keeps the window's size: the
+turned screen is fitted into the same area with black bars. Closing the window asks whether to
+**Stop** the device or **Keep running in background**; open it again from the library.
+
+**Keyboard shortcuts.** Every button has a shortcut, shown in its tooltip. They use ⌘ on macOS and
+Ctrl on Windows, and never reach the device as typing.
+
+| Action | macOS | Windows |
+|---|---|---|
+| Power | ⌘P | Ctrl+P |
+| Volume up | ⌘↑ | Ctrl+Up |
+| Volume down | ⌘↓ | Ctrl+Down |
+| Rotate | ⌘R | Ctrl+R |
+| Back | ⌘⌫ | Ctrl+Backspace |
+| Home | ⌘⇧H | Ctrl+Shift+H |
+| Recents | ⌘O | Ctrl+O |
+| Screenshot | ⌘S | Ctrl+S |
+| Record / stop recording | ⌘⇧R | Ctrl+Shift+R |
+| Snapshots | ⌘⇧S | Ctrl+Shift+S |
+| Android settings | ⌘⇧A | Ctrl+Shift+A |
+| Library | ⌘L | Ctrl+L |
+| Shortcuts | ⌘/ | Ctrl+/ |
+
+Holding a volume shortcut repeats it; the others act once per press. While a text field (such as
+a snapshot name) has the focus, the field keeps these keys. The Shortcuts window (⌘/) is not
+there yet.
 
 **Components.** The Components link in the footer shows what is installed, offers updates and
 installs; nothing replaces a component that a running device uses.

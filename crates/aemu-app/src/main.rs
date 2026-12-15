@@ -13,6 +13,7 @@ mod first_run;
 mod library;
 mod logging;
 mod model;
+mod shortcuts;
 mod theme;
 mod toolbar;
 mod view_state;
