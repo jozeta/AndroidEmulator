@@ -134,7 +134,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aemu-adb"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aemu-platform",
  "aemu-testkit",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aemu-core",
  "aemu-platform",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-avd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -171,7 +171,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aemu-adb",
  "aemu-avd",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-emulator"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aemu-platform",
  "aemu-testkit",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "directories",
  "fs4",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-sdk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aemu-platform",
  "futures",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aemu-emulator",
  "futures",

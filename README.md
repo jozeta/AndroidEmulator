@@ -6,22 +6,34 @@ Android Studio, no Java), creates phone and tablet devices with or without Googl
 security toolbox: HTTPS interception with certificate management, a traffic inspector, packet
 capture, root shell, Frida and API call recording.
 
-**Version:** 0.1.0 · **Status:** milestone M1 (emulator manager) is implemented; the security
-toolbox below ("Planned features") comes in later milestones. Started 2026-12-14.
+**Version:** 0.2.0 · **Status:** milestones M1 (emulator manager) and M2 (developer tools) are
+implemented; the security toolbox below ("Planned features") comes in later milestones. Started
+2026-12-14.
 
-> M1 is code-complete and has passed a live end-to-end run on macOS (Apple Silicon, Android 16
-> Research device). Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
+> M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); M2's live
+> run on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
 
-### 0.1.0 (Unreleased, milestone M1)
+### 0.2.0 (2026-12-15, milestone M2: developer tools)
 
-- First run: Android SDK license (accepted by an explicit click), hardware acceleration check, and
-  verified downloads of the emulator and platform-tools.
-- New-device wizard with two kinds of device, Play Store and Research.
-- Device library: start, stop, restart, edit, clone, delete, snapshots; every card shows its disk use.
-- Device window with a right-hand toolbar, touch and keyboard input, screenshots and recordings.
-- A private adb server, plus "Use with my tools" for your own terminal.
+- A developer panel beside the screen (⌘D / Ctrl+D) with **Apps** (launch, stop, restart, export
+  APK or data), **Logcat** (filters, pause, save), **Processes** (sort, filter, stop, kill),
+  **Files** (browse, pull, push by button or drop) and **Shell** (root shell, Research devices only).
+- Install APKs by dropping them on the device window or with Install APK (⌘I / Ctrl+I).
+- New toolbar: Library alone at the top, then Install APK and Developer tools; Rotate, Screenshot,
+  Record, Snapshots, Android settings and Power at the bottom; Back, Home and Recents in a bar under
+  the screen. Every button has a shortcut (Ctrl on Windows); ⌘/ lists them.
+- The device window always has the device's size and can't be resized, so no black bars; the
+  developer panel widens it.
+- Rotate toggles portrait and landscape (never upside down) and Android follows, including the
+  home screen.
+- Closing the library while devices run hides it; Library (⌘L) brings it back.
+- Trackpad scrolling, faster touch, a "Screen off" indicator after Power, and "Use with my tools"
+  shows the copied line. The Medium Phone profile is gone (Pixel 9 covers it) and disk use is always
+  shown.
+- Fixes: frames freezing after Rotate, landscape apps shown upside down, and a lost-recording
+  message when a device stopped while recording.
 
 Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
@@ -312,6 +324,14 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
   <tr>
     <td align="center"><img src="docs/screenshots/wizard.png" alt="New-device wizard" width="360"><br>New-device wizard: Play Store or Research</td>
     <td align="center"><img src="docs/screenshots/device-window.png" alt="Device window" width="240"><br>Device window with the right-hand toolbar</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/panel-apps.png" alt="Apps panel" width="360"><br>Apps: launch, stop, restart and export an app</td>
+    <td align="center"><img src="docs/screenshots/panel-logcat.png" alt="Logcat panel" width="360"><br>Logcat: live log with level, package, tag and text filters</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/panel-files.png" alt="Files panel" width="360"><br>Files: browse the device, pull and push files</td>
+    <td align="center"><img src="docs/screenshots/panel-shell.png" alt="Shell panel" width="360"><br>Shell: a root shell on Research devices</td>
   </tr>
 </table>
 

@@ -10,8 +10,9 @@ toolbox for developers and security researchers. The approved design is
 `docs/superpowers/specs/2026-12-14-androidemulator-design.md`; read it before planning any work.
 The research behind it is in `reports/Android emulator wrapper research.md` (local, gitignored).
 
-Status: milestone M1 (emulator manager) is implemented on branch `m1-emulator-manager` and passed
-a live end-to-end run on macOS 2026-12-15 (emulator 37.3.10, Android 16 Research image: boot ~40 s,
+Status: milestone M2 (developer tools, version 0.2.0) is implemented on branch `m2-developer-tools`
+and was reviewed per task; its live run on macOS (Research and Play Store devices, panels, screenshots)
+is still pending. Milestone M1 (emulator manager) is merged and passed a live end-to-end run on macOS 2026-12-15 (emulator 37.3.10, Android 16 Research image: boot ~40 s,
 stream, touch, rotate, keys, snapshots, screenshot, recording, stop, quit; gRPC/console/adb on
 loopback only; `~/.android` untouched). Windows is untested. Automating the egui UI with macOS
 accessibility needs the app frontmost and CGEvent mouse-move + click.
@@ -74,10 +75,10 @@ crates/aemu-platform  paths (AppPaths, AEMU_DATA_DIR), acceleration checks, proc
 crates/aemu-sdk       component manager: repository XML, licenses, download, verify, install/update
 crates/aemu-avd       device profiles, AVD .ini files, snapshots, clone/delete
 crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), logs; feature `test-fakes`
-crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell, install
-crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files
+crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell, install, logcat/shell streams, packages, processes, files; `tests/live_adb.rs` (ignored live check)
+crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `tools/` (apps, logcat, processes, files, shell)
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
-crates/aemu-app       egui UI (first run, library, wizard, device window, dialogs)
+crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer tabs, `pickers.rs` file dialogs)
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)
 docs/superpowers/     design specs and implementation plans
 ```
@@ -103,7 +104,7 @@ CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 - Run `/security-review` on changes to certificates, proxy, downloads or parsers.
 - Keep CI (`.github/workflows/ci.yml`) green; record user-visible changes under "Unreleased" in
   `CHANGELOG.md`.
-- Version 0.1.0 (in `VERSION`). Show it in the app (library footer and About window, read from that
+- Version 0.2.0 (in `VERSION`). Show it in the app (library footer and About window, read from that
   file). Bump it on every push that changes the app (patch: fixes, minor: features, major: breaking
   changes), and in the same commit move "Unreleased" under the new version and update the README's
   version and "What's new". Also keep `version` in `[package.metadata.packager]` of

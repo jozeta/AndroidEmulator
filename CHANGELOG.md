@@ -4,42 +4,50 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
-Milestone M2, developer tools:
+## 0.2.0 (2026-12-15), milestone M2: developer tools
 
-- Developer tools panel with an Apps tab: filter, show system apps, launch, stop and restart apps, and export an app's APK or data to `Downloads/AndroidEmulator`. The panel opens beside the screen from the new Developer tools button (⌘D / Ctrl+D); the window widens for it and the phone keeps its size.
-- Install APKs by dropping them on a running device's window or with the new Install APK button (⌘I / Ctrl+I); results and errors show in the developer panel or as a slim strip over the screen that touches pass through, or in the library if the window is closed.
-- The keyboard stays with the device while the developer panel is open: Tab, Enter and Space never move to or press the panel's buttons; click the filter to type in it and the screen to type on the device again.
+Developer tools:
+
+- Developer tools panel, opened beside the screen with the Developer tools button (⌘D / Ctrl+D); the window widens for it and the phone keeps its size. The keyboard stays with the device while it is open: Tab, Enter and Space never press the panel's buttons, and Escape in a panel text field only leaves the field.
+- Apps tab: filter, show system apps, launch, stop and restart apps, and export an app's APK or data to `Downloads/AndroidEmulator`.
+- Install APKs by dropping them on a running device's window or with the Install APK button (⌘I / Ctrl+I); results and errors show in the developer panel, as a slim strip over the screen that touches pass through, or in the library if the window is closed.
 - Logcat tab: live device log with level, package, tag and text filters, pause and resume, clear, and save of the filtered lines to `Downloads/AndroidEmulator`; the newest 20 000 lines are kept.
 - Processes tab: the device's processes, refreshed every 3 seconds while it shows, with sort, filter, Stop app and Kill (confirmed; Research devices only).
 - Files tab: browse the device's folders with sizes, Pull to `Downloads/AndroidEmulator`, and Push by button or by dropping files while the tab shows.
-- Shell tab: a line-based root shell on Research devices (Up/Down history, Restart shell, Clear); it opens with the tab and closes with the panel.
-- Escape in a panel text field only leaves the field instead of also pressing Back on the device.
-- The toolbar's buttons and gaps get smaller in short (landscape) windows so every button fits.
-- "Use with my tools" now shows the copied line in a popup under the link, with a Copy again button.
-- A Shortcuts link beside it (and ⌘/ in any window) opens a window listing all keyboard shortcuts.
+- Shell tab: a line-based root shell on Research devices only (Up/Down history, Restart shell, Clear); it opens with the tab and closes with the panel. Unavailable actions on Play Store devices are disabled with the reason.
+
+Device window and toolbar:
+
+- New toolbar: Library alone at the top, then Install APK and Developer tools; at the bottom Rotate and Screenshot, Record, Snapshots, Android settings and Power. Back, Home and Recents moved to a bar under the screen; the volume buttons are gone from the toolbar (the shortcuts stay). The buttons and gaps get smaller in short (landscape) windows so every button fits.
+- Keyboard shortcuts for every button and for volume up/down (⌘ on macOS, Ctrl on Windows), shown in the tooltips; they never reach the device as typing. A Shortcuts link in the library footer, and ⌘/ in any window, opens a window listing them.
+- The device window is not resizable and always has the device's size, so no black bars appear; the developer panel widens it.
+- Rotate switches between portrait and landscape (never upside down) and Android follows, including the home screen. Android's rotation is pinned only while landscape, so apps choose their own orientation again in portrait. A device already in landscape stays so when the app attaches, loading a snapshot or a device that is still starting gets the right orientation, and if Android can't be turned a notice says so. Landscape frames turn the window, keeping the phone's on-screen size (shrinking only if it wouldn't fit the monitor), and portrait frames restore it exactly.
+- Two-finger trackpad scrolling and the mouse wheel scroll the device; touch input is smoother and faster.
+- Power turns the screen off and the app shows it: the window says "Screen off" (a click wakes it) and the library card shows "Running · Screen off".
+- Closing the library while a device window is open hides it instead of quitting; Library (⌘L) shows it again, and it returns when the last device window closes.
+
+Library and settings:
+
+- "Use with my tools" shows the copied line in a popup under the link, with a Copy again button.
 - Removed the Medium Phone profile (Pixel 9 covers it); existing devices keep working.
 - Device cards always show their disk use; the "Show/Hide disk use" menu item is gone.
-- Smoother touch input; faster development builds.
-- Two-finger trackpad scrolling and the mouse wheel scroll the device.
-- Reorganised device toolbar: Library at the top; Rotate, Screenshot and Record, Snapshots, Android settings and Power at the bottom. Back, Home and Recents moved to a new bar under the screen; the volume buttons are gone.
-- Keyboard shortcuts for every button and for volume up/down (⌘ on macOS, Ctrl on Windows), shown in the tooltips; they never reach the device as typing.
-- Power turns the screen off and the app now shows it: the window says "Screen off" (a click wakes it) and the library card shows "Running · Screen off".
-- Rotate switches between portrait and landscape (never upside down), and Android now follows: the home screen and apps lay out in landscape instead of showing sideways. A device already in landscape stays so when the app attaches; if Android can't be turned, a notice says so.
-- Fixed: a device window's picture could freeze for good (often right after Rotate) while the device kept running.
-- Fixed: landscape showed apps upside down. Back in portrait Android gets its own rotation settings again (apps can choose their orientation); loading a snapshot and a device that is still starting up now get the right orientation too. Turning back and forth no longer shrinks the window.
-- The device window follows the device's picture: landscape frames turn it, keeping the phone's on-screen size (shrinking only if it wouldn't fit the monitor), and portrait frames restore it exactly.
-- The device window has the phone's size and can't be resized, so no black bars appear beside the screen.
-- Closing the library while a device window is open hides it instead of quitting; Library (⌘L) shows it again, and it returns when the last device window closes.
+- Faster development builds.
+
+Fixes:
+
+- A device window's picture could freeze for good (often right after Rotate) while the device kept running.
+- Landscape showed apps upside down.
+- Turning back and forth no longer shrinks the window.
 - Stopping a recording while its device stops no longer reports a lost recording.
 - The emulator console token is only sent after checking that the device's emulator is still running on that port.
 
-Milestone M1, emulator manager:
+## 0.1.0 (2026-12-14), milestone M1: emulator manager
 
 - First run: shows the Android SDK license (accepted by a deliberate click), checks hardware acceleration, and downloads the emulator and platform-tools from Google with progress and checksum verification. Nothing from Google is bundled.
 - Component manager: see what is installed, install and update components, never replacing one a running device uses.
 - New-device wizard: Play Store or Research kind, phone or tablet, Android version, device and name, with hardware under Advanced; downloads the system image first if needed.
 - Device library: start, stop, restart, edit, clone and delete devices, show disk use, open Android settings; unavailable actions are greyed out with the reason.
-- Device window: the device's screen with a narrow toolbar on the right (power, volume, rotate, back, home, recents, screenshot, record, snapshots, Android settings, library). Click and drag to touch, type to enter text; closing asks whether to stop the device or keep it running. Starting a device opens its window once it runs.
+- Device window: the device's screen with a narrow toolbar on the right. Click and drag to touch, type to enter text; closing asks whether to stop the device or keep it running. Starting a device opens its window once it runs.
 - Snapshots: save, restore and delete named snapshots, also boot a stopped device into one.
 - "Last used" in the library shows local time.
 - Screenshots and recordings are saved in the Pictures folder (`AndroidEmulator`), named with a UTC timestamp.
@@ -61,7 +69,5 @@ Milestone M1, emulator manager:
   - Windows: no console windows for the app, the emulator, adb or the acceleration check.
   - Downloads that stall for 60 seconds fail (and can be resumed) instead of hanging.
 - Approved the v1.0 design: Rust + egui app wrapping Google's official Android Emulator, milestones M1-M5 (`docs/superpowers/specs/2026-12-14-androidemulator-design.md`).
-
-## 0.1.0 (2026-12-14)
 
 - Project created.

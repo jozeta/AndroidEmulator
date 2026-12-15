@@ -1,0 +1,69 @@
+//! Live check of the developer-tool adb operations against a running Research
+//! device of the app. Ignored by default.
+//!
+//! ```sh
+//! AEMU_LIVE_ADB=<adb path> AEMU_LIVE_ADB_PORT=<port> AEMU_LIVE_SERIAL=emulator-5554 \
+//!   cargo test -p aemu-adb --test live_adb -- --ignored
+//! ```
+
+use std::time::Duration;
+
+use aemu_adb::{Adb, parse_threadtime};
+
+fn var(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("set {name} to run this test"))
+}
+
+#[tokio::test]
+#[ignore = "needs a running Research device; see the module docs"]
+async fn live_developer_tools() {
+    let bin = var("AEMU_LIVE_ADB");
+    let port: u16 = var("AEMU_LIVE_ADB_PORT")
+        .parse()
+        .expect("AEMU_LIVE_ADB_PORT is a port number");
+    let serial = var("AEMU_LIVE_SERIAL");
+    let adb = Adb::new(bin.into(), port, Vec::new());
+
+    assert!(adb.ensure_root(&serial).await.expect("ensure_root"));
+
+    let pkgs = adb.list_packages(&serial, true).await.expect("packages");
+    assert!(pkgs.iter().any(|p| p.package == "com.android.settings"));
+
+    let procs = adb.processes(&serial).await.expect("processes");
+    assert!(procs.iter().any(|p| p.name.contains("system_server")));
+
+    adb.list_dir(&serial, "/sdcard").await.expect("list_dir");
+
+    let mut log = adb.logcat(&serial).await.expect("logcat");
+    let parsed = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = log.next_line().await {
+            if parse_threadtime(&line).is_some() {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    log.kill().await;
+    assert!(
+        matches!(parsed, Ok(true)),
+        "no parsable logcat line within 10 s"
+    );
+
+    let mut sh = adb.shell_session(&serial).await.expect("shell_session");
+    sh.send_line("id -u").await.expect("send");
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(line) = sh.next_line().await {
+            if line.trim() == "0" {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    sh.kill().await;
+    assert!(
+        matches!(answer, Ok(true)),
+        "shell did not answer 0 to id -u"
+    );
+}
