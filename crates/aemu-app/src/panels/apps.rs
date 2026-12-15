@@ -2,12 +2,17 @@
 //! of an app's APK and data. Package names come from the device: shown as
 //! plain, truncated labels only.
 
+use super::app_detail::{self, DetailState, DetailView};
 use super::listnav::ListNav;
 use super::{Busy, focus_ring, list_row};
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
-use aemu_core::{AppAction, Command, DeviceKind, PackageInfo, ToolCommand};
+use aemu_core::{
+    AppAction, AppDetail, Command, DeviceKind, PackageInfo, ToolCommand, UserError,
+    valid_package_name,
+};
 use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
+use std::collections::HashMap;
 
 /// The id of the filter field of device `device`'s Apps tab.
 pub fn filter_id(device: &str) -> Id {
@@ -18,6 +23,8 @@ pub fn filter_id(device: &str) -> Id {
 const PACKAGE_LIMIT: usize = 80;
 /// The label of a row's menu (an ellipsis: egui's own fonts have no "⋯").
 const MORE: &str = "…";
+/// Most apps whose debuggable flag is remembered.
+const KNOWN_LIMIT: usize = 512;
 /// Hover text of Export data on Play Store devices.
 pub const EXPORT_DATA_PLAY_STORE: &str = "Works only for debuggable apps on Play Store devices";
 
@@ -36,6 +43,13 @@ pub struct AppsView {
     pub nav: ListNav,
     /// An app the user chose "Use as app context" on; the panel takes it.
     pub use_as_context: Option<String>,
+    /// The app whose detail view is open (it replaces the list).
+    pub detail: Option<DetailView>,
+    /// The `debuggable` flag of each app whose info card was read: the Files
+    /// tab uses it for the app context's data link.
+    pub known_debuggable: HashMap<String, bool>,
+    /// A folder of the app in the detail view that the Files tab is to open.
+    pub open_in_files: Option<String>,
 }
 
 impl AppsView {
@@ -70,6 +84,7 @@ impl AppsView {
     /// The device stopped: the list is asked for again once it runs, and an
     /// answer still on its way no longer counts as pending.
     pub fn device_stopped(&mut self) {
+        self.forget_device_state();
         self.stale |= self.loaded;
         self.loading = false;
     }
@@ -86,6 +101,68 @@ impl AppsView {
                 include_system: self.include_system,
             },
         });
+    }
+
+    /// Opens the detail view of `package` and asks for its info card. A name
+    /// that isn't a package name is ignored.
+    pub fn open_detail(&mut self, id: &str, package: &str, out: &mut Vec<Command>) {
+        if !valid_package_name(package) {
+            return;
+        }
+        self.detail = Some(DetailView {
+            package: package.to_owned(),
+            state: DetailState::Loading,
+        });
+        out.push(Command::Tool {
+            id: id.to_string(),
+            cmd: ToolCommand::AppDetail(package.to_owned()),
+        });
+    }
+
+    /// Back to the list.
+    pub fn close_detail(&mut self) {
+        self.detail = None;
+    }
+
+    /// The info card arrived; an answer for an app that isn't the open one
+    /// (Back was pressed, or another app opened) is dropped, but the flag it
+    /// carries is still remembered.
+    pub fn set_detail(&mut self, detail: AppDetail) {
+        if self.known_debuggable.len() >= KNOWN_LIMIT {
+            self.known_debuggable.clear();
+        }
+        self.known_debuggable
+            .insert(detail.info.package.clone(), detail.info.debuggable);
+        if let Some(view) = self.detail.as_mut()
+            && view.package == detail.info.package
+        {
+            view.state = DetailState::Loaded(Box::new(detail));
+        }
+    }
+
+    /// The info card of `package` failed.
+    pub fn detail_failed(&mut self, package: &str, error: UserError) {
+        if let Some(view) = self.detail.as_mut()
+            && view.package == package
+        {
+            view.state = DetailState::Failed(error);
+        }
+    }
+
+    /// Whether `package` is debuggable, when its info card was read.
+    pub fn debuggable(&self, package: &str) -> Option<bool> {
+        self.known_debuggable.get(package).copied()
+    }
+
+    /// What the device said is out of date: the detail view closes.
+    fn forget_device_state(&mut self) {
+        self.detail = None;
+        self.known_debuggable.clear();
+    }
+
+    /// adbd restarted (a snapshot was loaded): the apps may differ.
+    pub fn device_reset(&mut self) {
+        self.forget_device_state();
     }
 
     /// The command for Enter on the selected row: open that app, unless it
@@ -107,6 +184,10 @@ impl AppsView {
         pick: &mut Option<Pick>,
         out: &mut Vec<Command>,
     ) {
+        if self.detail.is_some() {
+            self.detail_ui(ui, id, device, out);
+            return;
+        }
         if self.wants_list() {
             self.request(id, out);
         }
@@ -167,6 +248,7 @@ impl AppsView {
         }
         let row_height = ui.spacing().interact_size.y;
         let mut commands = vec![];
+        let mut details = None;
         let list_rect = ui.available_rect_before_wrap();
         let mut clicked = None;
         let area = self.nav.scroll(
@@ -186,6 +268,7 @@ impl AppsView {
                         busy,
                         &mut commands,
                         &mut self.use_as_context,
+                        &mut details,
                     );
                 });
                 if click.clicked {
@@ -194,11 +277,37 @@ impl AppsView {
             }
         });
         self.nav.seen(&shown);
+        if let Some(package) = details {
+            self.open_detail(id, &package, out);
+        }
         if let Some(i) = clicked {
             self.nav.click(i);
         }
         focus_ring(ui, list_rect, self.nav.focused);
         out.extend(commands.into_iter().map(tool));
+    }
+}
+
+impl AppsView {
+    /// The detail view in place of the list.
+    fn detail_ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, out: &mut Vec<Command>) {
+        let Some(view) = self.detail.as_ref() else {
+            return;
+        };
+        let package = view.package.clone();
+        let actions = app_detail::ui(ui, view, device);
+        if actions.back {
+            self.close_detail();
+        }
+        if actions.retry {
+            self.open_detail(id, &package, out);
+        }
+        if actions.use_as_context {
+            self.use_as_context = Some(package);
+        }
+        if let Some(path) = actions.open_folder {
+            self.open_in_files = Some(path);
+        }
     }
 }
 
@@ -235,6 +344,7 @@ fn app_row(
     busy: &Busy,
     out: &mut Vec<ToolCommand>,
     use_as_context: &mut Option<String>,
+    details: &mut Option<String>,
 ) {
     let package = &app.package;
     let control = |action| ToolCommand::App {
@@ -253,6 +363,10 @@ fn app_row(
                     .clicked()
                 {
                     *use_as_context = Some(package.clone());
+                    ui.close();
+                }
+                if ui.button("Details").clicked() {
+                    *details = Some(package.clone());
                     ui.close();
                 }
                 if ui.button("Export APK").clicked() {
@@ -274,6 +388,13 @@ fn app_row(
             let mut restart = ui.small_button("Restart");
             let mut stop = ui.small_button("Stop");
             let mut launch = ui.small_button("Launch");
+            if ui
+                .small_button("Details")
+                .on_hover_text("Version, SDK levels, flags and folders of this app")
+                .clicked()
+            {
+                *details = Some(package.clone());
+            }
             if working {
                 restart = restart.on_disabled_hover_text(busy_hint);
                 stop = stop.on_disabled_hover_text(busy_hint);
@@ -387,6 +508,115 @@ mod tests {
         assert!(empty_apps_for(false).ends_with("Install APK (Ctrl+I)."));
         assert_eq!(count_text(1, false), "1 installed app");
         assert_eq!(count_text(34, true), "34 apps");
+    }
+
+    fn detail_of(package: &str, debuggable: bool) -> AppDetail {
+        let mut info = aemu_core::AppInfo {
+            package: package.into(),
+            version_name: "1".into(),
+            version_code: 1,
+            target_sdk: None,
+            min_sdk: None,
+            uid: None,
+            code_path: String::new(),
+            data_dir: String::new(),
+            installer: None,
+            first_install: String::new(),
+            last_update: String::new(),
+            debuggable,
+            allow_backup: false,
+            test_only: false,
+            system: false,
+            signing: String::new(),
+        };
+        info.package = package.into();
+        AppDetail {
+            info,
+            permissions: vec![],
+            ops: vec![],
+        }
+    }
+
+    #[test]
+    fn opening_the_details_asks_for_the_card_and_back_returns_to_the_list() {
+        let mut v = fixture();
+        let mut out = vec![];
+        v.open_detail("d", "com.example.notes", &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool { cmd: ToolCommand::AppDetail(p), .. }] if p == "com.example.notes"
+        ));
+        assert!(matches!(
+            v.detail.as_ref().map(|d| &d.state),
+            Some(DetailState::Loading)
+        ));
+        v.set_detail(detail_of("com.example.notes", true));
+        assert!(matches!(
+            v.detail.as_ref().map(|d| &d.state),
+            Some(DetailState::Loaded(_))
+        ));
+        v.close_detail();
+        assert!(v.detail.is_none());
+        // The Enter key still launches (R13): the row's Enter is unchanged.
+        v.nav.click(0);
+        assert!(matches!(
+            v.enter(&Busy::default()),
+            Some(ToolCommand::App {
+                action: AppAction::Launch,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_hostile_package_name_opens_nothing() {
+        let mut v = fixture();
+        let mut out = vec![];
+        v.open_detail("d", "a b; reboot", &mut out);
+        assert!(out.is_empty() && v.detail.is_none());
+    }
+
+    #[test]
+    fn an_answer_for_another_app_is_not_shown_but_its_flag_is_kept() {
+        let mut v = fixture();
+        let mut out = vec![];
+        v.open_detail("d", "com.example.notes", &mut out);
+        v.set_detail(detail_of("org.mozilla.firefox", true));
+        assert!(matches!(
+            v.detail.as_ref().map(|d| &d.state),
+            Some(DetailState::Loading)
+        ));
+        assert_eq!(v.debuggable("org.mozilla.firefox"), Some(true));
+        assert_eq!(v.debuggable("com.example.notes"), None);
+        v.detail_failed(
+            "org.mozilla.firefox",
+            UserError {
+                title: "x".into(),
+                next_step: String::new(),
+                details: String::new(),
+            },
+        );
+        assert!(matches!(
+            v.detail.as_ref().map(|d| &d.state),
+            Some(DetailState::Loading)
+        ));
+    }
+
+    #[test]
+    fn a_stopped_or_reset_device_closes_the_details_and_forgets_the_flags() {
+        for reset in [false, true] {
+            let mut v = fixture();
+            let mut out = vec![];
+            v.open_detail("d", "com.example.notes", &mut out);
+            v.set_detail(detail_of("com.example.notes", false));
+            assert_eq!(v.debuggable("com.example.notes"), Some(false));
+            if reset {
+                v.device_reset();
+            } else {
+                v.device_stopped();
+            }
+            assert!(v.detail.is_none() && v.debuggable("com.example.notes").is_none());
+        }
     }
 
     #[test]

@@ -1,0 +1,330 @@
+//! The app detail view of the Apps tab: an info card read from
+//! `dumpsys package`, then sections (Data links to Files). Everything in it
+//! comes from the device: shown as plain, truncated labels only.
+
+use super::context::{ContextLink, context_links};
+use crate::theme::palette_of;
+use crate::widgets::{muted, truncate};
+use aemu_core::{AppDetail, AppInfo, DeviceKind, UserError};
+use egui::{Button, CollapsingHeader, Color32, Frame, Grid, Label, Margin, RichText, Ui};
+
+/// Shown for a value the dump did not give.
+pub const UNKNOWN: &str = "–";
+/// Characters of one card value shown (the full text is on hover).
+const VALUE_LIMIT: usize = 120;
+
+/// Where the detail of one app is.
+#[derive(Debug)]
+pub enum DetailState {
+    Loading,
+    Loaded(Box<AppDetail>),
+    Failed(UserError),
+}
+
+/// The app whose detail view is open.
+#[derive(Debug)]
+pub struct DetailView {
+    pub package: String,
+    pub state: DetailState,
+}
+
+/// What the user asked for in one pass of the view.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DetailActions {
+    pub back: bool,
+    pub retry: bool,
+    pub use_as_context: bool,
+    /// A folder of the app to open in the Files tab.
+    pub open_folder: Option<String>,
+}
+
+fn text_or_dash(s: &str) -> String {
+    if s.trim().is_empty() {
+        UNKNOWN.to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
+fn number_or_dash(n: Option<u32>) -> String {
+    n.map_or_else(|| UNKNOWN.to_owned(), |n| n.to_string())
+}
+
+/// The version as "name (code)", with a dash for what is unknown.
+fn version_text(info: &AppInfo) -> String {
+    match (info.version_name.trim().is_empty(), info.version_code) {
+        (true, 0) => UNKNOWN.to_owned(),
+        (true, code) => format!("({code})"),
+        (false, 0) => info.version_name.clone(),
+        (false, code) => format!("{} ({code})", info.version_name),
+    }
+}
+
+/// The rows of the info card: label and value, a dash where the dump gave
+/// nothing.
+pub fn card_rows(info: &AppInfo) -> Vec<(&'static str, String)> {
+    vec![
+        ("Package", text_or_dash(&info.package)),
+        ("Version", version_text(info)),
+        ("Target SDK", number_or_dash(info.target_sdk)),
+        ("Min SDK", number_or_dash(info.min_sdk)),
+        ("UID", number_or_dash(info.uid)),
+        (
+            "Installer",
+            info.installer
+                .as_deref()
+                .map_or_else(|| UNKNOWN.to_owned(), text_or_dash),
+        ),
+        ("First installed", text_or_dash(&info.first_install)),
+        ("Last updated", text_or_dash(&info.last_update)),
+        ("Code path", text_or_dash(&info.code_path)),
+        ("Data folder", text_or_dash(&info.data_dir)),
+        ("Signing", text_or_dash(&info.signing)),
+    ]
+}
+
+/// The chips under the title: label and what it means. Debuggable and
+/// allowBackup are the ones a researcher looks for.
+pub fn chips(info: &AppInfo) -> Vec<(&'static str, &'static str, ChipKind)> {
+    let mut chips = vec![];
+    if info.debuggable {
+        chips.push((
+            "Debuggable",
+            "The app can be debugged and its data read with run-as",
+            ChipKind::Risk,
+        ));
+    }
+    if info.allow_backup {
+        chips.push((
+            "allowBackup",
+            "The app allows adb backup of its data",
+            ChipKind::Caution,
+        ));
+    }
+    if info.test_only {
+        chips.push(("Test only", "Marked testOnly", ChipKind::Note));
+    }
+    if info.system {
+        chips.push(("System", "A system app", ChipKind::Note));
+    }
+    chips
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipKind {
+    Risk,
+    Caution,
+    Note,
+}
+
+fn chip(ui: &mut Ui, text: &str, hover: &str, kind: ChipKind) {
+    let p = palette_of(ui);
+    let color: Color32 = match kind {
+        ChipKind::Risk => p.bad,
+        ChipKind::Caution => p.warn,
+        ChipKind::Note => p.muted,
+    };
+    Frame::new()
+        .fill(color.gamma_multiply(0.18))
+        .stroke(egui::Stroke::new(1.0, color))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.add(Label::new(RichText::new(text).color(color).small()));
+        })
+        .response
+        .on_hover_text(hover);
+}
+
+/// The Files links the Data section offers for the app.
+pub fn data_links(info: &AppInfo, device: DeviceKind) -> Vec<ContextLink> {
+    context_links(&info.package, device, Some(info.debuggable))
+}
+
+/// Draws the view; the caller acts on the returned [`DetailActions`].
+pub fn ui(ui: &mut Ui, view: &DetailView, device: DeviceKind) -> DetailActions {
+    let mut actions = DetailActions::default();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Back")
+            .on_hover_text("Back to the apps")
+            .clicked()
+        {
+            actions.back = true;
+        }
+        let name = truncate(&view.package, VALUE_LIMIT);
+        ui.add(Label::new(RichText::new(name).strong()).truncate())
+            .on_hover_text(&view.package);
+    });
+    ui.add_space(4.0);
+    match &view.state {
+        DetailState::Loading => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, "Reading the app…");
+            });
+        }
+        DetailState::Failed(e) => {
+            ui.label(RichText::new(&e.title).strong());
+            muted(ui, e.next_step.clone());
+            if ui.button("Try again").clicked() {
+                actions.retry = true;
+            }
+        }
+        DetailState::Loaded(detail) => {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| loaded(ui, &detail.info, device, &mut actions))
+                .inner
+        }
+    }
+    actions
+}
+
+fn loaded(ui: &mut Ui, info: &AppInfo, device: DeviceKind, actions: &mut DetailActions) {
+    ui.horizontal_wrapped(|ui| {
+        for (text, hover, kind) in chips(info) {
+            chip(ui, text, hover, kind);
+        }
+        if ui
+            .button("Use as app context")
+            .on_hover_text("Scopes Logcat, Files and Processes to this app")
+            .clicked()
+        {
+            actions.use_as_context = true;
+        }
+    });
+    ui.add_space(6.0);
+    Grid::new(("app-card", &info.package))
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            for (label, value) in card_rows(info) {
+                muted(ui, label);
+                ui.add(Label::new(truncate(&value, VALUE_LIMIT)).wrap())
+                    .on_hover_text(value);
+                ui.end_row();
+            }
+        });
+    ui.add_space(8.0);
+    CollapsingHeader::new("Data")
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for link in data_links(info, device) {
+                    let button = ui.add_enabled(link.enabled, Button::new(link.label));
+                    let button = match (link.note, link.enabled) {
+                        (Some(n), false) => button.on_disabled_hover_text(n),
+                        (Some(n), true) => button.on_hover_text(format!("{}\n{n}", link.path)),
+                        (None, _) => button.on_hover_text(&link.path),
+                    };
+                    if button.clicked() {
+                        actions.open_folder = Some(link.path);
+                    }
+                }
+            });
+            muted(ui, "Opens the folder in the Files tab.");
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> AppInfo {
+        AppInfo {
+            package: "com.example.notes".into(),
+            version_name: String::new(),
+            version_code: 0,
+            target_sdk: None,
+            min_sdk: None,
+            uid: None,
+            code_path: String::new(),
+            data_dir: String::new(),
+            installer: None,
+            first_install: String::new(),
+            last_update: String::new(),
+            debuggable: false,
+            allow_backup: false,
+            test_only: false,
+            system: false,
+            signing: String::new(),
+        }
+    }
+
+    #[test]
+    fn card_rows_show_dashes_for_unknown_fields() {
+        let rows = card_rows(&empty());
+        assert_eq!(rows[0], ("Package", "com.example.notes".to_owned()));
+        for (label, value) in &rows[1..] {
+            assert_eq!(value, UNKNOWN, "{label}");
+        }
+    }
+
+    #[test]
+    fn card_rows_show_what_is_known() {
+        let mut i = empty();
+        i.version_name = "1.4.2".into();
+        i.version_code = 42;
+        i.target_sdk = Some(36);
+        i.installer = Some("com.android.vending".into());
+        let rows = card_rows(&i);
+        let get = |l: &str| rows.iter().find(|r| r.0 == l).map(|r| r.1.clone());
+        assert_eq!(get("Version").as_deref(), Some("1.4.2 (42)"));
+        assert_eq!(get("Target SDK").as_deref(), Some("36"));
+        assert_eq!(get("Installer").as_deref(), Some("com.android.vending"));
+        i.version_name.clear();
+        assert_eq!(version_text(&i), "(42)");
+    }
+
+    #[test]
+    fn debuggable_and_allow_backup_show_as_chips() {
+        assert!(chips(&empty()).is_empty());
+        let mut i = empty();
+        i.debuggable = true;
+        i.allow_backup = true;
+        let names: Vec<&str> = chips(&i).iter().map(|c| c.0).collect();
+        assert_eq!(names, ["Debuggable", "allowBackup"]);
+    }
+
+    #[test]
+    fn the_data_link_follows_the_debuggable_flag_on_play_store() {
+        let mut i = empty();
+        assert!(!data_links(&i, DeviceKind::PlayStore)[0].enabled);
+        i.debuggable = true;
+        assert!(data_links(&i, DeviceKind::PlayStore)[0].enabled);
+    }
+
+    #[test]
+    fn the_view_draws_in_every_state_with_a_back_button() {
+        let ctx = egui::Context::default();
+        let detail = AppDetail {
+            info: empty(),
+            permissions: vec![],
+            ops: vec![],
+        };
+        let states = [
+            DetailState::Loading,
+            DetailState::Failed(UserError {
+                title: "Couldn't read it".into(),
+                next_step: "Try again.".into(),
+                details: String::new(),
+            }),
+            DetailState::Loaded(Box::new(detail)),
+        ];
+        for state in states {
+            let view = DetailView {
+                package: "com.example.notes".into(),
+                state,
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(ui_actions(ui, &view), DetailActions::default());
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    fn ui_actions(u: &mut Ui, view: &DetailView) -> DetailActions {
+        super::ui(u, view, DeviceKind::Research)
+    }
+}

@@ -79,13 +79,22 @@ impl<T> Batch<T> {
 }
 
 pub use aemu_adb::{
-    DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS, PackageInfo, ProcessInfo,
-    format_threadtime, valid_package_name,
+    AppInfo, AppOp, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS, PackageInfo,
+    Permission, ProcessInfo, format_threadtime, valid_package_name,
 };
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 
 /// Shown where a root action is disabled on a Play Store device.
 pub const NO_ROOT: &str = "Play Store devices can't run as root. Use a Research device.";
+
+/// What the app detail view shows about one app. The permissions and
+/// app-ops are filled in by the permissions task; until then they are empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDetail {
+    pub info: AppInfo,
+    pub permissions: Vec<Permission>,
+    pub ops: Vec<AppOp>,
+}
 
 #[derive(Debug, Clone)]
 pub enum AppAction {
@@ -107,6 +116,8 @@ pub enum ToolCommand {
     },
     ExportApk(String),
     ExportAppData(String),
+    /// The info card of an app (`dumpsys package`).
+    AppDetail(String),
     ListFiles(String),
     Pull(String),
     /// Pull a folder: it comes as a tar stream that is extracted by our own
@@ -214,6 +225,7 @@ pub enum ToolUpdate {
         file_name: String,
     },
     Apps(Vec<PackageInfo>),
+    AppDetail(Box<AppDetail>),
     Files {
         path: String,
         listing: DirListing,
@@ -287,6 +299,11 @@ pub enum ToolUpdate {
     /// `ListApps` failed (a plain `Failed` could answer any command; the
     /// Apps tab must know its list won't come).
     AppsFailed(UserError),
+    /// `AppDetail` of `package` failed: the detail view stops waiting.
+    AppDetailFailed {
+        package: String,
+        error: UserError,
+    },
     /// `StartLogcat` failed: no stream is running, and no `LogcatEnded`
     /// will follow.
     LogcatFailed(UserError),
@@ -614,6 +631,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         cmd,
         ToolCommand::StartLogcat { .. } | ToolCommand::StartLogcatSince { .. }
     );
+    let detail_of = match &cmd {
+        ToolCommand::AppDetail(package) => Some(package.clone()),
+        _ => None,
+    };
     let lists_processes = matches!(cmd, ToolCommand::ListProcesses);
     let opens_shell = matches!(cmd, ToolCommand::OpenShell { .. });
     let listed_path = match &cmd {
@@ -689,6 +710,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                 Ok(u) => u,
                 Err(e) if is_adb => vec![ToolUpdate::AdbFailed(e)],
                 Err(e) if lists_apps => vec![ToolUpdate::AppsFailed(e)],
+                Err(e) if detail_of.is_some() => vec![ToolUpdate::AppDetailFailed {
+                    package: detail_of.unwrap_or_default(),
+                    error: e,
+                }],
                 Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
                 Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
                 Err(e) if opens_shell => vec![ToolUpdate::ShellFailed(e)],
@@ -756,6 +781,7 @@ async fn run(
     match cmd {
         ToolCommand::InstallApk(path) => one(apps::install(core, id, &path).await),
         ToolCommand::ListApps { include_system } => one(apps::list(core, id, include_system).await),
+        ToolCommand::AppDetail(pkg) => one(apps::detail(core, id, &pkg).await),
         ToolCommand::App { package, action } => {
             one(apps::control(core, id, &package, action).await)
         }

@@ -40,9 +40,9 @@ pub use settings::{
     SavedFilter, Settings, clamp_panel_width,
 };
 pub use tools::{
-    AdbExit, AppAction, Credit, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
-    MAX_SAVED_LOG_BYTES, NO_ROOT, PackageInfo, ProcessInfo, ToolCommand, ToolUpdate,
-    format_threadtime, log_too_big, valid_package_name,
+    AdbExit, AppAction, AppDetail, AppInfo, AppOp, Credit, DirListing, FileEntry, FileKind,
+    LogLevel, LogLine, MAX_ITEMS, MAX_SAVED_LOG_BYTES, NO_ROOT, PackageInfo, Permission,
+    ProcessInfo, ToolCommand, ToolUpdate, format_threadtime, log_too_big, valid_package_name,
 };
 
 use aemu_platform::Host;

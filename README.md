@@ -161,6 +161,18 @@ and the Files tab gains two quick links, This app's data (`/data/data/<package>`
 device it opens only for debuggable apps) and This app's storage (`/sdcard/Android/data/<package>`).
 The context belongs to that device window and is cleared when the device stops.
 
+**App details.** Press **Details** on an app's row (or choose it in the **...** menu) to open the
+app's detail view in place of the list; **Back** returns to the list. At the top is an info card
+read from the device with `dumpsys package`: version name and code, target and minimum SDK, UID,
+the installer, first install and last update times, code path, data folder and signing certificate
+digest ("–" where the device gave nothing). **Debuggable** and **allowBackup** show as coloured
+chips (and **Test only** and **System** when they apply), since they decide what can be read from
+the app's data. **Use as app context** scopes the other tabs to the app, and the **Data** section
+opens the app's data or storage folder in the Files tab. On a Play Store device the data link is
+disabled, with the reason as hover text, for an app that isn't debuggable (there is no root to open
+it); the same link in the Files tab follows once the app's details have been read. Everything shown
+comes from the device and is plain text, cut to a safe length.
+
 **Filter the log.** In the Logcat tab type a query in the field under the level; the words are
 separated by spaces and all must match. Examples:
 
@@ -304,7 +316,7 @@ the list by package name, tick **Show system apps** to include Android's own, an
 **Refresh** after changes made elsewhere (the list refreshes by itself after an install, and while
 one refresh runs, Refresh waits). On a new device there are none yet, and the tab says so with an
 **Install APK** button (the same as the toolbar's, ⌘I). Each row has **Launch**, **Stop**
-(force-stop) and **Restart**, and a **…** menu with **Export APK** and **Export data**; while an
+(force-stop), **Restart** and **Details**, and a **…** menu with **Details**, **Export APK** and **Export data**; while an
 action runs on an app its buttons are disabled with a spinner. Exports go
 to `Downloads/AndroidEmulator` (see Configuration). Export data saves the app's private folder as a
 `.tar`; on Play Store devices that works only for debuggable apps (no root). Click a row to select

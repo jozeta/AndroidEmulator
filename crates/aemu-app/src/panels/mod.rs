@@ -10,6 +10,7 @@
 //! size (see [`window_size_with_panel`]).
 
 pub mod adb;
+pub mod app_detail;
 pub mod apps;
 pub mod context;
 pub mod files;
@@ -312,6 +313,10 @@ impl Tools {
                 self.apps.failed();
                 self.set_notice(Message::error(e));
             }
+            ToolUpdate::AppDetail(detail) => self.apps.set_detail(*detail),
+            ToolUpdate::AppDetailFailed { package, error } => {
+                self.apps.detail_failed(&package, error);
+            }
             ToolUpdate::Installed { file_name } => {
                 self.apps.stale = true;
                 self.set_notice(Message::info(format!("Installed {file_name}")));
@@ -391,6 +396,7 @@ impl Tools {
     pub fn device_reset(&mut self) {
         // The snapshot may not have the app the context names.
         self.clear_context();
+        self.apps.device_reset();
         self.apps.stale |= self.apps.loaded;
         self.processes.refresh_now();
         self.files.reload();
@@ -618,6 +624,7 @@ impl Tools {
         let focus_input = std::mem::take(&mut self.focus_input);
         let busy = self.busy.clone();
         self.files.app_context = self.context_package().map(str::to_owned);
+        self.files.app_debuggable = self.context_package().and_then(|p| self.apps.debuggable(p));
         if self.logcat.context.as_deref() != self.context_package() {
             self.logcat.context = self.context_package().map(str::to_owned);
         }
@@ -665,6 +672,7 @@ impl Tools {
             self.notice_action(band_action.get(), id, out);
         }
         self.apply_requested_context();
+        self.apply_requested_folder(id, out);
         if self.shell.take_started() {
             self.dismiss_stall_notice();
         }

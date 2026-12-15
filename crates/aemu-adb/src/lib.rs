@@ -2,11 +2,13 @@
 //! on its own loopback port (never the user's default server on 5037).
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod appinfo;
 mod ops;
 mod parse;
 mod plain;
 mod pty;
 mod stream;
+pub use appinfo::*;
 pub use ops::*;
 pub use parse::*;
 pub use plain::{LINE_LIMIT, sanitize_line, sanitize_text};

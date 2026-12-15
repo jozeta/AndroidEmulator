@@ -566,6 +566,47 @@ fn export_apk_pulls_every_split() {
 }
 
 #[test]
+fn app_detail_reads_the_info_card_from_dumpsys() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok(
+        "*exec-out*\"'dumpsys' 'package'\"*",
+        aemu_testkit::fixtures::DUMPSYS_PACKAGE_NOTES,
+    )]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::AppDetail("com.example.notes".into()));
+    let ToolUpdate::AppDetail(detail) = h.wait_tool(&id, any_update) else {
+        panic!("expected the detail");
+    };
+    assert_eq!(detail.info.version_name, "1.4.2");
+    assert!(detail.info.debuggable);
+    assert!(detail.permissions.is_empty() && detail.ops.is_empty());
+    assert!(log_text(&h).contains("'dumpsys' 'package' 'com.example.notes'"));
+    h.quit(true);
+}
+
+#[test]
+fn app_detail_failures_name_the_package_and_a_bad_name_never_reaches_adb() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok(
+        "*exec-out*",
+        "Unable to find package: com.example.gone\n",
+    )]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::AppDetail("com.example.gone".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(
+        matches!(&u, ToolUpdate::AppDetailFailed { package, .. } if package == "com.example.gone"),
+        "{u:?}"
+    );
+    let before = argv(&h.adb_log).len();
+    tool(&h, &id, ToolCommand::AppDetail("a b; reboot".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::AppDetailFailed { .. }), "{u:?}");
+    assert!(!argv(&h.adb_log)[before..].join(" ").contains("dumpsys"));
+    h.quit(true);
+}
+
+#[test]
 fn export_apk_of_a_missing_app_says_so() {
     let mut h = Harness::new();
     h.with_adb(&[]);

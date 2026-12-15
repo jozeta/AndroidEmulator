@@ -1,10 +1,12 @@
 //! APK install and app control.
 
 use super::files::{RemoveOnDrop, candidate, ensure_exports, new_private_dir, pull_private};
-use super::{AppAction, ToolUpdate, target};
+use super::{AppAction, AppDetail, ToolUpdate, target};
 use crate::media::{safe_file_name, timestamp};
 use crate::state::{SharedCore, uerr};
-use aemu_adb::{AdbError, TransferLimits, first_line, is_tar, valid_package_name};
+use aemu_adb::{
+    AdbError, TransferLimits, first_line, is_tar, parse_dumpsys_package, valid_package_name,
+};
 use aemu_avd::DeviceKind;
 use aemu_sdk::UserError;
 use std::io::Read;
@@ -95,6 +97,38 @@ pub(crate) async fn list(
             )
         })?;
     Ok(ToolUpdate::Apps(apps))
+}
+
+/// The info card of one app: its `dumpsys package` section read into
+/// [`aemu_adb::AppInfo`].
+pub(crate) async fn detail(
+    core: &SharedCore,
+    id: &str,
+    package: &str,
+) -> Result<ToolUpdate, UserError> {
+    if !valid_package_name(package) {
+        return Err(bad_package());
+    }
+    let t = target(core, id).await?;
+    let dump = t.adb.app_dump(&t.serial, package).await.map_err(|e| {
+        uerr(
+            format!("Couldn't read {package}"),
+            "Try again in a moment.",
+            e.to_string(),
+        )
+    })?;
+    let info = parse_dumpsys_package(&dump, package).ok_or_else(|| {
+        uerr(
+            "That app isn't installed",
+            "Choose an app from the list.",
+            "",
+        )
+    })?;
+    Ok(ToolUpdate::AppDetail(Box::new(AppDetail {
+        info,
+        permissions: vec![],
+        ops: vec![],
+    })))
 }
 
 pub(crate) async fn control(

@@ -75,6 +75,67 @@ Performing Streamed Install
 adb: failed to install /tmp/app.apk: Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries, res=-113]
 ";
 
+/// An excerpt of `dumpsys package com.example.notes` (Android 16, API 36).
+pub const DUMPSYS_PACKAGE_NOTES: &str = "\
+Activity Resolver Table:
+  Non-Data Actions:
+      android.intent.action.MAIN:
+        a1b2c3 com.example.notes/.MainActivity filter 5d6e7f8
+Packages:
+  Package [com.example.notes] (a1b2c3):
+    userId=10190
+    pkg=Package{9f8e7d6 com.example.notes}
+    codePath=/data/app/~~Qm9v==/com.example.notes-8mX3==
+    resourcePath=/data/app/~~Qm9v==/com.example.notes-8mX3==
+    legacyNativeLibraryDir=/data/app/~~Qm9v==/com.example.notes-8mX3==/lib
+    extractNativeLibs=false
+    primaryCpuAbi=arm64-v8a
+    secondaryCpuAbi=null
+    versionCode=42 minSdk=26 targetSdk=36
+    minExtensionVersions=[]
+    versionName=1.4.2
+    usesNonSdkApi=false
+    splits=[base]
+    apkSigningVersion=3
+    flags=[ DEBUGGABLE HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP ]
+    privateFlags=[ PRIVATE_FLAG_ACTIVITIES_RESIZE_MODE_RESIZEABLE_VIA_SDK_VERSION ]
+    pkgFlags=[ DEBUGGABLE HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP ]
+    forceQueryable=false
+    queriesPackages=[]
+    dataDir=/data/user/0/com.example.notes
+    supportsScreens=small, medium, large, xlarge, resizeable, anyDensity
+    timeStamp=2026-12-15 09:58:11
+    lastUpdateTime=2026-12-15 10:14:40
+    firstInstallTime=2026-12-15 09:58:12
+    installerPackageName=null
+    signatures=PackageSignatures{4f3a1c2 version:3, signatures:[9d8e7f6a], past signatures:[]}
+    installPermissionsFixed=true
+    User 0: ceDataInode=131247 installed=true hidden=false suspended=false distractionFlags=0 stopped=false notLaunched=false enabled=0 instant=false virtual=false
+Shared users:
+  SharedUser [android.uid.system] (1c2d3e):
+    userId=1000
+";
+
+/// The same package seen by two users: the first section is the one to read.
+pub const DUMPSYS_PACKAGE_TWO_USERS: &str = "\
+Packages:
+  Package [com.example.notes] (a1b2c3):
+    userId=10190
+    codePath=/data/app/~~Qm9v==/com.example.notes-8mX3==
+    versionCode=42 minSdk=26 targetSdk=36
+    versionName=1.4.2
+    pkgFlags=[ HAS_CODE ALLOW_BACKUP ]
+    dataDir=/data/user/0/com.example.notes
+    installerPackageName=com.android.vending
+  Package [com.example.notes] (d4e5f6):
+    userId=1010190
+    codePath=/data/app/~~Zm9v==/com.example.notes-2yK9==
+    versionCode=7 minSdk=21 targetSdk=30
+    versionName=0.9
+    pkgFlags=[ HAS_CODE ]
+    dataDir=/data/user/10/com.example.notes
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;

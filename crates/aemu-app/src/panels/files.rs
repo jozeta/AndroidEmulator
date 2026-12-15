@@ -78,6 +78,9 @@ pub struct FilesView {
     /// The package of the app context (set by the panel each frame): adds
     /// quick links to the app's folders.
     pub app_context: Option<String>,
+    /// Whether the app context is debuggable, when the app's info card has
+    /// said (set by the panel each frame).
+    pub app_debuggable: Option<bool>,
     /// The folder asked for (the path field's folder).
     pub path: String,
     /// The last folder that arrived.
@@ -278,14 +281,15 @@ impl FilesView {
                 }
             }
             if let Some(package) = self.app_context.as_deref() {
-                for (label, path, note) in super::context::context_links(package, device) {
-                    let button = ui.add(Button::new(label).small());
-                    let button = match note {
-                        Some(n) => button.on_hover_text(format!("{path}\n{n}")),
-                        None => button.on_hover_text(&path),
+                for link in super::context::context_links(package, device, self.app_debuggable) {
+                    let button = ui.add_enabled(link.enabled, Button::new(link.label).small());
+                    let button = match (link.note, link.enabled) {
+                        (Some(n), false) => button.on_disabled_hover_text(n),
+                        (Some(n), true) => button.on_hover_text(format!("{}\n{n}", link.path)),
+                        (None, _) => button.on_hover_text(&link.path),
                     };
                     if button.clicked() {
-                        target = Some(path);
+                        target = Some(link.path);
                     }
                 }
             }

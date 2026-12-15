@@ -16,6 +16,8 @@ use crate::{
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+/// Longest wait for `dumpsys package`.
+const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
 const WAIT_FOR_DEVICE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest remote path accepted.
 const MAX_REMOTE_PATH: usize = 4096;
@@ -256,6 +258,21 @@ impl Adb {
         Ok(parse_apk_paths(
             &self.shell(serial, &["pm", "path", pkg]).await?,
         ))
+    }
+
+    /// `dumpsys package <pkg>`, at most [`MAX_DUMP_BYTES`] of it (lossy text).
+    pub async fn app_dump(&self, serial: &str, pkg: &str) -> Result<String, AdbError> {
+        validate_serial(serial)?;
+        validate_package(pkg)?;
+        let out = self
+            .exec_out_bytes(
+                serial,
+                &["dumpsys", "package", pkg],
+                crate::MAX_DUMP_BYTES,
+                DUMP_TIMEOUT,
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&out.bytes).into_owned())
     }
 
     /// `adb push <local> <remote_dir>`.
@@ -721,6 +738,44 @@ mod tests {
                 "'1'"
             ]
         ));
+    }
+
+    #[tokio::test]
+    async fn huge_dump_is_capped() {
+        use crate::{MAX_DUMP_BYTES, parse_dumpsys_package};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fixture = aemu_testkit::fixtures::DUMPSYS_PACKAGE_NOTES;
+        let script = format!("cat <<'EOF'\n{fixture}EOF\nyes x | head -c 3145728");
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*exec-out*", "").then(&script)]);
+        let text = adb.app_dump(S, "com.example.notes").await.expect("dump");
+        assert_eq!(text.len(), MAX_DUMP_BYTES);
+        let info = parse_dumpsys_package(&text, "com.example.notes").expect("still parses");
+        assert_eq!(info.version_code, 42);
+    }
+
+    #[tokio::test]
+    async fn app_dump_asks_dumpsys_package() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*exec-out*", "Packages:\n")]);
+        assert_eq!(
+            adb.app_dump(S, "com.example.notes").await.expect("dump"),
+            "Packages:\n"
+        );
+        assert!(ends(
+            &argv(&log),
+            &["'dumpsys'", "'package'", "'com.example.notes'"]
+        ));
+    }
+
+    #[tokio::test]
+    async fn bad_package_is_refused_before_adb() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        assert!(matches!(
+            adb.app_dump(S, "com.x; reboot").await,
+            Err(AdbError::InvalidPackage)
+        ));
+        assert!(argv(&log).is_empty());
     }
 
     #[tokio::test]

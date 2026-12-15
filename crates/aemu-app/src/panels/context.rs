@@ -54,6 +54,19 @@ impl Tools {
         self.context.as_ref().map(|c| c.package.as_str())
     }
 
+    /// Opens the folder the app detail view asked for in the Files tab, with
+    /// the app as the context (its quick links are then at hand).
+    pub(super) fn apply_requested_folder(&mut self, id: &str, out: &mut Vec<aemu_core::Command>) {
+        let Some(path) = self.apps.open_in_files.take() else {
+            return;
+        };
+        if let Some(package) = self.apps.detail.as_ref().map(|d| d.package.clone()) {
+            self.set_context(&package);
+        }
+        self.open(super::PanelKind::Files);
+        self.files.go(id, path, out);
+    }
+
     /// Takes the app the Apps tab asked to use as context.
     pub(super) fn apply_requested_context(&mut self) {
         if let Some(package) = self.apps.use_as_context.take() {
@@ -150,23 +163,52 @@ pub fn package_picker(
     changed
 }
 
-/// A Files quick link the context adds: label, folder, and a note when the
-/// folder may not open.
-pub type ContextLink = (&'static str, String, Option<&'static str>);
+/// A Files quick link an app adds: label, folder, a note for the hover text,
+/// and whether it can be used (a disabled link's note says why).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextLink {
+    pub label: &'static str,
+    pub path: String,
+    pub note: Option<&'static str>,
+    pub enabled: bool,
+}
 
-/// The Files quick links an app context adds. The app's data folder needs
-/// root or a debuggable app; the device can't tell debuggable, so on Play
-/// Store devices the link is offered with a note, and a failure says why.
-pub fn context_links(package: &str, device: DeviceKind) -> Vec<ContextLink> {
-    let note = (device == DeviceKind::PlayStore)
-        .then_some("Works only for debuggable apps on Play Store devices");
-    vec![
-        ("This app's data", format!("/data/data/{package}"), note),
-        (
-            "This app's storage",
-            format!("/sdcard/Android/data/{package}"),
-            None,
+/// Shown on the data link of a Play Store device for an app that isn't
+/// debuggable.
+pub const DATA_NOT_DEBUGGABLE: &str =
+    "Not a debuggable app: Play Store devices can't open its data folder.";
+
+/// The Files quick links an app's folders give. The data folder needs root or
+/// a debuggable app. Play Store devices have no root: while the app's
+/// `debuggable` flag is unknown (`None`) the link is offered with a note; once
+/// known to be false it is disabled with the reason.
+pub fn context_links(
+    package: &str,
+    device: DeviceKind,
+    debuggable: Option<bool>,
+) -> Vec<ContextLink> {
+    let play = device == DeviceKind::PlayStore;
+    let (note, enabled) = match (play, debuggable) {
+        (false, _) | (true, Some(true)) => (None, true),
+        (true, None) => (
+            Some("Works only for debuggable apps on Play Store devices"),
+            true,
         ),
+        (true, Some(false)) => (Some(DATA_NOT_DEBUGGABLE), false),
+    };
+    vec![
+        ContextLink {
+            label: "This app's data",
+            path: format!("/data/data/{package}"),
+            note,
+            enabled,
+        },
+        ContextLink {
+            label: "This app's storage",
+            path: format!("/sdcard/Android/data/{package}"),
+            note: None,
+            enabled: true,
+        },
     ]
 }
 
@@ -263,12 +305,24 @@ mod tests {
 
     #[test]
     fn context_links_point_at_the_apps_folders() {
-        let links = context_links("com.example.app", DeviceKind::Research);
-        assert_eq!(links[0].1, "/data/data/com.example.app");
-        assert_eq!(links[1].1, "/sdcard/Android/data/com.example.app");
-        assert!(links.iter().all(|l| l.2.is_none()));
-        let play = context_links("com.example.app", DeviceKind::PlayStore);
-        assert!(play[0].2.is_some() && play[1].2.is_none());
+        let links = context_links("com.example.app", DeviceKind::Research, None);
+        assert_eq!(links[0].path, "/data/data/com.example.app");
+        assert_eq!(links[1].path, "/sdcard/Android/data/com.example.app");
+        assert!(links.iter().all(|l| l.note.is_none() && l.enabled));
+        let play = context_links("com.example.app", DeviceKind::PlayStore, None);
+        assert!(play[0].note.is_some() && play[0].enabled && play[1].note.is_none());
+    }
+
+    #[test]
+    fn the_data_link_is_disabled_for_a_known_non_debuggable_app_on_play_store() {
+        let off = context_links("com.example.app", DeviceKind::PlayStore, Some(false));
+        assert!(!off[0].enabled && off[0].note == Some(DATA_NOT_DEBUGGABLE));
+        assert!(off[1].enabled, "the storage folder stays open");
+        let on = context_links("com.example.app", DeviceKind::PlayStore, Some(true));
+        assert!(on[0].enabled && on[0].note.is_none());
+        // A Research device has root: the flag doesn't matter.
+        let research = context_links("com.example.app", DeviceKind::Research, Some(false));
+        assert!(research[0].enabled && research[0].note.is_none());
     }
 
     #[test]
