@@ -43,6 +43,10 @@ pub struct FileEntry {
     pub group: String,
     pub modified: String,
     pub link_target: Option<String>,
+    /// Whether `name` is certain. A link whose line holds more than one
+    /// ` -> ` can't be split into name and target, so the name could be
+    /// wrong: such an entry must not be opened or pulled.
+    pub exact: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -218,14 +222,26 @@ fn parse_ls_line(l: &str) -> Option<FileEntry> {
         Some(size.parse::<u64>().ok()?)
     };
     let (date, r) = next_field(r)?;
-    let (time, rest) = next_field(r)?;
-    let rest = rest.trim_end_matches(['\r', '\n']);
+    // The name starts one separator after the time and is kept exactly,
+    // leading spaces included.
+    let r = r.trim_start();
+    let time_end = r.find(char::is_whitespace)?;
+    let (time, rest) = (&r[..time_end], &r[time_end..]);
+    let mut chars = rest.chars();
+    chars.next();
+    let rest = chars.as_str().trim_end_matches(['\r', '\n']);
     if rest.is_empty() {
         return None;
     }
-    let (name, link_target) = match (kind, rest.split_once(" -> ")) {
-        (FileKind::Symlink, Some((n, t))) => (n, Some(cap(t))),
-        _ => (rest, None),
+    // `name -> target` only splits unambiguously with one arrow.
+    let (name, link_target, exact) = match (kind, rest.matches(" -> ").count()) {
+        (FileKind::Symlink, 1) => {
+            let (n, t) = rest.split_once(" -> ")?;
+            (n, Some(cap(t)), true)
+        }
+        (FileKind::Symlink, 0) => (rest, None, true),
+        (FileKind::Symlink, _) => (rest, None, false),
+        _ => (rest, None, true),
     };
     if name == "." || name == ".." {
         return None;
@@ -240,6 +256,7 @@ fn parse_ls_line(l: &str) -> Option<FileEntry> {
         group: cap(group),
         modified: cap(&format!("{date} {time}")),
         link_target,
+        exact,
     })
 }
 
@@ -349,6 +366,28 @@ mod tests {
         );
         // The reason of a failed install.
         assert_eq!(install_failure_reason("bo\x1bom\n"), "bo\u{241b}om");
+    }
+
+    #[test]
+    fn leading_spaces_stay_part_of_the_name() {
+        let ls = parse_ls_la(
+            "-rw-r--r-- 1 root root 3 2024-01-01 10:00   two lead\n-rw-r--r-- 1 root root 3 2024-01-01 10:00 plain\n",
+        );
+        let names: Vec<_> = ls.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["  two lead", "plain"]);
+        assert!(ls.iter().all(|e| e.exact));
+    }
+
+    #[test]
+    fn a_link_line_with_two_arrows_has_no_certain_name() {
+        let ls = parse_ls_la(
+            "lrwxrwxrwx 1 root root 7 2024-01-01 10:00 a -> b -> /x\nlrwxrwxrwx 1 root root 7 2024-01-01 10:00 ok -> /x\n-rw-r--r-- 1 root root 3 2024-01-01 10:00 f -> g\n",
+        );
+        let by = |n: &str| ls.iter().find(|e| e.name.starts_with(n)).unwrap();
+        assert!(!by("a").exact, "{ls:?}");
+        assert!(by("ok").exact && by("ok").link_target.as_deref() == Some("/x"));
+        // A plain file's name is the whole rest of the line, arrow or not.
+        assert!(by("f").exact && by("f").name == "f -> g");
     }
 
     #[test]

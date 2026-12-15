@@ -274,8 +274,18 @@ fn name_text(entry: &FileEntry) -> String {
     }
 }
 
+/// Why Open and Pull are disabled for a name that isn't usable.
+const UNUSABLE_NAME: &str =
+    "The device's name for this item can't be read reliably, so it can't be opened or copied";
+
+/// Whether Open and Pull may build a device path from the entry's name: the
+/// name must be one plain path part and certain (see `FileEntry::exact`).
+fn is_usable(entry: &FileEntry) -> bool {
+    entry.exact && is_plain_name(&entry.name)
+}
+
 fn entry_row(ui: &mut Ui, index: usize, entry: &FileEntry) -> Option<RowAction> {
-    let plain = is_plain_name(&entry.name);
+    let plain = is_usable(entry);
     let mut action = None;
     ui.push_id(index, |ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -287,11 +297,14 @@ fn entry_row(ui: &mut Ui, index: usize, entry: &FileEntry) -> Option<RowAction> 
             } else {
                 pull.on_hover_text("Copies the file to Downloads/AndroidEmulator")
             };
+            let pull = pull.on_disabled_hover_text(UNUSABLE_NAME);
             if pull.clicked() {
                 action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
             }
             if matches!(entry.kind, FileKind::Dir | FileKind::Symlink) {
-                let open = ui.add_enabled(plain, Button::new("Open").small());
+                let open = ui
+                    .add_enabled(plain, Button::new("Open").small())
+                    .on_disabled_hover_text(UNUSABLE_NAME);
                 if open.clicked() {
                     action = Some(RowAction::Open(entry.name.clone()));
                 }
@@ -340,6 +353,7 @@ mod tests {
                     group: "root".into(),
                     modified: "2026-12-15 10:02".into(),
                     link_target: None,
+                    exact: true,
                 })
                 .collect(),
             truncated: false,
@@ -429,6 +443,14 @@ mod tests {
         assert!(!is_plain_name(""));
         // Names that arrived escaped or made plain no longer match the real one.
         assert!(!is_plain_name("x\\n-rwxr"));
+    }
+
+    #[test]
+    fn an_entry_whose_name_is_not_certain_cannot_be_opened_or_pulled() {
+        let mut e = listing(&["ab"]).entries.remove(0);
+        assert!(is_usable(&e));
+        e.exact = false;
+        assert!(!is_usable(&e));
     }
 
     #[test]

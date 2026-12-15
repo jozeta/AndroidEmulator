@@ -583,6 +583,7 @@ mod tests {
                     group: String::new(),
                     modified: String::new(),
                     link_target: None,
+                    exact: true,
                 })
                 .collect(),
             truncated: false,
