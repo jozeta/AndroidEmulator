@@ -711,7 +711,9 @@ fn bad_permission_and_op_names_never_reach_adb() {
 fn a_forged_debuggable_flag_does_not_decide_debuggable() {
     let mut h = Harness::new();
     h.with_adb(&[
-        AdbRule::ok("*run-as*", "run-as: package not debuggable\n").exit(1),
+        AdbRule::ok("*run-as*", "")
+            .then("echo 'run-as: package not debuggable' >&2")
+            .exit(1),
         AdbRule::ok(
             "*exec-out*\"'dumpsys' 'package'\"*",
             aemu_testkit::fixtures::DUMPSYS_PACKAGE_NOTES,

@@ -157,6 +157,16 @@ pub fn card_rows(info: &AppInfo) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// The dump's own debuggable flag as display text: it is what the report
+/// says, not what the device allows (that is `run-as`).
+pub fn reported_debuggable(info: &AppInfo) -> &'static str {
+    match (info.tampered, info.debuggable) {
+        (true, _) => UNKNOWN,
+        (false, true) => "yes",
+        (false, false) => "no",
+    }
+}
+
 /// What the card says when the dump has extra lines.
 pub const TAMPERED: &str = "This app's report contains extra lines; values may be forged.";
 
@@ -170,7 +180,7 @@ pub fn chips(
     debuggable: Option<bool>,
 ) -> Vec<(&'static str, &'static str, ChipKind)> {
     let mut chips = vec![];
-    if debuggable.unwrap_or(info.debuggable && !info.tampered) {
+    if debuggable == Some(true) {
         chips.push((
             "Debuggable",
             "The app can be debugged and its data read with run-as",
@@ -309,6 +319,10 @@ fn loaded(
                     .on_hover_text(value);
                 ui.end_row();
             }
+            muted(ui, "Debuggable (reported)");
+            ui.label(reported_debuggable(info))
+                .on_hover_text("What the report says; the device's own answer is the chip");
+            ui.end_row();
         });
     ui.add_space(8.0);
     CollapsingHeader::new("Data")
@@ -507,8 +521,13 @@ mod tests {
         let mut i = empty();
         i.debuggable = true;
         i.allow_backup = true;
+        // Without the device's answer the dump's flag is not a chip.
         let names: Vec<&str> = chips(&i, None).iter().map(|c| c.0).collect();
-        assert_eq!(names, ["Debuggable", "allowBackup"]);
+        assert_eq!(names, ["allowBackup"]);
+        assert_eq!(reported_debuggable(&i), "yes");
+        i.tampered = true;
+        assert_eq!(reported_debuggable(&i), UNKNOWN);
+        i.tampered = false;
         // The device's own answer wins over the dump's text.
         let names: Vec<&str> = chips(&i, Some(false)).iter().map(|c| c.0).collect();
         assert_eq!(names, ["allowBackup"]);

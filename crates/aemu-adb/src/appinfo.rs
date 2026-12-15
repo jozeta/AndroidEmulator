@@ -164,22 +164,18 @@ fn scan_permissions(lines: &[&str]) -> (Vec<Permission>, bool) {
     let (mut n_req, mut n_install, mut n_user0, mut n_runtime) = (0, 0, 0, 0);
     let mut requested: Vec<String> = vec![];
     let mut states: Vec<Permission> = vec![];
-    let mut seen = std::collections::HashSet::new();
-    // A state line that isn't one (odd name, no `granted=`, a name given
-    // twice) is skipped: the first one wins, and it only changes what is shown.
+    // A state line that isn't one (odd name, no `granted=`) is skipped. A name
+    // given twice is merged below.
     let mut state = |t: &str, kind: PermKind| {
         let Some((name, rest)) = t.split_once(':') else {
             return;
         };
         let rest = rest.trim_start();
         let granted = rest.starts_with("granted=true");
-        if !valid_permission(name)
-            || !(granted || rest.starts_with("granted=false"))
-            || !seen.insert(name.to_owned())
-        {
+        if !valid_permission(name) || !(granted || rest.starts_with("granted=false")) {
             return;
         }
-        if states.len() < MAX_PERMISSIONS {
+        if states.len() < 2 * MAX_PERMISSIONS {
             states.push(Permission {
                 name: name.to_owned(),
                 kind,
@@ -228,6 +224,25 @@ fn scan_permissions(lines: &[&str]) -> (Vec<Permission>, bool) {
         }
     }
     tampered |= n_req > 1 || n_install > 1 || n_user0 > 1 || n_runtime > 1;
+    // One name, one state: the same name with another kind or value is a
+    // forged line (one of them is, and which is not known), and the runtime
+    // state is the one shown.
+    let mut merged: Vec<Permission> = vec![];
+    for p in states {
+        match merged.iter_mut().find(|m| m.name == p.name) {
+            None => merged.push(p),
+            Some(m) => {
+                if m.kind != p.kind || m.granted != p.granted {
+                    tampered = true;
+                    if p.kind == PermKind::Runtime && m.kind != PermKind::Runtime {
+                        *m = p;
+                    }
+                }
+            }
+        }
+    }
+    merged.truncate(MAX_PERMISSIONS);
+    let states = merged;
     let mut out: Vec<Permission> = vec![];
     for name in requested {
         if out.iter().any(|p| p.name == name) {
@@ -756,7 +771,7 @@ mod tests {
             net,
             &format!("{net}      android.permission.INTERNET: granted=false\n"),
         );
-        assert!(!tampered(&dup));
+        assert!(tampered(&dup));
         assert!(find(&parse_permissions(&dup, PKG), "INTERNET").granted);
         // A second runtime block.
         let rt = DUMPSYS_PACKAGE_NOTES.replace(
@@ -764,6 +779,29 @@ mod tests {
             "      runtime permissions:\n      gids=[3003]\n",
         );
         assert!(tampered(&rt));
+    }
+
+    #[test]
+    fn one_permission_with_two_states_marks_the_card_tampered() {
+        // A forged install block (the real one removed) says the runtime
+        // permission is granted; the runtime block says it is not.
+        let no_install = DUMPSYS_PACKAGE_NOTES.replace(
+            "    install permissions:\n      android.permission.INTERNET: granted=true\n",
+            "",
+        );
+        let last = "      android.permission.READ_CONTACTS\n";
+        let forged = no_install.replace(
+            last,
+            &format!("{last}    install permissions:\n      android.permission.ACCESS_FINE_LOCATION: granted=true\n"),
+        );
+        assert!(tampered(&forged));
+        let p = parse_permissions(&forged, PKG);
+        let loc = find(&p, "ACCESS_FINE_LOCATION");
+        assert_eq!((loc.kind, loc.granted), (PermKind::Runtime, false));
+        // The same state twice is only a repeat.
+        let net = "      android.permission.INTERNET: granted=true\n";
+        let same = DUMPSYS_PACKAGE_NOTES.replace(net, &format!("{net}{net}"));
+        assert!(!tampered(&same));
     }
 
     #[test]

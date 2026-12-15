@@ -536,16 +536,20 @@ impl Adb {
 
     /// Whether `run-as <pkg>` works, which only a debuggable app allows: the
     /// device's own answer, unlike the flag text of `dumpsys package` (which
-    /// an app can forge). A failed `run-as` is `false`; adb itself failing
-    /// (`error: device offline`) is an error, not an answer.
+    /// an app can forge). `false` only when `run-as` itself refuses (it says
+    /// so on stderr as `run-as: ...`); any other failure, such as adb being
+    /// offline, is an error: no answer.
     pub async fn is_debuggable(&self, serial: &str, pkg: &str) -> Result<bool, AdbError> {
         validate_serial(serial)?;
         validate_package(pkg)?;
         let exec = self.shell_exec(serial, &["run-as", pkg, "true"]).await?;
-        if !exec.success && exec.stderr.contains("error:") {
-            return Err(exec.into_failed());
+        if exec.success {
+            Ok(true)
+        } else if exec.stderr.contains("run-as:") {
+            Ok(false)
+        } else {
+            Err(exec.into_failed())
         }
-        Ok(exec.success)
     }
 
     /// `adb push <local> <remote_dir>`.
@@ -1376,9 +1380,19 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (adb, _) = adb_with(
             tmp.path(),
-            &[AdbRule::ok("*run-as*", "run-as: package not debuggable\n").exit(1)],
+            &[AdbRule::ok("*run-as*", "")
+                .then("echo 'run-as: package not debuggable: com.example.notes' >&2")
+                .exit(1)],
         );
         assert!(!adb.is_debuggable(S, "com.example.notes").await.expect("ok"));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*run-as*", "")
+                .then("echo 'adb: device offline' >&2")
+                .exit(1)],
+        );
+        assert!(adb.is_debuggable(S, "com.example.notes").await.is_err());
         assert!(matches!(
             adb.is_debuggable(S, "x; sh").await,
             Err(AdbError::InvalidPackage)
