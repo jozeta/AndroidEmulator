@@ -78,7 +78,7 @@ pub const TOOLBAR: &[ToolButton] = &[
         1,
     ),
     button(Tool::Tools, "Developer tools", Slot::Top, 1),
-    button(Tool::Rotate, "Rotate", Slot::Bottom, 2),
+    button(Tool::Rotate, "Rotate (portrait/landscape)", Slot::Bottom, 2),
     button(
         Tool::Screenshot,
         "Screenshot (saved to Pictures)",
@@ -420,6 +420,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, tool: Tool, color: Color32, rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotate_says_it_toggles() {
+        let rotate = TOOLBAR.iter().find(|b| b.tool == Tool::Rotate).unwrap();
+        assert_eq!(rotate.tooltip, "Rotate (portrait/landscape)");
+    }
 
     #[test]
     fn toolbar_buttons_have_tooltips() {

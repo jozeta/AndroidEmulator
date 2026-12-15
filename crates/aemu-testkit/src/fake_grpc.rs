@@ -28,6 +28,8 @@ pub struct Fake {
     pub touch_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Milliseconds each wheel reply is held back.
     pub wheel_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// When set, physical model changes (rotations) fail after being logged.
+    pub fail_physical_model: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Fake {
@@ -172,6 +174,12 @@ impl EmulatorController for Fake {
         let m = r.into_inner();
         let data = m.value.map(|v| v.data).unwrap_or_default();
         self.record(format!("set_physical_model target={} {:?}", m.target, data));
+        if self
+            .fail_physical_model
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Status::unavailable("sensor busy"));
+        }
         Ok(Response::new(()))
     }
 

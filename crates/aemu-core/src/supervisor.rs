@@ -76,7 +76,11 @@ pub(crate) enum Input {
         dy: i32,
     },
     Text(String),
+    /// Toggle portrait / landscape (the sensor and Android's rotation).
     Rotate,
+    /// The device is up: make the sensor and Android's rotation agree,
+    /// keeping Android's own if it has one.
+    SyncRotation,
 }
 
 enum Step<T> {
@@ -286,8 +290,8 @@ async fn run_spawned(
         }
     };
     if let Some(c) = &client {
-        attach_client(&core, &id, c.clone());
         let serial = serial_for_console_port(console_port);
+        attach_client(&core, &id, c.clone(), Some(serial.clone()));
         loop {
             if Instant::now() >= deadline {
                 proc.kill().await;
@@ -323,6 +327,7 @@ async fn run_spawned(
     // Running: watch for an unexpected exit.
     tracing::info!("{id} is running");
     core.set_state(&id, RunState::Running);
+    send_input_quiet(&core, &id, Input::SyncRotation);
     start_screen_poll(&core, &id, console_port, adb);
     loop {
         match or_ctl(&mut ctl, tokio::time::sleep(EXIT_POLL)).await {
@@ -442,14 +447,22 @@ async fn booted(client: &EmulatorClient, adb: Option<&Adb>, serial: &str) -> boo
     )
 }
 
-/// Stores the client and starts the device's input task.
-fn attach_client(core: &SharedCore, id: &str, client: EmulatorClient) {
+/// Stores the client and starts the device's input task. `serial` is the
+/// device's adb serial, if known.
+fn attach_client(core: &SharedCore, id: &str, client: EmulatorClient, serial: Option<String>) {
     let (tx, rx) = unbounded_channel();
     if let Some(l) = core.live().get_mut(id) {
         l.client = Some(client.clone());
         l.input = Some(tx);
     }
-    tokio::spawn(input_task(core.clone(), id.to_string(), client, rx));
+    tokio::spawn(input_task(core.clone(), id.to_string(), client, serial, rx));
+}
+
+/// Queues `input` for the device's input task, if it has one.
+fn send_input_quiet(core: &SharedCore, id: &str, input: Input) {
+    if let Some(tx) = core.live().get(id).and_then(|l| l.input.clone()) {
+        let _ = tx.send(input);
+    }
 }
 
 async fn on_ctl_spawned(
@@ -533,7 +546,9 @@ pub(crate) async fn rediscover(core: &SharedCore) {
         live.grpc_port = info.grpc_port;
         core.live().insert(avd.id.clone(), live);
         if let Some(c) = &client {
-            attach_client(core, &avd.id, c.clone());
+            let serial = info.console_port.map(serial_for_console_port);
+            attach_client(core, &avd.id, c.clone(), serial);
+            send_input_quiet(core, &avd.id, Input::SyncRotation);
         }
         if let Some(port) = info.console_port {
             start_screen_poll(core, &avd.id, port, None);
@@ -762,9 +777,13 @@ async fn input_task(
     core: SharedCore,
     id: String,
     client: EmulatorClient,
+    serial: Option<String>,
     mut rx: UnboundedReceiver<Input>,
 ) {
-    let mut orientation = Orientation::Portrait;
+    let mut rotation = Rotation {
+        orientation: Orientation::Portrait,
+        pinned: false,
+    };
     // A finger is down (the last touch sent was a press or a move).
     let mut finger_down = false;
     // An input read ahead while coalescing moves; sent next.
@@ -818,12 +837,38 @@ async fn input_task(
             Input::Wheel { dx, dy } => client.send_wheel(dx, dy).await,
             Input::Text(t) => client.send_text(&t).await,
             Input::Rotate => {
-                let next = orientation.next_clockwise();
-                let r = client.rotate(next).await;
-                if r.is_ok() {
-                    orientation = next;
-                }
-                r
+                let next = rotation.orientation.toggled();
+                rotation
+                    .turn(&core, &id, &client, serial.as_deref(), next, false)
+                    .await
+            }
+            Input::SyncRotation => {
+                let Some(serial) = serial.as_deref() else {
+                    continue;
+                };
+                let Some(adb) = core.ensure_adb_quiet().await else {
+                    continue;
+                };
+                let read = adb.pinned_rotation(serial);
+                let own = match tokio::time::timeout(ADB_PROBE_TIMEOUT, read).await {
+                    Ok(Ok(own)) => own,
+                    Ok(Err(e)) => {
+                        tracing::info!("rotation of {id} unknown: {e}");
+                        continue;
+                    }
+                    Err(_) => {
+                        tracing::info!("rotation of {id} unknown: timed out");
+                        continue;
+                    }
+                };
+                let o = if own == Some(true) {
+                    Orientation::Landscape
+                } else {
+                    Orientation::Portrait
+                };
+                rotation
+                    .turn(&core, &id, &client, Some(serial), o, true)
+                    .await
             }
         };
         match result {
@@ -839,6 +884,75 @@ async fn input_task(
                 "Try again in a moment.",
                 e.to_string(),
             )),
+        }
+    }
+}
+
+/// The device's orientation as the input task last set it, and whether
+/// Android's rotation was pinned to follow (once per boot).
+struct Rotation {
+    orientation: Orientation,
+    pinned: bool,
+}
+
+impl Rotation {
+    /// Turns Android (over adb) and then the emulator's sensor to `to`.
+    /// Android not following is logged and, unless `quiet`, reported; the
+    /// sensor turns anyway. Returns the sensor's result.
+    async fn turn(
+        &mut self,
+        core: &SharedCore,
+        id: &str,
+        client: &EmulatorClient,
+        serial: Option<&str>,
+        to: Orientation,
+        quiet: bool,
+    ) -> Result<(), EmuError> {
+        if let Err(e) = self.turn_android(core, serial, to).await {
+            tracing::warn!("Android rotation of {id} not set: {e}");
+            if !quiet {
+                core.error(uerr(
+                    format!("Android on {} didn't turn", core.name_of(id)),
+                    "The emulator turned, but apps may still show the old orientation. Try Rotate again.",
+                    e,
+                ));
+            }
+        }
+        let r = client.rotate(to).await;
+        if r.is_ok() {
+            self.orientation = to;
+        } else if to != self.orientation {
+            // The frames keep the sensor's shape: an Android turned without
+            // it would show sideways in them. Turn it back.
+            if let Err(e) = self.turn_android(core, serial, self.orientation).await {
+                tracing::warn!("Android rotation of {id} not turned back: {e}");
+            }
+        }
+        r
+    }
+
+    async fn turn_android(
+        &mut self,
+        core: &SharedCore,
+        serial: Option<&str>,
+        to: Orientation,
+    ) -> Result<(), String> {
+        let serial = serial.ok_or("the device's adb serial is unknown")?;
+        let adb = core
+            .ensure_adb_quiet()
+            .await
+            .ok_or("the adb server isn't running")?;
+        let landscape = to == Orientation::Landscape;
+        let set = async {
+            if !self.pinned {
+                adb.pin_user_rotation(serial).await?;
+                self.pinned = true;
+            }
+            adb.set_user_rotation(serial, landscape).await
+        };
+        match tokio::time::timeout(ADB_PROBE_TIMEOUT * 2, set).await {
+            Ok(r) => r.map_err(|e| e.to_string()),
+            Err(_) => Err("adb timed out".into()),
         }
     }
 }

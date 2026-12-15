@@ -34,30 +34,26 @@ impl KeyPress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Orientation {
     Portrait,
+    /// Turned a quarter, one way only: rotate never turns upside down.
     Landscape,
-    ReversePortrait,
-    ReverseLandscape,
 }
 
 impl Orientation {
-    /// The next orientation when the user taps "rotate".
-    pub fn next_clockwise(self) -> Self {
+    /// The orientation after the user taps "rotate": portrait and landscape
+    /// take turns.
+    pub fn toggled(self) -> Self {
         match self {
             Orientation::Portrait => Orientation::Landscape,
-            Orientation::Landscape => Orientation::ReversePortrait,
-            Orientation::ReversePortrait => Orientation::ReverseLandscape,
-            Orientation::ReverseLandscape => Orientation::Portrait,
+            Orientation::Landscape => Orientation::Portrait,
         }
     }
 
     /// The z angle (degrees) of the ROTATION physical model: Portrait 0,
-    /// Landscape -90, ReversePortrait 180, ReverseLandscape 90.
+    /// Landscape -90.
     pub fn z_degrees(self) -> f32 {
         match self {
             Orientation::Portrait => 0.0,
             Orientation::Landscape => -90.0,
-            Orientation::ReversePortrait => 180.0,
-            Orientation::ReverseLandscape => 90.0,
         }
     }
 }
@@ -147,23 +143,13 @@ mod tests {
     }
 
     #[test]
-    fn orientation_cycles() {
-        let mut o = Orientation::Portrait;
-        let mut seen = vec![o];
-        for _ in 0..4 {
-            o = o.next_clockwise();
-            seen.push(o);
-        }
-        assert_eq!(
-            seen,
-            vec![
-                Orientation::Portrait,
-                Orientation::Landscape,
-                Orientation::ReversePortrait,
-                Orientation::ReverseLandscape,
-                Orientation::Portrait
-            ]
-        );
+    fn rotate_toggles_portrait_and_landscape() {
+        use Orientation::*;
+        assert_eq!(Portrait.toggled(), Landscape);
+        assert_eq!(Landscape.toggled(), Portrait);
+        assert_eq!(Portrait.toggled().toggled(), Portrait);
+        // Landscape is the direction the first rotate always used.
+        assert_eq!(Landscape.z_degrees(), -90.0);
     }
 
     #[test]

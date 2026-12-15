@@ -104,10 +104,6 @@ pub fn window_size_for(display: (u32, u32), monitor: Option<Vec2>) -> Vec2 {
     )
 }
 
-/// Seconds after Rotate during which frames of the old orientation don't
-/// turn the window back (an app that keeps its orientation does, later).
-pub const ROTATE_WAIT: f64 = 3.0;
-
 /// Window inner size after a quarter turn, keeping the device's scale.
 /// `current_screen` is the device screen on display now (points), `chrome`
 /// the toolbar width and navigation bar height. The screen swaps width and
@@ -191,8 +187,8 @@ impl StreamSizer {
         }
     }
 
-    /// Asks for `size` now, without waiting for it to settle (a rotation the
-    /// app made: the new size is known). True if the stream must be opened.
+    /// Asks for `size` now, without waiting for it to settle (the window
+    /// turned: the new size is known). True if the stream must be opened.
     pub fn request_now(&mut self, size: (u32, u32)) -> bool {
         self.candidate = None;
         self.requested.replace(size) != Some(size)
@@ -505,11 +501,9 @@ pub struct WindowState {
     /// Library (⌘L) showed the library window (the app clears its hidden
     /// flag).
     library_shown: bool,
-    /// The orientation the window is shaped for (true: landscape).
+    /// The orientation the window is shaped for (true: landscape). It
+    /// follows the frames' shape.
     landscape: bool,
-    /// When the app sent Rotate; until the turned frames arrive (or
-    /// [`ROTATE_WAIT`] passes) frames of the old orientation are expected.
-    rotating: Option<f64>,
     /// The last turn of the window, to undo it exactly on the way back.
     turned: Option<Turn>,
     /// The screen area of the last pass.
@@ -573,7 +567,6 @@ impl DeviceWindow {
                 shortcuts_requested: false,
                 library_shown: false,
                 landscape,
-                rotating: None,
                 turned: None,
                 screen_area: None,
                 monitor,
@@ -720,8 +713,7 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     let keys_to_device = !ctx.text_edit_focused() && !popup_open && !st.asking_close;
     // A touch can't stay down while the pointer is elsewhere.
     let pointer_blocked = popup_open || st.asking_close;
-    upload_frame(&ctx, st, now);
-    rotation_deadline(&ctx, st, now);
+    upload_frame(&ctx, id, st, out);
 
     let running = st.device.state == RunState::Running;
     if !running {
@@ -729,7 +721,6 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
         st.wait.reset();
         // After a restart, don't show the previous run's last frame.
         st.frame_size = None;
-        st.rotating = None;
         st.touch.release();
     }
     match shortcut {
@@ -805,10 +796,10 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     }
 }
 
-/// Uploads a new frame into the window's texture. A frame in the other
-/// orientation (the device turned by itself, or a Rotate that didn't
-/// happen) turns the window.
-fn upload_frame(ctx: &Context, st: &mut WindowState, now: f64) {
+/// Uploads a new frame into the window's texture. The window's shape
+/// follows the frames: one in the other orientation turns the window,
+/// whatever turned the device (Rotate, the console, an app).
+fn upload_frame(ctx: &Context, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     let Some((frame, clears_wait)) = st.new_frame.take() else {
         return;
     };
@@ -831,44 +822,9 @@ fn upload_frame(ctx: &Context, st: &mut WindowState, now: f64) {
     if clears_wait {
         st.wait.frame();
     }
-    if frame.width != frame.height {
-        let landscape = frame.width > frame.height;
-        if landscape == st.landscape {
-            st.rotating = None;
-        } else if st.rotating.is_some_and(|t| now - t < ROTATE_WAIT) {
-            // From before the Rotate the app sent: the turned frames follow.
-        } else {
-            st.rotating = None;
-            turn_window(ctx, st, landscape);
-        }
+    if frame.width != frame.height && (frame.width > frame.height) != st.landscape {
+        turn_to_frames(ctx, id, st, frame.width > frame.height, out);
     }
-}
-
-/// A Rotate whose turned frames didn't come within [`ROTATE_WAIT`] (an app
-/// that keeps portrait, or a quiet screen): the window follows the last
-/// frame's orientation. Checked every pass, not only when frames arrive.
-fn rotation_deadline(ctx: &Context, st: &mut WindowState, now: f64) {
-    let Some(since) = st.rotating else {
-        return;
-    };
-    let left = ROTATE_WAIT - (now - since);
-    if left > 0.0 {
-        ctx.request_repaint_after(Duration::from_secs_f64(left));
-        return;
-    }
-    st.rotating = None;
-    if let Some((w, h)) = st.frame_size
-        && w != h
-        && (w > h) != st.landscape
-    {
-        turn_window(ctx, st, w > h);
-    }
-}
-
-/// The frame on screen is from before the window turned.
-fn frame_is_stale(st: &WindowState) -> bool {
-    st.frame_size
-        .is_some_and(|(w, h)| w != h && (w > h) != st.landscape)
 }
 
 /// The display size the window is shaped for.
@@ -901,12 +857,16 @@ fn turn_window(ctx: &Context, st: &mut WindowState, landscape: bool) -> Vec2 {
     size
 }
 
-/// The app sent Rotate: turn the window now and ask for the stream at the
-/// turned size at once instead of after the resize settles.
-fn start_rotation(ctx: &Context, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
-    let landscape = !st.landscape;
+/// The frames turned: turn the window and ask for the stream at the turned
+/// size at once instead of after the resize settles.
+fn turn_to_frames(
+    ctx: &Context,
+    id: &str,
+    st: &mut WindowState,
+    landscape: bool,
+    out: &mut Vec<Command>,
+) {
     let size = turn_window(ctx, st, landscape);
-    st.rotating = Some(ctx.input(|i| i.time));
     let display = layout_display(st);
     let area = Rect::from_min_size(Pos2::ZERO, size - panels::chrome(st.panel_shown));
     let px = fit_rect(area, display).size() * ctx.pixels_per_point();
@@ -932,12 +892,7 @@ fn run_tool(
     out: &mut Vec<Command>,
 ) {
     match toolbar::action_for(tool, id, st.device.recording) {
-        ToolAction::Send(command) => {
-            out.push(command);
-            if tool == Tool::Rotate {
-                start_rotation(ctx, id, st, out);
-            }
-        }
+        ToolAction::Send(command) => out.push(command),
         ToolAction::ShowLibrary => {
             // Visible: closing the library may have hidden it.
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
@@ -1165,7 +1120,7 @@ fn screen_ui(
     st.screen_area = Some(area);
 
     // Stream at the screen's size in physical pixels, re-requested once a
-    // size change settles (a rotation asks at once, see `start_rotation`).
+    // size change settles (a turn asks at once, see `turn_to_frames`).
     let fitted = fit_rect(area, display).size();
     if let Some(wanted) = stream_size(fitted * ctx.pixels_per_point(), display)
         && let Some((width, height)) = st.sizer.update(wanted, now)
@@ -1181,23 +1136,13 @@ fn screen_ui(
         ctx.request_repaint_after(Duration::from_secs_f64(RESIZE_SETTLE));
     }
 
-    // The emulator sends frames already turned with the device. A frame
-    // from before a turn (until the turned ones arrive) is shown dimmed as
-    // it is, with "Rotating…"; touches wait, as they would land in the wrong
-    // place. It is not turned by hand: which way the device turns is not
-    // known for sure here.
-    let stale = frame_is_stale(st);
+    // The emulator sends frames already turned with the device; each is
+    // drawn as it is.
     if let (Some(texture), Some(size)) = (&st.texture, st.frame_size) {
-        let tint = if stale {
-            Color32::from_gray(90)
-        } else {
-            Color32::WHITE
-        };
-        paint_screen(ui.painter(), texture.id(), fit_rect(area, size), tint);
+        paint_screen(ui.painter(), texture.id(), fit_rect(area, size));
     }
 
     let screen_off = st.device.state == RunState::Running && st.device.screen_on == Some(false);
-    let pointer_blocked = pointer_blocked || stale;
     if pointer_blocked || screen_off {
         // A popup or the close dialog has the pointer, or the screen is off
         // and a click only wakes it: end any touch.
@@ -1232,15 +1177,13 @@ fn screen_ui(
 
     if screen_off {
         veil(ui, area, "Screen off", &screen_off_hint());
-    } else if stale {
-        status_pill(ui, area, "Rotating…");
     } else if st.wait.waiting() {
         status_pill(ui, area, "Waiting for the screen…");
     }
 }
 
-/// Draws the screen texture into `rect` with `tint` (white: as is).
-fn paint_screen(painter: &egui::Painter, texture: egui::TextureId, rect: Rect, tint: Color32) {
+/// Draws the screen texture into `rect`, unturned.
+fn paint_screen(painter: &egui::Painter, texture: egui::TextureId, rect: Rect) {
     let corners = [
         rect.left_top(),
         rect.right_top(),
@@ -1258,7 +1201,7 @@ fn paint_screen(painter: &egui::Painter, texture: egui::TextureId, rect: Rect, t
         mesh.vertices.push(egui::epaint::Vertex {
             pos,
             uv,
-            color: tint,
+            color: Color32::WHITE,
         });
     }
     mesh.add_triangle(0, 1, 2);
@@ -2227,16 +2170,9 @@ mod tests {
             "{}",
             aspect(&w)
         );
-        let (_, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            1.1,
-            portrait,
-            monitor,
-        );
-        let landscape = inner_sizes(&viewport)[0];
         push(&w, 750, 338);
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 1.1, portrait, monitor);
+        let landscape = inner_sizes(&viewport)[0];
         pass_in(&ctx, &w, vec![], 1.2, landscape, monitor);
         assert!(
             (aspect(&w) - 2400.0 / 1080.0).abs() < 0.005,
@@ -2249,11 +2185,13 @@ mod tests {
     }
 
     #[test]
-    fn rotate_keeps_the_device_size_and_turns_the_window() {
+    fn rotate_only_asks_the_device_and_its_frames_turn_the_window() {
         let ctx = Context::default();
         // 444 x 800: the portrait screen is 342 x 760 points.
         let w = running_window(&ctx);
         let portrait = vec2(444.0, 800.0);
+        let landscape = vec2(760.0 + TOOLBAR_WIDTH, 342.0 + NAV_BAR_HEIGHT);
+        // Rotate leaves the window alone until the device's frames turn.
         let (out, viewport) = pass_in(
             &ctx,
             &w,
@@ -2262,81 +2200,60 @@ mod tests {
             portrait,
             None,
         );
-        // The stream is asked for at the turned size at once (no settle wait).
         assert!(
-            matches!(out.as_slice(), [Command::Rotate(id), s] if id == "d" && is_stream(s, 760, 342)),
+            matches!(out.as_slice(), [Command::Rotate(id)] if id == "d"),
             "{out:?}"
         );
-        let landscape = vec2(760.0 + TOOLBAR_WIDTH, 342.0 + NAV_BAR_HEIGHT);
+        assert!(inner_sizes(&viewport).is_empty(), "{viewport:?}");
+        // A portrait frame changes nothing.
+        push(&w, 342, 760);
+        let (out, viewport) = pass_in(&ctx, &w, vec![], 1.1, portrait, None);
+        assert!(out.is_empty() && inner_sizes(&viewport).is_empty());
+        // The first landscape frame (still at the portrait stream's size)
+        // turns the window at the device's scale and asks for the stream at
+        // the turned size at once.
+        push(&w, 342, 154);
+        let (out, viewport) = pass_in(&ctx, &w, vec![], 1.2, portrait, None);
         assert_eq!(inner_sizes(&viewport), [landscape]);
-        // A frame from before the turn is not a reason to turn back.
-        push(&w, 154, 342);
-        let (out, viewport) = pass_in(&ctx, &w, vec![], 1.1, landscape, None);
         assert!(
-            out.is_empty() && inner_sizes(&viewport).is_empty(),
-            "{out:?} {viewport:?}"
-        );
-        // The landscape frame fills the turned screen, no new stream.
-        push(&w, 760, 342);
-        let (out, viewport) = pass_in(&ctx, &w, vec![], 1.2, landscape, None);
-        assert!(
-            out.is_empty() && inner_sizes(&viewport).is_empty(),
-            "{out:?} {viewport:?}"
-        );
-        // Turning back restores the window exactly.
-        let (out, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            2.0,
-            landscape,
-            None,
-        );
-        assert!(
-            matches!(out.as_slice(), [Command::Rotate(_), s] if is_stream(s, 342, 760)),
+            matches!(out.as_slice(), [s] if is_stream(s, 760, 342)),
             "{out:?}"
         );
+        // Landscape frames in the turned window: nothing more to do.
+        push(&w, 760, 342);
+        let (out, viewport) = pass_in(&ctx, &w, vec![], 1.3, landscape, None);
+        assert!(
+            out.is_empty() && inner_sizes(&viewport).is_empty(),
+            "{out:?} {viewport:?}"
+        );
+        // A portrait frame turns it back to exactly the old size.
+        push(&w, 154, 342);
+        let (out, viewport) = pass_in(&ctx, &w, vec![], 2.0, landscape, None);
         assert_eq!(inner_sizes(&viewport), [portrait]);
+        assert!(
+            matches!(out.as_slice(), [s] if is_stream(s, 342, 760)),
+            "{out:?}"
+        );
+        push(&w, 342, 760);
+        let (out, viewport) = pass_in(&ctx, &w, vec![], 2.1, portrait, None);
+        assert!(
+            out.is_empty() && inner_sizes(&viewport).is_empty(),
+            "{out:?} {viewport:?}"
+        );
     }
 
     #[test]
     fn landscape_frames_are_drawn_unturned_and_touches_reach_the_corners() {
         let ctx = Context::default();
         let w = running_window(&ctx);
-        let (_, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            1.0,
-            vec2(444.0, 800.0),
-            None,
-        );
-        let landscape = inner_sizes(&viewport)[0];
         // The emulator sends the landscape image already turned.
         push(&w, 760, 342);
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let landscape = inner_sizes(&viewport)[0];
         let (_, output) = run_pass(&ctx, &w, vec![], 1.1, landscape, None);
-        let texture = lock(&w.state).texture.as_ref().expect("texture").id();
-        let mesh = output
-            .shapes
-            .iter()
-            .find_map(|c| match &c.shape {
-                egui::Shape::Mesh(m) if m.texture_id == texture => Some(m.clone()),
-                _ => None,
-            })
-            .expect("the screen is drawn");
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 342.0));
-        // Drawn as is: the image's top-left corner at the screen's top-left.
-        let top_left = mesh
-            .vertices
-            .iter()
-            .find(|v| v.pos.distance(screen.left_top()) < 0.6)
-            .expect("a corner at the top left");
-        assert_eq!(top_left.uv, Pos2::ZERO);
-        let bounds = mesh.calc_bounds();
-        assert!(
-            (bounds.width() - 760.0).abs() < 0.6 && (bounds.height() - 342.0).abs() < 0.6,
-            "{bounds:?}"
-        );
+        let mesh = screen_mesh(&w, &output).expect("the screen is drawn");
+        assert_unturned(&mesh, screen);
         // The bottom-right corner of the screen is the device's bottom-right.
         let corner = screen.right_bottom() - vec2(0.2, 0.2);
         run_pass(
@@ -2395,143 +2312,19 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_from_before_the_turn_is_dimmed_not_turned_in_both_steps() {
-        let ctx = Context::default();
-        let w = running_window(&ctx);
-        let portrait = vec2(444.0, 800.0);
-        // Portrait to landscape.
-        let (_, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            1.0,
-            portrait,
-            None,
-        );
-        let landscape = inner_sizes(&viewport)[0];
-        push(&w, 342, 760);
-        let (_, output) = run_pass(&ctx, &w, vec![], 1.1, landscape, None);
-        let area = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 342.0));
-        let mesh = screen_mesh(&w, &output).expect("drawn");
-        assert_unturned(&mesh, fit_rect(area, (342, 760)));
-        assert!(
-            mesh.vertices.iter().all(|v| v.color != Color32::WHITE),
-            "dimmed"
-        );
-        assert!(shows_text(&output, "Rotating…"));
-        // The turned frame: full brightness, no label.
-        push(&w, 760, 342);
-        let (_, output) = run_pass(&ctx, &w, vec![], 1.2, landscape, None);
-        let mesh = screen_mesh(&w, &output).expect("drawn");
-        assert!(mesh.vertices.iter().all(|v| v.color == Color32::WHITE));
-        assert!(!shows_text(&output, "Rotating…"));
-        // Landscape back to portrait.
-        let (_, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            2.0,
-            landscape,
-            None,
-        );
-        assert_eq!(inner_sizes(&viewport), [portrait]);
-        push(&w, 760, 342);
-        let (_, output) = run_pass(&ctx, &w, vec![], 2.1, portrait, None);
-        let area = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 760.0));
-        let mesh = screen_mesh(&w, &output).expect("drawn");
-        assert_unturned(&mesh, fit_rect(area, (760, 342)));
-        assert!(
-            mesh.vertices.iter().all(|v| v.color != Color32::WHITE),
-            "dimmed"
-        );
-        assert!(shows_text(&output, "Rotating…"));
-    }
-
-    #[test]
-    fn touches_and_scrolling_wait_while_the_screen_turns() {
-        let ctx = Context::default();
-        let w = running_window(&ctx);
-        let (_, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            1.0,
-            vec2(444.0, 800.0),
-            None,
-        );
-        let landscape = inner_sizes(&viewport)[0];
-        push(&w, 342, 760);
-        let centre = Pos2::new(380.0, 171.0);
-        let mut out = vec![];
-        out.extend(
-            pass_in(
-                &ctx,
-                &w,
-                vec![egui::Event::PointerMoved(centre)],
-                1.1,
-                landscape,
-                None,
-            )
-            .0,
-        );
-        out.extend(pass_in(&ctx, &w, vec![click(centre, true)], 1.2, landscape, None).0);
-        let wheel = egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, 40.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Trackpad,
-            modifiers: egui::Modifiers::NONE,
-        };
-        out.extend(pass_in(&ctx, &w, vec![wheel], 1.3, landscape, None).0);
-        out.extend(pass_in(&ctx, &w, vec![], 1.4, landscape, None).0);
-        assert!(
-            !out.iter()
-                .any(|c| matches!(c, Command::Touch { .. } | Command::Scroll { .. })),
-            "{out:?}"
-        );
-    }
-
-    #[test]
-    fn a_rotate_with_no_frames_after_it_turns_back_after_the_wait() {
-        let ctx = Context::default();
-        let w = running_window(&ctx);
-        let portrait = vec2(444.0, 800.0);
-        let (_, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            1.0,
-            portrait,
-            None,
-        );
-        let landscape = inner_sizes(&viewport)[0];
-        // A quiet screen sends no frames.
-        let (_, viewport) = pass_in(&ctx, &w, vec![], 2.0, landscape, None);
-        assert!(inner_sizes(&viewport).is_empty(), "{viewport:?}");
-        let (_, viewport) = pass_in(&ctx, &w, vec![], 1.0 + ROTATE_WAIT + 0.1, landscape, None);
-        assert_eq!(inner_sizes(&viewport), [portrait]);
-    }
-
-    #[test]
-    fn rotating_on_a_small_monitor_shrinks_just_enough() {
+    fn turning_on_a_small_monitor_shrinks_just_enough() {
         let ctx = Context::default();
         let w = running_window(&ctx);
         let monitor = Some(vec2(800.0, 1000.0));
         let portrait = vec2(444.0, 800.0);
         pass_in(&ctx, &w, vec![], 1.0, portrait, monitor);
-        let (out, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            1.1,
-            portrait,
-            monitor,
-        );
+        push(&w, 342, 154);
+        let (out, viewport) = pass_in(&ctx, &w, vec![], 1.1, portrait, monitor);
         // 90% of 800 = 720 wide: the 760-point screen shrinks to 676 points.
         let landscape = vec2(720.0, 304.0 + NAV_BAR_HEIGHT);
         assert_eq!(inner_sizes(&viewport), [landscape]);
         assert!(
-            matches!(out.as_slice(), [Command::Rotate(_), s] if is_stream(s, 676, 304)),
+            matches!(out.as_slice(), [s] if is_stream(s, 676, 304)),
             "{out:?}"
         );
         push(&w, 676, 304);
@@ -2540,38 +2333,6 @@ mod tests {
             out.is_empty() && inner_sizes(&viewport).is_empty(),
             "{out:?} {viewport:?}"
         );
-    }
-
-    #[test]
-    fn a_device_that_turns_by_itself_turns_the_window() {
-        let ctx = Context::default();
-        let w = running_window(&ctx);
-        push(&w, 760, 342);
-        let (out, viewport) = pass_in(&ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
-        assert!(out.is_empty(), "{out:?}");
-        assert_eq!(
-            inner_sizes(&viewport),
-            [vec2(760.0 + TOOLBAR_WIDTH, 342.0 + NAV_BAR_HEIGHT)]
-        );
-    }
-
-    #[test]
-    fn a_rotation_that_never_happens_turns_the_window_back() {
-        let ctx = Context::default();
-        let w = running_window(&ctx);
-        let (_, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            1.0,
-            vec2(444.0, 800.0),
-            None,
-        );
-        let landscape = inner_sizes(&viewport)[0];
-        // An app that keeps portrait: still portrait frames after the wait.
-        push(&w, 154, 342);
-        let (_, viewport) = pass_in(&ctx, &w, vec![], 1.0 + ROTATE_WAIT + 0.1, landscape, None);
-        assert_eq!(inner_sizes(&viewport), [vec2(444.0, 800.0)]);
     }
 
     #[test]
@@ -3059,15 +2820,10 @@ mod tests {
         pass_in(&ctx, &w, vec![], 1.2, with_panel, monitor);
         assert_eq!(screen(&w).size(), before);
         no_bars(&w, (1080, 2400));
-        // Rotate with the panel open: the turned screen has no bars either.
-        let (_, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            1.3,
-            with_panel,
-            monitor,
-        );
+        // A landscape frame with the panel open: the turned screen keeps its
+        // scale and has no bars either.
+        push(&w, 750, 338);
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 1.3, with_panel, monitor);
         let landscape = inner_sizes(&viewport)[0];
         assert_eq!(
             landscape,
@@ -3076,20 +2832,12 @@ mod tests {
                 before.x + NAV_BAR_HEIGHT
             )
         );
-        push(&w, 750, 338);
         pass_in(&ctx, &w, vec![], 1.4, landscape, monitor);
         no_bars(&w, (2400, 1080));
-        // Rotating back and closing the panel restore the window exactly.
-        let (_, viewport) = pass_in(
-            &ctx,
-            &w,
-            command_key(egui::Key::R, false),
-            2.0,
-            landscape,
-            monitor,
-        );
-        assert_eq!(inner_sizes(&viewport), [with_panel]);
+        // A portrait frame and closing the panel restore the window exactly.
         push(&w, 338, 750);
+        let (_, viewport) = pass_in(&ctx, &w, vec![], 2.0, landscape, monitor);
+        assert_eq!(inner_sizes(&viewport), [with_panel]);
         pass_in(&ctx, &w, vec![], 2.1, with_panel, monitor);
         let (_, viewport) = pass_in(
             &ctx,

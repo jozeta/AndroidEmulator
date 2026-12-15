@@ -159,10 +159,14 @@ top, then Install APK and Developer tools; at the bottom, from top to bottom: Ro
 and Record; Snapshots; Android settings and Power (gaps separate the groups). In a short window
 (a phone turned to landscape) the gaps and buttons get a little smaller so every button fits. The bar under the screen has Back, Home and Recents. Volume
 up and down have no buttons, only shortcuts. The window keeps the phone's size and can't be
-resized, so there are no black bars beside the screen; rotating turns it (the phone keeps its
-size, and only shrinks if the turned window wouldn't fit the monitor), and rotating back restores
-it. Until Android has turned, the last picture is dimmed with "Rotating…" and clicks wait; if the
-device doesn't turn within 3 seconds (an app that stays in portrait), the window turns back. Power turns the screen off as on a
+resized, so there are no black bars beside the screen. **Rotate** switches between portrait and
+landscape (never upside down): the emulator turns and Android turns with it, so apps and the home
+screen lay out in landscape (the app sets Android's rotation over its private adb; auto-rotate is
+switched off on the device for this). The window follows the device's picture: when landscape
+frames arrive it turns, keeping the phone's size (it only shrinks if the turned window wouldn't
+fit the monitor), and portrait frames turn it back to exactly its old size. A device that is
+already in landscape when the app starts or attaches stays in landscape. If Android doesn't follow,
+a notice says so and the emulator still turns. Power turns the screen off as on a
 real phone; the device keeps running. The window then says "Screen off" (click it, or press the
 Power shortcut, to wake it) and the library shows "Running · Screen off". Closing the window asks
 whether to **Stop** the device or **Keep running in background**; open it again from the library.
@@ -204,7 +208,7 @@ Ctrl on Windows, and never reach the device as typing.
 | Power | ⌘P | Ctrl+P |
 | Volume up | ⌘↑ | Ctrl+Up |
 | Volume down | ⌘↓ | Ctrl+Down |
-| Rotate | ⌘R | Ctrl+R |
+| Rotate (portrait/landscape) | ⌘R | Ctrl+R |
 | Back | ⌘⌫ | Ctrl+Backspace |
 | Home | ⌘⇧H | Ctrl+Shift+H |
 | Recents | ⌘O | Ctrl+O |
