@@ -2,6 +2,9 @@
 //! of an app's APK and data. Package names come from the device: shown as
 //! plain, truncated labels only.
 
+use super::listnav::ListNav;
+use super::{Busy, focus_ring, list_row};
+use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{AppAction, Command, DeviceKind, PackageInfo, ToolCommand};
 use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
@@ -29,6 +32,8 @@ pub struct AppsView {
     pub stale: bool,
     /// A `ListApps` is on its way; no second one is sent meanwhile.
     pub loading: bool,
+    /// The list's keyboard use and selected row.
+    pub nav: ListNav,
 }
 
 impl AppsView {
@@ -68,6 +73,10 @@ impl AppsView {
     }
 
     pub(crate) fn request(&mut self, id: &str, out: &mut Vec<Command>) {
+        if self.loading && !self.stale {
+            // One request at a time: a second click on Refresh waits.
+            return;
+        }
         self.loading = true;
         out.push(Command::Tool {
             id: id.to_string(),
@@ -77,17 +86,39 @@ impl AppsView {
         });
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, out: &mut Vec<Command>) {
+    /// The command for Enter on the selected row: open that app, unless it
+    /// is busy.
+    pub fn enter(&self, busy: &Busy) -> Option<ToolCommand> {
+        let app = *self.visible().get(self.nav.selected?)?;
+        busy_free(busy, &app.package).then(|| ToolCommand::App {
+            package: app.package.clone(),
+            action: AppAction::Launch,
+        })
+    }
+
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        busy: &Busy,
+        pick: &mut Option<Pick>,
+        out: &mut Vec<Command>,
+    ) {
         if self.wants_list() {
             self.request(id, out);
         }
-        ui.horizontal(|ui| {
+        let tool = |cmd| Command::Tool {
+            id: id.to_string(),
+            cmd,
+        };
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.filter)
                     .id(filter_id(id))
-                    .hint_text("Filter by package")
+                    .hint_text("Search apps")
                     .char_limit(255)
-                    .desired_width(170.0),
+                    .desired_width(ui.available_width().clamp(120.0, 200.0)),
             );
             if ui
                 .checkbox(&mut self.include_system, "Show system apps")
@@ -95,16 +126,18 @@ impl AppsView {
             {
                 self.request(id, out);
             }
-            if ui.button("Refresh").clicked() {
+            if ui
+                .add_enabled(!self.loading, egui::Button::new("Refresh"))
+                .clicked()
+            {
                 self.request(id, out);
+            }
+            if self.loading {
+                ui.spinner();
             }
         });
         ui.add_space(4.0);
-        let tool = |cmd| Command::Tool {
-            id: id.to_string(),
-            cmd,
-        };
-        let visible = self.visible();
+        let visible: Vec<PackageInfo> = self.visible().into_iter().cloned().collect();
         if visible.is_empty() {
             if self.loading {
                 ui.horizontal(|ui| {
@@ -112,33 +145,88 @@ impl AppsView {
                     muted(ui, "Loading apps…");
                 });
             } else if self.apps.is_empty() {
-                muted(ui, "No apps.");
+                muted(ui, EMPTY_APPS);
+                ui.add_space(4.0);
+                if ui.button("Install APK").clicked() {
+                    *pick = Some(Pick::Apks);
+                }
             } else {
-                muted(ui, "No apps match the filter.");
+                muted(ui, "No apps match the search.");
             }
             return;
         }
+        muted(ui, count_text(visible.len(), self.include_system));
+        let page = 8;
+        let keys = ui.input_mut(|i| self.nav.take_keys(i, visible.len(), page));
+        if keys.activate
+            && let Some(cmd) = self.enter(busy)
+        {
+            out.push(tool(cmd));
+        }
         let row_height = ui.spacing().interact_size.y;
         let mut commands = vec![];
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_height, visible.len(), |ui, range| {
-                for app in &visible[range] {
-                    app_row(ui, app, device, &mut commands);
+        let list_rect = ui.available_rect_before_wrap();
+        let mut clicked = None;
+        let area = self.nav.scroll(
+            ScrollArea::vertical().auto_shrink([false, false]),
+            row_height + ui.spacing().item_spacing.y,
+        );
+        let selected = self.nav.selected;
+        let keyboard = self.nav.focused;
+        let shown = area.show_rows(ui, row_height, visible.len(), |ui, range| {
+            for i in range {
+                let app = &visible[i];
+                let click = list_row(ui, &app.package, selected == Some(i), keyboard, |ui| {
+                    app_row(ui, app, device, busy, &mut commands);
+                });
+                if click.clicked {
+                    clicked = Some(i);
                 }
-            });
+            }
+        });
+        self.nav.seen(&shown);
+        if let Some(i) = clicked {
+            self.nav.click(i);
+        }
+        focus_ring(ui, list_rect, self.nav.focused);
         out.extend(commands.into_iter().map(tool));
     }
 }
 
-fn app_row(ui: &mut Ui, app: &PackageInfo, device: DeviceKind, out: &mut Vec<ToolCommand>) {
+/// Shown when the device has no app the user installed.
+pub const EMPTY_APPS: &str =
+    "No apps you installed yet. Drop an APK on the screen or press Install APK (⌘I).";
+
+fn count_text(n: usize, system: bool) -> String {
+    let what = if system { "app" } else { "installed app" };
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
+fn busy_free(busy: &Busy, package: &str) -> bool {
+    !busy.is(&format!("app:{package}"))
+}
+
+fn app_row(
+    ui: &mut Ui,
+    app: &PackageInfo,
+    device: DeviceKind,
+    busy: &Busy,
+    out: &mut Vec<ToolCommand>,
+) {
     let package = &app.package;
     let control = |action| ToolCommand::App {
         package: package.clone(),
         action,
     };
-    ui.push_id(package, |ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let working = !busy_free(busy, package);
+    let exporting =
+        busy.is(&format!("export-apk:{package}")) || busy.is(&format!("export-data:{package}"));
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.add_enabled_ui(!exporting, |ui| {
             ui.menu_button(MORE, |ui| {
                 if ui.button("Export APK").clicked() {
                     out.push(ToolCommand::ExportApk(package.clone()));
@@ -153,20 +241,34 @@ fn app_row(ui: &mut Ui, app: &PackageInfo, device: DeviceKind, out: &mut Vec<Too
             })
             .response
             .on_hover_text("Export the APK or the app's data to Downloads/AndroidEmulator");
-            if ui.small_button("Restart").clicked() {
+        });
+        let busy_hint = "Working on this app…";
+        ui.add_enabled_ui(!working, |ui| {
+            let mut restart = ui.small_button("Restart");
+            let mut stop = ui.small_button("Stop");
+            let mut launch = ui.small_button("Launch");
+            if working {
+                restart = restart.on_disabled_hover_text(busy_hint);
+                stop = stop.on_disabled_hover_text(busy_hint);
+                launch = launch.on_disabled_hover_text(busy_hint);
+            }
+            if restart.clicked() {
                 out.push(control(AppAction::Restart));
             }
-            if ui.small_button("Stop").clicked() {
+            if stop.clicked() {
                 out.push(control(AppAction::Stop));
             }
-            if ui.small_button("Launch").clicked() {
+            if launch.clicked() {
                 out.push(control(AppAction::Launch));
             }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let name = truncate(package, PACKAGE_LIMIT);
-                ui.add(Label::new(name.clone()).truncate())
-                    .on_hover_text(name);
-            });
+        });
+        if working || exporting {
+            ui.spinner();
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let name = truncate(package, PACKAGE_LIMIT);
+            ui.add(Label::new(name.clone()).truncate())
+                .on_hover_text(name);
         });
     });
 }
@@ -223,6 +325,38 @@ mod tests {
         v.failed();
         v.stale = false;
         assert!(!v.wants_list());
+    }
+
+    #[test]
+    fn a_second_refresh_while_one_runs_asks_nothing() {
+        let mut v = fixture();
+        let mut out = vec![];
+        v.request("d", &mut out);
+        v.request("d", &mut out);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn enter_opens_the_selected_app_unless_it_is_busy() {
+        let mut v = fixture();
+        let busy = Busy::default();
+        assert!(v.enter(&busy).is_none(), "nothing selected");
+        v.nav.click(1);
+        let Some(ToolCommand::App { package, action }) = v.enter(&busy) else {
+            panic!("expected a launch");
+        };
+        assert_eq!(package, "com.android.settings");
+        assert!(matches!(action, AppAction::Launch));
+        let mut busy = Busy::default();
+        busy.start("app:com.android.settings".into());
+        assert!(v.enter(&busy).is_none(), "already working on it");
+    }
+
+    #[test]
+    fn the_empty_state_says_what_to_do_and_counts_read_well() {
+        assert!(EMPTY_APPS.contains("Install APK"));
+        assert_eq!(count_text(1, false), "1 installed app");
+        assert_eq!(count_text(34, true), "34 apps");
     }
 
     #[test]

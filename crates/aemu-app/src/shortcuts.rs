@@ -160,6 +160,25 @@ pub fn matched(input: &egui::InputState) -> Option<ShortcutAction> {
     })
 }
 
+/// Whether a text field uses the key of `s` itself with ⌘ (to move the
+/// cursor by a line or delete a line): such a shortcut stays the field's.
+fn edits_text(s: &Shortcut) -> bool {
+    matches!(s.key, Key::ArrowUp | Key::ArrowDown | Key::Backspace)
+}
+
+/// [`take`] while a text field has the keyboard: the app's commands (⌘D,
+/// ⌘L, ⌘I, ⌘/, ...) work as in any desktop app; the ⌘ keys that edit text
+/// (⌘⌫, ⌘↑, ⌘↓) stay with the field, and so do plain typing and ⌘C/V/X/A.
+pub fn take_in_text(input: &mut egui::InputState) -> Option<ShortcutAction> {
+    let action = input.events.iter().find_map(|e| {
+        let s = of_event(e).filter(|s| !edits_text(s))?;
+        let repeat = matches!(e, egui::Event::Key { repeat: true, .. });
+        (!repeat || repeats(s)).then_some(s.action)
+    });
+    input.events.retain(|e| of_event(e).is_none_or(edits_text));
+    action
+}
+
 /// [`matched`], and removes every shortcut key event of this pass (key
 /// repeats included) so none of them reaches a widget or the device.
 pub fn take(input: &mut egui::InputState) -> Option<ShortcutAction> {
@@ -172,6 +191,49 @@ pub fn take(input: &mut egui::InputState) -> Option<ShortcutAction> {
 mod tests {
     use super::*;
     use crate::toolbar::{NAV_BAR, TOOLBAR};
+
+    fn command_key(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }
+    }
+
+    fn input_with(events: Vec<egui::Event>) -> egui::InputState {
+        egui::InputState::default().begin_pass(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            false,
+            1.0,
+            Default::default(),
+        )
+    }
+
+    #[test]
+    fn app_commands_work_in_a_text_field_but_text_editing_keys_stay_the_fields() {
+        let mut i = input_with(vec![command_key(Key::D), command_key(Key::Backspace)]);
+        assert_eq!(
+            take_in_text(&mut i),
+            Some(ShortcutAction::Tool(Tool::Tools))
+        );
+        // The ⌘D is taken; the field's own ⌘⌫ is left in the events.
+        assert_eq!(i.events.len(), 1);
+        let mut i = input_with(vec![command_key(Key::ArrowUp)]);
+        assert_eq!(take_in_text(&mut i), None);
+        assert_eq!(i.events.len(), 1);
+        let mut i = input_with(vec![command_key(Key::C), command_key(Key::V)]);
+        assert_eq!(
+            take_in_text(&mut i),
+            None,
+            "copy and paste are not shortcuts"
+        );
+        assert_eq!(i.events.len(), 2);
+    }
 
     #[test]
     fn every_button_has_a_shortcut() {

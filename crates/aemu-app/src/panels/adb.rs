@@ -159,7 +159,7 @@ impl AdbView {
         self.running = false;
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+    pub fn ui(&mut self, ui: &mut Ui, id: &str, focus_input: bool, out: &mut Vec<Command>) {
         ui.label(RichText::new("adb \u{2014} commands run on this device").strong());
         muted(ui, ADB_HINT);
         ui.horizontal(|ui| {
@@ -180,10 +180,10 @@ impl AdbView {
         let input_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let list_height = (ui.available_height() - input_height).max(40.0);
         output_ui(ui, ("adb-output", id), &self.output, list_height, None);
-        self.input_row(ui, id, out);
+        self.input_row(ui, id, focus_input, out);
     }
 
-    fn input_row(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+    fn input_row(&mut self, ui: &mut Ui, id: &str, focus_input: bool, out: &mut Vec<Command>) {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.label(RichText::new("adb").monospace());
             let field_id = input_id(id);
@@ -204,6 +204,10 @@ impl AdbView {
                     .char_limit(SHELL_INPUT_MAX)
                     .desired_width(f32::INFINITY),
             );
+            if focus_input {
+                // The tab was just clicked: typing goes here.
+                field.request_focus();
+            }
             if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 if let Some(line) = self.submit() {
                     out.push(tool(id, ToolCommand::AdbRun(line)));

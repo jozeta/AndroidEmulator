@@ -234,7 +234,14 @@ impl ShellView {
         self.start(id, out);
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, out: &mut Vec<Command>) {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        focus_input: bool,
+        out: &mut Vec<Command>,
+    ) {
         self.expect(device);
         self.ensure_started(id, out);
         let p = theme::palette_of(ui);
@@ -268,10 +275,10 @@ impl ShellView {
         let input_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let list_height = (ui.available_height() - input_height).max(40.0);
         output_ui(ui, ("shell-output", id), &self.output, list_height, None);
-        self.input_row(ui, id, out);
+        self.input_row(ui, id, focus_input, out);
     }
 
-    fn input_row(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+    fn input_row(&mut self, ui: &mut Ui, id: &str, focus_input: bool, out: &mut Vec<Command>) {
         ui.add_enabled_ui(self.open, |ui| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.label(RichText::new(self.prompt()).monospace());
@@ -293,6 +300,10 @@ impl ShellView {
                         .char_limit(SHELL_INPUT_MAX)
                         .desired_width(f32::INFINITY),
                 );
+                if focus_input && self.open {
+                    // The tab was just clicked: typing goes here.
+                    field.request_focus();
+                }
                 if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     if let Some(line) = self.submit() {
                         out.push(tool(id, ToolCommand::ShellLine(line)));

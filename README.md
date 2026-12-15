@@ -161,8 +161,8 @@ greyed out with the reason.
 
 **Snapshots.** In the device window, Snapshots saves the current state under a name and restores
 or deletes a saved one. A stopped device can also boot into a snapshot from the library. A loaded
-snapshot brings its own adb daemon: the Logcat stream and the shell show that they ended (Restart
-and Reopen start them again), and a Research device is made root again before the next tool runs.
+snapshot brings its own adb daemon: the Logcat stream reconnects by itself with a marker, the shell shows that it ended (Reopen
+starts it again), the open tab's list is asked for again, and a Research device is made root again before the next tool runs.
 
 **Screenshot and recording.** Toolbar Screenshot saves a PNG; Record starts a recording (a red REC
 shows) and a second click stops it. Files go to the Pictures folder described above.
@@ -226,42 +226,75 @@ dialog), and is used the next time a panel opens. Closing the panel returns the 
 device size, and rotating with the panel open keeps its width. The
 panel shows while the device runs and reopens on its last tab. Tabs a device can't use are greyed
 out with the reason on hover. Results of tools (saved, installed, errors) show as
-a notice at the top of the panel. Errors stay until you dismiss them, other notices go after 6
-seconds. If the window was closed meanwhile, saved files, installs and failed commands show in the
+a slim strip over the bottom of the panel (nothing moves when it comes or goes) and belong to the
+tab they came from: a result doesn't follow you to another tab, and an error waits for its tab
+until you dismiss it. A result never replaces an error you haven't dismissed. Other notices go after
+6 seconds. A saved or pulled file's notice has **Show in Finder** (**Show in Explorer** on Windows).
+A running copy (Pull, Push, Export) shows a strip with the bytes copied so far and **Cancel**; every
+button of a running action shows a spinner and can't be pressed again. If the window was closed meanwhile, saved files, installs and failed commands show in the
 library instead; a tab's own failure (its list, log or shell) goes away with the window. The
 keyboard stays with the device while the panel is open: Tab, Enter and the arrows go to Android,
-never to the panel's buttons. Click the filter to type in it; click the screen to type on the device
-again.
+never to the panel's buttons, until you click something in the panel. Click a text field to type in
+it (a click on the **adb** tab puts you in its input at once); the app's shortcuts (⌘D, ⌘L, ⌘I, ⌘/
+...) work in a text field too. Click a row of a list (Apps, Logcat, Processes, Files) and the list
+has the keyboard, shown by a ring around it: Up and Down move the selection, PageUp, PageDown, Home
+and End move further, Enter does the row's main action (open the app or folder), and Escape, a
+click on the screen or another tab gives the keyboard back to the device. Tab and Space do nothing
+in the panel, so they never reach a button by accident. After a snapshot is loaded the open tab
+asks again by itself (and Logcat reconnects, with a marker).
 
-**Apps.** The Apps tab lists the installed apps: type in the filter to narrow the list by package
-name, tick **Show system apps** to include Android's own, and click **Refresh** after changes made
-elsewhere (the list refreshes by itself after an install). Each row has **Launch**, **Stop**
-(force-stop) and **Restart**, and a **…** menu with **Export APK** and **Export data**. Exports go
+**Apps.** The Apps tab lists the apps you installed, with a count: type in the search to narrow
+the list by package name, tick **Show system apps** to include Android's own, and click
+**Refresh** after changes made elsewhere (the list refreshes by itself after an install, and while
+one refresh runs, Refresh waits). On a new device there are none yet, and the tab says so with an
+**Install APK** button (the same as the toolbar's, ⌘I). Each row has **Launch**, **Stop**
+(force-stop) and **Restart**, and a **…** menu with **Export APK** and **Export data**; while an
+action runs on an app its buttons are disabled with a spinner. Exports go
 to `Downloads/AndroidEmulator` (see Configuration). Export data saves the app's private folder as a
-`.tar`; on Play Store devices that works only for debuggable apps (no root).
+`.tar`; on Play Store devices that works only for debuggable apps (no root). Click a row to select
+it, Enter launches the selected app.
 
-**Logcat.** The Logcat tab shows the device's log as it is written. The log streams while the panel is open (on any tab) and stops when you close it; opening the panel again starts a fresh, empty log. Pick a level (V to F: that
-level and above), and narrow the lines by **Package** (the app and its processes), **Tag** and
-**Text** (case-insensitive; text also matches the tag). Errors and fatals are red, warnings amber.
-**Pause** stops the list (new lines are still collected and the header counts them) and **Resume**
-adds them; **Clear** empties the list. **Save** writes the lines the filters show to
+**Logcat.** The Logcat tab shows the device's log as it is written, one row per line: time, a
+coloured level badge (hover for its name), the tag, and the message, which gets the rest of the
+width; long messages scroll sideways, or tick **Wrap** to wrap them (up to five lines; wrapping
+draws the newest 500 lines). Hover a row for the whole line. The log streams while the panel is
+open (on any tab). When you close the panel and open it again, or the stream ends, the same log
+goes on from its newest line with a "reconnected" marker, so what you were reading stays. Pick a
+level (named, that level and above), and narrow the lines by **App** (part of the package name, in
+any case; the **Apps** menu lists the apps that have written to the log), **Tag** and **Text**
+(case-insensitive; text also matches the tag). Lines of an app that has just started wait up to two
+seconds for its name, so the first lines of a launch are not lost to the App filter. Errors and
+fatals are red, warnings amber. **Pause** stops the list (new lines are still collected and the
+header counts them) and **Resume** adds them. **Clear** asks whether to clear the device's log too:
+**Clear both** empties this view and the device's log (`logcat -c`, so the lines don't come back
+when the log restarts), **Only this view** keeps the device's log. **Save** writes the lines the
+filters show to
 `Downloads/AndroidEmulator` (at most 64 MiB: a bigger log is refused with a message, so narrow the
 filters or clear the log first). Tags and messages are shown as plain text: escape sequences and
 other control characters become visible symbols, and invisible text-direction characters are
 dropped. The newest 20 000 lines are kept; the header says how many older ones
-were dropped. If the stream ends or can't start, the tab says so and **Restart** starts it again. In a text
+were dropped. If the stream can't start, the tab says so and **Reconnect** starts it again. In a text
 field, Escape only leaves the field; the next Escape goes to the device as Back.
 
-**Processes.** The Processes tab lists the device's processes (PID, user, name) and refreshes every
-3 seconds while the tab shows; **Refresh** asks at once, and if a refresh fails the list stops
-refreshing until you press it. Click PID, User or Name to sort, and filter by name, user or an exact
-pid. **Stop app** (on app processes) force-stops the app, like Stop in the Apps tab. **Kill** sends
-a kill signal to the process after you confirm (never to process 0 or 1); it needs root, so it works on Research devices only
-(on Play Store devices it is disabled, with the reason on hover).
+**Processes.** The Processes tab lists the device's processes (PID, PPID, state, user, name) and
+refreshes every 3 seconds while the tab shows; **Refresh** asks at once, and if a refresh fails the
+list stops refreshing until you press it. While the pointer is on the list a newer list waits, so
+rows don't move under it (the header says so) and shows when the pointer leaves. Click a column's
+title to sort by it and click it again to reverse (equal rows stay in pid order); filter by name,
+user or an exact pid. Click a row to select it (the selection follows the process). **Stop app**
+(on app processes) force-stops the app after you confirm. **Kill** sends SIGTERM after you confirm
+(never to process 0 or 1); a process that is still there after two seconds gets SIGKILL, and the
+notice says what happened ("Process N didn't stop" if even that failed). It needs root, so it works
+on Research devices only (on Play Store devices it is disabled, with the reason on hover). CPU,
+memory and a process tree are not shown.
 
-**Files.** The Files tab browses the device's folders. Research devices start at `/` (with root);
-Play Store devices start at `/sdcard` and can't read system folders. Type a folder in the path field
-and press Enter, or use **Up**, **Refresh** and a row's **Open** (folders and links). Each row shows
+**Files.** The Files tab browses the device's folders. Both kinds of device start at `/sdcard`
+(Play Store devices can't read system folders). Click a folder's name, or double-click anywhere on
+its row, to open it; click a row to select it and press Enter to open the selected folder. Each
+part of the path is a button, **Back**, **Forward**, **Up** and **Refresh** walk the folders you
+visited, and the quick links jump to Storage, Download, `/data/local/tmp` and (Research devices
+only, with root) `/data/data`; or type a folder in the path field and press Enter. While a folder
+loads the old list is dimmed and takes no clicks. Each row shows
 the size and the modified time; a Pull stops with a message when it would write more than 2 GiB or leave less than 1 GiB free on your disk. Pull
 copies the file or folder to `Downloads/AndroidEmulator` and the notice says where. **Push files…**
 copies files from your computer to the folder on show, and so does dropping files on the window

@@ -899,19 +899,31 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     }
     // Shortcuts first, so their keys reach neither a widget nor the device.
     // A focused text field keeps its own ⌘ keys.
-    let shortcut = if st.asking_close || ctx.text_edit_focused() {
+    let shortcut = if st.asking_close {
         None
+    } else if ctx.text_edit_focused() {
+        // App commands work in a text field too; its own ⌘ keys stay its.
+        ctx.input_mut(shortcuts::take_in_text)
     } else {
         ctx.input_mut(shortcuts::take)
     };
     // Decided before any widget runs: Enter in the snapshot name field must
     // not also reach the device when the field loses focus this pass.
     let popup_open = egui::Popup::is_any_open(&ctx);
+    // A press outside the panel gives a list's keyboard back to the screen.
+    if st.panel_visible
+        && ctx.input(|i| i.pointer.primary_pressed())
+        && let Some(pos) = ctx.input(|i| i.pointer.interact_pos())
+        && pos.x < st.panel_left.unwrap_or(0.0)
+    {
+        st.tools.release_keys();
+    }
     // Escape already took the focus off the field when this pass began: it
     // only leaves the field and must not also reach the device as Back.
     let escape_left_field = st.text_was_focused && ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let text_focused = ctx.text_edit_focused() || escape_left_field;
-    let keys_to_device = !text_focused && !popup_open && !st.asking_close;
+    let keys_to_device =
+        !text_focused && !popup_open && !st.asking_close && !st.tools.has_list_keys();
     let running = st.device.state == RunState::Running;
     if running && !popup_open && !st.asking_close {
         keep_keyboard_on_screen(&ctx, id, text_focused);
@@ -3666,6 +3678,137 @@ mod tests {
             .count()
     }
 
+    /// The panel open on `kind`, settled, with passes run at the returned
+    /// times by the closure `at(events, time)`.
+    fn settled_panel(ctx: &Context, kind: PanelKind) -> (DeviceWindow, Vec2) {
+        let w = running_window(ctx);
+        w.open_panel(kind);
+        let (_, viewport) = pass_in(ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let wide = inner_sizes(&viewport)[0];
+        for i in 0..3 {
+            pass_in(ctx, &w, vec![], 1.01 + f64::from(i) * 0.01, wide, None);
+        }
+        (w, wide)
+    }
+
+    fn click_at(ctx: &Context, w: &DeviceWindow, size: Vec2, pos: Pos2, t: f64) -> Vec<Command> {
+        let mut out = vec![];
+        out.extend(pass_in(ctx, w, vec![egui::Event::PointerMoved(pos)], t, size, None).0);
+        out.extend(pass_in(ctx, w, vec![click(pos, true)], t + 0.01, size, None).0);
+        out.extend(pass_in(ctx, w, vec![click(pos, false)], t + 0.02, size, None).0);
+        out
+    }
+
+    fn tab_rect(ctx: &Context, w: &DeviceWindow, size: Vec2, label: &str, t: f64) -> Rect {
+        let (_, output) = run_pass(ctx, w, vec![], t, size, None);
+        text_rect(&output, label).expect("the tab is drawn")
+    }
+
+    #[test]
+    fn clicking_the_adb_tab_puts_the_keyboard_in_its_input() {
+        let ctx = Context::default();
+        let (w, wide) = settled_panel(&ctx, PanelKind::Apps);
+        let tab = tab_rect(&ctx, &w, wide, "adb", 1.1).center();
+        click_at(&ctx, &w, wide, tab, 1.2);
+        for i in 0..3 {
+            pass_in(&ctx, &w, vec![], 1.3 + f64::from(i) * 0.01, wide, None);
+        }
+        assert_eq!(lock(&w.state).tools.panel, Some(PanelKind::Adb));
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(crate::panels::adb::input_id("d")),
+            "typing goes into the input"
+        );
+        let out = pass_in(
+            &ctx,
+            &w,
+            vec![egui::Event::Text("d".into())],
+            1.4,
+            wide,
+            None,
+        )
+        .0;
+        assert!(texts(&out).is_empty(), "not on the device: {out:?}");
+        assert_eq!(lock(&w.state).tools.adb.input, "d");
+    }
+
+    #[test]
+    fn opening_the_adb_tab_without_a_click_leaves_the_keyboard_on_the_screen() {
+        let ctx = Context::default();
+        let (w, wide) = settled_panel(&ctx, PanelKind::Adb);
+        pass_in(&ctx, &w, vec![], 1.2, wide, None);
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(crate::panels::adb::input_id("d"))
+        );
+    }
+
+    #[test]
+    fn app_commands_work_while_a_panel_text_field_has_the_keyboard() {
+        let ctx = Context::default();
+        let (w, wide) = settled_panel(&ctx, PanelKind::Apps);
+        let tab = tab_rect(&ctx, &w, wide, "adb", 1.1).center();
+        click_at(&ctx, &w, wide, tab, 1.2);
+        for i in 0..3 {
+            pass_in(&ctx, &w, vec![], 1.3 + f64::from(i) * 0.01, wide, None);
+        }
+        assert!(ctx.text_edit_focused());
+        pass_in(&ctx, &w, command_key(egui::Key::D, false), 1.5, wide, None);
+        assert_eq!(lock(&w.state).tools.panel, None, "⌘D closes the panel");
+    }
+
+    #[test]
+    fn a_clicked_app_row_takes_the_arrow_keys_until_escape() {
+        let ctx = Context::default();
+        let (w, wide) = settled_panel(&ctx, PanelKind::Apps);
+        let app = |p: &str| aemu_core::PackageInfo {
+            package: p.into(),
+            apk_path: format!("/data/app/{p}/base.apk"),
+        };
+        w.apply_tool(ToolUpdate::Apps(vec![app("com.a.one"), app("com.b.two")]));
+        pass_in(&ctx, &w, vec![], 1.1, wide, None);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.12, wide, None);
+        let row = text_rect(&output, "com.a.one").expect("row drawn").center();
+        let out = click_at(&ctx, &w, wide, row, 1.2);
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "{out:?}"
+        );
+        assert!(
+            lock(&w.state).tools.apps.nav.focused,
+            "the list has the keyboard"
+        );
+        // Down moves the selection; the device doesn't get the arrow.
+        let out = pass_in(&ctx, &w, vec![key(egui::Key::ArrowDown)], 1.3, wide, None).0;
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "{out:?}"
+        );
+        assert_eq!(lock(&w.state).tools.apps.nav.selected, Some(1));
+        // Escape gives the keyboard back, and is not Back on the device.
+        let out = pass_in(&ctx, &w, vec![key(egui::Key::Escape)], 1.4, wide, None).0;
+        assert!(
+            !out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "{out:?}"
+        );
+        assert!(!lock(&w.state).tools.apps.nav.focused);
+        // Now the arrows are the device's again.
+        let out = pass_in(&ctx, &w, vec![key(egui::Key::ArrowDown)], 1.5, wide, None).0;
+        assert!(
+            out.iter().any(|c| matches!(c, Command::Key { .. })),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_press_on_the_device_screen_gives_a_list_its_keyboard_back() {
+        let ctx = Context::default();
+        let (w, wide) = settled_panel(&ctx, PanelKind::Apps);
+        lock(&w.state).tools.apps.nav.focused = true;
+        click_at(&ctx, &w, wide, Pos2::new(100.0, 300.0), 1.2);
+        assert!(!lock(&w.state).tools.apps.nav.focused);
+    }
+
     #[test]
     fn opening_the_apps_panel_lists_apps_once() {
         let ctx = Context::default();
@@ -5420,7 +5563,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_panel_stops_logcat_and_reopening_starts_it_afresh() {
+    fn closing_the_panel_stops_logcat_and_reopening_continues_the_log_with_a_marker() {
         let ctx = Context::default();
         let w = running_window(&ctx);
         // The stream runs on any tab, not only on Logcat.
@@ -5452,8 +5595,22 @@ mod tests {
             let t = 1.3 + f64::from(i) * 0.1;
             out.extend(pass_in(&ctx, &w, vec![], t, size, None).0);
         }
-        assert_eq!((start_count(&out), stop_count(&out)), (1, 0), "{out:?}");
-        assert_eq!(lock(&w.state).tools.logcat.buffer.len(), 0, "afresh");
+        // The stream starts again from the time of the newest line, and the
+        // log the user was reading is still there, with a marker.
+        assert_eq!(stop_count(&out), 0, "{out:?}");
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Tool { cmd: aemu_core::ToolCommand::StartLogcatSince(t), .. }
+                    if t == "12-15 10:00:00.000"
+            )),
+            "{out:?}"
+        );
+        assert_eq!(
+            lock(&w.state).tools.logcat.buffer.len(),
+            3,
+            "2 lines + marker"
+        );
     }
 
     #[test]

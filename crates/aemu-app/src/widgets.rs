@@ -172,6 +172,78 @@ pub fn banner(ui: &mut Ui, message: &Message) -> bool {
     dismissed
 }
 
+/// What a [`strip`] was used for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StripAction {
+    pub dismissed: bool,
+    pub reveal: bool,
+    pub cancel: bool,
+}
+
+/// What the strip offers besides its text.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StripButtons {
+    pub dismiss: bool,
+    pub reveal: bool,
+    pub cancel: bool,
+}
+
+/// The label of the button that shows a file in the system's file manager.
+pub const REVEAL_LABEL: &str = if cfg!(target_os = "windows") {
+    "Show in Explorer"
+} else {
+    "Show in Finder"
+};
+
+/// One slim line of status at the bottom of the panel: `text`, and buttons.
+/// Meant to be placed over the panel's contents (see `Tools::overlay`), so
+/// showing and hiding it moves nothing.
+pub fn strip(
+    ui: &mut Ui,
+    text: &str,
+    hover: &str,
+    kind: MessageKind,
+    buttons: StripButtons,
+) -> StripAction {
+    let p = theme::palette_of(ui);
+    let accent = match kind {
+        MessageKind::Error => p.bad,
+        MessageKind::Info => p.accent,
+    };
+    let mut action = StripAction::default();
+    Frame::new()
+        .fill(p.elevated)
+        .stroke(Stroke::new(1.0, accent))
+        .corner_radius(theme::card_radius())
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let mut label = ui.add(egui::Label::new(text).truncate());
+                if !hover.is_empty() {
+                    label = label.on_hover_text(truncate(hover, 2000));
+                }
+                let _ = label;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let button = |ui: &mut Ui, label: &str| {
+                        ui.add(Button::new(label).min_size(Vec2::new(0.0, 28.0)))
+                            .clicked()
+                    };
+                    if buttons.dismiss && button(ui, "Dismiss") {
+                        action.dismissed = true;
+                    }
+                    if buttons.cancel && button(ui, "Cancel") {
+                        action.cancel = true;
+                    }
+                    if buttons.reveal && button(ui, REVEAL_LABEL) {
+                        action.reveal = true;
+                    }
+                });
+            });
+        });
+    action
+}
+
 #[cfg(test)]
 mod tests {
     use super::truncate;

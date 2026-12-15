@@ -7,12 +7,23 @@
 //! is the bound), and the filtered view is kept up to date incrementally so
 //! a full buffer stays cheap to filter.
 
+use super::listnav::ListNav;
 use super::text::sanitize;
+use super::{Busy, focus_ring};
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{Command, LogLevel, LogLine, ToolCommand, UserError, format_threadtime};
-use egui::{Color32, ComboBox, Label, RichText, ScrollArea, TextEdit, Ui};
-use std::collections::VecDeque;
+use egui::{ComboBox, RichText, ScrollArea, Sense, TextEdit, Ui, vec2};
+use std::collections::{BTreeSet, VecDeque};
+
+/// The tag of the lines the tab adds itself ("reconnected"); they always show.
+pub const MARKER_TAG: &str = "·";
+/// Most lines drawn while wrapping (rows then differ in height).
+const WRAP_ROWS: usize = 500;
+/// Most lines of a wrapped message.
+const WRAP_LINES: usize = 5;
+/// Most app names offered by the picker.
+const MAX_SEEN: usize = 200;
 
 /// The most lines kept (live, and again while paused).
 pub const LOG_MAX_LINES: usize = 20_000;
@@ -56,6 +67,9 @@ fn contains_ci(hay: &str, needle: &str) -> bool {
 
 impl LogFilter {
     pub fn matches(&self, l: &LogLine) -> bool {
+        if l.tag == MARKER_TAG {
+            return true;
+        }
         l.level >= self.min_level
             && self.package_matches(l)
             && contains_ci(&l.tag, &self.tag)
@@ -66,11 +80,9 @@ impl LogFilter {
         if self.package.is_empty() {
             return true;
         }
-        l.process.as_deref().is_some_and(|p| {
-            p == self.package
-                || p.strip_prefix(self.package.as_str())
-                    .is_some_and(|rest| rest.starts_with(':'))
-        })
+        l.process
+            .as_deref()
+            .is_some_and(|p| contains_ci(p, self.package.trim()))
     }
 }
 
@@ -86,6 +98,12 @@ pub struct LogBuffer {
     pub dropped: u64,
     /// The filter the cached indices belong to, and the indices.
     cache: Option<(LogFilter, Vec<usize>)>,
+    /// The apps (packages) lines were seen from, for the picker.
+    seen: BTreeSet<String>,
+    /// After a reconnect: the time the log continues from and the lines of
+    /// that very time already in the buffer, so a line that comes again isn't
+    /// shown twice.
+    skip: Option<(String, Vec<LogLine>)>,
 }
 
 /// `l` with its tag and message made plain.
@@ -98,7 +116,16 @@ fn plain(mut l: LogLine) -> LogLine {
 impl LogBuffer {
     /// Adds lines from the device, made plain once, here.
     pub fn push(&mut self, lines: Vec<LogLine>) {
-        let lines: Vec<LogLine> = lines.into_iter().map(plain).collect();
+        let mut lines: Vec<LogLine> = lines.into_iter().map(plain).collect();
+        self.drop_replayed(&mut lines);
+        for l in &lines {
+            if let Some(p) = l.process.as_deref()
+                && self.seen.len() < MAX_SEEN
+            {
+                self.seen
+                    .insert(p.split(':').next().unwrap_or(p).to_string());
+            }
+        }
         if self.paused {
             self.held.extend(lines);
             let over = self.held.len().saturating_sub(LOG_MAX_LINES);
@@ -106,6 +133,69 @@ impl LogBuffer {
             self.dropped += over as u64;
         } else {
             self.append_live(lines);
+        }
+    }
+
+    /// The time of the newest line (what a reconnect continues from).
+    pub fn last_time(&self) -> Option<String> {
+        self.held
+            .back()
+            .or(self.live.iter().rev().find(|l| l.tag != MARKER_TAG))
+            .map(|l| l.time.clone())
+    }
+
+    /// The apps lines were seen from, sorted.
+    pub fn apps_seen(&self) -> Vec<String> {
+        self.seen.iter().cloned().collect()
+    }
+
+    /// The log continues from the time of its newest line: lines before it,
+    /// and those of that time already shown, are dropped when they arrive
+    /// again. Adds a marker line saying so.
+    pub fn reconnecting(&mut self) {
+        let Some(time) = self.last_time() else {
+            return;
+        };
+        let same: Vec<LogLine> = self
+            .live
+            .iter()
+            .chain(self.held.iter())
+            .filter(|l| l.time == time && l.tag != MARKER_TAG)
+            .cloned()
+            .collect();
+        self.skip = Some((time.clone(), same));
+        let marker = LogLine {
+            time,
+            pid: 0,
+            tid: 0,
+            level: LogLevel::Info,
+            tag: MARKER_TAG.into(),
+            message: "— reconnected —".into(),
+            process: None,
+        };
+        // Added after the skip is set up, and not counted as a seen line.
+        let marker = vec![marker];
+        if self.paused {
+            self.held.extend(marker);
+        } else {
+            self.append_live(marker);
+        }
+    }
+
+    fn drop_replayed(&mut self, lines: &mut Vec<LogLine>) {
+        let Some((time, same)) = &self.skip else {
+            return;
+        };
+        // Log times sort as text within a year.
+        lines.retain(|l| {
+            l.time.as_str() > time.as_str()
+                || (l.time == *time
+                    && !same
+                        .iter()
+                        .any(|s| s.pid == l.pid && s.tid == l.tid && s.message == l.message))
+        });
+        if lines.iter().any(|l| l.time.as_str() > time.as_str()) {
+            self.skip = None;
         }
     }
 
@@ -210,6 +300,7 @@ impl LogBuffer {
         self.held.clear();
         self.dropped = 0;
         self.cache = None;
+        self.skip = None;
     }
 }
 
@@ -225,18 +316,38 @@ pub struct LogcatView {
     pub failure: Option<String>,
     /// Why Save was refused; the panel shows it as a notice.
     pub save_error: Option<UserError>,
+    /// adbd restarted: the end of the stream that comes next is expected.
+    reset: bool,
+    /// Long messages wrap (up to five lines) instead of scrolling sideways.
+    pub wrap: bool,
+    /// Clear was pressed: asking whether the device's log goes too.
+    pub confirm_clear: bool,
+    /// The list's keyboard use and selected line.
+    pub nav: ListNav,
 }
 
 impl LogcatView {
     pub fn stream_ended(&mut self) {
         self.running = false;
-        self.ended = true;
+        // The device's adbd restarted: its end isn't a stop, the log goes on.
+        self.ended = !std::mem::take(&mut self.reset);
     }
 
     /// `StartLogcat` failed: nothing runs, and the tab says why.
     pub fn failed(&mut self, e: &UserError) {
         self.stream_ended();
         self.failure = Some(format!("{} {}", e.title, e.next_step).trim().to_string());
+    }
+
+    /// adbd restarted: the stream ended with it; it starts again, with a marker.
+    pub fn reconnect_after_reset(&mut self) {
+        if self.running {
+            // The end of the old stream follows; it is not to be reported.
+            self.reset = true;
+        }
+        self.running = false;
+        self.ended = false;
+        self.failure = None;
     }
 
     /// The device stopped: the stream starts again when the panel shows on
@@ -256,15 +367,23 @@ impl LogcatView {
         self.device_stopped();
     }
 
-    /// Starts the stream with an empty log: logcat replays its backlog, so
-    /// older lines would show twice.
+    /// Starts the stream. A log that has lines goes on from the time of its
+    /// newest one, with a marker (the lines before it are kept: Restart, or
+    /// the panel closed and opened again, doesn't wipe what the user was
+    /// reading); a new log asks for the device's last lines.
     pub fn start(&mut self, id: &str, out: &mut Vec<Command>) {
-        self.buffer.clear();
+        let since = self.buffer.last_time();
         self.buffer.set_paused(false);
         self.running = true;
         self.ended = false;
         self.failure = None;
-        out.push(tool(id, ToolCommand::StartLogcat));
+        match since {
+            Some(time) => {
+                self.buffer.reconnecting();
+                out.push(tool(id, ToolCommand::StartLogcatSince(time)));
+            }
+            None => out.push(tool(id, ToolCommand::StartLogcat)),
+        }
     }
 
     /// Starts the stream if the panel is showing and none runs.
@@ -304,14 +423,18 @@ impl LogcatView {
         out.push(tool(id, ToolCommand::SaveLog(text)));
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+    pub fn ui(&mut self, ui: &mut Ui, id: &str, busy: &Busy, out: &mut Vec<Command>) {
         self.buffer.ensure_filtered(&self.filter);
-        self.toolbar(ui, id, out);
+        self.toolbar(ui, id, busy, out);
         ui.add_space(2.0);
         let header = if self.buffer.paused() {
             format!("Paused · {} new lines", self.buffer.held())
         } else {
-            format!("{} lines", self.buffer.len())
+            format!(
+                "{} of {} lines",
+                self.buffer.filtered_indices().len(),
+                self.buffer.len()
+            )
         };
         let dropped = self.buffer.dropped;
         muted(
@@ -325,7 +448,7 @@ impl LogcatView {
         if self.ended {
             ui.horizontal(|ui| {
                 ui.label(self.failure.as_deref().unwrap_or("Logcat stopped."));
-                if ui.button("Restart").clicked() {
+                if ui.button("Reconnect").clicked() {
                     self.start(id, out);
                 }
             });
@@ -338,52 +461,118 @@ impl LogcatView {
             return;
         }
         self.buffer.ensure_filtered(&self.filter);
-        let indices = self.buffer.filtered_indices();
-        if indices.is_empty() {
+        let total = self.buffer.filtered_indices().len();
+        if total == 0 {
             muted(ui, "No lines match the filters.");
             return;
         }
+        let keys_before = self.nav.selected;
+        ui.input_mut(|i| self.nav.take_keys(i, total, 12));
+        let _ = keys_before;
+        let list_rect = ui.available_rect_before_wrap();
+        if self.wrap {
+            self.wrapped_list(ui, total);
+        } else {
+            self.columns_list(ui, total);
+        }
+        focus_ring(ui, list_rect, self.nav.focused);
+    }
+
+    /// The rows as columns (time, level, tag, message), the message as long as
+    /// it is: the list scrolls sideways.
+    fn columns_list(&mut self, ui: &mut Ui, total: usize) {
         let p = theme::palette_of(ui);
         let font = egui::TextStyle::Monospace.resolve(ui.style());
         let row_height = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().item_spacing.y;
         let buffer = &self.buffer;
+        let indices = buffer.filtered_indices();
+        let (selected, keyboard) = (self.nav.selected, self.nav.focused);
+        let mut clicked = None;
+        let area = self.nav.scroll(
+            ScrollArea::both()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true),
+            row_height,
+        );
+        let shown = area.show_rows(ui, row_height, total, |ui, range| {
+            for row in range {
+                let Some(l) = indices.get(row).and_then(|&i| buffer.line(i)) else {
+                    continue;
+                };
+                if log_row(ui, l, &p, selected == Some(row), keyboard, false) {
+                    clicked = Some(row);
+                }
+            }
+        });
+        self.nav.seen(&shown);
+        if let Some(row) = clicked {
+            self.nav.click(row);
+        }
+    }
+
+    /// The newest rows with long messages wrapped (rows differ in height, so
+    /// only a part of the log is drawn).
+    fn wrapped_list(&mut self, ui: &mut Ui, total: usize) {
+        let p = theme::palette_of(ui);
+        let buffer = &self.buffer;
+        let indices = buffer.filtered_indices();
+        let first = total.saturating_sub(WRAP_ROWS);
+        let (selected, keyboard) = (self.nav.selected, self.nav.focused);
+        if first > 0 {
+            muted(ui, format!("Wrapping shows the newest {WRAP_ROWS} lines"));
+        }
+        let mut clicked = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(true)
-            .show_rows(ui, row_height, indices.len(), |ui, range| {
-                for &i in &indices[range] {
-                    let Some(l) = buffer.line(i) else { continue };
-                    let color = match l.level {
-                        LogLevel::Error | LogLevel::Fatal => Some(p.bad_text),
-                        LogLevel::Warn => Some(p.warn_text),
-                        _ => None,
+            .show(ui, |ui| {
+                for row in first..total {
+                    let Some(l) = indices.get(row).and_then(|&i| buffer.line(i)) else {
+                        continue;
                     };
-                    row(ui, l, color);
+                    if log_row(ui, l, &p, selected == Some(row), keyboard, true) {
+                        clicked = Some(row);
+                    }
                 }
             });
+        if let Some(row) = clicked {
+            self.nav.click(row);
+        }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
-        ui.horizontal(|ui| {
+    fn toolbar(&mut self, ui: &mut Ui, id: &str, busy: &Busy, out: &mut Vec<Command>) {
+        ui.horizontal_wrapped(|ui| {
             ComboBox::from_id_salt(("logcat-level", id))
-                .width(48.0)
-                .selected_text(self.filter.min_level.as_char().to_string())
+                .width(84.0)
+                .selected_text(level_name(self.filter.min_level))
                 .show_ui(ui, |ui| {
                     for level in LEVELS {
-                        ui.selectable_value(
-                            &mut self.filter.min_level,
-                            level,
-                            level.as_char().to_string(),
-                        );
+                        ui.selectable_value(&mut self.filter.min_level, level, level_name(level));
                     }
                 })
                 .response
                 .on_hover_text("Show this level and above");
-            field(ui, &mut self.filter.package, "Package", 150.0);
-            field(ui, &mut self.filter.tag, "Tag", 100.0);
+            field(ui, &mut self.filter.package, "App", 110.0);
+            let seen = self.buffer.apps_seen();
+            ui.add_enabled_ui(!seen.is_empty(), |ui| {
+                ui.menu_button("Apps", |ui| {
+                    ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for app in &seen {
+                            if ui.button(truncate(app, 60)).clicked() {
+                                self.filter.package.clone_from(app);
+                                ui.close();
+                            }
+                        }
+                    });
+                })
+                .response
+                .on_hover_text("Pick an app that has written to the log")
+                .on_disabled_hover_text("No app has written to the log yet");
+            });
+            field(ui, &mut self.filter.tag, "Tag", 90.0);
+            field(ui, &mut self.filter.text, "Text", 110.0);
         });
-        ui.horizontal(|ui| {
-            field(ui, &mut self.filter.text, "Text", 150.0);
+        ui.horizontal_wrapped(|ui| {
             let label = if self.buffer.paused() {
                 "Resume"
             } else {
@@ -392,18 +581,190 @@ impl LogcatView {
             if ui.button(label).clicked() {
                 self.toggle_pause();
             }
-            if ui.button("Clear").clicked() {
-                self.buffer.clear();
+            let clearing = busy.is("clear-log");
+            if ui
+                .add_enabled(!clearing, egui::Button::new("Clear"))
+                .clicked()
+            {
+                self.confirm_clear = true;
             }
+            ui.toggle_value(&mut self.wrap, "Wrap")
+                .on_hover_text("Wrap long messages instead of scrolling sideways");
             // The filter may have just changed: settle it before asking.
             let any = self.can_save();
+            let saving = busy.is("save-log");
             let save = ui
-                .add_enabled(any, egui::Button::new("Save"))
-                .on_disabled_hover_text("There are no lines to save");
+                .add_enabled(any && !saving, egui::Button::new("Save"))
+                .on_disabled_hover_text(if saving {
+                    "Saving…"
+                } else {
+                    "There are no lines to save"
+                });
             if save.clicked() {
                 self.save(id, out);
             }
+            if clearing || saving {
+                ui.spinner();
+            }
         });
+        if self.confirm_clear {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Clear the device's log too?");
+                if ui.button("Clear both").clicked() {
+                    self.buffer.clear();
+                    out.push(tool(id, ToolCommand::ClearLogcat));
+                    self.confirm_clear = false;
+                }
+                if ui.button("Only this view").clicked() {
+                    self.buffer.clear();
+                    self.confirm_clear = false;
+                }
+                if ui.button("Cancel").clicked() {
+                    self.confirm_clear = false;
+                }
+            });
+        }
+    }
+}
+
+/// The widths of the columns of a log row at a list `width` wide: the
+/// message gets what the time, the level and the tag leave.
+pub fn column_widths(width: f32, char_width: f32) -> (f32, f32, f32, f32) {
+    let time = char_width * 8.0;
+    let level = 18.0;
+    let tag = (char_width * 10.0).min(width * 0.25);
+    let message = (width - time - level - tag - 16.0).max(0.0);
+    (time, level, tag, message)
+}
+
+/// The time of day of a log time (`MM-DD HH:MM:SS.mmm`), to the second (the
+/// hover text has the whole line).
+fn clock(time: &str) -> &str {
+    let t = time.split_once(' ').map_or(time, |(_, t)| t);
+    t.split_once('.').map_or(t, |(secs, _)| secs)
+}
+
+/// One log row: time, a coloured level badge, the tag and the message. True
+/// when it was clicked. The hover text has the whole line.
+fn log_row(
+    ui: &mut Ui,
+    l: &LogLine,
+    p: &theme::Palette,
+    selected: bool,
+    keyboard: bool,
+    wrap: bool,
+) -> bool {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let char_width = ui.fonts_mut(|f| f.glyph_width(&font, 'm'));
+    let view = ui.clip_rect().width();
+    let (time_w, level_w, tag_w, message_w) = column_widths(view, char_width);
+    let background = ui.painter().add(egui::Shape::Noop);
+    let marker = l.tag == MARKER_TAG;
+    let message_color = match l.level {
+        LogLevel::Error | LogLevel::Fatal => p.bad_text,
+        LogLevel::Warn => p.warn_text,
+        _ => p.text,
+    };
+    let row = ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if marker {
+            ui.label(RichText::new(&l.message).italics().color(p.muted));
+            return;
+        }
+        fixed(ui, time_w, |ui| {
+            ui.label(RichText::new(clock(&l.time)).monospace().color(p.muted));
+        });
+        fixed(ui, level_w, |ui| level_badge(ui, l.level, p));
+        fixed(ui, tag_w, |ui| {
+            ui.add(egui::Label::new(RichText::new(truncate(&l.tag, 60)).monospace()).truncate());
+        });
+        let text = RichText::new(truncate(&l.message, ROW_LIMIT))
+            .monospace()
+            .color(message_color);
+        let text = if l.level == LogLevel::Fatal || l.message.starts_with("FATAL EXCEPTION") {
+            text.strong()
+        } else {
+            text
+        };
+        if wrap {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &truncate(&l.message, ROW_LIMIT),
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: message_color,
+                    ..Default::default()
+                },
+            );
+            job.wrap.max_width = message_w.max(char_width * 8.0);
+            job.wrap.max_rows = WRAP_LINES;
+            job.wrap.break_anywhere = true;
+            ui.add(egui::Label::new(job));
+        } else {
+            // As long as it is: the list scrolls sideways.
+            ui.add(egui::Label::new(text).extend());
+        }
+    });
+    let mut rect = row.response.rect;
+    rect.max.x = rect.max.x.max(ui.clip_rect().max.x);
+    let response = ui.interact(rect, row.response.id.with("click"), Sense::click());
+    if selected {
+        let alpha = if keyboard { 0.35 } else { 0.18 };
+        ui.painter().set(
+            background,
+            egui::Shape::rect_filled(rect, 2.0, p.accent.gamma_multiply(alpha)),
+        );
+    } else if marker {
+        ui.painter().set(
+            background,
+            egui::Shape::rect_filled(rect, 2.0, p.elevated.gamma_multiply(0.6)),
+        );
+    }
+    // The longer text is only built while the pointer is on the row.
+    response.clone().on_hover_ui(|ui| {
+        ui.label(truncate(&format_threadtime(l), HOVER_LIMIT));
+    });
+    response.clicked()
+}
+
+/// A cell `width` wide (the contents are cut to it).
+fn fixed(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui(vec2(width, ui.spacing().interact_size.y.min(18.0)), |ui| {
+        ui.set_max_width(width);
+        add(ui);
+    });
+}
+
+/// The level as a small coloured letter in a rounded box.
+fn level_badge(ui: &mut Ui, level: LogLevel, p: &theme::Palette) {
+    let color = match level {
+        LogLevel::Fatal | LogLevel::Error => p.bad,
+        LogLevel::Warn => p.warn,
+        LogLevel::Info => p.ok,
+        LogLevel::Debug | LogLevel::Verbose => p.muted,
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 3.0, color.gamma_multiply(0.85));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        level.as_char().to_string(),
+        egui::FontId::monospace(11.0),
+        p.on_accent,
+    );
+    response.on_hover_text(level_name(level));
+}
+
+fn level_name(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Verbose => "Verbose",
+        LogLevel::Debug => "Debug",
+        LogLevel::Info => "Info",
+        LogLevel::Warn => "Warn",
+        LogLevel::Error => "Error",
+        LogLevel::Fatal => "Fatal",
     }
 }
 
@@ -430,17 +791,6 @@ fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) {
             .char_limit(255)
             .desired_width(width),
     );
-}
-
-fn row(ui: &mut Ui, l: &LogLine, color: Option<Color32>) {
-    let mut text = RichText::new(truncate(&format_threadtime(l), ROW_LIMIT)).monospace();
-    if let Some(c) = color {
-        text = text.color(c);
-    }
-    // The longer text is only built while the pointer is on the row.
-    ui.add(Label::new(text).truncate()).on_hover_ui(|ui| {
-        ui.label(truncate(&format_threadtime(l), HOVER_LIMIT));
-    });
 }
 
 #[cfg(test)]
@@ -550,11 +900,20 @@ mod tests {
         };
         assert_eq!(count(&LogFilter::default()), 5);
         assert_eq!(count(&f(LogLevel::Warn, "", "", "")), 3);
-        // The package and its processes, not a package that starts the same.
-        let pkg = f(LogLevel::Verbose, "com.example.notes", "", "");
+        // Part of the package name, in any case; its processes too.
+        let pkg = f(LogLevel::Verbose, "COM.example.NOTES", "", "");
         let hits: Vec<_> = fixture().into_iter().filter(|l| pkg.matches(l)).collect();
         let procs: Vec<_> = hits.iter().filter_map(|l| l.process.as_deref()).collect();
-        assert_eq!(procs, ["com.example.notes", "com.example.notes:sync"]);
+        assert_eq!(
+            procs,
+            [
+                "com.example.notes",
+                "com.example.notes:sync",
+                "com.example.notesapp",
+                "com.example.notesapp"
+            ]
+        );
+        assert_eq!(count(&f(LogLevel::Verbose, "sync", "", "")), 1);
         assert_eq!(count(&f(LogLevel::Verbose, "", "notes", "")), 2);
         assert_eq!(count(&f(LogLevel::Verbose, "", "", "sigabrt")), 1);
         // The text also matches the tag.
@@ -640,6 +999,7 @@ mod tests {
             .into_iter()
             .map(|c| match c {
                 ToolCommand::StartLogcat => "start",
+                ToolCommand::StartLogcatSince(_) => "start-since",
                 ToolCommand::StopLogcat => "stop",
                 _ => "other",
             })
@@ -673,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_after_the_stream_ended_starts_with_an_empty_log() {
+    fn restart_after_the_stream_ended_goes_on_from_the_newest_line_and_keeps_the_log() {
         let mut v = LogcatView::default();
         let mut out = vec![];
         v.ensure_started("d", &mut out);
@@ -686,9 +1046,90 @@ mod tests {
         v.ensure_started("d", &mut out);
         assert!(out.is_empty());
         v.start("d", &mut out);
-        assert_eq!(kinds(&out), ["start"]);
-        assert_eq!(v.buffer.len(), 0);
+        assert_eq!(kinds(&out), ["start-since"]);
+        let [ToolCommand::StartLogcatSince(time)] = commands(&out).as_slice() else {
+            panic!("{out:?}");
+        };
+        assert_eq!(time, "12-15 10:00:00.000");
+        assert_eq!(v.buffer.len(), 5, "4 lines and the marker");
+        assert_eq!(
+            v.buffer.line(4).map(|l| l.message.as_str()),
+            Some("— reconnected —")
+        );
         assert!(v.running && !v.ended);
+    }
+
+    #[test]
+    fn lines_that_come_again_after_a_reconnect_are_not_shown_twice() {
+        let mut b = LogBuffer::default();
+        let mut a = line(0);
+        a.time = "12-15 10:00:01.000".into();
+        let mut a2 = line(1);
+        a2.time = "12-15 10:00:01.000".into();
+        b.push(vec![a.clone(), a2.clone()]);
+        b.reconnecting();
+        // The same two lines again (the device replays from that time), and
+        // one older one, then a new one.
+        let mut old = line(9);
+        old.time = "12-15 10:00:00.500".into();
+        let mut fresh = line(2);
+        fresh.time = "12-15 10:00:02.000".into();
+        b.push(vec![old, a, a2, fresh]);
+        let messages: Vec<&str> = (0..b.len())
+            .filter_map(|i| b.line(i))
+            .map(|l| l.message.as_str())
+            .collect();
+        assert_eq!(messages, ["line 0", "line 1", "— reconnected —", "line 2"]);
+        // After the first newer line, nothing is dropped any more.
+        b.push(vec![line(5)]);
+        assert_eq!(b.len(), 5);
+    }
+
+    #[test]
+    fn the_marker_shows_whatever_the_filter_says() {
+        let mut b = LogBuffer::default();
+        b.push(lines(0..1));
+        b.reconnecting();
+        let f = LogFilter {
+            text: "no such text".into(),
+            min_level: LogLevel::Fatal,
+            ..Default::default()
+        };
+        assert_eq!(b.filtered(&f).len(), 1);
+    }
+
+    #[test]
+    fn the_picker_lists_the_apps_seen_in_the_log_by_package() {
+        let mut b = LogBuffer::default();
+        b.push(fixture());
+        assert_eq!(b.apps_seen(), ["com.example.notes", "com.example.notesapp"]);
+    }
+
+    #[test]
+    fn the_columns_give_the_message_the_rest_of_the_width() {
+        let (time, level, tag, message) = column_widths(400.0, 7.0);
+        assert!(time + level + tag + message <= 400.0);
+        assert!(message > 200.0, "{message}");
+        // A narrow list still has room for the message (it scrolls if more).
+        let (_, _, _, message) = column_widths(150.0, 7.0);
+        assert!(message >= 0.0);
+        assert_eq!(clock("12-15 10:00:01.123"), "10:00:01");
+    }
+
+    #[test]
+    fn a_reset_device_reconnects_the_log_by_itself() {
+        let mut v = LogcatView::default();
+        let mut out = vec![];
+        v.ensure_started("d", &mut out);
+        v.buffer.push(lines(0..2));
+        v.reconnect_after_reset();
+        // The old stream's end arrives after the reset notice.
+        v.stream_ended();
+        assert!(!v.ended, "not reported as a stop");
+        let mut out = vec![];
+        v.ensure_started("d", &mut out);
+        assert_eq!(kinds(&out), ["start-since"]);
+        assert_eq!(v.buffer.len(), 3, "the log and a marker");
     }
 
     #[test]

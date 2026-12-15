@@ -12,6 +12,7 @@
 pub mod adb;
 pub mod apps;
 pub mod files;
+pub mod listnav;
 pub mod logcat;
 pub mod processes;
 pub mod shell;
@@ -30,6 +31,7 @@ use crate::toolbar::{NAV_BAR_HEIGHT, TOOLBAR_WIDTH};
 use crate::widgets::{self, Message, MessageKind, muted};
 use aemu_core::{Command, DeviceKind, ToolUpdate, UserError};
 use egui::{Button, Ui, Vec2, vec2};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -127,6 +129,48 @@ fn is_apk(path: &std::path::Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
 }
 
+/// The actions that are running (see `ToolCommand::action_key`), with the
+/// bytes a transfer has copied so far: their buttons show busy and can't
+/// start the same action twice.
+#[derive(Debug, Default, Clone)]
+pub struct Busy(HashMap<String, Option<u64>>);
+
+impl Busy {
+    pub fn is(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+
+    pub fn start(&mut self, key: String) {
+        self.0.entry(key).or_insert(None);
+    }
+
+    pub fn end(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    pub fn progress(&mut self, key: &str, bytes: u64) {
+        if let Some(b) = self.0.get_mut(key) {
+            *b = Some(bytes);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The running file transfer, if any, with its bytes so far.
+    pub fn transfer(&self) -> Option<Option<u64>> {
+        self.0
+            .iter()
+            .find(|(k, _)| is_transfer_key(k))
+            .map(|(_, b)| *b)
+    }
+}
+
+fn is_transfer_key(key: &str) -> bool {
+    key.starts_with("pull:") || key.starts_with("export-") || key == "push"
+}
+
 /// A device window's developer tools: which tab is open, the last notice and
 /// the state of each tab.
 #[derive(Debug)]
@@ -136,6 +180,16 @@ pub struct Tools {
     /// The tab the panel opens with next time.
     pub last: PanelKind,
     pub notice: Option<Message>,
+    /// The tab the notice belongs to (the one that was open when it came); it
+    /// shows only there, and goes when another tab opens unless it's an error.
+    pub notice_tab: Option<PanelKind>,
+    /// The file the notice is about (Show in Finder).
+    pub notice_path: Option<PathBuf>,
+    /// The running actions.
+    pub busy: Busy,
+    /// The text field to put the keyboard in on the next pass (the adb or
+    /// shell tab was just opened by a click on its tab).
+    pub focus_input: bool,
     /// When the notice was first on screen (window time); `None` until then,
     /// so an info notice gets its full time even if it arrives while the
     /// window isn't drawn.
@@ -157,6 +211,10 @@ impl Default for Tools {
             panel: None,
             last: PanelKind::Apps,
             notice: None,
+            notice_tab: None,
+            notice_path: None,
+            busy: Busy::default(),
+            focus_input: false,
             notice_at: None,
             apps: AppsView::default(),
             logcat: LogcatView::default(),
@@ -179,8 +237,45 @@ impl Tools {
     }
 
     pub fn open(&mut self, kind: PanelKind) {
+        if self.panel != Some(kind) {
+            self.release_keys();
+            // A result of another tab doesn't follow to this one; an error
+            // waits for its tab.
+            if self
+                .notice
+                .as_ref()
+                .is_some_and(|m| m.kind == MessageKind::Info)
+                && self.notice_tab.is_some_and(|t| t != kind)
+            {
+                self.dismiss_notice();
+            }
+        }
         self.panel = Some(kind);
         self.last = kind;
+    }
+
+    /// The user clicked the tab `kind`: opens it, and puts the keyboard in
+    /// the input of the tabs that have one (a click on the tab is a move
+    /// into the panel).
+    pub fn click_tab(&mut self, kind: PanelKind) {
+        self.open(kind);
+        self.focus_input = matches!(kind, PanelKind::Adb | PanelKind::Shell);
+    }
+
+    /// Whether a panel list has the keyboard (a row was clicked).
+    pub fn has_list_keys(&self) -> bool {
+        self.apps.nav.focused
+            || self.logcat.nav.focused
+            || self.processes.nav.focused
+            || self.files.nav.focused
+    }
+
+    /// Gives the keyboard back to the device screen.
+    pub fn release_keys(&mut self) {
+        self.apps.nav.release();
+        self.logcat.nav.release();
+        self.processes.nav.release();
+        self.files.nav.release();
     }
 
     /// Folds in a tool's answer for this device.
@@ -197,7 +292,11 @@ impl Tools {
             }
             ToolUpdate::Saved { what, path } => {
                 self.set_notice(Message::info(saved_text(&what, &path)));
+                self.notice_path = Some(path);
             }
+            ToolUpdate::ActionEnded(key) => self.busy.end(&key),
+            ToolUpdate::Progress { key, bytes } => self.busy.progress(&key, bytes),
+            ToolUpdate::DeviceReset => self.device_reset(),
             ToolUpdate::Done(text) => self.set_notice(Message::info(text)),
             ToolUpdate::Apps(apps) => self.apps.set_apps(apps),
             ToolUpdate::Logcat(lines) => self.logcat.buffer.push(lines),
@@ -241,6 +340,15 @@ impl Tools {
         }
     }
 
+    /// adbd restarted (a snapshot was loaded): the tab that shows asks again
+    /// (Apps, Processes, Files) or reconnects (Logcat).
+    pub fn device_reset(&mut self) {
+        self.apps.stale |= self.apps.loaded;
+        self.processes.refresh_now();
+        self.files.reload();
+        self.logcat.reconnect_after_reset();
+    }
+
     /// The notice to show at window time `now`; an info notice expires after
     /// [`NOTICE_SECONDS`] on screen, an error stays until dismissed.
     pub fn notice(&mut self, now: f64) -> Option<&Message> {
@@ -263,6 +371,8 @@ impl Tools {
 
     /// The device stopped: what the tabs showed is out of date.
     pub fn device_stopped(&mut self) {
+        self.busy.clear();
+        self.release_keys();
         self.apps.device_stopped();
         self.logcat.device_stopped();
         self.processes.device_stopped();
@@ -274,6 +384,8 @@ impl Tools {
     pub fn dismiss_notice(&mut self) {
         self.notice = None;
         self.notice_at = None;
+        self.notice_tab = None;
+        self.notice_path = None;
     }
 
     /// A message of ours (not from the device) as an error notice.
@@ -285,9 +397,21 @@ impl Tools {
         }));
     }
 
+    /// Shows `message` for the open tab. A result never replaces an error
+    /// nobody has dismissed yet.
     fn set_notice(&mut self, message: Message) {
+        if message.kind == MessageKind::Info
+            && self
+                .notice
+                .as_ref()
+                .is_some_and(|m| m.kind == MessageKind::Error)
+        {
+            return;
+        }
         self.notice = Some(message);
         self.notice_at = None;
+        self.notice_tab = self.panel;
+        self.notice_path = None;
     }
 
     /// The device folder dropped files are copied to: the Files tab's folder
@@ -299,16 +423,76 @@ impl Tools {
         }
     }
 
-    /// Draws the notice as a banner; returns whether one was drawn.
-    pub fn notice_ui(&mut self, ui: &mut Ui, now: f64) -> bool {
-        let Some(message) = self.notice(now).cloned() else {
-            return false;
-        };
-        self.repaint_for_notice(ui.ctx(), now);
-        if widgets::banner(ui, &message) {
-            self.dismiss_notice();
+    /// The strips over the bottom of the panel, over its contents (nothing
+    /// moves when they come and go): the running transfer with its Cancel,
+    /// and the notice of the open tab. `bottom_left` is where the panel's
+    /// contents end, `width` their width.
+    pub fn overlay(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        bottom_left: egui::Pos2,
+        width: f32,
+        now: f64,
+        out: &mut Vec<Command>,
+    ) {
+        let (tab, panel) = (self.notice_tab, self.panel);
+        let message = self
+            .notice(now)
+            .filter(|_| tab.is_none() || tab == panel)
+            .cloned();
+        let transfer = self.busy.transfer();
+        if message.is_none() && transfer.is_none() {
+            return;
         }
-        true
+        self.repaint_for_notice(ctx, now);
+        egui::Area::new(egui::Id::unique(("panel-strips", id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(bottom_left)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                if let Some(bytes) = transfer {
+                    let text = match bytes {
+                        Some(b) => format!("Copying… {}", crate::model::format_bytes(b)),
+                        None => "Copying…".to_string(),
+                    };
+                    let buttons = widgets::StripButtons {
+                        cancel: true,
+                        ..Default::default()
+                    };
+                    let action = widgets::strip(ui, &text, "", MessageKind::Info, buttons);
+                    if action.cancel {
+                        out.push(Command::Tool {
+                            id: id.to_string(),
+                            cmd: aemu_core::ToolCommand::CancelTransfer,
+                        });
+                    }
+                    ui.add_space(4.0);
+                }
+                if let Some(message) = message {
+                    let text = if message.next_step.is_empty() {
+                        message.title.clone()
+                    } else {
+                        format!("{} {}", message.title, message.next_step)
+                    };
+                    let buttons = widgets::StripButtons {
+                        dismiss: true,
+                        reveal: self.notice_path.is_some(),
+                        ..Default::default()
+                    };
+                    let action = widgets::strip(ui, &text, &message.details, message.kind, buttons);
+                    if action.reveal
+                        && let Some(path) = &self.notice_path
+                    {
+                        aemu_platform::reveal_in_file_manager(path);
+                    }
+                    if action.dismissed {
+                        self.dismiss_notice();
+                    }
+                }
+            });
     }
 
     /// Asks for a pass when the info notice on screen expires.
@@ -343,16 +527,13 @@ impl Tools {
                     }
                     Ok(()) => {
                         if response.clicked() {
-                            self.open(kind);
+                            self.click_tab(kind);
                         }
                     }
                 }
             }
         });
         ui.separator();
-        if self.notice_ui(ui, now) {
-            ui.add_space(6.0);
-        }
         // The log streams while the panel is open, whatever the tab.
         self.logcat.ensure_started(id, out);
         let Some(kind) = self.panel else {
@@ -362,17 +543,99 @@ impl Tools {
             muted(ui, reason);
             return;
         }
+        let first = out.len();
+        let focus_input = std::mem::take(&mut self.focus_input);
+        let busy = self.busy.clone();
         match kind {
-            PanelKind::Apps => self.apps.ui(ui, id, device, out),
-            PanelKind::Logcat => self.logcat.ui(ui, id, out),
-            PanelKind::Processes => self.processes.ui(ui, id, device, now, out),
-            PanelKind::Files => self.files.ui(ui, id, device, &mut self.pick, out),
-            PanelKind::Shell => self.shell.ui(ui, id, device, out),
-            PanelKind::Adb => self.adb.ui(ui, id, out),
+            PanelKind::Apps => self.apps.ui(ui, id, device, &busy, &mut self.pick, out),
+            PanelKind::Logcat => self.logcat.ui(ui, id, &busy, out),
+            PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
+            PanelKind::Files => self.files.ui(ui, id, device, &busy, &mut self.pick, out),
+            PanelKind::Shell => self.shell.ui(ui, id, device, focus_input, out),
+            PanelKind::Adb => self.adb.ui(ui, id, focus_input, out),
+        }
+        for c in &out[first..] {
+            if let Command::Tool { cmd, .. } = c
+                && let Some(key) = cmd.action_key()
+            {
+                self.busy.start(key);
+            }
         }
         if let Some(e) = self.logcat.save_error.take() {
             self.set_notice(Message::error(e));
         }
+        let rect = ui.max_rect();
+        self.overlay(ui.ctx(), id, rect.left_bottom(), rect.width(), now, out);
+    }
+}
+
+fn hash_of(salt: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    salt.hash(&mut h);
+    h.finish()
+}
+
+/// What a click on a list row did.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct RowClick {
+    pub clicked: bool,
+    pub double: bool,
+}
+
+/// One list row, as wide as the list and one line high: it can be clicked
+/// (and double-clicked) anywhere that isn't one of the buttons or names the
+/// row holds, shows when it is selected (more strongly while its list has
+/// the keyboard) and when the pointer is on it. `add` fills it. A disabled
+/// list (`enabled` false) takes no clicks.
+pub(super) fn list_row(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash,
+    selected: bool,
+    keyboard: bool,
+    add: impl FnOnce(&mut Ui),
+) -> RowClick {
+    let height = ui.spacing().interact_size.y;
+    let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
+    // First, so the buttons and labels in the row are above it and keep
+    // their own clicks.
+    let response = ui.interact(
+        rect,
+        egui::Id::unique(("list-row", ui.scope_id(), hash_of(&salt))),
+        egui::Sense::click(),
+    );
+    let p = crate::theme::palette_of(ui);
+    if selected {
+        let alpha = if keyboard { 0.35 } else { 0.18 };
+        ui.painter()
+            .rect_filled(rect, 3.0, p.accent.gamma_multiply(alpha));
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 3.0, p.elevated.gamma_multiply(0.6));
+    }
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_height(height);
+        // A selectable label would take the clicks the row is for.
+        ui.style_mut().interaction.selectable_labels = false;
+        add(ui);
+    });
+    ui.advance_cursor_after_rect(rect);
+    RowClick {
+        clicked: response.clicked(),
+        double: response.double_clicked(),
+    }
+}
+
+/// Draws a ring around a list that has the keyboard.
+pub(super) fn focus_ring(ui: &Ui, rect: egui::Rect, focused: bool) {
+    if focused {
+        let p = crate::theme::palette_of(ui);
+        ui.painter().rect_stroke(
+            rect,
+            crate::theme::card_radius(),
+            egui::Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
     }
 }
 
@@ -486,6 +749,7 @@ mod tests {
                                 pid: i,
                                 ppid: 1,
                                 user: "root".into(),
+                                state: "S".into(),
                                 name: format!("p{i}"),
                             })
                             .collect(),
@@ -510,6 +774,162 @@ mod tests {
                 "{name}: the contents end at {bottom}, the panel at {area}"
             );
         }
+    }
+
+    #[test]
+    fn a_notice_floats_over_the_tab_and_moves_nothing() {
+        for kind in [PanelKind::Logcat, PanelKind::Apps, PanelKind::Files] {
+            let plain = filled(|_| {}, kind);
+            let with_info = filled(|t| t.apply(ToolUpdate::Done("Opened a.b".into())), kind);
+            let with_error = filled(
+                |t| {
+                    t.apply(ToolUpdate::Failed(UserError {
+                        title: "Couldn't".into(),
+                        next_step: "Try again.".into(),
+                        details: "d".into(),
+                    }))
+                },
+                kind,
+            );
+            assert_eq!(plain, with_info, "{kind:?}");
+            assert_eq!(plain, with_error, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_result_never_replaces_an_error_that_is_still_there() {
+        let mut t = Tools::default();
+        t.open(PanelKind::Files);
+        t.apply(ToolUpdate::Failed(UserError {
+            title: "Couldn't open /x".into(),
+            next_step: String::new(),
+            details: String::new(),
+        }));
+        t.apply(ToolUpdate::Done("Stopped x".into()));
+        assert_eq!(
+            t.notice.as_ref().map(|m| m.title.as_str()),
+            Some("Couldn't open /x")
+        );
+        t.dismiss_notice();
+        t.apply(ToolUpdate::Done("Stopped x".into()));
+        assert_eq!(
+            t.notice.as_ref().map(|m| m.title.as_str()),
+            Some("Stopped x")
+        );
+    }
+
+    #[test]
+    fn a_result_stays_with_its_tab_and_an_error_waits_for_it() {
+        let mut t = Tools::default();
+        t.open(PanelKind::Apps);
+        t.apply(ToolUpdate::Done("Opened a.b".into()));
+        assert_eq!(t.notice_tab, Some(PanelKind::Apps));
+        t.open(PanelKind::Logcat);
+        assert!(
+            t.notice.is_none(),
+            "an info notice doesn't follow to another tab"
+        );
+        t.apply(ToolUpdate::Failed(UserError {
+            title: "Couldn't".into(),
+            next_step: String::new(),
+            details: String::new(),
+        }));
+        t.open(PanelKind::Files);
+        assert!(t.notice.is_some(), "an error stays until dismissed");
+        assert_eq!(t.notice_tab, Some(PanelKind::Logcat));
+    }
+
+    #[test]
+    fn a_saved_file_can_be_shown_in_the_file_manager() {
+        let mut t = Tools::default();
+        t.open(PanelKind::Files);
+        t.apply(ToolUpdate::Saved {
+            what: "File".into(),
+            path: PathBuf::from("/x/y.txt"),
+        });
+        assert_eq!(t.notice_path.as_deref(), Some(Path::new("/x/y.txt")));
+        t.dismiss_notice();
+        assert!(t.notice_path.is_none());
+    }
+
+    #[test]
+    fn a_started_action_is_busy_until_it_ends_and_a_device_stop_clears_it() {
+        let mut b = Busy::default();
+        b.start("pull:/x".into());
+        b.start("app:a.b".into());
+        assert!(b.is("pull:/x") && b.transfer() == Some(None));
+        b.progress("pull:/x", 2048);
+        assert_eq!(b.transfer(), Some(Some(2048)));
+        b.end("pull:/x");
+        assert!(!b.is("pull:/x") && b.transfer().is_none());
+        let mut t = Tools::default();
+        t.busy.start("app:a.b".into());
+        t.device_stopped();
+        assert!(!t.busy.is("app:a.b"));
+    }
+
+    #[test]
+    fn commands_a_tab_sends_make_their_action_busy() {
+        let ctx = egui::Context::default();
+        let mut t = Tools::default();
+        t.open(PanelKind::Apps);
+        t.apps.set_apps(vec![aemu_core::PackageInfo {
+            package: "com.a.b".into(),
+            apk_path: String::new(),
+        }]);
+        t.apps.nav.click(0);
+        let mut out = vec![];
+        let run = |t: &mut Tools, events, out: &mut Vec<Command>| {
+            let mut o = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(440.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| t.ui(ui, "d", DeviceKind::Research, 1.0, out),
+            );
+            o.textures_delta.clear();
+        };
+        run(&mut t, vec![], &mut out);
+        out.clear();
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut t, vec![enter.clone()], &mut out);
+        assert!(t.busy.is("app:com.a.b"), "{out:?}");
+        // Enter again while it runs does nothing more.
+        out.clear();
+        run(&mut t, vec![enter], &mut out);
+        assert!(
+            !out.iter().any(|c| matches!(
+                c,
+                Command::Tool {
+                    cmd: aemu_core::ToolCommand::App { .. },
+                    ..
+                }
+            )),
+            "{out:?}"
+        );
+        t.apply(ToolUpdate::ActionEnded("app:com.a.b".into()));
+        assert!(!t.busy.is("app:com.a.b"));
+    }
+
+    #[test]
+    fn a_reset_device_makes_the_tabs_ask_again() {
+        let mut t = Tools::default();
+        t.apps.set_apps(vec![]);
+        t.processes.set_list(vec![]);
+        t.processes.last_request = Some(5.0);
+        t.apply(ToolUpdate::DeviceReset);
+        assert!(t.apps.wants_list(), "Apps asks again");
+        assert!(t.processes.due(5.1), "Processes asks at the next pass");
     }
 
     #[test]

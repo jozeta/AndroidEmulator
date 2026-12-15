@@ -2,17 +2,18 @@
 //! exports folder, push files from the computer. File names and link
 //! targets come from the device: plain, truncated labels only.
 
+use super::listnav::ListNav;
+use super::{Busy, focus_ring, list_row};
 use crate::model::format_bytes;
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{Command, DeviceKind, DirListing, FileEntry, FileKind, MAX_ITEMS, ToolCommand};
-use egui::{Align, Button, Id, Key, Label, Layout, ScrollArea, TextEdit, Ui, vec2};
+use egui::{Align, Button, Id, Key, Label, Layout, ScrollArea, Sense, TextEdit, Ui, vec2};
 
 /// Characters of a name, path or link target shown.
 const NAME_LIMIT: usize = 120;
 const SIZE_WIDTH: f32 = 62.0;
 const MODIFIED_WIDTH: f32 = 104.0;
-const OPEN_WIDTH: f32 = 44.0;
 /// Most characters of a path typed into the path field.
 const PATH_LIMIT: usize = 4096;
 /// Shown under the header on Play Store devices.
@@ -23,13 +24,39 @@ pub fn path_id(device: &str) -> Id {
     Id::unique(("files-path", device))
 }
 
-/// The folder the tab opens in: everything on a Research device (root), the
-/// shared storage on a Play Store device.
-pub fn start_path(kind: DeviceKind) -> &'static str {
-    match kind {
-        DeviceKind::Research => "/",
-        DeviceKind::PlayStore => "/sdcard",
+/// The folder the tab opens in: the shared storage, where users look, on
+/// both kinds of device.
+pub fn start_path(_kind: DeviceKind) -> &'static str {
+    "/sdcard"
+}
+
+/// The places the tab offers a jump to: (label, folder, needs root).
+pub const QUICK_LINKS: [(&str, &str, bool); 4] = [
+    ("Storage", "/sdcard", false),
+    ("Download", "/sdcard/Download", false),
+    ("tmp", "/data/local/tmp", false),
+    ("App data", "/data/data", true),
+];
+
+/// The segments of `path` as (label, path up to it): `/` then each folder.
+pub fn crumbs(path: &str) -> Vec<(String, String)> {
+    let mut out = vec![("/".to_string(), "/".to_string())];
+    let mut so_far = String::new();
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        so_far.push('/');
+        so_far.push_str(part);
+        out.push((part.to_string(), so_far.clone()));
     }
+    out
+}
+
+/// How the folder asked for was reached, for the Back and Forward lists.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Move {
+    #[default]
+    New,
+    Back,
+    Forward,
 }
 
 /// `name` inside the folder `dir`.
@@ -57,17 +84,62 @@ pub struct FilesView {
     /// A folder (a name in the folder on show) waiting for the user to
     /// confirm its Pull: its size is unknown.
     pub confirm_pull: Option<String>,
+    /// Folders visited before and after the one on show.
+    back: Vec<String>,
+    forward: Vec<String>,
+    /// How the folder being asked for is reached.
+    how: Move,
+    /// The list's keyboard use and selected row.
+    pub nav: ListNav,
     /// The folder `listing` is of.
     shown: String,
     /// The path field's text.
     edit: String,
     /// The first folder has been asked for.
     started: bool,
+    /// The folder on show is to be asked for again at the next pass.
+    reload_pending: bool,
 }
 
 impl FilesView {
     /// Asks for the folder `path` and makes it the one on show.
     pub fn go(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
+        self.how = Move::New;
+        self.ask(id, path, out);
+    }
+
+    /// Back to the folder before this one, if any.
+    pub fn go_back(&mut self, id: &str, out: &mut Vec<Command>) {
+        if let Some(path) = self.back.last().cloned() {
+            self.ask(id, path, out);
+            self.how = Move::Back;
+        }
+    }
+
+    /// Forward again after Back.
+    pub fn go_forward(&mut self, id: &str, out: &mut Vec<Command>) {
+        if let Some(path) = self.forward.last().cloned() {
+            self.ask(id, path, out);
+            self.how = Move::Forward;
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
+    /// The folder on show is asked for again (the device was reset).
+    pub fn reload(&mut self) {
+        if self.listing.is_some() {
+            self.reload_pending = true;
+        }
+    }
+
+    fn ask(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
         self.edit.clone_from(&path);
         self.path.clone_from(&path);
         self.loading = true;
@@ -85,6 +157,25 @@ impl FilesView {
         if path != self.path {
             return;
         }
+        // The folder left behind goes to the history (not twice in a row).
+        if !self.shown.is_empty() && self.shown != path {
+            match self.how {
+                Move::New => {
+                    self.back.push(self.shown.clone());
+                    self.forward.clear();
+                }
+                Move::Back => {
+                    self.back.pop();
+                    self.forward.push(self.shown.clone());
+                }
+                Move::Forward => {
+                    self.forward.pop();
+                    self.back.push(self.shown.clone());
+                }
+            }
+        }
+        self.how = Move::New;
+        self.nav.selected = None;
         self.shown = path.to_string();
         self.listing = Some(listing);
         self.loading = false;
@@ -98,6 +189,7 @@ impl FilesView {
             return false;
         }
         self.loading = false;
+        self.how = Move::New;
         if self.listing.is_some() {
             self.path.clone_from(&self.shown);
             self.edit.clone_from(&self.shown);
@@ -126,26 +218,32 @@ impl FilesView {
         ui: &mut Ui,
         id: &str,
         device: DeviceKind,
+        busy: &Busy,
         pick: &mut Option<Pick>,
         out: &mut Vec<Command>,
     ) {
         if !self.started {
             self.go(id, start_path(device).to_string(), out);
         }
+        if std::mem::take(&mut self.reload_pending) {
+            let path = self.path.clone();
+            self.go(id, path, out);
+        }
         let mut target = None;
-        ui.horizontal(|ui| {
-            let field = ui.add(
-                TextEdit::singleline(&mut self.edit)
-                    .id(path_id(id))
-                    .hint_text("Folder on the device")
-                    .char_limit(PATH_LIMIT)
-                    .desired_width(210.0),
-            );
-            if field.lost_focus()
-                && ui.input(|i| i.key_pressed(Key::Enter))
-                && !self.edit.is_empty()
+        let mut back = false;
+        let mut forward = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(self.can_go_back(), Button::new("Back"))
+                .clicked()
             {
-                target = Some(self.edit.clone());
+                back = true;
+            }
+            if ui
+                .add_enabled(self.can_go_forward(), Button::new("Forward"))
+                .clicked()
+            {
+                forward = true;
             }
             if ui.button("Up").clicked() {
                 target = Some(parent(&self.path));
@@ -153,9 +251,49 @@ impl FilesView {
             if ui.button("Refresh").clicked() {
                 target = Some(self.path.clone());
             }
+            if self.loading {
+                ui.spinner();
+            }
+        });
+        // Each part of the path is a button.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (label, path) in crumbs(&self.path) {
+                if ui.small_button(truncate(&label, 24)).clicked() {
+                    target = Some(path);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (label, path, needs_root) in QUICK_LINKS {
+                let allowed = !needs_root || device == DeviceKind::Research;
+                let button = ui.add_enabled(allowed, Button::new(label).small());
+                if !allowed {
+                    button.on_disabled_hover_text("Needs root: use a Research device.");
+                } else if button.on_hover_text(path).clicked() {
+                    target = Some(path.to_string());
+                }
+            }
         });
         ui.horizontal(|ui| {
-            let push = ui.add_enabled(self.listing.is_some(), Button::new("Push files…"));
+            let field = ui.add(
+                TextEdit::singleline(&mut self.edit)
+                    .id(path_id(id))
+                    .hint_text("Folder on the device")
+                    .char_limit(PATH_LIMIT)
+                    .desired_width((ui.available_width() - 110.0).max(100.0)),
+            );
+            if field.lost_focus()
+                && ui.input(|i| i.key_pressed(Key::Enter))
+                && !self.edit.is_empty()
+            {
+                target = Some(self.edit.clone());
+            }
+            let pushing = busy.is("push");
+            let push = ui.add_enabled(
+                self.listing.is_some() && !pushing,
+                Button::new("Push files…"),
+            );
             if let Some(remote_dir) = self.push_folder() {
                 if push.clicked() {
                     *pick = Some(Pick::Push { remote_dir });
@@ -163,7 +301,7 @@ impl FilesView {
             } else {
                 push.on_disabled_hover_text("Open a folder first.");
             }
-            if self.loading {
+            if pushing {
                 ui.spinner();
             }
         });
@@ -171,12 +309,25 @@ impl FilesView {
             muted(ui, PLAY_STORE_NOTE);
         }
         ui.add_space(4.0);
-        if let Some(next) = target {
+        if back {
+            self.go_back(id, out);
+        } else if forward {
+            self.go_forward(id, out);
+        } else if let Some(next) = target {
             self.go(id, next, out);
         }
         let Some(listing) = &self.listing else {
-            if !self.loading {
+            if self.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    muted(ui, format!("Opening {}…", truncate(&self.path, 60)));
+                });
+            } else {
                 muted(ui, "The folder couldn't be opened.");
+                if ui.button("Try again").clicked() {
+                    let path = self.path.clone();
+                    self.go(id, path, out);
+                }
             }
             return;
         };
@@ -216,17 +367,71 @@ impl FilesView {
             }
             ui.add_space(4.0);
         }
-        let mut action = None;
-        ScrollArea::vertical()
-            .id_salt(("files", &self.shown))
-            .auto_shrink([false, false])
-            .show_rows(ui, row_height, listing.entries.len(), |ui, range| {
-                for (i, entry) in range.clone().zip(&listing.entries[range]) {
-                    if let Some(a) = entry_row(ui, i, entry) {
-                        action = Some(a);
-                    }
-                }
+        // While the next folder loads, the old one is dimmed and takes no
+        // clicks, and the keyboard is not its either.
+        let loading = self.loading;
+        if loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, format!("Opening {}…", truncate(&self.path, 60)));
             });
+        }
+        let total = listing.entries.len();
+        let keys = ui.input_mut(|i| {
+            if loading {
+                Default::default()
+            } else {
+                self.nav.take_keys(i, total, 8)
+            }
+        });
+        let mut action = None;
+        if keys.activate
+            && let Some(entry) = self.nav.selected.and_then(|i| listing.entries.get(i))
+            && matches!(entry.kind, FileKind::Dir | FileKind::Symlink)
+            && is_usable(entry)
+        {
+            action = Some(RowAction::Open(entry.name.clone()));
+        }
+        let list_rect = ui.available_rect_before_wrap();
+        let mut clicked = None;
+        let (selected, keyboard) = (self.nav.selected, self.nav.focused && !loading);
+        let area = self.nav.scroll(
+            ScrollArea::vertical()
+                .id_salt(("files", &self.shown))
+                .auto_shrink([false, false]),
+            row_height + ui.spacing().item_spacing.y,
+        );
+        let shown = ui
+            .add_enabled_ui(!loading, |ui| {
+                area.show_rows(ui, row_height, total, |ui, range| {
+                    for (i, entry) in range.clone().zip(&listing.entries[range]) {
+                        let mut row_action = None;
+                        let click = list_row(ui, i, selected == Some(i), keyboard, |ui| {
+                            row_action = entry_row(ui, entry, busy, &self.shown);
+                        });
+                        if click.clicked {
+                            clicked = Some(i);
+                        }
+                        // A double click anywhere on a folder's row opens it.
+                        if click.double
+                            && matches!(entry.kind, FileKind::Dir | FileKind::Symlink)
+                            && is_usable(entry)
+                        {
+                            row_action = Some(RowAction::Open(entry.name.clone()));
+                        }
+                        if row_action.is_some() {
+                            clicked = Some(i);
+                            action = row_action;
+                        }
+                    }
+                })
+            })
+            .inner;
+        self.nav.seen(&shown);
+        if let Some(i) = clicked {
+            self.nav.click(i);
+        }
+        focus_ring(ui, list_rect, self.nav.focused && !loading);
         match action {
             Some(RowAction::Open(name)) => {
                 let path = join(&self.shown, &name);
@@ -284,52 +489,56 @@ fn is_usable(entry: &FileEntry) -> bool {
     entry.exact && is_plain_name(&entry.name)
 }
 
-fn entry_row(ui: &mut Ui, index: usize, entry: &FileEntry) -> Option<RowAction> {
+fn entry_row(ui: &mut Ui, entry: &FileEntry, busy: &Busy, folder: &str) -> Option<RowAction> {
     let plain = is_usable(entry);
     let mut action = None;
-    ui.push_id(index, |ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let h = ui.spacing().interact_size.y;
-            let pullable = plain && entry.kind != FileKind::Other;
-            let pull = ui.add_enabled(pullable, Button::new("Pull").small());
-            let pull = if entry.kind == FileKind::Dir {
-                pull.on_hover_text("Copies the whole folder to Downloads/AndroidEmulator")
+    let pulling = busy.is(&format!("pull:{}", join(folder, &entry.name)));
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let h = ui.spacing().interact_size.y;
+        let pullable = plain && entry.kind != FileKind::Other && !pulling;
+        let pull = ui.add_enabled(pullable, Button::new("Pull").small());
+        let pull = if entry.kind == FileKind::Dir {
+            pull.on_hover_text("Copies the whole folder to Downloads/AndroidEmulator")
+        } else {
+            pull.on_hover_text("Copies the file to Downloads/AndroidEmulator")
+        };
+        let pull = pull.on_disabled_hover_text(if pulling { "Copying…" } else { UNUSABLE_NAME });
+        if pull.clicked() {
+            action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
+        }
+        if pulling {
+            ui.spinner();
+        }
+        ui.allocate_ui_with_layout(
+            vec2(MODIFIED_WIDTH, h),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.add(Label::new(truncate(&entry.modified, 24)).truncate());
+            },
+        );
+        ui.allocate_ui_with_layout(
+            vec2(SIZE_WIDTH, h),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.add(Label::new(size_text(entry)));
+            },
+        );
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let name = name_text(entry);
+            let opens = matches!(entry.kind, FileKind::Dir | FileKind::Symlink) && plain;
+            // The name of a folder opens it with one click.
+            let label = if opens {
+                Label::new(name.clone()).truncate().sense(Sense::click())
             } else {
-                pull.on_hover_text("Copies the file to Downloads/AndroidEmulator")
+                Label::new(name.clone()).truncate()
             };
-            let pull = pull.on_disabled_hover_text(UNUSABLE_NAME);
-            if pull.clicked() {
-                action = Some(RowAction::Pull(entry.name.clone(), entry.kind));
-            }
-            if matches!(entry.kind, FileKind::Dir | FileKind::Symlink) {
-                let open = ui
-                    .add_enabled(plain, Button::new("Open").small())
-                    .on_disabled_hover_text(UNUSABLE_NAME);
-                if open.clicked() {
+            let response = ui.add(label).on_hover_text(name);
+            if opens {
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.clicked() {
                     action = Some(RowAction::Open(entry.name.clone()));
                 }
-            } else {
-                ui.add_space(OPEN_WIDTH);
             }
-            ui.allocate_ui_with_layout(
-                vec2(MODIFIED_WIDTH, h),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    ui.add(Label::new(truncate(&entry.modified, 24)).truncate());
-                },
-            );
-            ui.allocate_ui_with_layout(
-                vec2(SIZE_WIDTH, h),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    ui.add(Label::new(size_text(entry)));
-                },
-            );
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let name = name_text(entry);
-                ui.add(Label::new(name.clone()).truncate())
-                    .on_hover_text(name);
-            });
         });
     });
     action
@@ -372,9 +581,70 @@ mod tests {
     }
 
     #[test]
-    fn start_path_by_kind() {
-        assert_eq!(start_path(DeviceKind::Research), "/");
+    fn both_kinds_of_device_start_in_the_shared_storage() {
+        assert_eq!(start_path(DeviceKind::Research), "/sdcard");
         assert_eq!(start_path(DeviceKind::PlayStore), "/sdcard");
+    }
+
+    #[test]
+    fn the_path_becomes_buttons_one_per_part() {
+        assert_eq!(crumbs("/"), [("/".to_string(), "/".to_string())]);
+        let c = crumbs("/sdcard/Download/x");
+        let paths: Vec<&str> = c.iter().map(|(_, p)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["/", "/sdcard", "/sdcard/Download", "/sdcard/Download/x"]
+        );
+        assert_eq!(c[2].0, "Download");
+    }
+
+    #[test]
+    fn back_and_forward_walk_the_folders_visited() {
+        let mut v = FilesView::default();
+        let mut out = vec![];
+        v.go("d", "/sdcard".into(), &mut out);
+        v.set_listing("/sdcard", listing(&["a"]));
+        v.go("d", "/sdcard/a".into(), &mut out);
+        v.set_listing("/sdcard/a", listing(&["b"]));
+        v.go("d", "/sdcard/a/b".into(), &mut out);
+        v.set_listing("/sdcard/a/b", listing(&["c"]));
+        assert!(v.can_go_back() && !v.can_go_forward());
+        v.go_back("d", &mut out);
+        v.set_listing("/sdcard/a", listing(&["b"]));
+        assert_eq!(v.push_folder().as_deref(), Some("/sdcard/a"));
+        assert!(v.can_go_back() && v.can_go_forward());
+        v.go_back("d", &mut out);
+        v.set_listing("/sdcard", listing(&["a"]));
+        assert!(!v.can_go_back());
+        v.go_forward("d", &mut out);
+        v.set_listing("/sdcard/a", listing(&["b"]));
+        assert!(v.can_go_back() && v.can_go_forward());
+        // A new folder ends the way forward.
+        v.go("d", "/data".into(), &mut out);
+        v.set_listing("/data", listing(&["z"]));
+        assert!(!v.can_go_forward());
+    }
+
+    #[test]
+    fn a_folder_that_fails_to_open_leaves_the_history_alone() {
+        let mut v = FilesView::default();
+        let mut out = vec![];
+        v.go("d", "/sdcard".into(), &mut out);
+        v.set_listing("/sdcard", listing(&["a"]));
+        v.go("d", "/data".into(), &mut out);
+        assert!(v.list_failed("/data"));
+        assert!(!v.can_go_back());
+    }
+
+    #[test]
+    fn a_reset_device_asks_for_the_folder_on_show_again() {
+        let mut v = FilesView::default();
+        let mut out = vec![];
+        v.go("d", "/sdcard/x".into(), &mut out);
+        v.set_listing("/sdcard/x", listing(&["a"]));
+        v.reload();
+        assert!(v.reload_pending);
+        assert_eq!(v.path, "/sdcard/x", "the folder is kept");
     }
 
     #[test]
