@@ -274,6 +274,53 @@ fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
+/// The device script that reads one file: `$0` is the path (after `--` it
+/// can't be an option), `$1` the marker printed only when `cat` succeeded.
+const FILE_CAT_SCRIPT: &str = r#"cat -- "$0" && printf %s "$1""#;
+
+/// 16 hex digits, different at every call (seeded by the OS per process).
+fn fresh_marker() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
+    format!("{:016x}", h.finish())
+}
+
+/// Removes the trailing `marker` from the file at `path`. A file that doesn't
+/// end with it is deleted: the device's `cat` failed and what came is its
+/// error text.
+fn strip_marker(path: &Path, marker: &str) -> Result<(), UserError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let failed = || {
+        let line = aemu_adb::first_line(path);
+        let _ = std::fs::remove_file(path);
+        uerr(
+            "Couldn't save the file",
+            "The device couldn't read that file. Check that it exists and isn't a folder.",
+            line,
+        )
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| save_error(&e))?;
+    let len = f.metadata().map_err(|e| save_error(&e))?.len();
+    let n = marker.len() as u64;
+    let mut tail = vec![0u8; marker.len()];
+    let ends = len >= n
+        && f.seek(SeekFrom::Start(len - n)).is_ok()
+        && f.read_exact(&mut tail).is_ok()
+        && tail == marker.as_bytes();
+    if !ends {
+        drop(f);
+        return Err(failed());
+    }
+    f.set_len(len - n).map_err(|e| save_error(&e))
+}
+
 /// Pulls `remote` into `dir` as `name` (made unique) without ever exposing it
 /// to other users: the pull goes into a private temporary folder, is made
 /// private, and is then moved into place. Returns the saved path.
@@ -283,15 +330,28 @@ pub(super) async fn pull_private(
     dir: &Path,
     name: &str,
 ) -> Result<PathBuf, UserError> {
+    // Also covers paths that come from the device (`pm path`).
+    if !remote.starts_with('/') {
+        return Err(bad_path());
+    }
     let tmp = new_private_dir(dir, PULL_TEMP).map_err(|e| save_error(&e))?;
     let _cleanup = RemoveOnDrop::new(&tmp);
     let part = tmp.join("item");
-    // `cat` through the capped exec-out path: one stream, no names from the
-    // device (`adb pull` would create whatever tree the device describes).
+    // One capped exec-out stream, no names from the device (`adb pull` would
+    // create whatever tree the device describes). exec-out carries no exit
+    // status, so the script prints a marker after a successful `cat`; without
+    // it at the end, what arrived is an error message, not the file.
+    let marker = fresh_marker();
     t.adb
-        .exec_out_to_file(&t.serial, &["cat", remote], &part, TransferLimits::DEFAULT)
+        .exec_out_to_file(
+            &t.serial,
+            &["sh", "-c", FILE_CAT_SCRIPT, remote, &marker],
+            &part,
+            TransferLimits::DEFAULT,
+        )
         .await
         .map_err(|e| pull_error("the file", &e))?;
+    strip_marker(&part, &marker)?;
     make_private(&part).map_err(|e| save_error(&e))?;
     publish(&part, dir, name).map_err(|e| save_error(&e))
 }

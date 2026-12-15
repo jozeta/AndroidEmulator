@@ -483,9 +483,11 @@ fn tool_commands_need_a_running_device() {
     h.quit(true);
 }
 
-/// The fake device answers `exec-out cat <file>` with the start of an APK.
+/// The fake device answers the file read (`sh -c 'cat -- "$0" && printf %s "$1"'`)
+/// with the start of an APK, then the marker it was given (the last argument).
 fn cat_pk() -> AdbRule {
-    AdbRule::ok("*exec-out*'cat'*", "PK\u{3}\u{4}")
+    AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "PK\u{3}\u{4}")
+        .then(r#"for a; do :; done; eval "printf %s $a""#)
 }
 
 fn saved(u: ToolUpdate, what: &str) -> PathBuf {
@@ -729,6 +731,62 @@ fn pulling_a_folder_as_a_file_fails_and_leaves_nothing() {
 }
 
 #[test]
+fn a_cat_error_without_the_marker_is_not_saved_as_the_file() {
+    let mut h = Harness::new();
+    // exec-out has no exit status: the error text arrives as plain output.
+    h.with_adb(&[AdbRule::ok(
+        "*exec-out*\"'sh' '-c' 'cat --\"*",
+        "cat: /sdcard/DCIM: Is a directory\n",
+    )]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::Pull("/sdcard/DCIM".into()));
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Failed(e) => assert!(
+            e.next_step.contains("The device couldn't read that file"),
+            "{e:?}"
+        ),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    assert!(names(&h.exports().join("AndroidEmulator")).is_empty());
+    h.quit(true);
+}
+
+#[test]
+fn a_file_pull_uses_a_fresh_marker_each_time_and_strips_it() {
+    let mut h = Harness::new();
+    h.with_adb(&[cat_pk()]);
+    let id = h.running(DeviceKind::Research);
+    for _ in 0..2 {
+        tool(&h, &id, ToolCommand::Pull("/sdcard/a.bin".into()));
+        let p = saved(h.wait_tool(&id, any_update), "File");
+        assert_eq!(std::fs::read(&p).unwrap(), b"PK\x03\x04");
+    }
+    // The marker is the last argument of each read: 16 hex digits, quoted.
+    let lines = argv(&h.adb_log);
+    let markers: Vec<String> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix('\'')?.strip_suffix('\''))
+        .filter(|m| m.len() == 16 && m.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(markers.len(), 2, "{markers:?}");
+    assert_ne!(markers[0], markers[1]);
+    h.quit(true);
+}
+
+#[test]
+fn a_path_that_could_be_an_option_is_refused_before_adb_runs() {
+    let mut h = Harness::new();
+    h.with_adb(&[cat_pk()]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::Pull("-x".into()));
+    let u = h.wait_tool(&id, any_update);
+    assert!(matches!(u, ToolUpdate::Failed(_)), "{u:?}");
+    assert!(!log_text(&h).contains("exec-out"));
+    h.quit(true);
+}
+
+#[test]
 fn pull_folder_extracts_with_our_own_code_and_skips_links() {
     let mut h = Harness::new();
     let src = h.tmp.path().join("fixture");
@@ -926,7 +984,8 @@ fn remote_paths_must_be_absolute_and_single_line() {
 fn concurrent_pulls_of_one_name_never_overwrite_each_other() {
     let mut h = Harness::new();
     // The slow fake pull writes its own argv, so each file says where it came from.
-    h.with_adb(&[AdbRule::ok("*exec-out*", "").then(r#"sleep 0.3; printf '%s' "$*""#)]);
+    h.with_adb(&[AdbRule::ok("*exec-out*", "")
+        .then(r#"sleep 0.3; printf '%s' "$*"; for a; do :; done; eval "printf %s $a""#)]);
     let id = h.running(DeviceKind::Research);
     // Both names sanitise to `a_b`.
     tool(&h, &id, ToolCommand::Pull("/sdcard/a?b".into()));
