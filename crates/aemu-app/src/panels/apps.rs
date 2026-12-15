@@ -12,7 +12,6 @@ use aemu_core::{
     valid_package_name,
 };
 use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
-use std::collections::HashMap;
 
 /// The id of the filter field of device `device`'s Apps tab.
 pub fn filter_id(device: &str) -> Id {
@@ -47,7 +46,7 @@ pub struct AppsView {
     pub detail: Option<DetailView>,
     /// The `debuggable` flag of each app whose info card was read: the Files
     /// tab uses it for the app context's data link.
-    pub known_debuggable: HashMap<String, bool>,
+    pub known_debuggable: Vec<(String, bool)>,
     /// A folder of the app in the detail view that the Files tab is to open.
     pub open_in_files: Option<String>,
 }
@@ -128,11 +127,13 @@ impl AppsView {
     /// (Back was pressed, or another app opened) is dropped, but the flag it
     /// carries is still remembered.
     pub fn set_detail(&mut self, detail: AppDetail) {
-        if self.known_debuggable.len() >= KNOWN_LIMIT {
-            self.known_debuggable.clear();
+        let known = &mut self.known_debuggable;
+        known.retain(|(p, _)| *p != detail.info.package);
+        if known.len() >= KNOWN_LIMIT {
+            // The oldest entry goes.
+            known.remove(0);
         }
-        self.known_debuggable
-            .insert(detail.info.package.clone(), detail.info.debuggable);
+        known.push((detail.info.package.clone(), detail.info.debuggable));
         if let Some(view) = self.detail.as_mut()
             && view.package == detail.info.package
         {
@@ -151,7 +152,10 @@ impl AppsView {
 
     /// Whether `package` is debuggable, when its info card was read.
     pub fn debuggable(&self, package: &str) -> Option<bool> {
-        self.known_debuggable.get(package).copied()
+        self.known_debuggable
+            .iter()
+            .find(|(p, _)| p == package)
+            .map(|(_, d)| *d)
     }
 
     /// What the device said is out of date: the detail view closes.
@@ -566,6 +570,20 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_flag_cache_evicts_the_oldest_entry_at_its_cap() {
+        let mut v = fixture();
+        for n in 0..KNOWN_LIMIT {
+            v.set_detail(detail_of(&format!("com.example.app{n}"), true));
+        }
+        assert_eq!(v.known_debuggable.len(), KNOWN_LIMIT);
+        v.set_detail(detail_of("com.example.newest", false));
+        assert_eq!(v.known_debuggable.len(), KNOWN_LIMIT);
+        assert_eq!(v.debuggable("com.example.app0"), None);
+        assert_eq!(v.debuggable("com.example.app1"), Some(true));
+        assert_eq!(v.debuggable("com.example.newest"), Some(false));
     }
 
     #[test]

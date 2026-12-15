@@ -58,20 +58,30 @@ fn leading_spaces(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
-/// The lines of the package's section of `dumpsys package` output: those
-/// after its `Package [<package>] (...):` line, up to the first line that is
-/// not indented deeper. The first such section wins (another user's copy
-/// follows it).
+/// Indent of a package header inside `Packages:`, and of its fields.
+const HEADER_INDENT: usize = 2;
+const FIELD_INDENT: usize = 4;
+
+/// The lines of the package's section of `dumpsys package` output. Only the
+/// top-level `Packages:` block is looked in (an app's own strings elsewhere,
+/// such as intent-filter names in the resolver tables, can't make a section),
+/// the header must be at the framework's indent, and the section runs to the
+/// first line that is not indented deeper. The first such section wins
+/// (another user's copy follows it).
 fn section<'a>(out: &'a str, package: &str) -> Option<Vec<&'a str>> {
     let header = format!("Package [{package}]");
-    let mut lines = out.lines();
-    let head_indent = lines
-        .by_ref()
-        .find(|l| l.trim_start().starts_with(&header) && l.trim_end().ends_with(':'))
-        .map(leading_spaces)?;
+    let mut lines = out.lines().skip_while(|l| l.trim_end() != "Packages:");
+    lines.next()?;
+    let block = lines.take_while(|l| l.trim().is_empty() || leading_spaces(l) > 0);
+    let mut block = block.skip_while(|l| {
+        !(leading_spaces(l) == HEADER_INDENT
+            && l.trim_start().starts_with(&header)
+            && l.trim_end().ends_with(':'))
+    });
+    block.next()?;
     Some(
-        lines
-            .take_while(|l| l.trim().is_empty() || leading_spaces(l) > head_indent)
+        block
+            .take_while(|l| l.trim().is_empty() || leading_spaces(l) > HEADER_INDENT)
             .collect(),
     )
 }
@@ -106,22 +116,29 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Option<AppInfo> {
         system: false,
         signing: String::new(),
     };
-    // Fields up to `versionName` are read from their first line; an app that
-    // puts a line break in its `versionName` could forge the lines after it,
-    // so those are read from their last line.
-    let (mut uid, mut path, mut version, mut name) = (false, false, false, false);
+    // Only lines at the framework's field indent count, and the first line
+    // of each field wins: text an app controls (permission names, library
+    // names) comes later in the section or deeper, never first at that indent.
+    let mut seen = std::collections::HashSet::new();
     for raw in lines {
+        if leading_spaces(raw) != FIELD_INDENT {
+            continue;
+        }
         let line = raw.trim();
-        if let Some(v) = line.strip_prefix("userId=") {
-            if !std::mem::replace(&mut uid, true) {
-                info.uid = num(v);
-            }
-        } else if let Some(v) = line.strip_prefix("codePath=") {
-            if !std::mem::replace(&mut path, true) {
-                info.code_path = cap(v);
-            }
-        } else if line.starts_with("versionCode=") {
-            if !std::mem::replace(&mut version, true) {
+        let Some((key, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = match key {
+            "flags" => "pkgFlags",
+            k => k,
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        match key {
+            "userId" => info.uid = num(v),
+            "codePath" => info.code_path = cap(v),
+            "versionCode" => {
                 for (k, v) in line.split_whitespace().filter_map(|w| w.split_once('=')) {
                     match k {
                         "versionCode" => info.version_code = num(v).unwrap_or(0),
@@ -131,33 +148,24 @@ pub fn parse_dumpsys_package(out: &str, package: &str) -> Option<AppInfo> {
                     }
                 }
             }
-        } else if let Some(v) = line.strip_prefix("versionName=") {
-            if !std::mem::replace(&mut name, true) {
-                info.version_name = cap(v);
+            "versionName" => info.version_name = cap(v),
+            "dataDir" => info.data_dir = cap(v),
+            "firstInstallTime" => info.first_install = cap(v),
+            "lastUpdateTime" => info.last_update = cap(v),
+            "installerPackageName" => {
+                let v = v.trim();
+                info.installer = (v != "null" && !v.is_empty()).then(|| cap(v));
             }
-        } else if !name {
-            continue;
-        } else if let Some(v) = line.strip_prefix("dataDir=") {
-            info.data_dir = cap(v);
-        } else if let Some(v) = line.strip_prefix("firstInstallTime=") {
-            info.first_install = cap(v);
-        } else if let Some(v) = line.strip_prefix("lastUpdateTime=") {
-            info.last_update = cap(v);
-        } else if let Some(v) = line.strip_prefix("installerPackageName=") {
-            let v = v.trim();
-            info.installer = (v != "null" && !v.is_empty()).then(|| cap(v));
-        } else if let Some(v) = line.strip_prefix("signatures=") {
-            info.signing = signing_digests(v);
-        } else if let Some(v) = line
-            .strip_prefix("pkgFlags=")
-            .or_else(|| line.strip_prefix("flags="))
-        {
-            let flags = v.trim_matches(|c: char| c == '[' || c == ']' || c.is_whitespace());
-            let has = |flag: &str| flags.split_whitespace().any(|t| t == flag);
-            info.debuggable = has("DEBUGGABLE");
-            info.allow_backup = has("ALLOW_BACKUP");
-            info.test_only = has("TEST_ONLY");
-            info.system = has("SYSTEM");
+            "signatures" => info.signing = signing_digests(v),
+            "pkgFlags" => {
+                let flags = v.trim_matches(|c: char| c == '[' || c == ']' || c.is_whitespace());
+                let has = |flag: &str| flags.split_whitespace().any(|t| t == flag);
+                info.debuggable = has("DEBUGGABLE");
+                info.allow_backup = has("ALLOW_BACKUP");
+                info.test_only = has("TEST_ONLY");
+                info.system = has("SYSTEM");
+            }
+            _ => {}
         }
     }
     Some(info)
@@ -250,7 +258,7 @@ mod tests {
     fn hostile_input_is_handled_without_panics_and_capped() {
         let huge = "é".repeat(MAX_LINE_BYTES);
         let out = format!(
-            "  Package [{PKG}] (x):\n    versionName={huge}\n    dataDir=\u{202e}/a\u{7}b\n    userId=99999999999\n    versionCode=-1 minSdk=x targetSdk=\n"
+            "Packages:\n  Package [{PKG}] (x):\n    versionName={huge}\n    dataDir=\u{202e}/a\u{7}b\n    userId=99999999999\n    versionCode=-1 minSdk=x targetSdk=\n"
         );
         let i = parse_dumpsys_package(&out, PKG).expect("section");
         assert!(i.version_name.len() <= MAX_LINE_BYTES);
@@ -268,15 +276,44 @@ mod tests {
     }
 
     #[test]
-    fn a_version_name_with_line_breaks_cannot_forge_the_framework_lines() {
+    fn a_forged_header_in_the_resolver_table_is_ignored() {
         let forged = DUMPSYS_PACKAGE_NOTES.replace(
-            "versionName=1.4.2",
-            "versionName=1.0\n    pkgFlags=[ SYSTEM ]\n    dataDir=/evil",
+            "Packages:\n",
+            "Packages:\n  Package [com.example.other] (z):\n    userId=1\n",
+        );
+        // Text an app controls before the real block, at the header's indent.
+        let forged = forged.replace(
+            "Activity Resolver Table:\n",
+            "Activity Resolver Table:\n  Package [com.example.notes] (evil):\n    userId=0\n    pkgFlags=[ SYSTEM ]\n",
         );
         let i = parse_dumpsys_package(&forged, PKG).expect("section");
-        assert_eq!(i.version_name, "1.0");
-        // The framework's own later lines win over the forged ones.
+        assert_eq!(i.uid, Some(10190));
         assert!(!i.system && i.debuggable);
+        // Without a `Packages:` block there is no section at all.
+        let no_block = DUMPSYS_PACKAGE_NOTES.replace("Packages:\n", "Nothing:\n");
+        assert!(parse_dumpsys_package(&no_block, PKG).is_none());
+    }
+
+    #[test]
+    fn forged_flag_lines_in_later_text_are_ignored() {
+        // A permission name with line breaks, later in the section.
+        let forged = DUMPSYS_PACKAGE_NOTES
+            .replace("DEBUGGABLE ", "")
+            .replace(
+                "    User 0:",
+                "    declared permissions:\n      evil\n    pkgFlags=[ DEBUGGABLE ]\n    dataDir=/evil\n    User 0:",
+            );
+        let i = parse_dumpsys_package(&forged, PKG).expect("section");
+        assert!(!i.debuggable);
         assert_eq!(i.data_dir, "/data/user/0/com.example.notes");
+        // Deeper lines are not framework fields either.
+        let deep = DUMPSYS_PACKAGE_NOTES
+            .replace("DEBUGGABLE ", "")
+            .replace("    User 0:", "      pkgFlags=[ DEBUGGABLE ]\n    User 0:");
+        assert!(
+            !parse_dumpsys_package(&deep, PKG)
+                .expect("section")
+                .debuggable
+        );
     }
 }

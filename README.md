@@ -171,7 +171,8 @@ the app's data. **Use as app context** scopes the other tabs to the app, and the
 opens the app's data or storage folder in the Files tab. On a Play Store device the data link is
 disabled, with the reason as hover text, for an app that isn't debuggable (there is no root to open
 it); the same link in the Files tab follows once the app's details have been read. Everything shown
-comes from the device and is plain text, cut to a safe length.
+comes from the device's own report (an app can influence what is said about itself), as plain text
+cut to a safe length.
 
 **Filter the log.** In the Logcat tab type a query in the field under the level; the words are
 separated by spaces and all must match. Examples:
