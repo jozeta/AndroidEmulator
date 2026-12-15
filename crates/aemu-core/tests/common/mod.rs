@@ -211,7 +211,7 @@ impl Harness {
         let want = id.to_string();
         match self.wait_for(
             "a tool update",
-            |e| matches!(e, Event::Tool { id, update } if *id == want && pred(update)),
+            |e| matches!(e, Event::Tool { id, update, .. } if *id == want && pred(update)),
         ) {
             Event::Tool { update, .. } => update,
             _ => unreachable!(),

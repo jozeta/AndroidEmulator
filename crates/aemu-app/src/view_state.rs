@@ -281,7 +281,7 @@ impl ViewState {
             Event::ScreenOn { .. } => {}
             // The device's window gets it; without a window it may become a
             // banner (`app::banner_for`).
-            Event::Tool { id, update } => {
+            Event::Tool { id, update, .. } => {
                 self.window_events.push(WindowEvent::Tool(id, update));
             }
             Event::Saved { what, path } => {
@@ -483,6 +483,7 @@ mod tests {
         s.apply(Event::Tool {
             id: "a".into(),
             update: ToolUpdate::Done("Stopped com.example.notes".into()),
+            credit: Default::default(),
         });
         assert!(matches!(
             s.window_events.as_slice(),

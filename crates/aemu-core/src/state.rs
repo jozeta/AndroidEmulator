@@ -299,6 +299,7 @@ impl Core {
         self.emit(Event::Tool {
             id: id.to_owned(),
             update: crate::ToolUpdate::Failed(e),
+            credit: crate::Credit::default(),
         });
     }
 

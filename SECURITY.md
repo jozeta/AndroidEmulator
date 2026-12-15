@@ -29,6 +29,7 @@ Only the latest version on the `main` branch receives security fixes.
 - Google's repository XML.
 - Downloads from Google's host.
 
+Streamed output (Logcat, shell) is flow-controlled: above 20,000 lines waiting for the window, new lines are dropped and counted.
 All of it is shown as plain text, size-limited, never rendered as HTML or run on the computer.
 Downloads are checksum-verified before they are unpacked, and zip paths are checked for traversal.
 Folder pulls from a device land in a private temporary folder first. Every pull and export is size-watched while it runs and stopped past 2 GiB or when less than 1 GiB of disk is free. A folder comes as a tar stream (`exec-out tar`, capped at 2 GiB) that the app

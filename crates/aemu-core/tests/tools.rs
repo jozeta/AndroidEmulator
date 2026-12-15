@@ -1126,6 +1126,99 @@ fn shell_session_runs_lines_and_streams_output() {
     h.quit(true);
 }
 
+/// Counts the lines of the shell updates waiting in the event channel, then
+/// drops them (which hands back their credit).
+fn drain_shell(h: &Harness, id: &str) -> Vec<String> {
+    let mut got = vec![];
+    while let Ok(e) = h.handle().events.try_recv() {
+        if let Event::Tool {
+            id: i,
+            update: ToolUpdate::Shell(l),
+            ..
+        } = e
+            && i == id
+        {
+            got.extend(l);
+        }
+    }
+    got
+}
+
+#[test]
+fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
+    const TOTAL: usize = 150_000;
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"shell -T\"*", "").then(&format!(
+        r#"seq 1 {TOTAL}; while read -r l; do echo "out:$l"; done"#
+    ))]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::OpenShell);
+    // Nobody reads the events while the flood goes by.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let first = drain_shell(&h, &id);
+    assert!(!first.is_empty());
+    assert!(first.len() < TOTAL / 2, "{} lines were queued", first.len());
+    assert!(first.len() <= 20_000 + 500, "{} lines", first.len());
+    // The UI has caught up (the events are gone): the next output carries
+    // the marker for what was dropped.
+    tool(&h, &id, ToolCommand::ShellLine("x".into()));
+    let mut got: Vec<String> = vec![];
+    while !got.iter().any(|l| l == "out:x") {
+        match h.wait_tool(&id, |u| matches!(u, ToolUpdate::Shell(_))) {
+            ToolUpdate::Shell(l) => got.extend(l),
+            _ => unreachable!(),
+        }
+    }
+    let dropped: usize = got
+        .iter()
+        .find_map(|l| {
+            l.strip_prefix('[')?
+                .strip_suffix(" lines dropped]")?
+                .parse()
+                .ok()
+        })
+        .expect("a dropped-lines marker");
+    assert!(dropped > 0);
+    let numbered = first
+        .iter()
+        .chain(&got)
+        .filter(|l| l.parse::<usize>().is_ok())
+        .count();
+    assert_eq!(
+        numbered + dropped,
+        TOTAL,
+        "every line is either shown or counted"
+    );
+    tool(&h, &id, ToolCommand::CloseShell);
+    h.quit(true);
+}
+
+#[test]
+fn a_logcat_flood_nobody_reads_is_bounded() {
+    const TOTAL: usize = 150_000;
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*logcat*", "").then(&format!(
+        r#"seq 1 {TOTAL} | while read -r n; do echo "12-15 10:00:00.000  100  100 I Tag: m$n"; done; sleep 30"#
+    ))]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::StartLogcat);
+    std::thread::sleep(std::time::Duration::from_secs(8));
+    let mut seen = 0;
+    while let Ok(e) = h.handle().events.try_recv() {
+        if let Event::Tool {
+            update: ToolUpdate::Logcat(l),
+            ..
+        } = e
+        {
+            seen += l.len();
+        }
+    }
+    assert!(seen > 0);
+    assert!(seen <= 20_000 + 500, "{seen} lines were queued");
+    tool(&h, &id, ToolCommand::StopLogcat);
+    h.quit(true);
+}
+
 #[test]
 fn shell_needs_a_research_device() {
     let mut h = Harness::new();

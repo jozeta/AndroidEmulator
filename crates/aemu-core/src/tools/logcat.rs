@@ -3,6 +3,7 @@
 //! disconnects, or the app quits, and its adb child dies with it.
 
 use super::files::{RemoveOnDrop, ensure_exports, reserve};
+use super::flow::Flow;
 use super::{Batch, LOG_BATCH_MAX, LOG_BATCH_WAIT, ToolUpdate, device_reset, emit, target};
 use crate::media::{safe_file_name, timestamp};
 use crate::state::{SharedCore, not_running, uerr};
@@ -110,6 +111,7 @@ async fn stream_task(
         Pin<Box<dyn Future<Output = Result<Vec<ProcessInfo>, AdbError>> + Send + 'a>>;
     let mut refresh: Option<Refresh<'_>> = None;
     let mut batch = Batch::new(LOG_BATCH_MAX, LOG_BATCH_WAIT);
+    let mut flow = Flow::new();
     loop {
         let due = batch.due().unwrap_or_else(Instant::now);
         tokio::select! {
@@ -120,12 +122,12 @@ async fn stream_task(
                 if let Some(mut parsed) = parse_threadtime(&line) {
                     parsed.process = names.get(&parsed.pid).cloned();
                     if let Some(full) = batch.push(parsed) {
-                        emit(&core, &id, ToolUpdate::Logcat(full));
+                        flow.logcat(&core, &id, full, false);
                     }
                 }
             }
             () = tokio::time::sleep_until(due), if batch.due().is_some() => {
-                emit(&core, &id, ToolUpdate::Logcat(batch.take()));
+                flow.logcat(&core, &id, batch.take(), false);
             }
             _ = every.tick(), if refresh.is_none() => {
                 refresh = Some(Box::pin(adb.processes(&serial)));
@@ -144,10 +146,7 @@ async fn stream_task(
             }
         }
     }
-    let rest = batch.take();
-    if !rest.is_empty() {
-        emit(&core, &id, ToolUpdate::Logcat(rest));
-    }
+    flow.logcat(&core, &id, batch.take(), true);
     // Only a stream that is still the registered one reports its end: one
     // that was replaced or closed stays silent.
     let current = core.live().get_mut(&id).is_some_and(|l| {

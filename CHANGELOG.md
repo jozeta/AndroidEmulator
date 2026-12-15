@@ -47,6 +47,7 @@ Fixes:
 Security (a hostile app on the device can't harm the computer through the tools):
 
 - Exported APK and app data files are named from the package name made a safe file name, so a package such as `com1.evil` can't name a Windows device.
+- A flood of Logcat or shell output can't pile up without limit between the core and the window: above 20,000 lines waiting, new lines are dropped and the next update starts with a line saying how many.
 - Pulling a folder no longer trusts the file names adb brings: the folder is fetched as a tar stream and extracted by the app, which writes only regular files and folders under plain names, skips links and special files (and says how many), and stops past 2 GiB or 100,000 items.
 - Pulls (files, folders, APKs) and app data exports stop when they would write more than 2 GiB or leave less than 1 GiB free on the computer, so a device offering a huge file can't fill the disk.
 

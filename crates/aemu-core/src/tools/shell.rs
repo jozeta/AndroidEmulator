@@ -2,6 +2,7 @@
 //! device, kept in `Live::shell`. It ends when the tool closes, the device
 //! stops or disconnects, or the app quits, and its adb child dies with it.
 
+use super::flow::Flow;
 use super::{Batch, SHELL_BATCH_MAX, SHELL_BATCH_WAIT, ToolUpdate, device_reset, emit, target};
 use crate::state::{SharedCore, ShellHandle, not_running, uerr};
 use aemu_adb::LineStream;
@@ -123,6 +124,7 @@ async fn session_task(
     }
     let me = tokio::task::id();
     let mut batch = Batch::new(SHELL_BATCH_MAX, SHELL_BATCH_WAIT);
+    let mut flow = Flow::new();
     let mut input_open = true;
     loop {
         let due = batch.due().unwrap_or_else(Instant::now);
@@ -130,11 +132,11 @@ async fn session_task(
             line = stream.next_line() => {
                 let Some(line) = line else { break };
                 if let Some(full) = batch.push(line) {
-                    emit(&core, &id, ToolUpdate::Shell(full));
+                    flow.shell(&core, &id, full, false);
                 }
             }
             () = tokio::time::sleep_until(due), if batch.due().is_some() => {
-                emit(&core, &id, ToolUpdate::Shell(batch.take()));
+                flow.shell(&core, &id, batch.take(), false);
             }
             line = input.recv(), if input_open => {
                 // The queue closing (a newer open replaced it) does not end
@@ -149,10 +151,7 @@ async fn session_task(
         }
     }
     stream.kill().await;
-    let rest = batch.take();
-    if !rest.is_empty() {
-        emit(&core, &id, ToolUpdate::Shell(rest));
-    }
+    flow.shell(&core, &id, batch.take(), true);
     // Only the registered session reports its end: one that was replaced or
     // closed stays silent.
     let current = core.live().get_mut(&id).is_some_and(|l| {

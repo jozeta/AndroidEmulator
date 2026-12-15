@@ -30,9 +30,9 @@ pub use commands::Command;
 pub use frames::FrameStore;
 pub use settings::{DEFAULT_ADB_PORT, Settings};
 pub use tools::{
-    AppAction, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS, MAX_SAVED_LOG_BYTES,
-    NO_ROOT, PackageInfo, ProcessInfo, ToolCommand, ToolUpdate, format_threadtime, log_too_big,
-    valid_package_name,
+    AppAction, Credit, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
+    MAX_SAVED_LOG_BYTES, NO_ROOT, PackageInfo, ProcessInfo, ToolCommand, ToolUpdate,
+    format_threadtime, log_too_big, valid_package_name,
 };
 
 use aemu_platform::Host;
@@ -148,6 +148,8 @@ pub enum Event {
     Tool {
         id: String,
         update: ToolUpdate,
+        /// Held until the UI is done with the update (see [`Credit`]).
+        credit: Credit,
     },
     Error(UserError),
     Accel(AccelStatus),

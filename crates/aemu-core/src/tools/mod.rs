@@ -8,7 +8,9 @@
 
 mod apps;
 mod files;
+mod flow;
 pub(crate) use files::{STALE_PULL_AGE, sweep_stale_pulls};
+pub use flow::Credit;
 mod logcat;
 mod processes;
 mod shell;
@@ -294,6 +296,7 @@ pub(crate) fn emit(core: &SharedCore, id: &str, update: ToolUpdate) {
     core.emit(Event::Tool {
         id: id.to_owned(),
         update,
+        credit: Credit::default(),
     });
 }
 
