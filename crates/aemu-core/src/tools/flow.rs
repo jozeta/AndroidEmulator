@@ -117,11 +117,18 @@ impl Flow {
     }
 
     /// Sends terminal output bytes (see the module docs; the unit is a byte).
-    pub(crate) fn shell_bytes(&mut self, core: &SharedCore, id: &str, bytes: Vec<u8>, last: bool) {
+    pub(crate) fn shell_bytes(
+        &mut self,
+        core: &SharedCore,
+        id: &str,
+        epoch: u64,
+        bytes: Vec<u8>,
+        last: bool,
+    ) {
         if let Some((bytes, credit)) = self.admit_bytes(bytes, last) {
             core.emit(Event::Tool {
                 id: id.to_owned(),
-                update: ToolUpdate::ShellData(bytes),
+                update: ToolUpdate::ShellData { epoch, bytes },
                 credit,
             });
         }

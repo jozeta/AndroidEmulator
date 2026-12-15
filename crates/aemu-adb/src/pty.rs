@@ -8,7 +8,7 @@
 //! through untouched: the caller owns the terminal emulation.
 
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::mpsc;
@@ -24,9 +24,24 @@ pub const MAX_WRITE: usize = 64 * 1024;
 
 const READ_CHUNK: usize = 8192;
 const CHANNEL_CAPACITY: usize = 64;
+/// A write the shell doesn't take within this long is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A shell that still isn't reading this long after the first dropped write
+/// is ended.
+const STALL_LIMIT: Duration = Duration::from_secs(10);
+/// How long a child that was sent the hangup gets before it is killed outright.
+const KILL_GRACE: Duration = Duration::from_secs(2);
 
 type Writer = Box<dyn Write + Send>;
+
+/// What happened to a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteStatus {
+    /// The shell took the input.
+    Written,
+    /// The shell isn't reading input: this input was dropped.
+    Stalled,
+}
 
 /// A running `adb shell` on a local pseudo-terminal.
 pub struct PtySession {
@@ -36,7 +51,12 @@ pub struct PtySession {
     killer: Box<dyn ChildKiller + Send + Sync>,
     child: Option<Box<dyn Child + Send + Sync>>,
     write_timeout: Duration,
+    stall_limit: Duration,
+    /// A write the shell hasn't taken yet, and when it first stalled.
+    stalled: Option<(WriteJob, Instant)>,
 }
+
+type WriteJob = tokio::task::JoinHandle<(Writer, std::io::Result<()>)>;
 
 impl std::fmt::Debug for PtySession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -114,6 +134,8 @@ impl Adb {
             killer: child.clone_killer(),
             child: Some(child),
             write_timeout: WRITE_TIMEOUT,
+            stall_limit: STALL_LIMIT,
+            stalled: None,
         })
     }
 }
@@ -129,30 +151,51 @@ impl PtySession {
         self.rx.try_recv().ok()
     }
 
-    /// Writes `bytes` (at most [`MAX_WRITE`]) to the shell's input. A write
-    /// that doesn't finish in time kills the session.
-    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), AdbError> {
+    /// Writes `bytes` (at most [`MAX_WRITE`]) to the shell's input.
+    ///
+    /// A write the shell doesn't take within the write timeout is dropped
+    /// ([`WriteStatus::Stalled`]) and so is every later one while the shell
+    /// still doesn't read; the session lives on. One that is still stalled
+    /// when the stall limit has passed ends the session (`Err(Timeout)`).
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<WriteStatus, AdbError> {
         if bytes.len() > MAX_WRITE {
             return Err(io_err("too much input at once"));
+        }
+        if let Some((job, since)) = self.stalled.take() {
+            if !job.is_finished() {
+                if since.elapsed() >= self.stall_limit {
+                    job.abort();
+                    self.kill().await;
+                    return Err(AdbError::Timeout);
+                }
+                self.stalled = Some((job, since));
+                return Ok(WriteStatus::Stalled);
+            }
+            // The shell read again: take the writer back.
+            match job.await {
+                Ok((writer, Ok(()))) => self.writer = Some(writer),
+                Ok((_, Err(e))) => return Err(AdbError::Io(e)),
+                Err(e) => return Err(io_err(e)),
+            }
         }
         let Some(mut writer) = self.writer.take() else {
             return Err(AdbError::Io(std::io::ErrorKind::NotConnected.into()));
         };
         let data = bytes.to_vec();
-        let job = tokio::task::spawn_blocking(move || {
+        let mut job = tokio::task::spawn_blocking(move || {
             let r = writer.write_all(&data).and_then(|()| writer.flush());
             (writer, r)
         });
-        match tokio::time::timeout(self.write_timeout, job).await {
+        match tokio::time::timeout(self.write_timeout, &mut job).await {
             Ok(Ok((writer, Ok(())))) => {
                 self.writer = Some(writer);
-                Ok(())
+                Ok(WriteStatus::Written)
             }
             Ok(Ok((_, Err(e)))) => Err(AdbError::Io(e)),
             Ok(Err(e)) => Err(io_err(e)),
             Err(_) => {
-                self.kill().await;
-                Err(AdbError::Timeout)
+                self.stalled = Some((job, Instant::now()));
+                Ok(WriteStatus::Stalled)
             }
         }
     }
@@ -165,34 +208,63 @@ impl PtySession {
         }
     }
 
-    /// How long [`write`](Self::write) may take (default 5 s).
-    pub fn set_write_timeout(&mut self, timeout: Duration) {
+    /// How long a [`write`](Self::write) may take (default 5 s) and how long
+    /// a stall may last before the session is ended (default 10 s).
+    pub fn set_write_limits(&mut self, timeout: Duration, stall: Duration) {
         self.write_timeout = timeout;
+        self.stall_limit = stall;
     }
 
-    /// Kills the adb client (the device shell ends with it).
+    /// Ends the adb client (the device shell ends with it).
     pub async fn kill(&mut self) {
         self.writer = None;
-        let _ = self.killer.kill();
         self.master = None;
-        if let Some(mut child) = self.child.take() {
-            // Reaped off the runtime: `wait` blocks.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
+        self.end_child();
         self.rx.close();
         while self.rx.try_recv().is_ok() {}
+    }
+
+    /// Whether dropping the session still has a child to end. Once the child
+    /// was handed to its reaper its process id may be reused, so it is never
+    /// signalled again.
+    fn should_signal_on_drop(&self) -> bool {
+        self.child.is_some()
+    }
+
+    /// Hangs the child up and hands it to a thread that reaps it, ending it
+    /// outright if it hasn't gone after [`KILL_GRACE`].
+    fn end_child(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = self.killer.kill();
+        // Off the runtime: waiting blocks.
+        std::thread::spawn(move || {
+            let end = Instant::now() + KILL_GRACE;
+            while Instant::now() < end {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // The child ignored the hangup. It isn't reaped yet, so its
+            // process id is still its own.
+            #[cfg(unix)]
+            if let Some(pid) = child.process_id() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            let _ = child.wait();
+        });
     }
 }
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        let _ = self.killer.kill();
-        if let Some(mut child) = self.child.take() {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        if self.should_signal_on_drop() {
+            self.end_child();
         }
     }
 }
@@ -201,7 +273,6 @@ impl Drop for PtySession {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::time::Instant;
 
     fn adb(dir: &Path, body: &str) -> (Adb, std::path::PathBuf) {
         let (bin, log) = aemu_testkit::scripts::fake_adb(dir, body);
@@ -304,22 +375,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_write_that_never_drains_times_out_and_kills() {
+    async fn a_write_that_never_drains_is_dropped_and_the_session_lives() {
         let dir = tempfile::tempdir().unwrap();
         let (adb, _) = adb(dir.path(), "stty raw -echo\necho ready\nexec sleep 600");
         let mut s = adb.shell_pty("emulator-5554", 24, 80).await.unwrap();
         until(&mut s, "ready").await;
-        s.set_write_timeout(Duration::from_millis(300));
+        s.set_write_limits(Duration::from_millis(300), Duration::from_secs(30));
+        assert_eq!(stall(&mut s).await, WriteStatus::Stalled);
+        // Still stalled: more input is dropped at once, the session lives.
+        let started = Instant::now();
+        assert_eq!(s.write(b"y").await.unwrap(), WriteStatus::Stalled);
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(s.resize(30, 90).is_ok());
+        s.kill().await;
+    }
+
+    /// Writes until the shell (which never reads) stops accepting input.
+    async fn stall(s: &mut PtySession) -> WriteStatus {
         let big = vec![b'x'; MAX_WRITE];
-        let mut result = Ok(());
-        for _ in 0..40 {
-            result = s.write(&big).await;
-            if result.is_err() {
-                break;
+        for _ in 0..80 {
+            match s.write(&big).await.unwrap() {
+                WriteStatus::Written => {}
+                stalled => return stalled,
             }
         }
-        assert!(matches!(result, Err(AdbError::Timeout)), "{result:?}");
+        panic!("the write never stalled");
+    }
+
+    #[tokio::test]
+    async fn a_stall_that_lasts_ends_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "stty raw -echo\necho ready\nexec sleep 600");
+        let mut s = adb.shell_pty("emulator-5554", 24, 80).await.unwrap();
+        until(&mut s, "ready").await;
+        s.set_write_limits(Duration::from_millis(200), Duration::from_millis(500));
+        assert_eq!(stall(&mut s).await, WriteStatus::Stalled);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(matches!(s.write(b"y").await, Err(AdbError::Timeout)));
         assert_eq!(s.next_chunk().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_starts_reading_again_gets_input_again() {
+        let dir = tempfile::tempdir().unwrap();
+        // Doesn't read for a while, then drains everything.
+        let (adb, _) = adb(
+            dir.path(),
+            "stty raw -echo\necho ready\nsleep 1.5\ncat > /dev/null",
+        );
+        let mut s = adb.shell_pty("emulator-5554", 24, 80).await.unwrap();
+        until(&mut s, "ready").await;
+        s.set_write_limits(Duration::from_millis(300), Duration::from_secs(30));
+        assert_eq!(stall(&mut s).await, WriteStatus::Stalled);
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut status = WriteStatus::Stalled;
+        while status == WriteStatus::Stalled && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            status = s.write(b"z").await.unwrap();
+        }
+        assert_eq!(status, WriteStatus::Written);
+        s.kill().await;
     }
 
     #[tokio::test]
@@ -339,6 +454,65 @@ mod tests {
             adb.shell_pty("-e", 24, 80).await,
             Err(AdbError::InvalidSerial)
         ));
+    }
+
+    fn alive(pid: &str) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    async fn ignoring_hangup(dir: &Path) -> (PtySession, String) {
+        let pidfile = dir.join("pid");
+        let body = format!(
+            "trap '' HUP\necho $$ > '{}'\necho up\nwhile :; do sleep 0.1; done",
+            pidfile.display()
+        );
+        let (adb, _) = adb(dir, &body);
+        let mut s = adb.shell_pty("emulator-5554", 24, 80).await.unwrap();
+        until(&mut s, "up").await;
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(alive(&pid));
+        (s, pid)
+    }
+
+    async fn gone_within(pid: &str, secs: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while alive(pid) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        !alive(pid)
+    }
+
+    #[tokio::test]
+    async fn a_child_that_ignores_the_hangup_is_ended_after_a_grace_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, pid) = ignoring_hangup(dir.path()).await;
+        s.kill().await;
+        assert!(gone_within(&pid, 6).await, "survived kill");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_session_whose_child_ignores_the_hangup_ends_it_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, pid) = ignoring_hangup(dir.path()).await;
+        drop(s);
+        assert!(gone_within(&pid, 6).await, "survived drop");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_was_killed_has_nothing_left_to_signal_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (adb, _) = adb(dir.path(), "exec sleep 600");
+        let mut s = adb.shell_pty("emulator-5554", 24, 80).await.unwrap();
+        assert!(s.should_signal_on_drop());
+        s.kill().await;
+        assert!(!s.should_signal_on_drop());
     }
 
     #[tokio::test]

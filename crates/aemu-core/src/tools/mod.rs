@@ -208,13 +208,22 @@ pub enum ToolUpdate {
     Processes(Vec<ProcessInfo>),
     Logcat(Vec<LogLine>),
     LogcatEnded,
-    /// Terminal output bytes (raw: the UI's terminal parses them).
-    ShellData(Vec<u8>),
-    /// The shell session is open; `root` says whether it really runs as
-    /// root (`id -u` was checked once).
+    /// Terminal output bytes (raw: the UI's terminal parses them) of the
+    /// session `epoch` (the one `ShellOpened` named: output of an older
+    /// session that arrives late is the UI's to ignore).
+    ShellData {
+        epoch: u64,
+        bytes: Vec<u8>,
+    },
+    /// The shell session `epoch` is open (always before its first output);
+    /// `root` says whether it really runs as root (`id -u` was checked once).
     ShellOpened {
         root: bool,
+        epoch: u64,
     },
+    /// The shell stopped taking input: what was typed since is dropped, and
+    /// the session ends if it doesn't recover.
+    ShellStalled,
     ShellEnded,
     /// Output lines of the adb tab's command (stdout and stderr).
     AdbOutput(Vec<String>),

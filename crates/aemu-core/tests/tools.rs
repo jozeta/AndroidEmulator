@@ -1295,8 +1295,8 @@ fn quitting_the_app_ends_streams_of_devices_left_running() {
 fn read_until(h: &mut Harness, id: &str, text: &str) -> String {
     let mut got = Vec::new();
     while !String::from_utf8_lossy(&got).contains(text) {
-        match h.wait_tool(id, |u| matches!(u, ToolUpdate::ShellData(_))) {
-            ToolUpdate::ShellData(b) => got.extend(b),
+        match h.wait_tool(id, |u| matches!(u, ToolUpdate::ShellData { .. })) {
+            ToolUpdate::ShellData { bytes, .. } => got.extend(bytes),
             _ => unreachable!(),
         }
     }
@@ -1365,7 +1365,7 @@ fn drain_shell(h: &Harness, id: &str) -> Vec<u8> {
     while let Ok(e) = h.handle().events.try_recv() {
         if let Event::Tool {
             id: i,
-            update: ToolUpdate::ShellData(b),
+            update: ToolUpdate::ShellData { bytes: b, .. },
             ..
         } = e
             && i == id
@@ -1401,8 +1401,8 @@ fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
     let mut rest = String::new();
     let mut seen_q = first.iter().filter(|b| **b == b'q').count();
     while !rest.contains("got:x") {
-        match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellData(_))) {
-            ToolUpdate::ShellData(b) => {
+        match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellData { .. })) {
+            ToolUpdate::ShellData { bytes: b, .. } => {
                 seen_q += b.iter().filter(|c| **c == b'q').count();
                 rest.push_str(&String::from_utf8_lossy(&b));
             }
@@ -1454,7 +1454,7 @@ fn a_logcat_flood_nobody_reads_is_bounded() {
 /// runs as root.
 fn shell_opened_as(h: &mut Harness, id: &str) -> bool {
     match h.wait_tool(id, |u| matches!(u, ToolUpdate::ShellOpened { .. })) {
-        ToolUpdate::ShellOpened { root } => root,
+        ToolUpdate::ShellOpened { root, .. } => root,
         _ => unreachable!(),
     }
 }
@@ -1649,6 +1649,61 @@ fn shell_input_typed_right_after_open_arrives_in_order() {
         at("out:a") < at("out:b") && at("out:b") < at("out:c"),
         "{got:?}"
     );
+    h.quit(true);
+}
+
+#[test]
+fn shell_output_names_the_session_it_came_from() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then(ECHO_LOOP)]);
+    let id = h.running(DeviceKind::Research);
+    let mut epochs = vec![];
+    for _ in 0..2 {
+        tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+        let opened = match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellOpened { .. })) {
+            ToolUpdate::ShellOpened { epoch, .. } => epoch,
+            _ => unreachable!(),
+        };
+        tool(&h, &id, ToolCommand::ShellInput(b"x\n".to_vec()));
+        match h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellData { .. })) {
+            ToolUpdate::ShellData { epoch, .. } => {
+                assert_eq!(epoch, opened, "output carries its session's epoch");
+            }
+            _ => unreachable!(),
+        }
+        epochs.push(opened);
+        tool(&h, &id, ToolCommand::CloseShell);
+    }
+    assert!(epochs[1] > epochs[0], "{epochs:?}");
+    assert!(epochs[0] > 0);
+    h.quit(true);
+}
+
+#[test]
+fn a_shell_that_stops_reading_input_is_reported_and_the_session_stays() {
+    let mut h = Harness::new();
+    h.with_adb(&[
+        AdbRule::ok("*\"shell -t -t\"*", "").then("stty raw -echo; echo ready; exec sleep 600")
+    ]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::OpenShell { rows: 24, cols: 80 });
+    read_until(&mut h, &id, "ready");
+    // Nobody reads: the terminal's input buffer fills and a write stalls.
+    for _ in 0..60 {
+        tool(&h, &id, ToolCommand::ShellInput(vec![b'x'; 64 * 1024]));
+    }
+    h.wait_tool(&id, |u| matches!(u, ToolUpdate::ShellStalled));
+    assert!(
+        !h.seen.iter().any(|e| matches!(
+            e,
+            Event::Tool {
+                update: ToolUpdate::ShellEnded,
+                ..
+            }
+        )),
+        "the session lives on"
+    );
+    tool(&h, &id, ToolCommand::CloseShell);
     h.quit(true);
 }
 

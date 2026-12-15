@@ -324,14 +324,25 @@ impl Tools {
                 }
             }
             // Output of a session that was closed may still arrive.
-            ToolUpdate::ShellData(bytes) => {
-                if self.shell.open {
+            ToolUpdate::ShellData { epoch, bytes } => {
+                // Only the session this tab asked for (Restart replaces it).
+                if self.shell.open && self.shell.is_session(epoch) {
                     self.shell.push_data(bytes);
                 }
             }
-            ToolUpdate::ShellOpened { root } => {
+            ToolUpdate::ShellOpened { root, epoch } => {
                 if self.shell.open {
-                    self.shell.opened(root);
+                    self.shell.opened(root, epoch);
+                }
+            }
+            ToolUpdate::ShellStalled => {
+                if self.shell.open {
+                    self.set_notice(Message::error(UserError {
+                        title: shell::SHELL_STALLED.into(),
+                        next_step: "What you type is dropped. Restart the shell if it stays stuck."
+                            .into(),
+                        details: String::new(),
+                    }));
                 }
             }
             ToolUpdate::ShellEnded => {
@@ -786,7 +797,16 @@ mod tests {
             (
                 "shell",
                 PanelKind::Shell,
-                Box::new(|t| t.apply(ToolUpdate::ShellData(b"a\r\nb".to_vec()))),
+                Box::new(|t| {
+                    t.apply(ToolUpdate::ShellOpened {
+                        root: true,
+                        epoch: 1,
+                    });
+                    t.apply(ToolUpdate::ShellData {
+                        epoch: 1,
+                        bytes: b"a\r\nb".to_vec(),
+                    });
+                }),
             ),
             (
                 "adb",
@@ -1250,10 +1270,18 @@ mod tests {
     #[test]
     fn shell_updates_fill_end_and_fail_the_session() {
         let mut t = Tools::default();
-        t.apply(ToolUpdate::ShellData(b"late".to_vec()));
+        let data = |epoch, text: &str| ToolUpdate::ShellData {
+            epoch,
+            bytes: text.as_bytes().to_vec(),
+        };
+        t.apply(data(1, "late"));
         assert!(!t.shell.term.has_pending(), "no session, no output");
         t.shell.start("d", &mut vec![]);
-        t.apply(ToolUpdate::ShellData(b"uid=0(root)".to_vec()));
+        t.apply(ToolUpdate::ShellOpened {
+            root: true,
+            epoch: 1,
+        });
+        t.apply(data(1, "uid=0(root)"));
         assert!(t.shell.term.has_pending());
         t.apply(ToolUpdate::ShellEnded);
         assert!(t.shell.ended && !t.shell.open);
@@ -1275,11 +1303,64 @@ mod tests {
     #[test]
     fn the_shell_opened_update_sets_what_the_session_is() {
         let mut t = Tools::default();
-        t.apply(ToolUpdate::ShellOpened { root: false });
+        t.apply(ToolUpdate::ShellOpened {
+            root: false,
+            epoch: 1,
+        });
         assert!(!t.shell.confirmed, "no session, nothing to confirm");
         t.shell.start("d", &mut vec![]);
-        t.apply(ToolUpdate::ShellOpened { root: false });
+        t.apply(ToolUpdate::ShellOpened {
+            root: false,
+            epoch: 1,
+        });
         assert!(t.shell.confirmed && t.shell.plain_user);
+    }
+
+    #[test]
+    fn output_of_an_older_session_is_ignored_after_a_restart() {
+        let mut t = Tools::default();
+        let data = |epoch, text: &str| ToolUpdate::ShellData {
+            epoch,
+            bytes: text.as_bytes().to_vec(),
+        };
+        let screen = |t: &mut Tools| {
+            t.shell.pump("d", &mut vec![]);
+            t.shell.term.screen().contents()
+        };
+        t.shell.start("d", &mut vec![]);
+        t.apply(ToolUpdate::ShellOpened {
+            root: true,
+            epoch: 5,
+        });
+        t.apply(data(5, "first"));
+        assert!(screen(&mut t).contains("first"));
+        // Restart: the old session's last bytes arrive after the new open.
+        t.shell.restart("d", &mut vec![]);
+        t.apply(data(5, "stale"));
+        t.apply(ToolUpdate::ShellOpened {
+            root: true,
+            epoch: 6,
+        });
+        t.apply(data(5, "stale"));
+        t.apply(data(6, "fresh"));
+        let text = screen(&mut t);
+        assert!(
+            text.contains("fresh") && !text.contains("stale"),
+            "{text:?}"
+        );
+        assert!(!text.contains("first"), "a fresh screen: {text:?}");
+    }
+
+    #[test]
+    fn a_stalled_shell_says_so_and_the_session_stays() {
+        let mut t = Tools::default();
+        t.apply(ToolUpdate::ShellStalled);
+        assert!(t.notice.is_none(), "no session, nothing to report");
+        t.shell.start("d", &mut vec![]);
+        t.apply(ToolUpdate::ShellStalled);
+        let notice = t.notice.as_ref().expect("a notice");
+        assert!(notice.title.contains("isn't reading input"), "{notice:?}");
+        assert!(t.shell.open && !t.shell.ended);
     }
 
     #[test]

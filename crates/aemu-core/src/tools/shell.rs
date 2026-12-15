@@ -8,7 +8,7 @@
 use super::flow::Flow;
 use super::{ToolUpdate, device_reset, emit, target};
 use crate::state::{SharedCore, ShellHandle, not_running, uerr};
-use aemu_adb::{MAX_WRITE, PtySession};
+use aemu_adb::{MAX_WRITE, PtySession, WriteStatus};
 use aemu_emulator::RunState;
 use aemu_sdk::UserError;
 use tokio::sync::{mpsc, oneshot};
@@ -72,6 +72,7 @@ async fn open_session(
     let task = tokio::spawn(session_task(
         core.clone(),
         id.to_owned(),
+        epoch,
         stream,
         input,
         go_rx,
@@ -96,9 +97,10 @@ async fn open_session(
             if let Some(old) = l.shell.replace(handle) {
                 old.task.abort();
             }
-            let _ = go_tx.send(());
             drop(live);
-            emit(core, id, ToolUpdate::ShellOpened { root });
+            // Before the go-ahead: the session's first output follows this.
+            emit(core, id, ToolUpdate::ShellOpened { root, epoch });
+            let _ = go_tx.send(());
             Ok(())
         }
         None => {
@@ -136,6 +138,7 @@ pub(crate) fn queue_resize(core: &SharedCore, id: &str, rows: u16, cols: u16) {
 async fn session_task(
     core: SharedCore,
     id: String,
+    epoch: u64,
     mut stream: PtySession,
     mut input: mpsc::UnboundedReceiver<ShellMsg>,
     go: oneshot::Receiver<()>,
@@ -146,6 +149,7 @@ async fn session_task(
     let me = tokio::task::id();
     let mut flow = Flow::new_bytes();
     let mut input_open = true;
+    let mut stalled = false;
     loop {
         tokio::select! {
             chunk = stream.next_chunk() => {
@@ -156,7 +160,7 @@ async fn session_task(
                 {
                     bytes.extend_from_slice(&more);
                 }
-                flow.shell_bytes(&core, &id, bytes, false);
+                flow.shell_bytes(&core, &id, epoch, bytes, false);
             }
             msg = input.recv(), if input_open => {
                 // The queue closing (a newer open replaced it) does not end
@@ -164,10 +168,20 @@ async fn session_task(
                 let Some(msg) = msg else { input_open = false; continue };
                 match msg {
                     ShellMsg::Input(bytes) => {
-                        // A write that times out kills the session.
-                        if let Err(e) = stream.write(&bytes).await {
-                            tracing::debug!("the shell session ended: {e}");
-                            break;
+                        // A shell that stops reading has its input dropped
+                        // (said once); one that stays stuck ends the session.
+                        match stream.write(&bytes).await {
+                            Ok(WriteStatus::Written) => stalled = false,
+                            Ok(WriteStatus::Stalled) => {
+                                if !stalled {
+                                    stalled = true;
+                                    emit(&core, &id, ToolUpdate::ShellStalled);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!("the shell session ended: {e}");
+                                break;
+                            }
                         }
                     }
                     ShellMsg::Resize(rows, cols) => {
@@ -180,7 +194,7 @@ async fn session_task(
         }
     }
     stream.kill().await;
-    flow.shell_bytes(&core, &id, Vec::new(), true);
+    flow.shell_bytes(&core, &id, epoch, Vec::new(), true);
     // Only the registered session reports its end: one that was replaced or
     // closed stays silent.
     let current = core.live().get_mut(&id).is_some_and(|l| {

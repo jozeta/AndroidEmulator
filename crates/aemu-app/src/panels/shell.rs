@@ -31,6 +31,9 @@ pub const USER_HEADER: &str =
 pub const NOT_ROOT_HEADER: &str =
     "Shell \u{2014} commands run as the shell user (this session isn't root)";
 
+/// The notice title when the shell stops taking input.
+pub const SHELL_STALLED: &str = "The shell isn't reading input.";
+
 /// Shown under the header.
 pub const SHELL_HINT: &str = "Click the terminal to type. Ctrl-C interrupts a command, and Escape goes to the shell; click the device screen to leave.";
 
@@ -54,6 +57,8 @@ pub struct ShellView {
     pub plain_user: bool,
     /// The core reported what the session really is.
     pub confirmed: bool,
+    /// The session the core opened for this tab (until it says, none).
+    epoch: Option<u64>,
     /// A size the shell hasn't been told yet, and since when (window time).
     resize_wanted: Option<(u16, u16, f64)>,
     /// Wheel movement not yet worth a row.
@@ -69,10 +74,17 @@ impl ShellView {
         }
     }
 
-    /// The core opened the session and checked who it runs as.
-    pub fn opened(&mut self, root: bool) {
+    /// The core opened session `epoch` and checked who it runs as.
+    pub fn opened(&mut self, root: bool, epoch: u64) {
         self.plain_user = !root;
         self.confirmed = true;
+        self.epoch = Some(epoch);
+    }
+
+    /// Whether output of session `epoch` is this tab's (the one the core
+    /// opened last for it); output of an older session is not.
+    pub fn is_session(&self, epoch: u64) -> bool {
+        self.epoch == Some(epoch)
     }
 
     /// The header line: says what the session really is.
@@ -103,6 +115,7 @@ impl ShellView {
         self.ended = false;
         self.failure = None;
         self.confirmed = false;
+        self.epoch = None;
         self.resize_wanted = None;
     }
 
@@ -123,6 +136,7 @@ impl ShellView {
         self.ended = false;
         self.failure = None;
         self.confirmed = false;
+        self.epoch = None;
         self.resize_wanted = None;
         out.push(tool(id, ToolCommand::OpenShell { rows, cols }));
     }
@@ -708,10 +722,10 @@ mod tests {
         assert_eq!(v.header(DeviceKind::PlayStore), USER_HEADER);
         assert!(USER_HEADER.contains("no root on Play Store devices"));
         // The core's answer wins over what the device kind promises.
-        v.opened(true);
+        v.opened(true, 1);
         v.expect(DeviceKind::PlayStore);
         assert_eq!(v.header(DeviceKind::PlayStore), ROOT_HEADER);
-        v.opened(false);
+        v.opened(false, 1);
         v.expect(DeviceKind::Research);
         assert_eq!(v.header(DeviceKind::Research), NOT_ROOT_HEADER);
         // A new session starts from the device kind again.
