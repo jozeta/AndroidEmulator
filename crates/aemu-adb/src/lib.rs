@@ -12,7 +12,7 @@ mod stream;
 pub use appinfo::*;
 pub use ops::*;
 pub use parse::*;
-pub use plain::{LINE_LIMIT, sanitize_line, sanitize_text};
+pub use plain::{LINE_LIMIT, is_invisible_format, sanitize_line, sanitize_text};
 pub use procdetail::*;
 pub use pty::{MAX_COLS, MAX_ROWS, MAX_WRITE, PtySession, WriteStatus, wait_for_reapers};
 pub use stream::*;

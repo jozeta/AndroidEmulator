@@ -81,7 +81,7 @@ pub const ANSWER_DEADLINE: Duration = Duration::from_secs(2 * QUERY_TIMEOUT.as_s
 pub const MAX_ABANDONED: usize = 2;
 /// The answer for the request that didn't stop in time (and the ones queued
 /// behind it).
-pub const ABANDONED_MESSAGE: &str = "The query didn't stop in time. It keeps running in the background until you close the database or the app.";
+pub const ABANDONED_MESSAGE: &str = "The query didn't stop in time. It keeps running in the background until its current step finishes or you quit the app.";
 const STOPPED_MESSAGE: &str = "This database stopped responding. Close it and open it again.";
 const TOO_MANY_MESSAGE: &str = "Two databases are still busy with queries that didn't stop. Restart the app to open another one.";
 /// Stack of the worker thread: SQLite's parser and deep schemas recurse.
@@ -345,7 +345,17 @@ impl DbWorker {
 
 impl Drop for DbWorker {
     fn drop(&mut self) {
-        self.shared.closed.store(true, Ordering::SeqCst);
+        {
+            // A request still running may not stop at the interrupt (one long
+            // opcode): count the thread as given up until it ends, so closing
+            // and opening again can't get round [`MAX_ABANDONED`]. Under the
+            // `running` lock, like `poll`, so the thread's end sees the mark.
+            let running = lock(&self.shared.running);
+            if running.is_some() && !self.shared.abandoned.swap(true, Ordering::SeqCst) {
+                self.shared.abandoned_count.fetch_add(1, Ordering::SeqCst);
+            }
+            self.shared.closed.store(true, Ordering::SeqCst);
+        }
         self.shared.interrupt();
         // Dropping `requests` then wakes the thread, which ends.
     }
@@ -718,6 +728,60 @@ mod tests {
         }
         assert!(done.load(Ordering::SeqCst));
         assert_eq!(abandoned.load(Ordering::SeqCst), 0);
+    }
+
+    /// Closing a database while a request runs leaves a thread that may not
+    /// stop soon: it counts as given up until it ends, so closing and opening
+    /// again can't get round the cap.
+    #[test]
+    fn dropping_during_a_request_counts_until_the_thread_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let abandoned = counter(1);
+        let mut options = WorkerOptions::new(
+            Duration::from_millis(300),
+            Duration::from_secs(30),
+            abandoned,
+        );
+        options.handler = |db, req| {
+            std::thread::sleep(Duration::from_millis(1_000));
+            handle(db, req)
+        };
+        let path = sample(dir.path());
+        let worker = DbWorker::spawn_with_options(path.clone(), options);
+        let done = worker.finished_flag();
+        worker.send(DbRequest::Tables { ticket: 1 });
+        let start = Instant::now();
+        while lock(&worker.shared.running).is_none() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(worker);
+        assert_eq!(abandoned.load(Ordering::SeqCst), 2);
+        let next = DbWorker::spawn_with_options(
+            path,
+            WorkerOptions::new(
+                Duration::from_millis(300),
+                Duration::from_secs(1),
+                abandoned,
+            ),
+        );
+        next.send(DbRequest::Tables { ticket: 2 });
+        let got = wait_for(&next, 1, Duration::from_secs(2));
+        assert!(
+            matches!(
+                &got[..],
+                [DbResponse {
+                    ticket: 2,
+                    reply: DbReply::Tables(Err(SqlError::Open(_)))
+                }]
+            ),
+            "{got:?}"
+        );
+        let start = Instant::now();
+        while !done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done.load(Ordering::SeqCst));
+        assert_eq!(abandoned.load(Ordering::SeqCst), 1);
     }
 
     #[test]

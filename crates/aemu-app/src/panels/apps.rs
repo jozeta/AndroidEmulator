@@ -603,6 +603,7 @@ mod tests {
             debuggable: Some(debuggable),
             permissions: vec![],
             ops: vec![],
+            cut: false,
         }
     }
 

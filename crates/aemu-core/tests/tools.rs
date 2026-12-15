@@ -507,7 +507,7 @@ fn tool_commands_need_a_running_device() {
     h.quit(true);
 }
 
-/// The fake device answers the file read (`sh -c 'cat -- "$0" && printf %s "$1"'`)
+/// The fake device answers the file read (`sh -c 'cat -- "$1" && printf %s "$2"' sh ...`)
 /// with the start of an APK, then the marker it was given (the last argument).
 fn cat_pk() -> AdbRule {
     AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "PK\u{3}\u{4}")
@@ -584,7 +584,26 @@ fn app_detail_reads_the_info_card_from_dumpsys() {
     assert!(log_text(&h).contains("'run-as' 'com.example.notes' 'true'"));
     assert_eq!(detail.permissions.len(), 4);
     assert_eq!(detail.ops.len(), 3);
+    assert!(!detail.cut);
     assert!(log_text(&h).contains("'dumpsys' 'package' 'com.example.notes'"));
+    h.quit(true);
+}
+
+#[test]
+fn an_app_report_over_its_cap_makes_a_partial_card() {
+    let mut h = Harness::new();
+    let fixture = aemu_testkit::fixtures::DUMPSYS_PACKAGE_NOTES;
+    let script = format!("cat <<'EOF'\n{fixture}EOF\nyes x | head -c 3145728");
+    h.with_adb(&permission_rules(
+        AdbRule::ok("*exec-out*\"'dumpsys' 'package'\"*", "").then(&script),
+    ));
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::AppDetail("com.example.notes".into()));
+    let ToolUpdate::AppDetail(detail) = h.wait_tool(&id, any_update) else {
+        panic!("expected the detail");
+    };
+    assert_eq!(detail.info.version_name, "1.4.2");
+    assert!(detail.cut);
     h.quit(true);
 }
 
@@ -1023,7 +1042,7 @@ fn pull_folder_extracts_with_our_own_code_and_skips_links() {
     }
     assert!(
         log_text(&h).contains(
-            "exec-out 'sh' '-c' 'tar -cf - -C \"$0\" -- \"$1\" 2>/dev/null' '/sdcard' './Pics'"
+            "exec-out 'sh' '-c' 'tar -cf - -C \"$1\" -- \"$2\" 2>/dev/null' 'sh' '/sdcard' './Pics'"
         ),
         "{}",
         log_text(&h)
@@ -2207,7 +2226,7 @@ fn quitting_ends_a_shell_client_that_ignores_the_hangup_before_it_returns() {
     let mut h = Harness::new();
     let shell_pid = h.tmp.path().join("shell.pid");
     h.with_adb(&[AdbRule::ok("*\"shell -t -t\"*", "").then(&format!(
-        "trap '' HUP; echo $$ > '{}'; while :; do sleep 0.1; done",
+        "trap '' HUP; echo $$ > '{}'; i=0; while [ $i -lt 60 ] && kill -0 $PPID 2>/dev/null; do sleep 1; i=$((i+1)); done",
         shell_pid.display()
     ))]);
     let id = h.running(DeviceKind::Research);
@@ -3419,6 +3438,31 @@ fn system_roots_are_not_searched() {
         }
     }
     assert!(!log_text(&h).contains("exec-out"));
+    h.quit(true);
+}
+
+#[test]
+fn system_roots_are_not_searched_for_recent_files() {
+    let mut h = Harness::new();
+    h.with_adb(&[]);
+    let id = h.running(DeviceKind::Research);
+    for dir in ["/", "/proc", "/sys/kernel", "/dev"] {
+        tool(
+            &h,
+            &id,
+            ToolCommand::RecentFiles {
+                dir: dir.into(),
+                minutes: 5,
+            },
+        );
+        match h.wait_tool(&id, any_update) {
+            ToolUpdate::Failed(e) => {
+                assert_eq!(e.title, "Pick a folder with app or user files", "{dir}")
+            }
+            other => panic!("expected a failure for {dir}, got {other:?}"),
+        }
+    }
+    assert!(!log_text(&h).contains("'find'"));
     h.quit(true);
 }
 

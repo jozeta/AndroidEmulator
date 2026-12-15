@@ -337,6 +337,13 @@ pub fn ui(
     actions
 }
 
+/// Said when the device's report was longer than its cap.
+fn partial_note(detail: &AppDetail) -> Option<&'static str> {
+    detail.cut.then_some(
+        "Partial: the device's report was longer than the limit, so some details, permissions or app ops may be missing.",
+    )
+}
+
 fn loaded(
     ui: &mut Ui,
     detail: &AppDetail,
@@ -348,6 +355,10 @@ fn loaded(
     if info.tampered {
         let bad = palette_of(ui).bad;
         ui.add(Label::new(RichText::new(TAMPERED).color(bad)).wrap());
+        ui.add_space(4.0);
+    }
+    if let Some(note) = partial_note(detail) {
+        muted(ui, note);
         ui.add_space(4.0);
     }
     ui.horizontal_wrapped(|ui| {
@@ -645,6 +656,21 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_report_says_the_card_may_be_partial() {
+        let mut detail = AppDetail {
+            info: empty(),
+            debuggable: None,
+            permissions: vec![],
+            ops: vec![],
+            cut: false,
+        };
+        assert_eq!(partial_note(&detail), None);
+        detail.cut = true;
+        let note = partial_note(&detail).unwrap();
+        assert!(note.starts_with("Partial"), "{note}");
+    }
+
+    #[test]
     fn the_view_draws_in_every_state_with_a_back_button() {
         let ctx = egui::Context::default();
         let detail = AppDetail {
@@ -652,6 +678,7 @@ mod tests {
             debuggable: None,
             permissions: vec![],
             ops: vec![],
+            cut: false,
         };
         let states = [
             DetailState::Loading,
@@ -712,6 +739,7 @@ mod tests {
             debuggable: None,
             permissions: vec![perm("android.permission.CAMERA", PermKind::Runtime)],
             ops: vec![],
+            cut: false,
         };
         let mut view = DetailView {
             state: DetailState::Loaded(Box::new(detail)),
@@ -798,6 +826,7 @@ mod tests {
             debuggable: Some(true),
             permissions: vec![],
             ops: vec![],
+            cut: false,
         };
         let mut view = DetailView {
             state: DetailState::Loaded(Box::new(detail)),
@@ -826,6 +855,7 @@ mod tests {
                 name: "CAMERA".into(),
                 mode: "allow".into(),
             }],
+            cut: false,
         };
         let mut view = DetailView {
             state: DetailState::Loaded(Box::new(detail)),

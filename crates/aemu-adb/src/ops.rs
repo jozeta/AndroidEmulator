@@ -36,6 +36,23 @@ pub struct CappedOutput {
     pub truncated: bool,
 }
 
+/// A device report read up to a cap, as lossy UTF-8 text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CappedText {
+    pub text: String,
+    /// The report was longer than the cap: what is missing was left out.
+    pub cut: bool,
+}
+
+impl From<CappedOutput> for CappedText {
+    fn from(out: CappedOutput) -> Self {
+        CappedText {
+            text: String::from_utf8_lossy(&out.bytes).into_owned(),
+            cut: out.truncated,
+        }
+    }
+}
+
 /// How much a transfer from the device may write on this computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferLimits {
@@ -155,6 +172,12 @@ printf '\000%s\000' "$d"
 $t find "$d" -type f -exec sh -c 'p=$1; shift; for f; do h=$(grep -InEi -e "$p" -- "$f" 2>/dev/null | tr -d "\000"); [ -n "$h" ] && printf "\000%s\000%s\n" "$f" "$h"; done; :' sh "$P" {} + 2>/dev/null
 printf %s "$m$?""#;
 
+/// The status [`GREP_SCRIPT`] ends with when the folder can't be entered.
+pub const GREP_STATUS_NO_FOLDER: u32 = 97;
+/// The status [`GREP_SCRIPT`] ends with when the folder is (or resolves to)
+/// `/`, `/proc`, `/sys` or `/dev`.
+pub const GREP_STATUS_REFUSED: u32 = 98;
+
 /// Most output bytes of [`Adb::grep_secrets`] kept.
 pub const GREP_CAP: usize = 1024 * 1024;
 /// Longest [`Adb::grep_secrets`] runs.
@@ -252,18 +275,6 @@ pub fn protected_path(p: &str) -> bool {
     plain_components(p).is_none_or(|c| !in_user_area(&c))
 }
 
-/// Unicode format characters (category Cf): bidi controls, zero-width and
-/// joiner characters, the soft hyphen, the byte-order mark and tag characters.
-/// They make a name look like another one.
-fn is_format_char(c: char) -> bool {
-    matches!(c,
-        '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}' | '\u{891}' | '\u{8e2}'
-        | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
-        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{1d173}'..='\u{1d17a}'
-        | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
-}
-
 /// `/a/b` of the first parts of a path's aliases: shared storage and an app's
 /// data folder have more than one name.
 fn canonical_alias(p: &str) -> String {
@@ -291,14 +302,17 @@ pub fn same_place(a: &str, b: &str) -> bool {
 
 /// Whether `n` can be the name of one file or folder: 1 to 255 bytes, not `.`
 /// or `..`, no `/`, no control character (NUL, CR, LF and the rest) and no
-/// invisible format character (bidi controls, zero-width characters).
+/// invisible character (bidi controls, zero-width characters and the rest of
+/// [`crate::is_invisible_format`]).
 pub fn valid_entry_name(n: &str) -> bool {
     !n.is_empty()
         && n.len() <= 255
         && n != "."
         && n != ".."
         && !n.contains('/')
-        && !n.chars().any(|c| c.is_control() || is_format_char(c))
+        && !n
+            .chars()
+            .any(|c| c.is_control() || crate::plain::is_invisible_format(c))
 }
 
 /// `path` as the plain form the device is given (no empty parts), after the
@@ -417,9 +431,18 @@ fn last_message_line(s: &str) -> String {
     trim_to(line.unwrap_or(""), MAX_REASON)
 }
 
+/// The first non-empty line of device output, as plain text (see
+/// [`crate::sanitize_line`]) and at most [`MAX_REASON`] bytes.
 fn first_nonempty_line(s: &str) -> String {
     let line = s.lines().map(str::trim).find(|l| !l.is_empty());
-    trim_to(line.unwrap_or(""), MAX_REASON)
+    trim_to(&crate::sanitize_line(line.unwrap_or(""), false), MAX_REASON)
+}
+
+/// Whether a search may not start in `dir`: the root, `/proc`, `/sys`, `/dev`
+/// (and below), or a path with `.` or `..` parts.
+fn system_tree(dir: &str) -> bool {
+    plain_components(dir)
+        .is_none_or(|c| matches!(c.first(), None | Some(&("proc" | "sys" | "dev"))))
 }
 
 impl Adb {
@@ -532,7 +555,7 @@ impl Adb {
     }
 
     /// `dumpsys package <pkg>`, at most [`MAX_DUMP_BYTES`] of it (lossy text).
-    pub async fn app_dump(&self, serial: &str, pkg: &str) -> Result<String, AdbError> {
+    pub async fn app_dump(&self, serial: &str, pkg: &str) -> Result<CappedText, AdbError> {
         validate_serial(serial)?;
         validate_package(pkg)?;
         let out = self
@@ -543,7 +566,7 @@ impl Adb {
                 DUMP_TIMEOUT,
             )
             .await?;
-        Ok(String::from_utf8_lossy(&out.bytes).into_owned())
+        Ok(out.into())
     }
 
     /// `pm grant|revoke <pkg> <permission>`. The device refuses permissions
@@ -586,7 +609,7 @@ impl Adb {
     }
 
     /// `cmd appops get <pkg>`, at most 256 KiB of it (lossy text).
-    pub async fn app_ops(&self, serial: &str, pkg: &str) -> Result<String, AdbError> {
+    pub async fn app_ops(&self, serial: &str, pkg: &str) -> Result<CappedText, AdbError> {
         validate_serial(serial)?;
         validate_package(pkg)?;
         let out = self
@@ -597,7 +620,7 @@ impl Adb {
                 DUMP_TIMEOUT,
             )
             .await?;
-        Ok(String::from_utf8_lossy(&out.bytes).into_owned())
+        Ok(out.into())
     }
 
     /// A failed run, or one that printed an exception (older `pm` exits 0
@@ -697,7 +720,8 @@ impl Adb {
     /// Files under `dir` changed in the last `minutes` (1 to 10 080): `find
     /// <dir> -type f -mmin -<minutes> -exec ls -labZ {} +`, newest first,
     /// capped at [`MAX_ITEMS`]. A partly unreadable tree still returns what
-    /// could be read.
+    /// could be read. `/`, `/proc`, `/sys` and `/dev` are refused
+    /// ([`AdbError::ProtectedPath`]), as by the secrets search.
     pub async fn find_recent(
         &self,
         serial: &str,
@@ -709,6 +733,9 @@ impl Adb {
         validate_remote_path(dir)?;
         if !(1..=MAX_RECENT_MINUTES).contains(&minutes) {
             return Err(AdbError::InvalidArgument);
+        }
+        if system_tree(dir) {
+            return Err(AdbError::ProtectedPath);
         }
         let prefix = checked_prefix(prefix)?;
         let age = format!("-{minutes}");
@@ -755,14 +782,21 @@ impl Adb {
         })
     }
 
-    /// Searches the files under `dir` with the device's `grep` (`grep
-    /// -rIniEH <grep_args> -- <dir>`), keeping at most [`GREP_CAP`] bytes of
-    /// its output and stopping after [`GREP_TIMEOUT`]. Hits come as
-    /// `path:line:text`; error lines are mixed in (exec-out has one stream).
-    /// A device script prints `marker` and grep's exit status after the
-    /// output (`marker` is 1 to 64 letters and digits, new at every call): its
-    /// absence means the search itself didn't run (for example `run-as` was
-    /// refused) and what came is the error text. Callers pass
+    /// Searches the regular files under `dir` with the device's `grep`, in one
+    /// device script ([`GREP_SCRIPT`]), keeping at most [`GREP_CAP`] bytes of
+    /// its output and stopping after [`GREP_TIMEOUT`] (the device side stops
+    /// itself after 55 s with `timeout` where it has one).
+    ///
+    /// The output is NUL-framed: first `NUL <resolved folder> NUL`, then for
+    /// each file with a hit `NUL <path> NUL` and `grep -n`'s `line:text` rows
+    /// (NULs removed from them, so file contents can't forge a frame). Errors
+    /// go to `/dev/null`. The script ends with `marker` and a status: `find`'s
+    /// exit status (124 when `timeout` stopped it),
+    /// [`GREP_STATUS_NO_FOLDER`] when the folder can't be entered, or
+    /// [`GREP_STATUS_REFUSED`] when it resolves to `/`, `/proc`, `/sys` or
+    /// `/dev`. `marker` is 1 to 64 letters and digits, new at every call; its
+    /// absence means the script didn't run to its end (for example `run-as`
+    /// was refused) and what came is error text. Callers pass
     /// `secrets::grep_args()`; `prefix` is empty or `run-as <package>`.
     pub async fn grep_secrets(
         &self,
@@ -1476,9 +1510,10 @@ mod tests {
         let fixture = aemu_testkit::fixtures::DUMPSYS_PACKAGE_NOTES;
         let script = format!("cat <<'EOF'\n{fixture}EOF\nyes x | head -c 3145728");
         let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*exec-out*", "").then(&script)]);
-        let text = adb.app_dump(S, "com.example.notes").await.expect("dump");
-        assert_eq!(text.len(), MAX_DUMP_BYTES);
-        let info = parse_dumpsys_package(&text, "com.example.notes").expect("still parses");
+        let dump = adb.app_dump(S, "com.example.notes").await.expect("dump");
+        assert_eq!(dump.text.len(), MAX_DUMP_BYTES);
+        assert!(dump.cut);
+        let info = parse_dumpsys_package(&dump.text, "com.example.notes").expect("still parses");
         assert_eq!(info.version_code, 42);
     }
 
@@ -1486,14 +1521,29 @@ mod tests {
     async fn app_dump_asks_dumpsys_package() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*exec-out*", "Packages:\n")]);
-        assert_eq!(
-            adb.app_dump(S, "com.example.notes").await.expect("dump"),
-            "Packages:\n"
-        );
+        let dump = adb.app_dump(S, "com.example.notes").await.expect("dump");
+        assert_eq!(dump.text, "Packages:\n");
+        assert!(!dump.cut);
         assert!(ends(
             &argv(&log),
             &["'dumpsys'", "'package'", "'com.example.notes'"]
         ));
+    }
+
+    /// A report longer than its cap is kept up to the cap and says so.
+    #[tokio::test]
+    async fn app_dump_and_app_ops_say_when_they_were_cut() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "").then("head -c 3000000 /dev/zero | tr '\\000' x")],
+        );
+        let dump = adb.app_dump(S, "com.example.notes").await.expect("dump");
+        assert!(dump.cut);
+        assert_eq!(dump.text.len(), crate::MAX_DUMP_BYTES);
+        let ops = adb.app_ops(S, "com.example.notes").await.expect("ops");
+        assert!(ops.cut);
+        assert_eq!(ops.text.len(), MAX_APP_OPS_BYTES);
     }
 
     const GRANT_REFUSAL: &str = "Exception occurred while executing 'grant':\njava.lang.SecurityException: Permission android.permission.INTERNET requested by com.example.notes is not a changeable permission type\n";
@@ -1616,8 +1666,9 @@ mod tests {
                 aemu_testkit::fixtures::APPOPS_GET_NOTES,
             )],
         );
-        let text = adb.app_ops(S, "com.example.notes").await.expect("ops");
-        assert!(text.contains("COARSE_LOCATION: ignore"));
+        let ops = adb.app_ops(S, "com.example.notes").await.expect("ops");
+        assert!(ops.text.contains("COARSE_LOCATION: ignore"));
+        assert!(!ops.cut);
         assert!(ends(
             &argv(&log),
             &["'cmd'", "'appops'", "'get'", "'com.example.notes'"]
@@ -1961,6 +2012,74 @@ mod tests {
         adb.find_recent(S, &[], "/sdcard", 1).await.expect("min");
     }
 
+    /// Like the secrets search, a recent-files search never starts in the
+    /// root or the kernel's own trees.
+    #[tokio::test]
+    async fn find_recent_refuses_system_roots_before_adb() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[AdbRule::ok("*'find'*", FIND_RECENT_LS)]);
+        for dir in [
+            "/",
+            "//",
+            "/proc",
+            "/proc/1",
+            "/sys/",
+            "/dev",
+            "/sdcard/../proc",
+        ] {
+            let r = adb.find_recent(S, &[], dir, 5).await;
+            assert!(matches!(r, Err(AdbError::ProtectedPath)), "{dir}: {r:?}");
+        }
+        assert!(argv(&log).is_empty());
+        // Names that only start like a system tree are fine.
+        adb.find_recent(S, &[], "/sdcard/proc", 5)
+            .await
+            .expect("ok");
+        adb.find_recent(S, &[], "/devices", 5).await.expect("ok");
+    }
+
+    /// The device's error text reaches the user as plain text.
+    #[tokio::test]
+    async fn device_errors_are_plain_text() {
+        let hostile = r"printf 'ls: \033[31mno\342\200\256pe\n' >&2";
+        let plain = |err: AdbError| match err {
+            AdbError::DeviceRefused { reason } => {
+                assert!(
+                    !reason.contains('\u{1b}') && !reason.contains('\u{202e}'),
+                    "{reason:?}"
+                );
+                assert!(reason.contains("\u{241b}[31mnope"), "{reason:?}");
+            }
+            other => panic!("{other:?}"),
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*'ls'*", "").exit(1).then(hostile)],
+        );
+        plain(adb.list_dir(S, &[], "/sdcard").await.expect_err("refused"));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*'find'*", "").exit(1).then(hostile)],
+        );
+        plain(
+            adb.find_recent(S, &[], "/sdcard", 5)
+                .await
+                .expect_err("refused"),
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*'sh'*", "").exit(1).then(hostile)],
+        );
+        plain(
+            adb.fs_op(S, &[], FsOp::Delete("/sdcard/a".into()))
+                .await
+                .expect_err("refused"),
+        );
+    }
+
     #[tokio::test]
     async fn find_recent_says_when_the_output_hit_its_limit() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -2106,10 +2225,13 @@ mod tests {
     fn the_search_script_refuses_system_roots_and_missing_folders() {
         let tmp = tempfile::tempdir().expect("tempdir");
         for (root, status) in [
-            ("/", "MK98"),
-            ("/dev", "MK98"),
-            ("/dev/../dev", "MK98"),
-            ("/no/such/folder/at/all", "MK97"),
+            ("/", format!("MK{GREP_STATUS_REFUSED}")),
+            ("/dev", format!("MK{GREP_STATUS_REFUSED}")),
+            ("/dev/../dev", format!("MK{GREP_STATUS_REFUSED}")),
+            (
+                "/no/such/folder/at/all",
+                format!("MK{GREP_STATUS_NO_FOLDER}"),
+            ),
         ] {
             let out = run_search_script(tmp.path(), root);
             assert_eq!(String::from_utf8_lossy(&out), status, "{root}");
@@ -2597,10 +2719,27 @@ drwxr-xr-x root root 4096 2024-01-01 10:00 d\n\
             "a\u{2066}b",
             "a\u{00ad}b",
             "a\u{e0020}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{34f}b",
         ] {
             assert!(!valid_entry_name(bad), "{bad:?}");
         }
         assert!(valid_entry_name("n\u{e5}me \u{1f600}"));
+    }
+
+    /// One rule for names and shown text: whatever a name may not hold is
+    /// also dropped from shown device text.
+    #[test]
+    fn names_and_shown_text_share_one_invisible_set() {
+        for c in (0..=0x10ffff_u32).filter_map(char::from_u32) {
+            if c.is_control() || c == '/' {
+                continue;
+            }
+            let shown = crate::sanitize_line(&format!("a{c}b"), true) == "ab";
+            let refused = !valid_entry_name(&format!("a{c}b"));
+            assert_eq!(shown, refused, "U+{:04X}", c as u32);
+        }
     }
 
     #[tokio::test]

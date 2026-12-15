@@ -465,3 +465,20 @@ async fn run(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// aemu-sqlite keeps its own copy of the invisible-character rule (it
+    /// doesn't depend on aemu-adb): both must drop the same characters.
+    #[test]
+    fn device_and_database_text_drop_the_same_invisible_characters() {
+        for c in (0..=0x10ffff_u32).filter_map(char::from_u32) {
+            assert_eq!(
+                aemu_adb::is_invisible_format(c),
+                aemu_sqlite::is_invisible_format(c),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+    }
+}

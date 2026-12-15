@@ -514,7 +514,7 @@ mod tests {
     async fn ignoring_hangup(dir: &Path) -> (PtySession, String) {
         let pidfile = dir.join("pid");
         let body = format!(
-            "trap '' HUP\necho $$ > '{}'\necho up\nwhile :; do sleep 0.1; done",
+            "trap '' HUP\necho $$ > '{}'\necho up\ni=0\nwhile [ $i -lt 60 ] && kill -0 $PPID 2>/dev/null; do sleep 1; i=$((i+1)); done",
             pidfile.display()
         );
         let (adb, _) = adb(dir, &body);

@@ -603,7 +603,8 @@ fn run_pragma(conn: &Connection, sql: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Reads at most `max_rows` rows (and [`MAX_RESULT_BYTES`] of cell text).
+/// Reads at most `max_rows` rows (and [`MAX_RESULT_BYTES`] of cells, see
+/// [`cell_cost`]).
 fn collect<P: rusqlite::Params>(
     stmt: &mut Statement<'_>,
     params: P,
@@ -625,16 +626,23 @@ fn collect<P: rusqlite::Params>(
         let mut cells = Vec::with_capacity(width);
         for i in 0..width {
             let cell = cell_of(row.get_ref(i)?);
-            bytes += match &cell {
-                Cell::Text(t) => t.len(),
-                Cell::Blob { preview, .. } => preview.len(),
-                _ => 8,
-            };
+            bytes += cell_cost(&cell);
             cells.push(cell);
         }
         out.rows.push(cells);
     }
     Ok(out)
+}
+
+/// What a cell counts toward [`MAX_RESULT_BYTES`]: its own size plus its
+/// text, so many empty cells add up too.
+fn cell_cost(cell: &Cell) -> usize {
+    std::mem::size_of::<Cell>()
+        + match cell {
+            Cell::Text(t) => t.len(),
+            Cell::Blob { preview, .. } => preview.len(),
+            Cell::Null | Cell::Int(_) | Cell::Real(_) => 0,
+        }
 }
 
 fn cell_of(value: ValueRef<'_>) -> Cell {
@@ -673,21 +681,29 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Characters that show nothing but change how text reads (the same set as
-/// aemu-adb's device-text rule): direction marks and overrides, zero-width
-/// characters, the byte order mark, soft hyphens, tag characters, invisible
-/// operators and the Unicode line and paragraph separators.
-fn is_invisible_format(c: char) -> bool {
+/// Characters that show nothing but change how text reads: a copy of
+/// aemu-adb's `is_invisible_format` (this crate doesn't depend on aemu-adb),
+/// held equal by a test in aemu-core.
+pub fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'
             | '\u{34f}'
+            | '\u{600}'..='\u{605}'
             | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
             | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
             | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}'
     )
 }
@@ -756,6 +772,22 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::Instant;
+
+    /// Every cell counts at least its own size toward the result cap, so a
+    /// result of many empty or NULL cells can't grow without bound.
+    #[test]
+    fn every_cell_counts_its_own_size() {
+        let size = std::mem::size_of::<Cell>();
+        assert_eq!(cell_cost(&Cell::Null), size);
+        assert_eq!(cell_cost(&Cell::Int(1)), size);
+        assert_eq!(cell_cost(&Cell::Text(String::new())), size);
+        assert_eq!(cell_cost(&Cell::Text("abc".into())), size + 3);
+        let blob = Cell::Blob {
+            len: 9,
+            preview: "0a0b".into(),
+        };
+        assert_eq!(cell_cost(&blob), size + 4);
+    }
 
     /// A database built with a separate, writable connection.
     fn fixture(dir: &Path, sql: &str) -> PathBuf {

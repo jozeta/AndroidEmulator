@@ -29,17 +29,17 @@ const DIR_PREFIX: &str = "db-";
 const DB_IDLE: Duration = Duration::from_secs(30);
 
 /// The device script that reads the database file, checking and reading in
-/// one go so nothing can change between the two: `$0` is the path, `$1` the
-/// marker printed after a successful `cat`, `$2` the one printed (alone)
-/// when the path isn't a regular file.
+/// one go so nothing can change between the two: `$1` is the path, `$2` the
+/// marker printed after a successful `cat`, `$3` the one printed (alone)
+/// when the path isn't a regular file (`$0` is the placeholder `sh`).
 const DB_MAIN_SCRIPT: &str =
-    r#"if [ -f "$0" ]; then cat -- "$0" && printf %s "$1"; else printf %s "$2"; fi"#;
+    r#"if [ -f "$1" ]; then cat -- "$1" && printf %s "$2"; else printf %s "$3"; fi"#;
 
-/// The device script that reads the `-wal` (`$0`, its full path): `$1` ends
-/// a successful `cat`, `$2` alone says it isn't a regular file (a link
-/// included), `$3` alone that there is none. The device's `-shm` is never
+/// The device script that reads the `-wal` (`$1`, its full path): `$2` ends
+/// a successful `cat`, `$3` alone says it isn't a regular file (a link
+/// included), `$4` alone that there is none (`$0` is the placeholder `sh`). The device's `-shm` is never
 /// read (SQLite makes its own beside the copy).
-const DB_WAL_SCRIPT: &str = r#"if [ -L "$0" ]; then printf %s "$2"; elif [ -f "$0" ]; then cat -- "$0" && printf %s "$1"; elif [ -e "$0" ]; then printf %s "$2"; else printf %s "$3"; fi"#;
+const DB_WAL_SCRIPT: &str = r#"if [ -L "$1" ]; then printf %s "$3"; elif [ -f "$1" ]; then cat -- "$1" && printf %s "$2"; elif [ -e "$1" ]; then printf %s "$3"; else printf %s "$4"; fi"#;
 
 /// Said when the `-wal` isn't copied.
 const WAL_NOT_REGULAR: &str = "Opened without the database's -wal file: it isn't a regular file, so the latest changes may be missing.";
@@ -152,6 +152,23 @@ fn file_name_of(remote: &str) -> String {
     )
 }
 
+/// The `exec-out` arguments of a part's script (see [`DB_MAIN_SCRIPT`],
+/// [`DB_WAL_SCRIPT`]); the main file's script has no `missing` marker.
+fn fetch_args<'a>(
+    part: Part,
+    remote: &'a str,
+    ok: &'a str,
+    not_regular: &'a str,
+    missing: &'a str,
+) -> Vec<&'a str> {
+    let mut call = vec!["sh", "-c"];
+    match part {
+        Part::Main => call.extend([DB_MAIN_SCRIPT, "sh", remote, ok, not_regular]),
+        Part::Wal => call.extend([DB_WAL_SCRIPT, "sh", remote, ok, not_regular, missing]),
+    }
+    call
+}
+
 /// How one file's copy ended, when it didn't succeed.
 enum Fetch {
     /// Over the room left: nothing is kept.
@@ -188,11 +205,7 @@ async fn fetch(
     name: &str,
 ) -> Result<u64, Fetch> {
     let (ok, not_regular, missing) = (fresh_marker(), fresh_marker(), fresh_marker());
-    let mut call = vec!["sh", "-c"];
-    match part {
-        Part::Main => call.extend([DB_MAIN_SCRIPT, remote, &ok, &not_regular]),
-        Part::Wal => call.extend([DB_WAL_SCRIPT, remote, &ok, &not_regular, &missing]),
-    }
+    let call = fetch_args(part, remote, &ok, &not_regular, &missing);
     let argv = access.wrap(&call);
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
     let limits = TransferLimits {
@@ -397,6 +410,32 @@ mod tests {
     }
 
     const IDLE: Duration = Duration::from_secs(30);
+
+    /// The scripts take a placeholder `sh` as `$0` and their values from
+    /// `$1` on, like every device script.
+    #[test]
+    fn the_copy_scripts_take_their_values_from_one_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("a.db");
+        std::fs::write(&db, "DATA").unwrap();
+        let db = db.to_str().unwrap();
+        let wal = format!("{db}-wal");
+        let run = |args: &[&str]| {
+            assert_eq!(&args[..2], ["sh", "-c"], "{args:?}");
+            assert_eq!(args[3], "sh", "{args:?}");
+            assert!(!args[2].contains("$0"), "{}", args[2]);
+            let out = std::process::Command::new(args[0])
+                .args(&args[1..])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(run(&fetch_args(Part::Main, db, "OK", "NR", "MS")), "DATAOK");
+        assert_eq!(run(&fetch_args(Part::Wal, &wal, "OK", "NR", "MS")), "MS");
+        let folder = dir.path().to_str().unwrap();
+        assert_eq!(run(&fetch_args(Part::Main, folder, "OK", "NR", "MS")), "NR");
+        assert_eq!(run(&fetch_args(Part::Wal, folder, "OK", "NR", "MS")), "NR");
+    }
 
     fn target_with(dir: &Path, rules: &[AdbRule]) -> (Target, PathBuf) {
         let (bin, log) = scripted_adb(dir, rules);

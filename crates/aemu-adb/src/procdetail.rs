@@ -96,12 +96,14 @@ pub struct ProcSections {
     pub cut: bool,
 }
 
-/// The device script: `$0` is the pid, `$1` the marker. Each section is
+/// The device script: `$1` is the pid, `$2` the most fds and net-table lines
+/// read ([`SCRIPT_CAP`]), `$3` the marker (`$0` is the placeholder `sh`, as
+/// in every device script). Each section is
 /// preceded by a newline, the marker and its name; `end` closes the output,
 /// so cut-off output is noticed. The command line has its NULs turned into
 /// spaces; open files are read one by one and framed with NULs (a file name
 /// can hold a newline, never a NUL), so no name can forge another entry.
-const DETAIL_SCRIPT: &str = r#"p="$0"; m="$1"
+const DETAIL_SCRIPT: &str = r#"p="$1"; k="$2"; m="$3"
 s() { printf '\n%s%s\n' "$m" "$1"; }
 nm() { x=$(tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline" | head -c 4096); [ -n "$x" ] || x=$(head -c 256 "/proc/$1/comm" 2>/dev/null); printf %s "$x"; }
 s cmdline; nm "$p"
@@ -110,9 +112,9 @@ s parent; pp=$(grep '^PPid:' "/proc/$p/status" 2>/dev/null | tr -dc '0-9'); [ -n
 s fdacc; if ls "/proc/$p/fd" >/dev/null 2>&1; then printf ok; else printf denied; fi
 fds=$(ls "/proc/$p/fd" 2>/dev/null | sort -n 2>/dev/null || ls "/proc/$p/fd" 2>/dev/null)
 s fdtotal; printf '%s\n' "$fds" | grep -c .
-s fd; c=0; for n in $fds; do c=$((c+1)); [ "$c" -gt 3000 ] && break; f="/proc/$p/fd/$n"; [ -L "$f" ] || continue; printf '%s -> %s\000' "$n" "$(readlink "$f")"; done
+s fd; c=0; for n in $fds; do c=$((c+1)); [ "$c" -gt "$k" ] && break; f="/proc/$p/fd/$n"; [ -L "$f" ] || continue; printf '%s -> %s\000' "$n" "$(readlink "$f")"; done
 s uidpk; u=$(sed -n 's/^Uid:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "/proc/$p/status" 2>/dev/null | head -n 1); [ -n "$u" ] && cmd package list packages -U --uid "$u" 2>/dev/null | head -n 40
-for t in tcp tcp6 udp udp6; do s $t; head -n 3000 "/proc/$p/net/$t" 2>/dev/null; done
+for t in tcp tcp6 udp udp6; do s $t; head -n "$k" "/proc/$p/net/$t" 2>/dev/null; done
 s end"#;
 
 /// Most lines of a net table read.
@@ -381,10 +383,11 @@ impl Adb {
             return Err(AdbError::InvalidArgument);
         }
         let pid_arg = pid.to_string();
+        let cap_arg = SCRIPT_CAP.to_string();
         let out = self
             .exec_out_bytes(
                 serial,
-                &["sh", "-c", DETAIL_SCRIPT, &pid_arg, marker],
+                &["sh", "-c", DETAIL_SCRIPT, "sh", &pid_arg, &cap_arg, marker],
                 DETAIL_CAP,
                 DETAIL_TIMEOUT,
             )
@@ -712,9 +715,28 @@ junk\npackage:com.a.one uid:10200\n";
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_script_gets_a_placeholder_name_the_pid_the_cap_and_the_marker() {
+        use aemu_testkit::scripts::{argv, scripted_adb};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (bin, log) = scripted_adb(tmp.path(), &[]);
+        let adb = Adb::new(bin, 5137, vec![]);
+        let _ = adb.process_detail("emulator-5554", 5, M).await;
+        let a = argv(&log);
+        let cap = format!("'{SCRIPT_CAP}'");
+        let marker = format!("'{M}'");
+        assert!(
+            a.ends_with(&["'sh'".into(), "'5'".into(), cap, marker]),
+            "{a:?}"
+        );
+        assert!(!DETAIL_SCRIPT.contains(&SCRIPT_CAP.to_string()));
+        assert!(!DETAIL_SCRIPT.contains("$0"));
+    }
+
     #[test]
     fn the_script_takes_pid_and_marker_as_arguments() {
-        assert!(DETAIL_SCRIPT.contains(r#"p="$0"; m="$1""#));
+        assert!(DETAIL_SCRIPT.contains(r#"p="$1"; k="$2"; m="$3""#));
         assert!(SECTION_NAMES.len() == 12);
         assert!(
             DETAIL_SCRIPT.contains("sort -n"),

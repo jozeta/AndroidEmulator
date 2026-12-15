@@ -275,9 +275,15 @@ pub(super) fn publish(part: &Path, dir: &Path, name: &str) -> std::io::Result<Pa
     Ok(dest)
 }
 
-/// The device script that reads one file: `$0` is the path (after `--` it
-/// can't be an option), `$1` the marker printed only when `cat` succeeded.
-const FILE_CAT_SCRIPT: &str = r#"cat -- "$0" && printf %s "$1""#;
+/// The device script that reads one file: `$1` is the path (after `--` it
+/// can't be an option), `$2` the marker printed only when `cat` succeeded.
+/// `$0` is the placeholder `sh`, as in every device script.
+const FILE_CAT_SCRIPT: &str = r#"cat -- "$1" && printf %s "$2""#;
+
+/// The `exec-out` arguments that read `remote` (see [`FILE_CAT_SCRIPT`]).
+fn file_cat_args<'a>(remote: &'a str, marker: &'a str) -> Vec<&'a str> {
+    vec!["sh", "-c", FILE_CAT_SCRIPT, "sh", remote, marker]
+}
 
 /// 16 hex digits, different at every call (seeded by the OS per process).
 pub(super) fn fresh_marker() -> String {
@@ -356,7 +362,7 @@ pub(super) async fn pull_private(
     t.adb
         .exec_out_to_file_counted(
             &t.serial,
-            &["sh", "-c", FILE_CAT_SCRIPT, remote, &marker],
+            &file_cat_args(remote, &marker),
             &part,
             TransferLimits::DEFAULT,
             &t.progress,
@@ -637,10 +643,16 @@ pub(crate) const VIEW_CAP: usize = 4 * 1024 * 1024;
 /// The longest a read of the viewer's part of a file may take.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The device script that reads the start of a file: `$0` is the path (after
-/// `--` it can't be an option), `$1` the byte count, `$2` the marker printed
-/// only when `head` succeeded.
-const FILE_HEAD_SCRIPT: &str = r#"head -c "$1" -- "$0" && printf %s "$2""#;
+/// The device script that reads the start of a file: `$1` is the path (after
+/// `--` it can't be an option), `$2` the byte count, `$3` the marker printed
+/// only when `head` succeeded (`$0` is the placeholder `sh`).
+const FILE_HEAD_SCRIPT: &str = r#"head -c "$2" -- "$1" && printf %s "$3""#;
+
+/// The `exec-out` arguments that read the first `cap` bytes of `path` (see
+/// [`FILE_HEAD_SCRIPT`]).
+fn file_head_args<'a>(path: &'a str, cap: &'a str, marker: &'a str) -> Vec<&'a str> {
+    vec!["sh", "-c", FILE_HEAD_SCRIPT, "sh", path, cap, marker]
+}
 
 /// Reads the first [`VIEW_CAP`] bytes of `path` for the viewer, as the
 /// access that fits the path (`run-as` inside an app's data on Play Store).
@@ -654,8 +666,7 @@ pub(crate) async fn read_file(
     // One byte more than shown: a file of exactly the cap isn't "cut".
     let cap = (VIEW_CAP + 1).to_string();
     let marker = fresh_marker();
-    let argv =
-        DataAccess::for_path(&t, path).wrap(&["sh", "-c", FILE_HEAD_SCRIPT, path, &cap, &marker]);
+    let argv = DataAccess::for_path(&t, path).wrap(&file_head_args(path, &cap, &marker));
     let args: Vec<&str> = argv.iter().map(String::as_str).collect();
     let name = name_for_text(path);
     let out = t
@@ -712,16 +723,16 @@ pub(crate) async fn pull(
     }])
 }
 
-/// The device shell script that archives one folder: `$0` is the parent (an
-/// absolute path), `$1` the operand (`./<name>`). `--` ends the options, so a
+/// The device shell script that archives one folder: `$1` is the parent (an
+/// absolute path), `$2` the operand (`./<name>`), `$0` the placeholder `sh`. `--` ends the options, so a
 /// folder named like a `tar` option stays a name; errors (unreadable files)
 /// go to `/dev/null` so they can't end up inside the archive.
-const FOLDER_TAR_SCRIPT: &str = r#"tar -cf - -C "$0" -- "$1" 2>/dev/null"#;
+const FOLDER_TAR_SCRIPT: &str = r#"tar -cf - -C "$1" -- "$2" 2>/dev/null"#;
 
 /// The `exec-out` arguments that archive `parent/name` (see
 /// [`FOLDER_TAR_SCRIPT`]). `operand` is `./<name>`.
-fn folder_tar_args<'a>(parent: &'a str, operand: &'a str) -> [&'a str; 5] {
-    ["sh", "-c", FOLDER_TAR_SCRIPT, parent, operand]
+fn folder_tar_args<'a>(parent: &'a str, operand: &'a str) -> [&'a str; 6] {
+    ["sh", "-c", FOLDER_TAR_SCRIPT, "sh", parent, operand]
 }
 
 /// Pulls a folder as `tar` output through the capped exec-out path into a
@@ -941,6 +952,39 @@ async fn remove_partial(t: &Target, remote_dir: &str, local: &Path) -> ToolUpdat
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    /// Runs device-script arguments (`sh -c <script> ...`) with the local
+    /// shell in `dir`.
+    pub(crate) fn run_local(args: &[&str], dir: &std::path::Path) -> std::process::Output {
+        std::process::Command::new(args[0])
+            .args(&args[1..])
+            .current_dir(dir)
+            .output()
+            .unwrap()
+    }
+
+    /// Every device script is given a placeholder `sh` as `$0` and its
+    /// values from `$1` on, so no value is ever taken for the shell's name.
+    #[test]
+    fn device_scripts_take_their_values_from_one_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let path = file.to_str().unwrap();
+        let parent = dir.path().to_str().unwrap();
+        let cat = file_cat_args(path, "MK");
+        let head = file_head_args(path, "3", "MK");
+        let tar = folder_tar_args(parent, "./f.txt");
+        for args in [&cat[..], &head[..], &tar[..]] {
+            assert_eq!(&args[..2], ["sh", "-c"], "{args:?}");
+            assert_eq!(args[3], "sh", "{args:?}");
+            assert!(!args[2].contains("$0"), "{}", args[2]);
+        }
+        assert_eq!(run_local(&cat, dir.path()).stdout, b"helloMK");
+        assert_eq!(run_local(&head, dir.path()).stdout, b"helMK");
+        let out = run_local(&tar, dir.path());
+        assert!(out.status.success() && out.stdout.len() >= 512, "{out:?}");
+    }
 
     #[test]
     fn the_folder_script_treats_an_option_like_name_as_a_name() {

@@ -165,6 +165,15 @@ fn excerpt(text: &str, at: usize) -> String {
     aemu_adb::sanitize_line(&s, false)
 }
 
+/// Said when a search would start in `/`, `/proc`, `/sys` or `/dev`.
+fn root_refused() -> UserError {
+    uerr(
+        "Pick a folder with app or user files",
+        "A search doesn't run on /, /proc, /sys or /dev.",
+        "",
+    )
+}
+
 pub(crate) async fn recent_files(
     core: &SharedCore,
     id: &str,
@@ -178,6 +187,9 @@ pub(crate) async fn recent_files(
             "Use 1 minute to 1 week (10 080 minutes).",
             "",
         ));
+    }
+    if search_root_refused(dir) {
+        return Err(root_refused());
     }
     let t = target(core, id).await?;
     let prefix = DataAccess::for_path(&t, dir).prefix();
@@ -193,6 +205,7 @@ pub(crate) async fn recent_files(
             list_failure_next(t.kind, dir),
             reason,
         )),
+        Err(AdbError::ProtectedPath) => Err(root_refused()),
         Err(e) => Err(uerr(
             format!("Couldn't search {name}"),
             "Try again in a moment.",
@@ -235,8 +248,8 @@ fn under_root(path: &str, root: &str) -> bool {
 }
 
 /// Exit statuses of the search script (see `GREP_SCRIPT` in aemu-adb).
-const STATUS_NO_FOLDER: u32 = 97;
-const STATUS_REFUSED: u32 = 98;
+const STATUS_NO_FOLDER: u32 = aemu_adb::GREP_STATUS_NO_FOLDER;
+const STATUS_REFUSED: u32 = aemu_adb::GREP_STATUS_REFUSED;
 const STATUS_TIMED_OUT: u32 = 124;
 
 pub(crate) async fn search_secrets(
@@ -246,11 +259,7 @@ pub(crate) async fn search_secrets(
 ) -> Result<Vec<ToolUpdate>, UserError> {
     validate_remote_path(dir).map_err(|_| bad_path())?;
     if search_root_refused(dir) {
-        return Err(uerr(
-            "Pick a folder with app or user files",
-            "A search doesn't run on /, /proc, /sys or /dev.",
-            "",
-        ));
+        return Err(root_refused());
     }
     let t = target(core, id).await?;
     let prefix = DataAccess::for_path(&t, dir).prefix();

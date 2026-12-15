@@ -118,7 +118,7 @@ pub(crate) async fn detail(
             e.to_string(),
         )
     })?;
-    let info = parse_dumpsys_package(&dump, package).ok_or_else(|| {
+    let info = parse_dumpsys_package(&dump.text, package).ok_or_else(|| {
         uerr(
             "That app isn't installed",
             "Choose an app from the list.",
@@ -127,15 +127,16 @@ pub(crate) async fn detail(
     })?;
     let debuggable = t.adb.is_debuggable(&t.serial, package).await.ok();
     // The app-ops are a bonus: when they can't be read the card has none.
-    let ops = match t.adb.app_ops(&t.serial, package).await {
-        Ok(out) => parse_app_ops(&out),
-        Err(_) => vec![],
+    let (ops, ops_cut) = match t.adb.app_ops(&t.serial, package).await {
+        Ok(out) => (parse_app_ops(&out.text), out.cut),
+        Err(_) => (vec![], false),
     };
     Ok(ToolUpdate::AppDetail(Box::new(AppDetail {
         info,
         debuggable,
-        permissions: parse_permissions(&dump, package),
+        permissions: parse_permissions(&dump.text, package),
         ops,
+        cut: dump.cut || ops_cut,
     })))
 }
 

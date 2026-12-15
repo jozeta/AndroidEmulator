@@ -3,22 +3,36 @@
 /// Characters of a line kept; the rest is cut.
 pub const LINE_LIMIT: usize = 4_000;
 
-/// Characters that show nothing but change how text reads: direction marks and
-/// overrides, zero-width characters, the byte order mark, soft hyphens, tag
-/// characters, the invisible operators and the Unicode line and paragraph
-/// separators. Variation selectors stay: they can't hide text, and dropping
-/// them would break emoji presentation.
-fn is_invisible_format(c: char) -> bool {
+/// Characters that show nothing but change how text reads: every format
+/// character (Unicode category Cf: direction marks and overrides, zero-width
+/// characters, the byte order mark, soft hyphens, tag characters, the
+/// invisible operators, prepended number marks and the interlinear
+/// annotation and musical format controls), the combining grapheme joiner
+/// and the Unicode line and paragraph separators. Variation selectors stay:
+/// they can't hide text, and dropping them would break emoji presentation.
+/// Shown device text drops them ([`sanitize_line`]) and a file name may not
+/// hold them (`valid_entry_name`); aemu-sqlite keeps a copy that a test in
+/// aemu-core holds equal.
+pub fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'
             | '\u{34f}'
+            | '\u{600}'..='\u{605}'
             | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
             | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}'
             | '\u{2060}'..='\u{206f}'
             | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e007f}'
     )
 }

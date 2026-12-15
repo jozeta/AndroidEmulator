@@ -115,6 +115,9 @@ pub struct AppDetail {
     pub debuggable: Option<bool>,
     pub permissions: Vec<Permission>,
     pub ops: Vec<AppOp>,
+    /// The device's report (`dumpsys package` or the app ops) was longer
+    /// than its cap, so the card may miss some of it.
+    pub cut: bool,
 }
 
 #[derive(Debug, Clone)]
