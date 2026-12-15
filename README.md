@@ -397,13 +397,20 @@ columns and those two show "—".
 
 **Process details.** Press Enter on the selected process, or double-click its row, to open a pane
 under the table (a single click only selects). It shows the process's **command line**, **user
-ID**, the **package** (for an app's uid whose process name is a package name), its **parent** (pid
-and name), its **open ports** (TCP and UDP sockets, IPv4 and IPv6, with the local address, port and
+ID**, the **package**, the apps the device lists for that user ID, its **parent** (pid and name), its **open ports** (TCP and UDP sockets, IPv4 and IPv6, with the local address, port and
 state: LISTEN, ESTABLISHED or the state's number) and its **open files** (not sockets, pipes or
 anonymous inodes; at most 500, collapsed until you open them). The pane's buttons are **Logcat for
 this PID** (opens Logcat with the query `pid:<pid>`), **Stop app…** and **Kill…** (both still ask
 first), **Refresh** and **Close**; Escape closes the pane too (the next Escape gives the keyboard
-back). Everything comes from one read-only script over `/proc` on the device; the lists are
+back). A process names itself, so the package counts only when the device lists that app for the
+process's user ID (`cmd package list packages -U --uid`); otherwise the pane warns "Claims to be
+… — not this process's app", and **Stop app…** (here and in the bar above the table, which says
+"Checking which app this is…" until the device answers) stays off. The question names the package
+and the uid. The command line is the process's arguments joined by spaces, so an argument that
+holds a space can't be told from two. When a list is capped the pane says so ("Showing 500 of N
+open files", "The ports list may be incomplete") and an answer cut short is marked as such.
+Descriptors are read in numeric order (`sort -n`, or the device's own order where `sort -n`
+isn't available). Everything comes from one read-only script over `/proc` on the device; the lists are
 capped and shown as plain text. The ports and files need root: on a Play Store device the pane
 still shows the command line, user ID, package and parent where the device lets the shell read
 them, with a note that the rest needs root. The pane opens for the process you chose; it doesn't

@@ -355,9 +355,11 @@ impl Tools {
             }
             ToolUpdate::ProcessDetail(d) => self.processes.set_detail(*d),
             ToolUpdate::ProcessDetailFailed { pid, error } => {
-                // An answer for a pane that was closed meanwhile is not news.
-                if self.processes.detail_for == Some(pid) {
-                    self.processes.detail_error(pid);
+                // An answer for a pane that was closed meanwhile is not news
+                // (a failed app check only keeps Stop app off).
+                let open = self.processes.detail_for == Some(pid);
+                self.processes.detail_error(pid);
+                if open {
                     self.set_notice(Message::error(error));
                 }
             }

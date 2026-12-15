@@ -14,6 +14,10 @@ pub const MAX_PID: u32 = 4_194_304;
 pub const MAX_OPEN_FILES: usize = 500;
 /// Most ports a detail lists.
 pub const MAX_PORTS: usize = 200;
+/// Most descriptors and most lines of a net table the script reads.
+pub const SCRIPT_CAP: usize = 3000;
+/// Most apps listed for a uid.
+pub const MAX_UID_PACKAGES: usize = 20;
 /// Most output bytes of [`Adb::process_detail`] kept.
 pub const DETAIL_CAP: usize = 2 * 1024 * 1024;
 /// Longest [`Adb::process_detail`] runs.
@@ -54,6 +58,21 @@ pub struct ProcessDetail {
     pub files: Vec<String>,
     /// Set when the ports and files could not be read.
     pub root_only_note: Option<String>,
+    /// The process name claims this package, but the device says the uid
+    /// is not its app's (or could not say).
+    pub claimed_package: Option<String>,
+    /// The apps the device lists for the process's uid (at most 20).
+    pub uid_packages: Vec<String>,
+    /// Open files before the cap of [`MAX_OPEN_FILES`].
+    pub files_total: usize,
+    /// Open descriptors the process has, as the device counted them.
+    pub fds_total: Option<u32>,
+    /// Sockets of the process found before the cap of [`MAX_PORTS`].
+    pub ports_total: usize,
+    /// The ports list may miss sockets (a table or the fd list was cut).
+    pub ports_incomplete: bool,
+    /// The device's answer ended early; what was read is shown.
+    pub cut: bool,
 }
 
 /// The sections of the device script's output, as text.
@@ -64,11 +83,17 @@ pub struct ProcSections {
     pub parent: String,
     /// `ok` when the process's fd folder could be listed.
     pub fd_access: String,
+    /// The number of open descriptors, as the device counted them.
+    pub fd_total: String,
     pub fd: String,
+    /// `package:<name> uid:<uid>` lines of `cmd package list packages -U`.
+    pub uid_packages: String,
     pub tcp: String,
     pub tcp6: String,
     pub udp: String,
     pub udp6: String,
+    /// The output ended before its `end` section.
+    pub cut: bool,
 }
 
 /// The device script: `$0` is the pid, `$1` the marker. Each section is
@@ -83,15 +108,19 @@ s cmdline; nm "$p"
 s status; grep -E '^(Uid|PPid):' "/proc/$p/status" 2>/dev/null | head -n 4
 s parent; pp=$(grep '^PPid:' "/proc/$p/status" 2>/dev/null | tr -dc '0-9'); [ -n "$pp" ] && nm "$pp"
 s fdacc; if ls "/proc/$p/fd" >/dev/null 2>&1; then printf ok; else printf denied; fi
-s fd; c=0; for f in "/proc/$p/fd/"*; do [ -L "$f" ] || continue; c=$((c+1)); [ "$c" -gt 3000 ] && break; printf '%s -> %s\000' "${f##*/}" "$(readlink "$f")"; done
+fds=$(ls "/proc/$p/fd" 2>/dev/null | sort -n 2>/dev/null || ls "/proc/$p/fd" 2>/dev/null)
+s fdtotal; printf '%s\n' "$fds" | grep -c .
+s fd; c=0; for n in $fds; do c=$((c+1)); [ "$c" -gt 3000 ] && break; f="/proc/$p/fd/$n"; [ -L "$f" ] || continue; printf '%s -> %s\000' "$n" "$(readlink "$f")"; done
+s uidpk; u=$(sed -n 's/^Uid:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "/proc/$p/status" 2>/dev/null | head -n 1); [ -n "$u" ] && cmd package list packages -U --uid "$u" 2>/dev/null | head -n 40
 for t in tcp tcp6 udp udp6; do s $t; head -n 3000 "/proc/$p/net/$t" 2>/dev/null; done
 s end"#;
 
 /// Most lines of a net table read.
 const MAX_TABLE_LINES: usize = 5_000;
 
-const SECTION_NAMES: [&str; 10] = [
-    "cmdline", "status", "parent", "fdacc", "fd", "tcp", "tcp6", "udp", "udp6", "end",
+const SECTION_NAMES: [&str; 12] = [
+    "cmdline", "status", "parent", "fdacc", "fdtotal", "fd", "uidpk", "tcp", "tcp6", "udp", "udp6",
+    "end",
 ];
 
 /// The `N -> target` records of the fd listing (NUL-separated, `N` digits).
@@ -164,27 +193,32 @@ pub fn parse_proc_sections(out: &str, marker: &str) -> Option<ProcSections> {
     pieces.next()?;
     let mut bodies = Vec::with_capacity(SECTION_NAMES.len());
     for (piece, want) in pieces.zip(SECTION_NAMES) {
-        let (name, body) = piece.split_once('\n')?;
+        // A cut output may end in the name of a section without its newline.
+        let (name, body) = piece.split_once('\n').unwrap_or((piece, ""));
         if name != want {
             return None;
         }
         bodies.push(body);
     }
     let seen = out.matches(delimiter.as_str()).count();
-    if bodies.len() != SECTION_NAMES.len() || seen != SECTION_NAMES.len() {
+    // The first two sections are needed; a repeated section is refused.
+    if bodies.len() < 2 || seen != bodies.len() {
         return None;
     }
-    let text = |i: usize| bodies[i].to_owned();
+    let text = |i: usize| bodies.get(i).map(|b| (*b).to_owned()).unwrap_or_default();
     Some(ProcSections {
         cmdline: text(0),
         status: text(1),
         parent: text(2),
         fd_access: text(3),
-        fd: text(4),
-        tcp: text(5),
-        tcp6: text(6),
-        udp: text(7),
-        udp6: text(8),
+        fd_total: text(4),
+        fd: text(5),
+        uid_packages: text(6),
+        tcp: text(7),
+        tcp6: text(8),
+        udp: text(9),
+        udp6: text(10),
+        cut: bodies.len() < SECTION_NAMES.len(),
     })
 }
 
@@ -210,17 +244,21 @@ pub fn socket_inodes(fd_ls: &str) -> Vec<u64> {
 /// The files in the fd listing: link targets that are not sockets, pipes or
 /// anonymous inodes, as plain text, at most [`MAX_OPEN_FILES`].
 pub fn open_files(fd_ls: &str) -> Vec<String> {
-    fd_records(fd_ls)
-        .map(|(_, target)| target)
-        .filter(|t| {
-            !t.is_empty()
-                && !["socket:", "pipe:", "anon_inode:"]
-                    .iter()
-                    .any(|p| t.starts_with(p))
-        })
+    file_targets(fd_ls)
         .take(MAX_OPEN_FILES)
         .map(|t| plain::sanitize_line(t, false))
         .collect()
+}
+
+/// The link targets of the fd listing that are files (not sockets, pipes or
+/// anonymous inodes).
+fn file_targets(fd_ls: &str) -> impl Iterator<Item = &str> {
+    fd_records(fd_ls).map(|(_, target)| target).filter(|t| {
+        !t.is_empty()
+            && !["socket:", "pipe:", "anon_inode:"]
+                .iter()
+                .any(|p| t.starts_with(p))
+    })
 }
 
 /// Builds the detail of process `pid` from the device's output.
@@ -236,19 +274,27 @@ pub fn assemble_detail(pid: u32, out: &str, marker: &str) -> Option<ProcessDetai
         }
     }
     let cmdline = plain::sanitize_line(sections.cmdline.trim(), false);
-    // An app's uid is 10000 to 19999 in its user (user n adds n * 100000).
-    let package = uid
-        .filter(|u| (10_000..=19_999).contains(&(u % 100_000)))
-        .and_then(|_| {
-            let name = cmdline.split_whitespace().next()?;
-            let package = name.split(':').next()?;
-            valid_package_name(package).then(|| package.to_owned())
-        });
+    // The device lists the apps of the uid; the name a process gives itself
+    // counts only when it is one of them.
+    let uid_packages = uid.map_or_else(Vec::new, |u| uid_apps(&sections.uid_packages, u));
+    let named = cmdline
+        .split_whitespace()
+        .next()
+        .and_then(|n| n.split(':').next())
+        .filter(|n| valid_package_name(n))
+        .map(str::to_owned);
+    let (package, claimed_package) = match named {
+        Some(n) if uid_packages.contains(&n) => (Some(n), None),
+        other => (None, other),
+    };
     let parent = ppid
         .filter(|p| *p > 0)
         .map(|p| (p, plain::sanitize_line(sections.parent.trim(), false)));
     let readable = sections.fd_access.trim() == "ok";
-    let (ports, files) = if readable {
+    let fds_total = sections.fd_total.trim().parse::<u32>().ok();
+    let mut ports_incomplete = sections.cut || fds_total.is_some_and(|n| n as usize > SCRIPT_CAP);
+    let (mut ports, mut files, mut files_total) = (Vec::new(), Vec::new(), 0);
+    if readable {
         let mine: HashSet<u64> = socket_inodes(&sections.fd).into_iter().collect();
         let tables = [
             ("tcp", &sections.tcp),
@@ -256,17 +302,21 @@ pub fn assemble_detail(pid: u32, out: &str, marker: &str) -> Option<ProcessDetai
             ("udp", &sections.udp),
             ("udp6", &sections.udp6),
         ];
-        let ports = tables
+        // A table with as many lines as the script reads was cut.
+        ports_incomplete |= tables
+            .iter()
+            .any(|(_, text)| text.lines().count() >= SCRIPT_CAP);
+        ports = tables
             .into_iter()
             .flat_map(|(proto, text)| parse_net_table(proto, text))
             .filter(|(inode, _)| *inode != 0 && mine.contains(inode))
             .map(|(_, port)| port)
-            .take(MAX_PORTS)
             .collect();
-        (ports, open_files(&sections.fd))
-    } else {
-        (Vec::new(), Vec::new())
-    };
+        files = open_files(&sections.fd);
+        files_total = file_targets(&sections.fd).count();
+    }
+    let ports_total = ports.len();
+    ports.truncate(MAX_PORTS);
     Some(ProcessDetail {
         pid,
         cmdline,
@@ -276,7 +326,41 @@ pub fn assemble_detail(pid: u32, out: &str, marker: &str) -> Option<ProcessDetai
         ports,
         files,
         root_only_note: (!readable).then(|| ROOT_ONLY_NOTE.to_owned()),
+        claimed_package,
+        uid_packages,
+        files_total,
+        fds_total,
+        ports_total,
+        ports_incomplete,
+        cut: sections.cut,
     })
+}
+
+/// The apps `cmd package list packages -U --uid <uid>` printed for `uid`
+/// (`package:<name> uid:<uid>` lines): valid names with that uid, each once,
+/// at most [`MAX_UID_PACKAGES`].
+fn uid_apps(text: &str, uid: u32) -> Vec<String> {
+    let mut apps: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("package:") else {
+            continue;
+        };
+        let mut words = rest.split_whitespace();
+        let (Some(name), Some(listed), None) = (words.next(), words.next(), words.next()) else {
+            continue;
+        };
+        let same_uid = listed
+            .strip_prefix("uid:")
+            .and_then(|u| u.parse::<u32>().ok())
+            == Some(uid);
+        if same_uid && valid_package_name(name) && !apps.iter().any(|a| a == name) {
+            apps.push(name.to_owned());
+            if apps.len() == MAX_UID_PACKAGES {
+                break;
+            }
+        }
+    }
+    apps
 }
 
 impl Adb {
@@ -306,9 +390,15 @@ impl Adb {
             )
             .await?;
         let text = String::from_utf8_lossy(&out.bytes);
-        assemble_detail(pid, &text, marker).ok_or_else(|| AdbError::DeviceRefused {
-            reason: "the device's answer wasn't understood".to_owned(),
-        })
+        let mut detail =
+            assemble_detail(pid, &text, marker).ok_or_else(|| AdbError::DeviceRefused {
+                reason: "the device's answer wasn't understood".to_owned(),
+            })?;
+        if out.truncated {
+            detail.cut = true;
+            detail.ports_incomplete = true;
+        }
+        Ok(detail)
     }
 }
 
@@ -328,12 +418,28 @@ mod tests {
     }
 
     fn full(cmd: &str, status: &str, parent: &str, fdacc: &str, fd: &str, tcp: &str) -> String {
+        full_with(cmd, status, parent, fdacc, fd, tcp, "", "")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn full_with(
+        cmd: &str,
+        status: &str,
+        parent: &str,
+        fdacc: &str,
+        fd: &str,
+        tcp: &str,
+        fdtotal: &str,
+        uidpk: &str,
+    ) -> String {
         out(&[
             ("cmdline", cmd),
             ("status", status),
             ("parent", parent),
             ("fdacc", fdacc),
+            ("fdtotal", fdtotal),
             ("fd", fd),
+            ("uidpk", uidpk),
             ("tcp", tcp),
             ("tcp6", ""),
             ("udp", ""),
@@ -447,8 +553,13 @@ bad line
         // A repeated or missing section, or no end, is refused.
         let dup = format!("{o}\n{M}status\nUid:\t0\n");
         assert!(parse_proc_sections(&dup, M).is_none());
+        // Output cut before `end` still gives what was read, marked as cut.
         let cut = o.split(&format!("\n{M}end")).next().unwrap().to_owned();
-        assert!(parse_proc_sections(&cut, M).is_none());
+        assert!(parse_proc_sections(&cut, M).expect("cut").cut);
+        assert!(!s.cut);
+        let early = o.split(&format!("\n{M}fd\n")).next().unwrap().to_owned();
+        assert!(assemble_detail(5, &early, M).expect("early").cut);
+        assert!(parse_proc_sections("junk", M).is_none());
         assert!(parse_proc_sections(&o, "ffffffffffffffff").is_none());
     }
 
@@ -476,29 +587,96 @@ bad line
         );
     }
 
+    fn app_detail(cmd: &str, uid: u32, uidpk: &str) -> ProcessDetail {
+        let status = format!("Uid:\t{uid}\t{uid}\nPPid:\t300\n");
+        let o = full_with(cmd, &status, "zygote64", "ok", "", "", "0", uidpk);
+        assemble_detail(4021, &o, M).unwrap()
+    }
+
     #[test]
     fn uid_maps_to_package_when_the_name_matches() {
-        let app = |cmd: &str, uid: u32| {
-            let status = format!("Uid:\t{uid}\t{uid}\nPPid:\t300\n");
-            let o = full(cmd, &status, "zygote64", "ok", "", "");
-            assemble_detail(4021, &o, M).unwrap()
-        };
-        let d = app("com.example.notes:sync ", 10190);
+        let list = "package:com.example.notes uid:10190\n";
+        let d = app_detail("com.example.notes:sync ", 10190, list);
         assert_eq!(d.uid, Some(10190));
         assert_eq!(d.package.as_deref(), Some("com.example.notes"));
+        assert_eq!(d.claimed_package, None);
+        assert_eq!(d.uid_packages, ["com.example.notes"]);
         assert_eq!(d.parent, Some((300, "zygote64".to_owned())));
-        assert_eq!(app("com.example.notes ", 1000).package, None, "system uid");
+    }
+
+    #[test]
+    fn a_name_that_claims_another_apps_package_is_not_verified() {
+        let list = "package:com.example.notes uid:10190\n";
+        let d = app_detail("com.victim.bank ", 10190, list);
+        assert_eq!(d.package, None, "the uid belongs to another app");
+        assert_eq!(d.claimed_package.as_deref(), Some("com.victim.bank"));
+        assert_eq!(d.uid_packages, ["com.example.notes"]);
+        // No answer from the device: nothing is verified.
+        let d = app_detail("com.victim.bank ", 10190, "");
         assert_eq!(
-            app("/system/bin/adbd ", 10190).package,
-            None,
-            "not a package name"
+            (d.package, d.claimed_package.as_deref()),
+            (None, Some("com.victim.bank"))
         );
+        // A system uid with no app listed has no package.
+        let d = app_detail("/system/bin/adbd ", 1000, "");
+        assert_eq!((d.package, d.claimed_package), (None, None));
+        assert!(app_detail("com.example.notes ", 1000, "").package.is_none());
+    }
+
+    #[test]
+    fn a_shared_uid_verifies_every_app_in_the_list_and_bad_lines_are_ignored() {
+        let list = "package:com.a.one uid:10200\npackage:com.a.two uid:10200\n\
+package:com.other.app uid:10999\npackage:bad name uid:10200\npackage:../x uid:10200\n\
+junk\npackage:com.a.one uid:10200\n";
+        let d = app_detail("com.a.two:remote ", 10200, list);
+        assert_eq!(d.package.as_deref(), Some("com.a.two"));
         assert_eq!(
-            app("com.example.notes ", 1_010_190).package.as_deref(),
-            Some("com.example.notes"),
-            "second user"
+            d.uid_packages,
+            ["com.a.one", "com.a.two"],
+            "right uid, valid, once"
         );
-        assert!(valid_package_name("com.example.notes"));
+        let many: String = (0..40)
+            .map(|i| format!("package:com.many.p{i} uid:10300\n"))
+            .collect();
+        assert_eq!(
+            app_detail("x ", 10300, &many).uid_packages.len(),
+            MAX_UID_PACKAGES
+        );
+    }
+
+    #[test]
+    fn caps_are_reported_not_hidden() {
+        let mut fd = String::new();
+        for i in 0..800 {
+            fd.push_str(&format!("{i} -> /data/f{i}\u{0}"));
+        }
+        let o = full_with("a ", "Uid:\t1\n", "", "ok", &fd, "", "812", "");
+        let d = assemble_detail(5, &o, M).unwrap();
+        assert_eq!(d.files.len(), MAX_OPEN_FILES);
+        assert_eq!(d.files_total, 800);
+        assert_eq!(d.fds_total, Some(812));
+        assert!(!d.ports_incomplete);
+        // An fd list or a net table that hit the script's cap may miss sockets.
+        let o = full_with("a ", "Uid:\t1\n", "", "ok", "", "", "5000", "");
+        assert!(assemble_detail(5, &o, M).unwrap().ports_incomplete);
+        let table = "x\n".repeat(SCRIPT_CAP);
+        let o = full_with("a ", "Uid:\t1\n", "", "ok", "", &table, "3", "");
+        assert!(assemble_detail(5, &o, M).unwrap().ports_incomplete);
+        // Sockets above the ports cap are counted.
+        let fd: String = (0..300)
+            .map(|i| format!("{i} -> socket:[{}]\u{0}", 1000 + i))
+            .collect();
+        let rows: String = (0..300)
+            .map(|i| {
+                format!(
+                    "   {i}: 0100007F:1F90 00000000:0000 0A 0:0 0:0 0 0 0 {} 1\n",
+                    1000 + i
+                )
+            })
+            .collect();
+        let o = full_with("a ", "Uid:\t1\n", "", "ok", &fd, &rows, "300", "");
+        let d = assemble_detail(5, &o, M).unwrap();
+        assert_eq!((d.ports.len(), d.ports_total), (MAX_PORTS, 300));
     }
 
     #[test]
@@ -537,6 +715,11 @@ bad line
     #[test]
     fn the_script_takes_pid_and_marker_as_arguments() {
         assert!(DETAIL_SCRIPT.contains(r#"p="$0"; m="$1""#));
-        assert!(SECTION_NAMES.len() == 10);
+        assert!(SECTION_NAMES.len() == 12);
+        assert!(
+            DETAIL_SCRIPT.contains("sort -n"),
+            "numeric order, with a fallback"
+        );
+        assert!(DETAIL_SCRIPT.contains("|| ls"));
     }
 }

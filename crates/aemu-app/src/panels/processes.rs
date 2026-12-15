@@ -38,6 +38,10 @@ fn pane_height(available: f32) -> f32 {
         .min((available - 90.0).max(0.0))
 }
 
+/// Why Stop app is off for a process the device couldn't tie to its app.
+const UNVERIFIED: &str =
+    "The device doesn't list this process's name as an app of its user ID, so Stop app is off.";
+
 /// Shown on the disabled "This app only" box.
 pub const PICK_AN_APP: &str = "Pick an app first";
 
@@ -184,6 +188,13 @@ pub struct ProcessesView {
     pub detail: Option<ProcessDetail>,
     /// Reading `detail_for` failed.
     pub detail_failed: bool,
+    /// What the device said about the app of each process asked about
+    /// (the Stop app buttons need it).
+    pub checked: HashMap<u32, Check>,
+    /// The process whose app is being checked.
+    pub check_pending: Option<u32>,
+    /// The uid shown in the Stop app question.
+    pub confirm_stop_uid: Option<u32>,
     /// The pane asked to see this process's log (the panel acts on it).
     pub jump_to_log: Option<u32>,
     /// The list's keyboard use and selected row.
@@ -209,6 +220,66 @@ pub struct ProcessesView {
     pub pane: Option<egui::Rect>,
     #[cfg(test)]
     pub pane_buttons: Vec<(&'static str, egui::Rect)>,
+}
+
+/// The device's answer about the app of one process: the process name it
+/// was asked for, the package the device confirmed for its uid (if any) and
+/// the uid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub package: Option<String>,
+    pub uid: Option<u32>,
+}
+
+/// Whether Stop app may be offered for a process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Not an app process by its name.
+    NotApp,
+    /// The device hasn't said yet.
+    Checking,
+    /// The device says the uid is not that app's (or could not say).
+    Unverified,
+    /// The device confirmed this package for the process's uid.
+    Verified { package: String, uid: Option<u32> },
+}
+
+/// What the pane tells about caps and cut answers.
+pub fn cap_notes(d: &ProcessDetail) -> Vec<String> {
+    let mut notes = Vec::new();
+    if d.files_total > d.files.len() {
+        notes.push(format!(
+            "Showing {} of {} open files.",
+            d.files.len(),
+            d.files_total
+        ));
+    }
+    if d.ports_total > d.ports.len() {
+        notes.push(format!(
+            "Showing {} of {} sockets.",
+            d.ports.len(),
+            d.ports_total
+        ));
+    }
+    if let Some(n) = d.fds_total
+        && n as usize > aemu_core::SCRIPT_CAP
+    {
+        notes.push(format!(
+            "Read {} of {n} open descriptors.",
+            aemu_core::SCRIPT_CAP
+        ));
+    }
+    if d.ports_incomplete {
+        notes.push(
+            "The ports list may be incomplete: the device's network table or descriptor list was cut."
+                .to_owned(),
+        );
+    }
+    if d.cut {
+        notes.push("The device's answer was cut short; this is what was read.".to_owned());
+    }
+    notes
 }
 
 /// What the rows on show were made from.
@@ -544,6 +615,8 @@ impl ProcessesView {
     pub fn refresh_now(&mut self) {
         // The pids of a pane belong to the device before the snapshot.
         self.close_detail();
+        self.checked.clear();
+        self.check_pending = None;
         self.last_request = None;
         self.failed = false;
         self.pending = false;
@@ -577,10 +650,69 @@ impl ProcessesView {
         self.detail_for = Some(pid);
         self.detail = None;
         self.detail_failed = false;
+        // The check of the same process in flight answers for the pane too.
+        if self.check_pending != Some(pid) {
+            out.push(Command::Tool {
+                id: id.to_string(),
+                cmd: ToolCommand::ProcessDetail(pid),
+            });
+        }
+    }
+
+    /// Asks the device which app the selected process belongs to (once, and
+    /// again when the name at the pid changed), for the Stop app button.
+    fn request_check(&mut self, id: &str, out: &mut Vec<Command>) {
+        if self.check_pending.is_some() {
+            return;
+        }
+        let Some(p) = self.selected() else {
+            return;
+        };
+        if self.verdict(p) != Verdict::Checking {
+            return;
+        }
+        let pid = p.pid;
+        self.check_pending = Some(pid);
         out.push(Command::Tool {
             id: id.to_string(),
             cmd: ToolCommand::ProcessDetail(pid),
         });
+    }
+
+    /// Keeps what the device said about the app of a listed process.
+    fn record_check(&mut self, d: &ProcessDetail) {
+        if self.check_pending == Some(d.pid) {
+            self.check_pending = None;
+        }
+        if let Some(p) = self.list.iter().find(|p| p.pid == d.pid) {
+            self.checked.insert(
+                d.pid,
+                Check {
+                    name: p.name.clone(),
+                    package: d.package.clone(),
+                    uid: d.uid,
+                },
+            );
+        }
+    }
+
+    /// Whether Stop app may be offered for `p`: only for the package the
+    /// device confirmed for the process's uid, never for a name the process
+    /// gave itself.
+    pub fn verdict(&self, p: &ProcessInfo) -> Verdict {
+        if app_package(&p.name).is_none() {
+            return Verdict::NotApp;
+        }
+        match self.checked.get(&p.pid) {
+            Some(c) if c.name == p.name => match &c.package {
+                Some(package) => Verdict::Verified {
+                    package: package.clone(),
+                    uid: c.uid,
+                },
+                None => Verdict::Unverified,
+            },
+            _ => Verdict::Checking,
+        }
     }
 
     /// Closes the detail pane; an answer that comes later is ignored.
@@ -592,6 +724,7 @@ impl ProcessesView {
 
     /// The device's answer; ignored unless it is for the open pane.
     pub fn set_detail(&mut self, detail: ProcessDetail) {
+        self.record_check(&detail);
         if self.detail_for == Some(detail.pid) {
             self.detail_failed = false;
             self.detail = Some(detail);
@@ -600,6 +733,20 @@ impl ProcessesView {
 
     /// Reading process `pid` failed (ignored unless its pane is open).
     pub fn detail_error(&mut self, pid: u32) {
+        if self.check_pending == Some(pid) {
+            self.check_pending = None;
+            if let Some(p) = self.list.iter().find(|p| p.pid == pid) {
+                let name = p.name.clone();
+                self.checked.insert(
+                    pid,
+                    Check {
+                        name,
+                        package: None,
+                        uid: None,
+                    },
+                );
+            }
+        }
         if self.detail_for == Some(pid) {
             self.detail = None;
             self.detail_failed = true;
@@ -755,8 +902,13 @@ impl ProcessesView {
         }
         if let Some(package) = self.confirm_stop.clone() {
             let mut answer = None;
+            let uid = self.confirm_stop_uid;
             ui.horizontal_wrapped(|ui| {
-                ui.add(Label::new(format!("Stop {}?", truncate(&package, 40))).truncate());
+                let what = match uid {
+                    Some(uid) => format!("Stop {} (uid {uid})?", truncate(&package, 40)),
+                    None => format!("Stop {}?", truncate(&package, 40)),
+                };
+                ui.add(Label::new(what).truncate());
                 if ui.button("Stop app").clicked() {
                     answer = Some(true);
                 }
@@ -780,6 +932,7 @@ impl ProcessesView {
         self.rows();
         // One answer to "which columns fit" for the count line and the table.
         let fit = table::fit(ui, &COLUMNS);
+        self.request_check(id, out);
         self.action_bar(ui, device, busy);
         if self.rows().is_empty() {
             if !self.loaded {
@@ -921,7 +1074,9 @@ impl ProcessesView {
             .iter()
             .find(|p| p.pid == pid)
             .map(|p| p.name.clone());
-        let package = name.as_deref().and_then(app_package).map(str::to_owned);
+        // Stop app only for the package the device confirmed for the uid.
+        let package = self.detail.as_ref().and_then(|d| d.package.clone());
+        let uid = self.detail.as_ref().and_then(|d| d.uid);
         let (mut jump, mut kill, mut stop, mut refresh, mut close) =
             (false, false, None, false, false);
         let margin = 8.0;
@@ -956,7 +1111,7 @@ impl ProcessesView {
                         #[cfg(test)]
                         buttons.push(("Stop app", b.rect));
                         if b.clicked() {
-                            stop = Some(p.clone());
+                            stop = Some((p.clone(), uid));
                         }
                     }
                     let allowed = kill_availability(device).and_then(|()| {
@@ -967,9 +1122,18 @@ impl ProcessesView {
                         }
                     });
                     let busy_kill = busy.is(&format!("kill:{pid}"));
-                    let b = ui.add_enabled(allowed.is_ok() && !busy_kill, Button::new("Kill…"));
+                    let listed = name.is_some();
+                    let b = ui.add_enabled(
+                        allowed.is_ok() && !busy_kill && listed,
+                        Button::new("Kill…"),
+                    );
                     #[cfg(test)]
                     buttons.push(("Kill", b.rect));
+                    let allowed = if listed {
+                        allowed
+                    } else {
+                        Err("This process is no longer listed.")
+                    };
                     match allowed {
                         Err(reason) => {
                             b.on_disabled_hover_text(reason);
@@ -1007,9 +1171,10 @@ impl ProcessesView {
             self.confirm_stop = None;
             self.confirm_kill = Some((pid, name.unwrap_or_default()));
         }
-        if stop.is_some() {
+        if let Some((package, uid)) = stop {
             self.confirm_kill = None;
-            self.confirm_stop = stop;
+            self.confirm_stop = Some(package);
+            self.confirm_stop_uid = uid;
         }
         if jump {
             self.jump_to_log = Some(pid);
@@ -1056,45 +1221,75 @@ impl ProcessesView {
         );
         let uid = d.uid.map_or_else(|| none.to_owned(), |u| u.to_string());
         field(ui, "User ID", &uid);
-        field(ui, "Package", d.package.as_deref().unwrap_or(none));
+        if let Some(package) = &d.package {
+            field(ui, "Package", package);
+        } else if let Some(claimed) = &d.claimed_package {
+            let warn = crate::theme::palette_of(ui).warn_text;
+            ui.add(
+                Label::new(
+                    RichText::new(format!("Claims to be {claimed} — not this process's app"))
+                        .color(warn),
+                )
+                .wrap(),
+            );
+        } else {
+            field(ui, "Package", none);
+        }
+        let apps = if d.uid_packages.is_empty() {
+            "none listed".to_owned()
+        } else {
+            d.uid_packages.join(", ")
+        };
+        field(ui, "Apps of this user ID", &apps);
         let parent = d.parent.as_ref().map_or_else(
             || none.to_owned(),
             |(pid, name)| format!("{pid} · {}", if name.is_empty() { none } else { name }),
         );
         field(ui, "Parent", &parent);
+        for note in cap_notes(d) {
+            muted(ui, note);
+        }
         if let Some(note) = &d.root_only_note {
             let muted_color = crate::theme::palette_of(ui).muted;
             ui.add(Label::new(RichText::new(note).color(muted_color)).wrap());
             return;
         }
-        egui::CollapsingHeader::new(format!("Open ports ({})", d.ports.len()))
-            .id_salt("detail-ports")
-            .default_open(true)
-            .show(ui, |ui| {
-                if d.ports.is_empty() {
-                    muted(ui, "No open sockets.");
-                }
-                for p in &d.ports {
-                    ui.add(
-                        Label::new(mono(format!(
-                            "{} {}:{} {}",
-                            p.proto, p.address, p.port, p.state
-                        )))
-                        .truncate(),
-                    );
-                }
-            });
-        egui::CollapsingHeader::new(format!("Open files ({})", d.files.len()))
-            .id_salt("detail-files")
-            .default_open(false)
-            .show(ui, |ui| {
-                if d.files.is_empty() {
-                    muted(ui, "No open files.");
-                }
-                for f in &d.files {
-                    ui.add(Label::new(mono(f)).truncate()).on_hover_text(f);
-                }
-            });
+        egui::CollapsingHeader::new(format!(
+            "Open ports ({} of {})",
+            d.ports.len(),
+            d.ports_total.max(d.ports.len())
+        ))
+        .id_salt("detail-ports")
+        .default_open(true)
+        .show(ui, |ui| {
+            if d.ports.is_empty() {
+                muted(ui, "No open sockets.");
+            }
+            for p in &d.ports {
+                ui.add(
+                    Label::new(mono(format!(
+                        "{} {}:{} {}",
+                        p.proto, p.address, p.port, p.state
+                    )))
+                    .truncate(),
+                );
+            }
+        });
+        egui::CollapsingHeader::new(format!(
+            "Open files ({} of {})",
+            d.files.len(),
+            d.files_total.max(d.files.len())
+        ))
+        .id_salt("detail-files")
+        .default_open(false)
+        .show(ui, |ui| {
+            if d.files.is_empty() {
+                muted(ui, "No open files.");
+            }
+            for f in &d.files {
+                ui.add(Label::new(mono(f)).truncate()).on_hover_text(f);
+            }
+        });
     }
 
     /// The selected process, if it is still listed.
@@ -1117,6 +1312,7 @@ impl ProcessesView {
             muted(ui, "Select a process to stop or kill it.");
             return;
         };
+        let verdict = self.verdict(&p);
         let mut kill = false;
         let mut stop = None;
         #[cfg(test)]
@@ -1146,16 +1342,31 @@ impl ProcessesView {
                     }
                 }
             }
-            if let Some(package) = app_package(&p.name) {
-                let working = busy.is(&format!("app:{package}"));
-                let button = ui.add_enabled(!working, Button::new("Stop app…"));
-                #[cfg(test)]
-                bar.push(("Stop app", button.rect));
-                if button
-                    .on_hover_text("Force-stops the whole app (asks first)")
-                    .clicked()
-                {
-                    stop = Some(package.to_owned());
+            match &verdict {
+                Verdict::NotApp => {}
+                Verdict::Checking => {
+                    let b = ui.add_enabled(false, Button::new("Stop app…"));
+                    #[cfg(test)]
+                    bar.push(("Stop app", b.rect));
+                    b.on_disabled_hover_text("Checking which app this is…");
+                }
+                Verdict::Unverified => {
+                    let b = ui.add_enabled(false, Button::new("Stop app…"));
+                    #[cfg(test)]
+                    bar.push(("Stop app", b.rect));
+                    b.on_disabled_hover_text(UNVERIFIED);
+                }
+                Verdict::Verified { package, uid } => {
+                    let working = busy.is(&format!("app:{package}"));
+                    let button = ui.add_enabled(!working, Button::new("Stop app…"));
+                    #[cfg(test)]
+                    bar.push(("Stop app", button.rect));
+                    if button
+                        .on_hover_text("Force-stops the whole app (asks first)")
+                        .clicked()
+                    {
+                        stop = Some((package.clone(), *uid));
+                    }
                 }
             }
             if killing {
@@ -1174,9 +1385,10 @@ impl ProcessesView {
             self.confirm_stop = None;
             self.confirm_kill = Some((p.pid, p.name.clone()));
         }
-        if stop.is_some() {
+        if let Some((package, uid)) = stop {
             self.confirm_kill = None;
-            self.confirm_stop = stop;
+            self.confirm_stop = Some(package);
+            self.confirm_stop_uid = uid;
         }
     }
 
@@ -2026,8 +2238,19 @@ mod tests {
             .find(|(n, _)| *n == "Stop app")
             .map(|(_, r)| *r)
             .expect("Stop app");
+        answered(&mut v, 4021, Some("com.example.notes"), 10190);
+        pass(&ctx, &mut v, vec![]);
         let out = click(&ctx, &mut v, stop.center());
-        assert!(out.is_empty(), "it only asks: {out:?}");
+        assert!(
+            out.iter().all(|c| !matches!(
+                c,
+                Command::Tool {
+                    cmd: ToolCommand::App { .. },
+                    ..
+                }
+            )),
+            "it only asks: {out:?}"
+        );
         assert_eq!(v.confirm_stop.as_deref(), Some("com.example.notes"));
         pass(&ctx, &mut v, vec![]);
         let kill = v
@@ -2084,6 +2307,13 @@ mod tests {
             }],
             files: vec!["/dev/null".into()],
             root_only_note: None,
+            claimed_package: None,
+            uid_packages: vec!["com.example.notes".into()],
+            files_total: 1,
+            fds_total: Some(2),
+            ports_total: 1,
+            ports_incomplete: false,
+            cut: false,
         }
     }
 
@@ -2240,6 +2470,131 @@ mod tests {
                     "{width}: {name} {r:?} outside the panel"
                 );
             }
+        }
+    }
+
+    fn answered(v: &mut ProcessesView, pid: u32, package: Option<&str>, uid: u32) {
+        let mut d = detail_of(pid);
+        d.package = package.map(str::to_owned);
+        d.uid = Some(uid);
+        v.set_detail(d);
+    }
+
+    #[test]
+    fn stop_app_waits_for_the_device_to_confirm_the_apps_package() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        v.selected_pid = Some(4021);
+        let out = pass(&ctx, &mut v, vec![]);
+        assert_eq!(detail_commands(&out), [4021], "the check is asked for");
+        let out = pass(&ctx, &mut v, vec![]);
+        assert!(detail_commands(&out).is_empty(), "once: {out:?}");
+        let p = v.list.iter().find(|p| p.pid == 4021).unwrap().clone();
+        assert_eq!(v.verdict(&p), Verdict::Checking);
+        let stop = |v: &ProcessesView| {
+            v.bar
+                .iter()
+                .find(|(n, _)| *n == "Stop app")
+                .map(|(_, r)| *r)
+                .expect("Stop app")
+        };
+        let at = stop(&v).center();
+        click(&ctx, &mut v, at);
+        assert!(v.confirm_stop.is_none(), "disabled while checking");
+        answered(&mut v, 4021, Some("com.example.notes"), 10190);
+        assert_eq!(
+            v.verdict(&p),
+            Verdict::Verified {
+                package: "com.example.notes".into(),
+                uid: Some(10190)
+            }
+        );
+        pass(&ctx, &mut v, vec![]);
+        let at = stop(&v).center();
+        click(&ctx, &mut v, at);
+        assert_eq!(v.confirm_stop.as_deref(), Some("com.example.notes"));
+        assert_eq!(v.confirm_stop_uid, Some(10190));
+    }
+
+    #[test]
+    fn a_process_named_like_another_app_gets_no_stop_app() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        v.selected_pid = Some(4021);
+        pass(&ctx, &mut v, vec![]);
+        // The device lists another app for the uid: nothing is verified.
+        let mut d = detail_of(4021);
+        d.package = None;
+        d.claimed_package = Some("com.example.notes".into());
+        d.uid_packages = vec!["com.other.app".into()];
+        v.open_detail("d", 4021, &mut vec![]);
+        v.set_detail(d);
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        let p = v.list.iter().find(|p| p.pid == 4021).unwrap().clone();
+        assert_eq!(v.verdict(&p), Verdict::Unverified);
+        let stop = v.bar.iter().find(|(n, _)| *n == "Stop app").unwrap().1;
+        click(&ctx, &mut v, stop.center());
+        assert!(v.confirm_stop.is_none());
+        assert!(
+            v.pane_buttons.iter().all(|(n, _)| *n != "Stop app"),
+            "the pane offers no Stop app: {:?}",
+            v.pane_buttons
+        );
+        // A failed check is not a pass either.
+        let mut v = loaded();
+        v.selected_pid = Some(4021);
+        v.check_pending = Some(4021);
+        v.detail_error(4021);
+        assert_eq!(v.verdict(&p), Verdict::Unverified);
+        // A reused pid with another name is checked again.
+        v.list.iter_mut().find(|q| q.pid == 4021).unwrap().name = "com.evil.app".into();
+        let q = v.list.iter().find(|q| q.pid == 4021).unwrap().clone();
+        assert_eq!(v.verdict(&q), Verdict::Checking);
+    }
+
+    #[test]
+    fn kill_is_disabled_in_the_pane_when_the_process_is_gone() {
+        let ctx = egui::Context::default();
+        let mut v = loaded();
+        pass(&ctx, &mut v, vec![]);
+        v.open_detail("d", 9999, &mut vec![]);
+        v.set_detail(detail_of(9999));
+        for _ in 0..3 {
+            pass(&ctx, &mut v, vec![]);
+        }
+        let kill = v.pane_buttons.iter().find(|(n, _)| *n == "Kill").unwrap().1;
+        click(&ctx, &mut v, kill.center());
+        assert!(v.confirm_kill.is_none());
+    }
+
+    #[test]
+    fn caps_and_cut_answers_are_told() {
+        let mut d = detail_of(4021);
+        assert!(cap_notes(&d).is_empty());
+        d.files_total = 800;
+        d.files = vec!["x".into(); 500];
+        d.ports_total = 250;
+        d.ports = vec![d.ports[0].clone(); 200];
+        d.ports_incomplete = true;
+        d.fds_total = Some(5000);
+        d.cut = true;
+        let notes = cap_notes(&d).join("\n");
+        for want in [
+            "500 of 800 open files",
+            "200 of 250 sockets",
+            "may be incomplete",
+            "3000 of 5000",
+            "cut short",
+        ] {
+            assert!(notes.contains(want), "{want:?} in {notes:?}");
         }
     }
 }

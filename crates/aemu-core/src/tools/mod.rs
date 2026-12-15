@@ -83,8 +83,8 @@ impl<T> Batch<T> {
 pub use aemu_adb::{
     AppInfo, AppOp, AppOpMode, DirListing, FileEntry, FileKind, LogLevel, LogLine, MAX_ITEMS,
     MAX_RECENT_MINUTES, OpenPort, PackageInfo, PermKind, Permission, ProcessDetail, ProcessInfo,
-    RecentEntry, RecentListing, format_threadtime, protected_path, same_place, valid_app_op,
-    valid_entry_name, valid_package_name, valid_permission,
+    RecentEntry, RecentListing, SCRIPT_CAP, format_threadtime, protected_path, same_place,
+    valid_app_op, valid_entry_name, valid_package_name, valid_permission,
 };
 pub use logcat::{MAX_SAVED_LOG_BYTES, log_too_big};
 

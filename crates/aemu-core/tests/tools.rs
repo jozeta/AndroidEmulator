@@ -1308,6 +1308,7 @@ fn process_detail_is_one_script_with_the_pid_and_a_marker_as_arguments() {
     assert!(d.cmdline.contains("---status"), "a forged line stays text");
     assert_eq!(d.uid, Some(10190));
     assert_eq!(d.package.as_deref(), Some("com.example.notes"));
+    assert_eq!(d.uid_packages, ["com.example.notes"]);
     assert_eq!(d.parent, Some((300, "zygote64".to_owned())));
     assert_eq!(d.ports.len(), 1, "{d:?}");
     assert_eq!(d.ports[0].port, 8080);
