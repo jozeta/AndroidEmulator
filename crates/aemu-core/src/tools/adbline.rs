@@ -423,7 +423,12 @@ fn loopback_spec(spec: &str) -> bool {
 fn check_forward(cmd: &str, rest: &[String]) -> Result<(), String> {
     let bad = |spec: &str| {
         format!(
-            "{spec}: the end on this computer must be tcp:<port> or localabstract:<name> (it only listens on 127.0.0.1)."
+            "{spec}: the end on this computer must be tcp:<port>{} (it only listens on 127.0.0.1).",
+            if cmd == "reverse" {
+                ""
+            } else {
+                " or localabstract:<name>"
+            }
         )
     };
     let mut pos: Vec<&str> = vec![];
@@ -443,10 +448,16 @@ fn check_forward(cmd: &str, rest: &[String]) -> Result<(), String> {
         ("reverse", false) => pos.get(1),
         _ => None,
     };
-    if let Some(spec) = local
-        && !loopback_spec(spec)
-    {
-        return Err(bad(spec));
+    if let Some(spec) = local {
+        // The host end of a reverse is always a TCP port on 127.0.0.1.
+        let ok = if cmd == "reverse" {
+            spec.starts_with("tcp:") && loopback_spec(spec)
+        } else {
+            loopback_spec(spec)
+        };
+        if !ok {
+            return Err(bad(spec));
+        }
     }
     Ok(())
 }
@@ -766,6 +777,7 @@ mod tests {
             "forward --remove tcp:8080",
             "forward --remove-all",
             "reverse tcp:9000 tcp:8000",
+            "reverse localabstract:x tcp:8000",
             "reverse --list",
             "reverse --remove tcp:9000",
         ] {
@@ -780,6 +792,7 @@ mod tests {
             "forward 0.0.0.0:80 tcp:80",
             "forward --remove localfilesystem:/x",
             "reverse tcp:9000 localfilesystem:/tmp/s",
+            "reverse tcp:9000 localabstract:x",
             "reverse tcp:9000 tcp:99999",
             "forward --bind-all tcp:1 tcp:2",
         ] {

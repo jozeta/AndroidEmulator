@@ -28,11 +28,16 @@ const STDERR_IN_ERROR_CAP: usize = 2048;
 /// keep them open).
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 const MAX_SERIAL_LEN: usize = 64;
-/// Variables adb honours that override `-P` or pick a device.
-const ROUTING_VARS: [&str; 3] = [
+/// Variables adb honours that override `-P`, pick a device or change what it
+/// logs and which keys it uses.
+const ROUTING_VARS: [&str; 6] = [
     "ADB_SERVER_SOCKET",
     "ANDROID_ADB_SERVER_PORT",
+    "ANDROID_ADB_SERVER_ADDRESS",
     "ANDROID_SERIAL",
+    // Not routing, but they write adb's log to a file or load other keys.
+    "ADB_TRACE",
+    "ADB_VENDOR_KEYS",
 ];
 
 /// Errors from running adb.
@@ -558,7 +563,13 @@ mod tests {
         let adb = Adb::new(PathBuf::from("adb"), 5137, env);
         let cmd = adb.command(&[]);
         let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
-        for var in ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT"] {
+        for var in [
+            "ADB_SERVER_SOCKET",
+            "ANDROID_ADB_SERVER_PORT",
+            "ANDROID_ADB_SERVER_ADDRESS",
+            "ADB_TRACE",
+            "ADB_VENDOR_KEYS",
+        ] {
             assert_eq!(envs.get(std::ffi::OsStr::new(var)), Some(&None), "{var}");
         }
         assert_eq!(
