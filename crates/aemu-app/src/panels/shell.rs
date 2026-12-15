@@ -1,4 +1,5 @@
-//! The Shell tab: a root shell on Research devices, one line at a time.
+//! The Shell tab: a root shell on Research devices and a shell-user shell on
+//! Play Store devices, one line at a time.
 //! Output is untrusted device text: it is shown as plain single-line
 //! labels, control characters (escape sequences included) are replaced by
 //! visible placeholders and never interpreted, and the buffer keeps the
@@ -7,7 +8,7 @@
 use super::text::sanitize;
 use crate::theme;
 use crate::widgets::muted;
-use aemu_core::{Command, ToolCommand, UserError};
+use aemu_core::{Command, DeviceKind, ToolCommand, UserError};
 use egui::{Align, Id, Key, Label, Layout, Modifiers, RichText, ScrollArea, TextEdit, Ui};
 use std::collections::VecDeque;
 
@@ -21,8 +22,17 @@ pub const SHELL_INPUT_MAX: usize = 4_096;
 /// Shown when a typed line holds a line break or NUL.
 pub const ONE_LINE: &str = "Enter one line; run several commands one after another.";
 
+/// The header of a root shell.
+pub const ROOT_HEADER: &str = "Root shell \u{2014} commands run as root";
+/// The header of a shell that runs as the shell user (Play Store devices).
+pub const USER_HEADER: &str =
+    "Shell \u{2014} commands run as the shell user (no root on Play Store devices)";
+/// The header of a Research device's shell that turned out not to be root.
+pub const NOT_ROOT_HEADER: &str =
+    "Shell \u{2014} commands run as the shell user (this session isn't root)";
+
 /// Shown under the header.
-pub const SHELL_HINT: &str = "Root shell. Each line runs in one session; there's no Ctrl-C, so use Restart shell to stop a command that keeps running.";
+pub const SHELL_HINT: &str = "Each line runs in one session; there's no Ctrl-C, so use Restart shell to stop a command that keeps running.";
 
 /// The id of the input field of device `device`'s Shell tab.
 pub fn input_id(device: &str) -> Id {
@@ -44,6 +54,11 @@ pub struct ShellView {
     pub failure: Option<String>,
     /// Why the last typed line was refused, if it was.
     pub refused: Option<&'static str>,
+    /// The session runs as the shell user, not root (what the core reported
+    /// once it opened, else what the device kind promises).
+    pub plain_user: bool,
+    /// The core reported what the session really is.
+    pub confirmed: bool,
 }
 
 /// A row of the shell output: a line you typed (kept apart, so device
@@ -79,7 +94,8 @@ impl ShellView {
         if line.is_empty() {
             return None;
         }
-        self.push_row(Row::Echo(format!("# {}", sanitize(line.clone()))));
+        let mark = if self.plain_user { '$' } else { '#' };
+        self.push_row(Row::Echo(format!("{mark} {}", sanitize(line.clone()))));
         if self.history.last() != Some(&line) {
             self.history.push(line.clone());
             let over = self.history.len().saturating_sub(SHELL_HISTORY);
@@ -129,6 +145,38 @@ impl ShellView {
         }
     }
 
+    /// Until the core says what the session is, it is what the device kind
+    /// promises: root on a Research device, the shell user on a Play Store one.
+    pub fn expect(&mut self, device: DeviceKind) {
+        if !self.confirmed {
+            self.plain_user = device == DeviceKind::PlayStore;
+        }
+    }
+
+    /// The core opened the session and checked who it runs as.
+    pub fn opened(&mut self, root: bool) {
+        self.plain_user = !root;
+        self.confirmed = true;
+    }
+
+    /// The header line: says what the session really is.
+    pub fn header(&self, device: DeviceKind) -> &'static str {
+        match (self.plain_user, device) {
+            (false, _) => ROOT_HEADER,
+            (true, DeviceKind::Research) if self.confirmed => NOT_ROOT_HEADER,
+            (true, _) => USER_HEADER,
+        }
+    }
+
+    /// The prompt in front of the input field.
+    pub fn prompt(&self) -> &'static str {
+        if self.plain_user {
+            "shell@device $"
+        } else {
+            "root@device #"
+        }
+    }
+
     /// The session ended on its own.
     pub fn session_ended(&mut self) {
         self.open = false;
@@ -147,6 +195,7 @@ impl ShellView {
         self.open = false;
         self.ended = false;
         self.failure = None;
+        self.confirmed = false;
     }
 
     /// The panel closed: the session closes (the output is dropped when a
@@ -164,6 +213,7 @@ impl ShellView {
         self.open = true;
         self.ended = false;
         self.failure = None;
+        self.confirmed = false;
         out.push(tool(id, ToolCommand::OpenShell));
     }
 
@@ -182,10 +232,16 @@ impl ShellView {
         self.start(id, out);
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+    pub fn ui(&mut self, ui: &mut Ui, id: &str, device: DeviceKind, out: &mut Vec<Command>) {
+        self.expect(device);
         self.ensure_started(id, out);
         let p = theme::palette_of(ui);
-        ui.label(RichText::new("Root shell").strong().color(p.bad_text));
+        let header = RichText::new(self.header(device)).strong();
+        ui.label(if self.plain_user {
+            header
+        } else {
+            header.color(p.bad_text)
+        });
         muted(ui, SHELL_HINT);
         ui.horizontal(|ui| {
             if ui.button("Restart shell").clicked() {
@@ -216,7 +272,7 @@ impl ShellView {
     fn input_row(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
         ui.add_enabled_ui(self.open, |ui| {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.label(RichText::new("root@device #").monospace());
+                ui.label(RichText::new(self.prompt()).monospace());
                 let field_id = input_id(id);
                 // Taken before the field sees the keys, so the arrows don't
                 // also move the cursor.
@@ -430,6 +486,33 @@ mod tests {
         }
         assert!(content > 1_000.0, "{content}");
         assert!(offset > 0.0, "{offset}");
+    }
+
+    #[test]
+    fn header_and_prompt_say_what_the_session_is() {
+        let mut v = ShellView::default();
+        v.expect(DeviceKind::Research);
+        assert_eq!(v.header(DeviceKind::Research), ROOT_HEADER);
+        assert_eq!(v.prompt(), "root@device #");
+        v.expect(DeviceKind::PlayStore);
+        assert_eq!(v.header(DeviceKind::PlayStore), USER_HEADER);
+        assert!(USER_HEADER.contains("no root on Play Store devices"));
+        assert_eq!(v.prompt(), "shell@device $");
+        v.input = "id".into();
+        v.submit();
+        assert_eq!(v.output.back(), Some(&Row::Echo("$ id".into())));
+        // The core's answer wins over what the device kind promises.
+        v.opened(true);
+        v.expect(DeviceKind::PlayStore);
+        assert_eq!(v.header(DeviceKind::PlayStore), ROOT_HEADER);
+        v.opened(false);
+        v.expect(DeviceKind::Research);
+        assert_eq!(v.header(DeviceKind::Research), NOT_ROOT_HEADER);
+        assert_eq!(v.prompt(), "shell@device $");
+        // A new session starts from the device kind again.
+        v.start("d", &mut vec![]);
+        v.expect(DeviceKind::Research);
+        assert_eq!(v.header(DeviceKind::Research), ROOT_HEADER);
     }
 
     #[test]

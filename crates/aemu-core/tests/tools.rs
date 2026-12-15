@@ -1219,18 +1219,74 @@ fn a_logcat_flood_nobody_reads_is_bounded() {
     h.quit(true);
 }
 
+/// Waits for the update that says the shell is open, and returns whether it
+/// runs as root.
+fn shell_opened_as(h: &mut Harness, id: &str) -> bool {
+    match h.wait_tool(id, |u| matches!(u, ToolUpdate::ShellOpened { .. })) {
+        ToolUpdate::ShellOpened { root } => root,
+        _ => unreachable!(),
+    }
+}
+
 #[test]
-fn shell_needs_a_research_device() {
+fn a_play_store_device_gets_a_shell_without_root() {
     let mut h = Harness::new();
-    h.with_adb(&[]);
+    scripted_adb(
+        &h.bin(),
+        &[
+            AdbRule::ok("*\"'id' '-u'\"*", "2000\n"),
+            AdbRule::ok("*\"shell -T\"*", "").then(r#"while read -r l; do echo "out:$l"; done"#),
+        ],
+    );
     let id = h.running(DeviceKind::PlayStore);
     tool(&h, &id, ToolCommand::OpenShell);
-    let u = h.wait_tool(&id, any_update);
-    let ToolUpdate::ShellFailed(e) = &u else {
-        panic!("expected ShellFailed, got {u:?}");
-    };
-    assert!(e.next_step.contains("Research device"), "{u:?}");
-    assert!(!log_text(&h).contains("shell -T"));
+    tool(&h, &id, ToolCommand::ShellLine("id".into()));
+    assert!(!shell_opened_as(&mut h, &id), "the shell user is not root");
+    let mut got: Vec<String> = vec![];
+    while !got.iter().any(|l| l == "out:id") {
+        match h.wait_tool(&id, |u| matches!(u, ToolUpdate::Shell(_))) {
+            ToolUpdate::Shell(l) => got.extend(l),
+            _ => unreachable!(),
+        }
+    }
+    // Root was never asked for.
+    assert_eq!(root_count(&h), 0, "{:?}", argv(&h.adb_log));
+    tool(&h, &id, ToolCommand::CloseShell);
+    h.quit(true);
+}
+
+#[test]
+fn a_research_shell_says_whether_it_really_runs_as_root() {
+    let mut h = Harness::new();
+    h.with_adb(&[AdbRule::ok("*\"shell -T\"*", "").then("sleep 600")]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::OpenShell);
+    assert!(shell_opened_as(&mut h, &id));
+    tool(&h, &id, ToolCommand::CloseShell);
+    h.quit(true);
+}
+
+#[test]
+fn a_research_shell_that_is_not_root_says_so() {
+    let mut h = Harness::new();
+    // The first `id -u` (getting root) says 0, every later one 2000.
+    let counter = h.tmp.path().join("id-count");
+    let answer = format!(
+        "n=$(cat '{c}' 2>/dev/null || echo 0); echo $((n+1)) > '{c}'; if [ \"$n\" = 0 ]; then echo 0; else echo 2000; fi",
+        c = counter.display()
+    );
+    scripted_adb(
+        &h.bin(),
+        &[
+            AdbRule::ok("*\" root\"*", "restarting adbd as root\n"),
+            AdbRule::ok("*\"'id' '-u'\"*", "").then(&answer),
+            AdbRule::ok("*\"shell -T\"*", "").then("sleep 600"),
+        ],
+    );
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::OpenShell);
+    assert!(!shell_opened_as(&mut h, &id));
+    tool(&h, &id, ToolCommand::CloseShell);
     h.quit(true);
 }
 

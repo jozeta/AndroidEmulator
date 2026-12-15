@@ -135,6 +135,11 @@ pub enum ToolUpdate {
     Logcat(Vec<LogLine>),
     LogcatEnded,
     Shell(Vec<String>),
+    /// The shell session is open; `root` says whether it really runs as
+    /// root (`id -u` was checked once).
+    ShellOpened {
+        root: bool,
+    },
     ShellEnded,
     Saved {
         what: String,

@@ -36,9 +36,6 @@ pub const NOTICE_SECONDS: f64 = 6.0;
 /// Shown when files other than APKs are dropped outside the Files tab.
 pub const ONLY_APKS: &str =
     "Only .apk files can be installed. To copy other files, open Files and drop them there.";
-/// Why the Shell tab is disabled on Play Store devices.
-pub const SHELL_NEEDS_RESEARCH: &str =
-    "The root shell needs a Research device. Play Store devices can't run as root.";
 
 /// The panel's tabs, in tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,11 +68,8 @@ impl PanelKind {
 }
 
 /// Whether a tab works on this kind of device, or why not.
-pub fn panel_availability(kind: PanelKind, device: DeviceKind) -> Result<(), &'static str> {
-    match (kind, device) {
-        (PanelKind::Shell, DeviceKind::PlayStore) => Err(SHELL_NEEDS_RESEARCH),
-        _ => Ok(()),
-    }
+pub fn panel_availability(_kind: PanelKind, _device: DeviceKind) -> Result<(), &'static str> {
+    Ok(())
 }
 
 /// Window inner size for a device screen of `screen` points with the panel
@@ -215,6 +209,11 @@ impl Tools {
                     self.shell.push_output(lines);
                 }
             }
+            ToolUpdate::ShellOpened { root } => {
+                if self.shell.open {
+                    self.shell.opened(root);
+                }
+            }
             ToolUpdate::ShellEnded => {
                 if self.shell.open {
                     self.shell.session_ended();
@@ -352,7 +351,7 @@ impl Tools {
             PanelKind::Logcat => self.logcat.ui(ui, id, out),
             PanelKind::Processes => self.processes.ui(ui, id, device, now, out),
             PanelKind::Files => self.files.ui(ui, id, device, &mut self.pick, out),
-            PanelKind::Shell => self.shell.ui(ui, id, out),
+            PanelKind::Shell => self.shell.ui(ui, id, device, out),
         }
         if let Some(e) = self.logcat.save_error.take() {
             self.set_notice(Message::error(e));
@@ -392,17 +391,10 @@ mod tests {
 
     #[test]
     fn panel_availability_by_kind() {
-        let shell = panel_availability(PanelKind::Shell, DeviceKind::PlayStore);
-        assert!(shell.is_err_and(|r| r.contains("Research device")));
+        // Every tab works on both kinds, the shell included (as the shell user
+        // on a Play Store device).
         for kind in PanelKind::ALL {
             assert_eq!(panel_availability(kind, DeviceKind::Research), Ok(()));
-        }
-        for kind in [
-            PanelKind::Logcat,
-            PanelKind::Files,
-            PanelKind::Apps,
-            PanelKind::Processes,
-        ] {
             assert_eq!(panel_availability(kind, DeviceKind::PlayStore), Ok(()));
         }
         let labels: Vec<&str> = PanelKind::ALL.iter().map(|k| k.label()).collect();
@@ -676,6 +668,16 @@ mod tests {
             t.shell.failure.as_deref(),
             Some("Can't open the shell Try again.")
         );
+    }
+
+    #[test]
+    fn the_shell_opened_update_sets_what_the_session_is() {
+        let mut t = Tools::default();
+        t.apply(ToolUpdate::ShellOpened { root: false });
+        assert!(!t.shell.confirmed, "no session, nothing to confirm");
+        t.shell.start("d", &mut vec![]);
+        t.apply(ToolUpdate::ShellOpened { root: false });
+        assert!(t.shell.confirmed && t.shell.plain_user);
     }
 
     #[test]

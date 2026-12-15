@@ -14,7 +14,7 @@ Developer tools:
 - Logcat tab: live device log with level, package, tag and text filters, pause and resume, clear, and save of the filtered lines to `Downloads/AndroidEmulator` (a log over 64 MiB is refused before it is built); the newest 20 000 lines are kept. Tags and messages are shown as plain text, like shell output.
 - Processes tab: the device's processes, refreshed every 3 seconds while it shows, with sort, filter, Stop app and Kill (confirmed; Research devices only).
 - Files tab: browse the device's folders with sizes, Pull to `Downloads/AndroidEmulator`, and Push by button or by dropping files while the tab shows.
-- Shell tab: a line-based root shell on Research devices only (Up/Down history, Restart shell, Clear); it opens with the tab and closes with the panel. Unavailable actions on Play Store devices are disabled with the reason.
+- Shell tab: a line-based shell on every device (Up/Down history, Restart shell, Clear); it opens with the tab and closes with the panel. On Research devices it is a root shell; on Play Store devices it runs as the shell user, with no root. The header and prompt say which (`root@device #` or `shell@device $`), after the app checks `id -u` once the session is open. Other actions that need root are disabled on Play Store devices with the reason.
 
 Device window and toolbar:
 

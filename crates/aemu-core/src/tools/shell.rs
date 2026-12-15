@@ -1,12 +1,12 @@
-//! The root shell session of a Research device: one `adb shell -T` per
-//! device, kept in `Live::shell`. It ends when the tool closes, the device
+//! The shell session of a device: one `adb shell -T` per device, kept in
+//! `Live::shell`. A Research device's shell is a root shell; a Play Store
+//! device's runs as the shell user. It ends when the tool closes, the device
 //! stops or disconnects, or the app quits, and its adb child dies with it.
 
 use super::flow::Flow;
 use super::{Batch, SHELL_BATCH_MAX, SHELL_BATCH_WAIT, ToolUpdate, device_reset, emit, target};
 use crate::state::{SharedCore, ShellHandle, not_running, uerr};
 use aemu_adb::LineStream;
-use aemu_avd::DeviceKind;
 use aemu_emulator::RunState;
 use aemu_sdk::UserError;
 use tokio::sync::{mpsc, oneshot};
@@ -40,14 +40,15 @@ async fn open_session(
     input: mpsc::UnboundedReceiver<String>,
 ) -> Result<(), UserError> {
     let t = target(core, id).await?;
-    if t.kind == DeviceKind::PlayStore {
-        return Err(uerr(
-            "Can't open the shell",
-            "The root shell needs a Research device. Play Store devices can't run as root.",
-            "",
-        ));
-    }
-    t.require_root()?;
+    // What the session really is: the header says so, whatever was expected.
+    let uid = t.adb.shell(&t.serial, &["id", "-u"]).await.map_err(|e| {
+        uerr(
+            "Couldn't open the shell",
+            "Try again in a moment.",
+            e.to_string(),
+        )
+    })?;
+    let root = uid.trim() == "0";
     let stream = t.adb.shell_session(&t.serial).await.map_err(|e| {
         uerr(
             "Couldn't open the shell",
@@ -74,7 +75,7 @@ async fn open_session(
             Ok(())
         }
         // adbd restarted (a snapshot load) since root was obtained.
-        Some(l) if l.generation != t.generation || !l.rooted => {
+        Some(l) if l.generation != t.generation || (t.root && !l.rooted) => {
             task.abort();
             Err(device_reset())
         }
@@ -86,6 +87,8 @@ async fn open_session(
                 old.task.abort();
             }
             let _ = go_tx.send(());
+            drop(live);
+            emit(core, id, ToolUpdate::ShellOpened { root });
             Ok(())
         }
         None => {

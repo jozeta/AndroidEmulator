@@ -19,7 +19,7 @@ implemented; the security toolbox below ("Planned features") comes in later mile
 
 - A developer panel beside the screen (⌘D / Ctrl+D) with **Apps** (launch, stop, restart, export
   APK or data), **Logcat** (filters, pause, save), **Processes** (sort, filter, stop, kill),
-  **Files** (browse, pull, push by button or drop) and **Shell** (root shell, Research devices only).
+  **Files** (browse, pull, push by button or drop) and **Shell** (a root shell on Research devices, a shell-user shell on Play Store devices).
 - Install APKs by dropping them on the device window or with Install APK (⌘I / Ctrl+I).
 - New toolbar: Library alone at the top, then Install APK and Developer tools; Rotate, Screenshot,
   Record, Snapshots, Android settings and Power at the bottom; Back, Home and Recents in a bar under
@@ -50,7 +50,7 @@ Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 | Milestone | Release | What you get |
 |---|---|---|
 | **M1 Emulator manager** | 0.1.0 | First-run setup (license, acceleration check, downloads), component manager, new-device wizard, device library, device windows with a small right-hand toolbar, snapshots, screenshots, screen recording |
-| **M2 Developer tools** | 0.2.0 | APK install by drag and drop, app launch/stop, Logcat with filters, process viewer, file browser, root shell, export APK and app data |
+| **M2 Developer tools** | 0.2.0 | APK install by drag and drop, app launch/stop, Logcat with filters, process viewer, file browser, shell on every device (root on Research), export APK and app data |
 | **M3a Traffic and certificates** | 1.0 | Built-in HTTPS proxy, CA identities (generate, install, verify, export, rotate, revoke), traffic list and request/response inspectors, filters, HAR and cURL export, packet capture |
 | **M3b Traffic power tools** | 1.1 | Replay, modify and resend, breakpoints, compare flows, WebSockets, HTTP/2 detail |
 | **M4 App analysis and Frida** | 1.2 | Manifest and permission analysis, package inspection, frida-server management, pinning bypass, API call recording |
@@ -62,7 +62,7 @@ Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 |---|---|---|
 | System image | Google Play | Google APIs |
 | Play Store app | ✓ | — |
-| Root, root shell, system CA, frida-server | — (Google signs these images for release) | ✓ |
+| Root, root shell (Play Store devices get a normal shell as the shell user), system CA, frida-server | — (Google signs these images for release) | ✓ |
 | HTTPS decryption | only apps that trust user certificates | most apps (Android 14–16; Android 17 apps requiring Certificate Transparency are flagged) |
 
 Features a device can't support are shown greyed out with the reason. Google Play support means the
@@ -213,7 +213,7 @@ toolbar, with one tab at a time: Apps, Logcat, Processes, Files and Shell. The w
 the right by the panel's width and the phone stays where it is and keeps its size (if the wider window wouldn't fit
 90% of the monitor, the phone shrinks just enough); closing the panel restores the window. The
 panel shows while the device runs and reopens on its last tab. Tabs a device can't use are greyed
-out with the reason on hover (Shell needs a Research device). Results of tools (saved, installed, errors) show as
+out with the reason on hover. Results of tools (saved, installed, errors) show as
 a notice at the top of the panel. Errors stay until you dismiss them, other notices go after 6
 seconds. If the window was closed meanwhile, saved files, installs and failed commands show in the
 library instead; a tab's own failure (its list, log or shell) goes away with the window. The
@@ -256,9 +256,13 @@ copies files from your computer to the folder on show, and so does dropping file
 while Files shows (elsewhere only `.apk` files are installed). The list updates when the copy is done. Push and drop work once a folder has opened.
 Pulling a folder asks first, because its size isn't known; it is copied as files and folders only (links are skipped and the notice says how many) and stops at 2 GiB or 100,000 items. Lists show the first 5000 entries of a folder.
 
-**Root shell.** The Shell tab (Research devices only) is a root shell: every line you type runs as
-root on the device, so be careful. Type a command and press Enter; your line is echoed in colour
-after a `#` and the device's output follows in plain text. It works one line at a time: `cd`
+**Shell.** The Shell tab works on every device. On a Research device it is a root shell: every
+line you type runs as root, so be careful (the header says "Root shell" and the prompt is
+`root@device #`). On a Play Store device it is a normal `adb shell` as the shell user, with no
+root (the header says so and the prompt is `shell@device $`). When the session opens the app
+checks `id -u` once and shows what the session really is, so a Research shell that isn't root says
+so instead of claiming root. Type a command and press Enter; your line is echoed in colour
+after the prompt's `#` or `$` and the device's output follows in plain text. It works one line at a time: `cd`
 carries over to the next line, but there is no Ctrl-C and programs that need a terminal (such as
 `top` or `vi`) won't work. Up and Down walk the last 100 lines. Pasting several lines puts them in
 the field as one line, joined with spaces (nothing is run until you press Enter), and a line
@@ -268,9 +272,7 @@ new one; **Clear** empties the output. The shell opens when you open the tab, st
 panel is open, and closes with the panel; opening the panel again starts a fresh session with
 empty output. The newest 2000 lines are kept, and escape sequences, other control characters and
 invisible text-direction characters in the output are shown as plain symbols or dropped, never
-interpreted. If the shell ends or can't open, the tab says so and **Reopen** tries again. Play
-Store devices can't run as root: use "Use with my tools" to get a normal `adb shell` from your own
-terminal.
+interpreted. If the shell ends or can't open, the tab says so and **Reopen** tries again.
 
 **Hide the library.** While a device window is open, closing the library window only hides it:
 the app and the devices keep running. The Library button (top of the toolbar) or ⌘L (Ctrl+L)
@@ -351,7 +353,7 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
   </tr>
   <tr>
     <td align="center"><img src="docs/screenshots/panel-files.png" alt="Files panel" width="360"><br>Files: browse the device, pull and push files</td>
-    <td align="center"><img src="docs/screenshots/panel-shell.png" alt="Shell panel" width="360"><br>Shell: a root shell on Research devices</td>
+    <td align="center"><img src="docs/screenshots/panel-shell.png" alt="Shell panel" width="360"><br>Shell: a root shell on Research devices, the shell user on Play Store devices</td>
   </tr>
 </table>
 
