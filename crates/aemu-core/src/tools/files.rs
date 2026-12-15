@@ -455,6 +455,11 @@ fn untar_error(e: &UntarError) -> UserError {
                 .to_owned(),
             String::new(),
         ),
+        UntarError::Empty => (
+            "Nothing came from the device (the folder can't be read). Check that it exists."
+                .to_owned(),
+            String::new(),
+        ),
         UntarError::Unreadable(d) => (
             "The device sent something that isn't a folder. Try again.".to_owned(),
             d.clone(),

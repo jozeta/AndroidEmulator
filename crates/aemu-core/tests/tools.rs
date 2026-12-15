@@ -812,6 +812,21 @@ fn a_folder_stream_that_stops_early_keeps_what_arrived() {
 }
 
 #[test]
+fn an_unreadable_folder_is_not_published_as_saved() {
+    let mut h = Harness::new();
+    // `tar` fails with its errors sent to /dev/null: the stream is empty.
+    h.with_adb(&[AdbRule::ok("*exec-out*", "")]);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::PullFolder("/data/secret".into()));
+    match h.wait_tool(&id, any_update) {
+        ToolUpdate::Failed(e) => assert!(e.next_step.contains("Nothing came"), "{e:?}"),
+        other => panic!("expected a failure, got {other:?}"),
+    }
+    assert!(names(&h.exports().join("AndroidEmulator")).is_empty());
+    h.quit(true);
+}
+
+#[test]
 fn pull_folder_of_garbage_fails_and_leaves_nothing() {
     let mut h = Harness::new();
     h.with_adb(&[AdbRule::ok("*exec-out*", "").then("head -c 4096 /dev/zero | tr '\\0' x")]);

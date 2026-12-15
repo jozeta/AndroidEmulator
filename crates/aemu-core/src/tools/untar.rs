@@ -38,6 +38,8 @@ pub(crate) enum UntarError {
     DiskLow,
     /// The computer's free space could not be read.
     FreeSpaceUnknown,
+    /// The archive holds no entry at all (an unreadable or missing folder).
+    Empty,
     /// The archive isn't a readable tar.
     Unreadable(String),
     /// A local file operation failed.
@@ -232,13 +234,31 @@ pub(crate) fn extract_folder_with(
 ) -> Result<Extracted, UntarError> {
     let mut progress = Progress::default();
     match walk(archive, top, out, limits, max_entries, env, &mut progress) {
-        Ok(()) => Ok(progress.done),
+        Ok(()) if progress.seen == 0 => Err(UntarError::Empty),
+        Ok(()) => {
+            // A complete tar ends with two zero blocks; anything else was cut.
+            progress.done.stopped_early = !ends_with_zero_blocks(archive);
+            Ok(progress.done)
+        }
         Err(UntarError::Unreadable(_)) if progress.seen > 0 => {
             progress.done.stopped_early = true;
             Ok(progress.done)
         }
         Err(e) => Err(e),
     }
+}
+
+/// Whether the file's last 1024 bytes exist and are all zero (a tar's end mark).
+fn ends_with_zero_blocks(archive: &Path) -> bool {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(archive) else {
+        return false;
+    };
+    let mut tail = [0u8; 1024];
+    f.seek(SeekFrom::End(-1024))
+        .and_then(|_| f.read_exact(&mut tail))
+        .is_ok()
+        && tail.iter().all(|b| *b == 0)
 }
 
 /// Whether `size` more bytes would leave less than the floor free. A free
@@ -696,6 +716,39 @@ mod tests {
         assert_eq!(r.files, 1);
         // The half-written file is removed.
         assert_eq!(all(&out), ["a"]);
+    }
+
+    #[test]
+    fn an_archive_cut_at_an_entry_boundary_is_flagged() {
+        let bytes = [dir("top/"), file("top/a", b"first")].concat();
+        let tmp = tempfile::tempdir().unwrap();
+        let tar = tmp.path().join("a.tar");
+        std::fs::write(&tar, bytes).unwrap();
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let r = extract_folder(&tar, "top", &out, BIG, 100).unwrap();
+        assert!(r.stopped_early, "{r:?}");
+        assert_eq!(r.files, 1);
+        // The complete archive is not flagged.
+        let (_t, tar, out2) = setup(&[dir("top/"), file("top/a", b"first")]);
+        let r = extract_folder(&tar, "top", &out2, BIG, 100).unwrap();
+        assert!(!r.stopped_early, "{r:?}");
+    }
+
+    #[test]
+    fn a_stream_with_no_entries_is_an_error_but_an_empty_folder_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tar = tmp.path().join("a.tar");
+        for bytes in [vec![], vec![0u8; 1024], vec![0u8; 10240]] {
+            std::fs::write(&tar, bytes).unwrap();
+            let out = tmp.path().join("out");
+            let _ = std::fs::create_dir(&out);
+            let err = extract_folder(&tar, "top", &out, BIG, 100).unwrap_err();
+            assert!(matches!(err, UntarError::Empty), "{err:?}");
+        }
+        let (_t, tar, out) = setup(&[dir("top/")]);
+        let r = extract_folder(&tar, "top", &out, BIG, 100).unwrap();
+        assert!(!r.stopped_early && r.files == 0, "{r:?}");
     }
 
     fn with_free<'a>(free: aemu_adb::FreeSpace<'a>, chunk: u64) -> Env<'a> {
