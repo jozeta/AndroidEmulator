@@ -23,10 +23,13 @@ pub(crate) fn uerr(
     next_step: impl Into<String>,
     details: impl Into<String>,
 ) -> UserError {
+    // Device output ends up in these texts (an adb error's stderr, a
+    // reason): make it plain once, here.
+    let plain = |s: String| aemu_adb::sanitize_line(&s, false);
     UserError {
-        title: title.into(),
-        next_step: next_step.into(),
-        details: details.into(),
+        title: plain(title.into()),
+        next_step: plain(next_step.into()),
+        details: aemu_adb::sanitize_text(&details.into()),
     }
 }
 
@@ -558,5 +561,17 @@ mod tests {
         let next = Live::new(RunState::Starting, "Phone".into(), tx);
         assert!(next.logcat_epoch > first.logcat_epoch);
         assert!(next.shell_epoch > first.shell_epoch);
+    }
+
+    #[test]
+    fn device_text_in_an_error_is_made_plain() {
+        let e = uerr(
+            "Couldn't open a\u{1b}b",
+            "Try\u{202e} again.",
+            "line one\u{1b}[2J\n\tline two\u{7}",
+        );
+        assert_eq!(e.title, "Couldn't open a\u{241b}b");
+        assert_eq!(e.next_step, "Try again.");
+        assert_eq!(e.details, "line one\u{241b}[2J\n\tline two\u{2407}");
     }
 }

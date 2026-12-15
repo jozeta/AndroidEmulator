@@ -5,6 +5,8 @@
 /// Every parsed string is cut to at most this many bytes (on a char boundary).
 pub const MAX_LINE_BYTES: usize = 4096;
 
+use crate::plain::sanitize_line;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageInfo {
     pub package: String,
@@ -29,7 +31,11 @@ pub enum FileKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
+    /// The name as the device sent it (cut to [`MAX_LINE_BYTES`]): the only
+    /// form to build a device path from. Never draw it.
     pub name: String,
+    /// `name` made plain text, for drawing only.
+    pub display_name: String,
     pub kind: FileKind,
     pub size: Option<u64>,
     pub mode: String,
@@ -109,20 +115,28 @@ pub fn valid_package_name(s: &str) -> bool {
     rest > 0
 }
 
-/// Cuts `s` to at most [`MAX_LINE_BYTES`] bytes on a char boundary.
+/// `s` cut to at most [`MAX_LINE_BYTES`] bytes on a char boundary and made
+/// plain single-line text (see [`sanitize_line`]): every device string
+/// parsed here goes through it, once, when it arrives.
 fn cap(s: &str) -> String {
     cap_to(s, MAX_LINE_BYTES)
 }
 
-fn cap_to(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_owned();
-    }
-    let mut end = max;
+/// `s` cut like [`cap`] but left as the device sent it.
+fn cap_raw(s: &str) -> String {
+    s[..floor_boundary(s, MAX_LINE_BYTES)].to_owned()
+}
+
+fn floor_boundary(s: &str, max: usize) -> usize {
+    let mut end = s.len().min(max);
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    s[..end].to_owned()
+    end
+}
+
+fn cap_to(s: &str, max: usize) -> String {
+    sanitize_line(&s[..floor_boundary(s, max)], false)
 }
 
 /// Splits off the first whitespace-delimited field; the rest keeps its text
@@ -217,7 +231,8 @@ fn parse_ls_line(l: &str) -> Option<FileEntry> {
         return None;
     }
     Some(FileEntry {
-        name: cap(name),
+        name: cap_raw(name),
+        display_name: cap(name),
         kind,
         size,
         mode: cap(mode),
@@ -309,6 +324,42 @@ pub fn parse_wakefulness(out: &str) -> Option<bool> {
 mod tests {
     use super::*;
     use aemu_testkit::fixtures::*;
+
+    #[test]
+    fn device_strings_are_plain_when_they_arrive() {
+        // Process names and users.
+        let ps = parse_ps("  12   1 ro\x1bot  evil\u{202e}gpj\x07 \n");
+        assert_eq!(ps.len(), 1, "{ps:?}");
+        assert_eq!(ps[0].user, "ro\u{241b}ot");
+        assert_eq!(ps[0].name, "evilgpj\u{2407}");
+        // File names, link targets and the other columns.
+        let ls = parse_ls_la(
+            "lrwxrwxrwx 1 ro\x1bot root 7 2024-01-01 10:00 a\x1b[2Jb\u{202e}c -> /x\ty\u{200b}z\n",
+        );
+        assert_eq!(ls.len(), 1, "{ls:?}");
+        assert_eq!(ls[0].display_name, "a\u{241b}[2Jbc");
+        assert_eq!(ls[0].name, "a\x1b[2Jb\u{202e}c");
+        assert_eq!(ls[0].owner, "ro\u{241b}ot");
+        assert_eq!(ls[0].link_target.as_deref(), Some("/x\u{2409}yz"));
+        // A log line's tag and message.
+        let l = parse_threadtime("12-15 10:00:00.000  1  2 I Ta\x1bg: m\u{0}sg").unwrap();
+        assert_eq!(
+            (l.tag.as_str(), l.message.as_str()),
+            ("Ta\u{241b}g", "m\u{2400}sg")
+        );
+        // The reason of a failed install.
+        assert_eq!(install_failure_reason("bo\x1bom\n"), "bo\u{241b}om");
+    }
+
+    #[test]
+    fn an_escaped_newline_in_a_name_stays_one_entry() {
+        // What `ls -lab` prints for a file named
+        // "x<LF>-rwxr-xr-x 1 root root 5 2024-01-01 10:00 fake".
+        let out = "-rw-r--r-- 1 root root 3 2024-01-01 10:00 x\\n-rwxr-xr-x 1 root root 5 2024-01-01 10:00 fake\n";
+        let ls = parse_ls_la(out);
+        assert_eq!(ls.len(), 1, "{ls:?}");
+        assert!(ls[0].name.starts_with("x\\n-rwxr"));
+    }
 
     #[test]
     fn screen_on_parses_wakefulness() {

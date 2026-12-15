@@ -1,0 +1,99 @@
+//! Device text made plain: shown as it is, never interpreted.
+
+/// Characters of a line kept; the rest is cut.
+pub const LINE_LIMIT: usize = 4_000;
+
+/// Characters that show nothing but change how text reads: direction marks and
+/// overrides, zero-width characters, the byte order mark.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{061c}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// A line of device text as plain text: control characters (an escape
+/// sequence's ESC included) become their visible "control picture", text
+/// direction overrides and other invisible format characters are dropped,
+/// and a line longer than [`LINE_LIMIT`] characters is cut (with `…`). A tab
+/// is kept when `keep_tab` is set; otherwise it becomes a picture too (so is
+/// a line break, if the text holds one).
+pub fn sanitize_line(line: &str, keep_tab: bool) -> String {
+    let plain = line
+        .chars()
+        .filter(|c| !is_invisible_format(*c))
+        .map(|c| match c {
+            '\t' if keep_tab => c,
+            '\u{7f}' => '\u{2421}',
+            c if c.is_control() && (c as u32) < 0x20 => {
+                char::from_u32(0x2400 + c as u32).unwrap_or('\u{fffd}')
+            }
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .take(LINE_LIMIT + 1);
+    let mut text: String = plain.collect();
+    if text.chars().count() > LINE_LIMIT {
+        text = text.chars().take(LINE_LIMIT).collect();
+        text.push('…');
+    }
+    text
+}
+
+/// Several lines of device text (an error's details): each line made plain
+/// as by [`sanitize_line`] (tabs kept), line breaks kept.
+pub fn sanitize_text(text: &str) -> String {
+    text.lines()
+        .map(|l| sanitize_line(l, true))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_is_kept_as_it_is() {
+        assert_eq!(
+            sanitize_line("uid=0(root)\tgid=0", true),
+            "uid=0(root)\tgid=0"
+        );
+        assert_eq!(sanitize_line("", true), "");
+    }
+
+    #[test]
+    fn single_line_text_has_no_tab_or_line_break_left() {
+        assert_eq!(
+            sanitize_line("a\tb\nc\rd", false),
+            "a\u{2409}b\u{240a}c\u{240d}d"
+        );
+    }
+
+    #[test]
+    fn controls_become_visible_and_invisible_marks_go() {
+        assert_eq!(
+            sanitize_line("\u{1b}[0m\u{0}\u{7f}", true),
+            "\u{241b}[0m\u{2400}\u{2421}"
+        );
+        assert_eq!(
+            sanitize_line("a\u{202e}b\u{feff}c\u{85}", true),
+            "abc\u{fffd}"
+        );
+        let long = sanitize_line(&"a".repeat(LINE_LIMIT + 1), true);
+        assert_eq!(long.chars().count(), LINE_LIMIT + 1);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn multi_line_text_keeps_its_lines_and_tabs() {
+        assert_eq!(
+            sanitize_text("one\u{1b}\n\ttwo\u{202e}\nthree"),
+            "one\u{241b}\n\ttwo\nthree"
+        );
+    }
+}

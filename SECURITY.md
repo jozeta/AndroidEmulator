@@ -30,6 +30,7 @@ Only the latest version on the `main` branch receives security fixes.
 - Downloads from Google's host.
 
 Streamed output (Logcat, shell) is flow-controlled: above 20,000 lines waiting for the window, new lines are dropped and counted.
+Device strings (process names, file names, link targets, log text, error details) are made plain when they arrive: control characters become visible symbols and invisible direction marks are dropped. Folder listings are requested with `ls -lab`, which escapes line breaks in names.
 All of it is shown as plain text, size-limited, never rendered as HTML or run on the computer.
 Downloads are checksum-verified before they are unpacked, and zip paths are checked for traversal.
 Folder pulls from a device land in a private temporary folder first. Every pull and export is size-watched while it runs and stopped past 2 GiB or when less than 1 GiB of disk is free. A folder comes as a tar stream (`exec-out tar`, capped at 2 GiB) that the app

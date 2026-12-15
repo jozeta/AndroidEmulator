@@ -17,6 +17,7 @@ mod state;
 mod supervisor;
 mod tools;
 
+pub use aemu_adb::{LINE_LIMIT, sanitize_line};
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
 };

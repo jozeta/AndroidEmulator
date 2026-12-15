@@ -249,8 +249,11 @@ enum RowAction {
 
 /// A name from the device is a single path part; anything else is refused
 /// rather than joined into a path.
+/// Whether the device's raw `name` can be joined onto the folder on show to
+/// reach the file: not a path, and not a name `ls -b` escaped (it writes `\n`
+/// and `\033`), which no longer matches the real name.
 fn is_plain_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }
 
 fn size_text(entry: &FileEntry) -> String {
@@ -261,7 +264,7 @@ fn size_text(entry: &FileEntry) -> String {
 }
 
 fn name_text(entry: &FileEntry) -> String {
-    let name = truncate(&entry.name, NAME_LIMIT);
+    let name = truncate(&entry.display_name, NAME_LIMIT);
     match (entry.kind, &entry.link_target) {
         (FileKind::Dir, _) => format!("{name}/"),
         (FileKind::Symlink, Some(target)) => {
@@ -329,6 +332,7 @@ mod tests {
                 .iter()
                 .map(|n| FileEntry {
                     name: (*n).into(),
+                    display_name: (*n).into(),
                     kind: FileKind::File,
                     size: Some(10),
                     mode: "-rw-r--r--".into(),
@@ -423,6 +427,19 @@ mod tests {
         assert!(!is_plain_name(".."));
         assert!(!is_plain_name("a/b"));
         assert!(!is_plain_name(""));
+        // Names that arrived escaped or made plain no longer match the real one.
+        assert!(!is_plain_name("x\\n-rwxr"));
+    }
+
+    #[test]
+    fn a_name_with_a_hidden_character_is_drawn_plain_but_acted_on_raw() {
+        let mut e = listing(&["ab"]).entries.remove(0);
+        e.name = "a\u{200b}b".into();
+        e.display_name = "ab".into();
+        assert_eq!(name_text(&e), "ab");
+        assert!(is_plain_name(&e.name));
+        // Open and Pull join the raw name onto the folder.
+        assert_eq!(join("/sdcard", &e.name), "/sdcard/a\u{200b}b");
     }
 
     #[test]

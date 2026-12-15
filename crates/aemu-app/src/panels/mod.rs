@@ -567,6 +567,7 @@ mod tests {
             entries: (0..n)
                 .map(|i| aemu_core::FileEntry {
                     name: format!("f{i}"),
+                    display_name: format!("f{i}"),
                     kind: aemu_core::FileKind::File,
                     size: Some(1),
                     mode: String::new(),

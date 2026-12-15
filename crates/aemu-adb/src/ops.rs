@@ -301,7 +301,7 @@ impl Adb {
         if !dir.ends_with('/') {
             dir.push('/');
         }
-        let exec = self.shell_exec(serial, &["ls", "-la", &dir]).await?;
+        let exec = self.shell_exec(serial, &["ls", "-lab", &dir]).await?;
         let mut entries = parse_ls_la(&exec.stdout);
         if !exec.success && entries.is_empty() {
             let reason = first_nonempty_line(&exec.stderr);
@@ -783,7 +783,7 @@ mod tests {
         let l = adb.list_dir(S, "/sdcard").await.expect("partial");
         assert_eq!(l.entries.len(), 6);
         assert!(!l.truncated);
-        assert!(ends(&argv(&log), &["'ls'", "'-la'", "'/sdcard/'"]));
+        assert!(ends(&argv(&log), &["'ls'", "'-lab'", "'/sdcard/'"]));
 
         let tmp2 = tempfile::tempdir().expect("tempdir");
         let (adb, _) = adb_with(

@@ -4,9 +4,11 @@
 
 mod ops;
 mod parse;
+mod plain;
 mod stream;
 pub use ops::*;
 pub use parse::*;
+pub use plain::{LINE_LIMIT, sanitize_line, sanitize_text};
 pub use stream::*;
 
 use std::ffi::OsString;
