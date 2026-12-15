@@ -48,6 +48,12 @@ pub enum EmuError {
     Deadline,
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    /// The emulator has no clipboard service (gRPC Unimplemented/NotFound).
+    #[error("this emulator has no clipboard service")]
+    ClipboardUnsupported,
+    /// The clipboard text is over the size the client accepts.
+    #[error("the clipboard text is too large")]
+    ClipboardTooLarge,
 }
 
 /// A running emulator launcher process. Its stdout and stderr go straight into

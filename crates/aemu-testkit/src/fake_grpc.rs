@@ -39,6 +39,8 @@ pub struct Fake {
     pub fail_clipboard: Arc<std::sync::atomic::AtomicBool>,
     /// When set, `setClipboard` answers but the text is not kept.
     pub drop_clipboard_sets: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, clipboard calls fail with a transient error (Unavailable).
+    pub transient_clipboard_error: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Fake {
@@ -270,6 +272,12 @@ impl EmulatorController for Fake {
         {
             return Err(tonic::Status::unimplemented("no clipboard service"));
         }
+        if self
+            .transient_clipboard_error
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(tonic::Status::unavailable("busy"));
+        }
         if !self
             .drop_clipboard_sets
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -290,6 +298,12 @@ impl EmulatorController for Fake {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(tonic::Status::unimplemented("no clipboard service"));
+        }
+        if self
+            .transient_clipboard_error
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(tonic::Status::unavailable("busy"));
         }
         let text = self.clipboard.lock().map(|c| c.clone()).unwrap_or_default();
         Ok(tonic::Response::new(pb::ClipData { text }))

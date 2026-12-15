@@ -48,10 +48,49 @@ async fn read_text_over_the_cap_is_cut_at_a_character_boundary() {
 }
 
 #[tokio::test]
-async fn a_failing_clipboard_service_is_an_error() {
+async fn a_missing_clipboard_service_is_unsupported() {
     let (port, fake, _task) = start(TOKEN).await;
     fake.fail_clipboard.store(true, Ordering::SeqCst);
     let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
-    assert!(matches!(c.get_clipboard().await, Err(EmuError::Grpc(_))));
-    assert!(matches!(c.set_clipboard("x").await, Err(EmuError::Grpc(_))));
+    assert!(matches!(
+        c.get_clipboard().await,
+        Err(EmuError::ClipboardUnsupported)
+    ));
+    assert!(matches!(
+        c.set_clipboard("x").await,
+        Err(EmuError::ClipboardUnsupported)
+    ));
+}
+
+#[tokio::test]
+async fn a_transient_error_is_not_unsupported() {
+    let (port, fake, _task) = start(TOKEN).await;
+    fake.transient_clipboard_error.store(true, Ordering::SeqCst);
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    for r in [
+        c.get_clipboard().await.map(|_| ()),
+        c.set_clipboard("x").await,
+    ] {
+        match r {
+            Err(EmuError::Grpc(m)) => assert!(m.starts_with("Unavailable"), "{m}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_over_1_mib_is_too_large_not_decoded() {
+    let (port, fake, _task) = start(TOKEN).await;
+    *fake.clipboard.lock().unwrap() = "a".repeat(2 * 1024 * 1024);
+    let c = EmulatorClient::connect(port, TOKEN).await.unwrap();
+    assert!(matches!(
+        c.get_clipboard().await,
+        Err(EmuError::ClipboardTooLarge)
+    ));
+    // Just under the limit still works (and is cut to 64 KiB).
+    *fake.clipboard.lock().unwrap() = "a".repeat(1024 * 1024 - 64);
+    assert_eq!(
+        c.get_clipboard().await.unwrap().len(),
+        aemu_emulator::MAX_CLIPBOARD_GET
+    );
 }

@@ -705,11 +705,12 @@ nothing is read on a timer. The text is shown as plain text in a read-only box (
 characters and invisible text-direction characters are made visible or dropped, at most 16 KiB
 are shown, and a cut is marked with an ellipsis). To set it, type text in the lower box and press
 **Set on device** (at most 4 KiB, no NUL characters; quotes and line breaks are kept as typed); the
-app reads the clipboard back and only says it was set when the device returns the same text. The
+app reads the clipboard back and only says it was set when the device returns the same text (otherwise it says "Set, but the device returned different text" and shows what the device has); a counter under the box shows the bytes against the 4096 limit. The
 app never copies your computer's clipboard to the device by itself, and never logs clipboard text.
-It uses the emulator's own clipboard service (the same one the emulator's controls use): on an
-image without it, both buttons are off and the section says "The clipboard isn't available on this
-image". There is no fallback through adb, since `cmd clipboard` has no shell command on current
+It uses the emulator's own clipboard service (the same one the emulator's controls use): when the
+emulator has none, Set is off and the section says "The clipboard isn't available on this image".
+A clipboard over 1 MiB is not read ("too large to show"). A read or set that fails for another
+reason (a busy emulator) shows a message with the error code and leaves Refresh on to try again. There is no fallback through adb, since `cmd clipboard` has no shell command on current
 Android versions.
 
 **Stop while recording.** Stopping a device (or quitting) while it records stops the recording and

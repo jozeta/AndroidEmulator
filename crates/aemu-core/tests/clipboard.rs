@@ -55,7 +55,7 @@ fn nothing_is_read_or_set_until_asked() {
 }
 
 #[test]
-fn no_path_gives_the_unavailable_state_and_adb_is_never_asked() {
+fn no_clipboard_service_gives_the_unavailable_state_and_adb_is_never_asked() {
     let mut a = Attached::new(&[]);
     a.fake.fail_clipboard.store(true, Ordering::SeqCst);
     for cmd in [
@@ -74,21 +74,74 @@ fn no_path_gives_the_unavailable_state_and_adb_is_never_asked() {
 }
 
 #[test]
-fn a_set_the_device_does_not_keep_is_unavailable() {
+fn a_transient_error_is_a_failure_with_the_code_not_unavailable() {
     let mut a = Attached::new(&[]);
+    a.fake
+        .transient_clipboard_error
+        .store(true, Ordering::SeqCst);
+    for (cmd, title) in [
+        (
+            ToolCommand::ClipboardGet,
+            "Couldn't read the clipboard: Unavailable",
+        ),
+        (
+            ToolCommand::ClipboardSet("x".into()),
+            "Couldn't set the clipboard: Unavailable",
+        ),
+    ] {
+        tool(&a, cmd);
+        let u = a.h.wait_tool(&a.id.clone(), |u| {
+            matches!(u, ToolUpdate::Failed(_) | ToolUpdate::Clipboard(_))
+        });
+        let ToolUpdate::Failed(e) = u else {
+            panic!("expected a failure, got {u:?}");
+        };
+        assert_eq!(e.title, title);
+    }
+    // Once it works again, a read answers.
+    a.fake
+        .transient_clipboard_error
+        .store(false, Ordering::SeqCst);
+    tool(&a, ToolCommand::ClipboardGet);
+    assert_eq!(clip(&mut a), ClipboardState::Empty);
+    a.end();
+}
+
+#[test]
+fn a_set_the_device_does_not_keep_is_not_confirmed_and_shows_what_came_back() {
+    let mut a = Attached::new(&[]);
+    *a.fake.clipboard.lock().unwrap() = "old\x1b[0m".into();
     a.fake.drop_clipboard_sets.store(true, Ordering::SeqCst);
     tool(&a, ToolCommand::ClipboardSet("hello".into()));
     assert_eq!(
         clip(&mut a),
-        ClipboardState::Unavailable(CLIPBOARD_UNAVAILABLE.into())
+        ClipboardState::NotConfirmed("old\u{241b}[0m".into())
     );
     a.end();
 }
 
 #[test]
+fn a_clipboard_over_1_mib_is_too_large() {
+    let mut a = Attached::new(&[]);
+    *a.fake.clipboard.lock().unwrap() = "a".repeat(2 * 1024 * 1024);
+    tool(&a, ToolCommand::ClipboardGet);
+    assert_eq!(
+        clip(&mut a),
+        ClipboardState::TooLarge(CLIPBOARD_TOO_LARGE.into())
+    );
+    a.end();
+}
+
+#[test]
+fn a_command_prints_no_text() {
+    let s = format!("{:?}", ToolCommand::ClipboardSet("hunter2-secret".into()));
+    assert!(!s.contains("hunter2"), "{s}");
+}
+
+#[test]
 fn set_text_over_4_kib_is_refused_before_the_emulator_hears_of_it() {
     let mut a = Attached::new(&[]);
-    tool(&a, ToolCommand::ClipboardSet("a".repeat(4097)));
+    tool(&a, ToolCommand::ClipboardSet("a".repeat(4097).into()));
     let u =
         a.h.wait_tool(&a.id.clone(), |u| matches!(u, ToolUpdate::Failed(_)));
     let ToolUpdate::Failed(e) = u else {

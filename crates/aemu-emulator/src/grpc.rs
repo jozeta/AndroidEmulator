@@ -30,6 +30,9 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_CLIPBOARD_SET: usize = 4 * 1024;
 /// Most bytes of clipboard text accepted from the emulator; the rest is cut.
 pub const MAX_CLIPBOARD_GET: usize = 64 * 1024;
+/// Largest clipboard answer decoded at all (the rest of the message is
+/// refused before it is read into memory).
+const CLIPBOARD_DECODE_LIMIT: usize = 1024 * 1024;
 /// Saving or loading a snapshot can take a while.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -116,6 +119,21 @@ async fn call<T>(
         .await
         .map_err(|_| EmuError::Deadline)?
         .map_err(grpc_err)
+}
+
+/// A clipboard call: a missing service and an oversize answer are told
+/// apart from other failures (which may be transient).
+async fn clipboard_call<T>(
+    fut: impl Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, EmuError> {
+    tokio::time::timeout(CALL_TIMEOUT, fut)
+        .await
+        .map_err(|_| EmuError::Deadline)?
+        .map_err(|s| match s.code() {
+            tonic::Code::Unimplemented | tonic::Code::NotFound => EmuError::ClipboardUnsupported,
+            tonic::Code::OutOfRange => EmuError::ClipboardTooLarge,
+            _ => grpc_err(s),
+        })
 }
 
 impl EmulatorClient {
@@ -267,11 +285,11 @@ impl EmulatorClient {
     /// The device's primary clipboard text (untrusted). Text over
     /// [`MAX_CLIPBOARD_GET`] bytes is cut at a character boundary.
     pub async fn get_clipboard(&self) -> Result<String, EmuError> {
-        let mut c = self.controller.clone();
-        let mut text = call(CALL_TIMEOUT, c.get_clipboard(()))
-            .await?
-            .into_inner()
-            .text;
+        let mut c = self
+            .controller
+            .clone()
+            .max_decoding_message_size(CLIPBOARD_DECODE_LIMIT);
+        let mut text = clipboard_call(c.get_clipboard(())).await?.into_inner().text;
         if text.len() > MAX_CLIPBOARD_GET {
             let mut end = MAX_CLIPBOARD_GET;
             while !text.is_char_boundary(end) {
@@ -297,12 +315,9 @@ impl EmulatorClient {
             ));
         }
         let mut c = self.controller.clone();
-        call(
-            CALL_TIMEOUT,
-            c.set_clipboard(pb::ClipData {
-                text: text.to_string(),
-            }),
-        )
+        clipboard_call(c.set_clipboard(pb::ClipData {
+            text: text.to_string(),
+        }))
         .await?;
         Ok(())
     }

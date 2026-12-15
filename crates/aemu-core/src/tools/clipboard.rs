@@ -8,11 +8,15 @@
 
 use super::ToolUpdate;
 use crate::state::{SharedCore, uerr};
-use aemu_emulator::MAX_CLIPBOARD_SET;
+use aemu_emulator::{EmuError, MAX_CLIPBOARD_SET};
 use aemu_sdk::UserError;
 
 /// Shown when the emulator has no clipboard service for this device.
 pub const UNAVAILABLE: &str = "The clipboard isn't available on this image";
+/// Shown when the device's clipboard is bigger than the app will read.
+pub const TOO_LARGE: &str = "The clipboard is too large to show (over 1 MiB)";
+/// Shown with the text the device returned after a set it didn't keep.
+pub const NOT_CONFIRMED: &str = "Set, but the device returned different text";
 /// Bytes of device clipboard text shown; the rest is cut.
 pub const MAX_SHOWN_BYTES: usize = 16 * 1024;
 
@@ -23,8 +27,42 @@ pub enum ClipboardState {
     Text(String),
     /// The clipboard is empty.
     Empty,
-    /// There is no clipboard to read or set; the reason is a plain sentence.
+    /// The emulator has no clipboard to read or set; a plain sentence.
     Unavailable(String),
+    /// The device's clipboard is bigger than the app reads; a plain sentence.
+    TooLarge(String),
+    /// A set went through but the device returned other text (shown here):
+    /// it was not confirmed.
+    NotConfirmed(String),
+}
+
+/// Text to set on the device. Its `Debug` shows only the size: the text may
+/// be a secret and commands can end up in a debug print.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClipText(String);
+
+impl ClipText {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for ClipText {
+    fn from(s: &str) -> Self {
+        ClipText(s.to_string())
+    }
+}
+
+impl From<String> for ClipText {
+    fn from(s: String) -> Self {
+        ClipText(s)
+    }
+}
+
+impl std::fmt::Debug for ClipText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClipText({} bytes)", self.0.len())
+    }
 }
 
 // The text may be a secret: Debug shows its size only.
@@ -33,7 +71,10 @@ impl std::fmt::Debug for ClipboardState {
         match self {
             ClipboardState::Text(t) => write!(f, "Text({} bytes)", t.len()),
             ClipboardState::Empty => f.write_str("Empty"),
-            ClipboardState::Unavailable(why) => write!(f, "Unavailable({why:?})"),
+            ClipboardState::Unavailable(why) | ClipboardState::TooLarge(why) => {
+                write!(f, "Unavailable({why:?})")
+            }
+            ClipboardState::NotConfirmed(t) => write!(f, "NotConfirmed({} bytes)", t.len()),
         }
     }
 }
@@ -62,18 +103,53 @@ fn unavailable() -> ClipboardState {
     ClipboardState::Unavailable(UNAVAILABLE.into())
 }
 
+/// The gRPC status name of a failed call ("Unavailable"), never the
+/// emulator's message; "timed out" for a deadline.
+fn code_of(e: &EmuError) -> String {
+    match e {
+        EmuError::Grpc(m) => m
+            .split(':')
+            .next()
+            .filter(|c| !c.is_empty() && c.len() <= 20 && c.chars().all(char::is_alphabetic))
+            .unwrap_or("error")
+            .to_string(),
+        EmuError::Deadline => "timed out".into(),
+        _ => "error".into(),
+    }
+}
+
+/// A failure that is neither a missing service nor a too-large answer: it
+/// may pass, so it is a notice and the buttons stay on.
+fn failed(what: &str, e: &EmuError) -> UserError {
+    uerr(
+        format!("Couldn't {what} the clipboard: {}", code_of(e)),
+        "Try again.",
+        "",
+    )
+}
+
+/// The state a read that failed stands for, if it is one.
+fn state_of(e: &EmuError) -> Option<ClipboardState> {
+    match e {
+        EmuError::ClipboardUnsupported => Some(unavailable()),
+        EmuError::ClipboardTooLarge => Some(ClipboardState::TooLarge(TOO_LARGE.into())),
+        _ => None,
+    }
+}
+
 /// Reads the device clipboard (on request only).
 pub(crate) async fn get(core: &SharedCore, id: &str) -> Result<Vec<ToolUpdate>, UserError> {
     let client = core.client(id)?;
     let state = match client.get_clipboard().await {
         Ok(text) => shown(&text),
-        Err(_) => unavailable(),
+        Err(e) => state_of(&e).ok_or_else(|| failed("read", &e))?,
     };
     Ok(vec![ToolUpdate::Clipboard(state)])
 }
 
 /// Sets the device clipboard to `text` and reads it back: it only counts as
-/// set when the device answers with the same text.
+/// set when the device answers with the same text; otherwise what came back
+/// is shown as not confirmed.
 pub(crate) async fn set(
     core: &SharedCore,
     id: &str,
@@ -94,16 +170,38 @@ pub(crate) async fn set(
         ));
     }
     let client = core.client(id)?;
-    let held = match client.set_clipboard(text).await {
-        Ok(()) => client.get_clipboard().await.ok(),
-        Err(_) => None,
+    if let Err(e) = client.set_clipboard(text).await {
+        return match state_of(&e) {
+            Some(state) => Ok(vec![ToolUpdate::Clipboard(state)]),
+            None => Err(failed("set", &e)),
+        };
+    }
+    let back = match client.get_clipboard().await {
+        Ok(back) => back,
+        Err(e) => {
+            return match state_of(&e) {
+                Some(state) => Ok(vec![ToolUpdate::Clipboard(state)]),
+                None => Err(uerr(
+                    format!("Set, but couldn't read it back: {}", code_of(&e)),
+                    "Press Refresh to check.",
+                    "",
+                )),
+            };
+        }
     };
-    Ok(match held {
-        Some(back) if back == text => vec![
+    Ok(if back == text {
+        vec![
             ToolUpdate::Clipboard(shown(&back)),
             ToolUpdate::Done("Set the device clipboard".into()),
-        ],
-        _ => vec![ToolUpdate::Clipboard(unavailable())],
+        ]
+    } else {
+        let shown_back = match shown(&back) {
+            ClipboardState::Text(t) => t,
+            _ => String::new(),
+        };
+        vec![ToolUpdate::Clipboard(ClipboardState::NotConfirmed(
+            shown_back,
+        ))]
     })
 }
 
