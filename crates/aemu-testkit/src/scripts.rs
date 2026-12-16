@@ -176,7 +176,8 @@ pub fn global_settings_rules(dir: &Path) -> Vec<AdbRule> {
 v=${{10#\'}}; v=${{v%\'}}; printf %s "$v" > '{d}'/"$k""#
         )),
         AdbRule::ok("*\"'settings' 'delete' 'global' \"*", "").then(&format!(
-            r#"{key}; if [ -f '{d}'/"$k" ]; then rm -f '{d}'/"$k"; echo "Deleted 1 rows"; else echo "Deleted 0 rows"; fi"#
+            r#"{key}; [ -f '{d}/.deletes-fail' ] && {{ echo "Error: delete refused" >&2; exit 1; }}
+if [ -f '{d}'/"$k" ]; then rm -f '{d}'/"$k"; echo "Deleted 1 rows"; else echo "Deleted 0 rows"; fi"#
         )),
     ]
 }
@@ -197,6 +198,17 @@ pub fn set_global_setting(dir: &Path, key: &str, value: &str) {
 /// fail (`on`) or work again.
 pub fn fail_global_puts(dir: &Path, on: bool) {
     let flag = dir.join(".puts-fail");
+    if on {
+        std::fs::write(flag, "").expect("write the flag");
+    } else {
+        let _ = std::fs::remove_file(flag);
+    }
+}
+
+/// Makes every `settings delete global` of [`global_settings_rules`] in
+/// `dir` fail (`on`) or work again.
+pub fn fail_global_deletes(dir: &Path, on: bool) {
+    let flag = dir.join(".deletes-fail");
     if on {
         std::fs::write(flag, "").expect("write the flag");
     } else {

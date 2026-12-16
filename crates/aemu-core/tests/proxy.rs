@@ -11,7 +11,8 @@ mod common;
 use aemu_certs::CertStore;
 use aemu_core::*;
 use aemu_testkit::scripts::{
-    AdbRule, fail_global_puts, global_setting, global_settings_rules, set_global_setting,
+    AdbRule, fail_global_deletes, fail_global_puts, global_setting, global_settings_rules,
+    set_global_setting,
 };
 use common::certdev::*;
 use common::*;
@@ -777,6 +778,32 @@ fn disable_without_a_record_leaves_another_value_alone() {
         !cmds.iter().any(|c| c.contains("'delete'") || c == CLEAR),
         "{cmds:?}"
     );
+}
+
+#[test]
+fn revoke_stops_the_listener_even_when_the_device_cant_be_cleared() {
+    let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let a = a.unwrap();
+    let port = r.enable();
+    fail_global_puts(&r.global, true);
+    fail_global_deletes(&r.global, true);
+    r.h.send(Command::Certs(CertCommand::Revoke(a.id.clone())));
+    let s = r.state_where(|s| !s.on);
+    // A revoked CA never signs again: the listener stops regardless.
+    let e = s.error.expect("says why");
+    assert!(e.next_step.contains("no network"), "{e:?}");
+    assert!(port_closed(port));
+    // The device still holds our value, and the marker says so.
+    assert_eq!(r.setting("http_proxy"), Some(ours(port)));
+    assert_eq!(r.marker(), Some(ours(port)));
+    // A later Disable (no record now) clears it through the marker.
+    fail_global_puts(&r.global, false);
+    fail_global_deletes(&r.global, false);
+    r.send(ProxyCommand::Disable(r.id.clone()));
+    let s = r.state_where(|s| !s.on && s.error.is_none());
+    assert_eq!(s.port, None);
+    assert_eq!(r.setting("http_proxy"), None);
+    assert_eq!(r.marker(), None);
 }
 
 #[test]

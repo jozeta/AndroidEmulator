@@ -784,15 +784,33 @@ async fn refresh_identity(core: &SharedCore, device: &str) -> Result<(), UserErr
     let Some(want) = want.filter(|_| active) else {
         drop(guard);
         let off = disable(core, device, true).await;
-        emit_state(
-            core,
-            device,
-            Some(uerr(
+        let error = match off {
+            Ok(()) => uerr(
                 "The proxy is off: the device's certificate identity was revoked or removed",
                 "Choose another identity, then turn the proxy on again.",
-                off.err().map(|e| e.details).unwrap_or_default(),
-            )),
-        );
+                "",
+            ),
+            Err(e) => {
+                // A revoked CA never signs again: its listener stops even
+                // though the device still points at it. The marker stays,
+                // so a later Disable or device-up clears the value.
+                let lock = core.proxy.op_lock(device);
+                let _one = lock.lock().await;
+                core.proxy.devices().remove(device);
+                core.proxy.engine.stop_listener(device).await;
+                core.proxy.wake.notify_one();
+                tracing::warn!(
+                    device,
+                    "proxy stopped for a revoked identity; device not cleared"
+                );
+                uerr(
+                    "The proxy is off: the device's certificate identity was revoked or removed",
+                    "The proxy could not be cleared from the device; it has no network until you turn the proxy off again.",
+                    e.details,
+                )
+            }
+        };
+        emit_state(core, device, Some(error));
         return Ok(());
     };
     if want == on.identity {
