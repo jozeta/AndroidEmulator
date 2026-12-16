@@ -304,6 +304,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "rcgen",
+ "regex",
  "reqwest",
  "rustls",
  "rustls-platform-verifier",

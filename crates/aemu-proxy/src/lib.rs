@@ -29,6 +29,7 @@ mod handler;
 mod har;
 mod intercept;
 mod raw;
+mod rules;
 mod session;
 mod spill;
 mod store;
@@ -60,6 +61,11 @@ pub use raw::{
     EditError, HOP_BY_HOP, MAX_EDIT_BODY, MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_TARGET, RequestHead,
     ResponseHead, editable_text, fix_framing, fix_request_framing, parse_request_head,
     parse_response_head, render_request_head, render_response_head, validate_headers,
+};
+pub use rules::{
+    EditableMessage, MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME, MAX_RULE_OUTPUT,
+    MAX_RULES, MatchMode, Rule, RuleError, RuleSet, RuleSide, RuleTarget, ScopeFn, presets,
+    rule_body,
 };
 pub use session::{
     FlowRecord, LoadReport, SESSION_FORMAT, SESSION_VERSION, SessionError, load_session,
