@@ -380,6 +380,47 @@ async fn one_accept_event_per_connection() {
 }
 
 #[tokio::test]
+async fn a_connection_closed_over_budget_is_reported_in_the_next_event() {
+    use tokio::io::AsyncReadExt;
+    let mut rig = rig().await;
+    rig.engine.set_connection_limits(100, 1);
+    let held = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), rig.accepts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((first.missed, first.missed_from), (0, None));
+    // Over the budget: closed without an event.
+    let mut rejected = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(5), rejected.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(n, 0, "closed");
+    assert!(rig.accepts.try_recv().is_err(), "no event for it");
+    drop(held);
+    // The next accepted connection carries the count and since when.
+    let next = loop {
+        let _c = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+            .await
+            .unwrap();
+        if let Ok(Some(e)) =
+            tokio::time::timeout(Duration::from_millis(300), rig.accepts.recv()).await
+        {
+            break e;
+        }
+    };
+    assert!(next.missed >= 1, "{next:?}");
+    let from = next.missed_from.expect("since when");
+    assert!(from <= next.at && from >= first.at);
+}
+
+#[tokio::test]
 async fn tls_rejected_by_client_becomes_a_flow() {
     let rig = rig().await;
     rig.engine.set_tls_reject_timeout(Duration::from_secs(1));

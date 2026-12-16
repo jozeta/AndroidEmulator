@@ -47,28 +47,41 @@ pub fn parse_proc_net_tcp(text: &str, v6: bool) -> Vec<GuestSocket> {
 /// Both tables from [`NET_SCRIPT`]'s output (rows outside a section are
 /// ignored), at most [`MAX_NET_ROWS`] from each.
 pub fn parse_guest_sockets(text: &str) -> Vec<GuestSocket> {
+    parse_guest_sockets_checked(text).0
+}
+
+/// [`parse_guest_sockets`], and whether the read was complete: both
+/// sections and the end marker were there and no section hit the row cap.
+pub fn parse_guest_sockets_checked(text: &str) -> (Vec<GuestSocket>, bool) {
     let mut out = Vec::new();
     // `None` outside a section, else whether it is the IPv6 one; and how
     // many rows the section gave.
     let mut section: Option<bool> = None;
     let mut n = 0;
+    let (mut v4, mut v6_seen, mut end, mut capped) = (false, false, false, false);
     for line in text.lines() {
         match line.trim() {
-            TCP4_MARK => (section, n) = (Some(false), 0),
-            TCP6_MARK => (section, n) = (Some(true), 0),
-            END_MARK => break,
+            TCP4_MARK => (section, n, v4) = (Some(false), 0, true),
+            TCP6_MARK => (section, n, v6_seen) = (Some(true), 0, true),
+            END_MARK => {
+                end = true;
+                break;
+            }
             _ => {
                 if let Some(v6) = section
-                    && n < MAX_NET_ROWS
                     && let Some(s) = parse_row(line, v6)
                 {
-                    out.push(s);
-                    n += 1;
+                    if n < MAX_NET_ROWS {
+                        out.push(s);
+                        n += 1;
+                    } else {
+                        capped = true;
+                    }
                 }
             }
         }
     }
-    out
+    (out, v4 && v6_seen && end && !capped)
 }
 
 /// `sl: local remote st tx:rx tr:when retrnsmt uid timeout inode ...`; the
@@ -231,6 +244,19 @@ mod tests {
         assert_eq!(all[4].uid, 10200);
         // Rows before the first marker (error text) are not read.
         assert!(parse_guest_sockets(PROC_NET_TCP).is_empty());
+        // Complete only with both sections and the end marker, under the cap.
+        assert!(parse_guest_sockets_checked(&out).1);
+        let cut = format!("{TCP4_MARK}\n{PROC_NET_TCP}{TCP6_MARK}\n{PROC_NET_TCP6}");
+        assert_eq!(parse_guest_sockets_checked(&cut), (all.clone(), false));
+        let no_six = format!("{TCP4_MARK}\n{PROC_NET_TCP}{END_MARK}\n");
+        assert!(!parse_guest_sockets_checked(&no_six).1);
+        let row = "   1: 0F02000A:C350 0202000A:A0B2 01 0:0 0:0 0 10190 0 1\n";
+        let huge = format!(
+            "{TCP4_MARK}\n{}{TCP6_MARK}\n{END_MARK}\n",
+            row.repeat(MAX_NET_ROWS + 1)
+        );
+        let (rows, complete) = parse_guest_sockets_checked(&huge);
+        assert_eq!((rows.len(), complete), (MAX_NET_ROWS, false));
     }
 
     #[test]

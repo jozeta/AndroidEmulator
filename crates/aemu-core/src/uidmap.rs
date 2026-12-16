@@ -16,6 +16,20 @@
 //! - More accepts than sockets block it, because a connection closed before
 //!   the read could otherwise take another app's socket.
 //! - Sockets not given out yet that belong to more than one uid block it.
+//! - A blind span overlapping the window blocks it. The view is blind while
+//!   it is incomplete:
+//!   - a connection the engine closed over its budget or couldn't report
+//!     (`AcceptEvent::missed`);
+//!   - an accept the core's queue dropped, or one over [`MAX_PENDING`];
+//!   - a read that was skipped, failed or cut;
+//!   - sockets that couldn't be noted;
+//!   - the first read of a new run.
+//!
+//!   It stays blind until the next complete read.
+//! - An accept decided more than [`SETTLE_SLACK`] after its window is
+//!   unknown.
+//!
+//! What a waiting accept may need (two windows before the oldest) is kept.
 //!
 //! Otherwise the accept gets the uid of the oldest socket not given out yet.
 //! Anything blocked is `unknown`; it is never a guess between apps. The uid
@@ -46,6 +60,8 @@ pub const UNKNOWN: &str = "unknown";
 const MAX_SEEN: usize = 10_000;
 /// The most accepts waiting to be decided (more are `unknown` at once).
 const MAX_PENDING: usize = 4096;
+/// An accept decided later than this after its window is `unknown`.
+const SETTLE_SLACK: Duration = Duration::from_secs(1);
 
 /// The app of one accepted connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +77,8 @@ struct Seen {
     owner: Option<u32>,
     first: Instant,
     used: bool,
+    /// In the latest read.
+    present: bool,
 }
 
 /// Pairs the accepts of one device's listener with the device sockets to it.
@@ -71,7 +89,16 @@ pub struct UidCorrelator {
     seen: HashMap<(u16, SocketAddr), Seen>,
     /// Recent accepts: port and time.
     accepts: VecDeque<(u16, Instant)>,
+    /// Spans in which the view was incomplete (a connection not reported,
+    /// a read that failed or was cut, sockets that couldn't be noted or
+    /// dated): every accept whose window overlaps one is `unknown`.
+    blind: Vec<(Instant, Instant)>,
+    /// A blind span that has begun and not ended yet.
+    blind_open: Option<Instant>,
 }
+
+/// The most blind spans kept (the oldest are merged beyond it).
+const MAX_BLIND: usize = 64;
 
 /// The host's loopback as the guest sees it (slirp's IPv4 and IPv6 alias).
 fn is_host(ip: IpAddr) -> bool {
@@ -100,6 +127,8 @@ impl UidCorrelator {
             ports: vec![listener_port],
             seen: HashMap::new(),
             accepts: VecDeque::new(),
+            blind: Vec::new(),
+            blind_open: None,
         }
     }
 
@@ -116,10 +145,11 @@ impl UidCorrelator {
     }
 
     /// One reading of the device's sockets, completed at `now`: new sockets
-    /// to a listener port are noted; ones that are gone are forgotten once
-    /// no accept can count them any more (two windows after first seen).
-    pub fn observe(&mut self, sockets: &[GuestSocket], now: Instant) {
+    /// to a listener port are noted (gone ones are forgotten by
+    /// [`prune`](Self::prune)). `false` when some couldn't be noted (full).
+    pub fn observe(&mut self, sockets: &[GuestSocket], now: Instant) -> bool {
         let mut present = HashSet::new();
+        let mut fit = true;
         for s in sockets {
             if s.state == LISTEN
                 || !is_host(s.remote.ip())
@@ -129,28 +159,85 @@ impl UidCorrelator {
             }
             let key = (s.local_port, s.remote);
             present.insert(key);
-            if !self.seen.contains_key(&key) && self.seen.len() < MAX_SEEN {
-                // A socket keeps what it was first seen as (an owned one
-                // that goes to time-wait is still that known connection).
-                self.seen.insert(
-                    key,
-                    Seen {
-                        owner: has_owner(s.state).then_some(s.uid),
-                        first: now,
-                        used: false,
-                    },
-                );
+            if self.seen.contains_key(&key) {
+                continue;
+            }
+            if self.seen.len() >= MAX_SEEN {
+                fit = false;
+                continue;
+            }
+            // A socket keeps what it was first seen as (an owned one that
+            // goes to time-wait is still that known connection).
+            self.seen.insert(
+                key,
+                Seen {
+                    owner: has_owner(s.state).then_some(s.uid),
+                    first: now,
+                    used: false,
+                    present: true,
+                },
+            );
+        }
+        for (k, s) in &mut self.seen {
+            s.present = present.contains(k);
+        }
+        fit
+    }
+
+    /// The view is incomplete from `from` on (until [`see_clearly`]).
+    ///
+    /// [`see_clearly`]: Self::see_clearly
+    pub fn blind_from(&mut self, from: Instant) {
+        self.blind_open = Some(self.blind_open.map_or(from, |o| o.min(from)));
+    }
+
+    /// A complete view at `at`: an open blind span ends there.
+    pub fn see_clearly(&mut self, at: Instant) {
+        if let Some(from) = self.blind_open.take() {
+            self.add_blind(from, at.max(from));
+        }
+    }
+
+    fn add_blind(&mut self, from: Instant, to: Instant) {
+        self.blind.push((from, to));
+        self.blind.sort_by_key(|&(a, _)| a);
+        let mut merged: Vec<(Instant, Instant)> = Vec::with_capacity(self.blind.len());
+        for (a, b) in self.blind.drain(..) {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
             }
         }
-        self.seen
-            .retain(|k, s| present.contains(k) || within(s.first, now, 2 * WINDOW));
+        while merged.len() > MAX_BLIND {
+            // Wider, never narrower: the two oldest become one.
+            let (_, b) = merged.remove(1);
+            merged[0].1 = merged[0].1.max(b);
+        }
+        self.blind = merged;
+    }
+
+    /// Whether the window of an accept at `at` overlaps a blind span.
+    fn blind_at(&self, at: Instant) -> bool {
+        let (lo, hi) = (at.checked_sub(WINDOW), at + WINDOW);
+        self.blind_open.is_some_and(|o| o <= hi)
+            || self
+                .blind
+                .iter()
+                .any(|&(a, b)| a <= hi && lo.is_none_or(|lo| b >= lo))
+    }
+
+    /// Forgets every socket seen (a new run of the device).
+    pub fn forget_sockets(&mut self) {
+        self.seen.clear();
     }
 
     /// Notes a connection accepted on `port` at `at`.
+    /// When too many are remembered it can't be counted: the view is
+    /// blind from `at`.
     pub fn accept(&mut self, port: u16, at: Instant) {
-        self.accepts.retain(|&(_, t)| within(t, at, 2 * WINDOW));
         if self.accepts.len() >= MAX_SEEN {
-            self.accepts.pop_front();
+            self.blind_from(at);
+            return;
         }
         self.accepts.push_back((port, at));
     }
@@ -158,6 +245,9 @@ impl UidCorrelator {
     /// The uid of the connection accepted on `port` at `at` (noted with
     /// [`accept`](Self::accept)), by the module's rules.
     pub fn decide(&mut self, port: u16, at: Instant) -> Assignment {
+        if self.blind_at(at) {
+            return Assignment::Unknown;
+        }
         let accepts = self
             .accepts
             .iter()
@@ -190,6 +280,15 @@ impl UidCorrelator {
         }
         oldest.used = true;
         uid.map_or(Assignment::Unknown, Assignment::Uid)
+    }
+
+    /// Forgets what no accept from `keep_from` on can need.
+    /// Sockets still open are kept; gone ones, accepts and blind spans
+    /// from before `keep_from` go.
+    pub fn prune(&mut self, keep_from: Instant) {
+        self.accepts.retain(|&(_, t)| t >= keep_from);
+        self.seen.retain(|_, s| s.present || s.first >= keep_from);
+        self.blind.retain(|&(_, b)| b >= keep_from);
     }
 
     /// Notes and decides at once an accept on the first listener port.
@@ -251,7 +350,9 @@ pub(crate) trait Guest {
     /// The time now (a read is stamped with it once it completed).
     fn now(&self) -> Instant;
     /// The device's sockets and its run (a new run forgets what was seen).
-    fn sockets(&mut self) -> impl Future<Output = Result<(u64, Vec<GuestSocket>), String>> + Send;
+    fn sockets(
+        &mut self,
+    ) -> impl Future<Output = Result<(u64, Vec<GuestSocket>, bool), String>> + Send;
     /// The device's packages with their uids.
     fn packages(&mut self) -> impl Future<Output = Result<Vec<(String, u32)>, String>> + Send;
 }
@@ -273,6 +374,10 @@ pub(crate) struct DeviceMapper {
     table: Vec<(String, u32)>,
     table_at: Option<Instant>,
     pending: Vec<Pending>,
+    /// Per listener port: how many connections the engine reported missed.
+    missed: HashMap<u16, u64>,
+    /// When the latest complete read finished.
+    last_complete: Option<Instant>,
 }
 
 impl DeviceMapper {
@@ -284,12 +389,20 @@ impl DeviceMapper {
             table: Vec::new(),
             table_at: None,
             pending: Vec::new(),
+            missed: HashMap::new(),
+            last_complete: None,
         }
     }
 
     /// When the next read may happen (`None`: now).
     pub(crate) fn next_read(&self, now: Instant) -> Option<Instant> {
         self.gate.next_at(now)
+    }
+
+    /// A connection of the device was accepted but not handed to the
+    /// mapper (a full queue), from `from` on.
+    pub(crate) fn missed_from(&mut self, from: Instant) {
+        self.corr.blind_from(from);
     }
 
     /// When the oldest waiting accept is due to be decided.
@@ -312,11 +425,20 @@ impl DeviceMapper {
         }
         let mut out = Vec::new();
         for e in events {
+            // Connections the engine closed or couldn't report: their
+            // sockets have no accept to be counted against.
+            let seen = self.missed.entry(e.port).or_insert(0);
+            if e.missed > *seen {
+                self.corr
+                    .blind_from(e.missed_from.unwrap_or(e.at).min(e.at));
+            }
+            *seen = (*seen).max(e.missed);
+            self.corr.accept(e.port, e.at);
             if self.pending.len() >= MAX_PENDING {
+                self.corr.blind_from(e.at);
                 out.push(unknown(e));
                 continue;
             }
-            self.corr.accept(e.port, e.at);
             self.pending.push(Pending {
                 conn: e.conn,
                 port: e.port,
@@ -332,32 +454,41 @@ impl DeviceMapper {
     /// One read of the device's sockets, if the gate allows it at `now`,
     /// stamped with the time it completed (it may wait for the device's
     /// operation lock). The listener's ports are taken after the read.
+    ///
+    /// A skipped, failed or incomplete read, or sockets that couldn't be
+    /// noted, make the view blind until the next complete read; the first
+    /// read of a new run can't date what it shows either.
     async fn refresh_sockets(&mut self, guest: &mut impl Guest, now: Instant) {
         if !self.gate.take(now) {
+            self.corr.blind_from(now);
             return;
         }
-        let read = match guest.sockets().await {
+        let (run, sockets, complete) = match guest.sockets().await {
             Ok(read) => read,
             Err(why) => {
                 tracing::debug!("device sockets not read: {why}");
+                self.corr.blind_from(now);
                 return;
             }
         };
         let done = guest.now();
-        let (run, sockets) = read;
-        if self.run != Some(run) {
-            // Another run of the device: nothing seen holds; the waiting
-            // accepts are noted again.
-            self.run = Some(run);
-            self.corr = UidCorrelator::new(0);
-            for p in &self.pending {
-                self.corr.accept(p.port, p.at);
-            }
+        if self.run.is_some_and(|old| old != run) {
+            // Another run of the device: nothing seen holds.
+            self.corr.forget_sockets();
+            self.corr
+                .blind_from(self.last_complete.unwrap_or(now).min(now));
             self.table.clear();
             self.table_at = None;
         }
+        self.run = Some(run);
         self.corr.set_ports(&guest.ports());
-        self.corr.observe(&sockets, done);
+        let fit = self.corr.observe(&sockets, done);
+        if complete && fit {
+            self.corr.see_clearly(done);
+            self.last_complete = Some(done);
+        } else {
+            self.corr.blind_from(now);
+        }
     }
 
     /// Decides the accepts whose window has passed at `now`, oldest first.
@@ -372,11 +503,24 @@ impl DeviceMapper {
         due.sort_by_key(|p| p.at);
         let mut out = Vec::with_capacity(due.len());
         for p in due {
+            // Decided late, reads may have come and gone unseen.
+            let late = now > p.at + WINDOW + SETTLE_SLACK;
             let pkg = match self.corr.decide(p.port, p.at) {
-                Assignment::Uid(uid) => self.package(guest, uid, now).await,
-                Assignment::Unknown => UNKNOWN.to_owned(),
+                Assignment::Uid(uid) if !late => self.package(guest, uid, now).await,
+                _ => UNKNOWN.to_owned(),
             };
             out.push((p.conn, pkg));
+        }
+        // Keep what the oldest waiting accept can still need.
+        let oldest = self
+            .pending
+            .iter()
+            .map(|p| p.at)
+            .min()
+            .unwrap_or(now)
+            .min(now);
+        if let Some(keep_from) = oldest.checked_sub(2 * WINDOW) {
+            self.corr.prune(keep_from);
         }
         out
     }
@@ -530,6 +674,7 @@ mod tests {
         let mut c = UidCorrelator::new(PORT);
         c.observe(&[to_proxy(50002, 10192)], t);
         c.observe(&[], ms(t, 4500));
+        c.prune(ms(t, 4500) - 2 * WINDOW);
         c.observe(&[to_proxy(50002, 10192)], ms(t, 5000));
         assert_eq!(c.assign(ms(t, 5000)), Assignment::Uid(10192));
     }
@@ -610,6 +755,9 @@ mod tests {
         table_reads: usize,
         clock: Instant,
         read_takes: Duration,
+        /// The read fails, or is cut (a cap hit).
+        fail: bool,
+        complete: bool,
     }
 
     impl FakeGuest {
@@ -624,6 +772,8 @@ mod tests {
                 table_reads: 0,
                 clock,
                 read_takes: Duration::ZERO,
+                fail: false,
+                complete: true,
             }
         }
     }
@@ -638,11 +788,14 @@ mod tests {
         fn now(&self) -> Instant {
             self.clock
         }
-        async fn sockets(&mut self) -> Result<(u64, Vec<GuestSocket>), String> {
+        async fn sockets(&mut self) -> Result<(u64, Vec<GuestSocket>, bool), String> {
             assert!(self.research, "a Play Store device is never read");
             self.socket_reads += 1;
             self.clock += self.read_takes;
-            Ok((self.run, self.sockets.clone()))
+            if self.fail {
+                return Err("adb failed".into());
+            }
+            Ok((self.run, self.sockets.clone(), self.complete))
         }
         async fn packages(&mut self) -> Result<Vec<(String, u32)>, String> {
             assert!(self.research, "a Play Store device is never read");
@@ -657,6 +810,8 @@ mod tests {
             conn,
             client: SocketAddr::from(([127, 0, 0, 1], 50000)),
             port: PORT,
+            missed: 0,
+            missed_from: None,
             at,
         }
     }
@@ -784,7 +939,8 @@ mod tests {
         let l = run(&rt, &mut m, &mut g, &[accept(3, ms(t, 8000))], ms(t, 8000));
         assert_eq!(l, [(3, "com.example.new".into())]);
         assert_eq!(g.table_reads, 2);
-        // A new run of the device forgets the sockets it saw.
+        // A new run of the device forgets the sockets it saw; its first read
+        // can't tell when they were opened, so that window is unknown.
         g.run = 2;
         let l = run(
             &rt,
@@ -793,11 +949,132 @@ mod tests {
             &[accept(4, ms(t, 11_000))],
             ms(t, 11_000),
         );
-        assert_eq!(
-            l,
-            [(4, "com.example.new".into())],
-            "the same socket, seen anew"
+        assert_eq!(l, [(4, "unknown".into())]);
+        // Later it is named again.
+        g.sockets = vec![to_proxy(50003, 10300)];
+        let l = run(
+            &rt,
+            &mut m,
+            &mut g,
+            &[accept(5, ms(t, 15_000))],
+            ms(t, 15_000),
         );
+        assert_eq!(l, [(5, "com.example.new".into())]);
+    }
+
+    #[test]
+    fn a_budget_closed_victim_socket_launders_nothing() {
+        // The hostile app holds the listener's budget full, so the victim's
+        // connection is closed with no event (its socket is still open on
+        // the device); then one hostile accept, whose socket closed at once.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut victim = to_proxy(50000, 10190);
+        victim.state = 8; // CLOSE_WAIT: still owned.
+        let mut g = FakeGuest::research(vec![victim], t);
+        let mut m = DeviceMapper::new();
+        let mut h = accept(1, t);
+        h.missed = 1;
+        h.missed_from = Some(t - Duration::from_secs(3));
+        assert_eq!(run(&rt, &mut m, &mut g, &[h], t), [(1, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_dropped_event_gives_unknown() {
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Dropped by the engine's full queue: the next event says so.
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        let mut m = DeviceMapper::new();
+        let first = accept(1, t);
+        let mut second = accept(2, ms(t, 300));
+        second.missed = 1;
+        second.missed_from = Some(ms(t, 100));
+        g.sockets.push(to_proxy(50001, 10190));
+        let mut out = run(&rt, &mut m, &mut g, &[first, second], ms(t, 300));
+        out.sort();
+        assert_eq!(out, [(1, "unknown".into()), (2, "unknown".into())]);
+        // Dropped by the core's per-device queue: noted on the mapper.
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        let mut m = DeviceMapper::new();
+        m.missed_from(ms(t, 100));
+        assert_eq!(
+            run(&rt, &mut m, &mut g, &[accept(1, t)], t),
+            [(1, "unknown".into())]
+        );
+    }
+
+    #[test]
+    fn a_full_pending_queue_gives_unknown() {
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let n = MAX_PENDING as u64 + 1;
+        let sockets = (0..n).map(|i| to_proxy(20000 + i as u16, 10190)).collect();
+        let mut g = FakeGuest::research(sockets, t);
+        let mut m = DeviceMapper::new();
+        let events: Vec<_> = (0..n).map(|i| accept(i, t)).collect();
+        let now_unknown = rt.block_on(m.accept(&mut g, &events, t));
+        assert_eq!(now_unknown, [(n - 1, "unknown".into())]);
+        let out = rt.block_on(m.settle(&mut g, t + WINDOW));
+        assert_eq!(out.len(), MAX_PENDING);
+        assert!(out.iter().all(|(_, p)| p == "unknown"));
+    }
+
+    #[test]
+    fn a_failed_or_incomplete_read_gives_unknown_for_its_span() {
+        for failure in ["failed", "incomplete"] {
+            let t = Instant::now();
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+            match failure {
+                "failed" => g.fail = true,
+                _ => g.complete = false,
+            }
+            let mut m = DeviceMapper::new();
+            let l = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
+            assert_eq!(l, [(1, "unknown".into())], "{failure}");
+            // The next complete read ends the span; what it shows can't
+            // be dated, so its own window is unknown too.
+            (g.fail, g.complete) = (false, true);
+            g.sockets.push(to_proxy(50001, 10190));
+            let l = run(&rt, &mut m, &mut g, &[accept(2, ms(t, 5000))], ms(t, 5000));
+            assert_eq!(l, [(2, "unknown".into())], "{failure}");
+            // After that, accepts are named again.
+            g.sockets.push(to_proxy(50002, 10190));
+            let l = run(&rt, &mut m, &mut g, &[accept(3, ms(t, 8000))], ms(t, 8000));
+            assert_eq!(l, [(3, "com.example.notes".into())], "{failure}");
+        }
+    }
+
+    #[test]
+    fn a_late_settle_gives_unknown() {
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        let mut m = DeviceMapper::new();
+        rt.block_on(m.accept(&mut g, &[accept(1, t)], t));
+        let late = t + WINDOW + SETTLE_SLACK + Duration::from_millis(1);
+        assert_eq!(rt.block_on(m.settle(&mut g, late)), [(1, "unknown".into())]);
+    }
+
+    #[test]
+    fn pruning_keeps_what_a_pending_accept_needs() {
+        let t = Instant::now();
+        let mut c = UidCorrelator::new(PORT);
+        c.accept(PORT, t);
+        c.observe(&[to_proxy(50000, 10190)], t);
+        // Much later: the socket is gone and a newer accept came.
+        c.observe(&[], ms(t, 5000));
+        c.accept(PORT, ms(t, 6000));
+        // The accept at t still waits: everything from 2 windows before it
+        // is kept.
+        c.prune(t - 2 * WINDOW);
+        assert_eq!(c.decide(PORT, t), Assignment::Uid(10190));
+        // Once nothing waits for it, it goes.
+        let mut c2 = c.clone();
+        c2.prune(ms(t, 6000) - 2 * WINDOW);
+        c2.accept(PORT, ms(t, 100));
+        assert_eq!(c2.decide(PORT, ms(t, 100)), Assignment::Unknown);
     }
 
     #[test]

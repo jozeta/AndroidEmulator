@@ -80,6 +80,12 @@ pub struct AcceptEvent {
     pub client: SocketAddr,
     /// The listener's port that accepted it (where the device connected).
     pub port: u16,
+    /// Connections this listener closed over its budget or couldn't report
+    /// (a full queue), counted since it started.
+    pub missed: u64,
+    /// When the earliest of those not yet reported in a delivered event
+    /// happened (`None`: all were).
+    pub missed_from: Option<Instant>,
     pub at: Instant,
 }
 
@@ -596,6 +602,9 @@ struct AcceptLoop {
 
 async fn accept_loop(l: AcceptLoop) {
     let active = Arc::new(AtomicUsize::new(0));
+    // Connections closed over the budget or not reported (`AcceptEvent`).
+    let mut missed: u64 = 0;
+    let mut missed_from: Option<Instant> = None;
     loop {
         let accepted = tokio::select! {
             r = l.public.accept() => r,
@@ -618,16 +627,28 @@ async fn accept_loop(l: AcceptLoop) {
         {
             tracing::debug!("over the proxy's connection budget; a connection was closed");
             drop(client);
+            missed += 1;
+            missed_from.get_or_insert_with(Instant::now);
             continue;
         }
         let conn = engine.next_conn.fetch_add(1, Ordering::Relaxed);
-        let _ = l.accept_tx.try_send(AcceptEvent {
+        let at = Instant::now();
+        let sent = l.accept_tx.try_send(AcceptEvent {
             device: l.device.clone(),
             conn,
             client: peer,
             port: l.port,
-            at: Instant::now(),
+            missed,
+            missed_from,
+            at,
         });
+        if sent.is_ok() {
+            missed_from = None;
+        } else {
+            // This one is not reported either: the next event says so.
+            missed += 1;
+            missed_from.get_or_insert(at);
+        }
         active.fetch_add(1, Ordering::SeqCst);
         total.fetch_add(1, Ordering::SeqCst);
         let guard = ActiveGuard(Arc::clone(&active), Arc::clone(total));

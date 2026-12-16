@@ -1258,18 +1258,33 @@ pub(crate) async fn accept_worker(core: SharedCore) {
     let Some(mut rx) = rx else { return };
     let weak = Arc::downgrade(&core);
     drop(core);
-    let mut mappers: HashMap<String, tokio::sync::mpsc::Sender<AcceptEvent>> = HashMap::new();
+    let mut mappers: HashMap<String, (tokio::sync::mpsc::Sender<AcceptEvent>, Dropped)> =
+        HashMap::new();
     while let Some(event) = rx.recv().await {
-        let tx = mappers.entry(event.device.clone()).or_insert_with(|| {
+        let (tx, dropped) = mappers.entry(event.device.clone()).or_insert_with(|| {
             let (tx, rx) = tokio::sync::mpsc::channel(ACCEPTS_PER_DEVICE);
-            tokio::spawn(map_device(weak.clone(), event.device.clone(), rx));
-            tx
+            let dropped = Dropped::default();
+            tokio::spawn(map_device(
+                weak.clone(),
+                event.device.clone(),
+                rx,
+                Arc::clone(&dropped),
+            ));
+            (tx, dropped)
         });
+        let at = event.at;
         if tx.try_send(event).is_err() {
+            // Its device socket has no accept to be counted against: the
+            // mapper is told, so that window is unknown.
+            let mut first = lock(dropped);
+            *first = Some(first.map_or(at, |f| f.min(at)));
             tracing::debug!("too many connections waiting to be mapped; one has no app");
         }
     }
 }
+
+/// When the earliest accept the mapper didn't get was made (a full queue).
+type Dropped = Arc<Mutex<Option<std::time::Instant>>>;
 
 /// Maps one device's accepts in batches: one read of the device (when the
 /// gate allows) for everything waiting; each accept is decided once its
@@ -1278,6 +1293,7 @@ async fn map_device(
     core: std::sync::Weak<crate::state::Core>,
     device: String,
     mut rx: tokio::sync::mpsc::Receiver<AcceptEvent>,
+    dropped: Dropped,
 ) {
     let mut mapper = crate::uidmap::DeviceMapper::new();
     // A device's kind never changes; it is looked up (a scan of the AVDs)
@@ -1301,6 +1317,9 @@ async fn map_device(
             }
             () = tokio::time::sleep_until(due.unwrap_or_else(std::time::Instant::now).into()),
                 if due.is_some() => {}
+        }
+        if let Some(from) = lock(&dropped).take() {
+            mapper.missed_from(from);
         }
         let Some(core) = core.upgrade() else { return };
         if research.is_none() {
@@ -1346,7 +1365,9 @@ impl crate::uidmap::Guest for DeviceGuest<'_> {
 
     /// Read as root, under the device's operation lock (never while an
     /// operation restarts adbd or moves the listener).
-    async fn sockets(&mut self) -> Result<(u64, Vec<aemu_adb::GuestSocket>), String> {
+    /// Whether the read was complete comes with it (a cut or capped read is
+    /// not).
+    async fn sockets(&mut self) -> Result<(u64, Vec<aemu_adb::GuestSocket>, bool), String> {
         let lock = self.core.proxy.op_lock(self.device);
         let _one = lock.lock().await;
         let t = crate::tools::target(self.core, self.device)
@@ -1358,7 +1379,8 @@ impl crate::uidmap::Guest for DeviceGuest<'_> {
             .proc_net_tcp(&t.serial)
             .await
             .map_err(|e| e.to_string())?;
-        Ok((t.generation, aemu_adb::parse_guest_sockets(&text)))
+        let (sockets, complete) = aemu_adb::parse_guest_sockets_checked(&text);
+        Ok((t.generation, sockets, complete))
     }
 
     async fn packages(&mut self) -> Result<Vec<(String, u32)>, String> {

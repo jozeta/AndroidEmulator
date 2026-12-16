@@ -17,7 +17,7 @@ pub use netquic::{
 };
 pub use nettable::{
     GuestSocket, MAX_NET_ROWS, MAX_PACKAGE_NAME, NET_CAP, parse_guest_sockets,
-    parse_packages_with_uid, parse_proc_net_tcp,
+    parse_guest_sockets_checked, parse_packages_with_uid, parse_proc_net_tcp,
 };
 pub use ops::*;
 pub use parse::*;
