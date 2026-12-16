@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -29,6 +29,10 @@ pub const MAX_AUTO_FORWARD: Duration = Duration::from_secs(240);
 pub const DEFAULT_AUTO_FORWARD: Duration = Duration::from_secs(120);
 /// Items held per device at most; more pass through without pausing.
 pub const MAX_HELD: usize = 64;
+/// Body bytes the proxy may buffer for Intercept per device at once (each
+/// read reserves `MAX_EDIT_BODY`). Beyond it an item is held head-only,
+/// and a condition on the body doesn't match.
+pub const MAX_BUFFERED_PER_DEVICE: usize = 64 * 1024 * 1024;
 
 /// A held item, unique over the hub's life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -176,6 +180,10 @@ pub struct InterceptConfig {
     /// is held.
     pub auto_forward: Duration,
     pub when: Option<PauseWhen>,
+    /// The condition looks at the body (`body:`), so it is read before the
+    /// condition runs. Otherwise the condition is decided on the head and
+    /// a body is read only for an item that will be held.
+    pub when_uses_body: bool,
     /// The condition needs the connection's app, so wait for it.
     pub waits_for_package: bool,
 }
@@ -187,6 +195,7 @@ impl fmt::Debug for InterceptConfig {
             .field("responses", &self.responses)
             .field("auto_forward", &self.auto_forward)
             .field("when", &self.when.is_some())
+            .field("when_uses_body", &self.when_uses_body)
             .field("waits_for_package", &self.waits_for_package)
             .finish_non_exhaustive()
     }
@@ -235,6 +244,10 @@ pub struct InterceptHub {
     /// The shortest deadline in milliseconds: [`MIN_AUTO_FORWARD`] except
     /// in tests.
     floor_ms: AtomicU64,
+    /// Body bytes buffered per device, and the most allowed
+    /// ([`MAX_BUFFERED_PER_DEVICE`] except in tests).
+    buffered: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+    buffer_budget: AtomicUsize,
     /// Runs inside `decide` just before the verdict is sent (tests only).
     #[cfg(test)]
     race_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -261,6 +274,8 @@ impl InterceptHub {
             next_id: AtomicU64::new(1),
             version: watch::Sender::new(0),
             floor_ms: AtomicU64::new(millis(MIN_AUTO_FORWARD)),
+            buffered: Mutex::new(HashMap::new()),
+            buffer_budget: AtomicUsize::new(MAX_BUFFERED_PER_DEVICE),
             #[cfg(test)]
             race_hook: Mutex::new(None),
         }
@@ -270,6 +285,52 @@ impl InterceptHub {
     #[cfg(any(test, feature = "test-knobs"))]
     pub(crate) fn set_auto_forward_floor(&self, floor: Duration) {
         self.floor_ms.store(millis(floor), Ordering::Relaxed);
+    }
+
+    /// Changes the per-device buffer budget (tests only).
+    #[cfg(any(test, feature = "test-knobs"))]
+    pub(crate) fn set_buffer_budget(&self, bytes: usize) {
+        self.buffer_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Reserves room to buffer one body of at most `MAX_EDIT_BODY` for
+    /// `device`; `None` when its budget is used up. The room is given back
+    /// when the permit is dropped.
+    pub(crate) fn reserve_buffer(&self, device: &str) -> Option<BufferPermit> {
+        let used = Arc::clone(
+            self.buffered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(device.to_string())
+                .or_default(),
+        );
+        let budget = self.buffer_budget.load(Ordering::Relaxed);
+        used.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            n.checked_add(MAX_EDIT_BODY).filter(|&m| m <= budget)
+        })
+        .ok()?;
+        Some(BufferPermit { used })
+    }
+
+    /// Whether an item of `device` could be held now (interception on and
+    /// room in the queue), checked before anything is read. A full queue
+    /// counts the item in [`passed_unpaused`](Self::passed_unpaused).
+    pub(crate) fn can_hold(&self, device: &str) -> bool {
+        let full = {
+            let mut devices = self.lock();
+            let Some(q) = devices.get_mut(device).filter(|q| q.cfg.is_some()) else {
+                return false;
+            };
+            if q.items.len() < MAX_HELD {
+                return true;
+            }
+            q.passed = q.passed.saturating_add(1);
+            true
+        };
+        if full {
+            self.bump();
+        }
+        false
     }
 
     #[cfg(test)]
@@ -531,6 +592,18 @@ fn send_all(items: Vec<Entry>, outcome: HoldOutcome) {
     }
 }
 
+/// Room reserved in a device's buffer budget (`MAX_EDIT_BODY`), given back
+/// on drop.
+pub(crate) struct BufferPermit {
+    used: Arc<AtomicUsize>,
+}
+
+impl Drop for BufferPermit {
+    fn drop(&mut self) {
+        self.used.fetch_sub(MAX_EDIT_BODY, Ordering::AcqRel);
+    }
+}
+
 /// Takes a hold's item out of the queue when the hold ends or is dropped.
 struct Unqueue<'a> {
     hub: &'a InterceptHub,
@@ -615,6 +688,7 @@ mod tests {
             skip_static: Arc::new(|_| false),
             auto_forward,
             when: None,
+            when_uses_body: false,
             waits_for_package: false,
         }
     }
@@ -798,6 +872,37 @@ mod tests {
         hub.forward_all("d");
         for t in tasks {
             assert!(is_forward(&t.await.unwrap().0));
+        }
+    }
+
+    #[test]
+    fn buffer_budget_is_per_device_and_given_back() {
+        assert_eq!(MAX_BUFFERED_PER_DEVICE, 64 * 1024 * 1024);
+        let hub = InterceptHub::new();
+        let permits: Vec<BufferPermit> = (0..MAX_BUFFERED_PER_DEVICE / MAX_EDIT_BODY)
+            .map(|_| hub.reserve_buffer("a").expect("room"))
+            .collect();
+        assert!(hub.reserve_buffer("a").is_none(), "used up");
+        assert!(hub.reserve_buffer("b").is_some(), "another device's own");
+        drop(permits);
+        assert!(hub.reserve_buffer("a").is_some(), "given back");
+    }
+
+    #[tokio::test]
+    async fn can_hold_counts_a_full_queue_as_passed() {
+        let hub = hub_on(&[]);
+        assert!(!hub.can_hold("d"), "off");
+        hub.set_config("d", Some(config(DEFAULT_AUTO_FORWARD)));
+        assert!(hub.can_hold("d"));
+        let tasks: Vec<_> = (0..MAX_HELD as u64)
+            .map(|n| spawn_hold(&hub, "d", n))
+            .collect();
+        until_held(&hub, "d", MAX_HELD).await;
+        assert!(!hub.can_hold("d"));
+        assert_eq!(hub.passed_unpaused("d"), 1);
+        hub.forward_all("d");
+        for t in tasks {
+            t.await.unwrap();
         }
     }
 

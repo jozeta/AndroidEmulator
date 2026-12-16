@@ -22,7 +22,16 @@ fn config() -> InterceptConfig {
         skip_static: Arc::new(|_| false),
         auto_forward: DEFAULT_AUTO_FORWARD,
         when: None,
+        when_uses_body: false,
         waits_for_package: false,
+    }
+}
+
+fn responses_only() -> InterceptConfig {
+    InterceptConfig {
+        requests: false,
+        responses: true,
+        ..config()
     }
 }
 
@@ -493,6 +502,7 @@ async fn pause_when_false_passes_through() {
                         .body
                         .is_some_and(|b| b.windows(6).any(|w| w == b"secret"))
             })),
+            when_uses_body: true,
             ..config()
         },
     );
@@ -701,4 +711,190 @@ async fn h2_request_is_held_and_edited() {
     assert_eq!(flow.summary.path, "/echo-all/h2");
     assert_eq!(flow.summary.protocol, Some(Protocol::Http2));
     assert!(flow.summary.req_edit.hand);
+}
+
+#[tokio::test]
+async fn pass_through_streams_without_delay() {
+    let rig = rig().await;
+    // A condition on the head only, which doesn't match: nothing is read
+    // ahead, on either side.
+    let hub = hub_with(
+        &rig,
+        InterceptConfig {
+            requests: true,
+            when: Some(Arc::new(|facts: &aemu_proxy::PauseFacts<'_>| {
+                facts.summary.host == "never.example"
+            })),
+            ..responses_only()
+        },
+    );
+    let server = support::http_server().await;
+    let started = Instant::now();
+    let mut res = rig
+        .client()
+        .get(format!("http://127.0.0.1:{}/trickle", server.port))
+        .send()
+        .await
+        .unwrap();
+    let first = res.chunk().await.unwrap().unwrap();
+    let waited = started.elapsed();
+    assert!(first.starts_with(b"data: 1"), "{first:?}");
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    let mut n = 1;
+    while res.chunk().await.unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, support::TRICKLE_CHUNKS);
+    let flow = rig.finished_flow().await;
+    assert_eq!((flow.req_hold, flow.res_hold), (None, None));
+    assert!(hub.held(DEVICE).is_empty());
+}
+
+#[tokio::test]
+async fn full_queue_does_not_buffer() {
+    let rig = rig().await;
+    let hub = hub_with(&rig, responses_only());
+    let server = support::http_server().await;
+    let client = rig.client();
+    let mut tasks = Vec::new();
+    for _ in 0..aemu_proxy::MAX_HELD {
+        let client = client.clone();
+        let url = format!("http://127.0.0.1:{}/hello", server.port);
+        tasks.push(tokio::spawn(async move {
+            client.get(url).send().await.unwrap().status()
+        }));
+    }
+    eventually(20, || {
+        (hub.held(DEVICE).len() == aemu_proxy::MAX_HELD).then_some(())
+    })
+    .await;
+
+    // The queue is full: the stream passes at once, unread.
+    let started = Instant::now();
+    let mut res = rig
+        .client()
+        .get(format!("http://127.0.0.1:{}/trickle", server.port))
+        .send()
+        .await
+        .unwrap();
+    let first = res.chunk().await.unwrap().unwrap();
+    let waited = started.elapsed();
+    assert!(first.starts_with(b"data: 1"), "{first:?}");
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    assert_eq!(hub.passed_unpaused(DEVICE), 1);
+
+    hub.forward_all(DEVICE);
+    for t in tasks {
+        assert_eq!(t.await.unwrap(), 200);
+    }
+}
+
+#[tokio::test]
+async fn buffer_budget_exhausted_holds_head_only() {
+    let rig = rig().await;
+    // Room for one body read at a time.
+    rig.engine
+        .set_intercept_buffer_budget(aemu_proxy::MAX_EDIT_BODY);
+    let hub = hub_with(&rig, config());
+    let server = support::http_server().await;
+    let url = format!("http://127.0.0.1:{}/echo-hash", server.port);
+    let post = |body: &'static str| {
+        let client = rig.client();
+        let url = url.clone();
+        tokio::spawn(async move {
+            let res = client.post(url).body(body).send().await.unwrap();
+            res.text().await.unwrap()
+        })
+    };
+
+    let first = post("first");
+    let a = held_one(&hub).await;
+    assert_eq!(a.body, HeldBody::Text("first".into()));
+    // The first holds the budget: the second is held head-only.
+    let second = post("second");
+    let b = eventually(20, || {
+        let held = hub.held(DEVICE);
+        (held.len() == 2).then(|| held[1].clone())
+    })
+    .await;
+    assert_eq!(b.body, HeldBody::TooLarge);
+
+    // A condition on the body can't see one now: it doesn't match.
+    hub.set_config(
+        DEVICE,
+        Some(InterceptConfig {
+            when: Some(Arc::new(|facts: &aemu_proxy::PauseFacts<'_>| {
+                facts
+                    .body
+                    .is_none_or(|b| b.windows(6).any(|w| w == b"secret"))
+            })),
+            when_uses_body: true,
+            ..config()
+        }),
+    );
+    let third = post("a secret");
+    assert_eq!(
+        third.await.unwrap(),
+        support::sha256_hex(b"a secret"),
+        "passed"
+    );
+    assert_eq!(hub.held(DEVICE).len(), 2);
+
+    hub.forward_all(DEVICE);
+    assert_eq!(first.await.unwrap(), support::sha256_hex(b"first"));
+    assert_eq!(second.await.unwrap(), support::sha256_hex(b"second"));
+    // Every reservation went back: a new body is read again.
+    hub.set_config(DEVICE, Some(config()));
+    let fourth = post("fourth");
+    let d = held_one(&hub).await;
+    assert_eq!(d.body, HeldBody::Text("fourth".into()));
+    hub.forward_all(DEVICE);
+    assert_eq!(fourth.await.unwrap(), support::sha256_hex(b"fourth"));
+}
+
+#[tokio::test]
+async fn held_item_is_released_when_the_listener_stops() {
+    let rig = rig().await;
+    let hub = hub_with(&rig, config());
+    let server = support::http_server().await;
+    let client = rig.client();
+    let url = format!("http://127.0.0.1:{}/hello", server.port);
+    let task = tokio::spawn(async move { client.get(url).send().await.map(|r| r.status()) });
+    let item = held_one(&hub).await;
+
+    rig.engine.stop_listener(DEVICE).await;
+    eventually(10, || hub.held(DEVICE).is_empty().then_some(())).await;
+    let flow = finished(&rig, item.flow).await;
+    assert!(
+        matches!(&flow.summary.state, FlowState::Error(_)),
+        "{:?}",
+        flow.summary.state
+    );
+    assert!(
+        task.await.unwrap().is_err(),
+        "the device's connection was cut"
+    );
+    assert_eq!(server.hits(), 0);
+}
+
+#[tokio::test]
+async fn headers_named_in_connection_are_dropped_from_an_edit() {
+    let rig = rig().await;
+    let hub = hub_with(&rig, config());
+    let server = support::http_server().await;
+    let client = rig.client();
+    let url = format!("http://127.0.0.1:{}/echo-all/c", server.port);
+    let task =
+        tokio::spawn(async move { client.get(url).send().await.unwrap().text().await.unwrap() });
+    let item = held_one(&hub).await;
+    let head = item.head.replace(
+        "\r\n\r\n",
+        "\r\nConnection: x-hop, keep-alive\r\nx-hop: 1\r\nx-end: 2\r\n\r\n",
+    );
+    hub.decide(DEVICE, item.id, edited(head, None)).unwrap();
+    let echo = task.await.unwrap();
+    assert!(echo.contains("x-end: 2\n"), "{echo}");
+    assert!(!echo.contains("x-hop"), "{echo}");
+    let flow = finished(&rig, item.flow).await;
+    assert_eq!(header(&flow.req_headers, "x-hop"), None);
 }

@@ -33,7 +33,7 @@ use crate::flow::{
     Transport, path_without_query,
 };
 use crate::intercept::{
-    HeldBody, HeldKind, InterceptConfig, InterceptHub, PauseFacts, Pending, Verdict,
+    BufferPermit, HeldBody, HeldKind, InterceptConfig, InterceptHub, PauseFacts, Pending, Verdict,
 };
 use crate::raw::{
     HOP_BY_HOP, MAX_EDIT_BODY, RequestHead, ResponseHead, editable_text, fix_framing,
@@ -128,6 +128,8 @@ const DROPPED_TEXT: &str = "Dropped in Intercept";
 const DROPPED_REQUEST: &str = "AndroidEmulator's proxy dropped this request in Intercept.\n";
 const DROPPED_RESPONSE: &str = "AndroidEmulator's proxy dropped this response in Intercept.\n";
 const CANCELLED_REQUEST_TEXT: &str = "The request was cancelled before a response";
+const CANCELLED_RESPONSE_TEXT: &str =
+    "The device's connection closed before the response was sent on";
 /// A held body that takes longer than this to arrive is held head-only.
 const HOLD_BODY_WAIT: Duration = Duration::from_secs(30);
 /// How long a `package:` condition waits for the connection's app.
@@ -541,6 +543,8 @@ struct Current {
     summary: FlowSummary,
     /// A `package:` condition already waited for the connection's app.
     package_waited: bool,
+    /// The server's response arrived (it may be held).
+    responded: bool,
 }
 
 /// A body read for a hold: whole (at most `MAX_EDIT_BODY`), or what came
@@ -591,6 +595,13 @@ impl HeldRead {
             HeldRead::Partial { prefix, rest } => resume(prefix, rest),
         }
     }
+}
+
+/// Whether a message pauses: passed on with its body untouched, or to be
+/// held with what was read of its body (and the buffer room it uses).
+enum Pause {
+    Pass(Body),
+    Hold(HeldRead, Option<BufferPermit>),
 }
 
 /// Whether a hold ended with the message going on, or with an answer the
@@ -864,7 +875,76 @@ impl FlowHandler {
             Side::Response => cfg.responses,
         };
         let path = path_without_query(&cur.summary.path);
-        (on && !(cfg.skip_static)(path)).then_some(cfg)
+        if !on || (cfg.skip_static)(path) {
+            return None;
+        }
+        // Checked before anything is read: a full queue passes it at once.
+        self.ctx.intercept.can_hold(&self.ctx.device).then_some(cfg)
+    }
+
+    /// Decides on the head first whether `side` pauses (Decision 1): the
+    /// body is read (up to `MAX_EDIT_BODY`, at most [`HOLD_BODY_WAIT`], in
+    /// the device's buffer budget) only when the item will be held or the
+    /// condition looks at the body. A body read for the condition alone is
+    /// passed on untouched when it doesn't match. Out of budget, an item to
+    /// hold is held head-only, and a condition on the body doesn't match.
+    /// `Err` when the body failed while being read.
+    async fn pause_read(
+        &self,
+        cfg: &InterceptConfig,
+        side: Side,
+        summary: &mut FlowSummary,
+        headers: &[Header],
+        body: Body,
+    ) -> Result<Pause, String> {
+        let needs_body = cfg.when.is_some() && cfg.when_uses_body;
+        if let Some(when) = &cfg.when
+            && !cfg.when_uses_body
+        {
+            let facts = PauseFacts {
+                side,
+                summary,
+                headers,
+                body: None,
+            };
+            if !when(&facts) {
+                return Ok(Pause::Pass(body));
+            }
+        }
+        // Task 10: the enabled rules run here, on the head and the body
+        // read under the same budget.
+        let Some(permit) = self.ctx.intercept.reserve_buffer(&self.ctx.device) else {
+            if needs_body {
+                return Ok(Pause::Pass(body));
+            }
+            let unread = HeldRead::Partial {
+                prefix: Bytes::new(),
+                rest: body,
+            };
+            return Ok(Pause::Hold(unread, None));
+        };
+        let read = HeldRead::of(body).await?;
+        if let Some(b) = read.whole() {
+            let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
+            match side {
+                Side::Request => summary.req_size = len,
+                Side::Response => summary.res_size = len,
+            }
+        }
+        if let Some(when) = &cfg.when
+            && needs_body
+        {
+            let facts = PauseFacts {
+                side,
+                summary,
+                headers,
+                body: read.whole().map(|b| &b[..]),
+            };
+            if !when(&facts) {
+                return Ok(Pause::Pass(read.into_body()));
+            }
+        }
+        Ok(Pause::Hold(read, Some(permit)))
     }
 
     /// The connection's app for a pause condition: waited for (once per
@@ -895,9 +975,21 @@ impl FlowHandler {
         let Some(cfg) = self.intercepting(Side::Request) else {
             return Passed::On(req);
         };
+        let package = self.package(&cfg).await;
+        let Some(cur) = &self.current else {
+            return Passed::On(req);
+        };
+        let id = cur.id;
+        let mut summary = cur.summary.clone();
+        summary.package = package;
         let (parts, body) = req.into_parts();
-        let read = match HeldRead::of(body).await {
-            Ok(read) => read,
+        let headers = headers_of(&parts.headers);
+        let (read, _permit) = match self
+            .pause_read(&cfg, Side::Request, &mut summary, &headers, body)
+            .await
+        {
+            Ok(Pause::Hold(read, permit)) => (read, permit),
+            Ok(Pause::Pass(body)) => return Passed::On(Request::from_parts(parts, body)),
             Err(e) => {
                 self.end_current(&format!("The request body could not be read ({e})"));
                 return Passed::Answer(check::plain(
@@ -906,32 +998,21 @@ impl FlowHandler {
                 ));
             }
         };
-        // Task 10: the enabled rules run here, on the head and `read`.
-        let package = self.package(&cfg).await;
-        let Some(cur) = &self.current else {
-            return Passed::On(Request::from_parts(parts, read.into_body()));
+        // The owner sees where it goes: the destination's Host, as sent.
+        let host = sent_host(&parts.uri);
+        let shown: Vec<Header> = if host.is_some() {
+            headers
+                .into_iter()
+                .filter(|h| !h.name.eq_ignore_ascii_case("host"))
+                .collect()
+        } else {
+            headers
         };
-        let mut summary = cur.summary.clone();
-        summary.package = package;
-        if let Some(b) = read.whole() {
-            summary.req_size = u64::try_from(b.len()).unwrap_or(u64::MAX);
-        }
-        let headers = headers_of(&parts.headers);
-        let facts = PauseFacts {
-            side: Side::Request,
-            summary: &summary,
-            headers: &headers,
-            body: read.whole().map(|b| &b[..]),
-        };
-        if cfg.when.as_ref().is_some_and(|when| !when(&facts)) {
-            return Passed::On(Request::from_parts(parts, read.into_body()));
-        }
-        let id = cur.id;
         let head = request_text(
             parts.method.as_str(),
-            &cur.summary.path,
-            &headers,
-            parts.uri.authority().map(|a| a.as_str()),
+            &summary.path,
+            &shown,
+            host.as_deref(),
         );
         let item = Pending {
             kind: HeldKind::Request,
@@ -1000,6 +1081,7 @@ impl FlowHandler {
             return self.unsendable_edit("request");
         };
         let mut sent = headers;
+        join_cookies(&mut sent);
         if let Some(host) = sent_host(&uri) {
             sent.insert(
                 0,
@@ -1053,9 +1135,26 @@ impl FlowHandler {
         let Some(cfg) = self.intercepting(Side::Response) else {
             return Passed::On(res);
         };
+        let package = self.package(&cfg).await;
+        let Some(cur) = &self.current else {
+            return Passed::On(res);
+        };
+        let id = cur.id;
+        let mut summary = cur.summary.clone();
         let (parts, body) = res.into_parts();
-        let read = match HeldRead::of(body).await {
-            Ok(read) => read,
+        let headers = headers_of(&parts.headers);
+        summary.package = package;
+        summary.status = Some(parts.status.as_u16());
+        summary.content_type = headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+            .map(|h| String::from_utf8_lossy(&h.value).into_owned());
+        let (read, _permit) = match self
+            .pause_read(&cfg, Side::Response, &mut summary, &headers, body)
+            .await
+        {
+            Ok(Pause::Hold(read, permit)) => (read, permit),
+            Ok(Pause::Pass(body)) => return Passed::On(Response::from_parts(parts, body)),
             Err(e) => {
                 self.end_current(&format!("The response body could not be read ({e})"));
                 return Passed::Answer(check::plain(
@@ -1064,32 +1163,6 @@ impl FlowHandler {
                 ));
             }
         };
-        // Task 10: the enabled rules run here, on the head and `read`.
-        let package = self.package(&cfg).await;
-        let Some(cur) = &self.current else {
-            return Passed::On(Response::from_parts(parts, read.into_body()));
-        };
-        let headers = headers_of(&parts.headers);
-        let mut summary = cur.summary.clone();
-        summary.package = package;
-        summary.status = Some(parts.status.as_u16());
-        summary.content_type = headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
-            .map(|h| String::from_utf8_lossy(&h.value).into_owned());
-        if let Some(b) = read.whole() {
-            summary.res_size = u64::try_from(b.len()).unwrap_or(u64::MAX);
-        }
-        let facts = PauseFacts {
-            side: Side::Response,
-            summary: &summary,
-            headers: &headers,
-            body: read.whole().map(|b| &b[..]),
-        };
-        if cfg.when.as_ref().is_some_and(|when| !when(&facts)) {
-            return Passed::On(Response::from_parts(parts, read.into_body()));
-        }
-        let id = cur.id;
         let original_head = render_response_head(&ResponseHead {
             status: parts.status.as_u16(),
             reason: reason_of(&parts),
@@ -1266,11 +1339,54 @@ fn reason_of(parts: &http::response::Parts) -> String {
     }
 }
 
+/// Drops the hop-by-hop headers and every header the `Connection` values
+/// name (RFC 9110 7.6.1).
 fn without_hop_by_hop(headers: Vec<Header>) -> Vec<Header> {
+    let named: Vec<String> = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("connection"))
+        .flat_map(|h| {
+            String::from_utf8_lossy(&h.value)
+                .split(',')
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .collect();
     headers
         .into_iter()
-        .filter(|h| !HOP_BY_HOP.iter().any(|n| h.name.eq_ignore_ascii_case(n)))
+        .filter(|h| {
+            !HOP_BY_HOP.iter().any(|n| h.name.eq_ignore_ascii_case(n))
+                && !named.iter().any(|n| h.name.eq_ignore_ascii_case(n))
+        })
         .collect()
+}
+
+/// Several `Cookie` headers as one, joined with `; `, where the first was
+/// (as hudsucker sends them).
+fn join_cookies(headers: &mut Vec<Header>) {
+    let Some(first) = headers
+        .iter()
+        .position(|h| h.name.eq_ignore_ascii_case("cookie"))
+    else {
+        return;
+    };
+    let mut values: Vec<Vec<u8>> = Vec::new();
+    headers.retain(|h| {
+        if h.name.eq_ignore_ascii_case("cookie") {
+            values.push(h.value.clone());
+            false
+        } else {
+            true
+        }
+    });
+    headers.insert(
+        first,
+        Header {
+            name: "cookie".into(),
+            value: values.join(&b"; "[..]),
+        },
+    );
 }
 
 /// An unchanged body keeps its framing: the edit's `Content-Length` and
@@ -1340,9 +1456,12 @@ impl Drop for FlowHandler {
         // possibly while held: the hold's future went with it, and so did
         // its item in the Intercept queue.
         if let Some(cur) = self.current.take() {
-            self.ctx
-                .store
-                .finish(cur.id, FlowState::Error(CANCELLED_REQUEST_TEXT.into()));
+            let text = if cur.responded {
+                CANCELLED_RESPONSE_TEXT
+            } else {
+                CANCELLED_REQUEST_TEXT
+            };
+            self.ctx.store.finish(cur.id, FlowState::Error(text.into()));
         }
     }
 }
@@ -1408,6 +1527,7 @@ impl HttpHandler for FlowHandler {
             host: target.host.clone(),
             summary: pause_summary(id, new),
             package_waited: false,
+            responded: false,
         });
         let req = match self.intercept_request(req).await {
             Passed::On(req) => req,
@@ -1422,9 +1542,10 @@ impl HttpHandler for FlowHandler {
         _hctx: &HttpContext,
         res: Response<Body>,
     ) -> Response<Body> {
-        let Some(cur) = &self.current else {
+        let Some(cur) = self.current.as_mut() else {
             return res;
         };
+        cur.responded = true;
         let id = cur.id;
         tracing::debug!(host = %cur.host, status = res.status().as_u16(), "response");
         self.ctx
@@ -1598,6 +1719,31 @@ mod tests {
             h("X-B", "2"),
         ]);
         assert_eq!(hop, vec![h("X-B", "2")]);
+    }
+
+    #[test]
+    fn connection_named_headers_go_and_cookies_are_joined() {
+        let h = |name: &str, value: &str| Header {
+            name: name.into(),
+            value: value.as_bytes().to_vec(),
+        };
+        let kept = without_hop_by_hop(vec![
+            h("Connection", "X-Hop , keep-alive"),
+            h("x-hop", "1"),
+            h("X-End", "2"),
+        ]);
+        assert_eq!(kept, vec![h("X-End", "2")]);
+        let mut headers = vec![
+            h("A", "1"),
+            h("Cookie", "a=1"),
+            h("B", "2"),
+            h("cookie", "b=2"),
+        ];
+        join_cookies(&mut headers);
+        assert_eq!(
+            headers,
+            vec![h("A", "1"), h("cookie", "a=1; b=2"), h("B", "2")]
+        );
     }
 
     #[test]

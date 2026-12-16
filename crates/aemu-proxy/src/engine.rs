@@ -497,6 +497,14 @@ impl ProxyEngine {
     }
 
     #[cfg(any(test, feature = "test-knobs"))]
+    /// Test knob: the per-device Intercept buffer budget (default
+    /// [`MAX_BUFFERED_PER_DEVICE`](crate::MAX_BUFFERED_PER_DEVICE)).
+    #[doc(hidden)]
+    pub fn set_intercept_buffer_budget(&self, bytes: usize) {
+        self.inner.intercept.set_buffer_budget(bytes);
+    }
+
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: off, servers are checked against the extra roots only
     /// (tests must not consult the OS trust store).
     #[doc(hidden)]

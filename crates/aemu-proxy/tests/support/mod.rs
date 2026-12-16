@@ -134,6 +134,17 @@ async fn route(req: Request<Incoming>, hits: Arc<AtomicU64>) -> Result<Response<
     let path = req.uri().path().to_string();
     let res = match path.as_str() {
         "/hello" => full(200, "text/plain", "hello"),
+        "/trickle" => Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(
+                Trickle {
+                    left: TRICKLE_CHUNKS,
+                    sleep: None,
+                }
+                .boxed(),
+            )
+            .unwrap(),
         "/echo-hash" => {
             let body = req.into_body().collect().await.unwrap().to_bytes();
             full(200, "text/plain", sha256_hex(&body))
@@ -177,6 +188,37 @@ async fn echo_all(req: Request<Incoming>) -> Response<Out> {
     let body = req.into_body().collect().await.unwrap().to_bytes();
     text.push_str(&String::from_utf8_lossy(&body));
     full(200, "text/plain", text)
+}
+
+/// Events the trickle route sends: one at once, then one a second.
+pub const TRICKLE_CHUNKS: u32 = 5;
+
+/// A server-sent-events-like body: `data: n` frames a second apart.
+struct Trickle {
+    left: u32,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl hyper::body::Body for Trickle {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if self.left == 0 {
+            return std::task::Poll::Ready(None);
+        }
+        if let Some(sleep) = self.sleep.as_mut() {
+            std::task::ready!(sleep.as_mut().poll(cx));
+        }
+        self.sleep = Some(Box::pin(tokio::time::sleep(Duration::from_secs(1))));
+        self.left -= 1;
+        let n = TRICKLE_CHUNKS - self.left;
+        let data = Bytes::from(format!("data: {n}\n\n"));
+        std::task::Poll::Ready(Some(Ok(Frame::data(data))))
+    }
 }
 
 /// `left` copies of `chunk` as body frames.

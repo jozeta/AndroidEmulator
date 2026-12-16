@@ -120,7 +120,9 @@ impl fmt::Display for EditError {
             EditError::ControlCharacter { line } => {
                 write!(f, "Line {line}: control characters (such as a lone CR) aren't allowed")
             }
-            EditError::Status => f.write_str("Line 1: the status must be a number from 100 to 599"),
+            EditError::Status => f.write_str(
+                "Line 1: the status must be a number from 200 to 599 (a 1xx status can't end a response)",
+            ),
         }
     }
 }
@@ -278,7 +280,8 @@ pub fn parse_response_head(text: &str) -> Result<ResponseHead, EditError> {
     } else {
         0
     };
-    if !(100..=599).contains(&status) {
+    // 1xx is informational, never the final response sent here.
+    if !(200..=599).contains(&status) {
         return Err(EditError::Status);
     }
     let reason = parts.next().unwrap_or("").to_string();
@@ -479,7 +482,9 @@ mod tests {
 
     #[test]
     fn status_out_of_range_is_refused() {
-        for s in ["99", "1000", "abc", "600"] {
+        // 1xx is informational, never a final response (hyper would send
+        // 500 instead, or a 101 would start an upgrade).
+        for s in ["99", "1000", "abc", "600", "100", "101", "199"] {
             let r = parse_response_head(&format!("HTTP/1.1 {s} X\r\n\r\n"));
             assert_eq!(r.unwrap_err(), EditError::Status, "{s}");
         }

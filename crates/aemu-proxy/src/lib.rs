@@ -51,7 +51,8 @@ pub use har::{
 };
 pub use intercept::{
     DEFAULT_AUTO_FORWARD, DecideError, HeldBody, HeldId, HeldKind, HeldView, InterceptConfig,
-    InterceptHub, MAX_AUTO_FORWARD, MAX_HELD, MIN_AUTO_FORWARD, PauseFacts, PauseWhen, Verdict,
+    InterceptHub, MAX_AUTO_FORWARD, MAX_BUFFERED_PER_DEVICE, MAX_HELD, MIN_AUTO_FORWARD,
+    PauseFacts, PauseWhen, Verdict,
 };
 pub use raw::{
     EditError, HOP_BY_HOP, MAX_EDIT_BODY, MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_TARGET, RequestHead,
