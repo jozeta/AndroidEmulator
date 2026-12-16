@@ -7,8 +7,17 @@
 //! - `word` matches the URL (`scheme://host/path?query`), ignoring case.
 //! - `host:x`, `device:x`, `package:x` (the inferred app, `unknown` when
 //!   not known), `type:x` (the content type): substring, ignoring case.
-//! - `method:get` (exact, ignoring case); `status:404` or a class
-//!   `status:4xx`.
+//! - `path:x`: substring of the path (with its query), ignoring case.
+//! - `method:get` (exact, ignoring case), or a list `method:get,post`
+//!   (any of them); `method:other` is any method but the nine common ones
+//!   ([`COMMON_METHODS`]).
+//! - `status:404`, a class `status:4xx`, or `status:none` (no response).
+//! - `kind:html` or a list `kind:html,css`: the file kind ([`flow_kind`]).
+//! - `size:>100k` (response size) and `reqsize:<=2m` (request size):
+//!   `>`, `>=`, `<`, `<=` or `=` (the default), units `b`, `k`/`kb`,
+//!   `m`/`mb` (1024-based). `duration:>500` in `ms` (the default) or `s`;
+//!   a flow without a duration never matches.
+//! - `scheme:http|https`; `proto:h1|h2|quic`.
 //! - `is:error` (the exchange failed in the proxy or upstream),
 //!   `is:tls-rejected` (the app refused our certificate).
 //! - A leading `-` negates any token; values may be quoted:
@@ -18,8 +27,218 @@
 //! applies. Plain substring tests only (no regular expressions).
 
 use crate::logquery::{MAX_QUERY_CHARS, QueryError, Token, tokenize};
-use aemu_proxy::{FlowState, FlowSummary};
+use aemu_proxy::{FlowState, FlowSummary, Protocol, Transport};
 use std::cmp::Ordering;
+
+/// The methods the Filters panel names; `method:other` is any other.
+pub const COMMON_METHODS: [&str; 8] = [
+    "get", "post", "put", "patch", "delete", "head", "options", "connect",
+];
+
+/// What kind of file a flow's response is (see [`flow_kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FlowKind {
+    Html,
+    Script,
+    Css,
+    Image,
+    Font,
+    Media,
+    Json,
+    Xml,
+    /// Other text.
+    Doc,
+    Binary,
+    Other,
+}
+
+impl FlowKind {
+    pub const ALL: [FlowKind; 11] = [
+        FlowKind::Html,
+        FlowKind::Script,
+        FlowKind::Css,
+        FlowKind::Image,
+        FlowKind::Font,
+        FlowKind::Media,
+        FlowKind::Json,
+        FlowKind::Xml,
+        FlowKind::Doc,
+        FlowKind::Binary,
+        FlowKind::Other,
+    ];
+
+    /// The name `kind:` takes, and the Kind column shows.
+    pub fn name(self) -> &'static str {
+        match self {
+            FlowKind::Html => "html",
+            FlowKind::Script => "script",
+            FlowKind::Css => "css",
+            FlowKind::Image => "image",
+            FlowKind::Font => "font",
+            FlowKind::Media => "media",
+            FlowKind::Json => "json",
+            FlowKind::Xml => "xml",
+            FlowKind::Doc => "doc",
+            FlowKind::Binary => "binary",
+            FlowKind::Other => "other",
+        }
+    }
+
+    /// The kind called `name` (ignoring case).
+    pub fn from_name(name: &str) -> Option<FlowKind> {
+        FlowKind::ALL
+            .into_iter()
+            .find(|k| k.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// The kind a content type's essence (lower case, no parameters) names;
+/// `None` when it says nothing (missing or `application/octet-stream`).
+fn kind_of_mime(mime: &str) -> Option<FlowKind> {
+    const SCRIPT: [&str; 6] = [
+        "application/javascript",
+        "text/javascript",
+        "application/x-javascript",
+        "application/ecmascript",
+        "text/ecmascript",
+        "application/x-ecmascript",
+    ];
+    const FONT: [&str; 6] = [
+        "application/font-woff",
+        "application/font-woff2",
+        "application/x-font-woff",
+        "application/x-font-ttf",
+        "application/x-font-otf",
+        "application/vnd.ms-fontobject",
+    ];
+    const MEDIA: [&str; 4] = [
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+        "application/dash+xml",
+        "application/ogg",
+    ];
+    const BINARY: [&str; 12] = [
+        "application/zip",
+        "application/gzip",
+        "application/x-gzip",
+        "application/x-tar",
+        "application/x-protobuf",
+        "application/protobuf",
+        "application/grpc",
+        "application/wasm",
+        "application/pdf",
+        "application/vnd.android.package-archive",
+        "application/x-bzip2",
+        "application/x-7z-compressed",
+    ];
+    let (top, sub) = mime.split_once('/').unwrap_or((mime, ""));
+    Some(match mime {
+        "" | "application/octet-stream" => return None,
+        "text/html" | "application/xhtml+xml" => FlowKind::Html,
+        "text/css" => FlowKind::Css,
+        "application/json" | "text/json" => FlowKind::Json,
+        "application/xml" | "text/xml" => FlowKind::Xml,
+        "application/x-www-form-urlencoded" => FlowKind::Doc,
+        m if SCRIPT.contains(&m) => FlowKind::Script,
+        m if FONT.contains(&m) || top == "font" => FlowKind::Font,
+        m if MEDIA.contains(&m) || top == "audio" || top == "video" => FlowKind::Media,
+        _ if top == "image" => FlowKind::Image,
+        m if BINARY.contains(&m) => FlowKind::Binary,
+        _ if sub.ends_with("+json") => FlowKind::Json,
+        _ if sub.ends_with("+xml") => FlowKind::Xml,
+        _ if top == "text" => FlowKind::Doc,
+        _ => FlowKind::Other,
+    })
+}
+
+/// The kind a file extension (lower case) names.
+fn kind_of_extension(ext: &str) -> Option<FlowKind> {
+    Some(match ext {
+        "html" | "htm" | "xhtml" => FlowKind::Html,
+        "js" | "mjs" | "cjs" => FlowKind::Script,
+        "css" => FlowKind::Css,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "bmp" | "avif" | "heic" => {
+            FlowKind::Image
+        }
+        "woff" | "woff2" | "ttf" | "otf" | "eot" => FlowKind::Font,
+        "mp4" | "webm" | "mp3" | "m4a" | "aac" | "ogg" | "wav" | "mov" | "m3u8" | "mpd" => {
+            FlowKind::Media
+        }
+        "json" => FlowKind::Json,
+        "xml" => FlowKind::Xml,
+        "txt" | "csv" | "md" => FlowKind::Doc,
+        "zip" | "gz" | "apk" | "wasm" | "bin" | "pdf" | "tar" => FlowKind::Binary,
+        _ => return None,
+    })
+}
+
+/// The extension of a path's last segment (before `?` and `#`), lower case.
+fn extension(path: &str) -> Option<String> {
+    let end = path.find(['?', '#']).unwrap_or(path.len());
+    let path = path.get(..end)?;
+    let name = path.rsplit('/').next()?;
+    let (_, ext) = name.rsplit_once('.')?;
+    (!ext.is_empty() && ext.len() <= 8).then(|| ext.to_ascii_lowercase())
+}
+
+/// What kind of file a flow's response is: from its content type (the
+/// essence, parameters ignored), or from the path's extension when the
+/// type is missing or `application/octet-stream`.
+pub fn flow_kind(s: &FlowSummary) -> FlowKind {
+    let mime = s
+        .content_type
+        .as_deref()
+        .and_then(|t| t.split(';').next())
+        .map(|t| t.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if let Some(kind) = kind_of_mime(&mime) {
+        return kind;
+    }
+    if let Some(kind) = extension(&s.path).and_then(|e| kind_of_extension(&e)) {
+        return kind;
+    }
+    if mime == "application/octet-stream" {
+        FlowKind::Binary
+    } else {
+        FlowKind::Other
+    }
+}
+
+/// One plain keyed token as the Filters panel reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowToken {
+    pub negated: bool,
+    /// The key, lower case.
+    pub key: String,
+    /// The value as typed, without quotes.
+    pub value: String,
+}
+
+/// `raw` (one token of `query_tokens`) read the way the parser reads it:
+/// `None` unless it is one keyed token that parses.
+pub fn flow_token(raw: &str) -> Option<FlowToken> {
+    let [tok] = tokenize(raw).try_into().ok()?;
+    if tok.unterminated {
+        return None;
+    }
+    let Ok(Some(Condition { negated, test })) = parse_token(&tok) else {
+        return None;
+    };
+    if matches!(test, Test::Url(_)) {
+        return None;
+    }
+    let text = if negated {
+        tok.text.get(1..)?
+    } else {
+        tok.text.as_str()
+    };
+    let (key, value) = text.split_once(':')?;
+    Some(FlowToken {
+        negated,
+        key: key.to_ascii_lowercase(),
+        value: value.to_string(),
+    })
+}
 
 /// A parsed traffic filter. `Default` matches every flow.
 #[derive(Debug, Clone, Default)]
@@ -41,19 +260,60 @@ enum Test {
     Device(String),
     Package(String),
     Type(String),
-    Method(String),
+    Path(String),
+    /// Any of these methods; `other` is any method not in
+    /// [`COMMON_METHODS`].
+    Methods(Vec<String>),
     Status(u16),
     /// The status class: 1 to 5 (`4xx`).
     Class(u16),
+    NoStatus,
+    Kinds(Vec<FlowKind>),
+    ResSize(Cmp, u64),
+    ReqSize(Cmp, u64),
+    DurationMs(Cmp, u64),
+    Scheme(String),
+    Proto(Proto),
     Error,
     TlsRejected,
 }
 
-const KEYS: [&str; 7] = [
-    "host", "method", "status", "device", "package", "type", "is",
+/// A comparison of `size:`, `reqsize:` and `duration:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cmp {
+    Lt,
+    Le,
+    Eq,
+    Ge,
+    Gt,
+}
+
+impl Cmp {
+    fn holds(self, value: u64, bound: u64) -> bool {
+        match self {
+            Cmp::Lt => value < bound,
+            Cmp::Le => value <= bound,
+            Cmp::Eq => value == bound,
+            Cmp::Ge => value >= bound,
+            Cmp::Gt => value > bound,
+        }
+    }
+}
+
+/// What `proto:` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proto {
+    H1,
+    H2,
+    Quic,
+}
+
+const KEYS: [&str; 14] = [
+    "host", "path", "method", "status", "kind", "size", "reqsize", "duration", "scheme", "proto",
+    "device", "package", "type", "is",
 ];
 /// The keys the filter knows (for its help).
-pub const FLOW_QUERY_KEYS: [&str; 7] = KEYS;
+pub const FLOW_QUERY_KEYS: [&str; 14] = KEYS;
 /// What `is:` takes.
 pub const FLOW_IS_VALUES: [&str; 2] = ["error", "tls-rejected"];
 
@@ -65,11 +325,33 @@ pub fn flow_query_help() -> Vec<(String, String)> {
         .map(|&key| {
             let (example, what) = match key {
                 "host" => ("host:api.example.com".to_string(), "text in the host"),
-                "method" => ("method:POST".into(), "the request method"),
-                "status" => (
-                    "status:404  status:4xx".into(),
-                    "a status code, or a class of them",
+                "path" => ("path:/api/".into(), "text in the path"),
+                "method" => (
+                    "method:POST  method:get,put  method:other".into(),
+                    "the request method, any of a list; other: not GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS or CONNECT",
                 ),
+                "status" => (
+                    "status:404  status:4xx  status:none".into(),
+                    "a status code, a class of them, or no response",
+                ),
+                "kind" => (
+                    format!(
+                        "kind:image  kind:{}",
+                        FlowKind::ALL.map(FlowKind::name).join(",")
+                    ),
+                    "the kind of file, any of a list (from the content type, else the extension)",
+                ),
+                "size" => (
+                    "size:>100k  size:<=2mb".into(),
+                    "the response size: > >= < <= = with b, k(b) or m(b)",
+                ),
+                "reqsize" => ("reqsize:>1k".into(), "the request size, the same way"),
+                "duration" => (
+                    "duration:>500  duration:<2s".into(),
+                    "how long it took, in ms or s",
+                ),
+                "scheme" => ("scheme:http".into(), "http or https"),
+                "proto" => ("proto:h2".into(), "h1 (HTTP/1.1), h2 (HTTP/2) or quic"),
                 "device" => ("device:Pixel".into(), "text in the device's name"),
                 "package" => (
                     "package:com.example.app".into(),
@@ -157,9 +439,26 @@ impl Test {
             Test::Device(v) => contains(&s.device, v),
             Test::Package(v) => contains(s.package_label(), v),
             Test::Type(v) => s.content_type.as_deref().is_some_and(|t| contains(t, v)),
-            Test::Method(v) => s.method.to_lowercase() == *v,
+            Test::Path(v) => contains(&s.path, v),
+            Test::Methods(list) => {
+                let m = s.method.to_lowercase();
+                list.iter()
+                    .any(|v| *v == m || (v == "other" && !COMMON_METHODS.contains(&m.as_str())))
+            }
             Test::Status(code) => s.status == Some(*code),
             Test::Class(class) => s.status.is_some_and(|st| st / 100 == *class),
+            Test::NoStatus => s.status.is_none(),
+            Test::Kinds(kinds) => kinds.contains(&flow_kind(s)),
+            Test::ResSize(cmp, n) => cmp.holds(s.res_size, *n),
+            Test::ReqSize(cmp, n) => cmp.holds(s.req_size, *n),
+            Test::DurationMs(cmp, n) => s.duration_ms.is_some_and(|d| cmp.holds(d, *n)),
+            Test::Scheme(v) => s.scheme.eq_ignore_ascii_case(v),
+            Test::Proto(p) => match (s.transport, s.protocol) {
+                (Transport::Udp, _) => *p == Proto::Quic,
+                (_, Some(Protocol::Http2)) => *p == Proto::H2,
+                (_, Some(Protocol::Http1)) => *p == Proto::H1,
+                (_, None) => false,
+            },
             Test::Error => matches!(s.state, FlowState::Error(_)),
             Test::TlsRejected => s.state == FlowState::TlsRejected,
         }
@@ -218,15 +517,117 @@ fn parse_status(v: &str) -> Result<Test, String> {
     }
 }
 
+/// The items of a comma list; an empty item is an error (`why`).
+fn list<'a>(value: &'a str, why: &str) -> Result<Vec<&'a str>, String> {
+    let items: Vec<&str> = value.split(',').collect();
+    if items.iter().any(|i| i.is_empty()) {
+        return Err(why.to_string());
+    }
+    Ok(items)
+}
+
+fn kind_help() -> String {
+    format!(
+        "kind is one or more of {} (comma-separated)",
+        FlowKind::ALL.map(FlowKind::name).join(", ")
+    )
+}
+
+/// The largest number `size:` and `duration:` take, before the unit.
+const MAX_AMOUNT: f64 = 1e15;
+
+/// A comparison and an amount: `>=1.5m`. `units` maps a lower-case unit
+/// (the empty one is the default) to its multiplier.
+fn parse_amount(value: &str, units: &[(&str, u64)], help: &str) -> Result<(Cmp, u64), String> {
+    let (cmp, rest) = [
+        (">=", Cmp::Ge),
+        ("<=", Cmp::Le),
+        (">", Cmp::Gt),
+        ("<", Cmp::Lt),
+        ("=", Cmp::Eq),
+    ]
+    .into_iter()
+    .find_map(|(p, c)| value.strip_prefix(p).map(|r| (c, r)))
+    .unwrap_or((Cmp::Eq, value));
+    let digits = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(rest.len());
+    let (number, unit) = rest.split_at(digits);
+    // Digits, with at most one point that has digits on both sides.
+    let ok_number = match number.split_once('.') {
+        None => !number.is_empty(),
+        Some((a, b)) => !a.is_empty() && !b.is_empty() && !b.contains('.'),
+    };
+    let unit = unit.to_ascii_lowercase();
+    let mult = units.iter().find(|(u, _)| *u == unit).map(|(_, m)| *m);
+    match (ok_number, mult, number.parse::<f64>()) {
+        (true, Some(mult), Ok(n)) if n <= MAX_AMOUNT => Ok((cmp, (n * mult as f64).round() as u64)),
+        _ => Err(help.to_string()),
+    }
+}
+
+const SIZE_UNITS: [(&str, u64); 6] = [
+    ("", 1),
+    ("b", 1),
+    ("k", 1024),
+    ("kb", 1024),
+    ("m", 1024 * 1024),
+    ("mb", 1024 * 1024),
+];
+const DURATION_UNITS: [(&str, u64); 3] = [("", 1), ("ms", 1), ("s", 1000)];
+
 fn keyed(key: &str, value: &str) -> Result<Test, String> {
     let lower = value.to_lowercase();
+    const SIZE_HELP: &str = "a size is like >100k, <=2mb or 512 (units b, k, kb, m, mb)";
     Ok(match key {
         "host" => Test::Host(lower),
+        "path" => Test::Path(lower),
         "device" => Test::Device(lower),
         "package" => Test::Package(lower),
         "type" => Test::Type(lower),
-        "method" => Test::Method(lower),
+        "method" => Test::Methods(
+            list(
+                &lower,
+                "method is a method or a comma-separated list of them",
+            )?
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        ),
+        "status" if lower == "none" => Test::NoStatus,
         "status" => parse_status(value)?,
+        "kind" => Test::Kinds(
+            list(&lower, &kind_help())?
+                .into_iter()
+                .map(|k| FlowKind::from_name(k).ok_or_else(kind_help))
+                .collect::<Result<_, _>>()?,
+        ),
+        "size" => {
+            let (cmp, n) = parse_amount(value, &SIZE_UNITS, SIZE_HELP)?;
+            Test::ResSize(cmp, n)
+        }
+        "reqsize" => {
+            let (cmp, n) = parse_amount(value, &SIZE_UNITS, SIZE_HELP)?;
+            Test::ReqSize(cmp, n)
+        }
+        "duration" => {
+            let (cmp, n) = parse_amount(
+                value,
+                &DURATION_UNITS,
+                "a duration is like >500, >=500ms or <2s",
+            )?;
+            Test::DurationMs(cmp, n)
+        }
+        "scheme" => match lower.as_str() {
+            "http" | "https" => Test::Scheme(lower),
+            _ => return Err("scheme is http or https".into()),
+        },
+        "proto" => Test::Proto(match lower.as_str() {
+            "h1" => Proto::H1,
+            "h2" => Proto::H2,
+            "quic" => Proto::Quic,
+            _ => return Err("proto is h1, h2 or quic".into()),
+        }),
         "is" => match lower.as_str() {
             "error" => Test::Error,
             "tls-rejected" => Test::TlsRejected,
@@ -522,5 +923,232 @@ mod tests {
             let ids: Vec<u64> = desc.iter().map(|r| r.id.0).collect();
             assert_eq!(ids, [15, 14, 12, 13, 10, 11], "{key:?} desc");
         }
+    }
+
+    fn flow(path: &str, content_type: Option<&str>) -> FlowSummary {
+        let mut r = row(1, "cdn.example.com", "GET", Some(200));
+        r.path = path.into();
+        r.content_type = content_type.map(str::to_string);
+        r
+    }
+
+    fn errs(text: &str) -> Vec<QueryError> {
+        FlowQuery::parse(text).1
+    }
+
+    #[test]
+    fn flow_kind_from_the_content_type() {
+        for (ct, kind) in [
+            ("text/html; charset=utf-8", FlowKind::Html),
+            ("application/xhtml+xml", FlowKind::Html),
+            ("TEXT/HTML", FlowKind::Html),
+            ("application/javascript", FlowKind::Script),
+            ("text/javascript;charset=UTF-8", FlowKind::Script),
+            ("application/x-javascript", FlowKind::Script),
+            ("text/css", FlowKind::Css),
+            ("image/png", FlowKind::Image),
+            ("image/svg+xml", FlowKind::Image),
+            ("font/woff2", FlowKind::Font),
+            ("application/font-woff", FlowKind::Font),
+            ("video/mp4", FlowKind::Media),
+            ("audio/mpeg", FlowKind::Media),
+            ("application/vnd.apple.mpegurl", FlowKind::Media),
+            ("application/json", FlowKind::Json),
+            ("application/problem+json", FlowKind::Json),
+            ("text/json", FlowKind::Json),
+            ("application/xml", FlowKind::Xml),
+            ("text/xml", FlowKind::Xml),
+            ("application/rss+xml", FlowKind::Xml),
+            ("text/plain", FlowKind::Doc),
+            ("text/csv", FlowKind::Doc),
+            ("application/x-www-form-urlencoded", FlowKind::Doc),
+            ("application/zip", FlowKind::Binary),
+            ("application/x-protobuf", FlowKind::Binary),
+            ("application/grpc", FlowKind::Binary),
+            ("application/pdf", FlowKind::Binary),
+            ("application/x-unheard-of", FlowKind::Other),
+        ] {
+            assert_eq!(flow_kind(&flow("/x.js", Some(ct))), kind, "{ct}");
+        }
+    }
+
+    #[test]
+    fn flow_kind_falls_back_to_the_extension() {
+        for (path, kind) in [
+            ("/index.html", FlowKind::Html),
+            ("/a/b.HTM?x=1", FlowKind::Html),
+            ("/app.js?v=3#top", FlowKind::Script),
+            ("/m.mjs", FlowKind::Script),
+            ("/s.css", FlowKind::Css),
+            ("/i.png", FlowKind::Image),
+            ("/i.jpeg", FlowKind::Image),
+            ("/i.webp", FlowKind::Image),
+            ("/f.woff2", FlowKind::Font),
+            ("/f.ttf", FlowKind::Font),
+            ("/v.mp4", FlowKind::Media),
+            ("/live.m3u8", FlowKind::Media),
+            ("/d.json", FlowKind::Json),
+            ("/feed.xml", FlowKind::Xml),
+            ("/r.txt", FlowKind::Doc),
+            ("/a.zip", FlowKind::Binary),
+            ("/no-extension", FlowKind::Other),
+            ("/dir.js/file", FlowKind::Other),
+            ("/q?file=a.js", FlowKind::Other),
+            ("", FlowKind::Other),
+        ] {
+            assert_eq!(flow_kind(&flow(path, None)), kind, "{path} no type");
+        }
+        // application/octet-stream is no answer either; without an
+        // extension it is binary.
+        let octet = Some("application/octet-stream");
+        assert_eq!(flow_kind(&flow("/a.css", octet)), FlowKind::Css);
+        assert_eq!(flow_kind(&flow("/blob", octet)), FlowKind::Binary);
+        // A real type wins over the extension.
+        assert_eq!(
+            flow_kind(&flow("/a.css", Some("text/html"))),
+            FlowKind::Html
+        );
+        // Every kind has a name that parses back.
+        for k in FlowKind::ALL {
+            assert_eq!(FlowKind::from_name(k.name()), Some(k));
+        }
+    }
+
+    #[test]
+    fn kind_key_with_lists_and_negation() {
+        let js = flow("/app.js", None);
+        let html = flow("/", Some("text/html"));
+        let png = flow("/i", Some("image/png"));
+        assert!(q("kind:script").matches(&js));
+        assert!(!q("kind:script").matches(&html));
+        assert!(q("kind:html,image").matches(&html));
+        assert!(q("KIND:Image,HTML").matches(&png));
+        assert!(!q("kind:html,image").matches(&js));
+        assert!(q("-kind:image").matches(&js));
+        assert!(!q("-kind:image,script").matches(&js));
+        for bad in ["kind:pictures", "kind:html,", "kind:,", "kind:html,,css"] {
+            let e = errs(bad);
+            assert_eq!(e.len(), 1, "{bad}");
+            assert!(e[0].reason.contains("html"), "{:?}", e[0]);
+        }
+        // The rest still applies.
+        let (query, e) = FlowQuery::parse("kind:nope host:cdn");
+        assert_eq!(e.len(), 1);
+        assert!(query.matches(&js));
+        let mut other = js.clone();
+        other.host = "other".into();
+        assert!(!query.matches(&other));
+    }
+
+    #[test]
+    fn method_key_takes_a_list_and_other() {
+        let mut r = flow("/", None);
+        assert!(q("method:get,post").matches(&r));
+        assert!(!q("-method:get,post").matches(&r));
+        assert!(!q("method:other").matches(&r));
+        r.method = "PROPFIND".into();
+        assert!(q("method:other").matches(&r));
+        assert!(!q("-method:other").matches(&r));
+        assert!(q("method:propfind").matches(&r));
+        r.method = "CONNECT".into();
+        assert!(!q("-method:connect").matches(&r));
+        assert!(!q("method:other").matches(&r), "CONNECT is a listed method");
+        assert_eq!(errs("method:get,").len(), 1);
+    }
+
+    #[test]
+    fn size_keys_compare_with_units() {
+        let mut r = flow("/", None);
+        r.res_size = 150 * 1024;
+        r.req_size = 2 * 1024 * 1024;
+        assert!(q("size:>100k").matches(&r));
+        assert!(q("size:>100KB").matches(&r));
+        assert!(!q("size:<100k").matches(&r));
+        assert!(q("size:>=153600").matches(&r));
+        assert!(q("size:>=153600b").matches(&r));
+        assert!(!q("size:>153600").matches(&r));
+        assert!(q("size:153600").matches(&r), "= by default");
+        assert!(q("size:=150k").matches(&r));
+        assert!(q("size:<=150k").matches(&r));
+        assert!(q("size:<1m").matches(&r));
+        assert!(q("reqsize:2mb").matches(&r));
+        assert!(q("reqsize:>1.5m").matches(&r));
+        assert!(!q("reqsize:<2m").matches(&r));
+        assert!(q("-size:>1m").matches(&r));
+        for bad in [
+            "size:big",
+            "size:>",
+            "size:10q",
+            "size:>>1",
+            "size:-1",
+            "reqsize:1.k",
+            "size:99999999999999999999m",
+        ] {
+            let e = errs(bad);
+            assert_eq!(e.len(), 1, "{bad}");
+            assert!(!e[0].reason.is_empty());
+        }
+    }
+
+    #[test]
+    fn duration_key_compares_in_ms_or_s() {
+        let mut r = flow("/", None);
+        r.duration_ms = Some(1500);
+        assert!(q("duration:>1s").matches(&r));
+        assert!(q("duration:>=1500").matches(&r));
+        assert!(q("duration:>=1500ms").matches(&r));
+        assert!(!q("duration:<1s").matches(&r));
+        assert!(q("duration:1.5s").matches(&r));
+        r.duration_ms = None;
+        for t in ["duration:>1", "duration:<1", "duration:0", "duration:>=0"] {
+            assert!(!q(t).matches(&r), "{t}: no duration never matches");
+        }
+        assert_eq!(errs("duration:5m").len(), 1);
+        assert_eq!(errs("duration:fast").len(), 1);
+    }
+
+    #[test]
+    fn path_scheme_and_proto_keys() {
+        let mut r = flow("/v1/Items?q=1", None);
+        assert!(q("path:/v1/items").matches(&r));
+        assert!(!q("path:cdn").matches(&r), "path only, not the host");
+        assert!(q("scheme:https").matches(&r));
+        assert!(!q("scheme:http").matches(&r), "exact");
+        assert!(q("proto:h1").matches(&r));
+        assert!(!q("proto:h2").matches(&r));
+        r.protocol = Some(Protocol::Http2);
+        assert!(q("proto:h2").matches(&r));
+        r.transport = Transport::Udp;
+        r.protocol = None;
+        assert!(q("proto:quic").matches(&r));
+        assert!(!q("proto:h1").matches(&r));
+        assert_eq!(errs("scheme:ftp").len(), 1);
+        assert_eq!(errs("proto:h3").len(), 1);
+    }
+
+    #[test]
+    fn status_none_is_no_response() {
+        let mut r = flow("/", None);
+        assert!(!q("status:none").matches(&r));
+        assert!(q("-status:none").matches(&r));
+        r.status = None;
+        assert!(q("status:none").matches(&r));
+        assert!(!q("-status:none").matches(&r));
+    }
+
+    #[test]
+    fn flow_token_reads_one_token() {
+        let t = flow_token("-method:connect").expect("token");
+        assert!(t.negated);
+        assert_eq!(t.key, "method");
+        assert_eq!(t.value, "connect");
+        let t = flow_token("HOST:\"a b\"").expect("token");
+        assert!(!t.negated);
+        assert_eq!(t.key, "host");
+        assert_eq!(t.value, "a b");
+        assert!(flow_token("kind:nope").is_none(), "a bad value");
+        assert!(flow_token("word").is_none(), "not keyed");
+        assert!(flow_token("host:a host:b").is_none(), "one token only");
+        assert!(flow_token("host:\"a").is_none());
     }
 }

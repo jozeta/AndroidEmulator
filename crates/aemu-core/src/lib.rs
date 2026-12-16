@@ -60,7 +60,8 @@ pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use commands::Command;
 pub use content::Content;
 pub use flowquery::{
-    FLOW_IS_VALUES, FLOW_QUERY_KEYS, FlowQuery, SortKey, flow_query_help, sort_flows,
+    COMMON_METHODS, FLOW_IS_VALUES, FLOW_QUERY_KEYS, FlowKind, FlowQuery, FlowToken, SortKey,
+    flow_kind, flow_query_help, flow_token, sort_flows,
 };
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
