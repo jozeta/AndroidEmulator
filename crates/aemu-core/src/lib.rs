@@ -53,7 +53,7 @@ pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{IsKey, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError, parse_log_time_ms};
-pub use proxy::{ProxyCommand, is_our_proxy_value};
+pub use proxy::{HostIsolation, ProxyCommand, is_our_proxy_value};
 pub use secrets::*;
 pub use settings::{
     DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS, MIN_PANEL_WIDTH,
@@ -248,6 +248,12 @@ pub enum Event {
     ProxyNotice {
         device: String,
         message: String,
+    },
+    /// What the device's apps can reach on this computer through
+    /// `10.0.2.2` (sent when a device comes up and when its proxy changes).
+    HostIsolation {
+        device: String,
+        state: HostIsolation,
     },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.

@@ -124,10 +124,34 @@ with leaf certificates signed by the device's CA.
   stopped, and its live connections are cut, when the device's proxy is turned off or the engine is
   dropped. Like the adb server, other local users on a shared computer can connect to a running
   listener, and device A can use device B's listener (listeners don't check which device connects).
-- **The 10.0.2.2 residual.** The emulator maps the guest's 10.0.2.2 to the host's loopback, so any
-  app on the device reaches host loopback services directly, without the proxy: the private adb
-  server, our listeners and their inner ports, and other devices' listeners. The refusal rule
-  below is therefore defense in depth, not the boundary.
+- **The 10.0.2.2 exposure and host isolation.** The emulator maps the guest's 10.0.2.2 to the
+  host's loopback, so an app on the device (including a hostile app under analysis) can connect to
+  host loopback services directly, without the proxy. That includes the private adb server, which
+  has no authentication and gives a shell (and root) on every running device, as well as the
+  emulator consoles and gRPC ports, our listeners and their inner and one-shot dial ports, and other
+  devices' listeners.
+  - **Research devices:** as root, the app installs an iptables chain `AEMU_HOST` in `OUTPUT` for
+    destination 10.0.2.2 whenever the device comes up, whether or not the proxy is on.
+    - It refuses TCP and UDP to the private adb server's port and to the whole console/adb range
+      (5554–5683) and gRPC range (8554–8682) the app hands out.
+    - While the device's proxy is on, it refuses all TCP and UDP to 10.0.2.2 except the device's
+      own listener port. This loses nothing, because the proxy already refuses loopback
+      destinations.
+    - When the listener moves to a new port, both ports are allowed until the device has moved.
+    - A new rule set is hooked in before the old one is removed, so there is never a moment
+      without rules.
+    - If root or iptables fails, the device reports "host isolation unavailable" with the reason
+      (`Event::HostIsolation`), logged once at WARN. The proxy still works.
+    - 10.0.2.2 is IPv4 only, so there is no IPv6 rule.
+  - **Play Store devices have no root, so no rule can be set.** Any app on them can reach the
+    private adb server and the other loopback services above. This is reported as unavailable
+    ("no root"). Analyse untrusted apps on Research devices.
+  - Host services other than ours (for example a researcher's own Burp on 10.0.2.2:8080) stay
+    reachable while the proxy is off.
+  - The refusal rule below is defense in depth, not the boundary.
+  - Live-run check: on a Research device, from `adb shell`, send a raw `host:version` request to
+    `10.0.2.2:<adb port>` (for example `printf '000chost:version' | nc 10.0.2.2 <port>`). It must
+    be refused. On a Play Store device it is answered: the documented residual.
 - **The refusal rule.** Requests, CONNECTs and WebSocket upgrades to loopback (127.0.0.0/8, ::1,
   `localhost`), the unspecified addresses (0.0.0.0/8, ::), link-local addresses (169.254.0.0/16,
   fe80::/10, which includes cloud metadata services), their IPv4-mapped forms, and numeric hosts

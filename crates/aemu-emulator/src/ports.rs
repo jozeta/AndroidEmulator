@@ -6,6 +6,12 @@ const FIRST_CONSOLE: u16 = 5554;
 const LAST_CONSOLE: u16 = 5682;
 const FIRST_GRPC: u16 = 8554;
 
+/// Every console and emulator-adb port the app ever gives a device
+/// (inclusive): console ports 5554..=5682 and their adb ports (console + 1).
+pub const CONSOLE_PORT_RANGE: (u16, u16) = (FIRST_CONSOLE, LAST_CONSOLE + 1);
+/// Every gRPC port the app ever gives a device (inclusive).
+pub const GRPC_PORT_RANGE: (u16, u16) = (FIRST_GRPC, FIRST_GRPC + (LAST_CONSOLE - FIRST_CONSOLE));
+
 fn is_free(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
@@ -45,6 +51,19 @@ mod tests {
         assert_eq!(c % 2, 0);
         assert!((5554..=5682).contains(&c));
         assert_eq!(g, 8554 + (c - 5554));
+    }
+
+    #[test]
+    fn picked_ports_stay_inside_the_published_ranges() {
+        let all_free = |_: u16| true;
+        let mut used = vec![];
+        while let Some((c, g)) = pick_ports_with(&used, all_free) {
+            assert!((CONSOLE_PORT_RANGE.0..=CONSOLE_PORT_RANGE.1).contains(&c));
+            assert!((CONSOLE_PORT_RANGE.0..=CONSOLE_PORT_RANGE.1).contains(&(c + 1)));
+            assert!((GRPC_PORT_RANGE.0..=GRPC_PORT_RANGE.1).contains(&g));
+            used.push(c);
+        }
+        assert_eq!(used.len(), 65);
     }
 
     #[test]

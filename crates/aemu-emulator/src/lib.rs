@@ -39,5 +39,5 @@ pub use secret::Secret;
 
 pub use discovery::{DiscoveryInfo, discovery_dirs, parse_discovery, pid_alive, scan_running};
 pub use launch::{LaunchOptions, emulator_env};
-pub use ports::{pick_ports, ports_free};
+pub use ports::{CONSOLE_PORT_RANGE, GRPC_PORT_RANGE, pick_ports, ports_free};
 pub use process::{EmuError, EmulatorProcess, RunState};

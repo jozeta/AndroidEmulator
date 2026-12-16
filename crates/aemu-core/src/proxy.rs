@@ -37,6 +37,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::Notify;
 
+/// What a device's apps can reach on this computer through `10.0.2.2`
+/// (the host's loopback as the emulator's guest sees it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostIsolation {
+    /// The app's private services (the adb server, the emulator consoles
+    /// and gRPC ports) are refused; other host services can be reached.
+    Blocked,
+    /// While the proxy is on: only the device's own proxy listener (two
+    /// ports while it moves) can be reached.
+    ListenerOnly(Vec<u16>),
+    /// No rule could be set: why (a Play Store device has no root; root or
+    /// iptables failed). Apps on the device may reach the private services.
+    Unavailable(String),
+}
+
 /// A proxy command for one device (`Command::Proxy`). The upstream proxy is
 /// part of the settings (`UpdateSettings`), not a command.
 #[derive(Debug, Clone)]
@@ -124,6 +139,10 @@ pub(crate) struct Proxy {
     accept_rx: Mutex<Option<tokio::sync::mpsc::Receiver<AcceptEvent>>>,
     /// `<data>/proxy`: one marker per device with the value last written.
     markers: PathBuf,
+    /// The host isolation each device has now, and the devices whose
+    /// failure was logged already (once per reason).
+    isolation: Mutex<HashMap<String, HostIsolation>>,
+    warned: Mutex<HashMap<String, String>>,
 }
 
 impl Proxy {
@@ -147,6 +166,8 @@ impl Proxy {
             wake: Notify::new(),
             accept_rx: Mutex::new(Some(accept_rx)),
             markers,
+            isolation: Mutex::default(),
+            warned: Mutex::default(),
         }
     }
 
@@ -467,6 +488,8 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
         },
     );
     tracing::info!(device, port, "proxy on");
+    // Only the listener stays reachable on the host (or why not).
+    isolate(core, device, Some(&[port])).await;
     if research && core.settings().proxy.block_quic {
         quic(core, device, true).await?;
         if let Some(on) = core.proxy.devices().get_mut(device) {
@@ -503,6 +526,9 @@ async fn disable(core: &SharedCore, device: &str, adb: bool) -> Result<(), UserE
                 .await
                 .map_err(|e| uerr(title, "Turn the proxy off again.", e))?;
         }
+        if was.is_some() {
+            isolate(core, device, None).await;
+        }
         if was.as_ref().is_some_and(|o| o.quic == Some(true))
             && let Err(e) = quic(core, device, false).await
         {
@@ -532,6 +558,70 @@ async fn marked_value(core: &SharedCore, adb: &aemu_adb::Adb, serial: &str, devi
     adb.get_global_setting(serial, "http_proxy")
         .await
         .is_ok_and(|v| v.as_deref() == Some(marker.as_str()))
+}
+
+/// Why a Play Store device has no host isolation.
+const NO_ISOLATION_PLAY: &str = "Unavailable on Play Store devices (no root): apps on the device can reach this computer's services through 10.0.2.2, including the app's private adb server.";
+
+/// Sets the device's host isolation rules: our private ports refused
+/// (`allow_only: None`), or only `allow_only` reachable. Research devices
+/// only (root); a failure is recorded as unavailable (logged once) and
+/// never fails the caller. Sends `Event::HostIsolation`.
+async fn isolate(core: &SharedCore, device: &str, allow_only: Option<&[u16]>) {
+    let state = match isolation_rules(core, device, allow_only).await {
+        Ok(()) => {
+            lock(&core.proxy.warned).remove(device);
+            match allow_only {
+                Some(ports) => HostIsolation::ListenerOnly(ports.to_vec()),
+                None => HostIsolation::Blocked,
+            }
+        }
+        Err(why) => {
+            let first = lock(&core.proxy.warned).insert(device.to_owned(), why.clone())
+                != Some(why.clone());
+            if first {
+                tracing::warn!(device, "host isolation unavailable: {why}");
+            }
+            HostIsolation::Unavailable(why)
+        }
+    };
+    lock(&core.proxy.isolation).insert(device.to_owned(), state.clone());
+    core.emit(Event::HostIsolation {
+        device: device.to_owned(),
+        state,
+    });
+}
+
+async fn isolation_rules(
+    core: &SharedCore,
+    device: &str,
+    allow_only: Option<&[u16]>,
+) -> Result<(), String> {
+    let kind = devices::find_avd(core, device)
+        .map_err(|e| e.title)?
+        .meta
+        .kind;
+    if kind == DeviceKind::PlayStore {
+        return Err(NO_ISOLATION_PLAY.to_owned());
+    }
+    let t = crate::tools::target(core, device)
+        .await
+        .map_err(|e| format!("{}: {}", e.title, e.details))?;
+    t.require_root().map_err(|e| e.title)?;
+    let args = aemu_adb::host_isolation_args(
+        t.adb.port(),
+        &[
+            aemu_emulator::CONSOLE_PORT_RANGE,
+            aemu_emulator::GRPC_PORT_RANGE,
+        ],
+        allow_only,
+    );
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    t.adb
+        .shell(&t.serial, &argv)
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 /// Runs the QUIC script (root; Research devices only).
@@ -687,8 +777,12 @@ async fn device_up(core: &SharedCore, device: &str, was_on: bool) -> Result<(), 
         .map_err(|e| uerr("can't read http_proxy", "", e.to_string()))?;
     let on = core.proxy.devices().get(device).cloned();
     if on.is_some() && !was_on {
+        // Switched on while booting: its rules were set then.
         return Ok(());
     }
+    // Rules live in the kernel: set them on every device-up.
+    let ports = on.as_ref().map(|o| [o.port]);
+    isolate(core, device, ports.as_ref().map(|p| &p[..])).await;
     match on {
         None => stale_check(core, &adb, &serial, device, value.as_deref()).await?,
         Some(on) => {
@@ -803,6 +897,7 @@ async fn refresh_identity(core: &SharedCore, device: &str) -> Result<(), UserErr
                     device,
                     "proxy stopped for a revoked identity; device not cleared"
                 );
+                isolate(core, device, None).await;
                 uerr(
                     "The proxy is off: the device's certificate identity was revoked or removed",
                     "The proxy could not be cleared from the device; it has no network until you turn the proxy off again.",
@@ -843,6 +938,8 @@ async fn restart_listener(
         .await
         .map_err(|e| uerr(title, keep, e.to_string()))?;
     let new_port = standby.port();
+    // The new port is reachable before the device is told about it.
+    isolate(core, device, Some(&[old_port, new_port])).await;
     let moved = async {
         let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
         if let Err(e) = put_ours(core, &adb, &serial, device, new_port).await {
@@ -861,9 +958,11 @@ async fn restart_listener(
     if let Err(e) = moved {
         // Dropping the standby stops it; the old listener keeps serving.
         drop(standby);
+        isolate(core, device, Some(&[old_port])).await;
         return Err(e);
     }
     let new_port = core.proxy.engine.promote(device, standby).await;
+    isolate(core, device, Some(&[new_port])).await;
     if let Some(o) = core.proxy.devices().get_mut(device) {
         o.port = new_port;
         identity.clone_into(&mut o.identity);

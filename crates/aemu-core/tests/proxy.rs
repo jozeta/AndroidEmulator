@@ -44,6 +44,28 @@ struct Rig {
 }
 
 impl Rig {
+    /// A running Research device whose host isolation script is refused.
+    fn prepare_failing_isolation() -> (Rig, Option<Cert>) {
+        let (mut h, dev, global, quic_log) = Rig::prepare();
+        let c = lab(&h);
+        set_default(&h, &c.id);
+        dev.holds(&[&c]);
+        std::fs::write(quic_log.with_file_name("hostiso.fail"), "").unwrap();
+        h.with_adb(&Rig::rules(&dev, &global, &quic_log));
+        let id = h.running(DeviceKind::Research);
+        (
+            Rig {
+                h,
+                dev,
+                id,
+                global,
+                quic_log,
+                seen_states: 0,
+            },
+            Some(c),
+        )
+    }
+
     /// Creates the harness and its rules; the core isn't started yet.
     fn prepare() -> (Harness, FakeDevice, PathBuf, PathBuf) {
         let h = Harness::new();
@@ -59,9 +81,22 @@ impl Rig {
         quic_log: &std::path::Path,
     ) -> Vec<AdbRule> {
         let mut rules = global_settings_rules(global);
+        // The host isolation script: its port rules, one line per run
+        // (refused as "not root" while `<log>.fail` exists).
+        let iso = quic_log.with_file_name("hostiso");
+        let i = iso.display();
+        rules.push(AdbRule::ok("*AEMU_HOST_NEXT*", "").then(&format!(
+            r#"[ -f '{i}.fail' ] && {{ echo "not root" >&2; exit 1; }}
+echo "$*" | grep -oE -- '--dport [0-9:]+ -j (RETURN|REJECT)|-p (tcp|udp) -j REJECT' | tr '\n' ' ' >> '{i}'
+echo >> '{i}'"#
+        )));
         let q = quic_log.display();
-        rules.push(AdbRule::ok("*\"-I OUTPUT\"*", "").then(&format!("echo on >> '{q}'")));
-        rules.push(AdbRule::ok("*\"-D OUTPUT\"*", "").then(&format!("echo off >> '{q}'")));
+        rules.push(
+            AdbRule::ok("*\"-I OUTPUT -j AEMU_QUIC\"*", "").then(&format!("echo on >> '{q}'")),
+        );
+        rules.push(
+            AdbRule::ok("*\"-D OUTPUT -j AEMU_QUIC\"*", "").then(&format!("echo off >> '{q}'")),
+        );
         // The browser opens the check page through the device's proxy
         // (unless `no-browser` exists).
         let d = dev.dir.display();
@@ -210,6 +245,29 @@ echo "browser $u" >> '{d}/calls'"#
 
     fn setting(&self, key: &str) -> Option<String> {
         global_setting(&self.global, key)
+    }
+
+    /// The host isolation rule sets applied, oldest first.
+    fn isolation(&self) -> Vec<String> {
+        std::fs::read_to_string(self.quic_log.with_file_name("hostiso"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_owned())
+            .collect()
+    }
+
+    /// Waits for the device's next host isolation state that `pred` likes.
+    fn isolation_where(&mut self, pred: impl Fn(&HostIsolation) -> bool) -> HostIsolation {
+        let id = self.id.clone();
+        let hit = |e: &Event| matches!(e, Event::HostIsolation { device, state } if *device == id && pred(state));
+        let e = match self.h.seen.iter().rev().find(|e| hit(e)).cloned() {
+            Some(e) => e,
+            None => self.h.wait_for("a host isolation state", hit),
+        };
+        match e {
+            Event::HostIsolation { state, .. } => state,
+            _ => unreachable!(),
+        }
     }
 
     fn quic(&self) -> Vec<String> {
@@ -804,6 +862,121 @@ fn revoke_stops_the_listener_even_when_the_device_cant_be_cleared() {
     assert_eq!(s.port, None);
     assert_eq!(r.setting("http_proxy"), None);
     assert_eq!(r.marker(), None);
+}
+
+/// The base set: our private ports refused.
+fn is_base(set: &str) -> bool {
+    set.contains("--dport 5554:5683 -j REJECT")
+        && set.contains("--dport 8554:8682 -j REJECT")
+        && !set.contains("RETURN")
+}
+
+fn allows_only(set: &str, ports: &[u16]) -> bool {
+    let returns: Vec<String> = ports
+        .iter()
+        .map(|p| format!("--dport {p} -j RETURN"))
+        .collect();
+    set.matches("-j RETURN").count() == ports.len()
+        && returns.iter().all(|r| set.contains(r.as_str()))
+        && set.contains("-p tcp -j REJECT")
+        && set.contains("-p udp -j REJECT")
+}
+
+#[test]
+fn a_research_device_blocks_our_host_ports_from_device_up() {
+    let (mut r, _) = Rig::running(DeviceKind::Research, None, &[]);
+    assert_eq!(r.isolation_where(|_| true), HostIsolation::Blocked);
+    let sets = r.isolation();
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert!(is_base(&sets[0]), "{sets:?}");
+    // The private adb server's port is refused too.
+    let adb = r.h.adb_port;
+    assert!(
+        sets[0].contains(&format!("--dport {adb} -j REJECT")),
+        "{sets:?}"
+    );
+}
+
+#[test]
+fn enabling_allows_only_the_listener_and_disabling_goes_back() {
+    let (mut r, _) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    r.isolation_where(|s| *s == HostIsolation::Blocked);
+    let port = r.enable();
+    assert_eq!(
+        r.isolation_where(|s| matches!(s, HostIsolation::ListenerOnly(_))),
+        HostIsolation::ListenerOnly(vec![port])
+    );
+    let last = r.isolation().last().cloned().unwrap();
+    assert!(allows_only(&last, &[port]), "{last}");
+    r.send(ProxyCommand::Disable(r.id.clone()));
+    r.state_where(|s| !s.on);
+    eventually("the base set again", || {
+        r.isolation().last().is_some_and(|s| is_base(s))
+    });
+}
+
+#[test]
+fn a_listener_move_allows_the_new_port_before_the_device_moves() {
+    let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let a = a.unwrap();
+    let old = r.enable();
+    r.h.send(Command::Certs(CertCommand::Rotate(a.id.clone())));
+    let new = r.state_where(|s| s.on && s.port != Some(old)).port.unwrap();
+    let cmds = r.shell_cmds();
+    let both = cmds
+        .iter()
+        .position(|c| {
+            c.contains("AEMU_HOST_NEXT")
+                && c.contains(&format!("--dport {old} -j RETURN"))
+                && c.contains(&format!("--dport {new} -j RETURN"))
+        })
+        .unwrap_or_else(|| panic!("no rule set with both ports: {cmds:?}"));
+    let put = position(
+        &cmds,
+        &format!("'settings' 'put' 'global' 'http_proxy' '{}'", ours(new)),
+    );
+    assert!(both < put, "both ports allowed before the device moves");
+    eventually("only the new port", || {
+        r.isolation().last().is_some_and(|s| allows_only(s, &[new]))
+    });
+    let cmds = r.shell_cmds();
+    let only_new = cmds
+        .iter()
+        .rposition(|c| c.contains("AEMU_HOST_NEXT"))
+        .unwrap();
+    assert!(put < only_new);
+}
+
+#[test]
+fn a_play_store_device_runs_no_iptables_and_says_why() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let HostIsolation::Unavailable(why) = r.isolation_where(|_| true) else {
+        panic!("expected unavailable");
+    };
+    assert!(why.contains("Play Store"), "{why}");
+    r.enable();
+    assert!(r.isolation().is_empty());
+    assert!(!r.shell_cmds().iter().any(|c| c.contains("iptables")));
+}
+
+#[test]
+fn a_failed_isolation_is_recorded_and_doesnt_block_the_proxy() {
+    let (mut r, _) = Rig::prepare_failing_isolation();
+    let HostIsolation::Unavailable(why) =
+        r.isolation_where(|s| matches!(s, HostIsolation::Unavailable(_)))
+    else {
+        unreachable!()
+    };
+    assert!(why.contains("not root"), "{why}");
+    let s = {
+        r.send(ProxyCommand::Enable(r.id.clone()));
+        r.state_where(|s| s.on || s.error.is_some())
+    };
+    assert!(s.on && s.error.is_none(), "{s:?}");
+    assert!(matches!(
+        r.isolation_where(|_| true),
+        HostIsolation::Unavailable(_)
+    ));
 }
 
 #[test]
