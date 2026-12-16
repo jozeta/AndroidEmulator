@@ -1,6 +1,6 @@
 //! Certificate identities for the traffic proxy: local CAs (ECDSA P-256)
-//! generated with `rcgen`, their private keys kept only in the OS keystore
-//! (through `aemu_platform::KeyStore`), their public certificates and
+//! generated with `rcgen`, their private keys kept only in the key store
+//! (through `aemu_platform::KeyStore`; the app uses owner-only files), their public certificates and
 //! metadata in the app's `certs` folder, and Android's `subject_hash_old`
 //! file names.
 //!
@@ -33,7 +33,7 @@ use aemu_platform::KeyStoreError;
 /// Why a certificate action failed. No variant ever holds key material.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CertError {
-    /// The OS keystore refused or failed.
+    /// The key store refused or failed.
     #[error("{0}")]
     Keystore(#[from] KeyStoreError),
     /// The identity's private key is not in the keystore (deleted outside

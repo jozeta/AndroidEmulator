@@ -56,13 +56,19 @@ license §3.1 before the first public release. Version 1.0.0 is set locally; no 
 - SQLite via rusqlite bundled, only in aemu-sqlite, read-only on a pulled copy (authorizer, time
   limit, row and cell caps; the app reaches it only through aemu-core re-exports).
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
-- Signing/notarization set up in M1; CA private keys in the OS keystore.
+- Signing/notarization set up in M1. **CA private keys (every secret the app keeps) are owner-only
+  files** in the data folder, `keys/<account>.key` (0700 folder, 0600 files; `aemu-platform`
+  `FileKeyStore`), owner decision 2026-12-16 (the Keychain prompted again for every new unsigned
+  build). There is no Keychain option. The OS keystore (Keychain, Credential Manager) is only the
+  source of a one-time move (`MigratingKeyStore`: read, write the file, read back, compare, then
+  delete the OS entry); nothing is ever written to it. No `keyring` crate.
 - M3a (traffic and certificates): **one proxy listener per device** on 127.0.0.1 (the emulator's
   NAT hides which device connects), all sharing one engine and flow store; listeners end with
   their device on every exit path. **aws-lc-rs is the only rustls provider**; hudsucker without its
-  rustls client and its `decoder` (`br`/`zstd` bodies stay encoded). Keystore through
-  `security-framework` and `windows-sys` Credential Manager directly, **no `keyring` crate**, no
-  on-disk dev key (`MemoryKeyStore` only in tests and debug `AEMU_KEYSTORE=memory`). Traffic
+  rustls client and its `decoder` (`br`/`zstd` bodies stay encoded). The old OS keystore
+  (read only for the one-time move) through `security-framework` and `windows-sys` Credential
+  Manager directly, **no `keyring` crate**; `MemoryKeyStore` only in tests and debug
+  `AEMU_KEYSTORE=memory`. Traffic
   sessions are a **versioned zip** (`.aemutraffic`: `manifest.json`, `flows.jsonl`, `bodies/`), not
   SQLite. The app reaches `aemu-certs`, `aemu-proxy` and `aemu-capture` **only through `aemu-core`
   re-exports**. QUIC is blocked (iptables `AEMU_QUIC`), never decrypted. Research devices (and
@@ -102,7 +108,7 @@ and uploads them as artifacts; it never publishes a release.
 ## Layout
 
 ```
-crates/aemu-platform  paths (AppPaths, AEMU_DATA_DIR), acceleration checks, process helpers, app version; `keystore` (`KeyStore` trait, macOS Keychain and Windows Credential Manager, `SecretBytes`, `RefusingKeyStore`, `MemoryKeyStore` for tests)
+crates/aemu-platform  paths (AppPaths, AEMU_DATA_DIR), acceleration checks, process helpers, app version; `keystore` (`KeyStore` trait, `FileKeyStore` (owner-only key files, the app's store), `MigratingKeyStore` (moves old keys out of the OS store once), `OsKeyStore` (macOS Keychain and Windows Credential Manager, read only for that move), `SecretBytes`, `RefusingKeyStore`, `MemoryKeyStore` for tests); `AppPaths::keys`
 crates/aemu-sdk       component manager: repository XML, licenses, download, verify, install/update
 crates/aemu-avd       device profiles, AVD .ini files, snapshots, clone/delete; per-device `aemu.toml` (`update_meta`: `ca_installed` the user's CA choice, `chrome_fix`)
 crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), logs; feature `test-fakes`
@@ -126,7 +132,8 @@ In M1 adb is a plain CLI wrapper around Google's `adb` binary (no `adb_client` c
   severities). `claude-check --repo .` checks it; decisions and reasoned waivers go in `.claude-standards`.
 - Plan before building; implement in small, tested steps (failing test first).
 - Never commit secrets. `.env` files are gitignored; commit only `.env.example` with placeholders.
-- **Private keys** never in logs, settings, exports or crash reports: use redacting newtypes, and
+- **Private keys** live only in their owner-only files under `<data>/keys/` (read into the zeroizing
+  `SecretBytes`); never in logs, settings, exports or crash reports: use redacting newtypes, and
   `tracing` with a redaction layer. Secrets are kept out by the redacting types (`Secret`,
   `DiscoveryInfo`'s `Debug`) first; the app logs to `<data>/logs/app.log` (aemu-app `logging.rs`, INFO
   for our crates, WARN for dependencies) through `RedactingMakeWriter` (`logging/redact.rs`), which buffers each whole event

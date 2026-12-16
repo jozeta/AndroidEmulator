@@ -21,8 +21,9 @@ Only the latest version on the `main` branch receives security fixes.
 - The user's devices and their app data (disk images, snapshots, screenshots and recordings).
 - The adb key in `android-user-home` inside the app's data folder. Whoever holds it can talk to
   devices that trust it.
-- The private keys of the certificate identities (local CAs), kept only in the OS keystore. Whoever
-  holds one can intercept the TLS traffic of every device that trusts that CA.
+- The private keys of the certificate identities (local CAs), kept in owner-only files in the
+  data folder's `keys/` folder. Whoever holds one can intercept the TLS traffic of every device
+  that trusts that CA, which means only this user's emulators.
 - Exported PKCS#12 files: a CA private key encrypted with the user's password, written only on an
   explicit export behind a warning, as a new owner-only file. Once written it is the user's to guard.
 - Recorded traffic: the flows in memory, the bodies spilled to owner-only files under `tmp/`
@@ -38,39 +39,59 @@ Only the latest version on the `main` branch receives security fixes.
 - The proxy notes under `proxy/` (owner-only): the `http_proxy` value the app set on each device,
   so a crash can be cleaned up without touching a proxy the user set.
 
-### Private keys and the OS keystore
+### Private keys in the key folder
 
-A CA private key (ECDSA P-256, PKCS#8) exists only in the OS keystore, under the service
-`io.github.jozeta.androidemulator` and the account `ca-<identity id>` (16 hex digits from the
-OS's cryptographic random generator). It is never written to the data folder: the `certs` folder
-(0700) holds only the public certificates (`<id>.pem`, 0600) and `identities.toml` (0600: names,
-dates, fingerprints, status). On Windows there is no 0600/0700 equivalent: these files and
-folders inherit the ACL of the user profile (only the user, SYSTEM and administrators). The
-`certs`, `captures` and `tmp` folders are refused when a link or a file stands under their name.
-Names read back from `identities.toml` are checked again (visible characters only, at most 128).
+Owner decision 2026-12-16: every secret the app keeps (today the CA private keys) is a file in the
+data folder, not an entry in the macOS Keychain or Windows Credential Manager. An unsigned build is
+a new app to the Keychain each time it is rebuilt, so the Keychain asked for the user's password
+again and again; the key only protects the user's own emulators, so a private file is enough.
+
+**What the key allows.** Anyone who can read a key file can impersonate any website to the devices
+that trust that identity's CA: those are only this user's emulators (a Research device that had
+the CA installed, a Play Store device where the user installed it by hand). It gives no power over
+the host's own browsers or other computers, which never trust this CA.
+
+**Where and how.** A CA private key (ECDSA P-256, PKCS#8 DER) is the file
+`<data folder>/keys/ca-<identity id>.key` (the id is 16 hex digits from the OS's cryptographic
+random generator; the data folder is `~/Library/Application Support/AndroidEmulator` on macOS and
+`%LOCALAPPDATA%\AndroidEmulator` on Windows, or `AEMU_DATA_DIR`). On macOS the `keys` folder is
+0700 and each file 0600, created that way from the start. A key file is refused when read if it is
+a link, can be read or written by the group or others, or belongs to another user; a link or a
+file in place of the `keys` folder is refused too. On Windows there is no 0600/0700 equivalent: the
+folder and files inherit the ACL of the user profile (only the user, SYSTEM and administrators),
+and a link (reparse point) under a key's name is refused. Anyone running as the same user (or as an
+administrator) can read the files, as they can read the rest of the data folder; backups of the
+data folder include them. Account names are 1 to 128 of `A-Z a-z 0-9 . _ -`, never `.`, `..` or a
+Windows device name, so they can't leave the folder.
+
+- **New keys are add-only.** A new key is written in full to an owner-only temporary file and then
+  hard-linked to its name; an existing file (or a link) under the name makes the link fail, so a
+  file another program planted in advance is never overwritten or adopted.
+- **Deleting** (rotation, revocation, removal) overwrites the file with zeros and then removes it.
+  On an SSD or a copy-on-write file system (APFS) old blocks may survive; full-disk encryption
+  (FileVault, BitLocker) is the protection for those.
+- **Moving old keys out of the OS keystore.** Earlier versions kept the keys in the Keychain
+  (service `io.github.jozeta.androidemulator`, account `ca-<identity id>`, labelled "AndroidEmulator
+  CA private key") or Credential Manager. The app never writes there any more. The first time a key
+  is needed and has no file, the app reads it from the OS keystore once (macOS may ask for the
+  password one last time; refusing leaves everything as it was and the action fails with "Access to
+  the key store was denied"), writes it to a new key file, reads the file back, compares it, and
+  only then deletes the OS entry. Deleting an identity's key also deletes a leftover OS entry. There
+  is no setting to keep keys in the Keychain.
+- **Copies in memory:** the key is read into a buffer that is wiped when dropped and prints only its
+  length in debug output. The app cannot wipe the OS keystore's own copies during the one-time move,
+  or memory that `rcgen` and the crypto library use while signing; this residue in process memory
+  is accepted.
+
+The `certs` folder (0700) holds the public certificates (`<id>.pem`, 0600) and `identities.toml`
+(0600: names, dates, fingerprints, status); on Windows these inherit the profile's ACL. The
+`certs`, `captures`, `tmp` and `keys` folders are refused when a link or a file stands under their
+name. Names read back from `identities.toml` are checked again (visible characters only, at most 128).
 Key bytes in the app are wiped when dropped and print as `[private key]` in debug output; errors
-never carry them, and a failed clean-up logs only the keystore account name. An expired identity
+never carry them, and a failed clean-up logs only the key's account name. An expired identity
 can't sign. A name longer than 34 characters is shortened with `…` in the certificate's common
 name (kept within 64 characters); the full name stays in the list.
 
-- **New keys are add-only.** A new key is stored with a create-only call: on macOS `SecItemAdd`
-  (an existing item under the name is `errSecDuplicateItem` and refused, never updated); on
-  Windows the credential is read first and an existing one refused before `CredWrite`. So an item
-  another program planted under the name in advance is never adopted as our key. On Windows the
-  read and the write are two calls (a same-user program could slip in between them).
-- **macOS:** the key is a generic password in the login keychain (the legacy file-based keychain),
-  labelled "AndroidEmulator CA private key". It is not synced through iCloud, and its access list
-  trusts only the app that created it: another program, or a rebuilt and differently signed copy
-  of the app, gets a Keychain prompt the user can refuse. A program running as the user that the
-  user lets through that prompt can read the key.
-- **Windows:** the key is a generic credential in Credential Manager (persisted for this user on
-  this computer). Credential Manager has **no per-app boundary**: any program running as the same
-  user can read it without a prompt. Local user separation and the user's own malware defences are
-  the protection.
-- **Copies the OS keeps:** the keystore APIs take and return the key in their own buffers (Core
-  Foundation data on macOS, the credential block on Windows, whose returned copy the app
-  overwrites before freeing it). The app cannot wipe the OS's internal copies or memory that
-  `rcgen` and the crypto library use while signing; this residue in process memory is accepted.
 - **The PKCS#12 export password** is typed into two fields whose strings are wiped whenever the
   private key dialog is left, whichever way (Cancel, Export, Close, Escape, a click outside the
   dialog, another row or another action), and on drop; the checked password is wiped after the
@@ -79,12 +100,12 @@ name (kept within 64 characters); the full name stays in the list.
   and each opening of the dialog uses new field ids, so a later dialog can never load an old one's
   history (Undo in it can't bring a password back). That state is dropped, not wiped, and egui
   also lays out the (masked) text for the frame; this residue in process memory is accepted, like
-  the keystore copies above.
-- **Rotation and revocation** delete the key from the keystore once the new state is saved; a
+  the key copies above.
+- **Rotation and revocation** delete the key file once the new state is saved; a
   rotated or revoked identity can never sign again. A key that has gone missing is reported, never
   regenerated under the same identity. A stored certificate is checked against its recorded
   SHA-256 fingerprint before use, and the key against the certificate's public key, so a swapped
-  file or keystore item is refused.
+  certificate or key file is refused.
 
 ### Untrusted input
 
@@ -154,7 +175,7 @@ Bounded buffers (every untrusted stream or result has a cap; past it the data is
   accepted residual risk; turn the proxy off on shared computers when not in use. Listeners end
   with their device (proxy off, stop, restart, window closed, device lost, quit).
 - A device and our CA: a device that trusts an identity's CA trusts whoever holds that key. The
-  key stays in the OS keystore; rotation and revocation delete it and take the CA off running
+  key stays in an owner-only file in the data folder; rotation and revocation delete it and take the CA off running
   Research devices.
 - Upstream: with an upstream proxy set, every recorded request goes on to that host; one that
   isn't this computer is shown as "Traffic will go to another computer".
@@ -380,5 +401,5 @@ are wiped on drop.
 - Untrusted device or download data handled as trusted: validate it where it comes in.
 - Other local users reaching the loopback services (adb, emulator gRPC, proxy listeners) on a
   shared computer. The emulator's gRPC always needs a token; adb and the proxy have none.
-- A CA private key leaving the keystore (a PKCS#12 export, or a program the user lets through the
-  macOS Keychain prompt; on Windows any program running as the user).
+- A CA private key leaving its file (a PKCS#12 export, a backup of the data folder, or any program
+  running as the user).

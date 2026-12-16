@@ -412,8 +412,9 @@ pub struct CoreOptions {
     pub exports_dir: Option<PathBuf>,
     /// Where certificate identities keep their private keys. `None` (the
     /// default) is a store that refuses every call ("No key store
-    /// configured"): only the app passes the OS keystore, tests pass a
-    /// `MemoryKeyStore`, so a test can never reach the real Keychain.
+    /// configured"): only the app passes its file store (which reads the OS
+    /// keystore once, to move old keys), tests pass a `MemoryKeyStore`, so a
+    /// test can never reach the real Keychain.
     pub keystore: Option<Arc<dyn KeyStore>>,
     /// How long Verify waits for the device's browser (default 20 s).
     pub verify_timeout: Duration,

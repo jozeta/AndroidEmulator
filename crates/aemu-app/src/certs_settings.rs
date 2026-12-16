@@ -1,5 +1,5 @@
 //! Settings → Certificates: the certificate identities (each a local CA
-//! whose private key is only in the OS keystore), and New, Rename, Set as
+//! whose private key is only in an owner-only file in the data folder), and New, Rename, Set as
 //! default, Rotate, Revoke, Remove, Export certificate (PEM or DER) and
 //! Export private key… (PKCS#12, behind the warning and a password typed
 //! twice). Destructive actions ask first; unavailable ones are disabled with
@@ -105,16 +105,19 @@ fn register_password_fields(ui: &Ui, ids: [Id; 2]) {
 /// Which keystore the app uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyStoreChoice {
-    Os,
+    /// Owner-only files in the data folder's `keys` folder (owner decision
+    /// 2026-12-16); the OS keystore is only read once, to move an old key.
+    File,
+    /// In memory, keys lost at quit (debug builds, UI automation).
     Memory,
 }
 
-/// The OS keystore, except in a debug build with `AEMU_KEYSTORE=memory`.
+/// The file store, except in a debug build with `AEMU_KEYSTORE=memory`.
 pub fn keystore_choice(debug: bool, env: Option<&str>) -> KeyStoreChoice {
     if debug && env == Some("memory") {
         KeyStoreChoice::Memory
     } else {
-        KeyStoreChoice::Os
+        KeyStoreChoice::File
     }
 }
 
@@ -1205,14 +1208,38 @@ mod tests {
     }
 
     #[test]
+    fn keystore_choice_is_file_unless_memory_env() {
+        for (debug, env) in [
+            (false, None),
+            (true, None),
+            (false, Some("memory")),
+            (true, Some("os")),
+            (true, Some("keychain")),
+            (true, Some("")),
+        ] {
+            assert_eq!(
+                keystore_choice(debug, env),
+                KeyStoreChoice::File,
+                "{debug} {env:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_env_still_wins_in_debug() {
+        assert_eq!(
+            keystore_choice(true, Some("memory")),
+            KeyStoreChoice::Memory
+        );
+        assert_eq!(keystore_choice(false, Some("memory")), KeyStoreChoice::File);
+    }
+
+    #[test]
     fn test_keystore_banner_in_debug_memory_mode() {
         assert_eq!(
             keystore_choice(true, Some("memory")),
             KeyStoreChoice::Memory
         );
-        assert_eq!(keystore_choice(false, Some("memory")), KeyStoreChoice::Os);
-        assert_eq!(keystore_choice(true, Some("os")), KeyStoreChoice::Os);
-        assert_eq!(keystore_choice(true, None), KeyStoreChoice::Os);
         let ids = list();
         let mut s = CertsSettings::default();
         assert!(

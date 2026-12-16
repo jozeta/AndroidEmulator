@@ -109,17 +109,25 @@ pub struct App {
     memory_keystore: bool,
 }
 
-/// The keystore the core gets: the OS keystore, or in a debug build with
-/// `AEMU_KEYSTORE=memory` one in memory (keys gone at quit). Tests never
-/// come here: they build the core with a `MemoryKeyStore` themselves.
-fn make_keystore(choice: KeyStoreChoice) -> std::sync::Arc<dyn aemu_platform::KeyStore> {
+/// The keystore the core gets: owner-only files in `keys_dir`, in front of
+/// the OS keystore, which is only read (and emptied) once to move a key
+/// kept there by an earlier version; or, in a debug build with
+/// `AEMU_KEYSTORE=memory`, one in memory (keys gone at quit). Tests of the
+/// core never come here: they build it with a `MemoryKeyStore` themselves.
+fn make_keystore(
+    choice: KeyStoreChoice,
+    keys_dir: &std::path::Path,
+) -> std::sync::Arc<dyn aemu_platform::KeyStore> {
     #[cfg(debug_assertions)]
     if choice == KeyStoreChoice::Memory {
         tracing::warn!("using a test key store in memory; keys are lost at quit");
         return std::sync::Arc::new(aemu_platform::MemoryKeyStore::new());
     }
     let _ = choice;
-    std::sync::Arc::new(aemu_platform::OsKeyStore::new())
+    std::sync::Arc::new(aemu_platform::MigratingKeyStore::new(
+        aemu_platform::FileKeyStore::new(keys_dir.to_path_buf()),
+        std::sync::Arc::new(aemu_platform::OsKeyStore::new()),
+    ))
 }
 
 /// What the core calls (from its own threads) when it has new events. Always
@@ -169,13 +177,14 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths) -> App {
         theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        // The composition root: the only place the OS keystore is made.
+        // The composition root: the only place the key store (and the OS
+        // keystore it moves old keys out of) is made.
         let choice = keystore_choice(
             cfg!(debug_assertions),
             std::env::var("AEMU_KEYSTORE").ok().as_deref(),
         );
         let options = aemu_core::CoreOptions {
-            keystore: Some(make_keystore(choice)),
+            keystore: Some(make_keystore(choice, &paths.keys)),
             ..aemu_core::CoreOptions::default()
         };
         let core = aemu_core::start_with(paths, core_waker(ctx), options);
@@ -841,6 +850,21 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file choice writes keys as files in the given folder. Only
+    /// `put_new` and a read of that key are used, which never reach the
+    /// OS keystore behind it (it is read only when a file is missing).
+    #[test]
+    fn file_keystore_keeps_keys_in_the_keys_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("keys");
+        let store = make_keystore(KeyStoreChoice::File, &dir);
+        assert!(!store.is_test());
+        store.put_new("ca-1", b"key").unwrap();
+        assert_eq!(std::fs::read(dir.join("ca-1.key")).unwrap(), b"key");
+        assert_eq!(store.get("ca-1").unwrap().unwrap().expose(), b"key");
+        assert!(make_keystore(KeyStoreChoice::Memory, &dir).is_test() == cfg!(debug_assertions));
+    }
 
     #[test]
     fn the_core_wakes_the_main_window_even_during_a_device_window_pass() {

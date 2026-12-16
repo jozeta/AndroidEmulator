@@ -17,8 +17,8 @@ pub use disk::{MIN_FREE_DISK, free_space};
 pub use host::{Host, HostArch, HostOs};
 pub use instance::{InstanceLock, acquire_instance_lock};
 pub use keystore::{
-    KEYSTORE_SERVICE, KeyStore, KeyStoreError, MAX_SECRET, MemoryKeyStore, OsKeyStore,
-    RefusingKeyStore, SecretBytes, valid_account,
+    FileKeyStore, KEYSTORE_SERVICE, KeyStore, KeyStoreError, MAX_SECRET, MemoryKeyStore,
+    MigratingKeyStore, OsKeyStore, RefusingKeyStore, SecretBytes, valid_account,
 };
 pub use limits::raise_open_file_limit;
 pub use paths::{AppPaths, PlatformError, create_private_file, ensure_private_dir};

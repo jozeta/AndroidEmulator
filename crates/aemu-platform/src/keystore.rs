@@ -1,5 +1,9 @@
-//! Storage for secrets such as CA private keys: the OS keystore (macOS
-//! Keychain, Windows Credential Manager) behind the [`KeyStore`] trait.
+//! Storage for secrets such as CA private keys behind the [`KeyStore`]
+//! trait. The app keeps every secret in [`FileKeyStore`] (owner-only files
+//! in the data folder; owner decision 2026-12-16). The OS keystore (macOS
+//! Keychain, Windows Credential Manager, [`OsKeyStore`]) is only the source
+//! of a one-time move ([`MigratingKeyStore`]): read, then deleted, never
+//! written.
 //!
 //! Secret bytes live in [`SecretBytes`], which is wiped on drop and never
 //! shows its content in `Debug`. Errors never carry the secret. Tests use
@@ -12,8 +16,13 @@ use std::sync::Mutex;
 
 use zeroize::Zeroizing;
 
+mod file;
 #[cfg(target_os = "macos")]
 mod macos;
+mod migrating;
+
+pub use file::FileKeyStore;
+pub use migrating::MigratingKeyStore;
 #[cfg(windows)]
 mod windows;
 
@@ -116,7 +125,8 @@ fn check_put(account: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
 }
 
 /// The OS keystore: the Keychain on macOS, Credential Manager on Windows.
-/// Only the composition root creates one; tests never do.
+/// Only the composition root creates one, as the old store a
+/// [`MigratingKeyStore`] moves keys out of; tests never do.
 #[derive(Debug, Default)]
 pub struct OsKeyStore {
     _private: (),

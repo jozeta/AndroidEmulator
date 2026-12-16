@@ -31,6 +31,8 @@ pub struct AppPaths {
     pub captures: PathBuf,
     /// Private temporary folders (0700).
     pub tmp: PathBuf,
+    /// Private keys, one owner-only file each (0700; `FileKeyStore`).
+    pub keys: PathBuf,
 }
 
 impl AppPaths {
@@ -45,6 +47,7 @@ impl AppPaths {
             certs: root.join("certs"),
             captures: root.join("captures"),
             tmp: root.join("tmp"),
+            keys: root.join("keys"),
             root,
         }
     }
@@ -64,7 +67,7 @@ impl AppPaths {
         Ok(AppPaths::from_root(dir.join(APP_DIR)))
     }
 
-    /// Create the root and all subfolders; `certs`, `captures` and `tmp`
+    /// Create the root and all subfolders; `certs`, `captures`, `tmp` and `keys`
     /// are made owner-only (0700 on Unix; on Windows they rely on the user
     /// profile's permissions).
     pub fn ensure_dirs(&self) -> io::Result<()> {
@@ -78,7 +81,7 @@ impl AppPaths {
         ] {
             std::fs::create_dir_all(dir)?;
         }
-        for dir in [&self.certs, &self.captures, &self.tmp] {
+        for dir in [&self.certs, &self.captures, &self.tmp, &self.keys] {
             ensure_private_dir(dir)?;
         }
         Ok(())
@@ -138,6 +141,7 @@ mod tests {
         assert_eq!(p.certs, root.join("certs"));
         assert_eq!(p.captures, root.join("captures"));
         assert_eq!(p.tmp, root.join("tmp"));
+        assert_eq!(p.keys, root.join("keys"));
         assert_eq!(p.root, root);
     }
 
@@ -184,6 +188,7 @@ mod tests {
             &p.certs,
             &p.captures,
             &p.tmp,
+            &p.keys,
         ] {
             assert!(d.is_dir(), "{d:?} missing");
         }
@@ -198,7 +203,7 @@ mod tests {
         std::fs::create_dir_all(&p.certs).unwrap();
         std::fs::set_permissions(&p.certs, std::fs::Permissions::from_mode(0o755)).unwrap();
         p.ensure_dirs().unwrap();
-        for d in [&p.certs, &p.captures, &p.tmp] {
+        for d in [&p.certs, &p.captures, &p.tmp, &p.keys] {
             let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{d:?}");
         }

@@ -29,8 +29,8 @@ toolbox (traffic power tools, Frida, assessment workspace) comes in later milest
 - **Exports:** Copy URL, Copy as cURL, HAR export (chosen rows or all shown), and saved sessions
   (`.aemutraffic`) you can open again read-only; credentials are found and left out unless you
   include them, checked again when the file is written.
-- **Certificates:** identities (local CAs) whose private keys stay in the macOS Keychain or Windows
-  Credential Manager, managed in **Settings → Certificates** (new, rename, default, rotate, revoke,
+- **Certificates:** identities (local CAs) whose private keys stay in files only your user can read
+  in the app's data folder, managed in **Settings → Certificates** (new, rename, default, rotate, revoke,
   remove, export PEM/DER, PKCS#12 behind a warning). On Research devices the certificate is
   installed as a system CA, and again after every boot once you chose it (**Stop trusting on this
   device** takes that back); Play Store devices get a guided user-CA install and **Verify**.
@@ -136,13 +136,14 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Traffic columns (`[traffic]` `columns`) | all columns | **Columns** over the Traffic table (or a right-click on a column title). The columns that are on, the same for every device; at least one stays on. **Reset columns** goes back to all. |
 | Traffic Filters panel open (`[traffic]` `filters_open`) | `false` | Whether the Traffic tab's **Filters** panel is open; remembered from the tab. |
 | Trust the proxy certificate after boot (`ca_installed` in the device's `aemu.toml`) | `false` | Set by **Install certificate**, **Re-apply** or turning the proxy on for a Research device; cleared by **Stop trusting on this device** and by revoking the identity it used. While set, the certificate is installed again after every boot of that device. Not copied by Clone. |
+| Where CA private keys are kept | the `keys/` folder | Not a setting: every private key is a file only your user can read (0600 in a 0700 folder on macOS; the profile's permissions on Windows) in the data folder's `keys/` folder, so no Keychain password prompt appears. Version 1.0.0 kept them in the macOS Keychain or Windows Credential Manager: the first time such a key is needed the app moves it into `keys/` and deletes it from the Keychain (macOS may ask for your password that one last time). Nothing is written to the Keychain any more. See [SECURITY.md](SECURITY.md). |
 | Chrome graphics fix (`chrome_fix` in the device's `aemu.toml`) | on (Research devices) | The library's **⋯** menu → **Chrome graphics fix (turn off Vulkan in Chrome)**, per device, also while it runs. Writes Chrome's command line `_ --disable-features=Vulkan` after every boot; off removes it again if unchanged. Play Store devices: off, "Needs root (Research devices)". See Troubleshooting. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
 another folder. It holds `sdk/` (the app's own Android SDK), `avd/` (devices), `android-user-home/`
-(the private adb key), `sessions/`, `logs/`, `certs/` (public certificates and the identity list;
-private keys are only in the OS keystore), `captures/` (pcap files), `tmp/` (traffic bodies too big
+(the private adb key), `sessions/`, `logs/`, `certs/` (public certificates and the identity list),
+`keys/` (the identities' private keys, one owner-only file each), `captures/` (pcap files), `tmp/` (traffic bodies too big
 for memory, database copies, removed when no longer needed), `proxy/` (a note of the proxy value the
 app set on each device, so a crash can be cleaned up), `history/` (only with Remember command
 history on) and `settings.toml`. Folders and files the app creates there are owner-only. The app never reads or writes an
@@ -1063,7 +1064,7 @@ cargo deny check                # licenses and advisories
 ```
 
 A debug build started with `AEMU_KEYSTORE=memory` keeps certificate keys in memory instead of the
-Keychain or Credential Manager (lost at quit; the footer says "Test key store" and Settings →
+`keys/` folder (lost at quit; the footer says "Test key store" and Settings →
 Certificates shows a banner). Release builds ignore it. Automated tests always use the memory store.
 
 Dependencies are optimised even in dev builds, so debug runs are usable; for the
@@ -1091,8 +1092,8 @@ run of 0.2.0, 0.3.0 and 1.0.0.
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for the threat model. In short: private CA keys stay in the OS
-keystore and never appear in logs, settings or session files (only an explicit PKCS#12 export with a
+See [SECURITY.md](SECURITY.md) for the threat model. In short: private CA keys stay in owner-only
+files in the data folder's `keys/` folder and never appear in logs, settings or session files (only an explicit PKCS#12 export with a
 password takes one out); all local services, the proxy included, listen on `127.0.0.1` only;
 downloads are checksum-verified; everything from devices and traffic is shown as plain, size-limited
 text. Changes the app makes inside a Research device (certificate, iptables rules, Chrome's command

@@ -1265,4 +1265,63 @@ mod tests {
         assert!(reopened.list()[0].expires > ::time::OffsetDateTime::now_utc());
         assert_eq!(reopened.issuer(&id).unwrap_err(), CertError::Expired);
     }
+
+    /// The OS key store as the app now uses it: only the source of the
+    /// one-time move. Creating, rotating, revoking and removing identities
+    /// never writes to it (it stays empty), and the keys sit in files.
+    #[test]
+    fn nothing_is_written_to_the_os_store() {
+        use aemu_platform::{FileKeyStore, MigratingKeyStore};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Os {
+            inner: MemoryKeyStore,
+            writes: Mutex<Vec<String>>,
+        }
+        impl KeyStore for Os {
+            fn put(&self, account: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+                self.writes.lock().unwrap().push(format!("put {account}"));
+                self.inner.put(account, secret)
+            }
+            fn put_new(&self, account: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push(format!("put_new {account}"));
+                self.inner.put_new(account, secret)
+            }
+            fn get(&self, account: &str) -> Result<Option<SecretBytes>, KeyStoreError> {
+                self.inner.get(account)
+            }
+            fn delete(&self, account: &str) -> Result<(), KeyStoreError> {
+                self.inner.delete(account)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let os = Arc::new(Os::default());
+        let keys = Arc::new(MigratingKeyStore::new(
+            FileKeyStore::new(tmp.path().join("keys")),
+            os.clone(),
+        ));
+        let mut store = CertStore::open(&tmp.path().join("certs"), keys).unwrap();
+        let first = store.create("First").unwrap();
+        let second = store.create("Second").unwrap();
+        store.issuer(&first).unwrap();
+        let rotated = store.rotate(&first).unwrap();
+        store.issuer(&rotated).unwrap();
+        store.revoke(&second).unwrap();
+        store.remove(&first).unwrap();
+        store.remove(&second).unwrap();
+        assert!(os.writes.lock().unwrap().is_empty());
+        for id in [&first, &second, &rotated] {
+            assert!(os.inner.get(&id.account()).unwrap().is_none());
+        }
+        let files: Vec<String> = std::fs::read_dir(tmp.path().join("keys"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, [format!("{}.key", rotated.account())]);
+    }
 }
