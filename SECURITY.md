@@ -372,8 +372,10 @@ Research devices only (Play Store devices have no root and are never changed thi
 - **Chrome's learned HSTS list**, only when the user asks (**Forget HSTS in Chrome…**, after a
   confirmation): Chrome is force-stopped, then `TransportSecurity` and `TransportSecurity-journal`
   in `/data/data/com.android.chrome/app_chrome/Default` are removed as root. The path is fixed; only
-  it and a random marker reach the script. When that folder or its parent is a link nothing is
-  removed, so root never follows a link Chrome's own user made there.
+  it and a random marker reach the script. The script changes into that folder and goes on only
+  when its real path is exactly that path, then removes the two files by relative name: when any
+  part of the way is a link (Chrome's own user owns the folders) nothing is removed, and nothing
+  is removed through a link.
 
 ### Network path and captures
 

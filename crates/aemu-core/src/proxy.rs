@@ -799,6 +799,9 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
     if core.proxy.is_on(device) {
         return Ok(());
     }
+    // Every proxy start begins with Remove HSTS off: a switch left on by a
+    // proxy-off that failed half-way must not strip unseen.
+    crate::hsts::off(core, device);
     if !running(core, device) {
         return Err(not_running(device));
     }

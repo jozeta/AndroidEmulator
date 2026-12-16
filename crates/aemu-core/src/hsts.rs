@@ -36,17 +36,19 @@ const FORGET_TITLE: &str = "Couldn't forget HSTS in Chrome";
 const AGAIN: &str = "Check that the device is running and try again.";
 
 /// Removes Chrome's HSTS files, run by adbd (root). `$1` the marker, `$2`
-/// the folder. Prints `removed <n>`, `link` (the folder or its parent is a
-/// link: nothing is touched, so root never follows a link Chrome made) or
-/// `failed`, then the marker. Tool messages go nowhere (`adb exec-out`
-/// would mix them into the answer).
+/// the folder. The script changes into the folder and goes on only when
+/// its real path is exactly that folder (no link anywhere on the way, which
+/// Chrome's own user could have made), then removes the two files by
+/// relative name, so nothing is removed through a link. Prints `removed
+/// <n>` (0 without the folder), `link` (the folder is reached through a
+/// link: nothing is touched) or `failed`, then the marker. Tool messages go
+/// nowhere (`adb exec-out` would mix them into the answer).
 const SCRIPT: &str = r#"exec 2>/dev/null
 m=$1; d=$2
-for p in "${d%/*}" "$d"; do
-  if [ -L "$p" ]; then printf 'link\n%s' "$m"; exit 0; fi
-done
+cd -P "$d" || { printf 'removed 0\n%s' "$m"; exit 0; }
+[ "$(pwd -P)" = "$d" ] || { printf 'link\n%s' "$m"; exit 0; }
 n=0
-for f in "$d/TransportSecurity" "$d/TransportSecurity-journal"; do
+for f in ./TransportSecurity ./TransportSecurity-journal; do
   if [ -e "$f" ] || [ -L "$f" ]; then
     if [ -d "$f" ] && [ ! -L "$f" ]; then printf 'failed\n%s' "$m"; exit 0; fi
     rm -f "$f"
@@ -181,7 +183,8 @@ mod tests {
 
     #[test]
     fn the_script_names_only_the_two_files() {
-        assert!(SCRIPT.contains("\"$d/TransportSecurity\" \"$d/TransportSecurity-journal\""));
+        assert!(SCRIPT.contains("for f in ./TransportSecurity ./TransportSecurity-journal; do"));
+        assert!(SCRIPT.contains("cd -P \"$d\"") && SCRIPT.contains("[ \"$(pwd -P)\" = \"$d\" ]"));
         assert!(!CHROME_DIR.contains('\''));
         assert_eq!(SCRIPT.matches("rm ").count(), 1);
     }

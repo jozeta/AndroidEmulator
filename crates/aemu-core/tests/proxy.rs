@@ -140,10 +140,13 @@ echo AEMU_NET_END"#
         ));
         // Forget HSTS in Chrome: `... exec-out sh -c <script> sh <marker>
         // <folder>` runs the app's own script here, with Chrome's folder
-        // moved under `<device>/chrome`.
+        // moved under `<device>/chrome` (by its real path: the script
+        // checks that it got where it was told).
+        let real = std::fs::canonicalize(&dev.dir).unwrap();
+        let c = real.display();
         rules.push(AdbRule::ok("*\"app_chrome/Default\"*", "").then(&format!(
             "while [ $# -gt 0 ] && [ \"$1\" != -c ]; do shift; done; \
-                 s=$2; m=$4; f=$5; sh -c \"$s\" sh \"$m\" '{d}/chrome'\"$f\" || exit $?"
+                 s=$2; m=$4; f=$5; sh -c \"$s\" sh \"$m\" '{c}/chrome'\"$f\" || exit $?"
         )));
         rules.extend(dev.rules());
         rules
@@ -2418,6 +2421,72 @@ mod hsts {
         let e = forget(&mut r).unwrap_err();
         assert!(e.title.contains("HSTS"), "{e:?}");
         assert!(elsewhere.join("TransportSecurity").exists());
+    }
+
+    #[test]
+    fn forget_chrome_hsts_never_follows_a_link_higher_up() {
+        // Chrome's own folder (`/data/data/com.android.chrome`) is a link:
+        // `Default` and `app_chrome` are plain folders, but elsewhere.
+        let (mut r, _) = Rig::running(DeviceKind::Research, None, &[]);
+        let dir = chrome_dir(&r);
+        let top = dir.parent().unwrap().parent().unwrap();
+        std::fs::create_dir_all(top.parent().unwrap()).unwrap();
+        let elsewhere = r.h.tmp.path().join("elsewhere-top");
+        let inner = elsewhere.join("app_chrome/Default");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("TransportSecurity"), "{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, top).unwrap();
+        let e = forget(&mut r).unwrap_err();
+        assert!(e.next_step.contains("link"), "{e:?}");
+        assert!(inner.join("TransportSecurity").exists());
+    }
+
+    #[test]
+    fn forget_chrome_hsts_without_chrome_data_forgets_nothing() {
+        let (mut r, _) = Rig::running(DeviceKind::Research, None, &[]);
+        assert_eq!(
+            forget(&mut r),
+            Ok("Chrome had no HSTS list to forget.".into())
+        );
+    }
+
+    /// A Remove HSTS switched on while a failed proxy-off still had its
+    /// record (a revoked identity whose device couldn't be cleared) is not
+    /// carried into the next time the proxy goes on.
+    #[test]
+    fn proxy_on_starts_with_remove_hsts_off() {
+        let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+        let a = a.unwrap();
+        let b = new_identity(&r.h, "Client");
+        r.enable();
+        assert_eq!(set(&mut r, true), (true, None));
+        // The revoke turns the proxy off; clearing the device fails after a
+        // held put, so the record goes only after the lock was let go.
+        fail_global_deletes(&r.global, true);
+        hold_global_puts(&r.global, true);
+        r.h.send(Command::Certs(CertCommand::Revoke(a.id.clone())));
+        eventually("the put to wait", || global_put_held(&r.global));
+        assert_eq!(state(&mut r), (false, None));
+        // Waits for the proxy's lock (first in line).
+        r.send(ProxyCommand::SetStripHsts {
+            device: r.id.clone(),
+            on: true,
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        hold_global_puts(&r.global, false);
+        let s = r.state_where(|s| !s.on);
+        assert!(s.error.is_some(), "{s:?}");
+        fail_global_deletes(&r.global, false);
+        r.h.send(Command::Certs(CertCommand::AssignDevice {
+            device: r.id.clone(),
+            identity: Some(b.id.clone()),
+        }));
+        let (id, bid) = (r.id.clone(), b.id.clone());
+        identities_where(&mut r.h, |l| {
+            l.iter().any(|i| i.id == bid && i.devices.contains(&id))
+        });
+        r.enable();
+        assert!(!r.h.handle().removes_hsts(&r.id));
     }
 
     #[test]
