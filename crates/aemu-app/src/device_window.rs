@@ -811,6 +811,11 @@ impl DeviceWindow {
         lock(&self.state).tools.traffic.set_intercept_settings(s);
     }
 
+    /// The saved Match & Replace rules from the live settings.
+    pub fn set_rules_settings(&self, s: &aemu_core::MatchReplaceSettings) {
+        lock(&self.state).tools.traffic.set_rules_settings(s);
+    }
+
     /// What of the device's held Intercept items to pull now (after a
     /// change: the list while the Intercept view shows, else the count).
     pub fn held_pull(&self, now: std::time::Instant) -> crate::panels::traffic::HeldPull {

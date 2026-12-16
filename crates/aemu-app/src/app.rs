@@ -291,6 +291,7 @@ impl App {
                 window.set_saved_filters(&settings.saved_filters);
                 window.set_traffic_prefs(&settings.traffic);
                 window.set_intercept_settings(&settings.intercept);
+                window.set_rules_settings(&settings.match_replace);
             }
         }
         if std::mem::take(&mut self.state.want_identities) {

@@ -2704,6 +2704,36 @@ mod rules {
         h.quit(true);
     }
 
+    /// Saved rules are announced, so every window (and one opened later)
+    /// lists what is saved; refused rules are not.
+    #[test]
+    fn saved_rules_are_announced() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        send(&h, RulesCommand::SetRules(vec![tag_rule()]));
+        h.wait_for(
+            "the saved rules",
+            |e| matches!(e, Event::MatchReplaceSettings(s) if s.rules == vec![tag_rule()]),
+        );
+        assert_eq!(rules_state(&mut h), (false, 1, None));
+        let bad = Rule {
+            mode: MatchMode::Regex,
+            target: RuleTarget::Body,
+            find: "(a".into(),
+            ..tag_rule()
+        };
+        send(&h, RulesCommand::SetRules(vec![bad]));
+        let (_, _, error) = rules_state(&mut h);
+        assert!(error.is_some());
+        let announced = h
+            .seen
+            .iter()
+            .filter(|e| matches!(e, Event::MatchReplaceSettings(_)))
+            .count();
+        assert_eq!(announced, 1, "refused rules are not announced");
+        h.quit(true);
+    }
+
     #[test]
     fn rules_tester_answers_with_its_token() {
         let mut h = Harness::new();

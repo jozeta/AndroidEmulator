@@ -51,8 +51,9 @@ impl MatchReplaceSettings {
 #[derive(Debug, Clone)]
 pub enum RulesCommand {
     /// Check and save the rules (they apply at once while the switch is
-    /// on). Answered with `Event::RulesState` (its `error` says why rules
-    /// were refused; nothing is saved then).
+    /// on). Answered with `Event::MatchReplaceSettings` (the saved rules)
+    /// and `Event::RulesState` (its `error` says why rules were refused;
+    /// nothing is saved or announced then).
     SetRules(Vec<Rule>),
     /// Turn the master switch on or off. Answered with `Event::RulesState`.
     SetOn(bool),
@@ -328,6 +329,10 @@ async fn set_rules(core: SharedCore, rules: Vec<Rule>) {
     if core.proxy.rules.on.load(Ordering::SeqCst) {
         core.proxy.set_rules(Some(Arc::new(set)));
     }
+    // Every window lists the saved rules (also one opened later).
+    core.emit(Event::MatchReplaceSettings(MatchReplaceSettings {
+        rules: core.settings().match_replace.rules,
+    }));
     emit_state(&core, None);
 }
 

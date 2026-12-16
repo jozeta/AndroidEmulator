@@ -346,6 +346,9 @@ pub enum Event {
     /// The Intercept settings after an `InterceptCommand::SetSettings` was
     /// saved.
     InterceptSettings(InterceptSettings),
+    /// The Match & Replace rules after a `RulesCommand::SetRules` was
+    /// saved (refused rules are not announced).
+    MatchReplaceSettings(MatchReplaceSettings),
     /// Whether Match & Replace is on and how many of the saved rules are
     /// enabled (after `RulesCommand::SetRules` and `SetOn`); `error` says
     /// why rules or the switch were refused.

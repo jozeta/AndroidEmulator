@@ -484,6 +484,52 @@ window's close. Its settings, kept in the settings file:
 | Skip images, fonts, CSS, scripts and media | on | Never pause those, told by the path's extension |
 | Forward automatically after [2] min | 2 minutes | How long an item waits at most (1 to 4 minutes) before it goes on unchanged |
 
+**Rewrite traffic (Match & Replace).** Open the **Match & Replace** row at the bottom of the
+Traffic tab's Flows view (next to Certificate and Raw capture; shut, it says "Off · 3 rules" or
+"On · 2 rules"). Rules rewrite every device's proxied traffic (decrypted or plain HTTP), in the
+order listed, before Intercept pauses a request, so a paused request already shows their changes.
+Tick **Apply rules** to turn them on: the switch is never saved and starts off every time the app
+starts, and while it is on the Flows view shows "Match & Replace is on · 2 rules · Show rules"
+(the count is of enabled rules). Each rule in the list has its enable box and name, its side and
+target ("Request · Header line"), **↑** and **↓** to move it (rules run from the top), **Edit**,
+and **Delete**, which asks "Delete “name”?" first. **Add rule** opens an empty rule in the editor;
+**Add from preset ▾** adds a ready-made rule, turned off until you tick it. Every change to the list
+is saved at once in the settings file (`[match_replace]`); a rule set the app refuses is not saved,
+and the reason shows in the section. The editor's fields:
+
+| Field | Default | What it does |
+|---|---|---|
+| Name | empty (shown as "Rule N") | At most 60 characters; an edited flow names the rules that changed it |
+| Side | Request | Request or Response |
+| Target | Header line | **Start line** (`GET /path HTTP/1.1` or `HTTP/1.1 200 OK`; the server never changes), **Header line** (each header as `Name: value`; an empty result removes the header), **Add header** (adds the header in **Header**, `Name: value`; Host, Content-Length, Transfer-Encoding and other connection headers can't be set), **Body** (the body as text, up to 1 MiB; gzip and deflate are decoded first and a changed body goes out uncompressed with a new length; br, zstd and streams are left alone) |
+| Match | Literal | **Literal** finds the text as typed and inserts the replacement as is; **Regex** takes a regular expression (Rust `regex` syntax, linear time, `(?i)` for any case) and the replacement may use `$1` or `${name}` (write `${1}` when a letter or digit follows: the editor says so) |
+| Find | empty | The text or pattern, at most 1,000 characters (not used by Add header) |
+| Replace | empty | What goes in its place, at most 4,096 characters |
+| Only for | empty: every flow | A traffic filter on what a flow is (`host:api.example.com`, `path:`, `method:`, `package:` and the other keys of **ⓘ**, not `body:`, `header:`, `req:` or `res:`) |
+
+A problem shows under its field as you type (300 ms after you stop), such as "The pattern isn't
+valid" with the place in the pattern; **Save rule** saves only a rule that can be used, and
+**Cancel** leaves the list as it was. **Test on the selected flow** (under the editor) tries the
+rule, as if it were on, on the flow selected in the table, as the device or server sent it (the
+kept original of a flow that was already changed): **Before** and **After** show the head and the
+text body, changed lines marked `-` and `+`, or "This rule changes nothing in this flow" or why it
+can't run there (for example a br body). It runs again 300 ms after you change the rule or pick
+another flow. The presets: **Remove cache validators** (removes `If-None-Match` and
+`If-Modified-Since`, so the server sends whole responses), **Set the User-Agent** (to
+`AndroidEmulator-test`), **Ask for uncompressed responses** (`Accept-Encoding: identity`),
+**Remove HSTS** (removes `Strict-Transport-Security` from responses) and **Turn flags on in JSON**
+(response bodies: `"enabled"`, `"isPremium"` or `"debug"` set to `false` becomes `true`). Limits:
+at most 100 rules; a pattern of 1,000 and a replacement of 4,096 characters; each pattern compiles
+to at most 1 MiB; a body up to 1 MiB (as sent and decoded); one rule's result up to 2 MiB; and one
+rule may take 100 ms, all rules 250 ms per message. A change past a limit is dropped and the message
+goes on as it came: "Rules took too long; forwarded unchanged", or "Body rules skipped: …" with the
+reason (larger than 1 MiB, took too long, streaming, buffer full, br- or zstd-encoded, unsupported
+encoding, couldn't be decoded), shown as a note in the inspector. A changed flow is marked **✎** at
+the start of its Path cell (**↻** marks one you sent yourself) and `is:edited` finds it; its
+inspector says "Edited by rules: <names>" or "Edited by you" (an Intercept edit), what happened at
+a pause ("Request auto-forwarded after 2 min"), and on the Headers, Cookies, Body and Raw tabs an
+**Original** / **Edited** switch per side shows what the device or server sent and what went on.
+
 **Send traffic to Burp, mitmproxy or HTTP Toolkit.** Open **Settings** in the library footer and, under
 **Proxy**, choose the tool as the upstream proxy (Burp Suite and mitmproxy listen on
 `127.0.0.1:8080`, HTTP Toolkit on `127.0.0.1:8000`; change the host and port for another setup, which

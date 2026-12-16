@@ -355,6 +355,12 @@ impl ViewState {
                     settings.intercept = intercept;
                 }
             }
+            // The windows list the saved rules from the live settings.
+            Event::MatchReplaceSettings(rules) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.match_replace = rules;
+                }
+            }
             // For the Traffic tabs' Intercept view; several changes of one
             // device in a batch need one pull.
             Event::InterceptState { .. }
@@ -1173,6 +1179,24 @@ mod tests {
         }]));
         assert_eq!(s.settings.as_ref().map(|x| x.saved_filters.len()), Some(1));
         assert!(s.messages.is_empty(), "no 'Settings saved.' for a filter");
+    }
+
+    #[test]
+    fn saved_rules_update_the_settings_quietly() {
+        let mut s = ViewState::new();
+        s.apply(Event::Settings {
+            settings: Settings::default(),
+            restart_required: false,
+        });
+        let rules = aemu_core::MatchReplaceSettings {
+            rules: aemu_core::presets(),
+        };
+        s.apply(Event::MatchReplaceSettings(rules.clone()));
+        assert_eq!(
+            s.settings.as_ref().map(|x| x.match_replace.clone()),
+            Some(rules)
+        );
+        assert!(s.messages.is_empty(), "no 'Settings saved.' for a rule");
     }
 
     #[test]

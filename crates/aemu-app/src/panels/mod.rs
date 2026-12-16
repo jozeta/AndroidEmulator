@@ -32,6 +32,7 @@ pub mod logcat;
 pub mod logquery_bar;
 pub mod processes;
 pub mod rawedit;
+pub mod rules;
 pub mod shell;
 pub mod table;
 pub mod terminal;

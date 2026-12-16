@@ -1,7 +1,8 @@
 //! The Traffic tab: this device's proxy switch with its port, the QUIC
 //! switch, the filter and the table of recorded flows (pulled from the
 //! core's flow store as they change), the inspector of the focused flow,
-//! the exports (Copy as cURL, HAR, sessions) and the Raw capture section.
+//! the exports (Copy as cURL, HAR, sessions), and the Certificate, Raw
+//! capture and Match & Replace sections.
 //!
 //! Every flow field came from device or network traffic and is untrusted:
 //! it is cut, made plain by `sanitize_line` and drawn as a plain label only.
@@ -13,6 +14,7 @@ use super::inspector::{
 };
 use super::intercept::InterceptView;
 use super::listnav::ListNav;
+use super::rules::{self, RulesSection};
 use super::table::{self, Col, Spec, mono};
 use super::traffic_filters::{self as filt, End, Unit};
 use super::{focus_ring, list_background};
@@ -23,11 +25,11 @@ use aemu_core::{
     BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
     DeviceKind, Event, FlowFacts, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary,
     HAR_EXPORT_FAILED, HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand,
-    InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, ProxyCommand, QUIC_NEEDS_ROOT, QueryError,
-    SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED,
-    SearchSnapshot, Side, SortKey, TrafficPrefs, Transport, UserError, flow_kind, flow_token,
-    flows_credential_check, has_secret, query_tokens, sanitize_line, sort_flows,
-    tls_rejected_label, to_curl_checked,
+    InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings, Origin, ProxyCommand,
+    QUIC_NEEDS_ROOT, QueryError, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED,
+    SESSION_SAVE_FAILED, SearchSnapshot, Side, SortKey, TrafficPrefs, Transport, UserError,
+    flow_kind, flow_token, flows_credential_check, has_secret, query_tokens, sanitize_line,
+    sort_flows, tls_rejected_label, to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -424,6 +426,32 @@ fn plain(text: &str) -> String {
     sanitize_line(&truncate(text, CELL_CHARS), false)
 }
 
+/// The marks at the start of a Path cell (Decision 25): `✎` a side was
+/// edited (by rules or by hand), `↻` sent by you (Repeater, Intruder);
+/// each followed by a space.
+pub fn path_marks(s: &FlowSummary) -> String {
+    let mut marks = String::new();
+    if s.req_edit.is_edited() || s.res_edit.is_edited() {
+        marks.push_str("✎ ");
+    }
+    if s.origin != Origin::Device {
+        marks.push_str("↻ ");
+    }
+    marks
+}
+
+/// What a Path cell's marks mean, for its hover.
+fn mark_meaning(s: &FlowSummary) -> Option<String> {
+    let mut parts = Vec::new();
+    if s.req_edit.is_edited() || s.res_edit.is_edited() {
+        parts.push("✎ Edited before it went on (the inspector shows the original)");
+    }
+    if s.origin != Origin::Device {
+        parts.push("↻ Sent by you");
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 /// The text of column `col` (in [`columns`] order) for one flow.
 pub fn cell_text(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> String {
     match col {
@@ -432,7 +460,7 @@ pub fn cell_text(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) ->
         2 => plain(s.package_label()),
         3 => plain(&s.method),
         4 => plain(&s.host),
-        5 => plain(&s.path),
+        5 => format!("{}{}", path_marks(s), plain(&s.path)),
         6 => status_text(s, api, system_trusted),
         7 => kind_label(flow_kind(s)).to_string(),
         8 => s.content_type.as_deref().map(plain).unwrap_or_default(),
@@ -457,7 +485,10 @@ fn cell_hover(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> Op
             long(s.package_label())
         )),
         4 => Some(long(&s.host)),
-        5 => Some(long(&s.url())),
+        5 => Some(match mark_meaning(s) {
+            Some(meaning) => format!("{}\n{meaning}", long(&s.url())),
+            None => long(&s.url()),
+        }),
         6 => match &s.state {
             FlowState::Error(e) => Some(long(e)),
             FlowState::TlsRejected => Some(tls_rejected_label(api, system_trusted).to_string()),
@@ -716,9 +747,9 @@ pub struct TrafficView {
     confirm_clear: bool,
     /// The Raw capture section is open.
     capture_open: bool,
-    /// How tall the Certificate and the Raw capture bodies were when last
-    /// drawn (the footer gives an open one that much, up to its cap).
-    footer_want: [f32; 2],
+    /// How tall the Certificate, Raw capture and Match & Replace bodies
+    /// were when last drawn (the footer gives an open one that much, up to its cap).
+    footer_want: [f32; 3],
     /// The inspector of the focused flow.
     pub inspector: Inspector,
     /// A file picker asked for (handed to the window at the end of a pass).
@@ -762,6 +793,8 @@ pub struct TrafficView {
     mode: TrafficMode,
     /// The Intercept view.
     pub intercept: InterceptView,
+    /// The Match & Replace section (a footer row).
+    pub rules: RulesSection,
     /// The device's held items (light views) as last pulled.
     held: Vec<HeldView>,
     /// Only the count was pulled since the list changed: the list is to
@@ -885,7 +918,7 @@ impl Default for TrafficView {
             session: None,
             confirm_clear: false,
             capture_open: false,
-            footer_want: [FOOTER_BODY_CAP; 2],
+            footer_want: [FOOTER_BODY_CAP; 3],
             inspector: Inspector::default(),
             pick: None,
             copy: None,
@@ -909,6 +942,7 @@ impl Default for TrafficView {
             hsts_error: None,
             mode: TrafficMode::Flows,
             intercept: InterceptView::default(),
+            rules: RulesSection::default(),
             held: Vec::new(),
             list_stale: false,
             intercept_drawn: None,
@@ -980,6 +1014,11 @@ impl TrafficView {
     }
 
     /// The Intercept settings from the live settings.
+    /// The saved Match & Replace rules from the live settings.
+    pub fn set_rules_settings(&mut self, s: &MatchReplaceSettings) {
+        self.rules.set_saved(&s.rules);
+    }
+
     pub fn set_intercept_settings(&mut self, s: &InterceptSettings) {
         self.intercept.set_settings(s);
     }
@@ -1769,6 +1808,7 @@ impl TrafficView {
             | Event::InterceptChanged { .. }
             | Event::InterceptRefused { .. }
             | Event::InterceptSettings(_) => self.intercept.on_event(device, event),
+            Event::RulesState { .. } | Event::RuleTest { .. } => self.rules.on_event(event),
             Event::Captures { .. }
             | Event::CaptureRecorder { .. }
             | Event::CaptureSummary { .. }
@@ -2162,6 +2202,11 @@ impl TrafficView {
         if self.cert.open && !cert_was_open {
             // Opened by itself: one section open at a time.
             self.capture_open = false;
+            self.rules.open = false;
+        }
+        // The rule editor is checked and tried once its changes settle.
+        if self.rules.tick(Instant::now(), self.focus, out) {
+            ui.ctx().request_repaint_after(rules::DEBOUNCE);
         }
         self.filter_bar(ui, id, kind, read_only, out);
         let shown = self.shown(id);
@@ -2203,11 +2248,11 @@ impl TrafficView {
         });
         self.column_action(col_action, out);
         ui.add_space(2.0);
-        // The footer (Certificate and Raw capture) is laid out first, from
+        // The footer (Certificate, Raw capture, Match & Replace) is laid out first, from
         // the bottom, so both its headers always show; the table and the
         // inspector get what is left.
         let full = ui.available_rect_before_wrap();
-        let opened = [self.cert.open, self.capture_open];
+        let opened = [self.cert.open, self.capture_open, self.rules.open];
         let want = opened.iter().position(|&o| o).map(|i| self.footer_want[i]);
         let target = footer_split(full.height(), want).body;
         // An opened section grows into place.
@@ -2292,6 +2337,7 @@ impl TrafficView {
                 }
                 let height = (room - handle - table_height).max(60.0);
                 let (api, trusted) = (self.api, self.system_trusted);
+                self.inspector.auto_forward_secs = self.intercept.settings().auto_forward_secs;
                 ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                     if self.focus.is_none() {
                         muted(ui, SELECT_A_REQUEST);
@@ -2594,6 +2640,21 @@ impl TrafficView {
                 }
             });
         }
+        if self.rules.on && self.mode == TrafficMode::Flows {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(rules::on_line(self.rules.count)).color(p.warn_text));
+                ui.label(RichText::new("·").color(p.warn_text));
+                if ui
+                    .link("Show rules")
+                    .on_hover_text("Open the Match & Replace section")
+                    .clicked()
+                {
+                    self.rules.open = true;
+                    self.cert.open = false;
+                    self.capture_open = false;
+                }
+            });
+        }
         if let Some(e) = &self.hsts_error {
             ui.add(Label::new(RichText::new(e.as_str()).color(p.bad_text)).wrap());
         }
@@ -2868,8 +2929,8 @@ impl TrafficView {
         focus_ring(ui, t.rect, self.nav.focused);
     }
 
-    /// The footer card at the bottom of the tab: the Certificate row over
-    /// the Raw capture row, and under the open one its body, `body` points
+    /// The footer card at the bottom of the tab: the Certificate, Raw
+    /// capture and Match & Replace rows, and under the open one its body, `body` points
     /// tall (it scrolls inside).
     fn footer(
         &mut self,
@@ -2893,7 +2954,7 @@ impl TrafficView {
         let ui = &mut ui;
         // Exact heights: the rows and the line take what the split counted.
         ui.spacing_mut().item_spacing.y = 0.0;
-        let title_w = [CERT_TITLE, CAPTURE_TITLE]
+        let title_w = [CERT_TITLE, CAPTURE_TITLE, rules::SECTION_TITLE]
             .iter()
             .map(|t| {
                 egui::WidgetText::from(RichText::new(*t).strong())
@@ -2919,15 +2980,7 @@ impl TrafficView {
                 self.footer_want[0] = h;
             }
         }
-        ui.add_space(FOOTER_SEP_GAP);
-        let (line, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
-        ui.painter().hline(
-            line.x_range(),
-            line.center().y,
-            egui::Stroke::new(1.0, p.border),
-        );
-        ui.add_space(FOOTER_SEP_GAP);
+        footer_line(ui, &p);
         let capture_open = self.capture_open;
         let status = (!capture_open).then(|| (CAPTURE_STATUS.to_string(), p.muted));
         let capture_toggle = footer_row(ui, capture_open, CAPTURE_TITLE, status, title_w);
@@ -2939,18 +2992,26 @@ impl TrafficView {
                 self.footer_want[1] = h;
             }
         }
-        // One section open at a time.
-        if cert_toggle {
-            self.cert.open = !cert_open;
-            if self.cert.open {
-                self.capture_open = false;
+        footer_line(ui, &p);
+        let rules_open = self.rules.open;
+        let status = (!rules_open).then(|| self.rules.status(&p));
+        let rules_toggle = footer_row(ui, rules_open, rules::SECTION_TITLE, status, title_w);
+        if rules_open {
+            let (section, focus) = (&mut self.rules, self.focus);
+            if let Some(h) = footer_body(ui, ("traffic-rules", id), body, spacing, |ui| {
+                section.body(ui, id, focus, out);
+            }) {
+                self.footer_want[2] = h;
             }
         }
-        if capture_toggle {
-            self.capture_open = !capture_open;
-            if self.capture_open {
-                self.cert.open = false;
-            }
+        // One section open at a time.
+        let toggled = [cert_toggle, capture_toggle, rules_toggle];
+        if let Some(t) = toggled.iter().position(|&t| t) {
+            let was = [cert_open, capture_open, rules_open];
+            let open = |i: usize| t == i && !was[i];
+            self.cert.open = open(0);
+            self.capture_open = open(1);
+            self.rules.open = open(2);
         }
     }
 }
@@ -2960,6 +3021,18 @@ const CERT_TITLE: &str = "Certificate";
 /// The Raw capture row's title and its line while shut.
 const CAPTURE_TITLE: &str = "Raw capture";
 const CAPTURE_STATUS: &str = "Raw packets in .pcap files, recorded or from boot";
+/// The line between two footer rows, with its gaps.
+fn footer_line(ui: &mut Ui, p: &crate::theme::Palette) {
+    ui.add_space(FOOTER_SEP_GAP);
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(
+        line.x_range(),
+        line.center().y,
+        egui::Stroke::new(1.0, p.border),
+    );
+    ui.add_space(FOOTER_SEP_GAP);
+}
+
 /// A footer row's height.
 const FOOTER_ROW: f32 = 28.0;
 /// The footer card's inner margin.
@@ -2969,8 +3042,9 @@ const FOOTER_PAD_Y: f32 = 3.0;
 const FOOTER_SEP_GAP: f32 = 3.0;
 /// The space between the inspector and the footer.
 const FOOTER_GAP: f32 = 6.0;
-/// The footer with both sections shut.
-const FOOTER_HEADERS: f32 = 2.0 * FOOTER_ROW + 2.0 * FOOTER_SEP_GAP + 1.0 + 2.0 * FOOTER_PAD_Y;
+/// The footer with every section shut: three rows, two lines between.
+const FOOTER_HEADERS: f32 =
+    3.0 * FOOTER_ROW + 2.0 * (2.0 * FOOTER_SEP_GAP + 1.0) + 2.0 * FOOTER_PAD_Y;
 /// The most an open section's body takes.
 const FOOTER_BODY_CAP: f32 = 320.0;
 /// The least the table and inspector keep while a section is open.
@@ -3713,13 +3787,14 @@ mod tests {
 
     #[test]
     fn footer_headers_fit_when_the_tab_is_300_points_tall() {
-        for open in [None, Some(0), Some(1)] {
+        for open in [None, Some(0), Some(1), Some(2)] {
             let mut v = TrafficView {
                 running: true,
                 ..TrafficView::default()
             };
             v.cert.open = open == Some(0);
             v.capture_open = open == Some(1);
+            v.rules.open = open == Some(2);
             let ctx = egui::Context::default();
             let mut texts = vec![];
             for _ in 0..3 {
@@ -3748,8 +3823,11 @@ mod tests {
                     .1
             };
             let (cert, capture) = (at(CERT_TITLE), at(CAPTURE_TITLE));
-            assert!(capture.max.y <= 300.0, "{open:?}: {capture:?}");
+            let rules = at(rules::SECTION_TITLE);
+            assert!(rules.max.y <= 300.0, "{open:?}: {rules:?}");
             assert!(cert.max.y < capture.min.y, "{open:?}");
+            assert!(capture.max.y < rules.min.y, "{open:?}");
+            assert!((cert.min.x - rules.min.x).abs() < 2.0, "{open:?}");
             // The titles share one column (up to the glyphs' side bearing).
             assert!(
                 (cert.min.x - capture.min.x).abs() < 2.0,
@@ -3772,6 +3850,11 @@ mod tests {
         click_text(&mut v, DeviceKind::Research, CAPTURE_STATUS);
         assert!(v.capture_open);
         assert!(!v.cert.open);
+        click_text(&mut v, DeviceKind::Research, rules::SECTION_TITLE);
+        assert!(v.rules.open);
+        assert!(!v.capture_open && !v.cert.open);
+        click_text(&mut v, DeviceKind::Research, rules::SECTION_TITLE);
+        assert!(!v.rules.open, "a second click shuts it");
     }
 
     #[test]
@@ -4233,6 +4316,30 @@ mod tests {
             "{texts:?}"
         );
         assert!(!texts.iter().any(|t| t == SELECT_A_REQUEST));
+    }
+
+    #[test]
+    fn path_cell_marks_edited_and_sent_rows() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir, 100);
+        begin(&s, "d", "a.test", 1);
+        let plain = s.summaries_since(0, 10).rows.remove(0);
+        assert_eq!(cell_text(&plain, 5, 34, false), "/x");
+        let mut edited = plain.clone();
+        edited.res_edit.rules = true;
+        assert_eq!(cell_text(&edited, 5, 34, false), "✎ /x");
+        let mut sent = plain.clone();
+        sent.origin = aemu_core::Origin::Repeater;
+        assert_eq!(cell_text(&sent, 5, 34, false), "↻ /x");
+        let mut both = sent.clone();
+        both.req_edit.hand = true;
+        assert_eq!(cell_text(&both, 5, 34, false), "✎ ↻ /x");
+        // The hover says what the marks mean (they are in none of egui's
+        // own fonts; eframe's system fonts draw them, as the shortcuts'
+        // arrows).
+        let hover = cell_hover(&both, 5, 34, false).expect("hover");
+        assert!(hover.contains("Edited"), "{hover}");
+        assert!(hover.contains("Sent by you"), "{hover}");
     }
 
     #[test]

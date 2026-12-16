@@ -12,6 +12,12 @@
 //! names the rule only. HTML, XML and JSON bodies and the Raw view get
 //! syntax colours from [`super::highlight`] over the plain text (colours
 //! only).
+//!
+//! A flow changed before it went on (by Match & Replace rules or by hand at
+//! a breakpoint) shows what was sent, chips that say who changed it (the
+//! rules by name; the notes rules leave, such as "Rules took too long", are
+//! shown as notes, never as names), what happened at a pause, and per side
+//! an Original / Edited toggle for the side's kept original.
 
 use super::highlight::{Lang, Span, by_line, line_job, spans};
 use super::imagepreview::PreviewJob;
@@ -22,9 +28,9 @@ use crate::model::format_bytes;
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    BodyForm, BodyInfo, Command, FlowDetail, FlowId, FlowState, FlowStore, Header, ProxyCommand,
-    Side, Transport, hex_rows, pretty_json, pretty_xml, sanitize_line, sha256_hex,
-    tls_rejected_label,
+    BodyForm, BodyInfo, BodySkip, Command, FlowDetail, FlowId, FlowState, FlowStore, Header,
+    HoldOutcome, ProxyCommand, RULES_TIMED_OUT, Side, Transport, hex_rows, pretty_json, pretty_xml,
+    rule_body, sanitize_line, sha256_hex, tls_rejected_label,
 };
 use egui::{Button, Label, Layout, RichText, ScrollArea, Ui, vec2};
 use std::sync::Arc;
@@ -574,6 +580,13 @@ pub struct Inspector {
     decoding: Option<Side>,
     /// What the last decode said, if it failed.
     pub decode_error: Option<String>,
+    /// Each side (request, response) shows its original, not what was
+    /// sent (for the flow shown; only a side that has one).
+    original: [bool; 2],
+    /// The original of the side shown, ready to draw.
+    original_view: Option<OriginalView>,
+    /// The Intercept auto-forward time, for "Auto-forwarded after N min".
+    pub auto_forward_secs: u16,
     /// What was read and built (tests).
     #[cfg(test)]
     pub work: Work,
@@ -605,6 +618,9 @@ impl Default for Inspector {
             raw: None,
             decoding: None,
             decode_error: None,
+            original: [false; 2],
+            original_view: None,
+            auto_forward_secs: aemu_core::InterceptSettings::default().auto_forward_secs,
             #[cfg(test)]
             work: Work::default(),
         }
@@ -621,6 +637,7 @@ impl Inspector {
         self.preview_for = None;
         self.decoding = None;
         self.decode_error = None;
+        self.original_view = None;
     }
 
     /// Whether a detail or body page is held.
@@ -658,6 +675,10 @@ impl Inspector {
     /// store no longer has shows [`GONE`].
     pub fn sync(&mut self, store: &FlowStore, store_epoch: u64, focus: Option<FlowId>) {
         let key = (store_epoch, store.version().0);
+        if focus != self.flow {
+            // Another flow starts on what was sent.
+            self.original = [false; 2];
+        }
         if key != self.key || focus != self.flow {
             self.drop_cache();
             self.gone = false;
@@ -907,6 +928,9 @@ impl Inspector {
         let line = request_line(&d.summary);
         ui.add(Label::new(RichText::new(line.as_str()).monospace().strong()).truncate())
             .on_hover_text(line.as_str());
+        edit_facts(ui, &d, self.auto_forward_secs, &p);
+        let has_original = original_of(&d, self.side).is_some();
+        let original = self.tab.sided() && has_original && self.original[side_index(self.side)];
         ui.horizontal_wrapped(|ui| {
             for tab in InspectTab::ALL {
                 if ui
@@ -926,9 +950,37 @@ impl Inspector {
                         self.side = side;
                     }
                 }
+                if has_original {
+                    ui.separator();
+                    let shown = &mut self.original[side_index(self.side)];
+                    for (to, label, hover) in [
+                        (true, ORIGINAL, "As the device or server sent it"),
+                        (false, EDITED, "As it went on, after the changes"),
+                    ] {
+                        if ui
+                            .add(Button::selectable(*shown == to, label))
+                            .on_hover_text(hover)
+                            .clicked()
+                        {
+                            *shown = to;
+                        }
+                    }
+                }
             }
         });
         ui.add_space(2.0);
+        if original {
+            let key = (self.flow, d.summary.seq, self.side);
+            if self.original_view.as_ref().is_none_or(|o| o.key != key) {
+                self.original_view = OriginalView::of(&d, self.side, key);
+            }
+            if let Some(o) = &self.original_view {
+                let height = ui.available_height().max(40.0);
+                super::list_background(ui, height);
+                o.ui(ui, salt, self.tab, self.side, height, &p);
+                return;
+            }
+        }
         if matches!(self.tab, InspectTab::Body | InspectTab::Raw) {
             if self.ensure_body(store) {
                 ui.ctx().request_repaint_after(GROW_THROTTLE);
@@ -1461,6 +1513,390 @@ fn overview(ui: &mut Ui, d: &FlowDetail, api: u32, system_trusted: bool, p: &the
     header_rows(ui, "Response headers", &d.res_headers, p);
     if d.headers_truncated {
         muted(ui, "Some headers weren't kept (too many or too large)");
+    }
+}
+
+/// The side toggle's labels.
+pub const ORIGINAL: &str = "Original";
+pub const EDITED: &str = "Edited";
+/// An original kept without its body.
+pub const ORIGINAL_BODY_SAME: &str =
+    "The body wasn't kept separately: it went on as it came (see Edited)";
+
+/// Every reason body rules skip a body: their notes are notes, not names.
+const SKIPS: [BodySkip; 10] = [
+    BodySkip::Large,
+    BodySkip::Slow,
+    BodySkip::SlowUnsized,
+    BodySkip::Streaming,
+    BodySkip::StreamingRequest,
+    BodySkip::BufferFull,
+    BodySkip::Brotli,
+    BodySkip::Zstd,
+    BodySkip::Encoding,
+    BodySkip::Broken,
+];
+
+/// Fails to build when `BodySkip` gains a variant, so [`SKIPS`] is
+/// looked at again.
+#[allow(dead_code)]
+fn every_skip_is_listed(k: BodySkip) {
+    match k {
+        BodySkip::Large
+        | BodySkip::Slow
+        | BodySkip::SlowUnsized
+        | BodySkip::Streaming
+        | BodySkip::StreamingRequest
+        | BodySkip::BufferFull
+        | BodySkip::Brotli
+        | BodySkip::Zstd
+        | BodySkip::Encoding
+        | BodySkip::Broken => {}
+    }
+}
+
+/// Whether an entry of `rules_applied` is a note the proxy left (rules
+/// timed out, body rules skipped), not a rule's name.
+pub fn is_rule_note(entry: &str) -> bool {
+    entry == RULES_TIMED_OUT || SKIPS.iter().any(|k| k.note() == entry)
+}
+
+/// The entries of `rules_applied` that are `note` (or not), plain, each
+/// once, in order.
+fn applied(d: &FlowDetail, note: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in &d.rules_applied {
+        if is_rule_note(entry) != note {
+            continue;
+        }
+        let text = sanitize_line(&truncate(entry, aemu_core::MAX_RULE_NAME), false);
+        if !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+/// The chips over an edited flow: "Edited by rules: <names>" and "Edited
+/// by you".
+pub fn edit_chips(d: &FlowDetail) -> Vec<String> {
+    let s = &d.summary;
+    let mut chips = Vec::new();
+    if s.req_edit.rules || s.res_edit.rules {
+        let names = applied(d, false);
+        chips.push(if names.is_empty() {
+            "Edited by rules".to_string()
+        } else {
+            format!("Edited by rules: {}", names.join(", "))
+        });
+    }
+    if s.req_edit.hand || s.res_edit.hand {
+        chips.push("Edited by you".to_string());
+    }
+    chips
+}
+
+/// The notes Match & Replace left on a flow (it went on unchanged, or its
+/// body was left alone, and why).
+pub fn rule_notes(d: &FlowDetail) -> Vec<String> {
+    applied(d, true)
+}
+
+/// Minutes as the hold line says them.
+fn minutes(secs: u16) -> String {
+    if secs.is_multiple_of(60) {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{:.1} min", f32::from(secs) / 60.0)
+    }
+}
+
+/// What happened to each side held at a breakpoint (the auto-forward time
+/// is the current setting's).
+pub fn hold_lines(d: &FlowDetail, auto_forward_secs: u16) -> Vec<String> {
+    [("Request", d.req_hold), ("Response", d.res_hold)]
+        .into_iter()
+        .filter_map(|(side, outcome)| {
+            Some(match outcome? {
+                HoldOutcome::Forwarded => format!("{side} paused, then forwarded unchanged"),
+                HoldOutcome::Edited => format!("{side} paused, then forwarded with your edits"),
+                HoldOutcome::Dropped => format!("{side} paused, then dropped"),
+                HoldOutcome::AutoForwarded => {
+                    format!("{side} auto-forwarded after {}", minutes(auto_forward_secs))
+                }
+                HoldOutcome::Released => {
+                    format!("{side} released unchanged when Intercept went off")
+                }
+            })
+        })
+        .collect()
+}
+
+/// The chips, rule notes and hold lines of a flow, under its request line.
+fn edit_facts(ui: &mut Ui, d: &FlowDetail, auto_forward_secs: u16, p: &theme::Palette) {
+    let chips = edit_chips(d);
+    if !chips.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for chip in chips {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(chip).color(p.warn_text));
+                    });
+            }
+        });
+    }
+    for line in rule_notes(d)
+        .into_iter()
+        .chain(hold_lines(d, auto_forward_secs))
+    {
+        muted(ui, line);
+    }
+}
+
+fn side_index(side: Side) -> usize {
+    match side {
+        Side::Request => 0,
+        Side::Response => 1,
+    }
+}
+
+fn original_of(d: &FlowDetail, side: Side) -> Option<&aemu_core::Original> {
+    match side {
+        Side::Request => d.req_original.as_ref(),
+        Side::Response => d.res_original.as_ref(),
+    }
+}
+
+/// A header line as the Headers tab shows it (plain, cut, its secret hits).
+fn header_line(h: &Header) -> (String, Vec<Hit>) {
+    let line = sanitize_line(
+        &truncate(
+            &format!("{}: {}", h.name, String::from_utf8_lossy(&h.value)),
+            ROW_CHARS,
+        ),
+        false,
+    );
+    let hits = hits_of(&line);
+    (line, hits)
+}
+
+fn header_value(headers: &[Header], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(name))
+        .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+}
+
+/// The original body, ready to draw.
+struct OriginalBody {
+    view: BodyView,
+    lines: Lines,
+    colors: Vec<Vec<Span>>,
+    /// The bytes the view was made from (decoded when gzip or deflate).
+    bytes: Vec<u8>,
+}
+
+/// One side's original (as the device or server sent it), built once.
+struct OriginalView {
+    key: (Option<FlowId>, u64, Side),
+    headers: Vec<Header>,
+    head_lines: Lines,
+    /// `None`: the body wasn't kept (it went on as it came).
+    body: Option<OriginalBody>,
+    raw: (Lines, Vec<Vec<Span>>),
+}
+
+/// Sizes only: the original is network data.
+impl std::fmt::Debug for OriginalView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OriginalView")
+            .field("headers", &self.headers.len())
+            .field("body", &self.body.as_ref().map(|b| b.bytes.len()))
+            .finish_non_exhaustive()
+    }
+}
+
+impl OriginalView {
+    fn of(d: &FlowDetail, side: Side, key: (Option<FlowId>, u64, Side)) -> Option<OriginalView> {
+        let o = original_of(d, side)?;
+        let mut lines = o
+            .head
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .filter(|l| !l.is_empty());
+        let first = lines.next().unwrap_or_default().to_string();
+        let headers: Vec<Header> = lines
+            .filter_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                Some(Header {
+                    name: name.trim().to_string(),
+                    value: value.trim().as_bytes().to_vec(),
+                })
+            })
+            .collect();
+        let head_lines: Lines = headers.iter().map(header_line).collect();
+        let ct = header_value(&headers, "content-type");
+        let encoding = header_value(&headers, "content-encoding");
+        let body = o.body.as_ref().map(|raw| {
+            let raw = &raw[..raw.len().min(PAGE as usize)];
+            let (bytes, view) = match rule_body(encoding.as_deref(), raw) {
+                Some(decoded) => {
+                    let view = body_view_for(&decoded, ct.as_deref(), None);
+                    (decoded, view)
+                }
+                None => (
+                    raw.to_vec(),
+                    body_view_for(raw, ct.as_deref(), encoding.as_deref()),
+                ),
+            };
+            let lines = match &view {
+                BodyView::Text(t) | BodyView::Json(t) | BodyView::Xml(t) | BodyView::Html(t) => {
+                    lines_with_hits(t)
+                }
+                _ => Vec::new(),
+            };
+            let colors = colors_of(&view);
+            OriginalBody {
+                view,
+                lines,
+                colors,
+                bytes,
+            }
+        });
+        let mut text = first;
+        for h in &headers {
+            text.push('\n');
+            text.push_str(&h.name);
+            text.push_str(": ");
+            text.push_str(&String::from_utf8_lossy(&h.value));
+        }
+        let raw_body = body.as_ref().map(|b| match &b.view {
+            BodyView::Binary { .. } | BodyView::Image | BodyView::Encoded { .. } => (
+                format!("[{} of binary body]", format_bytes(b.bytes.len() as u64)),
+                None,
+            ),
+            view => {
+                let cut = &b.bytes[..b.bytes.len().min(RAW_BODY)];
+                let mut t = String::from_utf8_lossy(cut).into_owned();
+                if b.bytes.len() > RAW_BODY {
+                    t.push_str("\n[…]");
+                }
+                (t, lang_of(view))
+            }
+        });
+        let raw = raw_lines(&text, raw_body.as_ref().map(|(t, l)| (t.as_str(), *l)));
+        Some(OriginalView {
+            key,
+            headers,
+            head_lines,
+            body,
+            raw,
+        })
+    }
+
+    /// Draws tab `tab` of the original.
+    fn ui(
+        &self,
+        ui: &mut Ui,
+        salt: &str,
+        tab: InspectTab,
+        side: Side,
+        height: f32,
+        p: &theme::Palette,
+    ) {
+        match tab {
+            InspectTab::Headers => {
+                if self.head_lines.is_empty() {
+                    muted(ui, "No headers");
+                } else {
+                    text_lines(
+                        ui,
+                        ("inspector-orig-headers", salt),
+                        &self.head_lines,
+                        &[],
+                        height,
+                        p,
+                    );
+                }
+            }
+            InspectTab::Cookies => {
+                let lines: Lines = cookies(&self.headers, side)
+                    .iter()
+                    .map(|c| {
+                        let mut text = format!("{} = {}", c.name, c.value);
+                        if !c.attrs.is_empty() {
+                            text.push_str(&format!("   ({})", c.attrs.join("; ")));
+                        }
+                        let line = sanitize_line(&truncate(&text, ROW_CHARS), false);
+                        let hits = hits_of(&line);
+                        (line, hits)
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    muted(ui, "No cookies");
+                } else {
+                    text_lines(ui, ("inspector-orig-cookies", salt), &lines, &[], height, p);
+                }
+            }
+            InspectTab::Body => match &self.body {
+                None => muted(ui, ORIGINAL_BODY_SAME),
+                Some(b) if b.bytes.is_empty() => muted(ui, "No body"),
+                Some(b) => match &b.view {
+                    BodyView::Text(_)
+                    | BodyView::Json(_)
+                    | BodyView::Xml(_)
+                    | BodyView::Html(_) => {
+                        text_lines(
+                            ui,
+                            ("inspector-orig-body", salt),
+                            &b.lines,
+                            &b.colors,
+                            height,
+                            p,
+                        );
+                    }
+                    BodyView::Binary { mime, .. } => {
+                        binary_facts(
+                            ui,
+                            salt,
+                            &b.bytes,
+                            None,
+                            mime,
+                            b.bytes.len() as u64,
+                            height,
+                            p,
+                        );
+                    }
+                    BodyView::Image | BodyView::Encoded { .. } => {
+                        binary_facts(
+                            ui,
+                            salt,
+                            &b.bytes,
+                            None,
+                            "",
+                            b.bytes.len() as u64,
+                            height,
+                            p,
+                        );
+                    }
+                },
+            },
+            InspectTab::Raw => {
+                text_lines(
+                    ui,
+                    ("inspector-orig-raw", salt),
+                    &self.raw.0,
+                    &self.raw.1,
+                    height,
+                    p,
+                );
+            }
+            InspectTab::Overview | InspectTab::Query => {}
+        }
     }
 }
 
@@ -2333,5 +2769,124 @@ mod tests {
         v.pull(&s, 1);
         let texts = drawn(&mut v);
         assert!(!texts.iter().any(|t| t.contains("hello body")), "{texts:?}");
+    }
+
+    /// A flow whose request a rule changed: the device's
+    /// `User-Agent: device` went out as `User-Agent: AndroidEmulator-test`.
+    fn edited(s: &FlowStore) -> FlowId {
+        let id = begin(s, "a.test", vec![h("User-Agent", "device")]);
+        let head = aemu_core::RequestHead {
+            method: "GET".into(),
+            target: "/x?q=1".into(),
+            headers: vec![h("User-Agent", "AndroidEmulator-test")],
+        };
+        let original = aemu_core::Original {
+            head: "GET /x?q=1 HTTP/1.1\r\nUser-Agent: device\r\n".into(),
+            body: None,
+        };
+        s.edit_request(
+            id,
+            &head,
+            aemu_core::EditMark {
+                rules: true,
+                hand: false,
+            },
+            Some(original),
+            &["Set the User-Agent".to_string()],
+        );
+        id
+    }
+
+    #[test]
+    fn inspector_toggles_original_and_edited() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        edited(&s);
+        let mut v = view(&s, 1);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Headers;
+        v.inspector.side = Side::Request;
+        let texts = drawn(&mut v);
+        let wire = "User-Agent: AndroidEmulator-test";
+        let device = "User-Agent: device";
+        assert!(texts.iter().any(|t| t == wire), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == device), "{texts:?}");
+        click(&mut v, "Original");
+        let texts = drawn(&mut v);
+        assert!(texts.iter().any(|t| t == device), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == wire), "{texts:?}");
+        // The Raw tab shows the original too.
+        v.inspector.tab = InspectTab::Raw;
+        let texts = drawn(&mut v);
+        assert!(texts.iter().any(|t| t.contains(device)), "{texts:?}");
+        // The response wasn't changed: no toggle there.
+        v.inspector.side = Side::Response;
+        let texts = drawn(&mut v);
+        assert!(!texts.iter().any(|t| t == "Original"), "{texts:?}");
+        v.inspector.side = Side::Request;
+        v.inspector.tab = InspectTab::Headers;
+        click(&mut v, "Edited");
+        let texts = drawn(&mut v);
+        assert!(texts.iter().any(|t| t == wire), "{texts:?}");
+    }
+
+    #[test]
+    fn edit_chips_name_the_rules() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = edited(&s);
+        s.note_rules(
+            id,
+            &[
+                aemu_core::RULES_TIMED_OUT.to_string(),
+                aemu_core::BodySkip::Large.note().to_string(),
+            ],
+        );
+        let d = s.detail(id).expect("flow");
+        assert_eq!(edit_chips(&d), ["Edited by rules: Set the User-Agent"]);
+        assert_eq!(
+            rule_notes(&d),
+            [
+                aemu_core::RULES_TIMED_OUT,
+                aemu_core::BodySkip::Large.note()
+            ]
+        );
+        // Edited by hand at a breakpoint too, and auto-forwarded there.
+        let head = aemu_core::RequestHead {
+            method: "GET".into(),
+            target: "/x?q=1".into(),
+            headers: vec![h("User-Agent", "mine")],
+        };
+        s.edit_request(
+            id,
+            &head,
+            aemu_core::EditMark {
+                rules: false,
+                hand: true,
+            },
+            None,
+            &[],
+        );
+        s.set_hold(id, Side::Response, aemu_core::HoldOutcome::AutoForwarded);
+        let d = s.detail(id).expect("flow");
+        assert_eq!(
+            edit_chips(&d),
+            ["Edited by rules: Set the User-Agent", "Edited by you"]
+        );
+        assert_eq!(hold_lines(&d, 120), ["Response auto-forwarded after 2 min"]);
+        // A note is never shown as a rule's name; the inspector draws all.
+        let mut v = view(&s, 1);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        let texts = drawn(&mut v);
+        for want in [
+            "Edited by rules: Set the User-Agent",
+            "Edited by you",
+            aemu_core::RULES_TIMED_OUT,
+            "Response auto-forwarded after 2 min",
+        ] {
+            assert!(texts.iter().any(|t| t == want), "{want} in {texts:?}");
+        }
     }
 }
