@@ -44,10 +44,14 @@ pub use aemu_certs::{
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 pub use aemu_platform::{AccelStatus, AppPaths};
 pub use aemu_proxy::{
-    BodyForm, BodyInfo, CHECK_HOST, CredentialCheck, CredentialMode, FlowDetail, FlowId, FlowState,
-    FlowStore, FlowSummary, Header, MAX_CURL_BODY, NewFlow, Protocol, Side, StoreLimits, Transport,
+    BodyForm, BodyInfo, CHECK_HOST, CredentialCheck, CredentialMode, EditError, FlowDetail, FlowId,
+    FlowState, FlowStore, FlowSummary, HOP_BY_HOP, Header, MAX_CURL_BODY, MAX_EDIT_BODY,
+    MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_TARGET, NewFlow, Protocol, RequestHead, ResponseHead,
+    Side, StoreLimits, Transport, editable_text, fix_framing, fix_request_framing,
     flow_credential_check, flow_has_credentials, flows_credential_check, flows_have_credentials,
-    has_credentials, shell_quote, tls_rejected_label, to_curl, to_curl_checked,
+    has_credentials, parse_request_head, parse_response_head, render_request_head,
+    render_response_head, shell_quote, tls_rejected_label, to_curl, to_curl_checked,
+    validate_headers,
 };
 /// Session files, for the UI's tests (a read-only store); the app itself
 /// saves and loads them through `ProxyCommand`.
