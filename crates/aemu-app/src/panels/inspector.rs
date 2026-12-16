@@ -1301,11 +1301,9 @@ pub enum CredChoice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredAction {
     /// Copy as cURL: both commands are made already.
-    Curl {
-        keep: String,
-        redacted: String,
-    },
-    Har(Vec<FlowId>),
+    Curl { keep: String, redacted: String },
+    /// Export HAR…: the flows, checked in the store at `epoch`.
+    Har { ids: Vec<FlowId>, epoch: u64 },
 }
 
 /// The credentials dialog: which case happened, and for what.
@@ -1321,7 +1319,7 @@ impl CredDialog {
     pub fn without_label(&self) -> &'static str {
         match self.action {
             CredAction::Curl { .. } => "Copy without credentials",
-            CredAction::Har(_) => "Export without credentials",
+            CredAction::Har { .. } => "Export without credentials",
         }
     }
 }
@@ -1333,7 +1331,7 @@ mod tests {
     use crate::panels::{DeviceKind, table};
     use crate::pickers::{self, Pick};
     use aemu_core::{
-        Command, CredentialMode, Event, FlowState, FlowStore, NewFlow, OffsetDateTime, Protocol,
+        Command, Event, FlowState, FlowStore, HarCredentials, NewFlow, OffsetDateTime, Protocol,
         ProxyCommand, StoreLimits, Transport,
     };
     use egui::Modifiers;
@@ -1749,17 +1747,21 @@ mod tests {
         v.export_selected(None);
         v.wait_checks();
         let pick = v.take_pick().expect("asks where");
+        // Nothing found is not a choice to include, and the export names
+        // the store checked.
+        let epoch = s.version().0;
         assert_eq!(
             pick,
             Pick::SaveHar {
                 ids: vec![a, c],
-                mode: CredentialMode::Keep
+                credentials: HarCredentials::NoneFound,
+                epoch,
             }
         );
         let dest = PathBuf::from("/tmp/x.har");
         let out = pickers::commands_for("d", &pick, vec![dest.clone()]);
         assert!(
-            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::ExportHar { ids, mode: CredentialMode::Keep, dest: d })] if ids == &vec![a, c] && d == &dest),
+            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::ExportHar { ids, credentials: HarCredentials::NoneFound, epoch: e, dest: d })] if ids == &vec![a, c] && d == &dest && *e == epoch),
             "{out:?}"
         );
         // With credentials (or bodies that can't be checked) it asks first,
@@ -1784,14 +1786,41 @@ mod tests {
             v.take_pick(),
             Some(Pick::SaveHar {
                 ids: vec![secret],
-                mode: CredentialMode::Redact
+                credentials: HarCredentials::Redact,
+                epoch,
             })
+        );
+        // "Include them" is its own value.
+        v.export_har(vec![secret], None);
+        v.wait_checks();
+        v.answer_dialog(CredChoice::Include);
+        let include = Pick::SaveHar {
+            ids: vec![secret],
+            credentials: HarCredentials::Include,
+            epoch,
+        };
+        assert_eq!(v.take_pick(), Some(include.clone()));
+        // Credentials that appeared after the check: said by the control.
+        v.after_pick(&include, true, None);
+        v.on_event(
+            "d",
+            &Event::Saved {
+                what: aemu_core::SAVED_HAR_LEFT_OUT.into(),
+                path: dest.clone(),
+            },
+        );
+        let (ok, line) = v.action_line().expect("saved");
+        assert!(
+            ok && line.starts_with("HAR file saved to")
+                && line.ends_with(aemu_core::CREDENTIALS_LEFT_OUT),
+            "{line}"
         );
         // The export's result shows by the Export control.
         v.after_pick(
             &Pick::SaveHar {
                 ids: vec![secret],
-                mode: CredentialMode::Redact,
+                credentials: HarCredentials::Redact,
+                epoch,
             },
             true,
             None,
@@ -1826,12 +1855,13 @@ mod tests {
         let (out, pick) = click(&mut v, "Save session…");
         assert!(out.is_empty());
         let pick = pick.expect("asks where");
-        assert_eq!(pick, Pick::SaveSession);
+        let epoch = s.version().0;
+        assert_eq!(pick, Pick::SaveSession { epoch });
         let dest = dir.path().join("new.aemutraffic");
         assert_eq!(pickers::refusal(&pick, std::slice::from_ref(&dest)), None);
         let out = pickers::commands_for("d", &pick, vec![dest.clone()]);
         assert!(
-            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::SaveSession(p))] if p == &dest)
+            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::SaveSession { epoch: e, dest: p })] if p == &dest && *e == epoch)
         );
         // An existing file is never written over: said by the Save control.
         std::fs::write(&dest, b"x").expect("write");

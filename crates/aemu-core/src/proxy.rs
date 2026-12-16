@@ -74,18 +74,24 @@ pub enum ProxyCommand {
     DecodeBody { id: FlowId, side: Side },
     /// Write the flows `ids` of the store shown (live or a loaded session)
     /// as a HAR file at `dest` (a path the user chose; an existing file is
-    /// replaced whole). `Redact` masks credential headers and what the
-    /// secret rules flag. Runs on a blocking worker; answered with
-    /// `Event::Saved`, or a `ProxyState` with the error.
+    /// replaced whole). `epoch` is the store's `version().0` the flows were
+    /// checked against: when the store shown has another one when the file
+    /// is written (another store, or cleared), nothing is written and the
+    /// error says [`TRAFFIC_CHANGED_EXPORT`]. See [`HarCredentials`] for
+    /// what happens to credentials. Runs on a blocking worker; answered
+    /// with `Event::Saved` ([`SAVED_HAR`], or [`SAVED_HAR_LEFT_OUT`]), or
+    /// a `ProxyState` with the error.
     ExportHar {
         ids: Vec<FlowId>,
-        mode: CredentialMode,
+        credentials: HarCredentials,
+        epoch: u64,
         dest: PathBuf,
     },
-    /// Save every flow of the store shown as a traffic session at the path
-    /// (a new file: an existing one is an error, never replaced). Answered
-    /// with `Event::Saved`, or `Event::Error`.
-    SaveSession(PathBuf),
+    /// Save every flow of the store shown as a traffic session at `dest`
+    /// (a new file: an existing one is an error, never replaced). `epoch`
+    /// as for `ExportHar` (the error then says [`TRAFFIC_CHANGED_SAVE`]).
+    /// Answered with `Event::Saved`, or `Event::Error`.
+    SaveSession { epoch: u64, dest: PathBuf },
     /// Load a traffic session file (untrusted) into a read-only store and
     /// show it instead of the live one (which keeps recording); a session
     /// shown before is closed. Answered with `Event::SessionLoaded`, or
@@ -93,6 +99,21 @@ pub enum ProxyCommand {
     LoadSession(PathBuf),
     /// Show the live store again; the loaded session's files go.
     CloseSession,
+}
+
+/// How a HAR export treats credentials (headers such as `Authorization`
+/// and what the secret rules flag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarCredentials {
+    /// The user chose "Without credentials": masked, and bodies that can't
+    /// be checked are left out.
+    Redact,
+    /// The check before the save dialog found none, so nobody was asked.
+    /// Checked again on the flows written: written masked as `Redact`
+    /// (the same file when there are none), and said when some were found.
+    NoneFound,
+    /// The user chose "Include them": written as recorded.
+    Include,
 }
 
 /// The settings keys a proxy can be in. `http_proxy` is ours; the others
@@ -130,6 +151,16 @@ pub const SESSION_SAVE_FAILED: &str = "Couldn't save the traffic session";
 pub const SESSION_OPEN_FAILED: &str = "Couldn't open the traffic session";
 /// `Event::Saved`'s `what` for a HAR export.
 pub const SAVED_HAR: &str = "HAR file";
+/// `Event::Saved`'s `what` for a HAR export without an explicit choice
+/// that found credentials when written: they were left out.
+pub const SAVED_HAR_LEFT_OUT: &str =
+    "HAR file (credentials that appeared after the check were left out)";
+/// Said with [`SAVED_HAR_LEFT_OUT`] by the control that exported.
+pub const CREDENTIALS_LEFT_OUT: &str = "Credentials appeared after the check; they were left out";
+/// Why a HAR export was refused: the store shown is not the one checked.
+pub const TRAFFIC_CHANGED_EXPORT: &str = "The traffic changed; export again";
+/// Why a session save was refused: the store shown is not the one chosen.
+pub const TRAFFIC_CHANGED_SAVE: &str = "The traffic changed; save again";
 /// `Event::Saved`'s `what` for a saved traffic session.
 pub const SAVED_SESSION: &str = "Traffic session";
 /// The largest page read from a stored body while decoding.
@@ -341,13 +372,23 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                 }
             });
         }
-        ProxyCommand::ExportHar { ids, mode, dest } => {
+        ProxyCommand::ExportHar {
+            ids,
+            credentials,
+            epoch,
+            dest,
+        } => {
             let store = c.proxy.shown_store();
             tokio::spawn(async move {
                 let first = ids.first().copied();
-                match export_har(Arc::clone(&store), ids, mode, dest).await {
-                    Ok(path) => c.emit(Event::Saved {
-                        what: SAVED_HAR.into(),
+                match export_har(Arc::clone(&store), ids, credentials, epoch, dest).await {
+                    Ok((path, left_out)) => c.emit(Event::Saved {
+                        what: if left_out {
+                            SAVED_HAR_LEFT_OUT
+                        } else {
+                            SAVED_HAR
+                        }
+                        .into(),
                         path,
                     }),
                     Err(why) => {
@@ -360,7 +401,11 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                             &device,
                             Some(uerr(
                                 HAR_EXPORT_FAILED,
-                                "Check that the folder is writable and has enough space.",
+                                next_step(
+                                    &why,
+                                    TRAFFIC_CHANGED_EXPORT,
+                                    "Check that the folder is writable and has enough space.",
+                                ),
                                 why,
                             )),
                         );
@@ -368,17 +413,21 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                 }
             });
         }
-        ProxyCommand::SaveSession(dest) => {
+        ProxyCommand::SaveSession { epoch, dest } => {
             let store = c.proxy.shown_store();
             tokio::spawn(async move {
-                match save_session_file(store, dest).await {
+                match save_session_file(store, epoch, dest).await {
                     Ok(path) => c.emit(Event::Saved {
                         what: SAVED_SESSION.into(),
                         path,
                     }),
                     Err(why) => c.emit(Event::Error(uerr(
                         SESSION_SAVE_FAILED,
-                        "Choose a new file name in a folder that is writable and has enough space.",
+                        next_step(
+                            &why,
+                            TRAFFIC_CHANGED_SAVE,
+                            "Choose a new file name in a folder that is writable and has enough space.",
+                        ),
                         why,
                     ))),
                 }
@@ -409,13 +458,24 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
     }
 }
 
+/// The next step after a failed export: none when it was refused because
+/// the traffic changed (the reason says what to do), else `otherwise`.
+fn next_step(why: &str, changed: &str, otherwise: &'static str) -> &'static str {
+    if why == changed { "" } else { otherwise }
+}
+
 /// Saves every flow of `store` as a session at `dest` on a blocking
-/// worker; the path written. The error text never quotes flow content.
+/// worker; the path written. Refused when `store` is no longer at `epoch`
+/// (cleared, or another store). The error text never quotes flow content.
 pub(crate) async fn save_session_file(
     store: Arc<FlowStore>,
+    epoch: u64,
     dest: PathBuf,
 ) -> Result<PathBuf, String> {
     tokio::task::spawn_blocking(move || {
+        if store.version().0 != epoch {
+            return Err(TRAFFIC_CHANGED_SAVE.to_owned());
+        }
         let ids = store.ids();
         aemu_proxy::save_session(&store, &ids, &dest, aemu_platform::app_version())
             .map(|()| dest)
@@ -477,16 +537,35 @@ async fn show(proxy: &Proxy, store: Arc<FlowStore>) {
 static EXPORT_THREADS: Mutex<Vec<(PathBuf, std::thread::ThreadId)>> = Mutex::new(Vec::new());
 
 /// Writes a HAR file of `ids` at `dest` on a blocking worker (the export
-/// reads spilled bodies and may be large); the path written.
+/// reads spilled bodies and may be large); the path written, and whether
+/// credentials found only now were left out (`NoneFound`). Refused,
+/// writing nothing, when `store` is no longer at `epoch`: the ids were
+/// checked in a store that was cleared or is not this one.
 pub(crate) async fn export_har(
     store: Arc<FlowStore>,
     ids: Vec<FlowId>,
-    mode: CredentialMode,
+    credentials: HarCredentials,
+    epoch: u64,
     dest: PathBuf,
-) -> Result<PathBuf, String> {
-    tokio::task::spawn_blocking(move || write_har_file(&store, &ids, mode, &dest).map(|()| dest))
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()))
+) -> Result<(PathBuf, bool), String> {
+    tokio::task::spawn_blocking(move || {
+        if store.version().0 != epoch {
+            return Err(TRAFFIC_CHANGED_EXPORT.to_owned());
+        }
+        let (mode, left_out) = match credentials {
+            HarCredentials::Include => (CredentialMode::Keep, false),
+            HarCredentials::Redact => (CredentialMode::Redact, false),
+            // Masked whatever the check says now: a flow may still change
+            // between this check and the write.
+            HarCredentials::NoneFound => (
+                CredentialMode::Redact,
+                aemu_proxy::flows_credential_check(&store, &ids, &crate::has_secret).any(),
+            ),
+        };
+        write_har_file(&store, &ids, mode, &dest).map(|()| (dest, left_out))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
 }
 
 /// Writes the HAR into a new owner-only temporary file next to `dest`,
@@ -1978,10 +2057,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (store, id) = store_with_body(tmp.path(), StoreLimits::default(), "", b"hello har");
         let dest = tmp.path().join("out.har");
-        let path = export_har(
+        let epoch = store.version().0;
+        let (path, _) = export_har(
             Arc::new(store),
             vec![id],
-            CredentialMode::Keep,
+            HarCredentials::Include,
+            epoch,
             dest.clone(),
         )
         .await
@@ -2014,6 +2095,168 @@ mod tests {
         }
     }
 
+    /// A flow whose response hasn't come yet.
+    fn pending_flow(dir: &Path) -> (Arc<FlowStore>, FlowId) {
+        let store = FlowStore::new(dir.join("flows-pending"), StoreLimits::default());
+        let id = store.begin(
+            NewFlow {
+                started: time_now(),
+                device: "Phone".into(),
+                conn: 1,
+                method: "POST".into(),
+                scheme: "https".into(),
+                host: "example.com".into(),
+                path: "/login".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+            },
+            vec![],
+        );
+        (Arc::new(store), id)
+    }
+
+    /// The server answers with a session cookie.
+    fn answer_with_cookie(store: &FlowStore, id: FlowId) {
+        store.respond(
+            id,
+            200,
+            vec![aemu_proxy::Header {
+                name: "set-cookie".into(),
+                value: b"session=late-cookie-value".to_vec(),
+            }],
+        );
+        store.finish(id, FlowState::Complete);
+    }
+
+    #[tokio::test]
+    async fn har_export_leaves_out_credentials_that_appeared_after_the_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = pending_flow(tmp.path());
+        let epoch = store.version().0;
+        // The UI's check finds nothing, so nobody is asked...
+        assert!(!aemu_proxy::flows_credential_check(&store, &[id], &crate::has_secret).any());
+        // ...then the answer comes while the save dialog is open.
+        answer_with_cookie(&store, id);
+        let dest = tmp.path().join("late.har");
+        let (path, left_out) = export_har(
+            Arc::clone(&store),
+            vec![id],
+            HarCredentials::NoneFound,
+            epoch,
+            dest.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, dest);
+        assert!(left_out, "said in the result");
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(!text.contains("late-cookie-value"), "{text}");
+        assert!(text.contains("example.com/login"), "{text}");
+
+        // Still nothing found: written as is, nothing said.
+        let (clean, cid) = store_with_body(tmp.path(), StoreLimits::default(), "", b"plain");
+        let clean_epoch = clean.version().0;
+        let (_, left_out) = export_har(
+            Arc::new(clean),
+            vec![cid],
+            HarCredentials::NoneFound,
+            clean_epoch,
+            tmp.path().join("clean.har"),
+        )
+        .await
+        .unwrap();
+        assert!(!left_out);
+        let text = std::fs::read_to_string(tmp.path().join("clean.har")).unwrap();
+        assert!(text.contains("plain"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn har_export_keeps_credentials_the_user_chose_to_include() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = pending_flow(tmp.path());
+        answer_with_cookie(&store, id);
+        let epoch = store.version().0;
+        let dest = tmp.path().join("with.har");
+        let (_, left_out) = export_har(
+            Arc::clone(&store),
+            vec![id],
+            HarCredentials::Include,
+            epoch,
+            dest.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!left_out);
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(text.contains("late-cookie-value"), "{text}");
+        // "Without credentials" masks them.
+        let masked = tmp.path().join("without.har");
+        export_har(
+            store,
+            vec![id],
+            HarCredentials::Redact,
+            epoch,
+            masked.clone(),
+        )
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(&masked).unwrap();
+        assert!(!text.contains("late-cookie-value"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn har_export_refuses_flows_of_another_store_or_a_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Checked against a loaded session...
+        let (session, id) = pending_flow(tmp.path());
+        let checked = session.version().0;
+        // ...but the live store, with the same ids, is shown when written.
+        let (live, live_id) = pending_flow(&tmp.path().join("live"));
+        answer_with_cookie(&live, live_id);
+        assert_eq!(id, live_id, "ids restart in every store");
+        let dest = tmp.path().join("stale.har");
+        for credentials in [HarCredentials::NoneFound, HarCredentials::Include] {
+            let e = export_har(
+                Arc::clone(&live),
+                vec![id],
+                credentials,
+                checked,
+                dest.clone(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e, TRAFFIC_CHANGED_EXPORT);
+            assert!(!dest.exists(), "nothing written");
+        }
+        // A clear is a change too.
+        session.clear();
+        let e = export_har(
+            session,
+            vec![id],
+            HarCredentials::Include,
+            checked,
+            dest.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e, TRAFFIC_CHANGED_EXPORT);
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn save_session_refuses_a_changed_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _) = pending_flow(tmp.path());
+        let checked = store.version().0;
+        store.clear();
+        let dest = tmp.path().join("s.aemutraffic");
+        let e = save_session_file(store, checked, dest.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(e, TRAFFIC_CHANGED_SAVE);
+        assert!(!dest.exists());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn export_har_replaces_a_link_without_following_it() {
@@ -2023,10 +2266,12 @@ mod tests {
         std::fs::write(&target, "keep me").unwrap();
         let dest = tmp.path().join("link.har");
         std::os::unix::fs::symlink(&target, &dest).unwrap();
+        let epoch = store.version().0;
         export_har(
             Arc::new(store),
             vec![id],
-            CredentialMode::Keep,
+            HarCredentials::Include,
+            epoch,
             dest.clone(),
         )
         .await
@@ -2037,10 +2282,17 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let (store, id) = store_with_body(other.path(), StoreLimits::default(), "", b"x");
         let bad = tmp.path().join("missing").join("out.har");
+        let epoch = store.version().0;
         assert!(
-            export_har(Arc::new(store), vec![id], CredentialMode::Keep, bad)
-                .await
-                .is_err()
+            export_har(
+                Arc::new(store),
+                vec![id],
+                HarCredentials::Include,
+                epoch,
+                bad
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -2055,7 +2307,7 @@ mod tests {
         let path = tmp.path().join("a.aemutraffic");
         let s = Arc::new(store);
         assert_eq!(
-            save_session_file(Arc::clone(&s), path.clone())
+            save_session_file(Arc::clone(&s), s.version().0, path.clone())
                 .await
                 .unwrap(),
             path

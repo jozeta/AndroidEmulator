@@ -328,7 +328,10 @@ impl ViewState {
             Event::Saved { what, path } => {
                 self.push_message(Message::info(crate::panels::saved_text(&what, &path)));
                 // The Traffic tab also says it by the control that saved.
-                if what == aemu_core::SAVED_HAR || what == aemu_core::SAVED_SESSION {
+                if what == aemu_core::SAVED_HAR
+                    || what == aemu_core::SAVED_HAR_LEFT_OUT
+                    || what == aemu_core::SAVED_SESSION
+                {
                     self.window_events
                         .push(WindowEvent::Traffic(Event::Saved { what, path }));
                 }

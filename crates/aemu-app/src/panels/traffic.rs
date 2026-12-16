@@ -17,12 +17,12 @@ use crate::model::{Availability, format_bytes};
 use crate::pickers::Pick;
 use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
-    BodyForm, Command, CredentialCheck, CredentialMode, DECODE_FAILED, DeviceKind, Event, FlowId,
-    FlowQuery, FlowState, FlowStore, FlowSummary, HAR_EXPORT_FAILED, HostIsolation, MAX_CURL_BODY,
-    MAX_QUERY_CHARS, ProxyCommand, QUIC_NEEDS_ROOT, QueryError, SAVED_HAR, SAVED_SESSION,
-    SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, Side, SortKey, Transport, UserError,
-    flows_credential_check, has_secret, sanitize_line, sort_flows, tls_rejected_label,
-    to_curl_checked,
+    BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
+    DeviceKind, Event, FlowId, FlowQuery, FlowState, FlowStore, FlowSummary, HAR_EXPORT_FAILED,
+    HarCredentials, HostIsolation, MAX_CURL_BODY, MAX_QUERY_CHARS, ProxyCommand, QUIC_NEEDS_ROOT,
+    QueryError, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED,
+    SESSION_SAVE_FAILED, Side, SortKey, Transport, UserError, flows_credential_check, has_secret,
+    sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -485,7 +485,7 @@ pub struct TrafficView {
     /// The credentials dialog.
     dialog: Option<CredDialog>,
     /// A credentials check running on a worker thread.
-    checking: Option<Receiver<(Vec<FlowId>, CredentialCheck)>>,
+    checking: Option<Receiver<(Vec<FlowId>, u64, CredentialCheck)>>,
     /// The export or session action whose answer is awaited.
     awaiting: Option<Awaiting>,
     /// What the last export, copy or session action said: `(ok, text)`.
@@ -1041,6 +1041,8 @@ impl TrafficView {
 
     /// Export HAR… of `ids`: first checks them for credentials on a worker
     /// thread (it may read many bodies); `wake` repaints when it is done.
+    /// The export names the store checked (its epoch): the core refuses it
+    /// when another store is shown, or this one was cleared, by then.
     pub fn export_har(&mut self, ids: Vec<FlowId>, wake: Option<egui::Context>) {
         let Some(store) = self.store() else {
             return;
@@ -1050,10 +1052,11 @@ impl TrafficView {
         }
         self.action = None;
         self.dialog = None;
+        let epoch = store.version().0;
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let check = flows_credential_check(&store, &ids, &has_secret);
-            let _ = tx.send((ids, check));
+            let _ = tx.send((ids, epoch, check));
             if let Some(ctx) = wake {
                 ctx.request_repaint();
             }
@@ -1068,17 +1071,20 @@ impl TrafficView {
     }
 
     /// A finished credentials check: the picker, or the dialog first.
-    fn checked(&mut self, ids: Vec<FlowId>, check: CredentialCheck) {
+    /// None found is not a choice to include: the core checks again when
+    /// it writes.
+    fn checked(&mut self, ids: Vec<FlowId>, epoch: u64, check: CredentialCheck) {
         if check.any() {
             self.dialog = Some(CredDialog {
                 found: check.found,
                 unchecked: check.unchecked,
-                action: CredAction::Har(ids),
+                action: CredAction::Har { ids, epoch },
             });
         } else {
             self.pick = Some(Pick::SaveHar {
                 ids,
-                mode: CredentialMode::Keep,
+                credentials: HarCredentials::NoneFound,
+                epoch,
             });
         }
     }
@@ -1089,9 +1095,9 @@ impl TrafficView {
             return;
         };
         match rx.try_recv() {
-            Ok((ids, check)) => {
+            Ok((ids, epoch, check)) => {
                 self.checking = None;
-                self.checked(ids, check);
+                self.checked(ids, epoch, check);
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
@@ -1105,9 +1111,9 @@ impl TrafficView {
     #[cfg(test)]
     pub fn wait_checks(&mut self) {
         if let Some(rx) = self.checking.take()
-            && let Ok((ids, check)) = rx.recv()
+            && let Ok((ids, epoch, check)) = rx.recv()
         {
-            self.checked(ids, check);
+            self.checked(ids, epoch, check);
         }
     }
 
@@ -1126,16 +1132,18 @@ impl TrafficView {
                 self.copy = Some(keep);
                 self.say(true, "Copied as cURL, with credentials");
             }
-            (CredAction::Har(ids), CredChoice::WithoutCredentials) => {
+            (CredAction::Har { ids, epoch }, CredChoice::WithoutCredentials) => {
                 self.pick = Some(Pick::SaveHar {
                     ids,
-                    mode: CredentialMode::Redact,
+                    credentials: HarCredentials::Redact,
+                    epoch,
                 });
             }
-            (CredAction::Har(ids), CredChoice::Include) => {
+            (CredAction::Har { ids, epoch }, CredChoice::Include) => {
                 self.pick = Some(Pick::SaveHar {
                     ids,
-                    mode: CredentialMode::Keep,
+                    credentials: HarCredentials::Include,
+                    epoch,
                 });
             }
         }
@@ -1146,7 +1154,7 @@ impl TrafficView {
     pub fn after_pick(&mut self, pick: &Pick, chosen: bool, refused: Option<&str>) {
         let awaiting = match pick {
             Pick::SaveHar { .. } => Awaiting::Har,
-            Pick::SaveSession => Awaiting::SaveSession,
+            Pick::SaveSession { .. } => Awaiting::SaveSession,
             Pick::OpenSession => Awaiting::OpenSession,
             _ => return,
         };
@@ -1168,6 +1176,10 @@ impl TrafficView {
         match (awaiting, event) {
             (Awaiting::Har, Event::Saved { what, path }) if what == SAVED_HAR => {
                 self.say(true, saved_line(what, path));
+            }
+            (Awaiting::Har, Event::Saved { what, path }) if what == SAVED_HAR_LEFT_OUT => {
+                let line = format!("{}. {CREDENTIALS_LEFT_OUT}", saved_line(SAVED_HAR, path));
+                self.say(true, line);
             }
             (Awaiting::SaveSession, Event::Saved { what, path }) if what == SAVED_SESSION => {
                 self.say(true, saved_line(what, path));
@@ -1394,7 +1406,11 @@ impl TrafficView {
                         .clicked()
                     {
                         self.action = None;
-                        self.pick = Some(Pick::SaveSession);
+                        if let Some(store) = self.store() {
+                            self.pick = Some(Pick::SaveSession {
+                                epoch: store.version().0,
+                            });
+                        }
                     }
                 }
                 Err(why) => {

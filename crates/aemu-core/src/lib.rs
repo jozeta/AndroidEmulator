@@ -70,8 +70,10 @@ pub use logquery::{
     TokenMeaning, log_query_help, parse_log_time_ms, query_tokens, token_meaning,
 };
 pub use proxy::{
-    DECODE_FAILED, HAR_EXPORT_FAILED, HostIsolation, ProxyCommand, QUIC_NEEDS_ROOT, SAVED_HAR,
-    SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, is_our_proxy_value,
+    CREDENTIALS_LEFT_OUT, DECODE_FAILED, HAR_EXPORT_FAILED, HarCredentials, HostIsolation,
+    ProxyCommand, QUIC_NEEDS_ROOT, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION,
+    SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, TRAFFIC_CHANGED_EXPORT, TRAFFIC_CHANGED_SAVE,
+    is_our_proxy_value,
 };
 pub use secrets::*;
 pub use settings::{

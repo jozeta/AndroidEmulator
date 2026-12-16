@@ -1512,9 +1512,11 @@ fn export_har_answers_saved_or_a_proxy_state_error() {
     let mut h = Harness::new();
     h.start(h.options(RUN_FOREVER));
     let dest = h.tmp.path().join("flows.har");
+    let epoch = h.handle().flows().0.version().0;
     h.send(Command::Proxy(ProxyCommand::ExportHar {
         ids: vec![],
-        mode: CredentialMode::Redact,
+        credentials: HarCredentials::Redact,
+        epoch,
         dest: dest.clone(),
     }));
     let e = h.wait_for("the HAR file", |e| matches!(e, Event::Saved { .. }));
@@ -1529,7 +1531,8 @@ fn export_har_answers_saved_or_a_proxy_state_error() {
 
     h.send(Command::Proxy(ProxyCommand::ExportHar {
         ids: vec![],
-        mode: CredentialMode::Keep,
+        credentials: HarCredentials::Include,
+        epoch,
         dest: h.tmp.path().join("no-such-folder").join("x.har"),
     }));
     let e = h.wait_for("the export error", |e| {
@@ -1542,5 +1545,28 @@ fn export_har_answers_saved_or_a_proxy_state_error() {
         unreachable!()
     };
     assert_eq!(error.title, "Couldn't export the HAR file");
+
+    // Checked against a store that is no longer shown (or was cleared):
+    // refused, nothing written.
+    let stale = h.tmp.path().join("stale.har");
+    h.send(Command::Proxy(ProxyCommand::ExportHar {
+        ids: vec![],
+        credentials: HarCredentials::NoneFound,
+        epoch: epoch.wrapping_add(1_000_000),
+        dest: stale.clone(),
+    }));
+    let e = h.wait_for("the refusal", |e| {
+        matches!(e, Event::ProxyState { error: Some(_), .. })
+    });
+    let Event::ProxyState {
+        error: Some(error), ..
+    } = e
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.title, HAR_EXPORT_FAILED);
+    assert_eq!(error.details, TRAFFIC_CHANGED_EXPORT);
+    assert_eq!(error.next_step, "");
+    assert!(!stale.exists());
     h.quit(true);
 }

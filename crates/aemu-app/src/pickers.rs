@@ -1,7 +1,7 @@
 //! Native file pickers (rfd). A picker blocks until the user chooses, so it
 //! runs in the device window's callback after the window's lock is released.
 
-use aemu_core::{Command, CredentialMode, FlowId, ProxyCommand, ToolCommand};
+use aemu_core::{Command, FlowId, HarCredentials, ProxyCommand, ToolCommand};
 use std::path::{Path, PathBuf};
 
 /// Said by the Save session control when the chosen file exists: a session
@@ -16,13 +16,16 @@ pub enum Pick {
     Apks,
     /// Files to copy to the device folder `remote_dir`.
     Push { remote_dir: String },
-    /// Where to write a HAR file of the flows `ids`.
+    /// Where to write a HAR file of the flows `ids`, checked in the store
+    /// at `epoch`.
     SaveHar {
         ids: Vec<FlowId>,
-        mode: CredentialMode,
+        credentials: HarCredentials,
+        epoch: u64,
     },
-    /// Where to save the traffic shown as a session file.
-    SaveSession,
+    /// Where to save the traffic shown (the store at `epoch`) as a session
+    /// file.
+    SaveSession { epoch: u64 },
     /// A session file to open.
     OpenSession,
 }
@@ -32,7 +35,7 @@ impl Pick {
     pub fn is_traffic(&self) -> bool {
         matches!(
             self,
-            Pick::SaveHar { .. } | Pick::SaveSession | Pick::OpenSession
+            Pick::SaveHar { .. } | Pick::SaveSession { .. } | Pick::OpenSession
         )
     }
 }
@@ -53,7 +56,7 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .set_file_name("traffic.har")
             .save_file()
             .map(|p| vec![p]),
-        Pick::SaveSession => dialog
+        Pick::SaveSession { .. } => dialog
             .set_title("Save traffic session")
             .add_filter("Traffic session", &["aemutraffic"])
             .set_file_name("traffic.aemutraffic")
@@ -73,7 +76,7 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
 /// offered to replace it).
 pub fn refusal(pick: &Pick, paths: &[PathBuf]) -> Option<&'static str> {
     match (pick, paths.first()) {
-        (Pick::SaveSession, Some(p)) if exists(p) => Some(SESSION_EXISTS),
+        (Pick::SaveSession { .. }, Some(p)) if exists(p) => Some(SESSION_EXISTS),
         _ => None,
     }
 }
@@ -101,21 +104,31 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
             },
         }],
         Pick::Push { .. } => vec![],
-        Pick::SaveHar { ids, mode } => paths
+        Pick::SaveHar {
+            ids,
+            credentials,
+            epoch,
+        } => paths
             .into_iter()
             .take(1)
             .map(|dest| {
                 Command::Proxy(ProxyCommand::ExportHar {
                     ids: ids.clone(),
-                    mode: *mode,
+                    credentials: *credentials,
+                    epoch: *epoch,
                     dest,
                 })
             })
             .collect(),
-        Pick::SaveSession => paths
+        Pick::SaveSession { epoch } => paths
             .into_iter()
             .take(1)
-            .map(|p| Command::Proxy(ProxyCommand::SaveSession(p)))
+            .map(|dest| {
+                Command::Proxy(ProxyCommand::SaveSession {
+                    epoch: *epoch,
+                    dest,
+                })
+            })
             .collect(),
         Pick::OpenSession => paths
             .into_iter()
