@@ -104,7 +104,7 @@ pub fn editor_for(h: &HeldView) -> RawEditor {
 /// Characters that don't show but are sent: invisible format characters
 /// (direction overrides, zero-width) and control characters other than
 /// line ends and tabs.
-fn invisible_count(text: &str) -> usize {
+pub(super) fn invisible_count(text: &str) -> usize {
     text.chars()
         .filter(|&c| is_invisible_format(c) || (c.is_control() && !matches!(c, '\r' | '\n' | '\t')))
         .count()

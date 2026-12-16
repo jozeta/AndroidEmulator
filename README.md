@@ -451,7 +451,8 @@ read-only" while live traffic keeps recording, and **Close session** goes back t
 export, copy or save did, or why it failed, shows right under these buttons.
 
 **Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
-**Flows** (the table) and **Intercept** (with the number waiting, such as "Intercept · 3"). In the
+**Flows** (the table), **Intercept** (with the number waiting, such as "Intercept · 3") and
+**Repeater** (see below). In the
 Intercept view switch **Intercept** on (the device must be running, and only traffic through the
 proxy can be paused): matching requests then wait in the queue instead of going on, each row saying
 what it is, the app and when it goes on by itself ("→ GET host/path · app · forwards in 1:32", a
@@ -529,6 +530,36 @@ the start of its Path cell (**↻** marks one you sent yourself) and `is:edited`
 inspector says "Edited by rules: <names>" or "Edited by you" (an Intercept edit), what happened at
 a pause ("Request auto-forwarded after 2 min"), and on the Headers, Cookies, Body and Raw tabs an
 **Original** / **Edited** switch per side shows what the device or server sent and what went on.
+
+**Resend and modify requests (Repeater).** In the Flows table right-click a request and choose
+**Send to Repeater**, or click **Send to Repeater** next to the request line in the inspector (not
+offered for CONNECT tunnels). The **Repeater** view opens in the strip at the top of the Traffic tab
+with a new tab named after the request ("POST api.example.com"); **New tab** opens an empty one.
+Each tab has:
+
+| Field | Default | What it does |
+|---|---|---|
+| Target | the flow's `https://host[:port]` | The only place the server is named: `http://` or `https://`, a host name (its `xn--` form if it isn't ASCII) or an IP address (IPv6 in brackets, `https://[::1]:8443`) and an optional port; no path, user name or password. A problem shows under the field as you type |
+| Request | the flow's request line and headers | The raw head as text. The request line takes a path (`/login?next=%2F`) or `*`; a full URL there is refused ("the server goes in the Target field"), and so is CONNECT. A `Host` header is sent as written but never picks the server: when it names another one than the Target, the line "The Host header says <x>; the request goes to <y>" shows under the Target. Invisible characters in the request are counted under it |
+| Body | the flow's body as text | A text body is edited in its own field. A binary body (or one not stored whole) stays in the flow store and is sent as it is: the note "The stored body of flow N (… bytes) is sent as it is" stands for it, with **Use a text body instead**. It is read from the traffic shown, so it can't be sent once the traffic shown changes (a session opened or closed) |
+| Update Content-Length | on | Sets `Content-Length` to the body's length when sending (and drops `Transfer-Encoding`) |
+| Timeout | 30 s | How long the whole exchange may take, 1 to 180 seconds |
+
+**Send** (⌘/Ctrl+Enter, with the cursor in the tab's fields or nowhere) sends the request through the
+proxy's own connection code, so the same rules apply as to the device's traffic: this computer, link-local
+addresses and the app's own ports are refused, and the upstream proxy and server certificate checks of
+**Settings → Proxy** are used. While it waits, **Cancel** stops waiting (the request may already have
+reached the server). Under the request the response shows: the status line, its size, the time and the
+protocol, the flow number, the headers and the body as plain text (the first 256 KiB; a binary body
+shows only its size), indented with **Pretty JSON**. **◀** and **▶** walk the tab's last 20 sends, each
+with its request back in the fields; **Copy as cURL** copies the request as sent (asking first when it
+holds credentials). Every send is recorded as a flow on the window's device, marked **↻** in the Path
+cell and found with `is:sent`. Double-click a tab (or right-click it and choose **Rename**) to rename it,
+**×** closes it (a send under way is cancelled). Limits: 20 tabs per window, one send at a time per tab,
+at most 4 at once per window and at least 250 ms between a window's sends ("Wait a moment between
+sends"), request bodies up to 1 MiB, responses kept up to 4 MiB (older bodies in a tab's history are let
+go past 8 MiB; the flow keeps them). Tabs live in memory only: they are gone when the window closes or
+the app quits, which also cancels their sends.
 
 **Send traffic to Burp, mitmproxy or HTTP Toolkit.** Open **Settings** in the library footer and, under
 **Proxy**, choose the tool as the upstream proxy (Burp Suite and mitmproxy listen on

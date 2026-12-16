@@ -27,6 +27,7 @@ mod logevents;
 mod logquery;
 mod media;
 mod proxy;
+mod repeater;
 mod rules;
 mod secrets;
 mod settings;
@@ -68,6 +69,7 @@ pub use aemu_proxy::{
 /// Session files, for the UI's tests (a read-only store); the app itself
 /// saves and loads them through `ProxyCommand`.
 pub use aemu_proxy::{LoadReport, SessionError, load_session, save_session};
+pub use aemu_proxy::{MAX_SEND_TIMEOUT, SendTarget};
 pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
     UserError,
@@ -100,6 +102,10 @@ pub use proxy::{
     ProxyCommand, QUIC_NEEDS_ROOT, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION,
     SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, TRAFFIC_CHANGED_EXPORT, TRAFFIC_CHANGED_SAVE,
     is_our_proxy_value,
+};
+pub use repeater::{
+    MAX_REPEATER_BODY, MAX_WINDOW_SENDS, MIN_SEND_GAP, REPEATER_SEND_FAILED, RepeaterBody,
+    RepeaterCommand, RepeaterRequest, RepeaterResponse, WAIT_BETWEEN_SENDS, parse_target,
 };
 pub use rules::{MAX_RULE_TEST_TEXT, MatchReplaceSettings, RuleTestResult, RulesCommand};
 pub use secrets::*;
@@ -404,6 +410,14 @@ pub enum Event {
     CaptureFailed {
         path: PathBuf,
         error: UserError,
+    },
+    /// The answer to `RepeaterCommand::Send` for tab `tab` of window
+    /// `window`: the server's response, or why it wasn't sent or failed.
+    /// A cancelled send has none.
+    RepeaterResult {
+        window: String,
+        tab: u64,
+        result: Result<RepeaterResponse, UserError>,
     },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.

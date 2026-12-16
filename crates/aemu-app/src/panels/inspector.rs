@@ -336,7 +336,7 @@ pub fn form_fields(body: &[u8], content_type: &str) -> Option<Vec<(String, Strin
 
 /// Whether `bytes` is text: UTF-8 (a character cut at the page's end is
 /// fine) without NUL.
-fn is_text(bytes: &[u8]) -> bool {
+pub(super) fn is_text(bytes: &[u8]) -> bool {
     !bytes.contains(&0)
         && match std::str::from_utf8(bytes) {
             Ok(_) => true,
@@ -345,7 +345,7 @@ fn is_text(bytes: &[u8]) -> bool {
 }
 
 /// Text made plain for drawing, its long lines broken into pieces first.
-fn plain_body(text: &str) -> String {
+pub(super) fn plain_body(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for (n, line) in text.split('\n').enumerate() {
         if n > 0 {
@@ -587,6 +587,8 @@ pub struct Inspector {
     original_view: Option<OriginalView>,
     /// The Intercept auto-forward time, for "Auto-forwarded after N min".
     pub auto_forward_secs: u16,
+    /// "Send to Repeater" was clicked for this flow.
+    send_to_repeater: Option<FlowId>,
     /// What was read and built (tests).
     #[cfg(test)]
     pub work: Work,
@@ -621,6 +623,7 @@ impl Default for Inspector {
             original: [false; 2],
             original_view: None,
             auto_forward_secs: aemu_core::InterceptSettings::default().auto_forward_secs,
+            send_to_repeater: None,
             #[cfg(test)]
             work: Work::default(),
         }
@@ -628,6 +631,11 @@ impl Default for Inspector {
 }
 
 impl Inspector {
+    /// The flow whose "Send to Repeater" was clicked (once).
+    pub fn take_send_to_repeater(&mut self) -> Option<FlowId> {
+        self.send_to_repeater.take()
+    }
+
     /// Forgets what was read.
     fn drop_cache(&mut self) {
         self.detail = None;
@@ -926,8 +934,21 @@ impl Inspector {
         let p = theme::palette_of(ui);
         // The request line heads every tab (method, full URL, version).
         let line = request_line(&d.summary);
-        ui.add(Label::new(RichText::new(line.as_str()).monospace().strong()).truncate())
-            .on_hover_text(line.as_str());
+        let size = vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(egui::Align::Center), |ui| {
+            if is_http_request(&d.summary)
+                && ui
+                    .small_button(SEND_TO_REPEATER)
+                    .on_hover_text(
+                        "Open this request in a new Repeater tab to edit and send it again",
+                    )
+                    .clicked()
+            {
+                self.send_to_repeater = self.flow;
+            }
+            ui.add(Label::new(RichText::new(line.as_str()).monospace().strong()).truncate())
+                .on_hover_text(line.as_str());
+        });
         edit_facts(ui, &d, self.auto_forward_secs, &p);
         ui.horizontal_wrapped(|ui| {
             for tab in InspectTab::ALL {
@@ -1424,6 +1445,15 @@ fn http_version(s: &aemu_core::FlowSummary) -> Option<&'static str> {
         Some(aemu_core::Protocol::Http2) => "HTTP/2",
         _ => "HTTP/1.1",
     })
+}
+
+/// The inspector's and the row menu's button.
+pub const SEND_TO_REPEATER: &str = "Send to Repeater";
+
+/// Whether flow `s` is an HTTP request the Repeater can send again (not a
+/// tunnel).
+pub fn is_http_request(s: &aemu_core::FlowSummary) -> bool {
+    !s.method.eq_ignore_ascii_case("CONNECT") && (s.path.starts_with('/') || s.path == "*")
 }
 
 /// The request line: method, full URL and HTTP version (plain, cut).
@@ -2427,6 +2457,56 @@ mod tests {
         i.side = Side::Response;
         i.ensure_body(&s);
         assert!(matches!(i.preview, Preview::None), "{:?}", i.preview);
+    }
+
+    #[test]
+    fn send_to_repeater_from_the_inspector_opens_the_repeater() {
+        use crate::panels::traffic::TrafficMode;
+        use aemu_core::{RepeaterCommand, RepeaterResponse};
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "api.test", vec![h("Accept", "*/*")]);
+        let mut v = view(&s, 1);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        click(&mut v, SEND_TO_REPEATER);
+        assert_eq!(v.mode(), TrafficMode::Repeater);
+        let t = v.repeater.open_tab().expect("a tab");
+        assert_eq!(t.target, "https://api.test");
+        assert!(t.editor.head.starts_with("GET /x?q=1 HTTP/1.1\r\n"));
+        // Its send, its answer (another window's is not for it) and Copy
+        // as cURL of the recorded flow.
+        let (out, _) = click(&mut v, "Send");
+        let [Command::Repeater(RepeaterCommand::Send { window, tab, .. })] = out.as_slice() else {
+            panic!("{out:?}");
+        };
+        assert_eq!(window, "d");
+        let answer = |w: &str| Event::RepeaterResult {
+            window: w.into(),
+            tab: *tab,
+            result: Ok(RepeaterResponse {
+                flow: Some(id),
+                head: "HTTP/1.1 418 I'm a teapot\r\n".into(),
+                body: Vec::new(),
+                body_len: 0,
+                truncated: false,
+                elapsed_ms: 5,
+                protocol: aemu_core::Protocol::Http1,
+            }),
+        };
+        v.on_event("d", &answer("other"));
+        assert!(!drawn(&mut v).contains(&"HTTP/1.1 418 I'm a teapot".to_owned()));
+        v.on_event("d", &answer("d"));
+        assert!(drawn(&mut v).contains(&"HTTP/1.1 418 I'm a teapot".to_owned()));
+        click(&mut v, "Copy as cURL");
+        let copied = v.take_copy().expect("copied");
+        assert!(copied.starts_with("curl "), "{copied}");
+        // A tunnel offers no Send to Repeater.
+        assert!(!is_http_request(&aemu_core::FlowSummary {
+            method: "CONNECT".into(),
+            path: String::new(),
+            ..s.detail(id).unwrap().summary
+        }));
     }
 
     #[test]

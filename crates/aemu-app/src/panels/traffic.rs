@@ -11,9 +11,11 @@ use super::capture::CaptureView;
 use super::certs::{CertSection, DeviceFacts};
 use super::inspector::{
     CRED_FOUND, CRED_UNCHECKED, CredAction, CredChoice, CredDialog, GONE, Inspector, QUIC_LABEL,
+    SEND_TO_REPEATER, is_http_request,
 };
 use super::intercept::InterceptView;
 use super::listnav::ListNav;
+use super::repeater::RepeaterView;
 use super::rules::{self, RulesSection};
 use super::table::{self, Col, Spec, mono};
 use super::traffic_filters::{self as filt, End, Unit};
@@ -579,7 +581,7 @@ fn columns_menu(ui: &mut Ui, on: &[usize]) -> Option<ColAction> {
 /// The views of the Traffic tab (the strip at its top). Only those in
 /// [`TrafficMode::SHOWN`] are offered; the others come with their tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Repeater and the rest come with their tasks.
+#[allow(dead_code)] // Findings and the rest come with their tasks.
 pub enum TrafficMode {
     #[default]
     Flows,
@@ -593,7 +595,11 @@ pub enum TrafficMode {
 
 impl TrafficMode {
     /// The views the strip offers.
-    pub const SHOWN: [TrafficMode; 2] = [TrafficMode::Flows, TrafficMode::Intercept];
+    pub const SHOWN: [TrafficMode; 3] = [
+        TrafficMode::Flows,
+        TrafficMode::Intercept,
+        TrafficMode::Repeater,
+    ];
 
     /// The strip's label.
     pub fn label(self) -> &'static str {
@@ -613,6 +619,7 @@ impl TrafficMode {
         match self {
             TrafficMode::Flows => "The recorded requests and responses",
             TrafficMode::Intercept => "Paused requests, to edit, forward or drop",
+            TrafficMode::Repeater => "Edit requests and send them again",
             _ => "",
         }
     }
@@ -690,6 +697,7 @@ enum RowAction {
     CopyCurl,
     ExportHar,
     PauseLike,
+    SendToRepeater,
 }
 
 #[derive(Debug)]
@@ -795,6 +803,8 @@ pub struct TrafficView {
     pub intercept: InterceptView,
     /// The Match & Replace section (a footer row).
     pub rules: RulesSection,
+    /// The Repeater view (its tabs live as long as this window).
+    pub repeater: RepeaterView,
     /// The device's held items (light views) as last pulled.
     held: Vec<HeldView>,
     /// Only the count was pulled since the list changed: the list is to
@@ -943,6 +953,7 @@ impl Default for TrafficView {
             mode: TrafficMode::Flows,
             intercept: InterceptView::default(),
             rules: RulesSection::default(),
+            repeater: RepeaterView::default(),
             held: Vec::new(),
             list_stale: false,
             intercept_drawn: None,
@@ -1035,6 +1046,18 @@ impl TrafficView {
             out.push(Command::Intercept(InterceptCommand::On(id.to_string())));
         }
         self.set_mode(TrafficMode::Intercept);
+    }
+
+    /// Send to Repeater: flow `id` of the store shown opens in a new
+    /// Repeater tab, which shows; a refusal is said on the action line.
+    pub fn send_to_repeater(&mut self, id: FlowId) {
+        let Some((store, epoch)) = self.source.clone() else {
+            return;
+        };
+        match self.repeater.open_flow(&store, epoch, id) {
+            Ok(()) => self.set_mode(TrafficMode::Repeater),
+            Err(why) => self.say(false, why),
+        }
     }
 
     /// Forgets every row (another store, or the store was cleared).
@@ -1809,6 +1832,7 @@ impl TrafficView {
             | Event::InterceptRefused { .. }
             | Event::InterceptSettings(_) => self.intercept.on_event(device, event),
             Event::RulesState { .. } | Event::RuleTest { .. } => self.rules.on_event(event),
+            Event::RepeaterResult { .. } => self.repeater.on_event(device, event),
             Event::Captures { .. }
             | Event::CaptureRecorder { .. }
             | Event::CaptureSummary { .. }
@@ -2192,6 +2216,20 @@ impl TrafficView {
             self.hand_off(ui, pick);
             return;
         }
+        if self.mode == TrafficMode::Repeater {
+            self.dialog_ui(ui);
+            if let Some((ok, text)) = &self.action {
+                let p = crate::theme::palette_of(ui);
+                let color = if *ok { p.muted } else { p.bad_text };
+                ui.add(Label::new(RichText::new(text.as_str()).color(color)).wrap());
+            }
+            self.repeater.ui(ui, id, out);
+            if let Some(flow) = self.repeater.take_curl() {
+                self.copy_curl(flow);
+            }
+            self.hand_off(ui, pick);
+            return;
+        }
         if read_only {
             self.session_banner(ui, out);
         }
@@ -2349,6 +2387,9 @@ impl TrafficView {
             }
         }
         });
+        if let Some(flow) = self.inspector.take_send_to_repeater() {
+            self.send_to_repeater(flow);
+        }
         let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
         self.footer(&mut footer, id, facts, kind, body, out);
         ui.advance_cursor_after_rect(full);
@@ -2839,8 +2880,14 @@ impl TrafficView {
                 (RowAction::CopyCurl, "Copy as cURL (bash/zsh)"),
                 (RowAction::ExportHar, "Export selected as HAR…"),
                 (RowAction::PauseLike, "Pause requests like this"),
+                (RowAction::SendToRepeater, SEND_TO_REPEATER),
             ] {
                 if action == RowAction::PauseLike && !live {
+                    continue;
+                }
+                if action == RowAction::SendToRepeater
+                    && !shown.get(row).is_some_and(|&i| is_http_request(&rows[i]))
+                {
                     continue;
                 }
                 if ui.button(label).clicked() {
@@ -2912,6 +2959,7 @@ impl TrafficView {
                     let row = self.rows[i].clone();
                     self.pause_like_this(id, &row, out);
                 }
+                RowAction::SendToRepeater => self.send_to_repeater(flow),
             }
         }
         self.column_action(col_action, out);
@@ -4619,10 +4667,14 @@ mod tests {
         assert_eq!(v.mode(), TrafficMode::Intercept);
         click_text(&mut v, DeviceKind::Research, "Flows");
         assert_eq!(v.mode(), TrafficMode::Flows);
-        // Only Flows and Intercept are offered.
+        // Flows, Intercept and Repeater are offered.
         assert_eq!(
             TrafficMode::SHOWN,
-            [TrafficMode::Flows, TrafficMode::Intercept]
+            [
+                TrafficMode::Flows,
+                TrafficMode::Intercept,
+                TrafficMode::Repeater
+            ]
         );
     }
 

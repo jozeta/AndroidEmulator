@@ -239,6 +239,8 @@ pub(crate) struct Proxy {
     pub(crate) rules: crate::rules::Switch,
     /// Each window's body search.
     pub(crate) searches: Arc<crate::flowsearch::Searches>,
+    /// Each window's Repeater sends.
+    pub(crate) repeaters: Arc<crate::repeater::Repeaters>,
 }
 
 impl Proxy {
@@ -269,6 +271,7 @@ impl Proxy {
             intercept: crate::intercept::Switches::default(),
             rules: crate::rules::Switch::default(),
             searches: Arc::default(),
+            repeaters: Arc::default(),
         }
     }
 
@@ -324,6 +327,23 @@ impl Proxy {
     /// The Match & Replace rules every listener applies (`None`: none).
     pub(crate) fn set_rules(&self, rules: Option<Arc<aemu_proxy::RuleSet>>) {
         self.engine.set_rules(rules);
+    }
+
+    /// Sends one request through the engine (see `ProxyEngine::send`).
+    pub(crate) fn send(
+        &self,
+        req: aemu_proxy::SendRequest,
+    ) -> impl Future<Output = Result<aemu_proxy::SendResult, aemu_proxy::SendError>>
+    + Send
+    + 'static
+    + use<> {
+        self.engine.send(req)
+    }
+
+    /// The engine (tests: loopback servers).
+    #[cfg(test)]
+    pub(crate) fn engine(&self) -> &ProxyEngine {
+        &self.engine
     }
 
     /// The store the UI is shown now (live or a loaded session).
@@ -1257,10 +1277,11 @@ pub(crate) fn is_on(core: &SharedCore, device: &str) -> bool {
     core.proxy.is_on(device)
 }
 
-/// The device's window closed: its body search ends, Intercept goes off at
-/// once, its proxy in the background.
+/// The device's window closed: its body search and Repeater sends end,
+/// Intercept goes off at once, its proxy in the background.
 pub(crate) fn window_closed(core: &SharedCore, device: &str) {
     core.proxy.searches.close(device);
+    core.proxy.repeaters.close(device);
     crate::intercept::off(core, device);
     crate::hsts::off(core, device);
     if core.proxy.is_on(device) {
@@ -1292,6 +1313,7 @@ pub(crate) fn device_gone(core: &SharedCore, device: &str) {
 pub(crate) async fn quit(core: &SharedCore) {
     core.proxy.closing.store(true, Ordering::SeqCst);
     core.proxy.searches.quit().await;
+    core.proxy.repeaters.quit().await;
     // Every held item is released before any listener stops.
     crate::intercept::quit(core);
     let on: Vec<String> = core.proxy.devices().keys().cloned().collect();
