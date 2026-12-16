@@ -49,6 +49,10 @@ pub const QUIC_LABEL: &str = "QUIC (not decrypted)";
 /// Shown on a file whose device writes it now.
 pub const CAPTURING: &str = "Capturing";
 const RUNNING_DELETE: &str = "The device is writing this capture: stop it first";
+const RUNNING_SUMMARIZE: &str = "The device is still writing this capture";
+/// A file whose device was already running when the app started: it may
+/// still be written.
+pub const MAYBE_RECORDING: &str = "May still be recording; stop the device first";
 const NAME_CHARS: usize = 120;
 const DNS_CHARS: usize = 120;
 
@@ -143,10 +147,23 @@ pub fn file_label(f: &CaptureFile) -> String {
     }
 }
 
-/// Delete is off for a capture its device still writes.
+/// Delete is off for a capture its device still (or may still) writes.
 pub fn delete_availability(f: &CaptureFile) -> Availability {
     if f.running {
         Err(RUNNING_DELETE)
+    } else if f.maybe_running {
+        Err(MAYBE_RECORDING)
+    } else {
+        Ok(())
+    }
+}
+
+/// Summarize is off for a capture its device still (or may still) writes.
+pub fn summarize_availability(f: &CaptureFile) -> Availability {
+    if f.running {
+        Err(RUNNING_SUMMARIZE)
+    } else if f.maybe_running {
+        Err(MAYBE_RECORDING)
     } else {
         Ok(())
     }
@@ -302,12 +319,7 @@ impl CaptureView {
                 self.cancel(out);
             }
         } else {
-            let can = if f.running {
-                Err("The device is still writing this capture")
-            } else {
-                Ok(())
-            };
-            if action_button(ui, "Summarize", can) {
+            if action_button(ui, "Summarize", summarize_availability(f)) {
                 self.summarize(&f.path, out);
             }
         }
@@ -433,6 +445,7 @@ mod tests {
             size: 2048,
             modified,
             running,
+            maybe_running: false,
         }
     }
 
@@ -596,6 +609,51 @@ mod tests {
         let out = click(&ctx, &mut v, confirm.center());
         assert!(
             matches!(out.as_slice(), [Command::Capture(CaptureCommand::Delete(p))] if *p == done.path),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn a_capture_that_may_still_be_recording_is_off_until_the_device_stops() {
+        let mut maybe = file("d-20261216-100000.pcap", 300, false);
+        maybe.maybe_running = true;
+        assert_eq!(summarize_availability(&maybe), Err(MAYBE_RECORDING));
+        assert_eq!(delete_availability(&maybe), Err(MAYBE_RECORDING));
+        assert_eq!(
+            MAYBE_RECORDING,
+            "May still be recording; stop the device first"
+        );
+        let running = file("d-20261215-100000.pcap", 200, true);
+        assert!(summarize_availability(&running).is_err());
+
+        // Neither button does anything while the list says so.
+        let ctx = egui::Context::default();
+        let mut v = CaptureView::new();
+        pass(&ctx, &mut v, vec![]);
+        listed(&mut v, vec![maybe.clone()]);
+        let (_, texts) = pass(&ctx, &mut v, vec![]);
+        let at = |texts: &[(String, egui::Rect)], label: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+                .1
+                .center()
+        };
+        assert!(click(&ctx, &mut v, at(&texts, "Summarize")).is_empty());
+        assert!(click(&ctx, &mut v, at(&texts, "Delete…")).is_empty());
+        assert_eq!(v.confirm_delete, None);
+
+        // After the device stops the core lists it again, no longer busy.
+        let mut done = maybe.clone();
+        done.maybe_running = false;
+        listed(&mut v, vec![done.clone()]);
+        assert_eq!(summarize_availability(&v.files()[0]), Ok(()));
+        assert_eq!(delete_availability(&v.files()[0]), Ok(()));
+        let (_, texts) = pass(&ctx, &mut v, vec![]);
+        let out = click(&ctx, &mut v, at(&texts, "Summarize"));
+        assert!(
+            matches!(out.as_slice(), [Command::Capture(CaptureCommand::Summarize(p))] if *p == done.path),
             "{out:?}"
         );
     }

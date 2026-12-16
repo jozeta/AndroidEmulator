@@ -2070,7 +2070,88 @@ mod unix {
         let e = capture_failed(&mut h, &file);
         assert!(e.title.contains("in use"), "{e:?}");
         assert!(file.exists());
+        // The core refuses to summarise it too (not only the UI).
+        h.send(Command::Capture(CaptureCommand::Summarize(file.clone())));
+        let e = capture_failed(&mut h, &file);
+        assert!(e.title.contains("in use"), "{e:?}");
+        assert!(
+            !h.seen
+                .iter()
+                .any(|e| matches!(e, Event::CaptureSummary { .. }))
+        );
         h.quit(true);
+    }
+
+    #[test]
+    fn stopping_a_device_lists_its_capture_as_done() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options_logging_argv());
+        start_capture(&mut h, &id);
+        h.send(Command::StopDevice(id.clone()));
+        // A fresh list comes by itself once the run has ended (it may come
+        // before or after the device list saying Stopped).
+        let want = id.clone();
+        let done = move |e: &Event| {
+            matches!(e, Event::Captures { device, files } if *device == want
+                && files.iter().all(|f| !f.running && !f.maybe_running))
+        };
+        let e = match h.seen.iter().find(|e| done(e)) {
+            Some(e) => e.clone(),
+            None => h.wait_for("the list after the stop", &done),
+        };
+        let Event::Captures { files, .. } = e else {
+            unreachable!()
+        };
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        assert_eq!(files.len(), 1, "{files:?}");
+        h.quit(true);
+    }
+
+    #[test]
+    fn newest_capture_of_an_attached_device_may_still_be_recording() {
+        let names = ["20261214-100000", "20261215-100000"];
+        let a = Attached::prepared(&[], 0.0, |h, id| {
+            for (i, stamp) in names.iter().enumerate() {
+                let p = h.paths.captures.join(format!("{id}-{stamp}.pcap"));
+                std::fs::write(&p, b"").unwrap();
+                let t = std::time::SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(1_000_000 + i as u64 * 100);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(t)
+                    .unwrap();
+            }
+        });
+        let mut h_owned = a;
+        let id = h_owned.id.clone();
+        let h = &mut h_owned.h;
+        let newest = h.paths.captures.join(format!("{id}-{}.pcap", names[1]));
+        let older = h.paths.captures.join(format!("{id}-{}.pcap", names[0]));
+        let files = listed(h, &id);
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert_eq!(files[0].path.file_name(), newest.file_name());
+        assert!(files[0].maybe_running && !files[0].running, "{files:?}");
+        assert!(!files[1].maybe_running && !files[1].running, "{files:?}");
+        for cmd in [
+            CaptureCommand::Summarize(newest.clone()),
+            CaptureCommand::Delete(newest.clone()),
+        ] {
+            h.send(Command::Capture(cmd));
+            let e = capture_failed(h, &newest);
+            assert!(e.title.contains("may still be recording"), "{e:?}");
+        }
+        assert!(newest.exists());
+        // The older one is free.
+        h.send(Command::Capture(CaptureCommand::Delete(older.clone())));
+        let want = id.clone();
+        h.wait_for("the list after the delete", |e| {
+            matches!(e, Event::Captures { device, files } if *device == want && files.len() == 1)
+        });
+        assert!(!older.exists());
+        h_owned.end();
     }
 
     #[test]

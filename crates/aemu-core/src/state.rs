@@ -126,6 +126,9 @@ pub(crate) struct Live {
     pub db_copies: Vec<crate::tools::DbCopy>,
     /// The raw capture file this run writes (started with capture).
     pub capture: Option<std::path::PathBuf>,
+    /// This app started the run, so `capture` is known (an attached
+    /// device may have been started with capture by an earlier run).
+    pub capture_known: bool,
 }
 
 /// A running transfer: the way to cancel it and the key of the action for
@@ -219,6 +222,7 @@ impl Live {
             transfers: Default::default(),
             db_copies: Vec::new(),
             capture: None,
+            capture_known: false,
         }
     }
 

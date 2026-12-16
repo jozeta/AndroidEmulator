@@ -102,6 +102,7 @@ fn finish_stopped(core: &SharedCore, id: &str) {
     // The entry leaves the map first, so its copies are deleted (with the
     // rest of it) without the live lock.
     let removed = core.live().remove(id);
+    let relist = removed.as_ref().is_some_and(capture_may_change);
     let lost = removed.and_then(|mut l| {
         let lost = l.recording.is_some().then(|| l.display_name.clone());
         drop(l.disconnect());
@@ -114,20 +115,29 @@ fn finish_stopped(core: &SharedCore, id: &str) {
     core.frames.remove(id);
     crate::proxy::device_gone(core, id);
     core.emit_devices();
+    if relist {
+        crate::capture::emit_list(core, id.to_string());
+    }
+}
+
+/// Whether the end of this run changes what the device's capture list
+/// says (a capture it wrote, or one it may have written).
+fn capture_may_change(l: &Live) -> bool {
+    l.capture.is_some() || !l.capture_known
 }
 
 /// Marks the device failed, reports `err` and tells the UI.
 fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
-    let (lost, copies) = {
+    let (lost, copies, relist) = {
         let mut live = core.live();
         match live.get_mut(id) {
             Some(l) => {
                 let lost = l.recording.is_some().then(|| l.display_name.clone());
                 let copies = l.disconnect();
                 l.state = RunState::Failed(state_text.to_string());
-                (lost, copies)
+                (lost, copies, capture_may_change(l))
             }
-            None => (None, Vec::new()),
+            None => (None, Vec::new(), false),
         }
     };
     // Deleted after the lock is let go.
@@ -139,6 +149,9 @@ fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
         report_lost_recording(core, &name, "the emulator stopped".into());
     }
     core.emit_devices();
+    if relist {
+        crate::capture::emit_list(core, id.to_string());
+    }
 }
 
 /// Starts a device: checks and registers it now, then boots it in the
@@ -164,10 +177,9 @@ pub(crate) fn start_device(
                 "",
             ));
         }
-        live.insert(
-            id.to_string(),
-            Live::new(RunState::Starting, avd.display_name.clone(), tx),
-        );
+        let mut entry = Live::new(RunState::Starting, avd.display_name.clone(), tx);
+        entry.capture_known = true;
+        live.insert(id.to_string(), entry);
     }
     core.emit_devices();
     tokio::spawn(run_spawned(

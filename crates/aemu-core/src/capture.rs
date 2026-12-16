@@ -45,6 +45,10 @@ pub struct CaptureFile {
     pub modified: i64,
     /// The device runs and writes this file now.
     pub running: bool,
+    /// Its device runs but its capture file isn't known (it was running
+    /// before the app started), and this is the device's newest file: it
+    /// may still be written.
+    pub maybe_running: bool,
 }
 
 const EXT: &str = "pcap";
@@ -160,22 +164,57 @@ pub(crate) fn checked(paths: &AppPaths, path: &Path) -> Result<PathBuf, UserErro
     Ok(real)
 }
 
-/// The capture file names that devices write now.
-fn running_names(core: &SharedCore) -> Vec<std::ffi::OsString> {
-    core.live()
-        .values()
-        .filter(|l| is_active(&l.state))
-        .filter_map(|l| l.capture.as_ref()?.file_name().map(|n| n.to_os_string()))
-        .collect()
+/// Which captures devices may be writing now.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct InUse {
+    /// The file names that running devices of this app run write.
+    running: Vec<std::ffi::OsString>,
+    /// Running devices whose capture isn't known (attached at startup: an
+    /// earlier run may have started them with capture). Their newest file
+    /// may still be written.
+    unknown: Vec<String>,
+}
+
+fn in_use(core: &SharedCore) -> InUse {
+    let mut u = InUse::default();
+    for (id, l) in core.live().iter().filter(|(_, l)| is_active(&l.state)) {
+        if let Some(name) = l.capture.as_ref().and_then(|c| c.file_name()) {
+            u.running.push(name.to_os_string());
+        } else if !l.capture_known {
+            u.unknown.push(id.clone());
+        }
+    }
+    u
+}
+
+/// Why the capture at `real` (checked) can't be summarised or deleted now.
+fn busy_reason(dir: &Path, u: &InUse, real: &Path, verb: &str) -> Option<UserError> {
+    let name = real.file_name()?;
+    if u.running.iter().any(|r| r == name) {
+        return Some(uerr(
+            "This capture is in use",
+            format!("Stop the device before you {verb} the capture it writes."),
+            "",
+        ));
+    }
+    let device = device_of(name.to_str()?)?;
+    let newest = list_files(dir, device, u).into_iter().next()?;
+    (newest.maybe_running && newest.path.file_name() == Some(name)).then(|| {
+        uerr(
+            "This capture may still be recording",
+            format!(
+                "Its device was already running when the app started. Stop the device \
+                 before you {verb} it."
+            ),
+            "",
+        )
+    })
 }
 
 /// Device `device`'s capture files, newest first. Links and anything but
 /// regular files are left out.
-pub(crate) fn list_files(
-    dir: &Path,
-    device: &str,
-    running: &[std::ffi::OsString],
-) -> Vec<CaptureFile> {
+pub(crate) fn list_files(dir: &Path, device: &str, u: &InUse) -> Vec<CaptureFile> {
+    let running = &u.running;
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -202,10 +241,16 @@ pub(crate) fn list_files(
                 size: meta.len(),
                 modified,
                 running: running.contains(&name),
+                maybe_running: false,
             })
         })
         .collect();
     files.sort_by(|a, b| b.modified.cmp(&a.modified).then(b.path.cmp(&a.path)));
+    if u.unknown.iter().any(|d| d == device)
+        && let Some(newest) = files.first_mut()
+    {
+        newest.maybe_running = !newest.running;
+    }
     files
 }
 
@@ -214,9 +259,9 @@ pub(crate) fn emit_list(core: &SharedCore, device: String) {
     let core = core.clone();
     tokio::spawn(async move {
         let dir = core.paths.captures.clone();
-        let running = running_names(&core);
+        let u = in_use(&core);
         let d = device.clone();
-        let files = tokio::task::spawn_blocking(move || list_files(&dir, &d, &running))
+        let files = tokio::task::spawn_blocking(move || list_files(&dir, &d, &u))
             .await
             .unwrap_or_default();
         core.emit(Event::Captures { device, files });
@@ -240,10 +285,18 @@ pub(crate) fn handle(core: &SharedCore, cmd: CaptureCommand) {
                 job.store(true, Ordering::Relaxed);
             }
         }
-        CaptureCommand::Summarize(path) => match checked(&core.paths, &path) {
-            Ok(real) => summarize_file(core, path, real),
-            Err(e) => failed(core, path, e),
-        },
+        CaptureCommand::Summarize(path) => {
+            let real = checked(&core.paths, &path).and_then(|real| {
+                match busy_reason(&core.paths.captures, &in_use(core), &real, "summarise") {
+                    Some(e) => Err(e),
+                    None => Ok(real),
+                }
+            });
+            match real {
+                Ok(real) => summarize_file(core, path, real),
+                Err(e) => failed(core, path, e),
+            }
+        }
         CaptureCommand::Reveal(path) => match checked(&core.paths, &path) {
             Ok(real) => {
                 if !aemu_platform::reveal_in_file_manager(&real) {
@@ -272,16 +325,8 @@ fn delete(core: &SharedCore, path: PathBuf) {
     let Some(name) = real.file_name().map(|n| n.to_os_string()) else {
         return failed(core, path, refused("no file name"));
     };
-    if running_names(core).contains(&name) {
-        return failed(
-            core,
-            path,
-            uerr(
-                "This capture is in use",
-                "Stop the device before deleting the capture it writes.",
-                "",
-            ),
-        );
+    if let Some(e) = busy_reason(&core.paths.captures, &in_use(core), &real, "delete") {
+        return failed(core, path, e);
     }
     let device = name.to_str().and_then(device_of).map(str::to_string);
     let core = core.clone();
