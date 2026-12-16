@@ -610,6 +610,9 @@ pub struct TrafficView {
     confirm_clear: bool,
     /// The Raw capture section is open.
     capture_open: bool,
+    /// How tall the Certificate and the Raw capture bodies were when last
+    /// drawn (the footer gives an open one that much, up to its cap).
+    footer_want: [f32; 2],
     /// The inspector of the focused flow.
     pub inspector: Inspector,
     /// A file picker asked for (handed to the window at the end of a pass).
@@ -677,6 +680,7 @@ impl Default for TrafficView {
             session: None,
             confirm_clear: false,
             capture_open: false,
+            footer_want: [FOOTER_BODY_CAP; 2],
             inspector: Inspector::default(),
             pick: None,
             copy: None,
@@ -1759,7 +1763,12 @@ impl TrafficView {
         }
         self.switches(ui, id, kind, out);
         let facts = self.cert_facts(kind);
+        let cert_was_open = self.cert.open;
         self.cert.warning_line(ui, id, facts, out);
+        if self.cert.open && !cert_was_open {
+            // Opened by itself: one section open at a time.
+            self.capture_open = false;
+        }
         self.filter_bar(ui, id, kind, read_only, out);
         let shown = self.shown(id);
         self.export_bar(ui, &shown);
@@ -1800,21 +1809,34 @@ impl TrafficView {
         });
         self.column_action(col_action, out);
         ui.add_space(2.0);
-        // The Certificate and Raw capture sections keep the bottom of the
-        // tab.
-        let header = ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 6.0;
-        let cert_room = if self.cert.open {
-            (ui.available_height() * 0.4).clamp(header, 320.0)
-        } else {
-            header
-        };
-        let bottom = cert_room
-            + if self.capture_open {
-                (ui.available_height() * 0.45).clamp(header, 340.0)
-            } else {
-                header
-            };
-        let room = (ui.available_height() - bottom).max(60.0);
+        // The footer (Certificate and Raw capture) is laid out first, from
+        // the bottom, so both its headers always show; the table and the
+        // inspector get what is left.
+        let full = ui.available_rect_before_wrap();
+        let opened = [self.cert.open, self.capture_open];
+        let want = opened.iter().position(|&o| o).map(|i| self.footer_want[i]);
+        let target = footer_split(full.height(), want).body;
+        // An opened section grows into place.
+        let ctx = ui.ctx().clone();
+        let grown = opened
+            .iter()
+            .enumerate()
+            .map(|(i, &o)| {
+                ctx.animate_bool_with_time(Id::unique(("traffic-footer", id, i)), o, 0.12)
+            })
+            .zip(opened)
+            .find_map(|(t, o)| o.then_some(t))
+            .unwrap_or(0.0);
+        let body = target * grown;
+        let room = main_height(full.height(), body);
+        let main_rect = egui::Rect::from_min_size(full.min, vec2(full.width(), room));
+        let footer_rect = egui::Rect::from_min_max(
+            egui::pos2(full.min.x, full.max.y - FOOTER_HEADERS - body),
+            full.max,
+        );
+        let clip = main_rect.intersect(ui.clip_rect());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(main_rect), |ui| {
+        ui.set_clip_rect(clip);
         // The inspector takes the lower part, under a handle that moves
         // the split.
         let inspecting = !self.rows.is_empty() && source.is_some();
@@ -1886,8 +1908,10 @@ impl TrafficView {
                 });
             }
         }
-        self.cert_section(ui, id, facts, cert_room, out);
-        self.capture_section(ui, id, kind, out);
+        });
+        let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
+        self.footer(&mut footer, id, facts, kind, body, out);
+        ui.advance_cursor_after_rect(full);
         if let Some(text) = self.copy.take() {
             ui.ctx().copy_text(text.clone());
             #[cfg(test)]
@@ -2336,51 +2360,227 @@ impl TrafficView {
         focus_ring(ui, t.rect, self.nav.focused);
     }
 
-    /// The Certificate section over the Raw capture section, in at most
-    /// `room` points (it scrolls when open and taller).
-    fn cert_section(
+    /// The footer card at the bottom of the tab: the Certificate row over
+    /// the Raw capture row, and under the open one its body, `body` points
+    /// tall (it scrolls inside).
+    fn footer(
         &mut self,
         ui: &mut Ui,
         id: &str,
         facts: DeviceFacts,
-        room: f32,
+        kind: DeviceKind,
+        body: f32,
         out: &mut Vec<Command>,
     ) {
-        ui.add_space(4.0);
-        let height = (room - 4.0).max(ui.spacing().interact_size.y);
-        ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(("traffic-cert", id))
-                .max_height(height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| self.cert.section(ui, id, facts, out));
-        });
-    }
-
-    /// The Raw capture section at the bottom of the tab.
-    fn capture_section(&mut self, ui: &mut Ui, id: &str, kind: DeviceKind, out: &mut Vec<Command>) {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let open = self.capture_open;
-            let mut toggle = table::disclosure(ui, open);
-            toggle |= ui
-                .add(Label::new(RichText::new("Raw capture").strong()).sense(egui::Sense::click()))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked();
-            if !open {
-                muted(ui, "Raw packets in .pcap files, recorded or from boot");
+        let p = crate::theme::palette_of(ui);
+        let rect = ui.max_rect();
+        ui.painter()
+            .rect_filled(rect, crate::theme::card_radius(), p.code);
+        let spacing = ui.spacing().item_spacing.y;
+        let mut ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(vec2(FOOTER_PAD_X, FOOTER_PAD_Y)))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let ui = &mut ui;
+        // Exact heights: the rows and the line take what the split counted.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let title_w = [CERT_TITLE, CAPTURE_TITLE]
+            .iter()
+            .map(|t| {
+                egui::WidgetText::from(RichText::new(*t).strong())
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Body,
+                    )
+                    .size()
+                    .x
+            })
+            .fold(0.0, f32::max);
+        let (status, tone) = self.cert.header_status(facts);
+        let cert_open = self.cert.open;
+        let status = (!cert_open).then(|| (status, super::certs::tone_text(&p, tone)));
+        let cert_toggle = footer_row(ui, cert_open, CERT_TITLE, status, title_w);
+        if cert_open {
+            let cert = &mut self.cert;
+            if let Some(h) = footer_body(ui, ("traffic-cert", id), body, spacing, |ui| {
+                cert.body(ui, id, facts, out);
+            }) {
+                self.footer_want[0] = h;
             }
-            if toggle {
-                self.capture_open = !open;
+        }
+        ui.add_space(FOOTER_SEP_GAP);
+        let (line, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().hline(
+            line.x_range(),
+            line.center().y,
+            egui::Stroke::new(1.0, p.border),
+        );
+        ui.add_space(FOOTER_SEP_GAP);
+        let capture_open = self.capture_open;
+        let status = (!capture_open).then(|| (CAPTURE_STATUS.to_string(), p.muted));
+        let capture_toggle = footer_row(ui, capture_open, CAPTURE_TITLE, status, title_w);
+        if capture_open {
+            let (capture, running) = (&mut self.capture, self.running);
+            if let Some(h) = footer_body(ui, ("traffic-capture", id), body, spacing, |ui| {
+                capture.ui(ui, id, running, kind, out);
+            }) {
+                self.footer_want[1] = h;
             }
-        });
-        if self.capture_open {
-            egui::ScrollArea::vertical()
-                .id_salt(("traffic-capture", id))
-                .auto_shrink([false, false])
-                .show(ui, |ui| self.capture.ui(ui, id, self.running, kind, out));
+        }
+        // One section open at a time.
+        if cert_toggle {
+            self.cert.open = !cert_open;
+            if self.cert.open {
+                self.capture_open = false;
+            }
+        }
+        if capture_toggle {
+            self.capture_open = !capture_open;
+            if self.capture_open {
+                self.cert.open = false;
+            }
         }
     }
+}
+
+/// The Certificate row's title.
+const CERT_TITLE: &str = "Certificate";
+/// The Raw capture row's title and its line while shut.
+const CAPTURE_TITLE: &str = "Raw capture";
+const CAPTURE_STATUS: &str = "Raw packets in .pcap files, recorded or from boot";
+/// A footer row's height.
+const FOOTER_ROW: f32 = 28.0;
+/// The footer card's inner margin.
+const FOOTER_PAD_X: f32 = 10.0;
+const FOOTER_PAD_Y: f32 = 3.0;
+/// The space over and under the line between the rows.
+const FOOTER_SEP_GAP: f32 = 3.0;
+/// The space between the inspector and the footer.
+const FOOTER_GAP: f32 = 6.0;
+/// The footer with both sections shut.
+const FOOTER_HEADERS: f32 = 2.0 * FOOTER_ROW + 2.0 * FOOTER_SEP_GAP + 1.0 + 2.0 * FOOTER_PAD_Y;
+/// The most an open section's body takes.
+const FOOTER_BODY_CAP: f32 = 320.0;
+/// The least the table and inspector keep while a section is open.
+const MIN_MAIN: f32 = 140.0;
+/// The chevron's width, and where the titles (and the bodies) start.
+const FOOTER_CHEVRON: f32 = 14.0;
+const FOOTER_INDENT: f32 = FOOTER_CHEVRON + 8.0;
+
+/// How the tab's height is shared: the table and inspector over the
+/// footer, whose open body takes `body`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FooterSplit {
+    main: f32,
+    body: f32,
+}
+
+/// The room above a footer whose open body takes `body` points.
+fn main_height(available: f32, body: f32) -> f32 {
+    (available - FOOTER_HEADERS - FOOTER_GAP - body).max(0.0)
+}
+
+/// Shares `available` points: both footer headers always fit; an open
+/// body wanting `want` points gets that, up to its cap and half the tab,
+/// and never at the cost of the table's minimum.
+fn footer_split(available: f32, want: Option<f32>) -> FooterSplit {
+    let body = want.map_or(0.0, |want| {
+        let spare = available - FOOTER_HEADERS - FOOTER_GAP - MIN_MAIN;
+        want.min(FOOTER_BODY_CAP)
+            .min(available * 0.5)
+            .min(spare)
+            .max(0.0)
+    });
+    FooterSplit {
+        main: main_height(available, body),
+        body,
+    }
+}
+
+/// One footer row: chevron, bold title in a column `title_w` wide, and
+/// while shut the section's status in its colour. The whole row toggles.
+fn footer_row(
+    ui: &mut Ui,
+    open: bool,
+    title: &str,
+    status: Option<(String, egui::Color32)>,
+    title_w: f32,
+) -> bool {
+    let (rect, row) =
+        ui.allocate_exact_size(vec2(ui.available_width(), FOOTER_ROW), egui::Sense::click());
+    let row = row.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if row.hovered() {
+        let p = crate::theme::palette_of(ui);
+        ui.painter()
+            .rect_filled(rect.expand2(vec2(4.0, -2.0)), 4.0, p.surface);
+    }
+    let mut ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    ui.spacing_mut().item_spacing.x = 0.0;
+    // A selectable status would take the clicks the row is for.
+    ui.style_mut().interaction.selectable_labels = false;
+    let mut toggle = table::disclosure(&mut ui, open);
+    ui.add_space(FOOTER_INDENT - FOOTER_CHEVRON);
+    let column = title_w + 16.0;
+    ui.allocate_ui_with_layout(
+        vec2(column, FOOTER_ROW),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(column);
+            toggle |= ui
+                .add(Label::new(RichText::new(title).strong()).sense(egui::Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked();
+        },
+    );
+    if let Some((text, color)) = status {
+        ui.add(Label::new(RichText::new(text).color(color)).truncate());
+    }
+    toggle || row.clicked()
+}
+
+/// An open section's body under its row, `height` points tall and
+/// scrolling inside, with the tab's item `spacing`; the height its content
+/// wanted (None when there was no room to draw it).
+fn footer_body(
+    ui: &mut Ui,
+    salt: (&str, &str),
+    height: f32,
+    spacing: f32,
+    add: impl FnOnce(&mut Ui),
+) -> Option<f32> {
+    if height < 1.0 {
+        return None;
+    }
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
+    let mut ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    ui.spacing_mut().item_spacing.y = spacing;
+    let margin = egui::Margin {
+        left: FOOTER_INDENT as i8,
+        right: 4,
+        top: 2,
+        bottom: 8,
+    };
+    let shown = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .auto_shrink([false, false])
+        .max_height(height)
+        .show(&mut ui, |ui| {
+            egui::Frame::new().inner_margin(margin).show(ui, add);
+        });
+    Some(shown.content_size.y)
 }
 
 #[cfg(test)]
@@ -2728,6 +2928,98 @@ mod tests {
         let mut out = pass(&ctx, v, kind, down).0;
         out.extend(pass(&ctx, v, kind, up).0);
         out
+    }
+
+    #[test]
+    fn footer_split_keeps_both_headers_and_caps_an_open_body() {
+        for available in [120.0, 300.0, 900.0] {
+            for want in [None, Some(40.0), Some(2000.0)] {
+                let s = footer_split(available, want);
+                assert!(s.main >= 0.0 && s.body >= 0.0, "{available} {want:?}");
+                assert!(
+                    s.main + s.body + FOOTER_HEADERS + FOOTER_GAP <= available + 0.01,
+                    "{available} {want:?}: {s:?}"
+                );
+            }
+        }
+        // Shut: everything but the headers goes to the table.
+        assert_eq!(
+            footer_split(300.0, None),
+            FooterSplit {
+                main: 300.0 - FOOTER_HEADERS - FOOTER_GAP,
+                body: 0.0
+            }
+        );
+        // A short body gets what it wants; a tall one its cap.
+        assert_eq!(footer_split(900.0, Some(40.0)).body, 40.0);
+        assert_eq!(footer_split(900.0, Some(2000.0)).body, FOOTER_BODY_CAP);
+        // A small tab keeps the table's minimum first.
+        let s = footer_split(300.0, Some(2000.0));
+        assert!(s.main >= MIN_MAIN, "{s:?}");
+        assert!(s.body > 0.0, "{s:?}");
+    }
+
+    #[test]
+    fn footer_headers_fit_when_the_tab_is_300_points_tall() {
+        for open in [None, Some(0), Some(1)] {
+            let mut v = TrafficView {
+                running: true,
+                ..TrafficView::default()
+            };
+            v.cert.open = open == Some(0);
+            v.capture_open = open == Some(1);
+            let ctx = egui::Context::default();
+            let mut texts = vec![];
+            for _ in 0..3 {
+                let mut out = vec![];
+                let input = table::testing::input((1000.0, 300.0), vec![]);
+                let mut output = ctx.run_ui(input, |ui| {
+                    v.ui(ui, "d", DeviceKind::Research, &mut None, &mut out);
+                });
+                output.textures_delta.clear();
+                texts = output
+                    .shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::Shape::Text(t) => {
+                            Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+            }
+            let at = |want: &str| {
+                texts
+                    .iter()
+                    .find(|(t, _)| t == want)
+                    .unwrap_or_else(|| panic!("{want} in {texts:?}"))
+                    .1
+            };
+            let (cert, capture) = (at(CERT_TITLE), at(CAPTURE_TITLE));
+            assert!(capture.max.y <= 300.0, "{open:?}: {capture:?}");
+            assert!(cert.max.y < capture.min.y, "{open:?}");
+            // The titles share one column (up to the glyphs' side bearing).
+            assert!(
+                (cert.min.x - capture.min.x).abs() < 2.0,
+                "{open:?}: {cert:?} {capture:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_one_footer_section_shuts_the_other() {
+        let mut v = TrafficView::default();
+        v.cert.open = true;
+        click_text(&mut v, DeviceKind::Research, CAPTURE_TITLE);
+        assert!(v.capture_open);
+        assert!(!v.cert.open);
+        click_text(&mut v, DeviceKind::Research, CERT_TITLE);
+        assert!(v.cert.open);
+        assert!(!v.capture_open);
+        // The row's status line toggles it too.
+        click_text(&mut v, DeviceKind::Research, CAPTURE_STATUS);
+        assert!(v.capture_open);
+        assert!(!v.cert.open);
     }
 
     #[test]

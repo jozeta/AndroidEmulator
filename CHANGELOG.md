@@ -4,6 +4,8 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- Traffic: the **Certificate** and **Raw capture** sections sit in one footer card at the bottom of the tab, styled like the inspector above it, and are never cut off at any window height. Each is one row (chevron, title, and its status: the certificate's in its colour); clicking anywhere on a row opens it, one section at a time, upward inside the footer up to a capped height with its own scrolling, while the table and inspector keep a minimum height.
+
 ## 1.0.0 (2026-12-16), milestone M3a: traffic and certificates
 
 Traffic and certificates: a built-in HTTPS proxy per device with a Traffic tab (table, filters,

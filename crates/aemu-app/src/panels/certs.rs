@@ -8,7 +8,6 @@
 //! `Identities`), cached here; nothing is read from disk or the keystore
 //! while drawing. Texts from the core are made plain by `sanitize_line`.
 
-use super::table;
 use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
     CertCommand, CertCurrency, CertStatus, Command, DeviceKind, IdentityStatus, IdentityView,
@@ -81,6 +80,26 @@ pub enum Tone {
     Caution,
     Bad,
     Neutral,
+}
+
+/// The dot colour of a tone.
+pub fn tone_dot(p: &crate::theme::Palette, tone: Tone) -> egui::Color32 {
+    match tone {
+        Tone::Good => p.ok,
+        Tone::Caution => p.warn,
+        Tone::Bad => p.bad,
+        Tone::Neutral => p.muted,
+    }
+}
+
+/// The readable text colour of a tone, for a status said in words.
+pub fn tone_text(p: &crate::theme::Palette, tone: Tone) -> egui::Color32 {
+    match tone {
+        Tone::Good => p.ok_text,
+        Tone::Caution => p.warn_text,
+        Tone::Bad => p.bad_text,
+        Tone::Neutral => p.muted,
+    }
 }
 
 /// A core text as one plain, cut line.
@@ -411,17 +430,23 @@ impl CertSection {
         ui.add_space(4.0);
     }
 
-    /// The section: its header, and when open which identity the device
-    /// uses, what it trusts and the actions.
-    pub fn section(&mut self, ui: &mut Ui, id: &str, d: DeviceFacts, out: &mut Vec<Command>) {
-        let p = crate::theme::palette_of(ui);
-        let (text, tone) = self.status.as_ref().map_or_else(
+    /// The status the section's header shows, and its tone.
+    pub fn header_status(&self, d: DeviceFacts) -> (String, Tone) {
+        self.status.as_ref().map_or_else(
             || (NOT_CHECKED.to_string(), Tone::Neutral),
             |s| status_text(&s.status, &s.currency, d.kind, d.api),
-        );
+        )
+    }
+
+    /// The section on its own: its header, and when open its body (the
+    /// Traffic tab draws the header in its footer instead).
+    #[cfg(test)]
+    pub fn section(&mut self, ui: &mut Ui, id: &str, d: DeviceFacts, out: &mut Vec<Command>) {
+        let p = crate::theme::palette_of(ui);
+        let (text, _) = self.header_status(d);
         ui.horizontal(|ui| {
             let open = self.open;
-            let mut toggle = table::disclosure(ui, open);
+            let mut toggle = super::table::disclosure(ui, open);
             toggle |= ui
                 .add(Label::new(RichText::new("Certificate").strong()).sense(egui::Sense::click()))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -433,18 +458,19 @@ impl CertSection {
                 self.open = !open;
             }
         });
-        if !self.open {
-            return;
+        if self.open {
+            self.body(ui, id, d, out);
         }
+    }
+
+    /// The open section: which identity the device uses, what it trusts
+    /// and the actions.
+    pub fn body(&mut self, ui: &mut Ui, id: &str, d: DeviceFacts, out: &mut Vec<Command>) {
+        let p = crate::theme::palette_of(ui);
+        let (text, tone) = self.header_status(d);
         self.identity_row(ui, id, out);
         ui.horizontal(|ui| {
-            let color = match tone {
-                Tone::Good => p.ok,
-                Tone::Caution => p.warn,
-                Tone::Bad => p.bad,
-                Tone::Neutral => p.muted,
-            };
-            widgets::status_dot(ui, color);
+            widgets::status_dot(ui, tone_dot(&p, tone));
             ui.add(Label::new(text.as_str()).wrap());
         });
         if let Some(detail) = self.status.as_ref().and_then(|s| s.detail.clone()) {
