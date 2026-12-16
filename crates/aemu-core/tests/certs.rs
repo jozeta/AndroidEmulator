@@ -108,6 +108,29 @@ fn a_device_the_user_never_installed_on_gets_nothing_at_boot() {
     assert!(!install_recorded(&h, &id));
 }
 
+/// A quick boot or a snapshot load brings back the mounts of a run in
+/// which the device trusted our certificate. Without the user's record it
+/// keeps none of ours: the certificate is removed again.
+#[test]
+fn a_quick_boot_without_the_record_removes_the_certificate_it_brought_back() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    dev.holds(&[&a]);
+    h.with_adb(&dev.rules());
+    set_default(&h, &a.id);
+    let id = h.running(DeviceKind::Research);
+    let (status, _, _, _) = device_cert(&mut h, &id, 1);
+    assert_eq!(status, CertStatus::NotTrusted);
+    assert_eq!(
+        dev.calls().iter().filter(|c| *c == "inject").count(),
+        1,
+        "removed, nothing pushed: {:?}",
+        dev.calls()
+    );
+    assert!(!install_recorded(&h, &id));
+}
+
 #[test]
 fn install_is_recorded_and_a_cold_boot_installs_again() {
     let mut h = Harness::new();

@@ -395,6 +395,14 @@ pub(crate) async fn ensure_trusted(core: &SharedCore, device: &str) -> Result<()
     device_task(core, device, Apply::IfNeeded).await
 }
 
+/// After an identity change on a Research device with the proxy on: as at
+/// boot, its certificate is installed if needed only where the user
+/// installed it before (see [`unattended`]); no consent is recorded here.
+pub(crate) async fn refresh_trust(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let avd = devices::find_avd(core, device)?;
+    device_task(core, device, unattended(&avd, Apply::IfNeeded)).await
+}
+
 /// Records in the device's `aemu.toml` that the user installed the
 /// certificate on it (Install, or the proxy turned on): only such a device
 /// gets it installed again by itself after a boot. Play Store devices are
@@ -816,10 +824,9 @@ enum Apply {
     /// as `IfNeeded`, and an install says that apps already open need a
     /// restart.
     AfterBoot,
-    /// On a device the user never installed the certificate on: nothing
-    /// new is trusted. Certificates of ours it shouldn't hold (revoked,
-    /// rotated, removed) are removed; its own is kept only if it already
-    /// trusts it.
+    /// On a device without the user's record of an install: nothing is
+    /// trusted. Every certificate of ours it holds is removed, its own too
+    /// (a quick boot or a snapshot load brings back an earlier run's).
     NoNew,
     /// The user stopped trusting the certificate on the device: every
     /// certificate of ours goes, its own too.
@@ -848,8 +855,8 @@ fn unattended(avd: &aemu_avd::Avd, installing: Apply) -> Apply {
 /// Research device is checked after boot. Its certificate is installed if
 /// needed only when the user installed it on that device before (Install,
 /// or the proxy turned on: `ca_installed` in its `aemu.toml`); otherwise
-/// nothing new is trusted and only certificates of ours it shouldn't hold
-/// are removed. One without an identity (or with a rotated, revoked or
+/// it keeps none of ours (a quick boot or a snapshot load can bring one
+/// back), and they are removed when found. One without an identity (or with a rotated, revoked or
 /// removed one) likewise only gets certificates of ours removed, and only
 /// when the check finds one. A device that is offline right after boot is
 /// tried once more; what still fails is one "Couldn't check" banner. No
@@ -965,8 +972,8 @@ fn spawn_device(core: &SharedCore, id: &str, apply: Apply) {
 }
 
 /// After an identity change on a running device: installed if needed where
-/// the user installed the certificate before, otherwise only certificates
-/// of ours it shouldn't hold are removed (see [`unattended`]).
+/// the user installed the certificate before, otherwise every certificate
+/// of ours is removed (see [`unattended`]).
 fn spawn_unattended(core: &SharedCore, id: &str) {
     let (core, id) = (core.clone(), id.to_owned());
     tokio::spawn(async move {
@@ -1109,10 +1116,10 @@ async fn device_task_noted(
             CertStatus::Trusted(TrustStore::System),
             CertCurrency::Current,
         );
-    // Without the user's choice the device keeps its own certificate only
-    // if it already trusts it; nothing is pushed.
-    // After Stop trusting it keeps none.
-    let (push_mine, wanted) = if (apply == Apply::NoNew && !trusted) || apply == Apply::Withdraw {
+    // Without the user's choice (no record, or Stop trusting) the device
+    // keeps none of ours: a quick boot or a snapshot load can bring back
+    // the mounts of a run in which it trusted its own certificate.
+    let (push_mine, wanted) = if matches!(apply, Apply::NoNew | Apply::Withdraw) {
         (None, Vec::new())
     } else {
         (mine, wanted)

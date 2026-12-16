@@ -298,6 +298,7 @@ pub fn global_settings_rules(dir: &Path) -> Vec<AdbRule> {
         )),
         AdbRule::ok("*\"'settings' 'put' 'global' \"*", "").then(&format!(
             r#"{key}; [ -f '{d}/.puts-fail' ] && {{ echo "Error: put refused" >&2; exit 1; }}
+if [ -f '{d}/.puts-hold' ]; then : > '{d}/.puts-held'; while [ -f '{d}/.puts-hold' ]; do sleep 0.05; done; fi
 v=${{10#\'}}; v=${{v%\'}}; printf %s "$v" > '{d}'/"$k""#
         )),
         AdbRule::ok("*\"'settings' 'delete' 'global' \"*", "").then(&format!(
@@ -328,6 +329,23 @@ pub fn fail_global_puts(dir: &Path, on: bool) {
     } else {
         let _ = std::fs::remove_file(flag);
     }
+}
+
+/// Holds every `settings put global` of [`global_settings_rules`] in `dir`
+/// before it writes (`on`) until it is released; [`global_put_held`] says
+/// when one is waiting.
+pub fn hold_global_puts(dir: &Path, on: bool) {
+    let flag = dir.join(".puts-hold");
+    if on {
+        std::fs::write(flag, "").expect("write the flag");
+    } else {
+        let _ = std::fs::remove_file(flag);
+    }
+}
+
+/// Whether a `settings put global` reached the hold of [`hold_global_puts`].
+pub fn global_put_held(dir: &Path) -> bool {
+    dir.join(".puts-held").exists()
 }
 
 /// Makes every `settings delete global` of [`global_settings_rules`] in

@@ -796,18 +796,43 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
         On {
             port,
             moving_to: None,
-            identity,
+            identity: identity.clone(),
             quic: research.then_some(false),
         },
     );
     tracing::info!(device, port, "proxy on");
+    // A Rotate, Revoke or new assignment that committed while the device
+    // wasn't in the record yet found nothing to refresh: check again now
+    // that it is in. The refresh waits for this op lock.
+    let still = crate::identity_for(&core.settings(), device) == Some(identity.as_str())
+        && certs::is_active_identity(core, &identity).await;
+    if !still {
+        spawn_refresh(core, device);
+    }
     if research && core.settings().proxy.block_quic {
-        quic(core, device, true).await?;
-        if let Some(on) = core.proxy.devices().get_mut(device) {
-            on.quic = Some(true);
-        }
+        block_quic(core, device).await?;
     }
     Ok(())
+}
+
+/// Blocks QUIC on a device whose proxy is on (its op lock held). The record
+/// says blocked before the attempt, so a block that failed half-way (IPv4
+/// in, IPv6 refused) is undone: at once if the unblock works, otherwise
+/// when the proxy goes off.
+async fn block_quic(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let note = |v: bool| {
+        if let Some(on) = core.proxy.devices().get_mut(device) {
+            on.quic = Some(v);
+        }
+    };
+    note(true);
+    let Err(e) = quic(core, device, true).await else {
+        return Ok(());
+    };
+    if quic(core, device, false).await.is_ok() {
+        note(false);
+    }
+    Err(e)
 }
 
 /// Turns the device's proxy off: with `adb`, the device's settings and the
@@ -1089,9 +1114,12 @@ async fn set_quic_block(core: &SharedCore, device: &str, on: bool) -> Result<(),
             "",
         ));
     }
-    quic(core, device, on).await?;
+    if on {
+        return block_quic(core, device).await;
+    }
+    quic(core, device, false).await?;
     if let Some(o) = core.proxy.devices().get_mut(device) {
-        o.quic = Some(on);
+        o.quic = Some(false);
     }
     Ok(())
 }
@@ -1335,13 +1363,18 @@ async fn stale_check(
 pub(crate) fn identities_changed(core: &SharedCore) {
     let on: Vec<String> = core.proxy.devices().keys().cloned().collect();
     for device in on {
-        let c = core.clone();
-        tokio::spawn(async move {
-            if let Err(e) = refresh_identity(&c, &device).await {
-                emit_state(&c, &device, Some(e));
-            }
-        });
+        spawn_refresh(core, &device);
     }
+}
+
+/// Runs [`refresh_identity`] for `device` in the background.
+fn spawn_refresh(core: &SharedCore, device: &str) {
+    let (c, device) = (core.clone(), device.to_owned());
+    tokio::spawn(async move {
+        if let Err(e) = refresh_identity(&c, &device).await {
+            emit_state(&c, &device, Some(e));
+        }
+    });
 }
 
 async fn refresh_identity(core: &SharedCore, device: &str) -> Result<(), UserError> {
@@ -1392,7 +1425,9 @@ async fn refresh_identity(core: &SharedCore, device: &str) -> Result<(), UserErr
         return Ok(());
     }
     if devices::find_avd(core, device)?.meta.kind == DeviceKind::Research {
-        certs::ensure_trusted(core, device).await?;
+        // Not the user's choice: a device they stopped trusting on gets
+        // nothing (the listener still moves to the new identity).
+        certs::refresh_trust(core, device).await?;
     }
     restart_listener(core, device, &want, on.port).await
 }

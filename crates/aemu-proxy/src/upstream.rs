@@ -50,7 +50,7 @@ pub(crate) const MAX_SERVER_PER_LISTENER: usize = 512;
 /// How long a request waits for a free server connection.
 pub(crate) const SERVER_WAIT: Duration = Duration::from_secs(10);
 /// How long a server may stay silent after the proxy last sent it bytes.
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(180);
 
 fn millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
@@ -162,7 +162,7 @@ impl Upstream {
     }
 
     #[cfg(any(test, feature = "test-knobs"))]
-    /// How long a server may stay silent (default 60 s).
+    /// How long a server may stay silent (default 180 s).
     pub fn set_response_timeout(&self, timeout: Duration) {
         self.response_timeout_ms
             .store(millis(timeout), Ordering::Relaxed);
@@ -723,6 +723,17 @@ mod tests {
 
     fn error_of(up: &Upstream) -> Option<String> {
         up.current().as_ref().as_ref().err().cloned()
+    }
+
+    /// Long polls and hanging GETs (push channels, realtime SDKs) wait a
+    /// few minutes for an answer: three minutes before a 504.
+    #[test]
+    fn a_silent_server_is_given_three_minutes() {
+        assert_eq!(RESPONSE_TIMEOUT, Duration::from_secs(180));
+        assert_eq!(
+            crate::handler::RESPONSE_TIMEOUT_TEXT,
+            "The server didn't answer within 3 minutes"
+        );
     }
 
     #[test]

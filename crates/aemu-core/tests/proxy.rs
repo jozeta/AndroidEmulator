@@ -11,8 +11,8 @@ mod common;
 use aemu_certs::CertStore;
 use aemu_core::*;
 use aemu_testkit::scripts::{
-    AdbRule, fail_global_deletes, fail_global_puts, global_setting, global_settings_rules,
-    set_global_setting,
+    AdbRule, fail_global_deletes, fail_global_puts, global_put_held, global_setting,
+    global_settings_rules, hold_global_puts, set_global_setting,
 };
 use common::certdev::*;
 use common::*;
@@ -94,8 +94,14 @@ echo "$*" | grep -oE 'mode="[a-z]+" allow="[0-9 ]*" private="[0-9: ]*"' >> '{i}'
 exit 0"#
         )));
         let q = quic_log.display();
+        // The block (logged as `on`) fails in ip6tables after the IPv4 rule
+        // is in while `<log>.fail` exists.
         rules.push(
-            AdbRule::ok("*\"-I OUTPUT -j AEMU_QUIC\"*", "").then(&format!("echo on >> '{q}'")),
+            AdbRule::ok("*\"-I OUTPUT -j AEMU_QUIC\"*", "").then(&format!(
+                r#"echo on >> '{q}'
+[ -f '{q}.fail' ] && {{ echo "ip6tables: failed" >&2; exit 1; }}
+exit 0"#
+            )),
         );
         rules.push(
             AdbRule::ok("*\"-D OUTPUT -j AEMU_QUIC\"*", "").then(&format!("echo off >> '{q}'")),
@@ -828,6 +834,36 @@ fn rotate_restarts_listeners_with_the_new_issuer() {
     assert_eq!(r.setting("http_proxy"), Some(ours(port)));
 }
 
+/// Stop trusting with the proxy on, then an identity change: the listener
+/// restarts with the new identity, but the user's withdrawal stands (no
+/// record, nothing pushed).
+#[test]
+fn an_identity_change_after_stop_trusting_records_and_pushes_nothing() {
+    let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let a = a.unwrap();
+    let old = r.enable();
+    assert!(install_recorded(&r.h, &r.id));
+    r.h.send(Command::Certs(CertCommand::StopTrusting(r.id.clone())));
+    eventually("the record cleared", || !install_recorded(&r.h, &r.id));
+    eventually("the certificate removed", || {
+        r.dev.calls().iter().any(|c| c == "inject")
+    });
+    r.h.send(Command::Certs(CertCommand::Rotate(a.id.clone())));
+    let s = r.state_where(|s| s.on && s.port != Some(old));
+    assert!(s.error.is_none(), "{s:?}");
+    r.h.drain(Duration::from_millis(300));
+    assert!(!install_recorded(&r.h, &r.id), "consent not re-recorded");
+    assert!(
+        r.dev
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("inject"))
+            .all(|c| c == "inject" || c == &format!("inject {}", a.file_name)),
+        "nothing new pushed: {:?}",
+        r.dev.calls()
+    );
+}
+
 #[test]
 fn a_restart_whose_put_fails_keeps_the_old_listener() {
     let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
@@ -1202,6 +1238,48 @@ fn a_failed_isolation_is_recorded_and_doesnt_block_the_proxy() {
     ));
 }
 
+/// A Revoke that commits while Enable is still switching the device (its
+/// listener already signs, the record not in yet): the listener must not
+/// keep signing with the revoked identity.
+#[test]
+fn a_revoke_during_enable_never_leaves_its_listener_signing() {
+    let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let a = a.unwrap();
+    hold_global_puts(&r.global, true);
+    r.send(ProxyCommand::Enable(r.id.clone()));
+    eventually("the put to wait", || global_put_held(&r.global));
+    r.h.send(Command::Certs(CertCommand::Revoke(a.id.clone())));
+    identities_where(&mut r.h, |l| {
+        l.iter()
+            .any(|i| i.id == a.id && i.status == IdentityStatus::Revoked)
+    });
+    hold_global_puts(&r.global, false);
+    let s = r.state_where(|s| s.on || s.error.is_some());
+    let port = s.port;
+    let s = r.state_where(|s| !s.on);
+    let e = s.error.expect("says why");
+    assert!(
+        format!("{} {}", e.title, e.next_step).contains("revoked"),
+        "{e:?}"
+    );
+    if let Some(port) = port {
+        assert!(port_closed(&r.h, port), "no listener signs with it");
+    }
+}
+
+fn identities_where(h: &mut Harness, pred: impl Fn(&[IdentityView]) -> bool) {
+    if !h
+        .seen
+        .iter()
+        .any(|e| matches!(e, Event::Identities(l) if pred(l)))
+    {
+        h.wait_for(
+            "identities",
+            |e| matches!(e, Event::Identities(l) if pred(l)),
+        );
+    }
+}
+
 #[test]
 fn revoke_stops_listeners_using_it() {
     let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
@@ -1273,6 +1351,28 @@ fn quic_block_can_be_switched_on_research() {
     });
     r.state_where(|s| s.quic == Some(true));
     assert_eq!(r.quic(), ["on", "off", "on"]);
+}
+
+/// A block that failed half-way (IPv4 in, IPv6 refused) is undone when the
+/// proxy goes off.
+#[test]
+fn a_partial_quic_block_is_undone_when_the_proxy_goes_off() {
+    let (mut r, _) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let fail = r.quic_log.with_file_name("quic.fail");
+    std::fs::write(&fail, "").unwrap();
+    r.send(ProxyCommand::Enable(r.id.clone()));
+    let s = r.state_where(|s| s.error.is_some());
+    assert!(s.error.unwrap().title.contains("QUIC"));
+    std::fs::remove_file(&fail).unwrap();
+    r.send(ProxyCommand::Disable(r.id.clone()));
+    let s = r.state_where(|s| !s.on);
+    assert!(s.error.is_none(), "{s:?}");
+    assert_eq!(
+        r.quic().last().map(String::as_str),
+        Some("off"),
+        "{:?}",
+        r.quic()
+    );
 }
 
 #[test]

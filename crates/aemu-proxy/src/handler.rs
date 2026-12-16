@@ -102,6 +102,8 @@ const UNUSED_TUNNEL_TEXT: &str = "The tunnel closed before the proxy connected i
 const TOO_MANY_TEXT: &str = "Too many tunnels at once on one connection";
 const GONE_TEXT: &str = "The connection closed before the tunnel opened";
 const NO_DATA_TEXT: &str = "Tunnel closed without data";
+/// The error of a request whose server stayed silent too long.
+pub(crate) const RESPONSE_TIMEOUT_TEXT: &str = "The server didn't answer within 3 minutes";
 
 #[derive(Debug)]
 struct PendingTls {
@@ -863,7 +865,7 @@ impl HttpHandler for FlowHandler {
             ),
             ErrorKind::Timeout => (
                 StatusCode::GATEWAY_TIMEOUT,
-                "The server didn't answer within 60 seconds".to_string(),
+                RESPONSE_TIMEOUT_TEXT.to_string(),
                 "The server didn't answer AndroidEmulator's proxy in time.\n",
             ),
             ErrorKind::Other => (

@@ -455,15 +455,19 @@ system CA; a spinner shows while it runs, then the status line ("Trusted as a sy
 fails, it is named where the button is (for example "Couldn't bind the certificate folder into
 zygote64"). After an install that worked, restart the browser or app: Chrome keeps its earlier trust
 decisions. Installing it is a lasting choice for that device: Android itself forgets the
-certificate when the device stops, but once you have installed it (Install certificate, Re-apply, or
+certificate on a cold boot (a quick boot or a snapshot load can bring back the state of an earlier
+run, certificate included), but once you have installed it (Install certificate, Re-apply, or
 turning the proxy on, whose hover says so) the app installs it again by itself after every cold
 boot, quick boot, snapshot load or restart of that device, once Android has started (trying once
 more if the device is still offline); the status then says "Installed again after the device
 started" and asks you to restart apps that were already open, such as Chrome. A device you never
-installed it on is only checked, never given the certificate by itself. **Stop trusting on this
+installed it on is checked after every start and never given the certificate by itself; if a quick
+boot or a snapshot brought one of ours back, the app removes it. **Stop trusting on this
 device** (in the section, after a confirmation) takes the choice back: the certificate is removed
 from the device now if it runs, and is not installed again after a restart until you install it or
-turn the proxy on again. Revoking an identity takes the choice back on every device that used it,
+turn the proxy on again; a quick boot or a snapshot saved while it was trusted brings it back only
+until the app's check after the start removes it. A new identity for the device (Rotate, another
+default or assignment) doesn't take the choice back or make it for you. Revoking an identity takes the choice back on every device that used it,
 so a new default is not installed there by itself. **Verify** (with the
 proxy on) opens a check page in the device's browser and says whether it got through. The **Identity** choice picks which identity this device uses (**Default**,
 or one of its own). On Android 17 (API 37) the section notes that apps targeting Android 17 require

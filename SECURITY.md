@@ -167,8 +167,10 @@ with leaf certificates signed by the device's CA.
   that inner port answers 403 to any request on a connection that didn't come through the relay,
   and closes an HTTP/1 connection after it. hudsucker accepts on the inner port itself, so such a
   connection isn't dropped before its first request, an h2 one stays open until its client closes
-  it, and neither counts against the connection limits below; like the listeners, the inner port
-  is reachable from this computer only. A listener is
+  it, and neither counts against the connection limits below. Like the listeners, the inner port
+  binds loopback only, but the emulator's guests reach the host's loopback through `10.0.2.2`, so
+  a running device can connect to it unless host isolation (below) refuses it, as it does on
+  Research devices; Play Store devices can reach it. A listener is
   stopped, and its live connections are cut, when the device's proxy is turned off or the engine is
   dropped. Like the adb server, other local users on a shared computer can connect to a running
   listener, and device A can use device B's listener (listeners don't check which device connects).
@@ -277,7 +279,7 @@ with leaf certificates signed by the device's CA.
   a connection idle for 5 minutes is closed; after an accept error (out of files) the listener
   pauses 50 ms (hudsucker's inner accept loop doesn't pause). Connections to servers are capped
   at 1,024 over the engine (512 per listener); a request that finds none free within 10 seconds
-  gets 503 and an error flow. A server that sends nothing for 60 seconds after the proxy last
+  gets 503 and an error flow. A server that sends nothing for 3 minutes after the proxy last
   wrote to it is cut, and the request gets 504 and an error flow. Worst case for open files:
   three descriptors per relayed connection (client, relay socket, hudsucker's end), three per
   dial (its port or accepted socket, hudsucker's socket to it, the socket to the server) and one
@@ -310,12 +312,14 @@ Research devices only (Play Store devices have no root and are never changed thi
   `/system/etc/security/cacerts`, and on Android 14 and later also bind-mounts it (recursively from
   Android 15) over the APEX `com.android.conscrypt` cacerts folder in the shell's, the zygote
   processes' and their children's (the running apps') mount namespaces (`nsenter`). Each step is
-  named when it fails, and a failure before the new `tmpfs` is complete unmounts it again. Nothing is written to the system image: all of it **vanishes on reboot** (and on a
-  snapshot load the app checks again). It is put back after boot **only** on a device whose
-  `aemu.toml` holds `ca_installed = true`, which only Install certificate, Re-apply or turning the
-  proxy on sets, and which **Stop trusting on this device** and revoking the identity clear. A
-  device without that record is only checked, and certificates of ours it shouldn't hold are
-  removed. A Play Store device gets a user CA only through the user's own steps in Android's
+  named when it fails, and a failure before the new `tmpfs` is complete unmounts it again. Nothing is written to the system image: all of it **vanishes on a cold boot**, but a
+  quick boot or a snapshot load restores the RAM state of the run it was saved in, mounts
+  included, so the app checks every device after each start and snapshot load. It is put back
+  after boot **only** on a device whose `aemu.toml` holds `ca_installed = true`, which only
+  Install certificate, Re-apply or turning the proxy on sets (an identity change while the proxy
+  is on doesn't), and which **Stop trusting on this device** and revoking the identity clear. A
+  device without that record keeps none of our certificates: any the check finds, its own
+  identity's included, are removed. A Play Store device gets a user CA only through the user's own steps in Android's
   settings.
 - **iptables chains.** `AEMU_HOST` (host isolation, see above) and `AEMU_QUIC` (rejects outgoing UDP
   443 while the proxy is on and Block QUIC is set), both for IPv4 and IPv6, hooked into `OUTPUT`;

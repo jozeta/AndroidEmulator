@@ -537,7 +537,7 @@ impl ProxyEngine {
     }
 
     /// Test knob: how long a server may stay silent after the proxy last
-    /// wrote to it (default 60 s).
+    /// wrote to it (default 180 s).
     #[cfg(any(test, feature = "test-knobs"))]
     #[doc(hidden)]
     pub fn set_response_timeout(&self, timeout: Duration) {
