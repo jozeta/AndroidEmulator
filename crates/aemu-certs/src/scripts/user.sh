@@ -3,7 +3,10 @@ m="${1:-}"; src="${2:-}"; dst="${3:-}"; want="${4:-}"
 if [ $# -ge 4 ]; then shift 4; else set --; fi
 changed=0; have=0; RR=""
 end() { printf '%s' "$m"; exit "$1"; }
-fail() { printf 'fail %s\n' "$2"; end "$1"; }
+fail() {
+  if [ "$changed" = 1 ]; then printf 'ok changed\n'; fi
+  printf 'fail %s\n' "$2"; end "$1"
+}
 step() {
   _sc=$1; _sn=$2; shift 2
   if "$@" >/dev/null 2>&1; then printf 'ok %s\n' "$_sn"; else fail "$_sc" "$_sn"; fi

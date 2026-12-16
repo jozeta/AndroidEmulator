@@ -1343,3 +1343,75 @@ fn play_store_install_unchanged() {
     assert!(dev.calls().is_empty(), "{:?}", dev.calls());
     assert!(dev.user_store().is_empty());
 }
+
+#[test]
+fn stop_trusting_removes_the_user_copy_even_when_the_system_removal_fails() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    assert_eq!(device_cert(&mut h, &id, 1).0, TRUSTED);
+    dev.fail_inject(INJECT_OUT_NSENTER_FAILED);
+    h.send(certs(CertCommand::StopTrusting(id.clone())));
+    let (device, error) = cert_failed(&mut h);
+    assert_eq!(device.as_deref(), Some(id.as_str()));
+    assert!(error.details.contains("zygote64"), "{error:?}");
+    assert!(dev.user_store().is_empty(), "{:?}", dev.user_store());
+    let calls = dev.calls();
+    assert!(
+        calls.contains(&format!("user -{}", a.file_name)),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&"force-stop chrome".to_owned()), "{calls:?}");
+}
+
+#[test]
+fn revoke_removes_the_user_copy_even_when_the_system_removal_fails() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    assert_eq!(device_cert(&mut h, &id, 1).0, TRUSTED);
+    dev.fail_inject(INJECT_OUT_NSENTER_FAILED);
+    h.send(certs(CertCommand::Revoke(a.id.clone())));
+    let (device, error) = cert_failed(&mut h);
+    assert_eq!(device.as_deref(), Some(id.as_str()));
+    assert!(error.details.contains("zygote64"), "{error:?}");
+    assert!(dev.user_store().is_empty(), "{:?}", dev.user_store());
+    assert!(
+        dev.calls().contains(&format!("user -{}", a.file_name)),
+        "{:?}",
+        dev.calls()
+    );
+}
+
+#[test]
+fn both_failures_are_reported_when_neither_removal_works() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    assert_eq!(device_cert(&mut h, &id, 1).0, TRUSTED);
+    dev.fail_inject(INJECT_OUT_NSENTER_FAILED);
+    dev.fail_user();
+    h.send(certs(CertCommand::StopTrusting(id.clone())));
+    let (_, error) = cert_failed(&mut h);
+    assert!(error.details.contains("zygote64"), "{error:?}");
+    assert!(error.details.contains("user store"), "{error:?}");
+}
+
+#[test]
+fn a_copy_of_ours_under_another_suffix_is_not_added_twice() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let moved = format!("{}.1", &a.file_name[..8]);
+    dev.holds_system(&[&a]);
+    dev.user_holds(&[(&moved, &a.sha256)]);
+    h.with_adb(&dev.rules());
+    set_default(&h, &a.id);
+    let id = h.running_prepared(DeviceKind::Research, record_install);
+    assert_eq!(device_cert(&mut h, &id, 1).0, TRUSTED);
+    assert_eq!(dev.user_store(), [format!("{moved} {}", a.sha256)]);
+    assert_eq!(dev.calls(), ["status"]);
+}

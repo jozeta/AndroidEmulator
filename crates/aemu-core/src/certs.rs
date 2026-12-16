@@ -1206,12 +1206,28 @@ async fn device_task_noted(
     }
     if install || user_work {
         let push = push_mine.map(|k| k.cert.bytes.as_slice());
-        let adding = push.is_some() && !trusted;
-        if install {
-            inject(core, id, &t.adb, &t.serial, mount, push, wanted).await?;
+        // The system copy goes back (not only the user copy for Chrome).
+        let adding = push.is_some() && !system_trusted;
+        let injected = if install {
+            inject(core, id, &t.adb, &t.serial, mount, push, wanted).await
+        } else {
+            Ok(())
+        };
+        // Adding needs the certificate the install run staged. A plan that
+        // only removes runs whatever the system removal did: the user copy
+        // persists in `/data`, so a failed unmount must not keep it.
+        if injected.is_err() && user.add.is_some() {
+            return injected;
         }
-        if user_work {
-            update_user_store(core, id, &t.adb, &t.serial, &user).await?;
+        let stored = if user_work {
+            update_user_store(core, id, &t.adb, &t.serial, &user).await
+        } else {
+            Ok(())
+        };
+        match (injected, stored) {
+            (Err(a), Err(b)) => return Err(both_failed(a, b)),
+            (Err(e), Ok(())) | (Ok(()), Err(e)) => return Err(e),
+            (Ok(()), Ok(())) => {}
         }
         let state = run_status(core, id, &mut t, &names, &title).await?;
         result = evaluate(&state, &known, mine).0;
@@ -1274,10 +1290,10 @@ fn user_plan(
     let add = match (push_mine, staged) {
         (Some(k), Some(staged)) => {
             let name = aemu_certs::user_file_name(&k.cert.subject_hash, &k.cert.sha256, state);
-            let present = state
-                .user_sha256
-                .iter()
-                .any(|(n, h)| *n == name && *h == k.cert.sha256);
+            // Ours under any suffix counts (it may sit at `.1` while `.0`
+            // is free again): never a second copy.
+            let mine = k.cert.as_ref_named(format!("{}.0", k.cert.subject_hash));
+            let present = !aemu_certs::user_copies(state, &[mine]).is_empty();
             (!present).then(|| UserAdd {
                 staged: staged.file_name.clone(),
                 cert: k.cert.as_ref_named(name),
@@ -1286,6 +1302,19 @@ fn user_plan(
         _ => None,
     };
     UserPlan { add, remove }
+}
+
+/// Two failures of one device task as one error: the first's title and
+/// next step, both causes in the details.
+fn both_failed(first: UserError, second: UserError) -> UserError {
+    uerr(
+        first.title,
+        first.next_step,
+        format!(
+            "{}. Also: {}: {}",
+            first.details, second.title, second.details
+        ),
+    )
 }
 
 /// Runs the user-store script as `plan` says; when it changed the store,
@@ -1311,9 +1340,8 @@ async fn update_user_store(
         .await
         .map_err(|e| uerr(&title, again, e.details))?;
     let report = aemu_certs::parse_user_output(&out).map_err(|e| cert_error(&title, &e))?;
-    if let Some(step) = report.failed {
-        return Err(uerr(&title, again, step_text(&step)));
-    }
+    // Also after a failure that came after a change (the old copy removed,
+    // the new one not added): Chrome must drop what it read.
     if report.changed {
         tracing::info!(
             device = id,
@@ -1325,7 +1353,10 @@ async fn update_user_store(
             tracing::warn!(device = id, "Chrome not stopped: {e}");
         }
     }
-    Ok(())
+    match report.failed {
+        Some(step) => Err(uerr(&title, again, step_text(&step))),
+        None => Ok(()),
+    }
 }
 
 /// Runs `status.sh` (root) and parses its answer. When the device went away

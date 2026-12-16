@@ -113,6 +113,9 @@ case "$op" in
     done
     echo "$log" >> "$D/calls"
     echo "ok check user arguments"
+    if [ -f "$D/user-fails" ]; then
+      echo "fail remove user copies"; printf %s "$marker"; exit 0
+    fi
     if [ "$dst" != - ] && ! grep -qx "$dst $want" "$D/user"; then
       if grep -q "^$dst " "$D/user"; then
         echo "fail check user name"; printf %s "$marker"; exit 0
@@ -205,6 +208,11 @@ impl FakeDevice {
     pub fn fail_inject(&self, out: &str) {
         std::fs::write(self.dir.join("inject-out"), out).unwrap();
         std::fs::write(self.dir.join("inject-fails"), "").unwrap();
+    }
+
+    /// Every user-store run fails at its removal step.
+    pub fn fail_user(&self) {
+        std::fs::write(self.dir.join("user-fails"), "").unwrap();
     }
 
     /// The next install prints `mode`'s broken output (see `DEV_SH`).

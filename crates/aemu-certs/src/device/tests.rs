@@ -425,6 +425,12 @@ fn user_output_says_whether_anything_changed() {
     assert!(!same.changed);
     let failed = parse_user_output(b"ok check user arguments\nfail enter user folder\n").unwrap();
     assert_eq!(failed.failed.as_deref(), Some("enter user folder"));
+    assert!(!failed.changed);
+    // A failure after a change still says it changed (Chrome is stopped).
+    let partly =
+        parse_user_output(b"ok remove user copies\nok changed\nfail write user copy\n").unwrap();
+    assert!(partly.changed);
+    assert_eq!(partly.failed.as_deref(), Some("write user copy"));
     assert!(parse_user_output(b"ok check user arguments\n").is_err());
 }
 

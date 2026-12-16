@@ -262,7 +262,8 @@ pub fn user_args(plan: &UserPlan, marker: &str) -> Vec<String> {
 /// What a [`USER_SH`] run did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserReport {
-    /// It added or removed a file (Chrome needs a restart to see it).
+    /// It added or removed a file (Chrome needs a restart to see it), also
+    /// when a later step failed.
     pub changed: bool,
     /// The step that failed.
     pub failed: Option<String>,
@@ -279,8 +280,7 @@ pub fn parse_user_output(out: &[u8]) -> Result<UserReport, CertError> {
         return Err(odd("user store"));
     }
     Ok(UserReport {
-        changed: report.failed.is_none()
-            && report.steps.iter().any(|(n, ok)| *ok && n == CHANGED_STEP),
+        changed: report.steps.iter().any(|(n, ok)| *ok && n == CHANGED_STEP),
         failed: report.failed,
     })
 }
@@ -594,7 +594,9 @@ pub fn user_copies(state: &DeviceCertState, certs: &[CertRef]) -> Vec<CertRef> {
 /// lower-hex digits) and SHA-256 `sha256`: `<hash>.0`, or the first suffix
 /// that is free or already holds these bytes; a CA the user added keeps
 /// its name. When `.0` to `.9` are all taken, `<hash>.9` (the script then
-/// refuses it).
+/// refuses it). Removing a copy of ours can leave a gap in a hash's
+/// suffixes, and Android's lookup by index stops at the first missing one;
+/// that needs a user CA whose 32-bit subject hash equals one of ours.
 pub fn user_file_name(hash: &str, sha256: &str, state: &DeviceCertState) -> String {
     let fits = |name: &str| {
         let held = state.user_names.iter().any(|x| x == name);
