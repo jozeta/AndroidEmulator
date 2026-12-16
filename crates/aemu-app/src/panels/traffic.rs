@@ -778,6 +778,8 @@ pub struct TrafficView {
     search_stale: bool,
     /// Bumped whenever the search or its results change.
     search_seq: u64,
+    /// The store epoch the search was asked for.
+    search_epoch: u64,
 }
 
 /// What the table knows from the core's body search: a row whose content
@@ -815,8 +817,9 @@ pub fn search_line(snap: Option<&SearchSnapshot>) -> (String, bool) {
     if !s.done {
         return (
             format!(
-                "Searching bodies and headers: {} of {} flows",
-                s.checked, s.total
+                "Searching bodies and headers: {} of {}",
+                s.checked,
+                count_of(s.total, "flow", "flows")
             ),
             true,
         );
@@ -824,8 +827,9 @@ pub fn search_line(snap: Option<&SearchSnapshot>) -> (String, bool) {
     if s.checked < s.total {
         return (
             format!(
-                "Search stopped after {} of {} flows: {matches}",
-                s.checked, s.total
+                "Search stopped after {} of {}: {matches}",
+                s.checked,
+                count_of(s.total, "flow", "flows")
             ),
             false,
         );
@@ -845,7 +849,7 @@ pub fn unsearchable_line(n: usize) -> Option<String> {
             "they never match"
         };
         format!(
-            "{} couldn't be searched (compressed with brotli, zstd or another encoding, or damaged), so {verb}",
+            "{} couldn't be searched (compressed with brotli, zstd or another encoding, damaged, or no longer stored), so {verb}",
             count_of(n, "body", "bodies")
         )
     })
@@ -912,6 +916,7 @@ impl Default for TrafficView {
             search: None,
             search_stale: false,
             search_seq: 0,
+            search_epoch: 0,
         }
     }
 }
@@ -1512,7 +1517,10 @@ impl TrafficView {
     pub fn sync_search(&mut self, id: &str, out: &mut Vec<Command>) {
         let tokens = content_tokens(&self.query_text);
         let wanted = (!tokens.is_empty()).then_some(tokens);
-        if wanted == self.search_asked {
+        // Another store shown is searched again: ids name other flows
+        // there, and a stopped search would never start over by itself.
+        let same_store = wanted.is_none() || self.search_epoch == self.store_epoch;
+        if wanted == self.search_asked && same_store {
             return;
         }
         let window = id.to_string();
@@ -1524,6 +1532,7 @@ impl TrafficView {
             None => ProxyCommand::StopSearch { window },
         }));
         self.search_asked = wanted;
+        self.search_epoch = self.store_epoch;
         self.search = None;
         self.search_seq += 1;
     }
@@ -1540,9 +1549,13 @@ impl TrafficView {
     }
 
     /// The search results for the query shown, if the core has them.
+    /// Only for the query asked and the store shown: flow ids name other
+    /// flows in another store.
     fn current_search(&self) -> Option<&SearchSnapshot> {
         let asked = self.search_asked.as_ref()?;
-        self.search.as_ref().filter(|s| s.query == *asked)
+        self.search
+            .as_ref()
+            .filter(|s| s.query == *asked && s.store_epoch == self.store_epoch)
     }
 
     /// The query's first problem, shown under the field.
@@ -2111,7 +2124,6 @@ impl TrafficView {
         out: &mut Vec<Command>,
     ) {
         self.poll_checks();
-        self.sync_search(id, out);
         let source = self.source.clone();
         let (read_only, dropped) = match &source {
             Some((store, epoch)) => {
@@ -2120,6 +2132,7 @@ impl TrafficView {
             }
             None => (false, 0),
         };
+        self.sync_search(id, out);
         if !read_only {
             self.session = None;
         }
@@ -3274,7 +3287,98 @@ mod tests {
             total,
             unsearchable,
             done,
+            store_epoch: 1,
         }
+    }
+
+    /// The same snapshot, computed over the store of `epoch`.
+    fn over(epoch: u64, s: SearchSnapshot) -> SearchSnapshot {
+        SearchSnapshot {
+            store_epoch: epoch,
+            ..s
+        }
+    }
+
+    /// A live store and a session store whose flows have the same ids.
+    fn live_and_session(dir: &tempfile::TempDir) -> (FlowStore, FlowStore, [FlowId; 2]) {
+        let live = store(dir, 100);
+        let a = begin(&live, "d", "one.test", 1);
+        let b = begin(&live, "d", "two.test", 2);
+        let session = FlowStore::new(dir.path().join("session"), StoreLimits::default());
+        let x = begin(&session, "d", "x.test", 3);
+        let y = begin(&session, "d", "y.test", 4);
+        assert_eq!((a, b), (x, y), "ids collide across stores");
+        (live, session, [a, b])
+    }
+
+    #[test]
+    fn session_open_never_shows_live_matches_on_session_rows() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (live, session, [_, b]) = live_and_session(&dir);
+        let mut v = TrafficView::default();
+        v.pull(&live, 1);
+        v.set_query("body:k");
+        let mut out = vec![];
+        v.sync_search("d", &mut out);
+        v.set_search(Some(snapshot("body:k", &[b], (2, 2, 0), true)));
+        assert_eq!(hosts(&v, "d"), ["two.test"]);
+        // A session opens: the live store's results name other rows there.
+        v.pull(&session, 2);
+        assert!(hosts(&v, "d").is_empty());
+        out.clear();
+        v.sync_search("d", &mut out);
+        let again = ProxyCommand::Search {
+            window: "d".into(),
+            query: "body:k".into(),
+        };
+        assert_eq!(
+            searches(&out),
+            std::slice::from_ref(&again),
+            "searched again"
+        );
+        // A late answer about the live store is not used either.
+        v.set_search(Some(snapshot("body:k", &[b], (2, 2, 0), true)));
+        assert!(hosts(&v, "d").is_empty());
+        v.set_search(Some(over(2, snapshot("body:k", &[b], (2, 2, 0), true))));
+        assert_eq!(hosts(&v, "d"), ["y.test"]);
+        // Closing it goes back to the live store: searched again too.
+        v.pull(&live, 3);
+        assert!(hosts(&v, "d").is_empty());
+        out.clear();
+        v.sync_search("d", &mut out);
+        assert_eq!(searches(&out), [again]);
+    }
+
+    #[test]
+    fn stopped_search_restarts_or_clears_on_store_change() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (live, session, [a, _]) = live_and_session(&dir);
+        let mut v = TrafficView::default();
+        v.pull(&live, 1);
+        v.set_query("body:k");
+        let mut out = vec![];
+        v.sync_search("d", &mut out);
+        // Stopped part way, with one match.
+        v.set_search(Some(snapshot("body:k", &[a], (1, 2, 0), true)));
+        assert_eq!(hosts(&v, "d"), ["one.test"]);
+        v.pull(&session, 2);
+        out.clear();
+        v.sync_search("d", &mut out);
+        assert_eq!(
+            searches(&out),
+            [ProxyCommand::Search {
+                window: "d".into(),
+                query: "body:k".into(),
+            }],
+            "it starts over on the new store"
+        );
+        assert!(hosts(&v, "d").is_empty());
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == SEARCH_STARTING), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Search stopped")),
+            "{texts:?}"
+        );
     }
 
     fn searches(out: &[Command]) -> Vec<ProxyCommand> {

@@ -58,6 +58,10 @@ pub struct SearchSnapshot {
     /// Nothing is left to search now (it goes on with flows that complete
     /// later, unless it was stopped).
     pub done: bool,
+    /// The epoch of the store searched (`CoreHandle::flows`): flow ids
+    /// name other flows in another store, so the results apply only while
+    /// that store is shown.
+    pub store_epoch: u64,
 }
 
 impl fmt::Debug for SearchSnapshot {
@@ -74,12 +78,13 @@ impl fmt::Debug for SearchSnapshot {
             .field("total", &self.total)
             .field("unsearchable", &self.unsearchable)
             .field("done", &self.done)
+            .field("store_epoch", &self.store_epoch)
             .finish()
     }
 }
 
 impl SearchSnapshot {
-    fn new(query: String, generation: u64) -> SearchSnapshot {
+    fn new(query: String, generation: u64, store_epoch: u64) -> SearchSnapshot {
         SearchSnapshot {
             query,
             generation,
@@ -88,6 +93,7 @@ impl SearchSnapshot {
             total: 0,
             unsearchable: 0,
             done: false,
+            store_epoch,
         }
     }
 }
@@ -114,7 +120,13 @@ pub(crate) struct Searches {
     running: Arc<AtomicUsize>,
     /// Quit has begun: no new search.
     closed: AtomicBool,
+    /// Runs after each blocking step (tests).
+    #[cfg(test)]
+    step_hook: Mutex<Option<StepHook>>,
 }
+
+#[cfg(test)]
+type StepHook = Arc<dyn Fn() + Send + Sync>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -164,8 +176,11 @@ impl Searches {
             return;
         }
         let generation = self.next_generation();
+        let store_epoch = lock(&shown).1;
         let cancel = CancellationToken::new();
         let job = Job {
+            #[cfg(test)]
+            hook: lock(&self.step_hook).clone(),
             searches: Arc::downgrade(self),
             window: window.to_owned(),
             generation,
@@ -186,7 +201,7 @@ impl Searches {
                 live: true,
                 cancel,
                 task,
-                snap: SearchSnapshot::new(query.to_owned(), generation),
+                snap: SearchSnapshot::new(query.to_owned(), generation, store_epoch),
             },
         );
     }
@@ -202,6 +217,20 @@ impl Searches {
         e.live = false;
         e.snap.done = true;
         true
+    }
+
+    /// The search of `generation` failed: it ends as if stopped; whether
+    /// it was still the window's.
+    fn fail(&self, window: &str, generation: u64) -> bool {
+        let mut map = lock(&self.map);
+        match map.get_mut(window) {
+            Some(e) if e.generation == generation && e.live => {
+                e.live = false;
+                e.snap.done = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Window `window` closed: its search ends and is forgotten.
@@ -235,6 +264,11 @@ impl Searches {
         lock(&self.map).get(window).map(|e| e.snap.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_step_hook(&self, hook: StepHook) {
+        *lock(&self.step_hook) = Some(hook);
+    }
+
     /// Search tasks still running (also ones ending).
     #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
@@ -254,10 +288,10 @@ impl Searches {
         }
     }
 
-    /// The search of `generation` starts over (a cleared or another
-    /// store): its new generation, or `None` when it is no longer the
-    /// window's.
-    fn renew(&self, window: &str, generation: u64) -> Option<u64> {
+    /// The search of `generation` starts over (a cleared store, or the one
+    /// of `store_epoch` shown): its new generation, or `None` when it is
+    /// no longer the window's.
+    fn renew(&self, window: &str, generation: u64, store_epoch: u64) -> Option<u64> {
         let mut map = lock(&self.map);
         let e = map.get_mut(window)?;
         if e.generation != generation || !e.live {
@@ -265,7 +299,7 @@ impl Searches {
         }
         let new = self.next_generation();
         e.generation = new;
-        e.snap = SearchSnapshot::new(std::mem::take(&mut e.snap.query), new);
+        e.snap = SearchSnapshot::new(std::mem::take(&mut e.snap.query), new, store_epoch);
         Some(new)
     }
 }
@@ -279,6 +313,8 @@ struct Job {
     shown: Shown,
     cancel: CancellationToken,
     emit: Emit,
+    #[cfg(test)]
+    hook: Option<StepHook>,
 }
 
 impl Job {
@@ -297,8 +333,12 @@ impl Job {
             let mut w = match work.take() {
                 Some(w) if w.shown_epoch == shown_epoch => w,
                 old => {
-                    if old.is_some() && !self.renew() {
-                        return;
+                    // Another store: what was found in the old one goes.
+                    if old.is_some() {
+                        if !self.renew(shown_epoch) {
+                            return;
+                        }
+                        dirty = true;
                     }
                     Work::new(store, shown_epoch)
                 }
@@ -314,6 +354,9 @@ impl Job {
                         return;
                     }
                     let Some(w) = &mut work else { return };
+                    if self.stale(w) {
+                        continue;
+                    }
                     if !self.publish(w) {
                         return;
                     }
@@ -328,15 +371,28 @@ impl Job {
             }
             let cancel = self.cancel.clone();
             let content = Arc::clone(&self.content);
+            #[cfg(test)]
+            let hook = self.hook.clone();
             let step = tokio::task::spawn_blocking(move || {
                 w.step(&content, &cancel);
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook();
+                }
                 w
             });
             let Ok(mut w) = step.await else {
                 tracing::warn!("a traffic search step failed");
+                self.fail();
                 return;
             };
-            if std::mem::take(&mut w.restarted) && !self.renew() {
+            if self.stale(&w) {
+                // Another store is shown now: this step's ids name other
+                // flows there. Dropped; the loop starts over.
+                work = Some(w);
+                continue;
+            }
+            if std::mem::take(&mut w.restarted) && !self.renew(w.shown_epoch) {
                 return;
             }
             dirty |= std::mem::take(&mut w.changed);
@@ -359,13 +415,27 @@ impl Job {
         }
     }
 
-    /// A new generation for a restart; `false` when the search is no
-    /// longer the window's.
-    fn renew(&mut self) -> bool {
+    /// Whether another store is shown than the one `w` searched.
+    fn stale(&self, w: &Work) -> bool {
+        lock(&self.shown).1 != w.shown_epoch
+    }
+
+    /// A failed step: the search ends as if stopped, and the window is told.
+    fn fail(&self) {
+        if let Some(searches) = self.searches.upgrade()
+            && searches.fail(&self.window, self.generation)
+        {
+            (self.emit)(&self.window);
+        }
+    }
+
+    /// A new generation for a restart over the store of `store_epoch`;
+    /// `false` when the search is no longer the window's.
+    fn renew(&mut self, store_epoch: u64) -> bool {
         let Some(searches) = self.searches.upgrade() else {
             return false;
         };
-        match searches.renew(&self.window, self.generation) {
+        match searches.renew(&self.window, self.generation, store_epoch) {
             Some(g) => {
                 self.generation = g;
                 true
@@ -390,6 +460,7 @@ impl Job {
             s.total = w.total;
             s.unsearchable = w.unsearchable;
             s.done = w.queue.is_empty();
+            s.store_epoch = w.shown_epoch;
         });
         if ok {
             (self.emit)(&self.window);
@@ -796,6 +867,57 @@ mod tests {
             .until(|s| s.generation != generation && done(s) && s.total == 2)
             .await;
         assert_eq!(s.matched.iter().copied().collect::<Vec<_>>(), [theirs]);
+        assert_eq!(s.store_epoch, 2);
+    }
+
+    /// The store shown changes while a step runs: what that step found in
+    /// the old store is never published (its ids would name the new
+    /// store's flows).
+    #[tokio::test]
+    async fn mid_batch_epoch_change_drops_the_batch() {
+        let rig = Rig::new(StoreLimits::default());
+        for i in 0..1000 {
+            add_flow(
+                &rig.store,
+                &format!("h{i}.test"),
+                b"alpha",
+                vec![],
+                b"",
+                false,
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let other = Arc::new(FlowStore::new(dir.path().join("s"), StoreLimits::default()));
+        for i in 0..3 {
+            add_flow(&other, &format!("s{i}.test"), b"beta", vec![], b"", false);
+        }
+        let shown = Arc::clone(&rig.shown);
+        let swapped = Arc::new(AtomicBool::new(false));
+        let once = Arc::clone(&swapped);
+        rig.searches.set_step_hook(Arc::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                *shown.lock().unwrap() = (Arc::clone(&other), 2);
+            }
+        }));
+        let seen: Arc<StdMutex<Vec<SearchSnapshot>>> = Arc::default();
+        let (log, searches) = (Arc::clone(&seen), Arc::downgrade(&rig.searches));
+        let emit: Emit = Arc::new(move |w: &str| {
+            if let Some(s) = searches.upgrade().and_then(|s| s.snapshot(w)) {
+                log.lock().unwrap().push(s);
+            }
+        });
+        rig.searches
+            .start("w", "body:alpha", Arc::clone(&rig.shown), emit);
+        let s = rig
+            .until(|s| s.store_epoch == 2 && done(s) && s.total == 3)
+            .await;
+        assert!(swapped.load(Ordering::SeqCst));
+        assert!(s.matched.is_empty());
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        for s in seen.iter() {
+            assert!(s.matched.is_empty(), "old-store ids published: {s:?}");
+        }
     }
 
     #[tokio::test]
@@ -838,7 +960,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn search_runs_off_the_command_loop() {
         let rig = Rig::new(StoreLimits::default());
-        let body = vec![b'q'; 4096];
+        let body = vec![b'q'; 16];
         for i in 0..50_000 {
             add_flow(
                 &rig.store,
