@@ -13,7 +13,12 @@ use std::path::PathBuf;
 /// lines our last install left (no file: no tmpfs yet); `status` prints it
 /// in `status.sh`'s format, `inject` replaces it with the pairs it was given
 /// (unless `inject-out` holds a failure), `push` notes the pushed file.
-/// Every call is logged to `calls`, one short line each.
+/// `user` holds the user store's `<name> <sha256>` lines (`usha` in the
+/// status); `user` (the `user.sh` call) removes the pairs it was given when
+/// the line matches and adds its certificate (refused when another file
+/// holds the name), logged as `user +<added> -<removed>...`; `chrome` is
+/// Chrome's force-stop. Every call is logged to `calls`, one short line
+/// each.
 pub const DEV_SH: &str = r#"D="$(dirname "$0")"
 op=$1; shift
 marker=""; name=""; pairs=""; names=""; pushed=""; next=""
@@ -68,6 +73,12 @@ case "$op" in
         echo "ours $n"; echo "system $n"; echo "sha $n $h"; echo "zsha $n $h"
       done < "$D/state"
     fi
+    if [ -f "$D/user" ]; then
+      while read -r n h; do
+        [ -n "$n" ] || continue
+        echo "user $n"; echo "usha $n $h"
+      done < "$D/user"
+    fi
     echo end
     printf %s "$marker" ;;
   inject)
@@ -81,6 +92,37 @@ case "$op" in
     cat "$D/inject-out"
     if [ ! -f "$D/inject-fails" ]; then printf %s "$pairs" > "$D/state"; fi
     printf %s "$marker" ;;
+  user)
+    rest=""; seen=""
+    for a in "$@"; do
+      v=${a#\'}; v=${v%\'}
+      if [ -n "$seen" ]; then rest="$rest $v"
+      elif [ -n "$marker" ] && [ "$v" = "$marker" ]; then seen=1; fi
+    done
+    # shellcheck disable=SC2086
+    set -- $rest
+    dst=$2; want=$3; shift 3
+    log="user"; [ "$dst" = - ] || log="$log +$dst"
+    touch "$D/user"; changed=0
+    while [ $# -gt 1 ]; do
+      log="$log -$1"
+      if grep -qx "$1 $2" "$D/user"; then
+        grep -vx "$1 $2" "$D/user" > "$D/user.tmp"; mv "$D/user.tmp" "$D/user"; changed=1
+      fi
+      shift 2
+    done
+    echo "$log" >> "$D/calls"
+    echo "ok check user arguments"
+    if [ "$dst" != - ] && ! grep -qx "$dst $want" "$D/user"; then
+      if grep -q "^$dst " "$D/user"; then
+        echo "fail check user name"; printf %s "$marker"; exit 0
+      fi
+      echo "$dst $want" >> "$D/user"; changed=1
+    fi
+    if [ "$changed" = 1 ]; then echo "ok changed"; fi
+    echo done
+    printf %s "$marker" ;;
+  chrome) echo "force-stop chrome" >> "$D/calls" ;;
 esac
 "#;
 
@@ -109,14 +151,29 @@ impl FakeDevice {
         vec![
             AdbRule::ok("*\"'getprop' 'sys.boot_completed'\"*", "1\n"),
             AdbRule::ok("*\"check arguments\"*", "").then(&self.run("inject")),
+            AdbRule::ok("*\"check user arguments\"*", "").then(&self.run("user")),
+            AdbRule::ok("*\"'am' 'force-stop' 'com.android.chrome'\"*", "")
+                .then(&self.run("chrome")),
             AdbRule::ok("*\"error arguments\"*", "").then(&self.run("status")),
             AdbRule::ok("*\" push \"*", "").then(&self.run("push")),
             AdbRule::ok("*\"mkdir -p --\"*", "").then(&self.run("prep")),
         ]
     }
 
-    /// The device already holds these certificates (as after an install).
+    /// The device already holds these certificates (as after an install:
+    /// in the system store and the user store).
     pub fn holds(&self, certs: &[&Cert]) {
+        self.holds_system(certs);
+        let pairs: Vec<(&str, &str)> = certs
+            .iter()
+            .map(|c| (c.file_name.as_str(), c.sha256.as_str()))
+            .collect();
+        self.user_holds(&pairs);
+    }
+
+    /// The device holds these certificates in the system store only (as
+    /// after an install by an earlier version).
+    pub fn holds_system(&self, certs: &[&Cert]) {
         let text: String = certs
             .iter()
             .map(|c| format!("{} {}\n", c.file_name, c.sha256))
@@ -124,7 +181,23 @@ impl FakeDevice {
         std::fs::write(self.dir.join("state"), text).unwrap();
     }
 
-    /// Forget what was installed (a snapshot from before the install).
+    /// The user store holds these `(name, sha256)` files.
+    pub fn user_holds(&self, files: &[(&str, &str)]) {
+        let text: String = files.iter().map(|(n, h)| format!("{n} {h}\n")).collect();
+        std::fs::write(self.dir.join("user"), text).unwrap();
+    }
+
+    /// The user store's `<name> <sha256>` lines.
+    pub fn user_store(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.join("user"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Forget what the system store held (a cold boot: the tmpfs is gone,
+    /// the user store in `/data` stays).
     pub fn reset(&self) {
         let _ = std::fs::remove_file(self.dir.join("state"));
     }

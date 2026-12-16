@@ -444,7 +444,10 @@ impl ViewState {
                     self.want_identities = true;
                 }
                 let t = self.traffic.entry(device.clone()).or_default();
-                t.system_trusted = status == CertStatus::Trusted(TrustStore::System);
+                t.system_trusted = matches!(
+                    status,
+                    CertStatus::Trusted(TrustStore::System | TrustStore::SystemAndUser)
+                );
                 t.cert = Some(DeviceCertView {
                     status,
                     currency,

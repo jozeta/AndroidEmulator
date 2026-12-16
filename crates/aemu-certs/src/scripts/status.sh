@@ -25,5 +25,10 @@ for _n in $check; do
   if [ -f "$STORE/$_n" ] && _h=$(sha "$STORE/$_n"); then echo "sha $_n $_h"; fi
   if [ -n "$ZS" ] && [ -f "$ZS/$_n" ] && _h=$(sha "$ZS/$_n"); then echo "zsha $_n $_h"; fi
 done
-for _f in "$R/data/misc/user/0/cacerts-added"/*; do _n=${_f##*/}; valid "$_n" && echo "user $_n"; done
+for _f in "$U"/*; do
+  _n=${_f##*/}
+  valid "$_n" || continue
+  echo "user $_n"
+  if [ -f "$_f" ] && [ ! -L "$_f" ] && _h=$(sha "$_f"); then echo "usha $_n $_h"; fi
+done
 printf 'end\n%s' "$m"

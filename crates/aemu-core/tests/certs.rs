@@ -60,7 +60,8 @@ fn cert_failed(h: &mut Harness) -> (Option<String>, UserError) {
     }
 }
 
-const TRUSTED: CertStatus = CertStatus::Trusted(TrustStore::System);
+/// Full trust on a Research device: system store and user store.
+const TRUSTED: CertStatus = CertStatus::Trusted(TrustStore::SystemAndUser);
 
 /// A Research device with `default` as its identity, on which the user
 /// installed the certificate before (so it is installed again at boot),
@@ -300,6 +301,8 @@ fn device_up_injects_when_missing_then_rechecks() {
             "prep".to_owned(),
             format!("push {}", a.file_name),
             format!("inject {}", a.file_name),
+            format!("user +{}", a.file_name),
+            "force-stop chrome".to_owned(),
             "status".to_owned(),
         ]
     );
@@ -898,7 +901,18 @@ fn attach_removes_a_revoked_cert_when_no_identity_is_assigned() {
         (status, currency),
         (CertStatus::NotTrusted, CertCurrency::Current)
     );
-    assert_eq!(dev.calls(), ["status", "inject", "status"]);
+    // The system copy and the user copy (for Chrome) both go.
+    assert_eq!(
+        dev.calls(),
+        [
+            "status".to_owned(),
+            "inject".to_owned(),
+            format!("user -{}", a.file_name),
+            "force-stop chrome".to_owned(),
+            "status".to_owned(),
+        ]
+    );
+    assert!(dev.user_store().is_empty());
 }
 
 #[test]
@@ -1118,4 +1132,214 @@ fn a_play_store_device_without_identity_gets_no_calls() {
             .any(|a| a == "root"),
         "no root call"
     );
+}
+
+// --- The user-store copy for Chrome (Research devices) ---
+
+/// Full trust on a Research device: the system store for apps and the
+/// user store for Chrome.
+const BOTH: CertStatus = CertStatus::Trusted(TrustStore::SystemAndUser);
+
+fn user_line(c: &Cert) -> String {
+    format!("{} {}", c.file_name, c.sha256)
+}
+
+fn chrome_stops(dev: &FakeDevice) -> usize {
+    dev.calls()
+        .iter()
+        .filter(|c| *c == "force-stop chrome")
+        .count()
+}
+
+#[test]
+fn research_install_adds_the_user_store_copy_and_restarts_chrome() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_unrecorded(&mut h, &dev, &a);
+    assert_eq!(device_cert(&mut h, &id, 1).0, CertStatus::NotTrusted);
+    h.send(certs(CertCommand::Install(id.clone())));
+    let (status, currency, _, _) = device_cert(&mut h, &id, 2);
+    assert_eq!((status, currency), (BOTH, CertCurrency::Current));
+    assert_eq!(dev.user_store(), [user_line(&a)]);
+    let calls = dev.calls();
+    let inject = calls
+        .iter()
+        .position(|c| c.starts_with("inject"))
+        .unwrap_or_else(|| panic!("{calls:?}"));
+    let user = calls
+        .iter()
+        .position(|c| *c == format!("user +{}", a.file_name))
+        .unwrap_or_else(|| panic!("{calls:?}"));
+    let stop = calls
+        .iter()
+        .position(|c| c == "force-stop chrome")
+        .unwrap_or_else(|| panic!("{calls:?}"));
+    assert!(inject < user && user < stop, "{calls:?}");
+    assert_eq!(
+        calls.last().map(String::as_str),
+        Some("status"),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_system_only_device_gets_the_user_copy_at_boot() {
+    // Installed by an earlier version: system store only.
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    dev.holds_system(&[&a]);
+    h.with_adb(&dev.rules());
+    set_default(&h, &a.id);
+    let id = h.running_prepared(DeviceKind::Research, record_install);
+    assert_eq!(device_cert(&mut h, &id, 1).0, BOTH);
+    assert_eq!(dev.user_store(), [user_line(&a)]);
+    assert_eq!(chrome_stops(&dev), 1, "{:?}", dev.calls());
+}
+
+#[test]
+fn install_is_idempotent_when_the_user_copy_matches() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    // The system copy is gone (a cold boot); the user copy, made by hand
+    // with the same name and bytes, is adopted.
+    dev.user_holds(&[(&a.file_name, &a.sha256)]);
+    h.with_adb(&dev.rules());
+    set_default(&h, &a.id);
+    let id = h.running_prepared(DeviceKind::Research, record_install);
+    assert_eq!(device_cert(&mut h, &id, 1).0, BOTH);
+    assert_eq!(dev.user_store(), [user_line(&a)]);
+    let calls = dev.calls();
+    assert_eq!(injects(&dev), 1, "{calls:?}");
+    assert!(
+        !calls.contains(&"force-stop chrome".to_owned()),
+        "{calls:?}"
+    );
+    // A re-apply changes nothing in the user store: Chrome isn't stopped.
+    h.send(certs(CertCommand::Install(id.clone())));
+    assert_eq!(device_cert(&mut h, &id, 2).0, BOTH);
+    assert_eq!(chrome_stops(&dev), 0, "{:?}", dev.calls());
+    assert_eq!(dev.user_store(), [user_line(&a)]);
+}
+
+#[test]
+fn stop_trusting_removes_the_user_copy() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    assert_eq!(device_cert(&mut h, &id, 1).0, BOTH);
+    dev.calls();
+    h.send(certs(CertCommand::StopTrusting(id.clone())));
+    assert_eq!(device_cert(&mut h, &id, 2).0, CertStatus::NotTrusted);
+    assert!(dev.user_store().is_empty(), "{:?}", dev.user_store());
+    let calls = dev.calls();
+    assert!(
+        calls.contains(&format!("user -{}", a.file_name)),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&"force-stop chrome".to_owned()), "{calls:?}");
+}
+
+#[test]
+fn revoke_removes_the_user_copy_from_every_device_using_it() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    assert_eq!(device_cert(&mut h, &id, 1).0, BOTH);
+    h.send(certs(CertCommand::Revoke(a.id.clone())));
+    let (status, _, _, _) = device_cert(&mut h, &id, 2);
+    assert_eq!(status, CertStatus::NotTrusted);
+    assert!(dev.user_store().is_empty(), "{:?}", dev.user_store());
+    assert!(
+        dev.calls().contains(&format!("user -{}", a.file_name)),
+        "{:?}",
+        dev.calls()
+    );
+}
+
+#[test]
+fn rotate_removes_the_old_user_copy_and_adds_the_new() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    assert_eq!(device_cert(&mut h, &id, 1).0, BOTH);
+    h.send(certs(CertCommand::Rotate(a.id.clone())));
+    let list = identities(&mut h, |l| l.len() == 2);
+    let new = list
+        .iter()
+        .find(|i| i.status == IdentityStatus::Active)
+        .unwrap();
+    let b = cert_of(&h, &new.id);
+    let (status, currency, _, _) = device_cert(&mut h, &id, 2);
+    assert_eq!((status, currency), (BOTH, CertCurrency::Current));
+    assert_eq!(dev.user_store(), [user_line(&b)]);
+    let calls = dev.calls();
+    assert!(
+        calls.contains(&format!("user +{} -{}", b.file_name, a.file_name)),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&"force-stop chrome".to_owned()), "{calls:?}");
+}
+
+#[test]
+fn boot_nonew_removes_our_user_copy_but_never_foreign_ones() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let hash = &a.file_name[..8];
+    let foreign_same_name = format!("{hash}.1");
+    let other_sha = "1".repeat(64);
+    // Ours (left from an earlier run), a CA the user added under our
+    // subject hash with other bytes, and an unrelated CA.
+    dev.user_holds(&[
+        (&a.file_name, &a.sha256),
+        (&foreign_same_name, &other_sha),
+        ("0badc0de.0", &a.sha256),
+    ]);
+    let id = running_unrecorded_keeping_user(&mut h, &dev, &a);
+    assert_eq!(device_cert(&mut h, &id, 1).0, CertStatus::NotTrusted);
+    assert_eq!(
+        dev.user_store(),
+        [
+            format!("{foreign_same_name} {other_sha}"),
+            format!("0badc0de.0 {}", a.sha256)
+        ]
+    );
+    let calls = dev.calls();
+    assert!(
+        calls.contains(&format!("user -{}", a.file_name)),
+        "{calls:?}"
+    );
+    assert_eq!(injects(&dev), 0, "{calls:?}");
+}
+
+/// [`running_unrecorded`] whose fake device keeps its user store.
+fn running_unrecorded_keeping_user(h: &mut Harness, dev: &FakeDevice, default: &Cert) -> String {
+    dev.reset();
+    h.with_adb(&dev.rules());
+    set_default(h, &default.id);
+    h.running(DeviceKind::Research)
+}
+
+#[test]
+fn play_store_install_unchanged() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    h.with_adb(&dev.rules());
+    set_default(&h, &a.id);
+    let id = h.running_prepared(DeviceKind::PlayStore, record_install);
+    let (status, _, _, _) = device_cert(&mut h, &id, 1);
+    assert_eq!(status, CertStatus::Unknown("Use Verify to check".into()));
+    h.send(certs(CertCommand::Install(id.clone())));
+    let (_, error) = cert_failed(&mut h);
+    assert!(error.title.contains("Play Store"), "{error:?}");
+    h.drain(std::time::Duration::from_millis(300));
+    assert!(dev.calls().is_empty(), "{:?}", dev.calls());
+    assert!(dev.user_store().is_empty());
 }

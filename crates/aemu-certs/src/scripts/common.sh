@@ -7,6 +7,8 @@ S="$R/dev/aemu-ca"
 SYS="$R/system/etc/security/cacerts"
 APEX="$R/apex/com.android.conscrypt/cacerts"
 MI="$R/proc/self/mountinfo"
+UP="$R/data/misc/user/0"
+U="$UP/cacerts-added"
 valid() {
   case "$1" in
     [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].[0-9]) return 0;;

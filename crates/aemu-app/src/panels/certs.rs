@@ -41,9 +41,8 @@ pub const STOPPED_NOTE: &str =
 pub const STOPPED_OFF_NOTE: &str =
     "This device won't get the proxy's certificate again when it starts.";
 /// Install and Re-apply on a Research device: the choice is kept.
-const INSTALL_HOVER: &str = "Installs the certificate now and again after every restart of this device, until you choose Stop trusting on this device";
-const STOP_HOVER: &str =
-    "Remove the proxy's certificate from this device and don't install it again after a restart";
+const INSTALL_HOVER: &str = "Installs the certificate as a system CA for apps and as a user CA for Chrome (Chrome uses its own root store and honours only CAs the user added, so Android shows \"Network may be monitored\"), now and again after every restart of this device, until you choose Stop trusting on this device. Chrome is restarted when its copy changes";
+const STOP_HOVER: &str = "Remove the proxy's certificate from this device (the system CA and the user CA for Chrome) and don't install it again after a restart";
 /// Verify needs the proxy (it watches for the check page).
 pub const VERIFY_NEEDS_PROXY: &str = "Turn the proxy on to verify";
 pub const CERT_NOT_RUNNING: &str = "Start the device first";
@@ -139,15 +138,31 @@ pub fn status_text(
             format!("Trusted, but not this app's current certificate: {again}"),
             Tone::Caution,
         ),
-        (CertStatus::Trusted(TrustStore::System), CertCurrency::Current) => (
-            "Trusted as a system CA".to_string(),
+        // A Research device gets the system CA (apps) and a user CA
+        // (Chrome, which ignores the system store); a Play Store device only
+        // the user CA the user installed.
+        (CertStatus::Trusted(TrustStore::SystemAndUser), CertCurrency::Current) => (
+            "Trusted by apps and Chrome".to_string(),
             // Apps that target Android 17 want Certificate Transparency.
             if api >= 37 { Tone::Caution } else { Tone::Good },
         ),
-        (CertStatus::Trusted(TrustStore::User), CertCurrency::Current) => (
-            "Trusted as a user CA by the browser".to_string(),
-            Tone::Good,
-        ),
+        (CertStatus::Trusted(TrustStore::System), CertCurrency::Current) => match kind {
+            DeviceKind::Research => (
+                "Trusted by apps; Chrome doesn't trust it yet".to_string(),
+                Tone::Caution,
+            ),
+            DeviceKind::PlayStore => (
+                "Trusted as a system CA".to_string(),
+                if api >= 37 { Tone::Caution } else { Tone::Good },
+            ),
+        },
+        (CertStatus::Trusted(TrustStore::User), CertCurrency::Current) => match kind {
+            DeviceKind::Research => ("Trusted by Chrome only".to_string(), Tone::Caution),
+            DeviceKind::PlayStore => (
+                "Trusted as a user CA by the browser".to_string(),
+                Tone::Good,
+            ),
+        },
         (CertStatus::NotTrusted, _) => ("Not trusted".to_string(), Tone::Bad),
         (CertStatus::Unknown(why), _) => {
             let why = plain(why);
@@ -454,10 +469,12 @@ impl CertSection {
                 CertCommand::PlayGuide(id.to_string()),
             ),
             DeviceKind::Research => {
-                let system = self
-                    .status
-                    .as_ref()
-                    .is_some_and(|s| s.status == CertStatus::Trusted(TrustStore::System));
+                let system = self.status.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.status,
+                        CertStatus::Trusted(TrustStore::System | TrustStore::SystemAndUser)
+                    )
+                });
                 let label = if system { REAPPLY_LABEL } else { INSTALL_LABEL };
                 (label, Busy::Install, CertCommand::Install(id.to_string()))
             }
@@ -773,6 +790,7 @@ mod tests {
     #[test]
     fn status_texts_cover_every_combination() {
         let statuses = [
+            CertStatus::Trusted(TrustStore::SystemAndUser),
             CertStatus::Trusted(TrustStore::System),
             CertStatus::Trusted(TrustStore::User),
             CertStatus::NotTrusted,
@@ -795,10 +813,10 @@ mod tests {
             }
         }
         let r = DeviceKind::Research;
-        let sys = CertStatus::Trusted(TrustStore::System);
+        let sys = CertStatus::Trusted(TrustStore::SystemAndUser);
         assert_eq!(
             status_text(&sys, &CertCurrency::Current, r, 36),
-            ("Trusted as a system CA".to_string(), Tone::Good)
+            ("Trusted by apps and Chrome".to_string(), Tone::Good)
         );
         assert_eq!(
             status_text(
@@ -844,17 +862,66 @@ mod tests {
     }
 
     #[test]
+    fn status_system_only_says_chrome_doesnt_trust_it_yet() {
+        let sys = CertStatus::Trusted(TrustStore::System);
+        assert_eq!(
+            status_text(&sys, &CertCurrency::Current, DeviceKind::Research, 36),
+            (
+                "Trusted by apps; Chrome doesn't trust it yet".to_string(),
+                Tone::Caution
+            )
+        );
+        // The action is Re-apply.
+        let mut s = opened();
+        s.set_status(view(sys, CertCurrency::Current));
+        let texts = drawn(&mut s, research(true));
+        assert!(texts.iter().any(|t| t == REAPPLY_LABEL), "{texts:?}");
+        // User store only, on a Research device.
+        assert_eq!(
+            status_text(
+                &CertStatus::Trusted(TrustStore::User),
+                &CertCurrency::Current,
+                DeviceKind::Research,
+                36
+            ),
+            ("Trusted by Chrome only".to_string(), Tone::Caution)
+        );
+    }
+
+    #[test]
+    fn status_both_says_trusted_by_apps_and_chrome() {
+        let both = CertStatus::Trusted(TrustStore::SystemAndUser);
+        assert_eq!(
+            status_text(&both, &CertCurrency::Current, DeviceKind::Research, 36),
+            ("Trusted by apps and Chrome".to_string(), Tone::Good)
+        );
+        // Android 17 apps want Certificate Transparency.
+        assert_eq!(
+            status_text(&both, &CertCurrency::Current, DeviceKind::Research, 37).1,
+            Tone::Caution
+        );
+        let mut s = opened();
+        s.set_status(view(both, CertCurrency::Current));
+        let texts = drawn(&mut s, research(true));
+        assert!(texts.iter().any(|t| t == REAPPLY_LABEL), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Trusted by apps and Chrome"));
+        // The hover says why Chrome needs the user copy.
+        assert!(INSTALL_HOVER.contains("Chrome"), "{INSTALL_HOVER}");
+        assert!(INSTALL_HOVER.contains("Network may be monitored"));
+    }
+
+    #[test]
     fn research_section_offers_reapply_and_play_offers_the_guide() {
         // Research, trusted: Re-apply, no guide.
         let mut s = opened();
         s.set_status(view(
-            CertStatus::Trusted(TrustStore::System),
+            CertStatus::Trusted(TrustStore::SystemAndUser),
             CertCurrency::Current,
         ));
         let texts = drawn(&mut s, research(true));
         assert!(texts.iter().any(|t| t == REAPPLY_LABEL), "{texts:?}");
         assert!(!texts.iter().any(|t| t == GUIDE_LABEL || t == INSTALL_LABEL));
-        assert!(texts.iter().any(|t| t == "Trusted as a system CA"));
+        assert!(texts.iter().any(|t| t == "Trusted by apps and Chrome"));
         let out = click(&mut s, research(true), REAPPLY_LABEL);
         assert!(matches!(
             out.as_slice(),
@@ -997,9 +1064,11 @@ mod tests {
     #[test]
     fn the_install_hover_says_it_lasts_until_stop_trusting() {
         let hover = primary_hover(DeviceKind::Research);
-        assert_eq!(
-            hover,
-            "Installs the certificate now and again after every restart of this device, until you choose Stop trusting on this device"
+        assert!(
+            hover.contains(
+                "now and again after every restart of this device, until you choose Stop trusting on this device"
+            ),
+            "{hover}"
         );
         assert!(hover.contains(STOP_LABEL));
         assert!(!primary_hover(DeviceKind::PlayStore).contains(STOP_LABEL));

@@ -1,5 +1,5 @@
-//! Device side of system CA installation on Research (rooted) devices: the
-//! fixed `inject.sh` and `status.sh` scripts, their arguments, the parsers of
+//! Device side of CA installation on Research (rooted) devices: the fixed
+//! `inject.sh`, `user.sh` and `status.sh` scripts, their arguments, the parsers of
 //! their output and the evaluation of a device's trust state.
 //!
 //! House rule for device scripts: the script text is a constant; every value
@@ -56,13 +56,40 @@
 //! zygote, 87 zygote64, 88 no zygote found, 89 app namespaces. A full run
 //! ends with `done`.
 //!
+//! ## `user.sh` (`$1` marker, `$2` staged name, `$3` user-store name, `$4` its SHA-256 (all three `-` when nothing is added), then `<name> <sha256>` pairs to remove)
+//!
+//! Chrome uses its own root store and ignores the system store, but it
+//! honours CAs the user added: `/data/misc/user/0/cacerts-added/<name>`
+//! (`<subject_hash_old>.<n>`, PEM, `system:system` `0644`, folder `0755`,
+//! label from `restorecon`). That folder lives in `/data`, so a copy there
+//! outlasts the device run, unlike the tmpfs. The script enters
+//! `/data/misc/user/0` and then `cacerts-added` (created when missing and a
+//! certificate is added) with `cd -P`, each checked with `pwd -P` (no link
+//! anywhere on the way), and works on `./<name>` only:
+//! - removes each `<name>` of the pairs that is a regular file whose SHA-256
+//!   is the given one (a link, a folder or other bytes are left alone: a CA
+//!   the user added is never touched);
+//! - adds the staged certificate (`/dev/aemu-ca/<staged>`, which an install
+//!   run left there: refused unless that folder is root's 0700 and the file
+//!   has the SHA-256) under `<name>`: nothing changes when a regular file
+//!   with those bytes is there already, it is refused when anything else
+//!   holds the name; otherwise copied to `.<name>.new` in the same folder,
+//!   owned, moded and hash-checked there, then moved into place and labelled.
+//!
+//! Prints `ok <step>`/`fail <step>` as `inject.sh` does (exit codes 64
+//! arguments, 65 root, 66 `/data/misc/user/0` reached through a link, 67 the
+//! same for `cacerts-added`, 68 removing, 69 staged copy, 70 the name is
+//! held by a file that isn't ours, 71 writing, 72 the written copy, 73
+//! labels), then `ok changed` when it added or removed a file, then `done`.
+//!
 //! ## `status.sh` (`$1` marker, then the file names to check)
 //!
 //! Prints `tmpfs yes|no`, `ours <name>` per entry of the `ours` list,
 //! `system <name>` per file in the active store (Conscrypt from API 34),
 //! `sha <name> <sha256>` for each checked name (and each of `ours`) in that
 //! store, `zsha <name> <sha256>` for the same in zygote's view of it
-//! (`/proc/<pid>/root`), `user <name>` per file of the user store, then
+//! (`/proc/<pid>/root`), `user <name>` per file of the user store and
+//! `usha <name> <sha256>` for each of those that is a regular file, then
 //! `end`. The host compares the hashes with its identities' certificates. It
 //! prints `error root` or `error arguments` instead when it can't run.
 
@@ -72,6 +99,12 @@ use crate::{CertError, IdentityStatus, subject_hash_old};
 pub const INJECT_SH: &str = concat!(
     include_str!("scripts/common.sh"),
     include_str!("scripts/inject.sh")
+);
+
+/// The user-store script (see the module documentation).
+pub const USER_SH: &str = concat!(
+    include_str!("scripts/common.sh"),
+    include_str!("scripts/user.sh")
 );
 
 /// The status script (see the module documentation).
@@ -187,6 +220,71 @@ pub struct InjectReport {
     pub rollback_failed: bool,
 }
 
+/// A certificate to add to the user store: the staged file `staged` (in
+/// `/dev/aemu-ca`, left by an install run) under `cert.file_name`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAdd {
+    pub staged: String,
+    pub cert: CertRef,
+}
+
+/// What one [`USER_SH`] run should do in the user store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserPlan {
+    pub add: Option<UserAdd>,
+    /// Copies of ours to remove (each only when its bytes still have the
+    /// SHA-256).
+    pub remove: Vec<CertRef>,
+}
+
+/// The `adb shell` arguments of a user-store run:
+/// `["sh", "-c", USER_SH, "sh", <marker>, <staged>|-, <name>|-, <sha256>|-, <name>, <sha256>, ...]`.
+pub fn user_args(plan: &UserPlan, marker: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["sh", "-c", USER_SH, "sh", marker]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    match &plan.add {
+        Some(add) => args.extend([
+            add.staged.clone(),
+            add.cert.file_name.clone(),
+            add.cert.sha256.clone(),
+        ]),
+        None => args.extend(["-", "-", "-"].map(str::to_owned)),
+    }
+    for cert in &plan.remove {
+        args.push(cert.file_name.clone());
+        args.push(cert.sha256.clone());
+    }
+    args
+}
+
+/// What a [`USER_SH`] run did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserReport {
+    /// It added or removed a file (Chrome needs a restart to see it).
+    pub changed: bool,
+    /// The step that failed.
+    pub failed: Option<String>,
+}
+
+/// The step [`USER_SH`] prints when it changed the store.
+const CHANGED_STEP: &str = "changed";
+
+/// Parses [`USER_SH`]'s output (marker already stripped), in
+/// [`INJECT_SH`]'s form.
+pub fn parse_user_output(out: &[u8]) -> Result<UserReport, CertError> {
+    let report = parse_inject_output(out).map_err(|_| odd("user store"))?;
+    if report.rollback_failed {
+        return Err(odd("user store"));
+    }
+    Ok(UserReport {
+        changed: report.failed.is_none()
+            && report.steps.iter().any(|(n, ok)| *ok && n == CHANGED_STEP),
+        failed: report.failed,
+    })
+}
+
 /// Parses [`INJECT_SH`]'s output (marker already stripped): `ok <step>`
 /// lines, then either `done` or `fail <step>` (optionally followed by
 /// `fail roll back`). Anything else is an error.
@@ -264,6 +362,8 @@ pub struct DeviceCertState {
     pub system_names: Vec<String>,
     /// Every name in the user store (`/data/misc/user/0/cacerts-added`).
     pub user_names: Vec<String>,
+    /// `(name, sha256)` of the regular files in the user store.
+    pub user_sha256: Vec<(String, String)>,
     /// `(name, sha256)` of the checked names in the system store.
     pub store_sha256: Vec<(String, String)>,
     /// `(name, sha256)` of the checked names in zygote's view of the store
@@ -312,6 +412,7 @@ pub fn parse_status(out: &[u8]) -> Result<DeviceCertState, CertError> {
         let hashes = match key {
             "sha" => Some(&mut state.store_sha256),
             "zsha" => Some(&mut state.zygote_sha256),
+            "usha" => Some(&mut state.user_sha256),
             _ => None,
         };
         if let Some(hashes) = hashes {
@@ -352,8 +453,12 @@ pub fn parse_status(out: &[u8]) -> Result<DeviceCertState, CertError> {
 /// Which store trusts a certificate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustStore {
+    /// The system store only (apps; Chrome ignores it).
     System,
+    /// The user store only (Chrome, and apps that allow user CAs).
     User,
+    /// Both: apps and Chrome (a Research device with the full install).
+    SystemAndUser,
 }
 
 /// Whether a device trusts one of our certificates.
@@ -383,8 +488,8 @@ pub enum CertCurrency {
 /// the identity in use for this device; `known` lists the certificates of
 /// every identity in the store with its status. A system certificate counts
 /// only when the store's copy and zygote's view both have its SHA-256; a
-/// user-store certificate counts by name (Android writes that copy itself,
-/// and the id in every subject makes names unique per identity). The active
+/// user-store certificate when a file there has its subject hash and its
+/// SHA-256 ([`user_copies`]). The active
 /// certificate wins; otherwise a revoked one is reported before a rotated
 /// one, then a foreign one (a name in `ours` that no identity has, present
 /// in both views).
@@ -400,15 +505,15 @@ pub fn evaluate(
     let trust = |cert: &CertRef| {
         let name = cert.file_name.as_str();
         let wanted = Some(cert.sha256.clone());
-        if in_system(name)
+        let system = in_system(name)
             && hash_of(&state.store_sha256, name) == wanted
-            && hash_of(&state.zygote_sha256, name) == wanted
-        {
-            Some(TrustStore::System)
-        } else if state.user_names.iter().any(|x| x == name) {
-            Some(TrustStore::User)
-        } else {
-            None
+            && hash_of(&state.zygote_sha256, name) == wanted;
+        let user = !user_copies(state, std::slice::from_ref(cert)).is_empty();
+        match (system, user) {
+            (true, true) => Some(TrustStore::SystemAndUser),
+            (true, false) => Some(TrustStore::System),
+            (false, true) => Some(TrustStore::User),
+            (false, false) => None,
         }
     };
     if let Some(store) = trust(active) {
@@ -460,6 +565,48 @@ pub fn cert_file_name(hash: &str, state: &DeviceCertState) -> String {
     (0..=9)
         .map(|n| format!("{hash}.{n}"))
         .find(|name| !taken(name))
+        .unwrap_or_else(|| format!("{hash}.9"))
+}
+
+/// The user-store files that are copies of `certs`: the same subject hash
+/// (the name's first 8 characters, any suffix) and the same SHA-256. Each
+/// at most once, in the device's order.
+pub fn user_copies(state: &DeviceCertState, certs: &[CertRef]) -> Vec<CertRef> {
+    state
+        .user_sha256
+        .iter()
+        .filter(|(name, sha)| {
+            certs.iter().any(|c| {
+                c.sha256 == *sha
+                    && c.file_name
+                        .get(..8)
+                        .is_some_and(|h| name.get(..8) == Some(h))
+            })
+        })
+        .map(|(name, sha)| CertRef {
+            file_name: name.clone(),
+            sha256: sha.clone(),
+        })
+        .collect()
+}
+
+/// The user-store name for a certificate with subject hash `hash` (8
+/// lower-hex digits) and SHA-256 `sha256`: `<hash>.0`, or the first suffix
+/// that is free or already holds these bytes; a CA the user added keeps
+/// its name. When `.0` to `.9` are all taken, `<hash>.9` (the script then
+/// refuses it).
+pub fn user_file_name(hash: &str, sha256: &str, state: &DeviceCertState) -> String {
+    let fits = |name: &str| {
+        let held = state.user_names.iter().any(|x| x == name);
+        let ours = state
+            .user_sha256
+            .iter()
+            .any(|(n, h)| n == name && h == sha256);
+        !held || ours
+    };
+    (0..=9)
+        .map(|n| format!("{hash}.{n}"))
+        .find(|name| fits(name))
         .unwrap_or_else(|| format!("{hash}.9"))
 }
 

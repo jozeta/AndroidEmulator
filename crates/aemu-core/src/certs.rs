@@ -1,8 +1,17 @@
 //! Certificate identities and device trust: the identity store (keys in the
 //! configured keystore), the default and per-device identity choice in the
-//! settings, and the system CA on Research devices, checked whenever a
-//! device comes up (start, attach, snapshot load) and installed again there
-//! when the user installed it on that device before.
+//! settings, and the CA on Research devices, checked whenever a device
+//! comes up (start, attach, snapshot load) and installed again there when
+//! the user installed it on that device before. A Research device gets it
+//! twice: as a system CA (a tmpfs over the store, for apps; gone when the
+//! device stops) and as a user CA in `/data/misc/user/0/cacerts-added`
+//! (for Chrome, which uses its own root store and honours only CAs the user
+//! added; it stays in `/data` until we remove it). Every copy of ours goes
+//! under the same rules: Stop trusting, revoke, rotate (the old one), an
+//! identity change, and every boot without the user's record. A user-store
+//! file is ours only when its subject hash and its bytes are one of our
+//! identities' certificates; Chrome is force-stopped after the user store
+//! changed.
 //!
 //! Commands are handled one after the other by [`worker`], in the order
 //! they arrive; every store call runs on a blocking thread (a keystore
@@ -20,7 +29,7 @@ use aemu_avd::DeviceKind;
 use aemu_certs::{
     CertCurrency, CertError, CertRef, CertStatus, CertStore, DeviceCert, DeviceCertState,
     ExportPassword, Identity, IdentityId, IdentityStatus, InstallPlan, MountMode, PublicFormat,
-    TrustStore,
+    TrustStore, UserAdd, UserPlan,
 };
 use aemu_emulator::RunState;
 use aemu_platform::KeyStoreError;
@@ -1137,9 +1146,15 @@ async fn device_task_noted(
     let (mut result, wanted) = evaluate(&state, &known, mine);
     let trusted = result
         == (
-            CertStatus::Trusted(TrustStore::System),
+            CertStatus::Trusted(TrustStore::SystemAndUser),
             CertCurrency::Current,
         );
+    let system_trusted = trusted
+        || result
+            == (
+                CertStatus::Trusted(TrustStore::System),
+                CertCurrency::Current,
+            );
     // Without the user's choice (no record, or Stop trusting) the device
     // keeps none of ours: a quick boot or a snapshot load can bring back
     // the mounts of a run in which it trusted its own certificate.
@@ -1157,12 +1172,25 @@ async fn device_task_noted(
         .ours
         .iter()
         .any(|n| !wanted.iter().any(|w| &w.file_name == n));
+    let user = if apply == Apply::CheckOnly {
+        UserPlan {
+            add: None,
+            remove: Vec::new(),
+        }
+    } else {
+        user_plan(&state, &known, push_mine, wanted.first())
+    };
     let install = match apply {
         Apply::CheckOnly => false,
-        Apply::IfNeeded | Apply::AfterBoot => extra || (mine.is_some() && !trusted),
+        // The user copy is made from the certificate an install run
+        // stages, so a missing one installs too.
+        Apply::IfNeeded | Apply::AfterBoot => {
+            extra || (mine.is_some() && !system_trusted) || user.add.is_some()
+        }
         Apply::Always => mine.is_some() || extra,
         Apply::NoNew | Apply::Withdraw | Apply::IfRecorded | Apply::AfterBootIfRecorded => extra,
     };
+    let user_work = user.add.is_some() || !user.remove.is_empty();
     if apply == Apply::NoNew && mine.is_some() && !trusted {
         tracing::info!(
             device = id,
@@ -1176,10 +1204,15 @@ async fn device_task_noted(
             None => note.to_owned(),
         });
     }
-    if install {
+    if install || user_work {
         let push = push_mine.map(|k| k.cert.bytes.as_slice());
         let adding = push.is_some() && !trusted;
-        inject(core, id, &t.adb, &t.serial, mount, push, wanted).await?;
+        if install {
+            inject(core, id, &t.adb, &t.serial, mount, push, wanted).await?;
+        }
+        if user_work {
+            update_user_store(core, id, &t.adb, &t.serial, &user).await?;
+        }
         let state = run_status(core, id, &mut t, &names, &title).await?;
         result = evaluate(&state, &known, mine).0;
         if adding {
@@ -1216,6 +1249,83 @@ fn evaluate(
     };
     let active = wanted.first().unwrap_or(&none);
     (aemu_certs::evaluate(state, active, &refs), wanted)
+}
+
+/// What the user store should get: `push_mine`'s certificate (`staged` as
+/// the install run names it) when it isn't there yet, and every other copy
+/// of ours removed: a file is ours when its subject hash and bytes are one
+/// of our identities' certificates ([`aemu_certs::user_copies`]); a CA the
+/// user added is never in the plan.
+fn user_plan(
+    state: &DeviceCertState,
+    known: &[Known],
+    push_mine: Option<&Known>,
+    staged: Option<&CertRef>,
+) -> UserPlan {
+    let refs: Vec<CertRef> = known
+        .iter()
+        .map(|k| k.cert.as_ref_named(format!("{}.0", k.cert.subject_hash)))
+        .collect();
+    let keep = push_mine.map(|k| k.cert.sha256.as_str());
+    let remove = aemu_certs::user_copies(state, &refs)
+        .into_iter()
+        .filter(|c| Some(c.sha256.as_str()) != keep)
+        .collect();
+    let add = match (push_mine, staged) {
+        (Some(k), Some(staged)) => {
+            let name = aemu_certs::user_file_name(&k.cert.subject_hash, &k.cert.sha256, state);
+            let present = state
+                .user_sha256
+                .iter()
+                .any(|(n, h)| *n == name && *h == k.cert.sha256);
+            (!present).then(|| UserAdd {
+                staged: staged.file_name.clone(),
+                cert: k.cert.as_ref_named(name),
+            })
+        }
+        _ => None,
+    };
+    UserPlan { add, remove }
+}
+
+/// Runs the user-store script as `plan` says; when it changed the store,
+/// Chrome is force-stopped so it reads the store again (a failure there is
+/// only logged).
+async fn update_user_store(
+    core: &SharedCore,
+    id: &str,
+    adb: &Adb,
+    serial: &str,
+    plan: &UserPlan,
+) -> Result<(), UserError> {
+    let start = if plan.add.is_some() {
+        INSTALL_FAILED
+    } else {
+        REMOVE_FAILED
+    };
+    let title = format!("{start} {}", core.name_of(id));
+    let again = "Restart the device and try again.";
+    let marker = crate::tools::fresh_marker();
+    let args = aemu_certs::user_args(plan, &marker);
+    let out = run_script(adb, serial, &args, &marker, INJECT_CAP, STATUS_TIMEOUT)
+        .await
+        .map_err(|e| uerr(&title, again, e.details))?;
+    let report = aemu_certs::parse_user_output(&out).map_err(|e| cert_error(&title, &e))?;
+    if let Some(step) = report.failed {
+        return Err(uerr(&title, again, step_text(&step)));
+    }
+    if report.changed {
+        tracing::info!(
+            device = id,
+            added = plan.add.is_some(),
+            removed = plan.remove.len(),
+            "user CA store changed; stopping Chrome"
+        );
+        if let Err(e) = adb.force_stop(serial, CHROME).await {
+            tracing::warn!(device = id, "Chrome not stopped: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// Runs `status.sh` (root) and parses its answer. When the device went away
@@ -1268,6 +1378,11 @@ pub const CERT_CHECK_FAILED: &str = "Couldn't check the certificate on";
 
 /// How the title of a failed install starts (the device name follows).
 const INSTALL_FAILED: &str = "Couldn't install the certificate on";
+
+const CHROME: &str = "com.android.chrome";
+/// How the title of a failed user-store removal starts (the device name
+/// follows).
+const REMOVE_FAILED: &str = "Couldn't remove the certificate from";
 
 /// What [`run_script`] says when the output has no marker: cut off (adb
 /// restarted, the device went away) or not run at all (the device's shell
@@ -1434,6 +1549,18 @@ fn step_text(step: &str) -> String {
         "bind shell" => "Couldn't bind the certificate folder for the shell",
         "find zygote" => "Couldn't find zygote",
         "bind apps" => "Couldn't bind the certificate folder into running apps",
+        "check user arguments" => "The user-store script refused its arguments",
+        "enter user folder" | "enter user store" => {
+            "The user certificate folder is reached through a link or isn't a folder"
+        }
+        "remove user copies" => "Couldn't remove the certificate from the user store",
+        "check staged copy" => "The staged certificate is missing or changed",
+        "check user name" => {
+            "Another certificate already uses the certificate's file name in the user store"
+        }
+        "write user copy" => "Couldn't write the certificate to the user store",
+        "check user copy" => "The certificate in the user store didn't match",
+        "set user labels" => "Couldn't set the user store's security labels",
         other => {
             return match other.strip_prefix("bind ") {
                 Some(process) => format!("Couldn't bind the certificate folder into {process}"),

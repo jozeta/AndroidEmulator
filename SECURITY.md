@@ -367,6 +367,27 @@ Research devices only (Play Store devices have no root and are never changed thi
   device without that record keeps none of our certificates: any the check finds, its own
   identity's included, are removed. A Play Store device gets a user CA only through the user's own steps in Android's
   settings.
+- **The CA as a user CA (Research devices, for Chrome).** Chrome checks certificates against its
+  own root store and ignores the system store, but honours CAs the user added, so the same
+  certificate is also written to `/data/misc/user/0/cacerts-added/<subject_hash_old>.<n>` (PEM,
+  `system:system` 0644, folder 0755, labelled with `restorecon`), and Android shows its "Network
+  may be monitored" notice. Unlike the `tmpfs` this copy is in `/data` and **persists across cold
+  boots** (it is part of the device's data, so snapshots keep it). The script enters
+  `/data/misc/user/0` and `cacerts-added` with `cd -P` and checks each with `pwd -P`, so nothing is
+  written or removed through a link; it copies the hash-checked staged certificate to a temporary
+  name in the same folder, checks it, moves it into place and checks the result is a regular file
+  with those bytes. It never replaces or removes a file it didn't write: a file is ours only when
+  its name has the subject hash of one of the app's identities and its SHA-256 is that identity's
+  certificate; a CA the user added under the same name is left alone (ours then takes the next
+  free suffix). It is removed by **Stop trusting on this device**, by revoking or rotating the
+  identity (the old certificate) and by choosing another identity for a running device, and at
+  every check after a device starts (start, attach, snapshot load) on a device without the
+  `ca_installed` record. A device that was stopped while its identity was revoked or rotated has
+  the copy removed at its next start, as long as the identity is still listed (revoked or
+  rotated); after **Remove** of that identity the app no longer knows its certificate, so a copy
+  left on a stopped device stays until it is removed in Android's settings (Encryption &
+  credentials → User credentials); its private key was already deleted by the revoke or rotate.
+  Chrome is force-stopped after the copy was added or removed, so it reads the store again.
 - **iptables chains.** `AEMU_HOST` (host isolation, see above) and `AEMU_QUIC` (rejects outgoing UDP
   443 while the proxy is on and Block QUIC is set), both for IPv4 and IPv6, hooked into `OUTPUT`;
   rules are checked before they are added, so nothing stacks. They live in the kernel only and go

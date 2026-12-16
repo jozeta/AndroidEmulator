@@ -286,7 +286,9 @@ fn evaluate_rotated_cert_present_is_rotated() {
 
 #[test]
 fn evaluate_user_store_only_is_user() {
-    let st = state("tmpfs no\nsystem 00673b5b.0\nuser 92fe6ff2.0\nend\n");
+    let st = state(&format!(
+        "tmpfs no\nsystem 00673b5b.0\nuser {OURS}\nusha {OURS} {FIXTURE_CA_SHA256}\nend\n"
+    ));
     assert_eq!(
         evaluate(
             &st,
@@ -295,6 +297,135 @@ fn evaluate_user_store_only_is_user() {
         ),
         (CertStatus::Trusted(TrustStore::User), CertCurrency::Current)
     );
+}
+
+/// The system copy and the user copy (for Chrome) both ours.
+fn both_stores() -> DeviceCertState {
+    state(&format!(
+        "{}user {OURS}\nusha {OURS} {FIXTURE_CA_SHA256}\nend\n",
+        CERT_STATUS_API36_INJECTED.trim_end_matches("end\n")
+    ))
+}
+
+#[test]
+fn status_reads_the_user_store_hashes() {
+    let st = both_stores();
+    assert_eq!(st.user_names, [OURS]);
+    assert_eq!(
+        st.user_sha256,
+        [(OURS.to_owned(), FIXTURE_CA_SHA256.to_owned())]
+    );
+    for bad in [
+        format!("tmpfs no\nusha {OURS}\nend\n"),
+        format!("tmpfs no\nusha ../x {FIXTURE_CA_SHA256}\nend\n"),
+        format!("tmpfs no\nusha {OURS} {FIXTURE_CA_SHA256} x\nend\n"),
+        format!("tmpfs no\nusha {OURS} {FIXTURE_CA_SHA256}\nusha {OURS} {OTHER_SHA}\nend\n"),
+    ] {
+        assert!(parse_status(bad.as_bytes()).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn evaluate_both_stores_is_system_and_user() {
+    assert_eq!(
+        evaluate(
+            &both_stores(),
+            &ours_ref(),
+            &known(&[(ours_ref(), IdentityStatus::Active)])
+        ),
+        (
+            CertStatus::Trusted(TrustStore::SystemAndUser),
+            CertCurrency::Current
+        )
+    );
+}
+
+#[test]
+fn a_user_copy_with_other_bytes_is_not_ours() {
+    // Same name, other contents (another CA, or one the user installed).
+    let st = state(&format!(
+        "tmpfs no\nuser {OURS}\nusha {OURS} {OTHER_SHA}\nend\n"
+    ));
+    assert_eq!(
+        evaluate(
+            &st,
+            &ours_ref(),
+            &known(&[(ours_ref(), IdentityStatus::Active)])
+        ),
+        (CertStatus::NotTrusted, CertCurrency::Current)
+    );
+    assert!(user_copies(&st, &[ours_ref()]).is_empty());
+    // Our name is taken: the next free one.
+    assert_eq!(
+        user_file_name("92fe6ff2", FIXTURE_CA_SHA256, &st),
+        "92fe6ff2.1"
+    );
+}
+
+#[test]
+fn user_copies_match_name_and_contents() {
+    let st = state(&format!(
+        "tmpfs no\nuser {OURS}\nusha {OURS} {FIXTURE_CA_SHA256}\n\
+         user 92fe6ff2.1\nusha 92fe6ff2.1 {FIXTURE_CA_SHA256}\n\
+         user 0badc0de.0\nusha 0badc0de.0 {FIXTURE_CA_SHA256}\n\
+         user 12345678.0\nusha 12345678.0 {OTHER_SHA}\nend\n"
+    ));
+    assert_eq!(
+        user_copies(&st, &[ours_ref()]),
+        [
+            cref(OURS, FIXTURE_CA_SHA256),
+            cref("92fe6ff2.1", FIXTURE_CA_SHA256)
+        ]
+    );
+    // Our own copy keeps its name.
+    assert_eq!(user_file_name("92fe6ff2", FIXTURE_CA_SHA256, &st), OURS);
+    assert_eq!(
+        user_file_name("92fe6ff2", FIXTURE_CA_SHA256, &DeviceCertState::default()),
+        OURS
+    );
+}
+
+#[test]
+fn user_args_pass_names_as_arguments_only() {
+    let plan = UserPlan {
+        add: Some(UserAdd {
+            staged: OURS.to_owned(),
+            cert: cref("92fe6ff2.1", FIXTURE_CA_SHA256),
+        }),
+        remove: vec![cref("0badc0de.0", OTHER_SHA)],
+    };
+    let args = user_args(&plan, "5eed5eed5eed5eed");
+    assert_eq!(args[..4], ["sh", "-c", USER_SH, "sh"]);
+    assert_eq!(
+        args[4..],
+        [
+            "5eed5eed5eed5eed",
+            OURS,
+            "92fe6ff2.1",
+            FIXTURE_CA_SHA256,
+            "0badc0de.0",
+            OTHER_SHA
+        ]
+    );
+    let none = user_args(
+        &UserPlan {
+            add: None,
+            remove: vec![],
+        },
+        "5eed5eed5eed5eed",
+    );
+    assert_eq!(none[4..], ["5eed5eed5eed5eed", "-", "-", "-"]);
+}
+
+#[test]
+fn user_output_says_whether_anything_changed() {
+    let changed = parse_user_output(b"ok check user arguments\nok changed\ndone\n").unwrap();
+    assert!(changed.changed && changed.failed.is_none());
+    let same = parse_user_output(b"ok check user arguments\ndone\n").unwrap();
+    assert!(!same.changed);
+    let failed = parse_user_output(b"ok check user arguments\nfail enter user folder\n").unwrap();
+    assert_eq!(failed.failed.as_deref(), Some("enter user folder"));
+    assert!(parse_user_output(b"ok check user arguments\n").is_err());
 }
 
 #[test]
@@ -365,6 +496,8 @@ mod script {
     const PUSHED: &str = "/data/local/tmp/aemu-ca";
     const STAGING: &str = "/dev/aemu-ca";
     const CACERTS_LABEL: &str = "u:object_r:system_security_cacerts_file:s0";
+    const USER_PARENT: &str = "/data/misc/user/0";
+    const USER: &str = "/data/misc/user/0/cacerts-added";
 
     fn sha_of(body: &str) -> String {
         sha256_hex(body.as_bytes())
@@ -405,6 +538,7 @@ mod script {
             }
             std::os::unix::fs::symlink(&root, root.join("proc/100/root")).unwrap();
             std::fs::create_dir_all(root.join(&PUSHED[1..])).unwrap();
+            std::fs::create_dir_all(root.join(&USER_PARENT[1..])).unwrap();
             std::fs::create_dir_all(root.join("dev")).unwrap();
             std::fs::create_dir_all(&stubs).unwrap();
             std::fs::create_dir_all(&state).unwrap();
@@ -480,6 +614,24 @@ mod script {
                 args.extend([*n, *h]);
             }
             self.run("sh-test", INJECT_SH, &args)
+        }
+
+        /// Runs `user.sh`: `add` is `(staged name, user name)` of the
+        /// test CA; `remove` the `(name, sha256)` pairs to remove.
+        pub(super) fn user(
+            &self,
+            add: Option<(&str, &str)>,
+            remove: &[(&str, &str)],
+        ) -> (String, i32) {
+            let mut args = vec!["MARK"];
+            match add {
+                Some((staged, name)) => args.extend([staged, name, FIXTURE_CA_SHA256]),
+                None => args.extend(["-", "-", "-"]),
+            }
+            for (n, h) in remove {
+                args.extend([*n, *h]);
+            }
+            self.run("sh-test", USER_SH, &args)
         }
 
         pub(super) fn status(&self, names: &[&str]) -> String {
@@ -563,6 +715,7 @@ AEMU_NS=$p exec "$@""#,
 echo "$1" > "$STUB_DIR/label""#,
         );
         write_script(dir, "chown", r#"echo "chown $*" >> "$STUB_LOG""#);
+        write_script(dir, "restorecon", r#"echo "restorecon $*" >> "$STUB_LOG""#);
         // `stat -c %C`: labels of the tmpfs (after mount: tmpfs until
         // labelled) or $STAT_CONTEXT ("FAIL": stat fails). `stat -c '%u %a'`:
         // uid 0 unless the path is in $STAT_NONROOT, the real mode.
@@ -1087,5 +1240,168 @@ esac"#,
         assert_eq!(dev.store(), SYSTEM);
         assert!(!dev.path(STAGING).exists());
         assert!(dev.path(PUSHED).join(OURS).exists());
+    }
+
+    /// A device whose staging folder holds the test CA (as after an
+    /// install run).
+    fn staged() -> Device {
+        let dev = pushed(true);
+        assert_eq!(dev.inject("rbind", &[FX]).1, 0);
+        dev.calls();
+        dev
+    }
+
+    fn user_file(dev: &Device) -> PathBuf {
+        dev.path(&format!("{USER}/{OURS}"))
+    }
+
+    #[test]
+    fn user_install_writes_the_copy_and_says_it_changed() {
+        let dev = staged();
+        let (out, code) = dev.user(Some((OURS, OURS)), &[]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.ends_with("ok changed\ndone\n"), "{out}");
+        assert_eq!(std::fs::read_to_string(user_file(&dev)).unwrap(), FIXTURE);
+        let calls = dev.calls();
+        assert!(calls.contains("chown system:system"), "{calls}");
+        assert!(calls.contains("restorecon"), "{calls}");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dev.path(USER)), 0o755);
+        assert_eq!(mode(&user_file(&dev)), 0o644);
+        // No temporary file is left.
+        let names: Vec<String> = std::fs::read_dir(dev.path(USER))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [OURS]);
+        // The status script sees it.
+        let st = parse_status(dev.status(&[OURS]).as_bytes()).unwrap();
+        assert_eq!(
+            st.user_sha256,
+            [(OURS.to_owned(), FIXTURE_CA_SHA256.to_owned())]
+        );
+    }
+
+    #[test]
+    fn user_install_is_idempotent_and_adopts_an_identical_copy() {
+        let dev = staged();
+        // Put there by hand, same bytes (the owner's manual fix).
+        std::fs::create_dir_all(dev.path(USER)).unwrap();
+        std::fs::write(user_file(&dev), FIXTURE).unwrap();
+        let (out, code) = dev.user(Some((OURS, OURS)), &[]);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("ok changed"), "{out}");
+        assert!(out.ends_with("done\n"), "{out}");
+        assert!(!dev.calls().contains("restorecon"));
+    }
+
+    #[test]
+    fn a_foreign_file_under_our_user_name_is_never_replaced() {
+        let dev = staged();
+        std::fs::create_dir_all(dev.path(USER)).unwrap();
+        std::fs::write(user_file(&dev), "the user's CA\n").unwrap();
+        // Refused as arguments: the name to add is also to be removed.
+        let (out, code) = dev.user(Some((OURS, OURS)), &[(OURS, FIXTURE_CA_SHA256)]);
+        assert_eq!(code, 64, "{out}");
+        let (out, code) = dev.user(Some((OURS, OURS)), &[]);
+        assert_eq!(code, 70, "{out}");
+        assert!(out.ends_with("fail check user name\n"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(user_file(&dev)).unwrap(),
+            "the user's CA\n"
+        );
+    }
+
+    #[test]
+    fn user_remove_only_removes_matching_copies() {
+        let dev = Device::new(true);
+        std::fs::create_dir_all(dev.path(USER)).unwrap();
+        std::fs::write(user_file(&dev), FIXTURE).unwrap();
+        let other = dev.path(&format!("{USER}/0badc0de.0"));
+        std::fs::write(&other, "the user's CA\n").unwrap();
+        let (out, code) = dev.user(
+            None,
+            &[(OURS, FIXTURE_CA_SHA256), ("0badc0de.0", FIXTURE_CA_SHA256)],
+        );
+        assert_eq!(code, 0, "{out}");
+        assert!(out.ends_with("ok changed\ndone\n"), "{out}");
+        assert!(!user_file(&dev).exists());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "the user's CA\n");
+        // Nothing left of ours: no change.
+        let (out, code) = dev.user(None, &[(OURS, FIXTURE_CA_SHA256)]);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("ok changed"), "{out}");
+        // A link under our name is left alone too.
+        std::os::unix::fs::symlink(dev.path("/etc/x"), user_file(&dev)).unwrap();
+        let (out, _) = dev.user(None, &[(OURS, FIXTURE_CA_SHA256)]);
+        assert!(!out.contains("ok changed"), "{out}");
+        assert!(std::fs::symlink_metadata(user_file(&dev)).is_ok());
+    }
+
+    #[test]
+    fn removing_without_a_user_store_changes_nothing() {
+        let dev = Device::new(true);
+        let (out, code) = dev.user(None, &[(OURS, FIXTURE_CA_SHA256)]);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("ok changed"), "{out}");
+        assert!(!dev.path(USER).exists());
+    }
+
+    #[test]
+    fn user_store_write_refuses_a_symlinked_parent() {
+        // `/data/misc/user/0` is a link: nothing is written through it.
+        let dev = staged();
+        let parent = dev.path(USER_PARENT);
+        std::fs::remove_dir(&parent).unwrap();
+        let elsewhere = dev.path("/data/local/tmp/elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &parent).unwrap();
+        let (out, code) = dev.user(Some((OURS, OURS)), &[]);
+        assert_eq!(code, 66, "{out}");
+        assert!(out.ends_with("fail enter user folder\n"), "{out}");
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+        // `cacerts-added` is a link.
+        let dev = staged();
+        let elsewhere = dev.path("/data/local/tmp/elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dev.path(USER)).unwrap();
+        let (out, code) = dev.user(Some((OURS, OURS)), &[]);
+        assert_eq!(code, 67, "{out}");
+        assert!(out.ends_with("fail enter user store\n"), "{out}");
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
+        // A link in place of the copy is never written through.
+        let dev = staged();
+        std::fs::create_dir_all(dev.path(USER)).unwrap();
+        let target = dev.path("/data/local/tmp/target");
+        std::os::unix::fs::symlink(&target, user_file(&dev)).unwrap();
+        assert_eq!(dev.user(Some((OURS, OURS)), &[]).1, 70);
+        assert!(!target.exists());
+        // The script text: enters each folder with `cd -P`, checks `pwd -P`,
+        // writes a temporary name and moves it into place.
+        for part in ["cd -P", "pwd -P", ".new", "mv -f"] {
+            assert!(USER_SH.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn user_install_needs_the_staged_copy() {
+        // Nothing staged (no install run before): refused, nothing written.
+        let dev = Device::new(true);
+        let (out, code) = dev.user(Some((OURS, OURS)), &[]);
+        assert_eq!(code, 69, "{out}");
+        assert!(out.ends_with("fail check staged copy\n"), "{out}");
+        assert!(!user_file(&dev).exists());
+        // Bad arguments.
+        for args in [
+            &["MARK", "../x", OURS, FIXTURE_CA_SHA256][..],
+            &["MARK", OURS, OURS][..],
+            &["MARK", "-", OURS, FIXTURE_CA_SHA256][..],
+            &["MARK", "-", "-", "-", OURS][..],
+            &["MARK", "-", "-", "-", OURS, "x"][..],
+        ] {
+            let (out, code) = dev.run("sh-test", USER_SH, args);
+            assert_eq!(code, 64, "{args:?}: {out}");
+        }
     }
 }

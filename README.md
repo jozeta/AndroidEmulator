@@ -32,8 +32,9 @@ toolbox (traffic power tools, Frida, assessment workspace) comes in later milest
 - **Certificates:** identities (local CAs) whose private keys stay in files only your user can read
   in the app's data folder, managed in **Settings → Certificates** (new, rename, default, rotate, revoke,
   remove, export PEM/DER, PKCS#12 behind a warning). On Research devices the certificate is
-  installed as a system CA, and again after every boot once you chose it (**Stop trusting on this
-  device** takes that back); Play Store devices get a guided user-CA install and **Verify**.
+  installed as a system CA for apps and as a user CA for Chrome, and again after every boot once
+  you chose it (**Stop trusting on this device** takes that back); Play Store devices get a guided
+  user-CA install and **Verify**.
 - **Upstream proxy** (Burp Suite, mitmproxy, HTTP Toolkit or custom), **Block QUIC** on Research
   devices, and **host isolation** that keeps a device's apps off this computer's private services.
 - **Raw capture:** **Start with capture** (from boot) or **Record** on a running device into a pcap
@@ -352,7 +353,7 @@ in a capture; the proxy decrypts it.
 click the **Proxy** button in the toolbar, ⌘⇧P, Ctrl+Shift+P; it is filled while the device is on
 the proxy). The tab shows the listener's port ("On · 127.0.0.1:<port>"); Android's global proxy
 setting points at it, so apps that honour it send their HTTP and HTTPS traffic through the app. On a
-Research device the app's certificate is installed as a system CA first, so HTTPS is decrypted; on a
+Research device the app's certificate is installed (system CA and user CA) first, so HTTPS is decrypted; on a
 Play Store device most HTTPS shows as TLS-rejected rows until the certificate is installed (see
 **Trust the proxy on a Play Store device** below). Each request becomes a row: time, device,
 app, method, host, path, status, kind, type, protocol, request and response size and duration. The
@@ -494,11 +495,18 @@ don't use QUIC through it; others may bypass the proxy."
 doesn't trust the proxy's certificate, a line over the table says "Apps and the browser will show
 certificate errors until this device trusts the proxy's certificate." with **Install certificate**,
 and the **Certificate** section at the bottom of the tab opens by itself. Install certificate (or
-**Re-apply** in the section, when it already trusts it) uses root to install the certificate as a
-system CA; a spinner shows while it runs, then the status line ("Trusted as a system CA"). If a step
-fails, it is named where the button is (for example "Couldn't bind the certificate folder into
-zygote64"). After an install that worked, restart the browser or app: Chrome keeps its earlier trust
-decisions. Installing it is a lasting choice for that device: Android itself forgets the
+**Re-apply** in the section, when it already trusts it) uses root to install the certificate
+twice: as a system CA, which apps use, and as a user CA (in `/data/misc/user/0/cacerts-added`),
+which Chrome needs: Chrome checks certificates against its own root store and ignores CAs added to
+the system store, but it honours CAs the user added. Because of the user CA, Android shows its
+"Network may be monitored" notice. A spinner shows while it runs, then the status line: "Trusted by
+apps and Chrome" when both are in place, "Trusted by apps; Chrome doesn't trust it yet" when only
+the system CA is (use **Re-apply**), or "Trusted by Chrome only" when only the user CA is. When the
+user CA was added or removed the app force-stops Chrome so it reads it again; if it was already
+there with the same contents (also one you copied there by hand), nothing changes and Chrome keeps
+running. If a step fails, it is named where the button is (for example "Couldn't bind the
+certificate folder into zygote64"). After an install that worked, restart other apps that were
+open: they keep their earlier trust decisions. Installing it is a lasting choice for that device: Android itself forgets the
 certificate on a cold boot (a quick boot or a snapshot load can bring back the state of an earlier
 run, certificate included), but once you have installed it (Install certificate, Re-apply, or
 turning the proxy on, whose hover says so) the app installs it again by itself after every cold
@@ -508,8 +516,9 @@ started" and asks you to restart apps that were already open, such as Chrome. A 
 installed it on is checked after every start and never given the certificate by itself; if a quick
 boot or a snapshot brought one of ours back, the app removes it. **Stop trusting on this
 device** (in the section, after a confirmation) takes the choice back: the certificate is removed
-from the device now if it runs, and is not installed again after a restart until you install it or
-turn the proxy on again; a quick boot or a snapshot saved while it was trusted brings it back only
+from the device now if it runs (the system CA and the user CA; only a user CA file whose name and
+contents are one of the app's certificates is ever removed, never one you added yourself), and is
+not installed again after a restart until you install it or turn the proxy on again; a quick boot or a snapshot saved while it was trusted brings it back only
 until the app's check after the start removes it. A new identity for the device (Rotate, another
 default or assignment) doesn't take the choice back or make it for you. Revoking an identity takes the choice back on every device that used it,
 so a new default is not installed there by itself. **Verify** (with the
