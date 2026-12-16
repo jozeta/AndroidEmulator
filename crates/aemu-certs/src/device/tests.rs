@@ -527,6 +527,7 @@ mod script {
 for t; do :; done
 case "$1" in
   -t)
+    case "$4" in *context=*) [ -z "${{MOUNT_NO_CONTEXT:-}}" ] || exit 1;; esac
     touch "$STUB_DIR/mounted"
     case "$4" in *context=*) echo "${{4##*context=}}" > "$STUB_DIR/label";; esac
     echo "90 1 0:99 / $t rw - tmpfs tmpfs rw" >> "$mi";;
@@ -671,7 +672,7 @@ esac"#,
             mounts(&calls),
             [
                 format!(
-                    "mount -t tmpfs -o mode=0755,uid=0,gid=0,context={CACERTS_LABEL} tmpfs {sys} ns=self"
+                    "mount -t tmpfs -o nosuid,nodev,noexec,mode=0755,uid=0,gid=0,context={CACERTS_LABEL} tmpfs {sys} ns=self"
                 ),
                 format!("mount --rbind {sys} {apex} ns=self"),
                 format!("mount --rbind {sys} {apex} ns=100"),
@@ -711,7 +712,7 @@ esac"#,
         assert_eq!(
             mounts(&calls),
             [format!(
-                "mount -t tmpfs -o mode=0755,uid=0,gid=0 tmpfs {sys} ns=self"
+                "mount -t tmpfs -o nosuid,nodev,noexec,mode=0755,uid=0,gid=0 tmpfs {sys} ns=self"
             )]
         );
         assert!(
@@ -724,7 +725,10 @@ esac"#,
         odd.set("STAT_CONTEXT", "u:object_r:bad-label:s0");
         assert_eq!(odd.inject("bind", &[FX]).1, 0);
         let calls = odd.calls();
-        assert!(calls.contains("-o mode=0755,uid=0,gid=0 tmpfs"), "{calls}");
+        assert!(
+            calls.contains("-o nosuid,nodev,noexec,mode=0755,uid=0,gid=0 tmpfs"),
+            "{calls}"
+        );
         assert!(
             calls.contains(&format!("chcon {CACERTS_LABEL} ")),
             "{calls}"
@@ -816,6 +820,64 @@ esac"#,
         assert_eq!(mounts(&calls).len(), 1, "{calls}");
         assert!(!calls.contains("nsenter"));
         assert!(!out.contains("bind"));
+    }
+
+    #[test]
+    fn a_refused_context_mount_is_retried_without_it() {
+        let mut dev = pushed(true);
+        dev.set("MOUNT_NO_CONTEXT", "1");
+        let (out, code) = dev.inject("rbind", &[FX]);
+        assert_eq!(code, 0, "{out}");
+        let calls = dev.calls();
+        let sys = dev.rooted(SYS);
+        let tmpfs: Vec<&str> = mounts(&calls)
+            .into_iter()
+            .filter(|l| l.starts_with("mount -t"))
+            .collect();
+        assert_eq!(
+            tmpfs,
+            [
+                format!(
+                    "mount -t tmpfs -o nosuid,nodev,noexec,mode=0755,uid=0,gid=0,context={CACERTS_LABEL} tmpfs {sys} ns=self"
+                ),
+                format!(
+                    "mount -t tmpfs -o nosuid,nodev,noexec,mode=0755,uid=0,gid=0 tmpfs {sys} ns=self"
+                ),
+            ]
+        );
+        // Labelled by chcon instead, then checked.
+        assert!(
+            calls.contains(&format!("chcon {CACERTS_LABEL} {sys} ")),
+            "{calls}"
+        );
+        assert!(out.contains("ok set labels\n"), "{out}");
+    }
+
+    #[test]
+    fn a_pushed_folder_that_is_not_a_real_folder_is_refused() {
+        // A link: root must not copy from or delete in another folder.
+        let dev = Device::new(true);
+        let pushed_dir = dev.path(PUSHED);
+        std::fs::remove_dir(&pushed_dir).unwrap();
+        let elsewhere = dev.path("/data/local/tmp/elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(OURS), FIXTURE).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &pushed_dir).unwrap();
+        let (out, code) = dev.inject("rbind", &[FX]);
+        assert_eq!(code, 67, "{out}");
+        assert!(out.ends_with("fail stage certificates\n"), "{out}");
+        assert!(elsewhere.join(OURS).exists());
+        assert!(!dev.path(&format!("{STAGING}/{OURS}")).exists());
+        // A file.
+        let dev = Device::new(true);
+        std::fs::remove_dir(dev.path(PUSHED)).unwrap();
+        std::fs::write(dev.path(PUSHED), "x").unwrap();
+        assert_eq!(dev.inject("rbind", &[FX]).1, 67);
+        // No pushed folder at all is fine when the copy is already staged.
+        let dev = pushed(true);
+        assert_eq!(dev.inject("rbind", &[FX]).1, 0);
+        std::fs::remove_dir(dev.path(PUSHED)).unwrap();
+        assert_eq!(dev.inject("rbind", &[FX]).1, 0);
     }
 
     #[test]
@@ -974,6 +1036,18 @@ esac"#,
                 "check arguments",
             ),
             (&["rbind", "MARK", OURS][..], 64, "check arguments"),
+            (
+                &[
+                    "rbind",
+                    "MARK",
+                    OURS,
+                    FIXTURE_CA_SHA256,
+                    OURS,
+                    FIXTURE_CA_SHA256,
+                ][..],
+                64,
+                "check arguments",
+            ),
             (&["rbind", "MARK", OURS, short][..], 64, "check arguments"),
             (&["rbind", "MARK", OURS, &upper][..], 64, "check arguments"),
             (&["other", "MARK"][..], 64, "check arguments"),

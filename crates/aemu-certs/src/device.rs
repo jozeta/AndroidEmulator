@@ -10,18 +10,22 @@
 //! output is untrusted: the parsers accept only the exact line forms the
 //! scripts print, bounded in size, and refuse everything else.
 //!
-//! ## `inject.sh` (`$1` mode `classic`/`bind`/`rbind`, `$2` marker, then `<name> <sha256>` pairs)
+//! ## `inject.sh` (`$1` mode `classic`/`bind`/`rbind`, `$2` marker, then `<name> <sha256>` pairs, no name twice)
 //!
 //! Each certificate ([`device_cert`]) was pushed to
 //! `/data/local/tmp/aemu-ca/<name>`, a folder the `shell` user can change.
-//! The script trusts nothing there: it copies each file into the root-only
+//! The script trusts nothing there: it refuses that folder when it is a link
+//! or not a folder, enters it once (`cd -P`, checked with `pwd -P`) and
+//! works on `./<name>` only, copies each file into the root-only
 //! staging folder `/dev/aemu-ca` (created `root:root 0700`; refused when it
 //! is a link, not a folder, or not root's 0700), checks its SHA-256 against
 //! the host's value there, deletes the pushed copy and works only from the
 //! staged one afterwards (a re-apply without a push reuses it). The `ours`
 //! list lives there too, so it is gone after a reboot with the tmpfs. Then:
-//! - mounts a `tmpfs` (`mode=0755,uid=0,gid=0`, plus `context=<label>` when
-//!   the source folder's label could be read with `stat -c %C`) over
+//! - mounts a `tmpfs` (`nosuid,nodev,noexec,mode=0755,uid=0,gid=0`, plus
+//!   `context=<label>` when the source folder's label could be read with
+//!   `stat -c %C`; when that mount is refused, once more without it and the
+//!   files are labelled with `chcon`) over
 //!   `/system/etc/security/cacerts` once, seeded with a copy of the real
 //!   store (the Conscrypt APEX store from API 34), and unmounts it again when
 //!   a step fails before the copy is complete, hash-checked and labelled

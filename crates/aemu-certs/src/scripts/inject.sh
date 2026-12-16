@@ -23,6 +23,8 @@ args_ok() {
   [ $(($# % 2)) -eq 0 ] || return 1
   while [ $# -gt 0 ]; do
     valid "$1" || return 1
+    # shellcheck disable=SC2086
+    in_list "$1" $names && return 1
     case "$2" in ""|*[!0-9a-f]*) return 1;; esac
     [ ${#2} -eq 64 ] || return 1
     names="$names $1"
@@ -50,21 +52,39 @@ staging() {
   fi
   [ ! -L "$S" ] && [ "$(stat -c '%u %a' "$S")" = "0 700" ]
 }
+in_pushed() {
+  cd / || return 1
+  [ ! -L "$P" ] || return 1
+  [ -e "$P" ] || return 2
+  [ -d "$P" ] || return 1
+  _pp=$(cd -P -- "${P%/*}" && pwd -P) || return 1
+  cd -P -- "$P" || return 1
+  [ "$(pwd -P)" = "$_pp/${P##*/}" ]
+}
 stage() {
+  in_pushed; _st=$?
+  [ "$_st" -eq 1 ] && return 1
   for _w in $names; do
-    if [ -e "$P/$_w" ] || [ -L "$P/$_w" ]; then
-      { [ -f "$P/$_w" ] && [ ! -L "$P/$_w" ]; } || return 1
-      { cp "$P/$_w" "$S/.$_w.new" && chmod 600 "$S/.$_w.new" && mv -f "$S/.$_w.new" "$S/$_w"; } || return 1
+    if [ "$_st" -eq 0 ] && { [ -e "./$_w" ] || [ -L "./$_w" ]; }; then
+      { [ -f "./$_w" ] && [ ! -L "./$_w" ]; } || return 1
+      { cp "./$_w" "$S/.$_w.new" && chmod 600 "$S/.$_w.new" && mv -f "$S/.$_w.new" "$S/$_w"; } || return 1
     fi
     [ -f "$S/$_w" ] || return 1
   done
+  cd /
 }
 staged_ok() {
   for _w in $names; do
     [ "$(sha "$S/$_w")" = "$(want_sha "$_w")" ] || { rm -f "$S/$_w"; return 1; }
   done
 }
-unpush() { for _w in $names; do rm -f "$P/$_w" || return 1; done; }
+unpush() {
+  in_pushed; _st=$?
+  [ "$_st" -eq 2 ] && return 0
+  [ "$_st" -eq 0 ] || return 1
+  for _w in $names; do rm -f "./$_w" || return 1; done
+  cd /
+}
 read_label() {
   _l=$(stat -c %C "$SRC" 2>/dev/null) || _l=""
   _t=${_l#u:object_r:}; _t=${_t%:s0}
@@ -79,6 +99,13 @@ read_label() {
   else
     CTX=u:object_r:system_security_cacerts_file:s0
   fi
+}
+mount_tmpfs() {
+  _mo=nosuid,nodev,noexec,mode=0755,uid=0,gid=0
+  mount -t tmpfs -o "$_mo$CTXOPT" tmpfs "$SYS" && return 0
+  [ -n "$CTXOPT" ] || return 1
+  CTXOPT=""
+  mount -t tmpfs -o "$_mo" tmpfs "$SYS"
 }
 unstale_here() {
   _k=0
@@ -200,7 +227,7 @@ if [ -z "$sdev" ]; then
     step 73 "unmount stale copy" unstale_here
   fi
   step 74 "copy system certificates" seed_copy
-  step 75 "mount tmpfs" mount -t tmpfs -o "mode=0755,uid=0,gid=0$CTXOPT" tmpfs "$SYS"
+  step 75 "mount tmpfs" mount_tmpfs
   fresh=1
   step 76 "restore system certificates" seed_restore
   sdev=$(tdev "$MI" "$SYS")
