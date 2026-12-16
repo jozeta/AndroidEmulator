@@ -65,12 +65,21 @@ pub enum KeyStoreError {
     /// The account name isn't 1 to 64 of `a-z`, `0-9` and `-`.
     #[error("Invalid key store account name")]
     InvalidAccount,
+    /// [`KeyStore::put_new`] found an entry under the account already; it
+    /// was left as it is.
+    #[error("A key store entry with this name already exists")]
+    AlreadyExists,
 }
 
 /// A place to keep secrets by account name.
 pub trait KeyStore: Send + Sync {
     /// Stores `secret` under `account`, replacing any earlier value.
     fn put(&self, account: &str, secret: &[u8]) -> Result<(), KeyStoreError>;
+    /// Stores `secret` under `account` only when there is no entry yet;
+    /// otherwise fails with [`KeyStoreError::AlreadyExists`] and leaves the
+    /// existing entry alone. New private keys use this, so an item planted
+    /// under the name beforehand is never adopted or overwritten.
+    fn put_new(&self, account: &str, secret: &[u8]) -> Result<(), KeyStoreError>;
     /// The secret under `account`, or `None` when there is none.
     fn get(&self, account: &str) -> Result<Option<SecretBytes>, KeyStoreError>;
     /// Removes `account`; removing one that doesn't exist is not an error.
@@ -138,6 +147,10 @@ mod os {
         Err(unsupported())
     }
 
+    pub(super) fn put_new(_account: &str, _secret: &[u8]) -> Result<(), KeyStoreError> {
+        Err(unsupported())
+    }
+
     pub(super) fn get(_account: &str) -> Result<Option<SecretBytes>, KeyStoreError> {
         Err(unsupported())
     }
@@ -151,6 +164,11 @@ impl KeyStore for OsKeyStore {
     fn put(&self, account: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
         check_put(account, secret)?;
         os::put(account, secret)
+    }
+
+    fn put_new(&self, account: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        check_put(account, secret)?;
+        os::put_new(account, secret)
     }
 
     fn get(&self, account: &str) -> Result<Option<SecretBytes>, KeyStoreError> {
@@ -194,6 +212,17 @@ impl KeyStore for MemoryKeyStore {
         Ok(())
     }
 
+    fn put_new(&self, account: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+        check_put(account, secret)?;
+        match self.entries()?.entry(account.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(_) => Err(KeyStoreError::AlreadyExists),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(SecretBytes::new(secret.to_vec()));
+                Ok(())
+            }
+        }
+    }
+
     fn get(&self, account: &str) -> Result<Option<SecretBytes>, KeyStoreError> {
         check_account(account)?;
         Ok(self
@@ -227,6 +256,10 @@ impl KeyStore for RefusingKeyStore {
         Err(not_configured())
     }
 
+    fn put_new(&self, _account: &str, _secret: &[u8]) -> Result<(), KeyStoreError> {
+        Err(not_configured())
+    }
+
     fn get(&self, _account: &str) -> Result<Option<SecretBytes>, KeyStoreError> {
         Err(not_configured())
     }
@@ -251,6 +284,34 @@ mod tests {
         store.delete("ca-1").unwrap();
         assert!(store.get("ca-1").unwrap().is_none());
         assert_eq!(store.get("ca-2").unwrap().unwrap().expose(), b"other");
+    }
+
+    #[test]
+    fn put_new_refuses_an_existing_entry() {
+        let store = MemoryKeyStore::new();
+        store.put_new("ca-1", b"first").unwrap();
+        assert_eq!(
+            store.put_new("ca-1", b"second"),
+            Err(KeyStoreError::AlreadyExists)
+        );
+        assert_eq!(store.get("ca-1").unwrap().unwrap().expose(), b"first");
+        assert_eq!(
+            store.put_new("ca-2", &vec![1u8; MAX_SECRET + 1]),
+            Err(KeyStoreError::TooLarge)
+        );
+        assert_eq!(
+            store.put_new("../x", b"s"),
+            Err(KeyStoreError::InvalidAccount)
+        );
+        store.delete("ca-1").unwrap();
+        store.put_new("ca-1", b"third").unwrap();
+        assert_eq!(store.get("ca-1").unwrap().unwrap().expose(), b"third");
+        let refused = KeyStoreError::Unavailable("No key store configured".into());
+        assert_eq!(RefusingKeyStore.put_new("k", b"s"), Err(refused));
+        assert_eq!(
+            KeyStoreError::AlreadyExists.to_string(),
+            "A key store entry with this name already exists"
+        );
     }
 
     #[test]
@@ -327,6 +388,7 @@ mod tests {
             KeyStoreError::Denied,
             KeyStoreError::TooLarge,
             KeyStoreError::InvalidAccount,
+            KeyStoreError::AlreadyExists,
         ] {
             assert!(!e.to_string().is_empty());
         }
@@ -355,7 +417,11 @@ mod tests {
         assert!(!store.is_test());
         let result = (|| {
             assert!(store.get(&account)?.is_none());
-            store.put(&account, b"live-secret-1")?;
+            store.put_new(&account, b"live-secret-1")?;
+            assert_eq!(
+                store.put_new(&account, b"live-secret-x"),
+                Err(KeyStoreError::AlreadyExists)
+            );
             store.put(&account, b"live-secret-2")?;
             let got = store.get(&account)?;
             Ok::<_, KeyStoreError>(got.map(|s| s.expose().to_vec()))

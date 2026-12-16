@@ -19,7 +19,7 @@ pub use keystore::{
     KEYSTORE_SERVICE, KeyStore, KeyStoreError, MAX_SECRET, MemoryKeyStore, OsKeyStore,
     RefusingKeyStore, SecretBytes, valid_account,
 };
-pub use paths::{AppPaths, PlatformError};
+pub use paths::{AppPaths, PlatformError, ensure_private_dir};
 pub use process::reveal_in_file_manager;
 pub use time::local_offset_secs;
 

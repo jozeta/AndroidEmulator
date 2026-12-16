@@ -21,7 +21,7 @@ accessibility needs the app frontmost and CGEvent mouse-move + click.
 
 **Open release blockers:** (1) third-party license notices (egui fonts OFL-1.1/Ubuntu-font-1.0 and all
 crate licenses, now also `egui_extras`, `rusqlite` with bundled SQLite (public domain), `regex`,
-`flate2`, `quick-xml`) must ship with any distributed binary. Generate a notices file and link it from
+`flate2`, `quick-xml`, `rcgen`, `x509-parser`, `md-5`, `time`, `aws-lc-rs`) must ship with any distributed binary. Generate a notices file and link it from
 About before the first release. (2) Windows is untested.
 
 ## Decisions (don't reopen without the owner)
@@ -89,13 +89,14 @@ crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), l
 crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell PTY session (`pty.rs`), install, logcat/adb streams, packages, processes, files; `tests/live_adb.rs` (ignored live check)
 crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `logquery` (Logcat query language), `logevents` (process and crash markers), `secrets` (shared secret rules), `history` (command history store), `backup_format` (backup header and inflation); `tools/` (apps, `backup`, logcat, processes, files, `dbcopy` private database copies, `search`, `access`, `clipboard`, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it), `sqlite` re-exports for the UI
 crates/aemu-sqlite    read-only, capped SQLite access to a pulled database copy (`Database`, `DbWorker` thread, CSV export)
+crates/aemu-certs     certificate identities (M3a): `CertStore` (create, rename, rotate, revoke, remove, `issuer`), CA generation with `rcgen`, keys only in the `KeyStore` (`put_new`), `subject_hash_old`
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
 crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer and researcher tabs (app detail, logcat and `logquery_bar.rs`, processes, files, `viewer.rs`, `find.rs`, `database.rs` the SQLite browser, shell and terminal, adb, `clipboard.rs`), `pickers.rs` file dialogs)
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)
 docs/superpowers/     design specs and implementation plans
 ```
 
-Later milestones add `aemu-certs`, `aemu-proxy` and `aemu-capture` (design §7). In M1 adb is a plain
+M3a adds `aemu-proxy` and `aemu-capture` next to `aemu-certs` (design §7). In M1 adb is a plain
 CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 
 ## Working agreements

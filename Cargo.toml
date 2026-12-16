@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-sqlite", "crates/aemu-testkit", "crates/aemu-app"]
+members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-sqlite", "crates/aemu-certs", "crates/aemu-testkit", "crates/aemu-app"]
 # Everything but aemu-testkit: a plain `cargo build` or `cargo run` must not
 # unify its `test-fakes` feature (the fake gRPC server) into the app. Tests
 # still get it (`cargo test --workspace`, dev-dependencies). Release builds
 # use `-p aemu-app`; avoid `cargo build --workspace --release` for a binary
 # you ship.
-default-members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-sqlite", "crates/aemu-app"]
+default-members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-sqlite", "crates/aemu-certs", "crates/aemu-app"]
 
 [workspace.package]
 version = "0.3.0"
@@ -57,6 +57,22 @@ zeroize = "1"
 # macOS Keychain access for CA private keys (aemu-platform keystore); already
 # in the graph through rustls-native-certs.
 security-framework = "3"
+# Bytes for add-only Keychain items (aemu-platform keystore, `put_new`);
+# already in the graph through security-framework.
+core-foundation = "0.10"
+# CA certificates (aemu-certs): ECDSA P-256 with the aws-lc-rs provider that
+# rustls already uses; `x509-parser` lets rcgen read a stored certificate back.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
+# OpenSSL's subject_hash_old for Android's cacerts file names (aemu-certs).
+md-5 = "0.11"
+# Identity dates (aemu-certs); already in the graph through rcgen.
+time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+# SHA-256 fingerprints and a CSPRNG for identity ids and serials (aemu-certs);
+# already in the graph through rustls.
+aws-lc-rs = "1"
+# Reads stored certificates back in aemu-certs (subject, public key); arrives
+# with rcgen.
+x509-parser = "0.18"
 # dev
 wiremock = "0.6"
 tempfile = "3"

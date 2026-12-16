@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- Certificates (groundwork, no UI yet): certificate identities, each a local CA (ECDSA P-256, valid two years, `pathlen:0`) whose private key is stored only in the OS keystore, added as a new item (an existing item under the name is never taken over) labelled "AndroidEmulator CA private key". The public certificate and a list of identities live in the data folder's `certs` folder (owner-only). Identities can be renamed, rotated (the old key is deleted), revoked and removed; a key that has gone missing is reported, never silently replaced. The data folder also gets owner-only `captures` and `tmp` folders.
 - Security: groundwork for private keys in the OS keystore (the macOS Keychain, Windows Credential Manager) under the service `io.github.jozeta.androidemulator`. Secrets are at most 2,048 bytes, wiped from memory when no longer used and never shown in logs or error text; nothing uses the store yet.
 - Security: the log file is redacted. Every entry in `logs/app.log` is checked whole against the secret rules, and whatever they match, including whole PEM private-key blocks over several lines, is written as `[redacted]`; only then is an entry longer than 64 KiB cut and marked `…[cut]`. The emulator's own log files are not redacted.
 - The password and key rule also finds escaped forms such as `\"password\":\"…\"` and `token=\"…\"` (in Logcat, the secret search and the log file).

@@ -63,6 +63,18 @@ pub(super) fn put(account: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
     Ok(())
 }
 
+/// Writes a new credential only when none exists under the account.
+/// Credential Manager has no create-only write, so this reads first and
+/// refuses an existing credential; another process of the same user could
+/// still create one between the read and the write (no per-app boundary on
+/// Windows, SECURITY.md).
+pub(super) fn put_new(account: &str, secret: &[u8]) -> Result<(), KeyStoreError> {
+    if get(account)?.is_some() {
+        return Err(KeyStoreError::AlreadyExists);
+    }
+    put(account, secret)
+}
+
 pub(super) fn get(account: &str) -> Result<Option<SecretBytes>, KeyStoreError> {
     let target = target(account);
     let mut found: *mut CREDENTIALW = ptr::null_mut();

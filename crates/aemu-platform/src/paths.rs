@@ -1,7 +1,7 @@
 //! Application data layout. Nothing here touches an existing Android SDK or `~/.android`.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
 
@@ -25,6 +25,12 @@ pub struct AppPaths {
     pub sessions: PathBuf,
     pub logs: PathBuf,
     pub settings_file: PathBuf,
+    /// Certificate identities: metadata and public certificates (0700).
+    pub certs: PathBuf,
+    /// Raw network captures (0700).
+    pub captures: PathBuf,
+    /// Private temporary folders (0700).
+    pub tmp: PathBuf,
 }
 
 impl AppPaths {
@@ -36,6 +42,9 @@ impl AppPaths {
             sessions: root.join("sessions"),
             logs: root.join("logs"),
             settings_file: root.join("settings.toml"),
+            certs: root.join("certs"),
+            captures: root.join("captures"),
+            tmp: root.join("tmp"),
             root,
         }
     }
@@ -55,7 +64,9 @@ impl AppPaths {
         Ok(AppPaths::from_root(dir.join(APP_DIR)))
     }
 
-    /// Create the root and all subfolders.
+    /// Create the root and all subfolders; `certs`, `captures` and `tmp`
+    /// are made owner-only (0700 on Unix; on Windows they rely on the user
+    /// profile's permissions).
     pub fn ensure_dirs(&self) -> io::Result<()> {
         for dir in [
             &self.root,
@@ -67,8 +78,23 @@ impl AppPaths {
         ] {
             std::fs::create_dir_all(dir)?;
         }
+        for dir in [&self.certs, &self.captures, &self.tmp] {
+            ensure_private_dir(dir)?;
+        }
         Ok(())
     }
+}
+
+/// Creates `dir` (and its parents) when missing and makes it owner-only
+/// (0700) on Unix, also when it already existed with wider permissions.
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -86,6 +112,9 @@ mod tests {
         assert_eq!(p.sessions, root.join("sessions"));
         assert_eq!(p.logs, root.join("logs"));
         assert_eq!(p.settings_file, root.join("settings.toml"));
+        assert_eq!(p.certs, root.join("certs"));
+        assert_eq!(p.captures, root.join("captures"));
+        assert_eq!(p.tmp, root.join("tmp"));
         assert_eq!(p.root, root);
     }
 
@@ -106,8 +135,32 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = AppPaths::from_root(tmp.path().join("new-root"));
         p.ensure_dirs().unwrap();
-        for d in [&p.sdk, &p.avd_home, &p.user_home, &p.sessions, &p.logs] {
+        for d in [
+            &p.sdk,
+            &p.avd_home,
+            &p.user_home,
+            &p.sessions,
+            &p.logs,
+            &p.certs,
+            &p.captures,
+            &p.tmp,
+        ] {
             assert!(d.is_dir(), "{d:?} missing");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_folders_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = AppPaths::from_root(tmp.path().join("new-root"));
+        std::fs::create_dir_all(&p.certs).unwrap();
+        std::fs::set_permissions(&p.certs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.ensure_dirs().unwrap();
+        for d in [&p.certs, &p.captures, &p.tmp] {
+            let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{d:?}");
         }
     }
 }

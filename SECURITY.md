@@ -21,6 +21,41 @@ Only the latest version on the `main` branch receives security fixes.
 - The user's devices and their app data (disk images, snapshots, screenshots and recordings).
 - The adb key in `android-user-home` inside the app's data folder. Whoever holds it can talk to
   devices that trust it.
+- The private keys of the certificate identities (local CAs). Whoever holds one can intercept the
+  TLS traffic of every device that trusts that CA.
+
+### Private keys and the OS keystore
+
+A CA private key (ECDSA P-256, PKCS#8) exists only in the OS keystore, under the service
+`io.github.jozeta.androidemulator` and the account `ca-<identity id>` (16 hex digits from the
+OS's cryptographic random generator). It is never written to the data folder: the `certs` folder
+(0700) holds only the public certificates (`<id>.pem`, 0600) and `identities.toml` (0600: names,
+dates, fingerprints, status). Key bytes in the app are wiped when dropped and print as
+`[private key]` in debug output; errors never carry them.
+
+- **New keys are add-only.** A new key is stored with a create-only call: on macOS `SecItemAdd`
+  (an existing item under the name is `errSecDuplicateItem` and refused, never updated); on
+  Windows the credential is read first and an existing one refused before `CredWrite`. So an item
+  another program planted under the name in advance is never adopted as our key. On Windows the
+  read and the write are two calls (a same-user program could slip in between them).
+- **macOS:** the key is a generic password in the login keychain (the legacy file-based keychain),
+  labelled "AndroidEmulator CA private key". It is not synced through iCloud, and its access list
+  trusts only the app that created it: another program, or a rebuilt and differently signed copy
+  of the app, gets a Keychain prompt the user can refuse. A program running as the user that the
+  user lets through that prompt can read the key.
+- **Windows:** the key is a generic credential in Credential Manager (persisted for this user on
+  this computer). Credential Manager has **no per-app boundary**: any program running as the same
+  user can read it without a prompt. Local user separation and the user's own malware defences are
+  the protection.
+- **Copies the OS keeps:** the keystore APIs take and return the key in their own buffers (Core
+  Foundation data on macOS, the credential block on Windows, whose returned copy the app
+  overwrites before freeing it). The app cannot wipe the OS's internal copies or memory that
+  `rcgen` and the crypto library use while signing; this residue in process memory is accepted.
+- **Rotation and revocation** delete the key from the keystore once the new state is saved; a
+  rotated or revoked identity can never sign again. A key that has gone missing is reported, never
+  regenerated under the same identity. A stored certificate is checked against its recorded
+  SHA-256 fingerprint before use, and the key against the certificate's public key, so a swapped
+  file or keystore item is refused.
 
 ### Untrusted input
 
