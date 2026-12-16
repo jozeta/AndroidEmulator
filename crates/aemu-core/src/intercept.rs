@@ -211,16 +211,17 @@ pub(crate) fn quit(core: &SharedCore) {
     core.proxy.intercept.stop.cancel();
 }
 
-/// Before a device's listener restarts (another identity, a new upstream):
-/// its held items are released while Intercept stays on, and the restart
-/// waits (at most [`RELEASE_DRAIN`]) until their flows have ended, so the
-/// old listener doesn't cut the answers.
+/// Before a device's listener restarts (another identity, a new upstream),
+/// once the device uses the new port: the old listener stops holding (its
+/// open keep-alive and tunnel connections pass through from now on, also
+/// the responses of what is released), the device's held items are
+/// released while Intercept stays on, and the restart waits (at most
+/// [`RELEASE_DRAIN`]) until their flows have ended, so the old listener
+/// doesn't cut the answers.
 pub(crate) async fn release_for_restart(core: &SharedCore, device: &str) {
+    core.proxy.start_draining(device);
     let hub = core.proxy.hub();
     let flows: Vec<aemu_proxy::FlowId> = hub.held(device).iter().map(|h| h.flow).collect();
-    if flows.is_empty() {
-        return;
-    }
     hub.release(device);
     let store = core.proxy.live_store();
     let deadline = tokio::time::Instant::now() + RELEASE_DRAIN;

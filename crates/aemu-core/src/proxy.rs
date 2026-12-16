@@ -257,6 +257,12 @@ impl Proxy {
         self.engine.intercept()
     }
 
+    /// Stops the device's current listener from holding (see
+    /// `ProxyEngine::start_draining`).
+    pub(crate) fn start_draining(&self, device: &str) {
+        self.engine.start_draining(device);
+    }
+
     /// The live flow store (the proxy records into it).
     pub(crate) fn live_store(&self) -> Arc<FlowStore> {
         Arc::clone(&self.live)

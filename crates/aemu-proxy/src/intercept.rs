@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -539,7 +539,7 @@ impl InterceptHub {
     /// counted as `Forward` and `Released`.
     #[cfg(test)]
     pub(crate) async fn hold(&self, device: &str, item: Pending) -> Reply {
-        self.try_hold(device, item)
+        self.try_hold(device, item, &AtomicBool::new(false))
             .await
             .unwrap_or((Verdict::Forward, HoldOutcome::Released))
     }
@@ -549,11 +549,24 @@ impl InterceptHub {
     /// interception is off for the device, or its queue is full (counted in
     /// [`passed_unpaused`](Self::passed_unpaused)); the item then has no
     /// hold outcome. Dropping the future takes the item out of the queue.
-    pub(crate) async fn try_hold(&self, device: &str, item: Pending) -> Option<Reply> {
+    ///
+    /// `draining` is the listener's flag: set, the listener is about to stop
+    /// and nothing is held (the item passes at once, uncounted). It is read
+    /// under the hub's lock, so an item is either refused here or queued
+    /// before a [`release`](Self::release) that follows the flag.
+    pub(crate) async fn try_hold(
+        &self,
+        device: &str,
+        item: Pending,
+        draining: &AtomicBool,
+    ) -> Option<Reply> {
         let (tx, mut rx) = oneshot::channel();
         let id = HeldId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let deadline = {
             let mut devices = self.lock();
+            if draining.load(Ordering::SeqCst) {
+                return None;
+            }
             let q = devices.get_mut(device)?;
             let cfg = q.cfg.as_ref()?;
             if q.items.len() >= MAX_HELD {
@@ -929,21 +942,34 @@ mod tests {
     #[tokio::test]
     async fn try_hold_says_when_it_did_not_pause() {
         let hub = Arc::new(InterceptHub::new());
-        assert!(hub.try_hold("d", pending(1, "d")).await.is_none(), "off");
+        assert!(
+            hub.try_hold("d", pending(1, "d"), &AtomicBool::new(false))
+                .await
+                .is_none(),
+            "off"
+        );
         hub.set_config("d", Some(config(DEFAULT_AUTO_FORWARD)));
         let mut tasks = Vec::new();
         for n in 0..MAX_HELD as u64 {
             tasks.push(spawn_hold(&hub, "d", n));
         }
         until_held(&hub, "d", MAX_HELD).await;
-        assert!(hub.try_hold("d", pending(99, "d")).await.is_none(), "full");
+        assert!(
+            hub.try_hold("d", pending(99, "d"), &AtomicBool::new(false))
+                .await
+                .is_none(),
+            "full"
+        );
         hub.forward_all("d");
         for t in tasks {
             assert_eq!(t.await.unwrap().1, HoldOutcome::Forwarded);
         }
         // Released when interception goes off while held: that is an outcome.
         let h = Arc::clone(&hub);
-        let task = tokio::spawn(async move { h.try_hold("d", pending(1, "d")).await });
+        let task = tokio::spawn(async move {
+            h.try_hold("d", pending(1, "d"), &AtomicBool::new(false))
+                .await
+        });
         until_held(&hub, "d", 1).await;
         hub.set_config("d", None);
         let (v, outcome) = task.await.unwrap().expect("it was paused");
@@ -986,6 +1012,22 @@ mod tests {
         assert!(is_forward(&r.0));
         hub.forward_all("b");
         b1.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_draining_listener_never_holds() {
+        let hub = hub_on(&["d"]);
+        let draining = AtomicBool::new(true);
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            hub.try_hold("d", pending(1, "d"), &draining),
+        )
+        .await
+        .expect("passed at once");
+        assert!(r.is_none());
+        assert!(hub.held("d").is_empty());
+        assert_eq!(hub.passed_unpaused("d"), 0);
+        assert!(hub.config("d").is_some(), "still on");
     }
 
     #[tokio::test]

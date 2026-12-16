@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -67,6 +67,9 @@ pub(crate) struct ListenerCtx {
     /// Milliseconds an intercepted TLS connection may stay without a
     /// request (shared with the engine, so a change applies at once).
     pub tls_timeout_ms: Arc<AtomicU64>,
+    /// Set when this listener is about to stop (a restart moves the device
+    /// to a new one): nothing it serves is held any more.
+    pub draining: Arc<AtomicBool>,
     /// Our relay's socket (as hudsucker sees the client) → the connection.
     conns: Mutex<HashMap<SocketAddr, Conn>>,
     /// Intercepted TLS connections that haven't sent a request yet.
@@ -178,6 +181,7 @@ impl ListenerCtx {
             checks,
             intercept,
             tls_timeout_ms,
+            draining: Arc::new(AtomicBool::new(false)),
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
@@ -878,6 +882,9 @@ impl FlowHandler {
     /// interception on for that side and the path not a skipped static one.
     fn intercepting(&self, side: Side) -> Option<InterceptConfig> {
         let cur = self.current.as_ref()?;
+        if self.ctx.draining.load(Ordering::SeqCst) {
+            return None;
+        }
         let cfg = self.ctx.intercept.config(&self.ctx.device)?;
         let on = match side {
             Side::Request => cfg.requests,
@@ -1032,7 +1039,12 @@ impl FlowHandler {
             head,
             body: read.view(),
         };
-        let passed = match self.ctx.intercept.try_hold(&self.ctx.device, item).await {
+        let passed = match self
+            .ctx
+            .intercept
+            .try_hold(&self.ctx.device, item, &self.ctx.draining)
+            .await
+        {
             None => Passed::On(Request::from_parts(parts, read.into_body())),
             Some((verdict, outcome)) => {
                 self.ctx.store.set_hold(id, Side::Request, outcome);
@@ -1189,7 +1201,12 @@ impl FlowHandler {
             head: original_head.clone(),
             body: read.view(),
         };
-        let passed = match self.ctx.intercept.try_hold(&self.ctx.device, item).await {
+        let passed = match self
+            .ctx
+            .intercept
+            .try_hold(&self.ctx.device, item, &self.ctx.draining)
+            .await
+        {
             None => Passed::On(Response::from_parts(parts, read.into_body())),
             Some((verdict, outcome)) => {
                 self.ctx.store.set_hold(id, Side::Response, outcome);

@@ -2074,6 +2074,46 @@ mod intercept {
     }
 
     #[test]
+    fn intercept_listener_restart_never_holds_the_released_response() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        send(
+            &r,
+            InterceptCommand::SetSettings(InterceptSettings {
+                responses: true,
+                ..InterceptSettings::default()
+            }),
+        );
+        r.h.wait_for(
+            "intercept settings",
+            |e| matches!(e, Event::InterceptSettings(s) if s.responses),
+        );
+        turn_on(&mut r);
+        let client = request(port, "/both");
+        let items = held(&r, 1);
+        assert_eq!(items[0].kind, HeldKind::Request);
+        let up = answering_upstream();
+        let mut s = Settings::load(&r.h.paths.settings_file).0;
+        s.proxy.upstream_host = Some("127.0.0.1".into());
+        s.proxy.upstream_port = Some(up);
+        let asked = Instant::now();
+        r.h.send(Command::UpdateSettings(s));
+        // The response passes the draining listener at once and reaches the
+        // client before the old listener stops (well within the 5 s drain).
+        assert_eq!(client.join().unwrap(), Ok(200));
+        assert!(
+            asked.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            asked.elapsed()
+        );
+        let store = r.h.handle().flows().0;
+        let d = store.detail(items[0].flow).unwrap();
+        assert_eq!(d.req_hold, Some(HoldOutcome::Released));
+        assert_eq!(d.res_hold, None);
+        assert!(r.h.handle().intercept_held(&r.id).is_empty());
+    }
+
+    #[test]
     fn intercept_forward_all_sends_every_held_item_on() {
         let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
         let port = r.enable();

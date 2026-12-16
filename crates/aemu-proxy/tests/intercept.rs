@@ -1019,3 +1019,37 @@ async fn whole_unread_body_keeps_the_budget_over_h2() {
     hub.decide(DEVICE, item.id, Verdict::Forward).unwrap();
     assert_eq!(task.await.unwrap(), "hello");
 }
+
+#[tokio::test]
+async fn a_draining_listener_passes_requests_on_an_old_connection() {
+    let rig = rig().await;
+    let hub = hub_with(&rig, config());
+    let server = support::http_server().await;
+    let client = rig.client();
+    let url = format!("http://127.0.0.1:{}/hello", server.port);
+    // The first request opens the keep-alive connection (held, forwarded).
+    let (c, u) = (client.clone(), url.clone());
+    let task = tokio::spawn(async move { c.get(u).send().await.unwrap().status() });
+    let first = held_one(&hub).await;
+    hub.decide(DEVICE, first.id, Verdict::Forward).unwrap();
+    assert_eq!(task.await.unwrap(), 200);
+    // The listener is about to stop: nothing it serves is held again,
+    // though Intercept stays on for the device.
+    rig.engine.start_draining(DEVICE);
+    let res = tokio::time::timeout(Duration::from_secs(5), client.get(url).send())
+        .await
+        .expect("not held")
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(hub.held(DEVICE).is_empty());
+    let flows = rig.finished_flows(2).await;
+    let old = flows.iter().find(|f| f.summary.id == first.flow).unwrap();
+    let new = flows.iter().find(|f| f.summary.id != first.flow).unwrap();
+    assert_eq!(new.summary.conn, old.summary.conn, "the same connection");
+    assert_eq!(new.req_hold, None);
+    assert_eq!(
+        hub.passed_unpaused(DEVICE),
+        0,
+        "not counted as a full queue"
+    );
+}

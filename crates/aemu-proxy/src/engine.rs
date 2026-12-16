@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -204,6 +204,8 @@ struct Running {
     accept: JoinHandle<()>,
     proxy: JoinHandle<()>,
     ctx: Arc<ListenerCtx>,
+    /// The handler's draining flag (see [`ProxyEngine::start_draining`]).
+    draining: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ProxyEngine {
@@ -403,8 +405,21 @@ impl ProxyEngine {
             token,
             accept,
             proxy,
+            draining: Arc::clone(&ctx.draining),
             ctx,
         })
+    }
+
+    /// Marks the device's current listener as about to stop: from now on
+    /// nothing it serves is held at an Intercept breakpoint (Intercept
+    /// stays on for the device, and a standby not yet promoted is not
+    /// affected). Call it before releasing the device's held items and
+    /// promoting a standby, so no hold starts on connections that
+    /// [`promote`](Self::promote) will cut.
+    pub fn start_draining(&self, device: &str) {
+        if let Some(running) = self.inner.lock_listeners().get(device) {
+            running.draining.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Stops the device's listener and cuts its live connections; the port
