@@ -134,6 +134,7 @@ async fn route(req: Request<Incoming>, hits: Arc<AtomicU64>) -> Result<Response<
     let path = req.uri().path().to_string();
     let res = match path.as_str() {
         "/hello" => full(200, "text/plain", "hello"),
+        "/big" => full(200, "text/plain", vec![b'x'; BIG_BODY]),
         "/trickle" => Response::builder()
             .status(200)
             .header("content-type", "text/event-stream")
@@ -189,6 +190,9 @@ async fn echo_all(req: Request<Incoming>) -> Response<Out> {
     text.push_str(&String::from_utf8_lossy(&body));
     full(200, "text/plain", text)
 }
+
+/// The length of the `/big` route's body (under the 1 MiB edit cap).
+pub const BIG_BODY: usize = 900 * 1024;
 
 /// Events the trickle route sends: one at once, then one a second.
 pub const TRICKLE_CHUNKS: u32 = 5;

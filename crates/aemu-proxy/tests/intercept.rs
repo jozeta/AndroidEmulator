@@ -950,3 +950,72 @@ async fn budget_stays_with_a_body_the_client_has_not_read() {
     hub.decide(DEVICE, item.id, Verdict::Forward).unwrap();
     assert_eq!(task.await.unwrap(), "hello");
 }
+
+/// A whole body (under the edit cap) read for a body condition that
+/// doesn't match, passed on to a client that never reads it: the budget
+/// stays taken until the client lets go.
+///
+/// Over h2 with a 64 KiB window (the h2 default), flow control holds the
+/// rest back. Over h1 the relay's loopback sockets auto-tune up to 4 MiB
+/// of kernel buffers and take the whole body, so `collect.rs` checks h1
+/// against hyper directly (`keeping_holds_while_an_h1_peer_does_not_read`).
+#[tokio::test]
+async fn whole_unread_body_keeps_the_budget_over_h2() {
+    let rig = rig().await;
+    rig.engine
+        .set_intercept_buffer_budget(aemu_proxy::MAX_EDIT_BODY);
+    let hub = hub_with(
+        &rig,
+        InterceptConfig {
+            when: Some(Arc::new(|facts: &aemu_proxy::PauseFacts<'_>| {
+                facts.body.is_some_and(|b| b.starts_with(b"never"))
+            })),
+            when_uses_body: true,
+            ..responses_only()
+        },
+    );
+    let plain = support::http_server().await;
+    let tls = support::https_server(&rig.server_ca).await;
+    let client = rig
+        .client_builder()
+        .http2_prior_knowledge()
+        .http2_initial_stream_window_size(65_535)
+        .http2_initial_connection_window_size(65_535)
+        .build()
+        .unwrap();
+    let unread = client
+        .get(format!("https://localhost:{}/big", tls.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unread.version(), reqwest::Version::HTTP_2);
+    assert_eq!(unread.status(), 200);
+    assert_eq!(
+        unread.content_length(),
+        Some(support::BIG_BODY as u64),
+        "the exact length still goes out"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Still unsent, so still in the budget: the next item is head-only.
+    hub.set_config(DEVICE, Some(responses_only()));
+    let url = format!("http://127.0.0.1:{}/hello", plain.port);
+    let get = |url: String| {
+        let client = rig.client();
+        tokio::spawn(async move { client.get(url).send().await.unwrap().text().await.unwrap() })
+    };
+    let task = get(url.clone());
+    let item = held_one(&hub).await;
+    assert_eq!(item.body, HeldBody::TooLarge);
+    hub.decide(DEVICE, item.id, Verdict::Forward).unwrap();
+    assert_eq!(task.await.unwrap(), "hello");
+
+    // The client lets go: the budget is back.
+    drop((unread, client));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let task = get(url);
+    let item = held_one(&hub).await;
+    assert_eq!(item.body, HeldBody::Text("hello".into()));
+    hub.decide(DEVICE, item.id, Verdict::Forward).unwrap();
+    assert_eq!(task.await.unwrap(), "hello");
+}

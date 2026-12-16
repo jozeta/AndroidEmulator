@@ -135,19 +135,46 @@ impl HttpBody for Resume {
     }
 }
 
-/// `body` unchanged, owning `guard` until the body has ended (its last
-/// frame was taken, or it failed) or is dropped: buffered bytes keep their
-/// reservation until they have left, however slowly the peer reads.
+/// The most bytes [`keeping`] hands on in one frame.
+pub(crate) const SLICE: usize = 32 * 1024;
+
+/// `body` unchanged, owning `guard` until it has been handed on: buffered
+/// bytes keep their reservation while they wait for the peer. hyper takes a
+/// body frame whole into its send queue (h2) or write buffer (h1) and drops
+/// the body after the last one, so data comes out in zero-copy slices of at
+/// most [`SLICE`] bytes: hyper asks for the next only when it has room (h2
+/// flow control, h1 `can_buffer_body`). The guard goes with the last slice
+/// (the body ended, failed or was dropped); only hyper's own bounded buffer
+/// is left unsent then.
 pub(crate) fn keeping<G: Send + Sync + Unpin + 'static>(body: Body, guard: Option<G>) -> Body {
     if guard.is_none() {
         return body;
     }
-    Body::from(BoxBody::new(Keeping { body, guard }))
+    Body::from(BoxBody::new(Keeping {
+        body,
+        pending: Bytes::new(),
+        guard,
+    }))
 }
 
 struct Keeping<G> {
     body: Body,
+    /// The rest of a data frame not handed on yet.
+    pending: Bytes,
     guard: Option<G>,
+}
+
+impl<G> Keeping<G> {
+    /// The next slice of `pending`; the guard goes with the last one when
+    /// the body has nothing more.
+    fn slice(&mut self) -> Frame<Bytes> {
+        let n = self.pending.len().min(SLICE);
+        let slice = self.pending.split_to(n);
+        if self.pending.is_empty() && self.body.is_end_stream() {
+            self.guard = None;
+        }
+        Frame::data(slice)
+    }
 }
 
 impl<G: Send + Sync + Unpin + 'static> HttpBody for Keeping<G> {
@@ -158,21 +185,40 @@ impl<G: Send + Sync + Unpin + 'static> HttpBody for Keeping<G> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        // `Body` is `Unpin`, so `Keeping` is too.
+        // `Body` and `Bytes` are `Unpin`, so `Keeping` is too.
         let this = self.get_mut();
-        let polled = Pin::new(&mut this.body).poll_frame(cx);
-        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
-            this.guard = None;
+        if !this.pending.is_empty() {
+            return Poll::Ready(Some(Ok(this.slice())));
         }
-        polled
+        match Pin::new(&mut this.body).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                Ok(data) => {
+                    this.pending = data;
+                    Poll::Ready(Some(Ok(this.slice())))
+                }
+                Err(frame) => Poll::Ready(Some(Ok(frame))),
+            },
+            polled @ Poll::Ready(None | Some(Err(_))) => {
+                this.guard = None;
+                polled
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.pending.is_empty() && self.body.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        let pending = u64::try_from(self.pending.len()).unwrap_or(u64::MAX);
+        let inner = self.body.size_hint();
+        let mut hint = SizeHint::new();
+        hint.set_lower(inner.lower().saturating_add(pending));
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(upper.saturating_add(pending));
+        }
+        hint
     }
 }
 
@@ -310,6 +356,100 @@ mod tests {
         assert_eq!(std::sync::Arc::strong_count(&guard), 2);
         drop(stalled);
         assert_eq!(std::sync::Arc::strong_count(&guard), 1);
+    }
+
+    #[tokio::test]
+    async fn keeping_hands_a_whole_body_on_in_slices() {
+        let guard = std::sync::Arc::new(());
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let total = data.len() as u64;
+        let mut kept = keeping(
+            Body::from(Bytes::from(data.clone())),
+            Some(std::sync::Arc::clone(&guard)),
+        );
+        assert_eq!(kept.size_hint().exact(), Some(total));
+        let mut out = Vec::new();
+        while out.len() < data.len() {
+            assert!(!kept.is_end_stream());
+            // Kept until the last slice has been handed on.
+            assert_eq!(std::sync::Arc::strong_count(&guard), 2);
+            let frame = kept.frame().await.unwrap().unwrap();
+            let slice = frame.into_data().unwrap();
+            assert!(slice.len() <= SLICE && !slice.is_empty());
+            out.extend_from_slice(&slice);
+            let left = total - out.len() as u64;
+            assert_eq!(kept.size_hint().exact(), Some(left), "exact while sliced");
+        }
+        assert_eq!(out, data);
+        assert!(kept.is_end_stream());
+        assert_eq!(
+            std::sync::Arc::strong_count(&guard),
+            1,
+            "let go with the last"
+        );
+        assert!(kept.frame().await.is_none());
+
+        // Trailers pass through, after the data.
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+        let frames = vec![
+            Frame::data(Bytes::from(vec![7u8; SLICE + 1])),
+            Frame::trailers(trailers.clone()),
+        ];
+        let collected = keeping(body(frames, false), Some(std::sync::Arc::clone(&guard)))
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(collected.trailers(), Some(&trailers));
+        assert_eq!(collected.to_bytes().len(), SLICE + 1);
+        assert_eq!(std::sync::Arc::strong_count(&guard), 1);
+    }
+
+    /// hyper's h1 server asks for the next slice only when its write buffer
+    /// has room, so a whole body sent to a peer that doesn't read keeps its
+    /// guard; reading it all lets go.
+    #[tokio::test]
+    async fn keeping_holds_while_an_h1_peer_does_not_read() {
+        use hudsucker::hyper::{Request, Response};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const LEN: usize = 900 * 1024;
+        let guard = Arc::new(());
+        let slot = Arc::new(Mutex::new(Some(Arc::clone(&guard))));
+        let svc = hyper::service::service_fn(move |_req: Request<hyper::body::Incoming>| {
+            let g = slot.lock().unwrap().take();
+            async move {
+                let body = keeping(Body::from(Bytes::from(vec![b'x'; LEN])), g);
+                Ok::<_, std::convert::Infallible>(Response::new(body))
+            }
+        });
+        let (mut client, server) = tokio::io::duplex(8 * 1024);
+        tokio::spawn(
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(server), svc),
+        );
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(Arc::strong_count(&guard), 2, "kept while unread");
+
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 64 * 1024];
+        while got < LEN {
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the connection closed early");
+            got += n;
+        }
+        for _ in 0..100 {
+            if Arc::strong_count(&guard) == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the guard was kept after the body was read");
     }
 
     #[tokio::test]
