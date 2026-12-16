@@ -117,6 +117,8 @@ enum Msg {
     /// Remove every file of a flow below this id (the store was cleared).
     RemoveBelow(u64),
     Barrier(mpsc::SyncSender<()>),
+    /// Stop now: close every file, remove the folder, then answer.
+    Shutdown(mpsc::SyncSender<()>),
 }
 
 #[derive(Default)]
@@ -315,6 +317,18 @@ impl Spill {
         }
     }
 
+    /// Ends the writer after what is queued so far and removes the folder,
+    /// waiting at most `wait`; whether it is done. Later spills are refused
+    /// (their bodies are cut at what fits in memory).
+    pub fn shutdown(&self, wait: std::time::Duration) -> bool {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if !self.send(Msg::Shutdown(tx)) {
+            // No writer, or it has ended already.
+            return true;
+        }
+        !matches!(rx.recv_timeout(wait), Err(mpsc::RecvTimeoutError::Timeout))
+    }
+
     /// Reads up to `len` bytes at `offset` of a spill file.
     pub fn read(&self, key: SpillKey, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         let mut file = File::open(self.path(key))?;
@@ -325,12 +339,13 @@ impl Spill {
     }
 }
 
-/// The one blocking writer. Ends when the store drops its sender, then
-/// removes the folder.
+/// The one blocking writer. Ends when the store drops its sender or asks
+/// it to shut down, then removes the folder.
 fn writer(dir: &Path, shared: &Shared, rx: Receiver<Msg>) {
     let mut files: HashMap<SpillKey, (File, u64)> = HashMap::new();
     let mut since_check = 0u64;
-    for msg in rx {
+    let mut done = None;
+    for msg in rx.iter() {
         match msg {
             Msg::Open(key) => {
                 #[cfg(test)]
@@ -407,13 +422,22 @@ fn writer(dir: &Path, shared: &Shared, rx: Receiver<Msg>) {
             Msg::Barrier(done) => {
                 let _ = done.send(());
             }
+            Msg::Shutdown(ack) => {
+                done = Some(ack);
+                break;
+            }
         }
     }
+    // Later messages find no receiver: their bytes go back to the store.
+    drop(rx);
     drop(files);
     if let Err(e) = std::fs::remove_dir_all(dir)
         && e.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!(error = %e, "could not remove the flow spill folder");
+    }
+    if let Some(ack) = done {
+        let _ = ack.send(());
     }
 }
 

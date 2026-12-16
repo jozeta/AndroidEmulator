@@ -3744,8 +3744,17 @@ fn db_no_wal() -> AdbRule {
 const SQLITE_HEAD: &str = "SQLite format 3\0rest of the file";
 
 fn copy_folders(h: &Harness) -> Vec<PathBuf> {
+    // Only database copies: the proxy's flow store has its own folder there.
     std::fs::read_dir(h.paths.root.join("tmp"))
-        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("db-"))
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 

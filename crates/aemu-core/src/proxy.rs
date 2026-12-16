@@ -1,0 +1,1136 @@
+//! The device proxy: one loopback listener per device (the `aemu-proxy`
+//! engine), switched on and off at runtime with Android's global
+//! `http_proxy` setting, and cleaned up after on every way a device or the
+//! app can end.
+//!
+//! On: identity (the device's, else a default one is made) → on a Research
+//! device the certificate check-then-inject → the identity's issuer (a
+//! revoked one is refused) → the listener → `http_proxy` = `10.0.2.2:<port>`
+//! → the QUIC block on a Research device when the setting says so. Off:
+//! the three proxy settings deleted, the QUIC block removed, the listener
+//! stopped. Off is sent on Disable, window close, a stop request and quit
+//! (bounded, then the app goes on); when a device exits or is lost, its
+//! listener is stopped (no MITM listener outlives its device). Whenever a
+//! device comes up, a `10.0.2.2:<n>` value that isn't this run's is deleted
+//! (a stale value from a crash cuts the device off the network).
+//!
+//! One proxy operation at a time per device. Everything a device sends is
+//! untrusted: the setting read back is only compared, never shown raw.
+
+use crate::state::{SharedCore, not_running, uerr};
+use crate::{Event, certs, devices};
+use aemu_avd::DeviceKind;
+use aemu_emulator::RunState;
+use aemu_proxy::{AcceptEvent, FlowId, FlowStore, ProxyEngine, Side, UpstreamConfig};
+use aemu_sdk::UserError;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// A proxy command for one device (`Command::Proxy`). The upstream proxy is
+/// part of the settings (`UpdateSettings`), not a command.
+#[derive(Debug, Clone)]
+pub enum ProxyCommand {
+    /// Switch the device (AVD id) onto its own listener; answered with
+    /// `Event::ProxyState`.
+    Enable(String),
+    /// Switch the device off the proxy and stop its listener.
+    Disable(String),
+    /// Block or allow QUIC (UDP 443) while the proxy is on (Research
+    /// devices only; root).
+    SetQuicBlock { device: String, on: bool },
+    /// Forget every recorded flow.
+    Clear,
+    /// Decode a stored gzip or deflate body into a second copy (capped like
+    /// the body); answered with `Event::BodyDecoded`, or a
+    /// `ProxyState` with the error.
+    DecodeBody { id: FlowId, side: Side },
+}
+
+/// The settings keys a proxy can be in. `http_proxy` is ours; the other two
+/// are what Android writes for a proxy set through its own UI.
+const PROXY_KEYS: [&str; 3] = [
+    "http_proxy",
+    "global_http_proxy_host",
+    "global_http_proxy_port",
+];
+/// The host loopback as the emulator's guest sees it.
+const HOST_FROM_GUEST: &str = "10.0.2.2";
+/// Off on quit, window close and stop request waits at most this long.
+const OFF_LIMIT: Duration = Duration::from_secs(3);
+/// `FlowsChanged` comes at most this often.
+const FLOWS_EVERY: Duration = Duration::from_millis(100);
+/// How long a stopping store may take to remove its spill folder.
+const STORE_SHUTDOWN: Duration = Duration::from_secs(3);
+/// The Decisions text for QUIC on a Play Store device.
+pub(crate) const QUIC_NEEDS_ROOT: &str = "Needs root. Apps that honour the proxy setting don't use QUIC through it; others may bypass the proxy.";
+/// The largest page read from a stored body while decoding.
+const DECODE_PAGE: usize = 1024 * 1024;
+
+/// `10.0.2.2:<1..=65535>`: a proxy value this app writes (of this run or
+/// an earlier one).
+pub fn is_our_proxy_value(v: &str) -> bool {
+    v.strip_prefix("10.0.2.2:").is_some_and(|port| {
+        (1..=5).contains(&port.len())
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|p| p != 0)
+    })
+}
+
+fn proxy_value(port: u16) -> String {
+    format!("{HOST_FROM_GUEST}:{port}")
+}
+
+/// A device whose proxy is on in this run.
+#[derive(Debug, Clone)]
+struct On {
+    port: u16,
+    identity: String,
+    /// `None` on a Play Store device (no QUIC switch); else whether the
+    /// block is on.
+    quic: Option<bool>,
+}
+
+/// The store the UI is shown and its epoch (a new one for each store).
+pub(crate) type Shown = Arc<Mutex<(Arc<FlowStore>, u64)>>;
+
+/// The proxy part of the core.
+pub(crate) struct Proxy {
+    engine: ProxyEngine,
+    live: Arc<FlowStore>,
+    shown: Shown,
+    devices: Mutex<HashMap<String, On>>,
+    ops: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Quit has begun: no device is switched on any more.
+    closing: AtomicBool,
+    /// Something may have changed the flows while no proxy is on.
+    wake: Notify,
+    accept_rx: Mutex<Option<tokio::sync::mpsc::Receiver<AcceptEvent>>>,
+}
+
+impl Proxy {
+    /// The engine (no listener yet, a direct upstream until the settings
+    /// are applied in [`apply_upstream`]) and its live store, spilling into
+    /// a new private folder under `tmp`.
+    pub(crate) fn new(tmp: &Path) -> Proxy {
+        let live = Arc::new(FlowStore::new(
+            tmp.join(format!("flows-{}", run_id())),
+            aemu_proxy::StoreLimits::default(),
+        ));
+        let (engine, accept_rx) = ProxyEngine::new(Arc::clone(&live), UpstreamConfig::default());
+        let shown = Arc::new(Mutex::new((Arc::clone(&live), crate::state::next_epoch())));
+        Proxy {
+            engine,
+            live,
+            shown,
+            devices: Mutex::default(),
+            ops: Mutex::default(),
+            closing: AtomicBool::new(false),
+            wake: Notify::new(),
+            accept_rx: Mutex::new(Some(accept_rx)),
+        }
+    }
+
+    pub(crate) fn shown(&self) -> Shown {
+        Arc::clone(&self.shown)
+    }
+
+    fn shown_store(&self) -> Arc<FlowStore> {
+        Arc::clone(&lock(&self.shown).0)
+    }
+
+    fn devices(&self) -> MutexGuard<'_, HashMap<String, On>> {
+        lock(&self.devices)
+    }
+
+    fn is_on(&self, device: &str) -> bool {
+        self.devices().contains_key(device)
+    }
+
+    /// One proxy operation at a time per device.
+    fn op_lock(&self, device: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.ops)
+            .entry(device.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) fn register_check(&self, nonce: &str) -> tokio::sync::oneshot::Receiver<()> {
+        self.engine.register_check(nonce)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 16 lower-hex digits from the system's CSPRNG (the process id and time
+/// if it fails, which only makes the folder name less unique).
+pub(crate) fn random_hex() -> String {
+    let mut bytes = [0u8; 8];
+    if aws_lc_rs::rand::fill(&mut bytes).is_err() {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        return format!("{:08x}{t:08x}", std::process::id());
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn run_id() -> String {
+    random_hex()
+}
+
+/// Is the device running (its proxy can be switched)?
+fn running(core: &SharedCore, device: &str) -> bool {
+    core.state_of(device) == RunState::Running
+}
+
+fn emit_state(core: &SharedCore, device: &str, error: Option<UserError>) {
+    let on = core.proxy.devices().get(device).cloned();
+    if let Some(e) = &error {
+        tracing::warn!(device, title = %e.title, details = %e.details, "proxy error");
+    }
+    core.emit(Event::ProxyState {
+        device: device.to_owned(),
+        on: on.is_some(),
+        port: on.as_ref().map(|o| o.port),
+        quic_blocked: on.and_then(|o| o.quic),
+        error,
+    });
+}
+
+/// Handles a proxy command (in the background).
+pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
+    let c = core.clone();
+    match cmd {
+        ProxyCommand::Enable(device) => {
+            tokio::spawn(async move {
+                let r = enable(&c, &device).await;
+                emit_state(&c, &device, r.err());
+                c.proxy.wake.notify_one();
+            });
+        }
+        ProxyCommand::Disable(device) => {
+            tokio::spawn(async move {
+                let r = disable(&c, &device, true).await;
+                emit_state(&c, &device, r.err());
+            });
+        }
+        ProxyCommand::SetQuicBlock { device, on } => {
+            tokio::spawn(async move {
+                let r = set_quic_block(&c, &device, on).await;
+                emit_state(&c, &device, r.err());
+            });
+        }
+        ProxyCommand::Clear => {
+            c.proxy.live.clear();
+            c.proxy.wake.notify_one();
+        }
+        ProxyCommand::DecodeBody { id, side } => {
+            let store = c.proxy.shown_store();
+            tokio::spawn(async move {
+                let s = Arc::clone(&store);
+                let r = tokio::task::spawn_blocking(move || decode_body(&s, id, side))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                match r {
+                    Ok(()) => c.emit(Event::BodyDecoded { id, side }),
+                    Err(why) => {
+                        let device = store
+                            .detail(id)
+                            .map(|d| d.summary.device)
+                            .unwrap_or_default();
+                        emit_state(
+                            &c,
+                            &device,
+                            Some(uerr(
+                                "Couldn't decode the body",
+                                "The raw body is still shown.",
+                                why,
+                            )),
+                        );
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Starts (or restarts) the device's listener with `identity`'s issuer, on
+/// `port` (0: any free one).
+async fn start_listener(
+    core: &SharedCore,
+    device: &str,
+    identity: &str,
+    port: u16,
+) -> Result<u16, UserError> {
+    let title = "Couldn't start the proxy";
+    let (issuer, expires) = certs::issuer_for(core, identity).await?;
+    core.proxy
+        .engine
+        .start_listener_on(device, issuer, expires, port)
+        .await
+        .map_err(|e| {
+            uerr(
+                title,
+                "Try again; see Details for the technical cause.",
+                e.to_string(),
+            )
+        })
+}
+
+/// Deletes every proxy key on the device; the first error, if any.
+async fn delete_proxy_keys(adb: &aemu_adb::Adb, serial: &str) -> Result<(), String> {
+    let mut first = None;
+    for key in PROXY_KEYS {
+        if let Err(e) = adb.delete_global_setting(serial, key).await {
+            first.get_or_insert_with(|| e.to_string());
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let lock = core.proxy.op_lock(device);
+    let _one = lock.lock().await;
+    let title = "Couldn't turn the proxy on";
+    if core.proxy.closing.load(Ordering::SeqCst) {
+        return Err(uerr(title, "The app is quitting.", ""));
+    }
+    if core.proxy.is_on(device) {
+        return Ok(());
+    }
+    if !running(core, device) {
+        return Err(not_running(device));
+    }
+    let kind = devices::find_avd(core, device)?.meta.kind;
+    let identity = certs::ensure_identity(core, device).await?;
+    if kind == DeviceKind::Research {
+        // A just-made identity must be trusted before the first flow.
+        certs::ensure_trusted(core, device).await?;
+    }
+    let port = start_listener(core, device, &identity, 0).await?;
+    let switched = async {
+        let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
+        adb.put_global_setting(&serial, "http_proxy", &proxy_value(port))
+            .await
+            .map_err(|e| {
+                uerr(
+                    title,
+                    "Wait until the device has fully started, then try again.",
+                    e.to_string(),
+                )
+            })?;
+        Ok::<_, UserError>((adb, serial))
+    }
+    .await;
+    let (adb, serial) = match switched {
+        Ok(v) => v,
+        Err(e) => {
+            core.proxy.engine.stop_listener(device).await;
+            return Err(e);
+        }
+    };
+    // Quit began or the device went away meanwhile: undo.
+    if core.proxy.closing.load(Ordering::SeqCst) || !running(core, device) {
+        let _ = delete_proxy_keys(&adb, &serial).await;
+        core.proxy.engine.stop_listener(device).await;
+        return Err(uerr(
+            title,
+            "The device stopped or the app is quitting.",
+            "",
+        ));
+    }
+    let research = kind == DeviceKind::Research;
+    core.proxy.devices().insert(
+        device.to_owned(),
+        On {
+            port,
+            identity,
+            quic: research.then_some(false),
+        },
+    );
+    tracing::info!(device, port, "proxy on");
+    if research && core.settings().proxy.block_quic {
+        quic(core, device, true).await?;
+        if let Some(on) = core.proxy.devices().get_mut(device) {
+            on.quic = Some(true);
+        }
+    }
+    Ok(())
+}
+
+/// Turns the device's proxy off: with `adb`, the device's settings and the
+/// QUIC block first (a device that is gone gets only its listener
+/// stopped).
+async fn disable(core: &SharedCore, device: &str, adb: bool) -> Result<(), UserError> {
+    let lock = core.proxy.op_lock(device);
+    let _one = lock.lock().await;
+    let was = core.proxy.devices().remove(device);
+    let mut error = None;
+    if adb && running(core, device) {
+        let title = "Couldn't turn the proxy off on the device";
+        match crate::tools::plain_target(core, device).await {
+            Ok((adb, serial, _)) => {
+                if let Err(e) = delete_proxy_keys(&adb, &serial).await {
+                    error = Some(uerr(title, "Turn the proxy off again.", e));
+                }
+                if was.as_ref().is_some_and(|o| o.quic == Some(true))
+                    && let Err(e) = quic(core, device, false).await
+                {
+                    error.get_or_insert(e);
+                }
+            }
+            Err(e) => error = Some(e),
+        }
+    }
+    core.proxy.engine.stop_listener(device).await;
+    core.proxy.wake.notify_one();
+    if was.is_some() {
+        tracing::info!(device, "proxy off");
+    }
+    error.map_or(Ok(()), Err)
+}
+
+/// Runs the QUIC script (root; Research devices only).
+async fn quic(core: &SharedCore, device: &str, on: bool) -> Result<(), UserError> {
+    let title = if on {
+        "Couldn't block QUIC"
+    } else {
+        "Couldn't unblock QUIC"
+    };
+    let t = crate::tools::target(core, device).await?;
+    t.require_root()?;
+    let args = aemu_adb::quic_block_args(on);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    t.adb.shell(&t.serial, &argv).await.map_err(|e| {
+        uerr(
+            title,
+            "The proxy still works; apps may use QUIC around it.",
+            e.to_string(),
+        )
+    })?;
+    Ok(())
+}
+
+async fn set_quic_block(core: &SharedCore, device: &str, on: bool) -> Result<(), UserError> {
+    let lock = core.proxy.op_lock(device);
+    let _one = lock.lock().await;
+    if devices::find_avd(core, device)?.meta.kind == DeviceKind::PlayStore {
+        return Err(uerr(
+            "QUIC can't be blocked on a Play Store device",
+            QUIC_NEEDS_ROOT,
+            "",
+        ));
+    }
+    if !core.proxy.is_on(device) {
+        return Err(uerr(
+            "QUIC is blocked only while the proxy is on",
+            "Turn the proxy on first.",
+            "",
+        ));
+    }
+    quic(core, device, on).await?;
+    if let Some(o) = core.proxy.devices().get_mut(device) {
+        o.quic = Some(on);
+    }
+    Ok(())
+}
+
+/// Off before the device stops or its window closes: at most
+/// [`OFF_LIMIT`], then the listener is stopped regardless.
+pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
+    if !core.proxy.is_on(device) {
+        return;
+    }
+    match tokio::time::timeout(OFF_LIMIT, disable(core, device, true)).await {
+        Ok(r) => emit_state(core, device, r.err()),
+        Err(_) => {
+            tracing::warn!(device, "turning the proxy off took too long");
+            core.proxy.devices().remove(device);
+            core.proxy.engine.stop_listener(device).await;
+            emit_state(core, device, None);
+        }
+    }
+}
+
+/// Whether the device's proxy is on in this run.
+pub(crate) fn is_on(core: &SharedCore, device: &str) -> bool {
+    core.proxy.is_on(device)
+}
+
+/// The device's window closed: its proxy goes off (in the background).
+pub(crate) fn window_closed(core: &SharedCore, device: &str) {
+    if core.proxy.is_on(device) {
+        let (c, d) = (core.clone(), device.to_owned());
+        tokio::spawn(async move { off_bounded(&c, &d).await });
+    }
+}
+
+/// The device exited or was lost: its listener stops at once (then the
+/// record goes, after an operation that may be running).
+pub(crate) fn device_gone(core: &SharedCore, device: &str) {
+    let (c, d) = (core.clone(), device.to_owned());
+    tokio::spawn(async move {
+        c.proxy.engine.stop_listener(&d).await;
+        let was_on = c.proxy.is_on(&d);
+        let _ = disable(&c, &d, false).await;
+        if was_on {
+            emit_state(&c, &d, None);
+        }
+    });
+}
+
+/// Quit: no new proxy; every device with the proxy on is switched off
+/// (together at most [`OFF_LIMIT`]), then every listener stops.
+pub(crate) async fn quit(core: &SharedCore) {
+    core.proxy.closing.store(true, Ordering::SeqCst);
+    let on: Vec<String> = core.proxy.devices().keys().cloned().collect();
+    let offs = on.iter().map(|d| disable(core, d, true));
+    if tokio::time::timeout(OFF_LIMIT, futures::future::join_all(offs))
+        .await
+        .is_err()
+    {
+        tracing::warn!("turning the proxies off took too long");
+    }
+    for d in on {
+        core.proxy.devices().remove(&d);
+        core.proxy.engine.stop_listener(&d).await;
+    }
+}
+
+/// At exit: the live store's spill folder goes (blocking, bounded).
+pub(crate) async fn shutdown_store(core: &SharedCore) {
+    let store = Arc::clone(&core.proxy.live);
+    let done = tokio::task::spawn_blocking(move || store.shutdown(STORE_SHUTDOWN)).await;
+    if !matches!(done, Ok(true)) {
+        tracing::warn!("the flow store's folder may be left for the next start");
+    }
+}
+
+/// A device came up (start, attach, snapshot load): a stale proxy value of
+/// ours is deleted; an enabled proxy is put back and its QUIC block
+/// re-applied (a snapshot brings its own settings and no iptables rules).
+pub(crate) fn on_device_up(core: &SharedCore, device: &str) {
+    let (c, d) = (core.clone(), device.to_owned());
+    // Only a proxy that was on when the device came up is restored; one
+    // switched on while it was booting was set up just now.
+    let was_on = core.proxy.is_on(device);
+    tokio::spawn(async move {
+        if let Err(e) = device_up(&c, &d, was_on).await {
+            tracing::warn!(device = %d, details = %e.details, "proxy check at device-up failed");
+        }
+    });
+}
+
+async fn device_up(core: &SharedCore, device: &str, was_on: bool) -> Result<(), UserError> {
+    let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
+    adb.wait_boot_completed(&serial, core.knobs.boot_timeout)
+        .await
+        .map_err(|e| uerr("not booted", "", e.to_string()))?;
+    let lock = core.proxy.op_lock(device);
+    let _one = lock.lock().await;
+    let value = adb
+        .get_global_setting(&serial, "http_proxy")
+        .await
+        .map_err(|e| uerr("can't read http_proxy", "", e.to_string()))?;
+    let on = core.proxy.devices().get(device).cloned();
+    if on.is_some() && !was_on {
+        return Ok(());
+    }
+    match on {
+        None => {
+            if value.as_deref().is_some_and(is_our_proxy_value) {
+                tracing::info!(device, "clearing a stale proxy of ours");
+                delete_proxy_keys(&adb, &serial)
+                    .await
+                    .map_err(|e| uerr("can't clear the stale proxy", "", e))?;
+                let research = devices::find_avd(core, device)
+                    .is_ok_and(|a| a.meta.kind == DeviceKind::Research);
+                if research && let Err(e) = quic(core, device, false).await {
+                    tracing::warn!(device, details = %e.details, "stale QUIC block not removed");
+                }
+            }
+        }
+        Some(on) => {
+            let want = proxy_value(on.port);
+            if value.as_deref() != Some(want.as_str()) {
+                adb.put_global_setting(&serial, "http_proxy", &want)
+                    .await
+                    .map_err(|e| uerr("can't restore http_proxy", "", e.to_string()))?;
+            }
+            if on.quic == Some(true)
+                && let Err(e) = quic(core, device, true).await
+            {
+                emit_state(core, device, Some(e));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The identity choices or statuses changed (set default, assign, rotate,
+/// revoke, remove): every device with the proxy on whose identity is no
+/// longer the one its listener signs with gets a listener with the new one
+/// (re-injected first on a Research device), on the same port when it is
+/// free; one whose identity can't sign any more is switched off.
+pub(crate) fn identities_changed(core: &SharedCore) {
+    let on: Vec<String> = core.proxy.devices().keys().cloned().collect();
+    for device in on {
+        let c = core.clone();
+        tokio::spawn(async move {
+            if let Err(e) = refresh_identity(&c, &device).await {
+                emit_state(&c, &device, Some(e));
+            }
+        });
+    }
+}
+
+async fn refresh_identity(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let lock = core.proxy.op_lock(device);
+    let guard = lock.lock().await;
+    let Some(on) = core.proxy.devices().get(device).cloned() else {
+        return Ok(());
+    };
+    let want = crate::identity_for(&core.settings(), device).map(str::to_owned);
+    let active = match &want {
+        Some(w) => certs::is_active_identity(core, w).await,
+        None => false,
+    };
+    let Some(want) = want.filter(|_| active) else {
+        drop(guard);
+        let off = disable(core, device, true).await;
+        emit_state(
+            core,
+            device,
+            Some(uerr(
+                "The proxy is off: the device's certificate identity was revoked or removed",
+                "Choose another identity, then turn the proxy on again.",
+                off.err().map(|e| e.details).unwrap_or_default(),
+            )),
+        );
+        return Ok(());
+    };
+    if want == on.identity {
+        return Ok(());
+    }
+    if devices::find_avd(core, device)?.meta.kind == DeviceKind::Research {
+        certs::ensure_trusted(core, device).await?;
+    }
+    restart_listener(core, device, &want, on.port).await
+}
+
+/// Restarts the device's listener with `identity` on `port`, or on another
+/// one (then the device is pointed at it) when `port` was taken meanwhile.
+async fn restart_listener(
+    core: &SharedCore,
+    device: &str,
+    identity: &str,
+    port: u16,
+) -> Result<(), UserError> {
+    let new_port = match start_listener(core, device, identity, port).await {
+        Ok(p) => p,
+        Err(_) => start_listener(core, device, identity, 0).await?,
+    };
+    if new_port != port {
+        let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
+        adb.put_global_setting(&serial, "http_proxy", &proxy_value(new_port))
+            .await
+            .map_err(|e| {
+                uerr(
+                    "Couldn't move the device to the proxy's new port",
+                    "Turn the proxy off and on again.",
+                    e.to_string(),
+                )
+            })?;
+    }
+    if let Some(o) = core.proxy.devices().get_mut(device) {
+        o.port = new_port;
+        identity.clone_into(&mut o.identity);
+    }
+    tracing::info!(device, port = new_port, "proxy listener restarted");
+    emit_state(core, device, None);
+    Ok(())
+}
+
+/// The engine's upstream from the settings (reads the CA file; blocking).
+/// A CA file that can't be used gives a configuration that fails every
+/// upstream connection with the reason (fail closed).
+fn upstream_config(p: &crate::ProxySettings) -> UpstreamConfig {
+    let proxy = match (&p.upstream_host, p.upstream_port) {
+        (Some(h), Some(port)) => {
+            let h = h
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(h);
+            Some((h.to_owned(), port))
+        }
+        _ => None,
+    };
+    let extra_roots_pem = p.upstream_ca.as_deref().map(|path| {
+        crate::settings::read_upstream_ca(path).unwrap_or_else(|why| {
+            tracing::warn!("upstream CA unusable: {why}");
+            Vec::new()
+        })
+    });
+    UpstreamConfig {
+        proxy,
+        extra_roots_pem,
+        accept_invalid: p.accept_invalid_upstream,
+    }
+}
+
+/// Hands the settings' upstream to the engine and restarts every running
+/// listener on its port, so no pooled connection keeps the old upstream.
+pub(crate) async fn apply_upstream(core: &SharedCore) {
+    let settings = core.settings().proxy;
+    let cfg = tokio::task::spawn_blocking(move || upstream_config(&settings)).await;
+    let Ok(cfg) = cfg else { return };
+    core.proxy.engine.set_upstream(cfg);
+    let on: Vec<(String, On)> = core
+        .proxy
+        .devices()
+        .iter()
+        .map(|(d, o)| (d.clone(), o.clone()))
+        .collect();
+    for (device, o) in on {
+        let lock = core.proxy.op_lock(&device);
+        let _one = lock.lock().await;
+        if !core.proxy.is_on(&device) {
+            continue;
+        }
+        if let Err(e) = restart_listener(core, &device, &o.identity, o.port).await {
+            emit_state(core, &device, Some(e));
+        }
+    }
+}
+
+/// Verify through the browser: opens the check page on the device and
+/// waits up to `wait` for the proxy to see it. `None`: the proxy is off.
+pub(crate) async fn verify(
+    core: &SharedCore,
+    device: &str,
+    wait: Duration,
+) -> Option<Result<bool, UserError>> {
+    if !core.proxy.is_on(device) {
+        return None;
+    }
+    let nonce = format!("{}{}", random_hex(), random_hex());
+    let seen = core.proxy.register_check(&nonce);
+    let url = format!("https://{}/{nonce}", aemu_proxy::CHECK_HOST);
+    let opened = async {
+        let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
+        adb.shell(
+            &serial,
+            &[
+                "am",
+                "start",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                &url,
+            ],
+        )
+        .await
+        .map_err(|e| {
+            uerr(
+                "Couldn't open the browser on the device",
+                "Wait until the device has fully started, then try again.",
+                e.to_string(),
+            )
+        })
+    };
+    if let Err(e) = opened.await {
+        return Some(Err(e));
+    }
+    Some(Ok(matches!(
+        tokio::time::timeout(wait, seen).await,
+        Ok(Ok(()))
+    )))
+}
+
+/// Drains the engine's accept events. Placeholder: mapping a connection to
+/// the app that opened it comes with the Traffic tab; until then the events
+/// are only taken off the queue (the engine drops them when it is full).
+pub(crate) async fn accept_worker(core: SharedCore) {
+    let rx = lock(&core.proxy.accept_rx).take();
+    let Some(mut rx) = rx else { return };
+    drop(core);
+    while rx.recv().await.is_some() {}
+}
+
+/// Sends `Event::FlowsChanged` when the shown store changed, at most every
+/// [`FLOWS_EVERY`]. Polls only while a proxy is on; otherwise it waits to
+/// be woken.
+pub(crate) async fn flows_worker(core: SharedCore) {
+    let c = core.clone();
+    let version = move || {
+        let (store, epoch) = lock(&c.proxy.shown).clone();
+        (epoch, store.version())
+    };
+    let c = core.clone();
+    let busy = move || !c.proxy.devices().is_empty();
+    let c = core.clone();
+    watch_changes(version, busy, &core.proxy.wake, FLOWS_EVERY, move || {
+        c.emit(Event::FlowsChanged);
+    })
+    .await;
+}
+
+/// Calls `emit` after `version` changed, looking at most every `every`;
+/// while not `busy` it looks only after `wake`.
+async fn watch_changes<T: PartialEq>(
+    mut version: impl FnMut() -> T,
+    mut busy: impl FnMut() -> bool,
+    wake: &Notify,
+    every: Duration,
+    mut emit: impl FnMut(),
+) {
+    let mut last = version();
+    loop {
+        if !busy() {
+            wake.notified().await;
+        }
+        tokio::time::sleep(every).await;
+        let now = version();
+        if now != last {
+            last = now;
+            emit();
+        }
+    }
+}
+
+/// Reads a stored raw body page by page.
+struct BodyReader<'a> {
+    store: &'a FlowStore,
+    id: FlowId,
+    side: Side,
+    offset: u64,
+}
+
+impl Read for BodyReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let want = buf.len().min(DECODE_PAGE);
+        let page = self
+            .store
+            .body(
+                self.id,
+                self.side,
+                aemu_proxy::BodyForm::Raw,
+                self.offset,
+                want,
+            )
+            .ok_or_else(|| std::io::Error::other("the body is no longer stored"))?;
+        let n = page.len().min(want);
+        buf[..n].copy_from_slice(&page[..n]);
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+/// Notes the first error of the decoder it wraps (to tell a corrupt body
+/// from a failed write).
+struct Noted<R> {
+    inner: R,
+    error: Option<String>,
+}
+
+impl<R: Read> Read for Noted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf).inspect_err(|e| {
+            self.error.get_or_insert_with(|| e.to_string());
+        })
+    }
+}
+
+/// Decodes a stored gzip or deflate body into the store's decoded copy
+/// (cut at the body cap: a compression bomb stops there). Blocking.
+fn decode_body(store: &FlowStore, id: FlowId, side: Side) -> Result<(), String> {
+    let detail = store
+        .detail(id)
+        .ok_or("The flow is no longer in the store")?;
+    let info = match side {
+        Side::Request => detail.req_body,
+        Side::Response => detail.res_body,
+    };
+    let encoding = info
+        .encoding
+        .as_deref()
+        .map(|e| e.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    // Bytes still queued for the spill writer must be on disk first.
+    store.sync();
+    let raw = BodyReader {
+        store,
+        id,
+        side,
+        offset: 0,
+    };
+    let decoder: Box<dyn Read + '_> = match encoding.as_str() {
+        "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(raw)),
+        "deflate" => {
+            let mut head = [0u8; 2];
+            let peek = store
+                .body(id, side, aemu_proxy::BodyForm::Raw, 0, 2)
+                .unwrap_or_default();
+            head[..peek.len()].copy_from_slice(&peek);
+            // RFC 9110 says zlib; some servers send raw deflate.
+            let zlib = peek.len() == 2
+                && head[0] & 0x0f == 8
+                && (u16::from(head[0]) << 8 | u16::from(head[1])) % 31 == 0;
+            if zlib {
+                Box::new(flate2::read::ZlibDecoder::new(raw))
+            } else {
+                Box::new(flate2::read::DeflateDecoder::new(raw))
+            }
+        }
+        "" | "identity" => return Err("The body isn't compressed".into()),
+        other => {
+            let shown = aemu_adb::sanitize_line(other, false);
+            return Err(format!("Encoded with {shown}; not decoded"));
+        }
+    };
+    let mut noted = Noted {
+        inner: decoder,
+        error: None,
+    };
+    let r = store.store_decoded(id, side, &mut noted);
+    match (r, noted.error) {
+        (Ok(()), _) => Ok(()),
+        (Err(_), Some(why)) => Err(format!("The {encoding} body is damaged: {why}")),
+        (Err(e), None) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aemu_proxy::{FlowState, NewFlow, Protocol, StoreLimits, Transport};
+    use std::io::Write;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn our_proxy_values_are_recognised() {
+        for v in ["10.0.2.2:1", "10.0.2.2:41234", "10.0.2.2:65535"] {
+            assert!(is_our_proxy_value(v), "{v}");
+        }
+        for v in [
+            "10.0.2.2:0",
+            "10.0.2.2:65536",
+            "10.0.2.2:",
+            "10.0.2.2",
+            "10.0.2.2:+80",
+            "10.0.2.2:80 ",
+            "10.0.2.20:80",
+            "110.0.2.2:80",
+            "192.168.1.5:3128",
+            ":0",
+            "null",
+            "",
+        ] {
+            assert!(!is_our_proxy_value(v), "{v}");
+        }
+    }
+
+    fn store_with_body(
+        dir: &Path,
+        limits: StoreLimits,
+        encoding: &str,
+        body: &[u8],
+    ) -> (FlowStore, FlowId) {
+        let store = FlowStore::new(dir.join("flows-test"), limits);
+        let id = store.begin(
+            NewFlow {
+                started: time_now(),
+                device: "Phone".into(),
+                conn: 1,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "example.com".into(),
+                path: "/".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+            },
+            vec![],
+        );
+        store.respond(
+            id,
+            200,
+            vec![aemu_proxy::Header {
+                name: "content-encoding".into(),
+                value: encoding.as_bytes().to_vec(),
+            }],
+        );
+        let mut sink = store.body_sink(id, Side::Response);
+        for part in body.chunks(16 * 1024) {
+            sink.write(part);
+        }
+        sink.close();
+        store.finish(id, FlowState::Complete);
+        (store, id)
+    }
+
+    fn time_now() -> time::OffsetDateTime {
+        time::OffsetDateTime::now_utc()
+    }
+
+    fn decoded(store: &FlowStore, id: FlowId) -> Vec<u8> {
+        store
+            .body(
+                id,
+                Side::Response,
+                aemu_proxy::BodyForm::Decoded,
+                0,
+                1 << 24,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn decode_of_a_bomb_stops_at_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..64 {
+            gz.write_all(&zeros).unwrap();
+        }
+        let bomb = gz.finish().unwrap();
+        assert!(bomb.len() < 256 * 1024, "{}", bomb.len());
+        let limits = StoreLimits {
+            max_body: 1024 * 1024,
+            ..StoreLimits::default()
+        };
+        let (store, id) = store_with_body(tmp.path(), limits, "gzip", &bomb);
+        decode_body(&store, id, Side::Response).unwrap();
+        let info = store.detail(id).unwrap().res_body;
+        assert_eq!(info.decoded, Some((1024 * 1024, true)), "cut at the cap");
+        assert_eq!(decoded(&store, id).len(), 1024 * 1024);
+    }
+
+    #[test]
+    fn gzip_and_both_deflate_forms_decode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = b"hello hello hello hello".repeat(50);
+        let gz = {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(&text).unwrap();
+            e.finish().unwrap()
+        };
+        let zlib = {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(&text).unwrap();
+            e.finish().unwrap()
+        };
+        let raw = {
+            let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            e.write_all(&text).unwrap();
+            e.finish().unwrap()
+        };
+        for (n, (enc, body)) in [("gzip", gz), ("deflate", zlib), ("deflate", raw)]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = tmp.path().join(n.to_string());
+            let (store, id) = store_with_body(&dir, StoreLimits::default(), enc, &body);
+            decode_body(&store, id, Side::Response).unwrap();
+            assert_eq!(decoded(&store, id), text, "{enc} #{n}");
+        }
+    }
+
+    #[test]
+    fn unknown_damaged_and_plain_bodies_are_refused_with_a_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) =
+            store_with_body(&tmp.path().join("a"), StoreLimits::default(), "br", b"x");
+        assert_eq!(
+            decode_body(&store, id, Side::Response).unwrap_err(),
+            "Encoded with br; not decoded"
+        );
+        let (store, id) = store_with_body(
+            &tmp.path().join("b"),
+            StoreLimits::default(),
+            "identity",
+            b"x",
+        );
+        assert!(
+            decode_body(&store, id, Side::Response)
+                .unwrap_err()
+                .contains("isn't compressed")
+        );
+        let (store, id) = store_with_body(
+            &tmp.path().join("c"),
+            StoreLimits::default(),
+            "gzip",
+            b"not gzip at all",
+        );
+        let e = decode_body(&store, id, Side::Response).unwrap_err();
+        assert!(e.starts_with("The gzip body is damaged"), "{e}");
+        assert!(decode_body(&store, FlowId(999), Side::Response).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flows_changed_is_coalesced() {
+        let version = Arc::new(AtomicU64::new(0));
+        let emits = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new(Notify::new());
+        let (v, e, w) = (version.clone(), emits.clone(), wake.clone());
+        let watcher = tokio::spawn(async move {
+            watch_changes(
+                move || v.load(Ordering::SeqCst),
+                || true,
+                &w,
+                Duration::from_millis(100),
+                move || {
+                    e.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        });
+        // 1000 changes over one second.
+        for _ in 0..1000 {
+            version.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let n = emits.load(Ordering::SeqCst);
+        assert!((5..=11).contains(&n), "{n} events for 1000 changes");
+        // Quiet: nothing more.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(emits.load(Ordering::SeqCst), n);
+        watcher.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_watcher_looks_only_when_woken() {
+        let version = Arc::new(AtomicU64::new(0));
+        let emits = Arc::new(AtomicU64::new(0));
+        let wake = Arc::new(Notify::new());
+        let (v, e, w) = (version.clone(), emits.clone(), wake.clone());
+        let watcher = tokio::spawn(async move {
+            watch_changes(
+                move || v.load(Ordering::SeqCst),
+                || false,
+                &w,
+                Duration::from_millis(100),
+                move || {
+                    e.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        });
+        // The watcher reads its first version.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        version.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(emits.load(Ordering::SeqCst), 0);
+        wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(emits.load(Ordering::SeqCst), 1);
+        watcher.abort();
+    }
+}

@@ -411,6 +411,33 @@ fn process_gone(e: &AdbError) -> bool {
     matches!(e, AdbError::Failed { stderr, .. } if stderr.contains("No such process"))
 }
 
+/// The longest global setting value read back.
+pub const MAX_SETTING_VALUE: usize = 256;
+
+/// A global setting's name: 1 to 64 of `a-z` and `_`.
+fn validate_setting_key(key: &str) -> Result<(), AdbError> {
+    let ok =
+        (1..=64).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(AdbError::InvalidSetting)
+    }
+}
+
+/// A global setting value we write: 1 to 64 of `0-9 A-Z a-z . : -`.
+fn validate_setting_value(value: &str) -> Result<(), AdbError> {
+    let ok = (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(AdbError::InvalidSetting)
+    }
+}
+
 fn validate_package(pkg: &str) -> Result<(), AdbError> {
     if valid_package_name(pkg) {
         Ok(())
@@ -491,6 +518,48 @@ impl Adb {
         let mut argv: Vec<OsString> = os(&["-s", serial, "shell"]);
         argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
         self.exec(&argv, self.timeout).await
+    }
+
+    /// `settings get global <key>`: `None` when the device has no value
+    /// (`null`). The value is device output: one line, made plain, at most
+    /// [`MAX_SETTING_VALUE`] characters.
+    pub async fn get_global_setting(
+        &self,
+        serial: &str,
+        key: &str,
+    ) -> Result<Option<String>, AdbError> {
+        validate_setting_key(key)?;
+        let out = self
+            .shell(serial, &["settings", "get", "global", key])
+            .await?;
+        let line = out.lines().next().unwrap_or("").trim();
+        if line.is_empty() || line == "null" {
+            return Ok(None);
+        }
+        let plain = crate::sanitize_line(line, false);
+        Ok(Some(plain.chars().take(MAX_SETTING_VALUE).collect()))
+    }
+
+    /// `settings put global <key> <value>`.
+    pub async fn put_global_setting(
+        &self,
+        serial: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), AdbError> {
+        validate_setting_key(key)?;
+        validate_setting_value(value)?;
+        self.shell(serial, &["settings", "put", "global", key, value])
+            .await?;
+        Ok(())
+    }
+
+    /// `settings delete global <key>` (no error when there was none).
+    pub async fn delete_global_setting(&self, serial: &str, key: &str) -> Result<(), AdbError> {
+        validate_setting_key(key)?;
+        self.shell(serial, &["settings", "delete", "global", key])
+            .await?;
+        Ok(())
     }
 
     /// `adb install -r -t <apk>`; `Ok` only when adb prints a `Success` line.
@@ -1412,6 +1481,99 @@ mod tests {
             min_free: 0,
             idle: None,
         }
+    }
+
+    #[tokio::test]
+    async fn global_settings_are_read_written_and_deleted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = tmp.path().join("global");
+        let rules = aemu_testkit::scripts::global_settings_rules(&store);
+        let (adb, log) = adb_with(tmp.path(), &rules);
+        assert_eq!(adb.get_global_setting(S, "http_proxy").await.unwrap(), None);
+        adb.put_global_setting(S, "http_proxy", "10.0.2.2:41234")
+            .await
+            .unwrap();
+        assert_eq!(
+            adb.get_global_setting(S, "http_proxy").await.unwrap(),
+            Some("10.0.2.2:41234".to_owned())
+        );
+        adb.delete_global_setting(S, "http_proxy").await.unwrap();
+        assert_eq!(adb.get_global_setting(S, "http_proxy").await.unwrap(), None);
+        let lines = argv(&log);
+        assert!(
+            lines.windows(5).any(|w| w
+                == [
+                    "'settings'",
+                    "'put'",
+                    "'global'",
+                    "'http_proxy'",
+                    "'10.0.2.2:41234'"
+                ]),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn setting_values_are_validated() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for key in [
+            "",
+            "HTTP_PROXY",
+            "http-proxy",
+            "a;b",
+            "http proxy",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                matches!(
+                    adb.get_global_setting(S, key).await,
+                    Err(AdbError::InvalidSetting)
+                ),
+                "{key:?}"
+            );
+            assert!(matches!(
+                adb.delete_global_setting(S, key).await,
+                Err(AdbError::InvalidSetting)
+            ));
+        }
+        for value in [
+            "",
+            "10.0.2.2:1 ",
+            "a;reboot",
+            "$(id)",
+            "a'b",
+            "x\ny",
+            &"1".repeat(65),
+        ] {
+            assert!(
+                matches!(
+                    adb.put_global_setting(S, "http_proxy", value).await,
+                    Err(AdbError::InvalidSetting)
+                ),
+                "{value:?}"
+            );
+        }
+        adb.put_global_setting(S, "http_proxy", "10.0.2.2:8080")
+            .await
+            .expect("a proxy value is fine");
+        // Nothing refused reached adb.
+        assert_eq!(argv(&log).iter().filter(|l| *l == "shell").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_setting_is_one_plain_capped_line() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let long = format!("10.0.2.2:1\u{1b}[2J{}\nsecond\n", "x".repeat(400));
+        let (adb, _) = adb_with(tmp.path(), &[AdbRule::ok("*\"'settings' 'get'\"*", &long)]);
+        let v = adb
+            .get_global_setting(S, "http_proxy")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(v.starts_with("10.0.2.2:1"), "{v}");
+        assert!(!v.contains('\u{1b}') && !v.contains("second"), "{v}");
+        assert_eq!(v.chars().count(), MAX_SETTING_VALUE);
     }
 
     #[tokio::test]

@@ -905,6 +905,22 @@ impl FlowStore {
         self.inner.spill.remove_below(st.next_id);
     }
 
+    /// `(epoch, last change)`: it differs from an earlier reading exactly
+    /// when a row changed or the store was cleared since (a cheap poll for
+    /// "flows changed").
+    pub fn version(&self) -> (u64, u64) {
+        let st = self.inner.read();
+        (st.epoch, st.last_seq)
+    }
+
+    /// Ends the spill writer after the writes queued so far and removes the
+    /// spill folder, waiting at most `wait` (blocking: at app exit, on a
+    /// worker thread); whether it finished. Bodies stored afterwards stay
+    /// in memory and are cut there.
+    pub fn shutdown(&self, wait: std::time::Duration) -> bool {
+        self.inner.spill.shutdown(wait)
+    }
+
     /// A store loaded from a session file (no live traffic).
     pub fn read_only(&self) -> bool {
         self.inner.read_only
@@ -2150,5 +2166,46 @@ mod tests {
         assert!(store.detail(b).unwrap().headers_truncated);
         assert!(store.meta_used() <= 32 * 1024);
         assert_eq!(store.dropped(), 0);
+    }
+
+    #[test]
+    fn version_moves_with_rows_and_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), small());
+        let empty = store.version();
+        let id = store.begin(new_flow(1), vec![]);
+        let begun = store.version();
+        assert_ne!(begun, empty);
+        assert_eq!(store.version(), begun, "nothing changed");
+        store.finish(id, FlowState::Complete);
+        let finished = store.version();
+        assert_ne!(finished, begun);
+        store.clear();
+        assert_ne!(store.version().0, finished.0, "a clear is a new epoch");
+    }
+
+    #[test]
+    fn shutdown_removes_the_spill_folder_and_cuts_later_spills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = spill_dir(&tmp);
+        let store = FlowStore::new(dir.clone(), small());
+        let id = store.begin(new_flow(1), vec![]);
+        write_all(&store, id, Side::Response, &pattern(4000), 500);
+        store.sync();
+        assert!(!files(&dir).is_empty());
+        assert!(
+            store.shutdown(Duration::from_secs(5)),
+            "writer done in time"
+        );
+        assert!(!dir.exists(), "folder removed before shutdown returns");
+        // Later bodies stay in memory, cut at what fits there.
+        let later = store.begin(new_flow(2), vec![]);
+        write_all(&store, later, Side::Response, &pattern(4000), 500);
+        store.finish(later, FlowState::Complete);
+        let info = store.detail(later).unwrap().res_body;
+        assert!(info.truncated, "{info:?}");
+        assert!(!dir.exists());
+        // A second shutdown has nothing left to wait for.
+        assert!(store.shutdown(Duration::from_secs(1)));
     }
 }

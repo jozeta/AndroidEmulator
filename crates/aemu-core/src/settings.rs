@@ -5,7 +5,7 @@ use aemu_sdk::{Channel, UserError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Default port setting of the private adb server: 0, a free port picked
 /// whenever the app starts it.
@@ -29,6 +29,105 @@ const MAX_FILTER_NAME_CHARS: usize = 40;
 const MAX_DEVICE_IDENTITIES: usize = 1000;
 /// The longest device id kept in `device_identities`.
 const MAX_DEVICE_ID_CHARS: usize = 128;
+
+/// The upstream proxy and QUIC settings (Settings → Proxy). Edited in the
+/// settings dialog and applied through `UpdateSettings`; the core hands the
+/// upstream to the proxy engine when it changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxySettings {
+    /// Upstream HTTP proxy host (default none: connect directly). A name of
+    /// `A-Z a-z 0-9 . -` (at most 253) or an IP address.
+    pub upstream_host: Option<String>,
+    /// Upstream proxy port (1 to 65535; set together with the host).
+    pub upstream_port: Option<u16>,
+    /// A PEM file of extra CA certificates trusted for servers (default
+    /// none), at most 1 MiB; read when the settings are applied.
+    pub upstream_ca: Option<PathBuf>,
+    /// Accept any server certificate (default off).
+    pub accept_invalid_upstream: bool,
+    /// Block QUIC (UDP 443) on Research devices while their proxy is on
+    /// (default on).
+    pub block_quic: bool,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        ProxySettings {
+            upstream_host: None,
+            upstream_port: None,
+            upstream_ca: None,
+            accept_invalid_upstream: false,
+            block_quic: true,
+        }
+    }
+}
+
+impl ProxySettings {
+    /// Whether the upstream part (host, port, CA, accept invalid) differs.
+    pub(crate) fn same_upstream(&self, other: &ProxySettings) -> bool {
+        self.upstream_host == other.upstream_host
+            && self.upstream_port == other.upstream_port
+            && self.upstream_ca == other.upstream_ca
+            && self.accept_invalid_upstream == other.accept_invalid_upstream
+    }
+
+    /// Why the upstream host and port can't be used, if they can't (no
+    /// file is read).
+    fn address_problem(&self) -> Option<String> {
+        match (&self.upstream_host, self.upstream_port) {
+            (None, None) => None,
+            (Some(host), _) if !valid_upstream_host(host) => Some(format!(
+                "The upstream proxy host {:?} isn't a host name or an IP address",
+                aemu_adb::sanitize_line(host, false)
+            )),
+            (Some(_), None) => Some("Give the upstream proxy a port".into()),
+            (None, Some(_)) => Some("Give the upstream proxy a host".into()),
+            (Some(_), Some(0)) => Some("The upstream proxy port must be 1 to 65535".into()),
+            (Some(_), Some(_)) => None,
+        }
+    }
+}
+
+/// An upstream proxy host: a name of `A-Z a-z 0-9 . -` (1 to 253
+/// characters) or an IP address (IPv6 with or without brackets).
+pub(crate) fn valid_upstream_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    (1..=253).contains(&host.len())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+/// Reads an upstream CA file: a regular file of at most 1 MiB holding PEM
+/// certificates. The error is the reason for the user.
+pub(crate) fn read_upstream_ca(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let limit = aemu_proxy::MAX_ROOTS_PEM;
+    let shown = path.display();
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("The upstream CA file {shown} can't be read: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("The upstream CA file {shown} can't be read: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("The upstream CA file {shown} isn't a file"));
+    }
+    if meta.len() > limit as u64 {
+        return Err("The upstream CA file is larger than 1 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("The upstream CA file {shown} can't be read: {e}"))?;
+    aemu_proxy::check_roots_pem(&bytes)?;
+    Ok(bytes)
+}
 
 /// A named log query the user saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +170,8 @@ pub struct Settings {
     /// Per-device identity choices: AVD id to identity id (default none).
     /// Changed only through `CertCommand::AssignDevice`.
     pub device_identities: BTreeMap<String, String>,
+    /// The upstream proxy and the QUIC block.
+    pub proxy: ProxySettings,
 }
 
 impl Default for Settings {
@@ -84,6 +185,7 @@ impl Default for Settings {
             remember_history: false,
             default_identity: None,
             device_identities: BTreeMap::new(),
+            proxy: ProxySettings::default(),
         }
     }
 }
@@ -100,6 +202,17 @@ struct SettingsFile {
     remember_history: Option<bool>,
     default_identity: Option<String>,
     device_identities: Option<BTreeMap<String, String>>,
+    proxy: Option<ProxyFile>,
+}
+
+/// On-disk form of [`ProxySettings`] (`[proxy]`); every key optional.
+#[derive(Serialize, Deserialize, Default)]
+struct ProxyFile {
+    upstream_host: Option<String>,
+    upstream_port: Option<u16>,
+    upstream_ca: Option<PathBuf>,
+    accept_invalid_upstream: Option<bool>,
+    block_quic: Option<bool>,
 }
 
 fn channel_name(c: Channel) -> &'static str {
@@ -139,9 +252,20 @@ pub fn adb_port_problem(port: u16) -> Option<String> {
 }
 
 impl Settings {
-    /// Whether these values may be saved.
+    /// Whether these values may be saved. Reads the upstream CA file, if
+    /// one is set (at most 1 MiB): call it off the UI's frame loop when one
+    /// is.
     pub fn validate(&self) -> Result<(), String> {
-        adb_port_problem(self.adb_port).map_or(Ok(()), Err)
+        if let Some(problem) = adb_port_problem(self.adb_port) {
+            return Err(problem);
+        }
+        if let Some(problem) = self.proxy.address_problem() {
+            return Err(problem);
+        }
+        if let Some(path) = &self.proxy.upstream_ca {
+            read_upstream_ca(path)?;
+        }
+        Ok(())
     }
 
     /// Adds a saved log filter. Name and query are trimmed; empty or
@@ -254,7 +378,33 @@ impl Settings {
             remember_history: file.remember_history.unwrap_or(defaults.remember_history),
             default_identity: None,
             device_identities: BTreeMap::new(),
+            proxy: ProxySettings::default(),
         };
+        if let Some(p) = file.proxy {
+            let d = ProxySettings::default();
+            let proxy = ProxySettings {
+                upstream_host: p.upstream_host,
+                upstream_port: p.upstream_port,
+                upstream_ca: p.upstream_ca,
+                accept_invalid_upstream: p
+                    .accept_invalid_upstream
+                    .unwrap_or(d.accept_invalid_upstream),
+                block_quic: p.block_quic.unwrap_or(d.block_quic),
+            };
+            // A broken upstream address is dropped (direct connections);
+            // the CA file is checked when the settings are applied.
+            settings.proxy = match proxy.address_problem() {
+                None => proxy,
+                Some(problem) => {
+                    warnings.push(format!("{problem}; no upstream proxy is used"));
+                    ProxySettings {
+                        upstream_host: None,
+                        upstream_port: None,
+                        ..proxy
+                    }
+                }
+            };
+        }
         // A damaged or hand-edited identity choice is dropped, not a broken
         // file: the device then uses the default (or none).
         match file.default_identity {
@@ -294,6 +444,13 @@ impl Settings {
             remember_history: Some(self.remember_history),
             default_identity: self.default_identity.clone(),
             device_identities: Some(self.device_identities.clone()),
+            proxy: Some(ProxyFile {
+                upstream_host: self.proxy.upstream_host.clone(),
+                upstream_port: self.proxy.upstream_port,
+                upstream_ca: self.proxy.upstream_ca.clone(),
+                accept_invalid_upstream: Some(self.proxy.accept_invalid_upstream),
+                block_quic: Some(self.proxy.block_quic),
+            }),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
@@ -525,6 +682,109 @@ mod tests {
             vec![("ok".to_owned(), "fedcba9876543210".to_owned())]
         );
         assert!(warning.is_some());
+    }
+
+    #[test]
+    fn settings_roundtrip_proxy_section() {
+        let d = Settings::default().proxy;
+        assert_eq!(
+            (d.upstream_host, d.upstream_port, d.upstream_ca),
+            (None, None, None)
+        );
+        assert!(!d.accept_invalid_upstream);
+        assert!(d.block_quic);
+        assert_eq!(load_text("").0.proxy, ProxySettings::default());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let s = Settings {
+            proxy: ProxySettings {
+                upstream_host: Some("127.0.0.1".into()),
+                upstream_port: Some(8080),
+                upstream_ca: Some(dir.path().join("burp.pem")),
+                accept_invalid_upstream: true,
+                block_quic: false,
+            },
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        let (back, warning) = Settings::load(&path);
+        assert_eq!(warning, None);
+        assert_eq!(back, s);
+        // Only some keys: the rest are defaults.
+        let (s, warning) = load_text("[proxy]\nblock_quic = false\n");
+        assert_eq!(warning, None);
+        assert!(!s.proxy.block_quic);
+        assert_eq!(s.proxy.upstream_host, None);
+        // A broken address is dropped with a warning.
+        let (s, warning) = load_text("[proxy]\nupstream_host = \"a b\"\nupstream_port = 8080\n");
+        assert_eq!((s.proxy.upstream_host, s.proxy.upstream_port), (None, None));
+        assert!(warning.is_some());
+    }
+
+    fn with_proxy(change: impl FnOnce(&mut ProxySettings)) -> Settings {
+        let mut s = Settings::default();
+        change(&mut s.proxy);
+        s
+    }
+
+    #[test]
+    fn upstream_settings_validate_host_port_and_ca_file() {
+        let up = |host: &str, port: u16| {
+            with_proxy(|p| {
+                p.upstream_host = Some(host.into());
+                p.upstream_port = Some(port);
+            })
+            .validate()
+        };
+        for host in [
+            "127.0.0.1",
+            "proxy.example-lab.local",
+            "::1",
+            "[::1]",
+            "BURP",
+        ] {
+            assert_eq!(up(host, 8080), Ok(()), "{host}");
+        }
+        for host in [
+            "",
+            "a b",
+            "a/b",
+            "a:b",
+            "host;rm",
+            &"a".repeat(254),
+            "ex\u{0}ample",
+        ] {
+            assert!(up(host, 8080).is_err(), "{host:?}");
+        }
+        assert!(up("127.0.0.1", 0).unwrap_err().contains("1 to 65535"));
+        let host_only = with_proxy(|p| p.upstream_host = Some("127.0.0.1".into()));
+        assert!(host_only.validate().unwrap_err().contains("port"));
+        let port_only = with_proxy(|p| p.upstream_port = Some(8080));
+        assert!(port_only.validate().unwrap_err().contains("host"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = |bytes: &[u8]| {
+            let path = dir.path().join(format!("ca-{}.pem", bytes.len()));
+            std::fs::write(&path, bytes).unwrap();
+            with_proxy(|p| p.upstream_ca = Some(path)).validate()
+        };
+        let big = ca(&vec![b'a'; 2 * 1024 * 1024]).unwrap_err();
+        assert!(big.contains("larger than 1 MiB"), "{big}");
+        let not_pem = ca(b"this is not a certificate").unwrap_err();
+        assert!(not_pem.contains("no certificate"), "{not_pem}");
+        let missing = with_proxy(|p| p.upstream_ca = Some(dir.path().join("missing.pem")))
+            .validate()
+            .unwrap_err();
+        assert!(missing.contains("can't be read"), "{missing}");
+        let folder = with_proxy(|p| p.upstream_ca = Some(dir.path().to_path_buf()))
+            .validate()
+            .unwrap_err();
+        assert!(folder.contains("isn't a file"), "{folder}");
+        let pem = rcgen::generate_simple_self_signed(vec!["burp.test".into()])
+            .unwrap()
+            .cert
+            .pem();
+        assert_eq!(ca(pem.as_bytes()), Ok(()));
     }
 
     #[cfg(unix)]

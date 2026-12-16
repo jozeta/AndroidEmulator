@@ -11,50 +11,14 @@ use aemu_adb::{AdbError, FsOp, TransferLimits, valid_entry_name, validate_remote
 use aemu_avd::DeviceKind;
 use aemu_sdk::UserError;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Name of the private temporary folders a pull goes through (`.pull`,
 /// `.pull-2`, ...) inside the exports folder. Backups unpack in them too.
-pub(super) const PULL_TEMP: &str = ".pull";
+pub(crate) const PULL_TEMP: &str = ".pull";
 /// A temporary pull folder older than this was left by an app that was
 /// killed during a pull; it is removed at the next start.
 pub(crate) const STALE_PULL_AGE: Duration = Duration::from_secs(60 * 60);
-
-fn is_pull_temp(name: &str) -> bool {
-    name == PULL_TEMP
-        || name
-            .strip_prefix(".pull-")
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Removes the temporary pull folders in `dir` last changed more than
-/// `max_age` before `now`. Only real folders with the pull folders' names
-/// are touched; a failure is only logged.
-pub(crate) fn sweep_stale_pulls(dir: &Path, now: SystemTime, max_age: Duration) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(is_pull_temp) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age > max_age);
-        if meta.is_dir()
-            && stale
-            && let Err(e) = std::fs::remove_dir_all(&path)
-        {
-            tracing::warn!(error = %e, "could not remove an old temporary pull folder");
-        }
-    }
-}
 
 pub(super) fn bad_path() -> UserError {
     uerr(
@@ -951,7 +915,6 @@ async fn remove_partial(t: &Target, remote_dir: &str, local: &Path) -> ToolUpdat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
 
     /// Runs device-script arguments (`sh -c <script> ...`) with the local
     /// shell in `dir`.
@@ -1039,35 +1002,6 @@ mod tests {
         assert!(big.next_step.contains("2 GiB"), "{big:?}");
         let low = pull_error("the file", &AdbError::DiskLow { min_free: 1 });
         assert!(low.next_step.contains("disk space"), "{low:?}");
-    }
-
-    #[test]
-    fn only_old_pull_folders_of_ours_are_swept() {
-        let dir = tempfile::tempdir().unwrap();
-        let d = dir.path();
-        for name in [".pull", ".pull-3", ".pull-x", ".pullish", "pull", "kept"] {
-            std::fs::create_dir(d.join(name)).unwrap();
-        }
-        std::fs::write(d.join(".pull").join("item"), b"partial").unwrap();
-        // A file with the name is not a folder of ours.
-        std::fs::write(d.join(".pull-2"), b"x").unwrap();
-        let names = || {
-            let mut v: Vec<String> = std::fs::read_dir(d)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            v.sort();
-            v
-        };
-        let all = names();
-        // Fresh folders may belong to a pull in progress: kept.
-        sweep_stale_pulls(d, SystemTime::now(), Duration::from_secs(3600));
-        assert_eq!(names(), all);
-        let later = SystemTime::now() + Duration::from_secs(2 * 3600);
-        sweep_stale_pulls(d, later, Duration::from_secs(3600));
-        assert_eq!(names(), [".pull-2", ".pull-x", ".pullish", "kept", "pull"]);
-        // A missing folder is fine.
-        sweep_stale_pulls(&d.join("missing"), later, Duration::from_secs(3600));
     }
 
     #[test]

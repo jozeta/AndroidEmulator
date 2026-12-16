@@ -11,16 +11,20 @@ aemu-avd = { path = "../aemu-avd" }
 aemu-certs = { path = "../aemu-certs" }
 aemu-emulator = { path = "../aemu-emulator" }
 aemu-platform = { path = "../aemu-platform" }
+aemu-proxy = { path = "../aemu-proxy" }
 aemu-sdk = { path = "../aemu-sdk" }
+aws-lc-rs = { workspace = true }
 aemu-sqlite = { path = "../aemu-sqlite" }
 directories = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
 quick-xml = { workspace = true }
+rcgen = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 tar = { version = "0.4.47", default-features = false }
 tempfile = { workspace = true }
+time = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }
@@ -32,6 +36,8 @@ libc = { workspace = true }
 [dev-dependencies]
 aemu-testkit = { path = "../aemu-testkit" }
 reqwest = { workspace = true }
+# Paused time for the coalescing test (a tokio feature, no new crate).
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -4,6 +4,8 @@
 #![cfg(unix)]
 #![allow(dead_code)]
 
+pub mod certdev;
+
 use aemu_core::*;
 use aemu_testkit::fake_grpc::{self, Fake};
 use aemu_testkit::scripts::{AdbRule, argv, discovery_emulator, fake_adb, scripted_adb};
@@ -104,6 +106,7 @@ impl Harness {
             screen_poll_interval: Duration::from_millis(50),
             exports_dir: Some(self.exports()),
             keystore: Some(self.keys.clone()),
+            verify_timeout: Duration::from_secs(20),
         }
     }
 

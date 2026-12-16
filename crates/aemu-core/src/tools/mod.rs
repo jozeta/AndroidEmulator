@@ -21,12 +21,12 @@ pub use clipboard::{
 };
 mod dbcopy;
 pub use dbcopy::DB_COPY_CAP;
-pub(crate) use dbcopy::{DbCopy, STALE_DB_AGE, copies_dir, sweep_stale_copies};
+pub(crate) use dbcopy::{DIR_PREFIX as DB_COPY_PREFIX, DbCopy, STALE_DB_AGE, copies_dir};
 mod files;
 mod flow;
 pub use files::MAX_SAVED_TEXT_BYTES;
 pub(crate) use files::{
-    STALE_PULL_AGE, create_private_dir, fresh_marker, make_private, read_marked, sweep_stale_pulls,
+    PULL_TEMP, STALE_PULL_AGE, create_private_dir, fresh_marker, make_private, read_marked,
 };
 pub use flow::Credit;
 mod logcat;

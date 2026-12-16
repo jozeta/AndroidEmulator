@@ -40,7 +40,7 @@ type BoxError = Box<dyn StdError + Send + Sync>;
 type Stream = TokioIo<Watched>;
 
 /// The largest upstream CA file accepted.
-pub(crate) const MAX_ROOTS_PEM: usize = 1024 * 1024;
+pub const MAX_ROOTS_PEM: usize = 1024 * 1024;
 /// How long one TCP connect may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Server connections open at once over the whole engine, and one
@@ -173,6 +173,28 @@ impl Upstream {
     }
 }
 
+/// The certificates of an upstream CA file: at most [`MAX_ROOTS_PEM`]
+/// bytes of PEM holding at least one certificate. The errors are the
+/// reasons shown to the user.
+fn parse_roots(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
+    if pem.len() > MAX_ROOTS_PEM {
+        return Err("The upstream CA file is larger than 1 MiB".into());
+    }
+    let roots = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "The upstream CA file isn't valid PEM".to_string())?;
+    if roots.is_empty() {
+        return Err("The upstream CA file holds no certificate".into());
+    }
+    Ok(roots)
+}
+
+/// Checks an upstream CA file's contents as the engine will read them
+/// (for settings validation); the number of certificates in it.
+pub fn check_roots_pem(pem: &[u8]) -> Result<usize, String> {
+    parse_roots(pem).map(|roots| roots.len())
+}
+
 fn build(
     cfg: &UpstreamConfig,
     os_trust: bool,
@@ -182,18 +204,7 @@ fn build(
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let roots = match &cfg.extra_roots_pem {
         None => Vec::new(),
-        Some(pem) if pem.len() > MAX_ROOTS_PEM => {
-            return Err("The upstream CA file is larger than 1 MiB".into());
-        }
-        Some(pem) => {
-            let roots = CertificateDer::pem_slice_iter(pem)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| "The upstream CA file isn't valid PEM".to_string())?;
-            if roots.is_empty() {
-                return Err("The upstream CA file holds no certificate".into());
-            }
-            roots
-        }
+        Some(pem) => parse_roots(pem)?,
     };
     let verifier: Arc<dyn ServerCertVerifier> = if cfg.accept_invalid {
         Arc::new(DangerousAcceptAny {
@@ -712,6 +723,22 @@ mod tests {
 
     fn error_of(up: &Upstream) -> Option<String> {
         up.current().as_ref().as_ref().err().cloned()
+    }
+
+    #[test]
+    fn roots_check_gives_the_same_reasons_as_the_engine() {
+        assert!(
+            check_roots_pem(&vec![b'a'; MAX_ROOTS_PEM + 1])
+                .unwrap_err()
+                .contains("1 MiB")
+        );
+        assert!(
+            check_roots_pem(b"not a certificate")
+                .unwrap_err()
+                .contains("no certificate")
+        );
+        let ca = rcgen::generate_simple_self_signed(vec!["ca.test".into()]).unwrap();
+        assert_eq!(check_roots_pem(ca.cert.pem().as_bytes()), Ok(1));
     }
 
     #[test]

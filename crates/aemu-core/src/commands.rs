@@ -112,6 +112,8 @@ pub enum Command {
     /// A certificate identity or device trust command (see
     /// [`crate::CertCommand`]); handled in arrival order.
     Certs(crate::CertCommand),
+    /// A device proxy or flow store command (see [`crate::ProxyCommand`]).
+    Proxy(crate::ProxyCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
     /// send `Event::QuitReady`.
     Quit,
@@ -154,7 +156,16 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             snapshot,
         } => supervisor::start_device(core, &id, cold_boot, snapshot)?,
         Command::StopDevice(id) => {
-            supervisor::request_stop(core, &id);
+            if crate::proxy::is_on(core, &id) {
+                // Off goes to the device before it stops (bounded).
+                let c = core.clone();
+                tokio::spawn(async move {
+                    crate::proxy::off_bounded(&c, &id).await;
+                    supervisor::request_stop(&c, &id);
+                });
+            } else {
+                supervisor::request_stop(core, &id);
+            }
         }
         Command::RestartDevice(id) => background(core, supervisor::restart(core.clone(), id)),
         Command::EditDevice {
@@ -190,8 +201,9 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
                 crate::tools::adbd_restarted(&c, &id);
                 // The snapshot brings its own sensor and Android settings.
                 supervisor::send_input_quiet(&c, &id, Input::SyncRotation);
-                // ... and its own certificate store state.
+                // ... and its own certificate store state and proxy setting.
                 crate::certs::on_device_up(&c, &id);
+                crate::proxy::on_device_up(&c, &id);
                 Ok(())
             });
         }
@@ -249,7 +261,11 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::OpenStream { id, width, height } => {
             supervisor::open_stream(core, &id, width, height)?;
         }
-        Command::CloseStream(id) => supervisor::close_stream(core, &id),
+        Command::CloseStream(id) => {
+            supervisor::close_stream(core, &id);
+            // The app sends it when the device's window closes.
+            crate::proxy::window_closed(core, &id);
+        }
         Command::UpdateSettings(settings) => {
             background(core, components::update_settings(core.clone(), settings));
         }
@@ -280,6 +296,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             // The worker lives as long as the runtime.
             let _ = core.certs_tx.send(cmd);
         }
+        Command::Proxy(cmd) => crate::proxy::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}
     }

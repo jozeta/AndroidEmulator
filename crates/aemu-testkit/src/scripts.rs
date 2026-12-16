@@ -157,6 +157,41 @@ pub fn scripted_adb(dir: &Path, rules: &[AdbRule]) -> (PathBuf, PathBuf) {
     fake_adb(dir, &body)
 }
 
+/// Rules for [`scripted_adb`] that keep a device's global settings
+/// (`settings get|put|delete global <key> [value]`) as files in `dir`, one
+/// per key: `get` prints the value or `null`, `put` writes it, `delete`
+/// removes it. Put them before rules that would match the same calls.
+#[cfg(unix)]
+pub fn global_settings_rules(dir: &Path) -> Vec<AdbRule> {
+    std::fs::create_dir_all(dir).expect("create the settings folder");
+    let d = dir.display();
+    // `-P <port> -s <serial> shell 'settings' '<op>' 'global' '<key>' ['<value>']`
+    let key = r#"k=${9#\'}; k=${k%\'}; case "$k" in ""|*/*|.*) exit 2;; esac"#;
+    vec![
+        AdbRule::ok("*\"'settings' 'get' 'global' \"*", "").then(&format!(
+            r#"{key}; if [ -f '{d}'/"$k" ]; then cat '{d}'/"$k"; echo; else echo null; fi"#
+        )),
+        AdbRule::ok("*\"'settings' 'put' 'global' \"*", "").then(&format!(
+            r#"{key}; v=${{10#\'}}; v=${{v%\'}}; printf %s "$v" > '{d}'/"$k""#
+        )),
+        AdbRule::ok("*\"'settings' 'delete' 'global' \"*", "").then(&format!(
+            r#"{key}; if [ -f '{d}'/"$k" ]; then rm -f '{d}'/"$k"; echo "Deleted 1 rows"; else echo "Deleted 0 rows"; fi"#
+        )),
+    ]
+}
+
+/// A global setting the rules of [`global_settings_rules`] keep in `dir`.
+pub fn global_setting(dir: &Path, key: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(key)).ok()
+}
+
+/// Sets a global setting for [`global_settings_rules`] (as if the device
+/// held it already).
+pub fn set_global_setting(dir: &Path, key: &str, value: &str) {
+    std::fs::create_dir_all(dir).expect("create the settings folder");
+    std::fs::write(dir.join(key), value).expect("write the setting");
+}
+
 /// The lines a fake adb logged (empty if it never ran).
 pub fn argv(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log)
@@ -197,6 +232,48 @@ mod tests {
         let lines = argv(&log);
         assert_eq!(lines.len(), 4 + 1 + 1);
         assert_eq!(lines[3], "'pm' 'list' 'packages'");
+    }
+
+    #[test]
+    fn global_settings_are_kept_per_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = tmp.path().join("global");
+        let (adb, _log) = scripted_adb(tmp.path(), &global_settings_rules(&store));
+        let run = |args: &[&str]| {
+            let mut all = vec!["-P", "1", "-s", "emulator-5554", "shell"];
+            all.extend_from_slice(args);
+            let out = Command::new(&adb).args(&all).output().expect("run");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(
+            run(&["'settings'", "'get'", "'global'", "'http_proxy'"]),
+            "null\n"
+        );
+        run(&[
+            "'settings'",
+            "'put'",
+            "'global'",
+            "'http_proxy'",
+            "'10.0.2.2:8080'",
+        ]);
+        assert_eq!(
+            global_setting(&store, "http_proxy").as_deref(),
+            Some("10.0.2.2:8080")
+        );
+        assert_eq!(
+            run(&["'settings'", "'get'", "'global'", "'http_proxy'"]),
+            "10.0.2.2:8080\n"
+        );
+        assert_eq!(
+            run(&["'settings'", "'delete'", "'global'", "'http_proxy'"]),
+            "Deleted 1 rows\n"
+        );
+        assert_eq!(global_setting(&store, "http_proxy"), None);
+        set_global_setting(&store, "http_proxy", "192.168.1.5:3128");
+        assert_eq!(
+            run(&["'settings'", "'get'", "'global'", "'http_proxy'"]),
+            "192.168.1.5:3128\n"
+        );
     }
 
     #[test]

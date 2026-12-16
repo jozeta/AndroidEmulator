@@ -1,0 +1,775 @@
+//! The device proxy through the core: switching a device onto its loopback
+//! listener (`settings global http_proxy`), cleaning up after it on every
+//! exit path, the QUIC block, identity changes and Verify. A fake adb keeps
+//! the device's global settings in files; identities live in a
+//! `MemoryKeyStore` (never the OS keystore); TLS checks go to the proxy's
+//! own check host, so no test reaches the network.
+#![cfg(unix)]
+
+mod common;
+
+use aemu_certs::CertStore;
+use aemu_core::*;
+use aemu_testkit::scripts::{AdbRule, global_setting, global_settings_rules, set_global_setting};
+use common::certdev::*;
+use common::*;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const PLAY_QUIC_TEXT: &str = "Needs root. Apps that honour the proxy setting don't use QUIC through it; others may bypass the proxy.";
+
+/// What one `Event::ProxyState` said.
+#[derive(Debug, Clone)]
+struct PState {
+    on: bool,
+    port: Option<u16>,
+    quic: Option<bool>,
+    error: Option<UserError>,
+}
+
+/// A device with the fake settings store, QUIC rules and a fake browser.
+struct Rig {
+    h: Harness,
+    dev: FakeDevice,
+    id: String,
+    /// The device's global settings, one file per key.
+    global: PathBuf,
+    /// Where the QUIC rules log `on` and `off`.
+    quic_log: PathBuf,
+    /// How many `ProxyState` events were taken already.
+    seen_states: usize,
+}
+
+impl Rig {
+    /// Creates the harness and its rules; the core isn't started yet.
+    fn prepare() -> (Harness, FakeDevice, PathBuf, PathBuf) {
+        let h = Harness::new();
+        let dev = FakeDevice::new(&h);
+        let global = h.tmp.path().join("global");
+        let quic_log = h.tmp.path().join("quic");
+        (h, dev, global, quic_log)
+    }
+
+    fn rules(
+        dev: &FakeDevice,
+        global: &std::path::Path,
+        quic_log: &std::path::Path,
+    ) -> Vec<AdbRule> {
+        let mut rules = global_settings_rules(global);
+        let q = quic_log.display();
+        rules.push(AdbRule::ok("*\"-I OUTPUT\"*", "").then(&format!("echo on >> '{q}'")));
+        rules.push(AdbRule::ok("*\"-D OUTPUT\"*", "").then(&format!("echo off >> '{q}'")));
+        // The browser opens the check page through the device's proxy
+        // (unless `no-browser` exists).
+        let d = dev.dir.display();
+        let g = global.display();
+        rules.push(
+            AdbRule::ok("*\"'android.intent.action.VIEW'\"*", "").then(&format!(
+                r#"[ -f '{d}/no-browser' ] && exit 0
+eval "u=\${{$#}}"; u=${{u#\'}}; u=${{u%\'}}
+p=$(cut -d: -f2 '{g}/http_proxy')
+curl -q -sk --max-time 5 --noproxy '' --proxy "http://127.0.0.1:$p" "$u" > /dev/null
+echo "browser $u" >> '{d}/calls'"#
+            )),
+        );
+        rules.extend(dev.rules());
+        rules
+    }
+
+    /// A running device of `kind`; `default` (if any) is the default
+    /// identity and the device already holds `holds`; `presets` are global
+    /// settings the device has before it starts.
+    fn running(
+        kind: DeviceKind,
+        default: Option<&dyn Fn(&Harness) -> Cert>,
+        presets: &[(&str, &str)],
+    ) -> (Rig, Option<Cert>) {
+        let (mut h, dev, global, quic_log) = Rig::prepare();
+        let cert = default.map(|make| make(&h));
+        if let Some(c) = &cert {
+            set_default(&h, &c.id);
+            dev.holds(&[c]);
+        }
+        for (k, v) in presets {
+            set_global_setting(&global, k, v);
+        }
+        h.with_adb(&Rig::rules(&dev, &global, &quic_log));
+        let id = h.running(kind);
+        (
+            Rig {
+                h,
+                dev,
+                id,
+                global,
+                quic_log,
+                seen_states: 0,
+            },
+            cert,
+        )
+    }
+
+    fn send(&self, c: ProxyCommand) {
+        self.h.send(Command::Proxy(c));
+    }
+
+    /// The next `ProxyState` for the device (in order; also one received
+    /// while waiting for something else).
+    fn next_state(&mut self) -> PState {
+        let id = self.id.clone();
+        let mine = |e: &Event| matches!(e, Event::ProxyState { device, .. } if *device == id);
+        while self.h.seen.iter().filter(|e| mine(e)).count() <= self.seen_states {
+            self.h.wait_for("a proxy state", mine);
+        }
+        let e = self
+            .h
+            .seen
+            .iter()
+            .filter(|e| mine(e))
+            .nth(self.seen_states)
+            .cloned();
+        self.seen_states += 1;
+        match e {
+            Some(Event::ProxyState {
+                on,
+                port,
+                quic_blocked,
+                error,
+                ..
+            }) => PState {
+                on,
+                port,
+                quic: quic_blocked,
+                error,
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    /// The next state that `pred` accepts (earlier ones are skipped).
+    fn state_where(&mut self, pred: impl Fn(&PState) -> bool) -> PState {
+        loop {
+            let s = self.next_state();
+            if pred(&s) {
+                return s;
+            }
+        }
+    }
+
+    fn enable(&mut self) -> u16 {
+        self.send(ProxyCommand::Enable(self.id.clone()));
+        let s = self.state_where(|s| s.on || s.error.is_some());
+        assert!(s.on, "{s:?}");
+        s.port.unwrap()
+    }
+
+    fn setting(&self, key: &str) -> Option<String> {
+        global_setting(&self.global, key)
+    }
+
+    fn quic(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.quic_log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The device-shell commands adb ran so far, one string each.
+    fn shell_cmds(&self) -> Vec<String> {
+        shell_cmds(&self.h.adb_log)
+    }
+}
+
+fn shell_cmds(log: &std::path::Path) -> Vec<String> {
+    let mut cmds: Vec<Vec<String>> = vec![];
+    for line in aemu_testkit::scripts::argv(log) {
+        if line == "-P" {
+            cmds.push(vec![]);
+        }
+        if let Some(c) = cmds.last_mut() {
+            c.push(line);
+        }
+    }
+    cmds.iter()
+        .filter_map(|c| {
+            let at = c.iter().position(|a| a == "shell" || a == "exec-out")?;
+            Some(c[at + 1..].join(" "))
+        })
+        .collect()
+}
+
+/// Waits until `cond` holds (or panics after the harness's wait).
+fn eventually(what: &str, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn port_closed(port: u16) -> bool {
+    std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+}
+
+fn ours(port: u16) -> String {
+    format!("10.0.2.2:{port}")
+}
+
+/// GETs the proxy's check page through the listener on `port`, trusting
+/// only `ca_pem`: the status, or the error.
+fn check_through(port: u16, ca_pem: &str) -> Result<u16, String> {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+            .tls_certs_only([reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap()])
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        client
+            .get(format!("https://{CHECK_HOST}/probe"))
+            .send()
+            .await
+            .map(|r| r.status().as_u16())
+            .map_err(|e| format!("{e:?}"))
+    })
+}
+
+fn ca_pem(h: &Harness, id: &str) -> String {
+    let store = CertStore::open(&h.paths.certs, h.keys.clone()).unwrap();
+    store
+        .cert_pem(&aemu_certs::IdentityId::parse(id).unwrap())
+        .unwrap()
+}
+
+fn lab(h: &Harness) -> Cert {
+    new_identity(h, "Lab")
+}
+
+#[test]
+fn enable_sets_global_proxy_to_the_listener_port() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let port = r.enable();
+    assert_eq!(r.setting("http_proxy"), Some(ours(port)));
+    assert!(!port_closed(port), "the listener answers on 127.0.0.1");
+    // A Play Store device has no QUIC switch, and no root was asked for.
+    let s = r.h.seen.iter().rev().find_map(|e| match e {
+        Event::ProxyState { quic_blocked, .. } => Some(*quic_blocked),
+        _ => None,
+    });
+    assert_eq!(s, Some(None));
+    assert!(r.quic().is_empty());
+    assert!(
+        !aemu_testkit::scripts::argv(&r.h.adb_log)
+            .iter()
+            .any(|a| a == "root")
+    );
+    // The default identity was made for it.
+    r.h.send(Command::Certs(CertCommand::List));
+    let list = match r
+        .h
+        .wait_for("identities", |e| matches!(e, Event::Identities(_)))
+    {
+        Event::Identities(l) => l,
+        _ => unreachable!(),
+    };
+    assert_eq!(list.len(), 1);
+    assert!(list[0].is_default);
+}
+
+#[test]
+fn enable_on_research_injects_a_new_default_identity() {
+    let (mut r, _) = Rig::running(DeviceKind::Research, None, &[]);
+    // Without an identity the device is only checked when it comes up.
+    let (status, _, identity, _) = match r.h.wait_for("a device certificate status", |e| {
+        matches!(e, Event::DeviceCert { .. })
+    }) {
+        Event::DeviceCert {
+            status,
+            currency,
+            identity,
+            detail,
+            ..
+        } => (status, currency, identity, detail),
+        _ => unreachable!(),
+    };
+    assert_eq!(status, CertStatus::NotTrusted);
+    assert_eq!(identity, None);
+    let port = r.enable();
+    let made = std::fs::read_dir(&r.h.paths.certs)
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            name.strip_suffix(".pem").map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(made.len(), 1, "one default identity: {made:?}");
+    let cert = cert_of(&r.h, &made[0]);
+    let calls = r.dev.calls();
+    let inject = calls
+        .iter()
+        .position(|c| *c == format!("inject {}", cert.file_name))
+        .unwrap_or_else(|| panic!("injected before the first flow: {calls:?}"));
+    assert_eq!(calls.last(), Some(&"status".to_owned()), "{calls:?}");
+    assert!(inject > 0);
+    // Only then was the device pointed at the proxy.
+    let cmds = r.shell_cmds();
+    let put = cmds
+        .iter()
+        .position(|c| c.contains("'put' 'global' 'http_proxy'"))
+        .unwrap();
+    let pushed = cmds
+        .iter()
+        .position(|c| c.contains("check arguments"))
+        .unwrap();
+    assert!(pushed < put, "{cmds:?}");
+    assert_eq!(r.setting("http_proxy"), Some(ours(port)));
+    // The QUIC block is on by default on a Research device.
+    assert_eq!(r.quic(), ["on"]);
+    let s = r.h.seen.iter().rev().find_map(|e| match e {
+        Event::ProxyState { quic_blocked, .. } => Some(*quic_blocked),
+        _ => None,
+    });
+    assert_eq!(s, Some(Some(true)));
+    // The listener signs with that identity.
+    assert_eq!(check_through(port, &ca_pem(&r.h, &cert.id)), Ok(200));
+}
+
+#[test]
+fn disable_deletes_all_three_settings() {
+    let (mut r, _) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let port = r.enable();
+    set_global_setting(&r.global, "global_http_proxy_host", "10.0.2.2");
+    set_global_setting(&r.global, "global_http_proxy_port", &port.to_string());
+    r.send(ProxyCommand::Disable(r.id.clone()));
+    let s = r.state_where(|s| !s.on);
+    assert!(s.error.is_none(), "{s:?}");
+    assert_eq!(s.port, None);
+    for key in [
+        "http_proxy",
+        "global_http_proxy_host",
+        "global_http_proxy_port",
+    ] {
+        assert_eq!(r.setting(key), None, "{key}");
+        assert!(
+            r.shell_cmds()
+                .iter()
+                .any(|c| *c == format!("'settings' 'delete' 'global' '{key}'")),
+            "{key}"
+        );
+    }
+    assert!(port_closed(port));
+    assert_eq!(r.quic(), ["on", "off"], "the QUIC block went with it");
+}
+
+#[test]
+fn device_up_clears_our_stale_proxy() {
+    let (r, _) = Rig::running(
+        DeviceKind::PlayStore,
+        None,
+        &[
+            ("http_proxy", "10.0.2.2:41234"),
+            ("global_http_proxy_host", "10.0.2.2"),
+            ("global_http_proxy_port", "41234"),
+        ],
+    );
+    eventually("the stale proxy to go", || {
+        [
+            "http_proxy",
+            "global_http_proxy_host",
+            "global_http_proxy_port",
+        ]
+        .iter()
+        .all(|k| r.setting(k).is_none())
+    });
+}
+
+#[test]
+fn foreign_proxy_value_is_left_alone() {
+    let (r, _) = Rig::running(
+        DeviceKind::PlayStore,
+        None,
+        &[("http_proxy", "192.168.1.5:3128")],
+    );
+    eventually("the device-up check", || {
+        r.shell_cmds()
+            .iter()
+            .any(|c| c == "'settings' 'get' 'global' 'http_proxy'")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.setting("http_proxy").as_deref(), Some("192.168.1.5:3128"));
+    assert!(
+        !r.shell_cmds().iter().any(|c| c.contains("'delete'")),
+        "{:?}",
+        r.shell_cmds()
+    );
+}
+
+#[test]
+fn device_up_keeps_an_enabled_proxy_and_reapplies_quic() {
+    let parts = std::cell::RefCell::new(None);
+    let mut a = Attached::prepared(&[], 0.0, |h, _| {
+        let dev = FakeDevice::new(h);
+        let c = new_identity(h, "Lab");
+        dev.holds(&[&c]);
+        let global = h.tmp.path().join("global");
+        let quic_log = h.tmp.path().join("quic");
+        h.with_adb(&Rig::rules(&dev, &global, &quic_log));
+        set_default(h, &c.id);
+        *parts.borrow_mut() = Some((dev, global, quic_log));
+    });
+    let (dev, global, quic_log) = parts.into_inner().unwrap();
+    let id = a.id.clone();
+    let h = std::mem::replace(&mut a.h, Harness::new());
+    let mut r = Rig {
+        h,
+        dev,
+        id: id.clone(),
+        global,
+        quic_log,
+        seen_states: 0,
+    };
+    let port = r.enable();
+    assert_eq!(r.quic(), ["on"]);
+    // The snapshot brings back a device whose iptables rules are gone.
+    a.fake.snapshots.lock().unwrap().push("before".into());
+    r.h.send(Command::LoadSnapshot {
+        id: id.clone(),
+        name: "before".into(),
+    });
+    eventually("the QUIC block again", || r.quic() == ["on", "on"]);
+    assert_eq!(r.setting("http_proxy"), Some(ours(port)));
+    assert!(!r.shell_cmds().iter().any(|c| c.contains("'delete'")));
+    assert!(!port_closed(port));
+    std::mem::swap(&mut a.h, &mut r.h);
+    a.end();
+}
+
+#[test]
+fn quit_turns_every_proxy_off() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let port = r.enable();
+    r.h.quit(true);
+    assert_eq!(r.setting("http_proxy"), None);
+    assert!(port_closed(port));
+    // Off went out before the device was stopped.
+    let cmds = r.shell_cmds();
+    assert!(cmds.contains(&"'settings' 'delete' 'global' 'http_proxy'".to_owned()));
+}
+
+#[test]
+fn stop_request_turns_proxy_off() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let port = r.enable();
+    r.h.send(Command::StopDevice(r.id.clone()));
+    let id = r.id.clone();
+    r.h.wait_state(&id, |s| *s == RunState::Stopped);
+    assert_eq!(r.setting("http_proxy"), None);
+    assert!(port_closed(port));
+}
+
+#[test]
+fn window_close_turns_proxy_off() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let port = r.enable();
+    r.h.send(Command::CloseStream(r.id.clone()));
+    let s = r.state_where(|s| !s.on);
+    assert!(s.error.is_none(), "{s:?}");
+    assert_eq!(r.setting("http_proxy"), None);
+    assert!(port_closed(port));
+    assert_eq!(r.h.wait_state(&r.id.clone(), |_| true), RunState::Running);
+}
+
+#[test]
+fn device_exit_stops_its_listener() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let port = r.enable();
+    let pid = r.h.emulator_pid(&r.id);
+    std::process::Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .status()
+        .unwrap();
+    let s = r.state_where(|s| !s.on);
+    assert_eq!(s.port, None);
+    assert!(port_closed(port), "no MITM listener outlives its device");
+}
+
+#[test]
+fn rotate_restarts_listeners_with_the_new_issuer() {
+    let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let a = a.unwrap();
+    let port = r.enable();
+    assert_eq!(check_through(port, &ca_pem(&r.h, &a.id)), Ok(200));
+    r.h.send(Command::Certs(CertCommand::Rotate(a.id.clone())));
+    let s = r.state_where(|s| s.on);
+    // The same port, unless another socket took it in the moment it was
+    // free (parallel tests do): then the device follows the new one.
+    let port = s.port.unwrap();
+    let two = |e: &Event| matches!(e, Event::Identities(l) if l.len() == 2);
+    let seen = r.h.seen.iter().find(|e| two(e)).cloned();
+    let list = match seen.unwrap_or_else(|| r.h.wait_for("identities", two)) {
+        Event::Identities(l) => l,
+        _ => unreachable!(),
+    };
+    let new = list
+        .iter()
+        .find(|i| i.status == IdentityStatus::Active)
+        .unwrap();
+    let b = cert_of(&r.h, &new.id);
+    assert_eq!(check_through(port, &ca_pem(&r.h, &b.id)), Ok(200));
+    assert!(check_through(port, &ca_pem(&r.h, &a.id)).is_err());
+    assert!(r.dev.calls().contains(&format!("inject {}", b.file_name)));
+    assert_eq!(r.setting("http_proxy"), Some(ours(port)));
+}
+
+#[test]
+fn revoke_stops_listeners_using_it() {
+    let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let a = a.unwrap();
+    let port = r.enable();
+    r.h.send(Command::Certs(CertCommand::Revoke(a.id.clone())));
+    let s = r.state_where(|s| !s.on);
+    let e = s.error.expect("says why");
+    assert!(
+        format!("{} {}", e.title, e.next_step).contains("revoked"),
+        "{e:?}"
+    );
+    assert!(port_closed(port));
+    assert_eq!(r.setting("http_proxy"), None);
+}
+
+#[test]
+fn assign_device_reinjects_and_restarts_listener() {
+    let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let a = a.unwrap();
+    let b = new_identity(&r.h, "Client");
+    r.enable();
+    r.h.send(Command::Certs(CertCommand::AssignDevice {
+        device: r.id.clone(),
+        identity: Some(b.id.clone()),
+    }));
+    let s = r.state_where(|s| s.on);
+    let port = s.port.unwrap();
+    assert_eq!(r.setting("http_proxy"), Some(ours(port)));
+    assert!(r.dev.calls().contains(&format!("inject {}", b.file_name)));
+    assert_eq!(check_through(port, &ca_pem(&r.h, &b.id)), Ok(200));
+    assert!(check_through(port, &ca_pem(&r.h, &a.id)).is_err());
+}
+
+#[test]
+fn quic_block_only_on_research() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    r.enable();
+    r.send(ProxyCommand::SetQuicBlock {
+        device: r.id.clone(),
+        on: true,
+    });
+    let s = r.state_where(|s| s.error.is_some());
+    assert!(s.on, "the proxy stays on");
+    assert_eq!(s.quic, None);
+    assert_eq!(s.error.unwrap().next_step, PLAY_QUIC_TEXT);
+    assert!(r.quic().is_empty());
+    assert!(
+        !aemu_testkit::scripts::argv(&r.h.adb_log)
+            .iter()
+            .any(|a| a == "root" || a.contains("iptables")),
+        "no root call"
+    );
+}
+
+#[test]
+fn quic_block_can_be_switched_on_research() {
+    let (mut r, _) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    r.enable();
+    r.send(ProxyCommand::SetQuicBlock {
+        device: r.id.clone(),
+        on: false,
+    });
+    let s = r.state_where(|s| s.quic == Some(false));
+    assert!(s.on && s.error.is_none(), "{s:?}");
+    r.send(ProxyCommand::SetQuicBlock {
+        device: r.id.clone(),
+        on: true,
+    });
+    r.state_where(|s| s.quic == Some(true));
+    assert_eq!(r.quic(), ["on", "off", "on"]);
+}
+
+#[test]
+fn revoked_identity_cannot_enable_proxy() {
+    let revoked = |h: &Harness| {
+        let c = new_identity(h, "Lab");
+        let mut store = CertStore::open(&h.paths.certs, h.keys.clone()).unwrap();
+        store
+            .revoke(&aemu_certs::IdentityId::parse(&c.id).unwrap())
+            .unwrap();
+        c
+    };
+    let (mut r, _) = Rig::running(DeviceKind::Research, Some(&revoked), &[]);
+    r.send(ProxyCommand::Enable(r.id.clone()));
+    let s = r.state_where(|s| s.error.is_some() || s.on);
+    assert!(!s.on, "{s:?}");
+    assert_eq!(s.port, None);
+    assert_eq!(r.setting("http_proxy"), None);
+    assert!(
+        !r.shell_cmds().iter().any(|c| c.contains("'put'")),
+        "{:?}",
+        r.shell_cmds()
+    );
+}
+
+#[test]
+fn upstream_settings_are_checked_before_they_are_saved() {
+    let (r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let big = r.h.tmp.path().join("big.pem");
+    std::fs::write(&big, vec![b'a'; 2 * 1024 * 1024]).unwrap();
+    let mut s = Settings::load(&r.h.paths.settings_file).0;
+    s.proxy.upstream_host = Some("127.0.0.1".into());
+    s.proxy.upstream_port = Some(8080);
+    s.proxy.upstream_ca = Some(big);
+    r.h.send(Command::UpdateSettings(s));
+    let mut h = r.h;
+    let e = h.wait_error("These settings can't be used");
+    assert!(e.details.contains("1 MiB"), "{e:?}");
+    assert_eq!(
+        Settings::load(&h.paths.settings_file).0.proxy.upstream_host,
+        None
+    );
+}
+
+#[test]
+fn upstream_change_reaches_the_engine() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let port = r.enable();
+    // A stand-in upstream proxy that notes the first line it gets.
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_port = upstream.local_addr().unwrap().port();
+    let got = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        // Never hangs the test: nothing within 20 s is a failure.
+        upstream.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let conn = loop {
+            match upstream.accept() {
+                Ok((c, _)) => break c,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return format!("no connection: {e}"),
+            }
+        };
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut line = String::new();
+        let _ = BufReader::new(conn).read_line(&mut line);
+        line
+    });
+    let mut s = Settings::load(&r.h.paths.settings_file).0;
+    s.proxy.upstream_host = Some("127.0.0.1".into());
+    s.proxy.upstream_port = Some(up_port);
+    r.h.send(Command::UpdateSettings(s));
+    r.h.wait_for("settings", |e| {
+        matches!(e, Event::Settings { settings, .. } if settings.proxy.upstream_port == Some(up_port))
+    });
+    assert_eq!(
+        Settings::load(&r.h.paths.settings_file)
+            .0
+            .proxy
+            .upstream_port,
+        Some(up_port)
+    );
+    // The listener was restarted (on the same port when it was free).
+    let s = r.state_where(|s| s.on);
+    assert_eq!(r.setting("http_proxy"), Some(ours(s.port.unwrap())));
+    let port = s.port.unwrap_or(port);
+    // A request through the device's listener now goes to the upstream.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _ = rt.block_on(async {
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .get("http://192.0.2.1/")
+            .send()
+            .await
+    });
+    let line = got.join().unwrap();
+    assert!(line.starts_with("CONNECT 192.0.2.1:80 "), "{line:?}");
+}
+
+#[test]
+fn verify_resolves_on_check_hit_and_times_out_otherwise() {
+    let (h, dev, global, quic_log) = Rig::prepare();
+    let mut h = h;
+    h.with_adb(&Rig::rules(&dev, &global, &quic_log));
+    let id = h.create_kind("Phone", DeviceKind::PlayStore);
+    let mut opts = h.options(RUN_FOREVER);
+    opts.verify_timeout = Duration::from_millis(700);
+    h.start(opts);
+    h.send(Command::StartDevice {
+        id: id.clone(),
+        cold_boot: false,
+        snapshot: None,
+    });
+    h.wait_state(&id, |s| *s == RunState::Running);
+    let mut r = Rig {
+        h,
+        dev,
+        id: id.clone(),
+        global,
+        quic_log,
+        seen_states: 0,
+    };
+    r.enable();
+    let verified = |r: &mut Rig| {
+        let want = r.id.clone();
+        match r.h.wait_for("a verify answer", |e| {
+            matches!(e, Event::DeviceCert { device, status, .. }
+                if *device == want && *status != CertStatus::Unknown("Use Verify to check".into()))
+        }) {
+            Event::DeviceCert { status, detail, .. } => (status, detail),
+            _ => unreachable!(),
+        }
+    };
+    r.h.send(Command::Certs(CertCommand::Verify(id.clone())));
+    let (status, detail) = verified(&mut r);
+    assert_eq!(status, CertStatus::Trusted(TrustStore::User));
+    assert_eq!(detail.as_deref(), Some("Verified in the browser"));
+    assert!(
+        r.dev
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("browser https://check.androidemulator.invalid/"))
+    );
+    // The browser doesn't get there this time.
+    std::fs::write(r.dev.dir.join("no-browser"), "").unwrap();
+    let asked = Instant::now();
+    r.h.send(Command::Certs(CertCommand::Verify(id)));
+    let (status, _) = verified(&mut r);
+    assert!(
+        matches!(status, CertStatus::Unknown(ref why) if why.contains("didn't")),
+        "{status:?}"
+    );
+    assert!(asked.elapsed() >= Duration::from_millis(700));
+}
+
+#[test]
+fn a_check_page_hit_shows_up_as_flows_changed_and_clear_empties_the_store() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let port = r.enable();
+    let ca = {
+        let store = CertStore::open(&r.h.paths.certs, r.h.keys.clone()).unwrap();
+        store.list()[0].id.as_str().to_owned()
+    };
+    assert_eq!(check_through(port, &ca_pem(&r.h, &ca)), Ok(200));
+    r.h.wait_for("flows changed", |e| matches!(e, Event::FlowsChanged));
+    let (store, epoch) = r.h.handle().flows();
+    let pull = store.summaries_since(0, 100);
+    assert!(pull.rows.iter().any(|f| f.host == CHECK_HOST), "{pull:?}");
+    assert_eq!(pull.rows[0].device, r.id);
+    r.send(ProxyCommand::Clear);
+    r.h.wait_for("flows changed", |e| matches!(e, Event::FlowsChanged));
+    assert!(store.summaries_since(0, 100).rows.is_empty());
+    assert_eq!(r.h.handle().flows().1, epoch, "still the live store");
+}

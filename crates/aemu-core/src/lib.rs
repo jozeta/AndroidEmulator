@@ -18,10 +18,12 @@ mod history;
 mod logevents;
 mod logquery;
 mod media;
+mod proxy;
 mod secrets;
 mod settings;
 mod state;
 mod supervisor;
+mod sweep;
 mod tools;
 mod view;
 
@@ -35,6 +37,10 @@ pub use aemu_certs::{
 };
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 pub use aemu_platform::{AccelStatus, AppPaths};
+pub use aemu_proxy::{
+    BodyForm, CHECK_HOST, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary, Header, Protocol,
+    Side, tls_rejected_label,
+};
 pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
     UserError,
@@ -47,11 +53,13 @@ pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{IsKey, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError, parse_log_time_ms};
+pub use proxy::{ProxyCommand, is_our_proxy_value};
 pub use secrets::*;
 pub use settings::{
     DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS, MIN_PANEL_WIDTH,
-    SavedFilter, Settings, clamp_panel_width,
+    ProxySettings, SavedFilter, Settings, clamp_panel_width,
 };
+pub use sweep::sweep_stale;
 pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, BACKUP_CAP, BACKUP_KEY_PREFIX,
     CLEAR_LOG_KEY, CLIPBOARD_NOT_CONFIRMED, CLIPBOARD_TOO_LARGE, CLIPBOARD_UNAVAILABLE, ClipText,
@@ -214,6 +222,27 @@ pub enum Event {
         device: Option<String>,
         error: UserError,
     },
+    /// Whether device `device` is on the proxy, on which loopback port,
+    /// and whether QUIC is blocked (`None`: not available, a Play Store
+    /// device or the proxy off). Sent after every proxy command and change
+    /// (an identity change restarting the listener, the device exiting);
+    /// `error` says what failed, if anything.
+    ProxyState {
+        device: String,
+        on: bool,
+        port: Option<u16>,
+        quic_blocked: Option<bool>,
+        error: Option<UserError>,
+    },
+    /// The decoded copy of a body asked for with `ProxyCommand::DecodeBody`
+    /// is in the store.
+    BodyDecoded {
+        id: FlowId,
+        side: Side,
+    },
+    /// The flows in [`CoreHandle::flows`] changed (at most every 100 ms):
+    /// pull them again.
+    FlowsChanged,
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,
@@ -259,6 +288,8 @@ pub struct CoreOptions {
     /// configured"): only the app passes the OS keystore, tests pass a
     /// `MemoryKeyStore`, so a test can never reach the real Keychain.
     pub keystore: Option<Arc<dyn KeyStore>>,
+    /// How long Verify waits for the device's browser (default 20 s).
+    pub verify_timeout: Duration,
 }
 
 /// See [`CoreOptions::pick_ports`]: `in_use` -> `(console, grpc)`.
@@ -281,6 +312,7 @@ impl Default for CoreOptions {
             screen_poll_interval: Duration::from_secs(2),
             exports_dir: None,
             keystore: None,
+            verify_timeout: Duration::from_secs(20),
         }
     }
 }
@@ -291,10 +323,19 @@ pub struct CoreHandle {
     pub events: std::sync::mpsc::Receiver<Event>,
     /// Latest screen frame per device.
     pub frames: FrameStore,
+    flows: proxy::Shown,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl CoreHandle {
+    /// The flows to show and the store's epoch: a new epoch means another
+    /// store (start the view over). Pull rows with
+    /// `FlowStore::summaries_since` after each `Event::FlowsChanged`.
+    pub fn flows(&self) -> (Arc<FlowStore>, u64) {
+        let shown = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        (Arc::clone(&shown.0), shown.1)
+    }
+
     /// Waits for the core thread to end (after `QuitReady`, or after the
     /// command sender is dropped). If the core couldn't start, an
     /// `Event::Error` says so; `Quit` is still answered with `QuitReady` when
@@ -338,6 +379,8 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         ComponentManager::new(paths.clone(), host, sources).with_channel_max(settings.channel);
     let (devices_tx, devices_rx) = tokio::sync::mpsc::unbounded_channel();
     let (certs_tx, certs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let proxy = proxy::Proxy::new(&paths.tmp);
+    let flows = proxy.shown();
     let core = Arc::new(Core {
         paths,
         host,
@@ -361,6 +404,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         certs: Mutex::new(None),
         certs_tx,
         cert_ops: Mutex::default(),
+        proxy,
     });
     let thread_core = core.clone();
     let thread = match std::thread::Builder::new()
@@ -378,6 +422,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         commands: cmd_tx,
         events: ev_rx,
         frames,
+        flows,
         thread,
     }
 }
@@ -451,6 +496,8 @@ async fn run(
 ) {
     tokio::spawn(state::devices_worker(core.clone(), devices_rx));
     tokio::spawn(certs::worker(core.clone(), certs_rx));
+    tokio::spawn(proxy::flows_worker(core.clone()));
+    tokio::spawn(proxy::accept_worker(core.clone()));
     if let Err(e) = core.paths.ensure_dirs() {
         core.error(uerr(
             "Couldn't create the app's data folder",
@@ -469,6 +516,8 @@ async fn run(
         settings: core.settings(),
         restart_required: false,
     });
+    // The upstream (its CA file read off the runtime) before any listener.
+    proxy::apply_upstream(&core).await;
     supervisor::rediscover(&core).await;
     core.emit_devices();
     components::emit_view(&core).await;
@@ -476,23 +525,27 @@ async fn run(
     // Temporary pull folders left by an app that was killed during a pull.
     if let Ok(exports) = media::exports_dir(&core) {
         tokio::task::spawn_blocking(move || {
-            tools::sweep_stale_pulls(
-                &exports,
-                std::time::SystemTime::now(),
-                tools::STALE_PULL_AGE,
-            );
+            sweep::sweep_stale(&exports, &[tools::PULL_TEMP], tools::STALE_PULL_AGE);
         });
     }
-    // Database copies left by an app that ended without closing them.
-    let copies = tools::copies_dir(&core.paths.root);
+    // Database copies and flow spill folders left by an app that ended
+    // without removing them (this run's folder is new).
+    let tmp = tools::copies_dir(&core.paths.root);
     tokio::task::spawn_blocking(move || {
-        tools::sweep_stale_copies(&copies, std::time::SystemTime::now(), tools::STALE_DB_AGE);
+        sweep::sweep_stale(
+            &tmp,
+            &[tools::DB_COPY_PREFIX, "flows-"],
+            tools::STALE_DB_AGE,
+        );
     });
 
     loop {
         match rx.recv().await {
             Some(Command::Quit) => {
+                // Devices are switched off the proxy before they stop.
+                proxy::quit(&core).await;
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
+                proxy::shutdown_store(&core).await;
                 core.flush_devices().await;
                 // An adb client that ignored its hangup still gets its kill.
                 let _ = tokio::task::spawn_blocking(|| {
@@ -505,7 +558,9 @@ async fn run(
             Some(cmd) => commands::handle(&core, cmd),
             // The UI is gone without a Quit: follow the setting.
             None => {
+                proxy::quit(&core).await;
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
+                proxy::shutdown_store(&core).await;
                 return;
             }
         }

@@ -203,13 +203,19 @@ pub(crate) async fn update_settings(
     settings.saved_filters = live.saved_filters.clone();
     settings.default_identity = live.default_identity.clone();
     settings.device_identities = live.device_identities.clone();
-    settings.validate().map_err(|problem| {
-        uerr(
-            "These settings can't be used",
-            "Change the value and try again.",
-            problem,
-        )
-    })?;
+    // Reads the upstream CA file, if one is set: off the runtime.
+    let check = settings.clone();
+    tokio::task::spawn_blocking(move || check.validate())
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .map_err(|problem| {
+            uerr(
+                "These settings can't be used",
+                "Change the value and try again.",
+                problem,
+            )
+        })?;
     let path = core.paths.settings_file.clone();
     let to_save = settings.clone();
     tokio::task::spawn_blocking(move || to_save.save(&path))
@@ -245,6 +251,9 @@ pub(crate) async fn update_settings(
                 "",
             ));
         }
+    }
+    if !live.proxy.same_upstream(&settings.proxy) {
+        crate::proxy::apply_upstream(&core).await;
     }
     core.components
         .write()

@@ -15,7 +15,7 @@ use crate::state::{SharedCore, not_running, uerr};
 use aemu_adb::{AdbError, TransferLimits, validate_remote_path};
 use aemu_sdk::UserError;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// The most a database copy may take, its `-wal` included.
 pub const DB_COPY_CAP: u64 = 256 * 1024 * 1024;
@@ -23,7 +23,7 @@ pub const DB_COPY_CAP: u64 = 256 * 1024 * 1024;
 /// closing it; it is removed at the next start.
 pub(crate) const STALE_DB_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The copy folders are `db-<16 hex digits>` (`-2`, ... if taken).
-const DIR_PREFIX: &str = "db-";
+pub(crate) const DIR_PREFIX: &str = "db-";
 /// A copy that gets no data for this long is given up (a device or an app
 /// that holds the stream open without sending).
 const DB_IDLE: Duration = Duration::from_secs(30);
@@ -129,47 +129,6 @@ fn remove_with_retry(
 /// The folder the copies are made in: `<data>/tmp`.
 pub(crate) fn copies_dir(data_root: &Path) -> PathBuf {
     data_root.join("tmp")
-}
-
-/// `db-` and 16 hex digits, maybe with `-<n>` after them.
-fn is_copy_dir(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(DIR_PREFIX) else {
-        return false;
-    };
-    let (hex, n) = rest.split_once('-').unwrap_or((rest, "1"));
-    hex.len() == 16
-        && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        && !n.is_empty()
-        && n.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Removes the copy folders in `dir` last changed more than `max_age` before
-/// `now`. Only real folders named like ours are touched; a failure is only
-/// logged.
-pub(crate) fn sweep_stale_copies(dir: &Path, now: SystemTime, max_age: Duration) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !entry.file_name().to_str().is_some_and(is_copy_dir) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age > max_age);
-        if meta.is_dir()
-            && stale
-            && let Err(e) = std::fs::remove_dir_all(&path)
-        {
-            tracing::warn!(error = %e, "could not remove an old database copy");
-        }
-    }
 }
 
 /// `bytes` as a whole number of MiB or KiB where it is one.
@@ -726,43 +685,5 @@ mod tests {
             assert_eq!(calls, 1, "{kind:?}");
             assert!(start.elapsed() < Duration::from_secs(5), "{kind:?} slept");
         }
-    }
-
-    #[test]
-    fn stale_copy_folders_are_swept() {
-        let dir = tempfile::tempdir().unwrap();
-        let d = dir.path();
-        let ours = ["db-0123456789abcdef", "db-0123456789abcdef-2"];
-        for name in ours
-            .iter()
-            .chain(&["db-x", "db-0123456789abcdeg", "dbx", "kept"])
-        {
-            std::fs::create_dir(d.join(name)).unwrap();
-        }
-        std::fs::write(d.join(ours[0]).join("a.db"), b"x").unwrap();
-        // A file with the name is not a folder of ours.
-        std::fs::write(d.join("db-fedcba9876543210"), b"x").unwrap();
-        let names = || {
-            let mut v = copy_dirs(d);
-            v.sort();
-            v
-        };
-        let all = names();
-        // Fresh folders may belong to a database that is open.
-        sweep_stale_copies(d, SystemTime::now(), STALE_DB_AGE);
-        assert_eq!(names(), all);
-        let later = SystemTime::now() + 2 * STALE_DB_AGE;
-        sweep_stale_copies(d, later, STALE_DB_AGE);
-        assert_eq!(
-            names(),
-            [
-                "db-0123456789abcdeg",
-                "db-fedcba9876543210",
-                "db-x",
-                "dbx",
-                "kept"
-            ]
-        );
-        sweep_stale_copies(&d.join("missing"), later, STALE_DB_AGE);
     }
 }

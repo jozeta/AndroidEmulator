@@ -79,7 +79,10 @@ pub enum CertCommand {
     Install(String),
     /// Checks a device's trust (answered with `Event::DeviceCert`).
     Check(String),
-    /// Checks trust through the browser; needs the proxy (a later task).
+    /// Checks trust through the browser: with the device's proxy on, opens
+    /// `https://check.androidemulator.invalid/<nonce>` on the device and
+    /// waits up to 20 s for the proxy to see it (answered with
+    /// `Event::DeviceCert`; "Turn the proxy on to verify" while it is off).
     Verify(String),
     /// Play Store devices: copies the certificate into the device's
     /// Download folder and opens the security settings, for the guided
@@ -121,8 +124,12 @@ const PUSH_DIR: &str = "/data/local/tmp/aemu-ca";
 const DOWNLOAD_DIR: &str = "/sdcard/Download";
 /// Status of a Play Store device until Verify.
 const USE_VERIFY: &str = "Use Verify to check";
-/// The answer to Verify until the proxy can check (Task 9).
+/// The answer to Verify while the device's proxy is off.
 const NEEDS_PROXY: &str = "Turn the proxy on to verify";
+/// The detail of a device whose browser reached the check page.
+const VERIFIED: &str = "Verified in the browser";
+/// The answer to Verify when the browser didn't reach the check page.
+const NOT_VERIFIED: &str = "Not verified: the browser didn't reach the check page in time (is the proxy on and the certificate installed?)";
 /// Output caps of the device scripts, above what their parsers accept so
 /// the parser reports an overlong answer.
 const STATUS_CAP: usize = 512 * 1024 + 1024;
@@ -166,6 +173,7 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             emit_identities(core).await;
             if changed {
                 update_running(core, false);
+                crate::proxy::identities_changed(core);
             }
         }
         CertCommand::AssignDevice { device, identity } => {
@@ -176,12 +184,16 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             if changed && core.state_of(&device) == RunState::Running {
                 spawn_device(core, &device, Apply::IfNeeded);
             }
+            if changed {
+                crate::proxy::identities_changed(core);
+            }
         }
         CertCommand::Rotate(id) => {
             let r = rotate(core, id).await;
             report(core, None, r);
             emit_identities(core).await;
             update_running(core, false);
+            crate::proxy::identities_changed(core);
         }
         CertCommand::Revoke(id) => {
             let r = match with_id(&id) {
@@ -194,6 +206,8 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             emit_identities(core).await;
             // Also after a failure: whatever the store says now is applied.
             update_running(core, true);
+            // Listeners signing with it stop.
+            crate::proxy::identities_changed(core);
         }
         CertCommand::Remove(id) => {
             let r = remove(core, id).await;
@@ -201,6 +215,7 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             emit_identities(core).await;
             // Like Revoke: its certificate leaves every running device.
             update_running(core, true);
+            crate::proxy::identities_changed(core);
         }
         CertCommand::ExportPublic { id, format, dest } => {
             let r = export(core, &id, dest, "Certificate", move |s, id, dest| {
@@ -226,17 +241,14 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
         },
         CertCommand::Check(device) => spawn_device(core, &device, Apply::CheckOnly),
         CertCommand::Verify(device) => {
-            let identity = identity_for(&core.settings(), &device).map(str::to_owned);
-            emit_status(
-                core,
-                &device,
-                (
-                    CertStatus::Unknown(NEEDS_PROXY.into()),
-                    CertCurrency::Current,
-                ),
-                identity,
-                None,
-            );
+            // Waits for the browser: in its own task, so later commands
+            // don't wait for it.
+            let c = core.clone();
+            tokio::spawn(async move {
+                if let Err(e) = verify(&c, &device).await {
+                    failed(&c, Some(&device), e);
+                }
+            });
         }
         CertCommand::PlayGuide(device) => {
             let c = core.clone();
@@ -262,6 +274,92 @@ fn failed(core: &SharedCore, device: Option<&str>, error: UserError) {
         device: device.map(str::to_owned),
         error,
     });
+}
+
+/// Verify: the proxy's check page opened in the device's browser. Seen in
+/// time: a Play Store device trusts the certificate as a user CA; a
+/// Research device is checked again (its system status), noted as
+/// verified. Not seen: unknown, with the reason.
+async fn verify(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let identity = identity_for(&core.settings(), device).map(str::to_owned);
+    let wait = core.knobs.verify_timeout;
+    match crate::proxy::verify(core, device, wait).await {
+        None => emit_status(
+            core,
+            device,
+            (
+                CertStatus::Unknown(NEEDS_PROXY.into()),
+                CertCurrency::Current,
+            ),
+            identity,
+            None,
+        ),
+        Some(Err(e)) => return Err(e),
+        Some(Ok(false)) => emit_status(
+            core,
+            device,
+            (
+                CertStatus::Unknown(NOT_VERIFIED.into()),
+                CertCurrency::Current,
+            ),
+            identity,
+            None,
+        ),
+        Some(Ok(true)) => {
+            if devices::find_avd(core, device)?.meta.kind == DeviceKind::Research {
+                device_task_noted(core, device, Apply::CheckOnly, Some(VERIFIED)).await?;
+            } else {
+                emit_status(
+                    core,
+                    device,
+                    (CertStatus::Trusted(TrustStore::User), CertCurrency::Current),
+                    identity,
+                    Some(VERIFIED.to_owned()),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The issuer of an active identity and its certificate's expiry, for a
+/// proxy listener. A revoked, rotated or expired identity is refused.
+pub(crate) async fn issuer_for(
+    core: &SharedCore,
+    identity: &str,
+) -> Result<(rcgen::Issuer<'static, rcgen::KeyPair>, time::OffsetDateTime), UserError> {
+    let title = "The proxy can't use the device's certificate identity";
+    let id = with_id(identity)?;
+    store(core, move |s| {
+        let issuer = s.issuer(&id)?;
+        let expires = s
+            .list()
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.expires)
+            .ok_or(CertError::NotFound)?;
+        Ok((issuer, expires))
+    })
+    .await
+    .map_err(|e| match e {
+        CertError::NotActive => uerr(
+            title,
+            "It was revoked or rotated: choose another identity for the device.",
+            e.to_string(),
+        ),
+        e => cert_error(title, &e),
+    })
+}
+
+/// Whether `identity` names an active identity (no key is read).
+pub(crate) async fn is_active_identity(core: &SharedCore, identity: &str) -> bool {
+    list(core).await.is_ok_and(|l| is_active(&l, identity))
+}
+
+/// Before the proxy goes on for a Research device: its certificate is
+/// checked and installed when the device doesn't trust it as a system CA.
+pub(crate) async fn ensure_trusted(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    device_task(core, device, Apply::IfNeeded).await
 }
 
 /// Runs `f` on the identity store on a blocking thread, opening the store
@@ -575,8 +673,8 @@ fn play_store_install() -> UserError {
 
 /// The device's identity; when it has none, the store's first active one
 /// (created as "Default" when there is none) becomes the default. For
-/// explicit user actions only.
-async fn ensure_identity(core: &SharedCore, device: &str) -> Result<String, UserError> {
+/// explicit user actions only (Install, the Play guide, proxy Enable).
+pub(crate) async fn ensure_identity(core: &SharedCore, device: &str) -> Result<String, UserError> {
     if let Some(id) = identity_for(&core.settings(), device) {
         return Ok(id.to_owned());
     }
@@ -721,6 +819,16 @@ fn known_certs(s: &CertStore) -> Vec<Known> {
 /// Checks a device's trust and, as `apply` says, installs its identity's
 /// certificate (removing ours that it shouldn't hold), then reports it.
 async fn device_task(core: &SharedCore, id: &str, apply: Apply) -> Result<(), UserError> {
+    device_task_noted(core, id, apply, None).await
+}
+
+/// [`device_task`] whose report carries `note` (when nothing else is said).
+async fn device_task_noted(
+    core: &SharedCore,
+    id: &str,
+    apply: Apply,
+    note: Option<&str>,
+) -> Result<(), UserError> {
     let lock = device_lock(core, id);
     let _one = lock.lock().await;
     let avd = devices::find_avd(core, id)?;
@@ -753,6 +861,7 @@ async fn device_task(core: &SharedCore, id: &str, apply: Apply) -> Result<(), Us
             .find(|k| k.id.as_str() == i && k.status == IdentityStatus::Active)
     });
     let mut detail = match (&identity, mine) {
+        (Some(_), Some(_)) if note.is_some() => note.map(str::to_owned),
         (None, _) => Some("No certificate identity is chosen for this device".to_owned()),
         (Some(i), None) => Some(match known.iter().find(|k| k.id.as_str() == i) {
             Some(k) if k.status == IdentityStatus::Revoked => {

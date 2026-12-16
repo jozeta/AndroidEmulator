@@ -351,6 +351,7 @@ pub(crate) struct Knobs {
     pub pick_ports: Option<crate::PortPicker>,
     pub screen_poll_interval: Duration,
     pub exports_dir: Option<PathBuf>,
+    pub verify_timeout: Duration,
 }
 
 impl Knobs {
@@ -369,6 +370,7 @@ impl Knobs {
             pick_ports: o.pick_ports.take(),
             screen_poll_interval: o.screen_poll_interval,
             exports_dir: o.exports_dir.clone(),
+            verify_timeout: o.verify_timeout,
         }
     }
 }
@@ -418,6 +420,8 @@ pub(crate) struct Core {
     pub certs_tx: UnboundedSender<crate::CertCommand>,
     /// One certificate check or install at a time per device.
     pub cert_ops: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The traffic proxy: its engine, flow store and devices that use it.
+    pub proxy: crate::proxy::Proxy,
 }
 
 impl Core {

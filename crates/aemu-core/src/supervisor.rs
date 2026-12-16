@@ -112,6 +112,7 @@ fn finish_stopped(core: &SharedCore, id: &str) {
     }
     tracing::info!("{id} stopped");
     core.frames.remove(id);
+    crate::proxy::device_gone(core, id);
     core.emit_devices();
 }
 
@@ -132,6 +133,7 @@ fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
     // Deleted after the lock is let go.
     drop(copies);
     core.frames.remove(id);
+    crate::proxy::device_gone(core, id);
     core.error(err);
     if let Some(name) = lost {
         report_lost_recording(core, &name, "the emulator stopped".into());
@@ -361,6 +363,7 @@ async fn run_spawned(
     core.set_state(&id, RunState::Running);
     send_input_quiet(&core, &id, Input::SyncRotation);
     crate::certs::on_device_up(&core, &id);
+    crate::proxy::on_device_up(&core, &id);
     start_screen_poll(&core, &id, console_port, adb);
     loop {
         match or_ctl(&mut ctl, tokio::time::sleep(EXIT_POLL)).await {
@@ -583,8 +586,9 @@ pub(crate) async fn rediscover(core: &SharedCore) {
             attach_client(core, &avd.id, c.clone(), serial);
             send_input_quiet(core, &avd.id, Input::SyncRotation);
         }
-        // Also without gRPC: certificates only need adb.
+        // Also without gRPC: certificates and the proxy only need adb.
         crate::certs::on_device_up(core, &avd.id);
+        crate::proxy::on_device_up(core, &avd.id);
         if let Some(port) = info.console_port {
             start_screen_poll(core, &avd.id, port, None);
         }
@@ -724,6 +728,7 @@ pub(crate) fn request_stop(core: &SharedCore, id: &str) -> Option<oneshot::Recei
 
 /// Stop, then start again with a normal boot.
 pub(crate) async fn restart(core: SharedCore, id: String) -> Result<(), UserError> {
+    crate::proxy::off_bounded(&core, &id).await;
     if let Some(done) = request_stop(&core, &id) {
         let _ = done.await;
     }

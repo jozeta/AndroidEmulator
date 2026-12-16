@@ -32,4 +32,4 @@ pub use flow::{
 pub use handler::tls_rejected_label;
 pub use store::{FlowStore, StoreError};
 pub use tee::tee_body;
-pub use upstream::UpstreamConfig;
+pub use upstream::{MAX_ROOTS_PEM, UpstreamConfig, check_roots_pem};

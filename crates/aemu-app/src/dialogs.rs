@@ -5,7 +5,7 @@ use crate::components_view::{self, ComponentsDialogView};
 use crate::model::format_bytes;
 use crate::theme;
 use crate::widgets::{muted, primary_button};
-use aemu_core::{Channel, Command, SavedFilter, Settings};
+use aemu_core::{Channel, Command, ProxySettings, SavedFilter, Settings};
 use egui::{ComboBox, DragValue, Id, Modal, RichText, TextEdit, Ui};
 
 /// What Settings edits before Save.
@@ -22,6 +22,9 @@ pub struct SettingsDraft {
     /// draft is the whole settings.
     pub default_identity: Option<String>,
     pub device_identities: std::collections::BTreeMap<String, String>,
+    /// Not edited here yet (Settings → Proxy comes with the Traffic tab);
+    /// carried so a save keeps it.
+    pub proxy: ProxySettings,
 }
 
 impl SettingsDraft {
@@ -35,6 +38,7 @@ impl SettingsDraft {
             remember_history: s.remember_history,
             default_identity: s.default_identity.clone(),
             device_identities: s.device_identities.clone(),
+            proxy: s.proxy.clone(),
         }
     }
 
@@ -48,6 +52,7 @@ impl SettingsDraft {
             remember_history: self.remember_history,
             default_identity: self.default_identity.clone(),
             device_identities: self.device_identities.clone(),
+            proxy: self.proxy.clone(),
         }
     }
 }
@@ -324,12 +329,16 @@ mod tests {
         s.default_identity = Some("0123456789abcdef".into());
         s.device_identities
             .insert("Pixel_9".into(), "fedcba9876543210".into());
+        s.proxy.upstream_host = Some("127.0.0.1".into());
+        s.proxy.upstream_port = Some(8080);
+        s.proxy.block_quic = false;
         let mut draft = SettingsDraft::from_settings(&s);
         draft.stop_devices_on_quit = false;
         let saved = draft.to_settings();
         assert_eq!(saved.saved_filters, s.saved_filters);
         assert_eq!(saved.default_identity, s.default_identity);
         assert_eq!(saved.device_identities, s.device_identities);
+        assert_eq!(saved.proxy, s.proxy);
         assert_eq!(saved.panel_width, 700);
         assert!(!saved.stop_devices_on_quit);
     }

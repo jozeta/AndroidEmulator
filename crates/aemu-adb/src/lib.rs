@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod appinfo;
+mod netquic;
 mod ops;
 mod parse;
 mod plain;
@@ -10,6 +11,7 @@ mod procdetail;
 mod pty;
 mod stream;
 pub use appinfo::*;
+pub use netquic::quic_block_args;
 pub use ops::*;
 pub use parse::*;
 pub use plain::{LINE_LIMIT, is_invisible_format, sanitize_line, sanitize_text};
@@ -93,6 +95,9 @@ pub enum AdbError {
     /// An app-op name is not like `COARSE_LOCATION`.
     #[error("invalid app-op name")]
     InvalidAppOp,
+    /// A global setting's name or value has characters it may not have.
+    #[error("invalid setting name or value")]
+    InvalidSetting,
     /// More data than the allowed limit.
     #[error("the output is larger than the limit of {limit} bytes")]
     TooLarge {
