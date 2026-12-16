@@ -22,7 +22,7 @@ use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
     BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
     DeviceKind, Event, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary,
-    HAR_EXPORT_FAILED, HarCredentials, HeldView, HostIsolation, InterceptCommand,
+    HAR_EXPORT_FAILED, HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand,
     InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, ProxyCommand, QUIC_NEEDS_ROOT, QueryError,
     SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, Side,
     SortKey, TrafficPrefs, Transport, UserError, flow_kind, flows_credential_check, has_secret,
@@ -605,8 +605,18 @@ pub fn like_this_query(s: &FlowSummary) -> String {
     q
 }
 
-/// How often held items are pulled for their countdown.
-const HELD_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+/// The Intercept view counts as visible this long after it was drawn.
+const SHOWN_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What of the device's held Intercept items the app should pull now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldPull {
+    Nothing,
+    /// Only how many there are (for the strip and the Flows line).
+    Count,
+    /// The list (light views), for the Intercept view on screen.
+    List,
+}
 
 /// The table's columns this pass: those that are on (`cols`), their
 /// indices into [`columns`] (`map`), what fits, and the sorted one.
@@ -745,9 +755,13 @@ pub struct TrafficView {
     mode: TrafficMode,
     /// The Intercept view.
     pub intercept: InterceptView,
-    /// The device's held items as last pulled, and when.
+    /// The device's held items (light views) as last pulled.
     held: Vec<HeldView>,
-    held_at: Option<Instant>,
+    /// Only the count was pulled since the list changed: the list is to
+    /// be pulled once the Intercept view shows.
+    list_stale: bool,
+    /// When the Intercept view was last drawn.
+    intercept_drawn: Option<Instant>,
 }
 
 impl Default for TrafficView {
@@ -805,7 +819,8 @@ impl Default for TrafficView {
             mode: TrafficMode::Flows,
             intercept: InterceptView::default(),
             held: Vec::new(),
-            held_at: None,
+            list_stale: false,
+            intercept_drawn: None,
         }
     }
 }
@@ -822,28 +837,50 @@ impl TrafficView {
         self.mode = m;
     }
 
-    /// Whether the held items should be pulled now (after an
-    /// `InterceptChanged`, and once a second while some wait, for their
-    /// countdown).
-    pub fn take_held_due(&mut self, now: Instant) -> bool {
-        let changed = self.intercept.take_stale();
-        let tick = !self.held.is_empty()
+    /// Whether the Intercept view is on screen (drawn lately).
+    fn intercept_visible(&self, now: Instant) -> bool {
+        self.mode == TrafficMode::Intercept
             && self
-                .held_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= HELD_TICK);
-        changed || tick
+                .intercept_drawn
+                .is_some_and(|t| now.saturating_duration_since(t) <= SHOWN_FOR)
     }
 
-    /// Whether held items wait (the countdown needs a pull a second).
-    pub fn has_held(&self) -> bool {
-        !self.held.is_empty()
+    /// What to pull after the held items changed (`InterceptChanged`,
+    /// `InterceptState`): the list while the Intercept view shows, else
+    /// only the count; nothing otherwise (the countdown ticks locally).
+    pub fn held_pull(&mut self, now: Instant) -> HeldPull {
+        let changed = self.intercept.take_stale();
+        if self.intercept_visible(now) {
+            if changed || self.list_stale {
+                self.list_stale = false;
+                return HeldPull::List;
+            }
+        } else if changed {
+            self.list_stale = true;
+            return HeldPull::Count;
+        }
+        HeldPull::Nothing
     }
 
-    /// The device's held items, pulled at `now`.
+    /// The device's held items (light views), pulled at `now`.
     pub fn set_held(&mut self, held: Vec<HeldView>, now: Instant) {
-        self.intercept.held_changed(&held);
+        self.intercept.held_changed(&held, now);
         self.held = held;
-        self.held_at = Some(now);
+    }
+
+    /// How many items the device holds (pulled without the list).
+    pub fn set_held_count(&mut self, n: usize) {
+        self.intercept.set_waiting(n);
+    }
+
+    /// The open item whose body text the app should fetch (once).
+    pub fn take_body_wanted(&mut self) -> Option<HeldId> {
+        self.intercept.take_body_wanted()
+    }
+
+    /// The fetched item with its body (`None`: gone).
+    pub fn set_held_body(&mut self, id: HeldId, full: Option<HeldView>) {
+        self.intercept.body_arrived(id, full);
     }
 
     /// The Intercept settings from the live settings.
@@ -858,8 +895,7 @@ impl TrafficView {
         let mut settings = self.intercept.settings();
         settings.pause_when = like_this_query(s);
         settings.requests = true;
-        self.intercept.set_settings(&settings);
-        out.push(Command::Intercept(InterceptCommand::SetSettings(settings)));
+        self.intercept.send_settings(settings, out);
         if !self.intercept.on && self.running {
             out.push(Command::Intercept(InterceptCommand::On(id.to_string())));
         }
@@ -1537,6 +1573,7 @@ impl TrafficView {
         self.cert.device_stopped();
         self.intercept.device_stopped();
         self.held.clear();
+        self.list_stale = false;
     }
 
     /// What the Certificate section needs to know about the device.
@@ -1944,10 +1981,17 @@ impl TrafficView {
         }
         self.strip(ui);
         if self.mode == TrafficMode::Intercept {
+            self.intercept_drawn = Some(Instant::now());
+            if self.list_stale || self.intercept.body_wanted() {
+                // The main window's pass pulls them.
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
             self.switches(ui, id, kind, out);
+            self.dialog_ui(ui);
             self.intercept.running = self.running;
             self.intercept.proxy_on = self.proxy.on;
             self.intercept.ui(ui, id, &self.held, out);
+            self.hand_off(ui, pick);
             return;
         }
         if read_only {
@@ -2104,6 +2148,12 @@ impl TrafficView {
         let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
         self.footer(&mut footer, id, facts, kind, body, out);
         ui.advance_cursor_after_rect(full);
+        self.hand_off(ui, pick);
+    }
+
+    /// Hands the clipboard text and a picker asked for to egui and the
+    /// window, at the end of a pass.
+    fn hand_off(&mut self, ui: &Ui, pick: &mut Option<Pick>) {
         if let Some(text) = self.copy.take() {
             ui.ctx().copy_text(text.clone());
             #[cfg(test)]
@@ -2533,6 +2583,8 @@ impl TrafficView {
         let (rows, api, trusted) = (&self.rows, self.api, self.system_trusted);
         let p = crate::theme::palette_of(ui);
         let mut picked: Option<(RowAction, usize)> = None;
+        // A saved session's rows aren't this device's live traffic.
+        let live = self.source.as_ref().is_none_or(|(s, _)| !s.read_only());
         let mut menu = |ui: &mut Ui, row: usize| {
             for (action, label) in [
                 (RowAction::CopyUrl, "Copy URL"),
@@ -2540,6 +2592,9 @@ impl TrafficView {
                 (RowAction::ExportHar, "Export selected as HAR…"),
                 (RowAction::PauseLike, "Pause requests like this"),
             ] {
+                if action == RowAction::PauseLike && !live {
+                    continue;
+                }
                 if ui.button(label).clicked() {
                     picked = Some((action, row));
                     ui.close();
@@ -4063,15 +4118,59 @@ mod tests {
         v.on_event("d", &state("d", true));
         v.device_stopped();
         assert!(!drawn(&mut v, DeviceKind::Research).contains(&line));
-        // An InterceptChanged asks for a pull; held items ask once a second.
+    }
+
+    #[test]
+    fn held_items_are_pulled_only_after_a_change_and_the_list_only_when_shown() {
+        let mut v = TrafficView {
+            running: true,
+            ..TrafficView::default()
+        };
+        let changed = Event::InterceptChanged { device: "d".into() };
         let now = Instant::now();
-        v.on_event("d", &Event::InterceptChanged { device: "d".into() });
-        assert!(v.take_held_due(now));
-        v.set_held(three_held(), now);
-        assert!(!v.take_held_due(now));
-        assert!(v.take_held_due(now + std::time::Duration::from_secs(1)));
-        v.set_held(vec![], now);
-        assert!(!v.take_held_due(now + std::time::Duration::from_secs(5)));
+        // Nothing changed: nothing to pull, also later (no per-second tick).
+        assert_eq!(v.held_pull(now), HeldPull::Nothing);
+        // Flows shown: only the count.
+        v.on_event("d", &changed);
+        assert_eq!(v.held_pull(now), HeldPull::Count);
+        assert_eq!(v.held_pull(now), HeldPull::Nothing, "taken once");
+        v.set_held_count(3);
+        let shown = drawn(&mut v, DeviceKind::Research);
+        assert!(shown.contains(&"Intercept · 3".to_owned()), "{shown:?}");
+        // The Intercept view shows: the list it missed, once.
+        v.set_mode(TrafficMode::Intercept);
+        drawn(&mut v, DeviceKind::Research);
+        let later = Instant::now();
+        assert_eq!(v.held_pull(later), HeldPull::List);
+        v.set_held(three_held(), later);
+        assert_eq!(v.held_pull(later), HeldPull::Nothing);
+        assert_eq!(
+            v.held_pull(later + std::time::Duration::from_secs(1)),
+            HeldPull::Nothing,
+            "the countdown ticks locally"
+        );
+        v.on_event("d", &changed);
+        assert_eq!(v.held_pull(later), HeldPull::List);
+        // The view not drawn lately (another tab): the count again.
+        v.on_event("d", &changed);
+        assert_eq!(
+            v.held_pull(later + std::time::Duration::from_secs(10)),
+            HeldPull::Count
+        );
+        // The open item's body is asked for once, then arrives.
+        let mut full = crate::panels::intercept::testing::request(1);
+        full.body = aemu_core::HeldBody::Text("a=1".into());
+        let mut light = three_held();
+        light[0].body = aemu_core::HeldBody::TextLen { len: 3 };
+        let mut v = TrafficView::default();
+        v.set_held(light, later);
+        assert_eq!(v.take_body_wanted(), Some(HeldId(1)));
+        assert_eq!(v.take_body_wanted(), None);
+        v.set_held_body(HeldId(1), Some(full));
+        assert_eq!(
+            v.intercept.editor().and_then(|e| e.body.clone()).as_deref(),
+            Some("a=1")
+        );
     }
 
     #[test]

@@ -478,11 +478,24 @@ impl CoreHandle {
         self.proxy_ports.clone()
     }
 
-    /// Device `device`'s held Intercept items, oldest first (pull them
-    /// after `Event::InterceptChanged`, and for the countdown). Their
-    /// heads and bodies are untrusted text.
+    /// Device `device`'s held Intercept items, oldest first, as light
+    /// views (a text body only as its length; pull them after
+    /// `Event::InterceptChanged`; their countdown can tick from
+    /// `forwards_in`). Their heads are untrusted text.
     pub fn intercept_held(&self, device: &str) -> Vec<HeldView> {
         self.intercept.held(device)
+    }
+
+    /// Device `device`'s held item `id` with its body text (for the
+    /// editor; the list from [`intercept_held`](Self::intercept_held)
+    /// gives a text body only as its length); `None` once it is gone.
+    pub fn intercept_held_body(&self, device: &str, id: HeldId) -> Option<HeldView> {
+        self.intercept.held_body(device, id)
+    }
+
+    /// How many items device `device` holds (cheap: no text).
+    pub fn intercept_held_count(&self, device: &str) -> usize {
+        self.intercept.held_count(device)
     }
 
     /// Whether Remove HSTS is on for device `device` now.

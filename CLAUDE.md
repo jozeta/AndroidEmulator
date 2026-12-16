@@ -120,7 +120,7 @@ crates/aemu-certs     certificate identities (M3a): `CertStore` (create, rename,
 crates/aemu-proxy     the proxy (M3a): hudsucker engine with one loopback listener per device, flow model and bounded `FlowStore` with spill files, HAR, cURL, credentials check, `.aemutraffic` sessions, upstream proxy and TLS
 crates/aemu-capture   pcap and pcapng summaries (M3a): conversations and DNS queries (`summarize`, `parse_packet`, `parse_dns`); hostile input, capped, no indexing (`clippy::indexing_slicing` denied)
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
-crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer and researcher tabs (app detail, logcat and `logquery_bar.rs`, processes, files, `viewer.rs`, `find.rs`, `database.rs` the SQLite browser, shell and terminal, adb, `clipboard.rs`, traffic with `traffic_filters.rs` (the Filters panel's query edits) and `highlight.rs` (body syntax colours)), `pickers.rs` file dialogs)
+crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer and researcher tabs (app detail, logcat and `logquery_bar.rs`, processes, files, `viewer.rs`, `find.rs`, `database.rs` the SQLite browser, shell and terminal, adb, `clipboard.rs`, traffic with `traffic_filters.rs` (the Filters panel's query edits) and `highlight.rs` (body syntax colours), `intercept.rs` (the Intercept view; held items pulled light, the open one's body by id) and `rawedit.rs` (the raw head and body editor)), `pickers.rs` file dialogs)
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)
 docs/superpowers/     design specs and implementation plans
 ```

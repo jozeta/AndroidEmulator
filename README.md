@@ -450,10 +450,15 @@ gets a 502, no question asked); **Forward all** sends everything waiting on unch
 can't be sent the reason shows under the editor and the item stays held. Changing the Host header
 doesn't change where the request goes ("Host follows the destination; to send elsewhere, use the
 Repeater."). A binary body says "Binary body, N bytes, kept" and one over 1 MiB "Body larger than
-1 MiB: forwarded unchanged; only the head can be edited": only the head can be changed then. An
-item that leaves by itself (its time ran out, or its app closed the connection) says "The item you
-were editing isn't held any more". While Intercept is on, the Flows view shows "Intercept is on · 3
-waiting · Show". In the Flows table, right-click a row for **Pause requests like this**: the
+1 MiB: forwarded unchanged; only the head can be edited": only the head can be changed then.
+Characters that don't show but would be sent (direction overrides, zero-width or control
+characters) are counted under the head: "Holds 2 invisible characters". ⌘/Ctrl+Enter works while
+the editor (or nothing) has the focus. If the item you were editing leaves by itself (its time ran
+out, or its app closed the connection), the editor says "The item you were editing isn't held any
+more" and nothing else opens until you pick a row; Forward and Drop only ever act on the item shown
+in the editor. After your own Forward or Drop the next one opens. While Intercept is on, the Flows
+view shows "Intercept is on · 3 waiting · Show". In the Flows table (live traffic, not a saved
+session), right-click a row for **Pause requests like this**: the
 condition becomes its host and path (such as `host:api.example.com path:/v1/login`), **Requests**
 is ticked, Intercept goes on and its view opens. Intercept is never saved on: it starts off every
 run and goes off (sending what waits on unchanged) with the proxy, the device's stop or its

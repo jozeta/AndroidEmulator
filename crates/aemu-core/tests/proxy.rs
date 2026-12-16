@@ -1785,6 +1785,20 @@ mod intercept {
         flow_seen(&r, "/logo.PNG?v=2");
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(r.h.handle().intercept_held(&r.id).len(), 1);
+        // The count and the one item with its body, through the core.
+        assert_eq!(r.h.handle().intercept_held_count(&r.id), 1);
+        assert_eq!(r.h.handle().intercept_held_count("other"), 0);
+        let full =
+            r.h.handle()
+                .intercept_held_body(&r.id, items[0].id)
+                .expect("held");
+        assert_eq!(full.id, items[0].id);
+        assert!(full.head.starts_with("GET /a/b?x=1 "), "{:?}", full.head);
+        assert!(
+            r.h.handle()
+                .intercept_held_body("other", items[0].id)
+                .is_none()
+        );
         send(
             &r,
             InterceptCommand::Drop {
@@ -1793,6 +1807,12 @@ mod intercept {
             },
         );
         assert_eq!(client.join().unwrap(), Ok(502));
+        eventually("gone", || {
+            r.h.handle()
+                .intercept_held_body(&r.id, items[0].id)
+                .is_none()
+        });
+        assert_eq!(r.h.handle().intercept_held_count(&r.id), 0);
         let store = r.h.handle().flows().0;
         assert_eq!(outcome(&store, items[0].flow), Some(HoldOutcome::Dropped));
     }

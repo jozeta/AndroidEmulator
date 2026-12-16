@@ -44,9 +44,19 @@ impl RawEditor {
         head || body
     }
 
+    /// The head field's id for editor `id`.
+    pub fn head_id(id: Id) -> Id {
+        id.with("head")
+    }
+
+    /// The body field's id for editor `id`.
+    pub fn body_id(id: Id) -> Id {
+        id.with("body")
+    }
+
     /// The head field alone; whether it changed.
     pub fn head_ui(&mut self, ui: &mut Ui, id: Id, read_only: bool) -> bool {
-        field(ui, id.with("head"), &mut self.head, HEAD_ROWS, read_only)
+        field(ui, Self::head_id(id), &mut self.head, HEAD_ROWS, read_only)
     }
 
     /// The body field (or the note that stands for it); whether it changed.
@@ -54,7 +64,7 @@ impl RawEditor {
         let mut changed = false;
         if let Some(body) = &mut self.body {
             ui.add_space(4.0);
-            changed = field(ui, id.with("body"), body, BODY_ROWS, read_only);
+            changed = field(ui, Self::body_id(id), body, BODY_ROWS, read_only);
         }
         if let Some(note) = &self.body_note {
             ui.add_space(4.0);

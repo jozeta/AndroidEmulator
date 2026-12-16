@@ -11,6 +11,7 @@ use crate::first_run::{self, FirstRunView};
 use crate::library::{self, LibraryView};
 use crate::model::is_active;
 use crate::panels::saved_text;
+use crate::panels::traffic::HeldPull;
 use crate::shortcuts::{self, ShortcutAction};
 use crate::theme;
 use crate::view_state::{Effect, ViewState};
@@ -316,19 +317,25 @@ impl App {
         for viewport in repaint {
             ctx.request_repaint_of(viewport);
         }
-        // Held Intercept items: pulled after a change (the events above),
-        // and once a second while some wait, for their countdown.
+        // Held Intercept items, after a change (the events above): the
+        // list (light views, no body text) only for an Intercept view on
+        // screen, else the count; the open item's body once. The countdown
+        // ticks in the window.
         let now = std::time::Instant::now();
-        let mut ticking = false;
         for (id, window) in &self.windows {
-            if window.held_due(now) {
-                window.set_held(self.core.intercept_held(id), now);
+            let mut changed = true;
+            match window.held_pull(now) {
+                HeldPull::List => window.set_held(self.core.intercept_held(id), now),
+                HeldPull::Count => window.set_held_count(self.core.intercept_held_count(id)),
+                HeldPull::Nothing => changed = false,
+            }
+            if let Some(held) = window.take_body_wanted() {
+                window.set_held_body(held, self.core.intercept_held_body(id, held));
+                changed = true;
+            }
+            if changed {
                 ctx.request_repaint_of(window.viewport());
             }
-            ticking |= window.has_held();
-        }
-        if ticking {
-            ctx.request_repaint_after(Duration::from_secs(1));
         }
         for message in orphans.iter().filter_map(banner_for) {
             self.state.push_message(message);

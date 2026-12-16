@@ -603,7 +603,7 @@ impl HeldRead {
         match self {
             HeldRead::Whole(b) if b.is_empty() => HeldBody::Empty,
             HeldRead::Whole(b) => match editable_text(b) {
-                Some(text) => HeldBody::Text(text.to_string()),
+                Some(text) => HeldBody::Text(text.into()),
                 None => HeldBody::Binary {
                     len: u64::try_from(b.len()).unwrap_or(u64::MAX),
                 },
@@ -1056,7 +1056,7 @@ impl FlowHandler {
             kind: HeldKind::Request,
             flow: id,
             summary,
-            head,
+            head: head.into(),
             body: read.view(),
         };
         let passed = match self
@@ -1218,7 +1218,7 @@ impl FlowHandler {
             kind: HeldKind::Response,
             flow: id,
             summary,
-            head: original_head.clone(),
+            head: original_head.as_str().into(),
             body: read.view(),
         };
         let passed = match self

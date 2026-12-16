@@ -44,12 +44,19 @@ pub enum HeldKind {
     Response,
 }
 
-/// A held item's body as the owner sees it. Untrusted text.
+/// A held item's body as the owner sees it. Untrusted text, shared (a
+/// pull copies no text).
 #[derive(Clone, PartialEq, Eq)]
 pub enum HeldBody {
     Empty,
     /// Editable text (at most `MAX_EDIT_BODY` bytes).
-    Text(String),
+    Text(Arc<str>),
+    /// Editable text of `len` bytes, left out of a light view
+    /// ([`InterceptHub::held`]); [`InterceptHub::held_body`] has it. The
+    /// hub never holds this.
+    TextLen {
+        len: u64,
+    },
     /// Not text: shown as its length, forwarded unchanged.
     Binary {
         len: u64,
@@ -64,6 +71,7 @@ impl fmt::Debug for HeldBody {
         match self {
             HeldBody::Empty => f.write_str("Empty"),
             HeldBody::Text(t) => write!(f, "Text(<{} bytes>)", t.len()),
+            HeldBody::TextLen { len } => write!(f, "TextLen {{ len: {len} }}"),
             HeldBody::Binary { len } => write!(f, "Binary {{ len: {len} }}"),
             HeldBody::TooLarge => f.write_str("TooLarge"),
         }
@@ -78,7 +86,7 @@ pub struct HeldView {
     pub flow: FlowId,
     pub summary: FlowSummary,
     /// The editable head (start line and headers). Untrusted text.
-    pub head: String,
+    pub head: Arc<str>,
     pub body: HeldBody,
     pub held_for: Duration,
     /// Time left until it is forwarded unchanged.
@@ -206,7 +214,7 @@ pub(crate) struct Pending {
     pub kind: HeldKind,
     pub flow: FlowId,
     pub summary: FlowSummary,
-    pub head: String,
+    pub head: Arc<str>,
     pub body: HeldBody,
 }
 
@@ -226,6 +234,28 @@ struct DeviceQueue {
     /// In arrival order.
     items: Vec<Entry>,
     passed: u64,
+}
+
+impl Entry {
+    /// The item as the UI sees it; `full` with its body text.
+    fn view(&self, now: Instant, full: bool) -> HeldView {
+        let body = match &self.item.body {
+            HeldBody::Text(t) if !full => HeldBody::TextLen {
+                len: u64::try_from(t.len()).unwrap_or(u64::MAX),
+            },
+            other => other.clone(),
+        };
+        HeldView {
+            id: self.id,
+            kind: self.item.kind,
+            flow: self.item.flow,
+            summary: self.item.summary.clone(),
+            head: Arc::clone(&self.item.head),
+            body,
+            held_for: now.saturating_duration_since(self.since),
+            forwards_in: self.deadline.saturating_duration_since(now),
+        }
+    }
 }
 
 impl DeviceQueue {
@@ -390,26 +420,34 @@ impl InterceptHub {
         self.lock().get(device).and_then(|q| q.cfg.clone())
     }
 
-    /// The device's held items, oldest first.
+    /// The device's held items, oldest first, as light views: a text body
+    /// is only its length (`HeldBody::TextLen`; [`held_body`](Self::held_body)
+    /// has the text). Under the lock only shared text is referenced, never
+    /// copied.
     pub fn held(&self, device: &str) -> Vec<HeldView> {
         let now = Instant::now();
         let devices = self.lock();
         let Some(q) = devices.get(device) else {
             return Vec::new();
         };
+        q.items.iter().map(|e| e.view(now, false)).collect()
+    }
+
+    /// Held item `id` of the device with its body text (for the editor);
+    /// `None` when it isn't held any more.
+    pub fn held_body(&self, device: &str, id: HeldId) -> Option<HeldView> {
+        let now = Instant::now();
+        let devices = self.lock();
+        let q = devices.get(device)?;
         q.items
             .iter()
-            .map(|e| HeldView {
-                id: e.id,
-                kind: e.item.kind,
-                flow: e.item.flow,
-                summary: e.item.summary.clone(),
-                head: e.item.head.clone(),
-                body: e.item.body.clone(),
-                held_for: now.saturating_duration_since(e.since),
-                forwards_in: e.deadline.saturating_duration_since(now),
-            })
-            .collect()
+            .find(|e| e.id == id)
+            .map(|e| e.view(now, true))
+    }
+
+    /// How many items the device holds.
+    pub fn held_count(&self, device: &str) -> usize {
+        self.lock().get(device).map_or(0, |q| q.items.len())
     }
 
     /// Takes the owner's verdict on a held item. An edit is checked first
@@ -782,6 +820,35 @@ mod tests {
         assert!(is_forward(&v));
         assert_eq!(outcome, HoldOutcome::Forwarded);
         assert!(hub.held("d").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_light_pull_shares_text_and_leaves_the_body_out() {
+        let hub = hub_on(&["d"]);
+        let h = Arc::clone(&hub);
+        let mut item = pending(1, "d");
+        item.body = HeldBody::Text("password=x".into());
+        let task = tokio::spawn(async move { h.hold("d", item).await });
+        until_held(&hub, "d", 1).await;
+        assert_eq!(hub.held_count("d"), 1);
+        assert_eq!(hub.held_count("other"), 0);
+        let light = hub.held("d").remove(0);
+        assert_eq!(light.body, HeldBody::TextLen { len: 10 });
+        let full = hub.held_body("d", light.id).expect("held");
+        assert_eq!(full.body, HeldBody::Text("password=x".into()));
+        // The same text, not a copy.
+        assert!(Arc::ptr_eq(&light.head, &full.head));
+        let again = hub.held_body("d", light.id).expect("held");
+        match (&full.body, &again.body) {
+            (HeldBody::Text(a), HeldBody::Text(b)) => assert!(Arc::ptr_eq(a, b)),
+            other => panic!("{other:?}"),
+        }
+        assert!(hub.held_body("d", HeldId(999)).is_none());
+        assert!(hub.held_body("other", light.id).is_none());
+        hub.decide("d", light.id, Verdict::Forward).unwrap();
+        task.await.unwrap();
+        assert!(hub.held_body("d", light.id).is_none());
+        assert_eq!(hub.held_count("d"), 0);
     }
 
     #[tokio::test]

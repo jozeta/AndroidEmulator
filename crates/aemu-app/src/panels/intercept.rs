@@ -12,11 +12,12 @@ use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
     Command, Event, HeldBody, HeldId, HeldKind, HeldView, InterceptCommand, InterceptSettings,
-    MAX_QUERY_CHARS, sanitize_line,
+    MAX_QUERY_CHARS, is_invisible_format, sanitize_line,
 };
 use egui::{Button, Id, Key, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::fmt;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The view strip's switch, and its hover while off.
 pub const INTERCEPT_LABEL: &str = "Intercept";
@@ -42,6 +43,12 @@ pub const GONE_NOTE: &str = "The item you were editing isn't held any more";
 pub const NOT_RUNNING: &str = "Start the device to use Intercept";
 /// Intercept is on but nothing reaches it.
 pub const PROXY_OFF_NOTE: &str = "Turn the proxy on: only traffic through it can be paused";
+
+/// The body note while an item's text body is fetched.
+pub const LOADING_NOTE: &str = "Loading the body…";
+/// How long a settings change of ours is shown before the live settings
+/// win again (the core refused it, with its own error).
+const PENDING_FOR: Duration = Duration::from_secs(5);
 
 /// Characters of a queue row's host and path at most.
 const URL_CHARS: usize = 200;
@@ -77,18 +84,38 @@ fn minutes_text(secs: u16) -> String {
 }
 
 /// The editor for a held item: its head, and its body when that can be
-/// edited as text (an empty one too), else the note that says why not.
+/// edited as text (an empty one too), else the note that says why not. A
+/// text body left out of a light view shows as loading until it arrives.
 pub fn editor_for(h: &HeldView) -> RawEditor {
     let (body, body_note) = match &h.body {
         HeldBody::Empty => (Some(String::new()), None),
-        HeldBody::Text(t) => (Some(t.clone()), None),
+        HeldBody::Text(t) => (Some(t.to_string()), None),
+        HeldBody::TextLen { .. } => (None, Some(LOADING_NOTE.to_string())),
         HeldBody::Binary { len } => (None, Some(binary_note(*len))),
         HeldBody::TooLarge => (None, Some(TOO_LARGE_NOTE.to_string())),
     };
     RawEditor {
-        head: h.head.clone(),
+        head: h.head.to_string(),
         body,
         body_note,
+    }
+}
+
+/// Characters that don't show but are sent: invisible format characters
+/// (direction overrides, zero-width) and control characters other than
+/// line ends and tabs.
+fn invisible_count(text: &str) -> usize {
+    text.chars()
+        .filter(|&c| is_invisible_format(c) || (c.is_control() && !matches!(c, '\r' | '\n' | '\t')))
+        .count()
+}
+
+/// "Holds N invisible characters".
+pub fn invisible_note(n: usize) -> String {
+    if n == 1 {
+        "Holds 1 invisible character".to_string()
+    } else {
+        format!("Holds {n} invisible characters")
     }
 }
 
@@ -130,12 +157,13 @@ fn item_title(h: &HeldView) -> String {
     sanitize_line(&text, false)
 }
 
-/// A queue row: what it is and when it goes on by itself.
-pub fn queue_row(h: &HeldView) -> String {
+/// A queue row: what it is and when it goes on by itself (`elapsed`
+/// since the pull).
+pub fn queue_row(h: &HeldView, elapsed: Duration) -> String {
     format!(
         "{} · forwards in {}",
         item_title(h),
-        countdown_text(h.forwards_in)
+        countdown_text(h.forwards_in.saturating_sub(elapsed))
     )
 }
 
@@ -145,8 +173,12 @@ struct Editing {
     kind: HeldKind,
     editor: RawEditor,
     /// The head and body as held (an unchanged item is forwarded as is).
-    head0: String,
-    body0: Option<String>,
+    head0: Arc<str>,
+    body0: Option<Arc<str>>,
+    /// Its text body is still to be fetched (`HeldBody::TextLen`).
+    loading: bool,
+    /// Invisible characters in the head and body.
+    invisible: usize,
     /// What it is (plain) and its countdown, from the last pull.
     title: String,
     forwards_in: Duration,
@@ -155,22 +187,31 @@ struct Editing {
 impl Editing {
     fn of(h: &HeldView) -> Self {
         let editor = editor_for(h);
-        Editing {
+        let mut e = Editing {
             id: h.id,
             kind: h.kind,
-            head0: editor.head.clone(),
-            body0: editor.body.clone(),
+            body0: editor.body.as_deref().map(Arc::from),
+            head0: Arc::clone(&h.head),
+            loading: matches!(h.body, HeldBody::TextLen { .. }),
+            invisible: 0,
             editor,
             title: item_title(h),
             forwards_in: h.forwards_in,
-        }
+        };
+        e.count_invisible();
+        e
+    }
+
+    fn count_invisible(&mut self) {
+        self.invisible = invisible_count(&self.editor.head)
+            + self.editor.body.as_deref().map_or(0, invisible_count);
     }
 
     /// Forward, or ForwardEdited with what changed (`body: None` keeps the
     /// body as held).
     fn forward(&self, device: &str) -> InterceptCommand {
-        let head_changed = self.editor.head != self.head0;
-        let body_changed = self.editor.body != self.body0;
+        let head_changed = *self.editor.head != *self.head0;
+        let body_changed = self.editor.body.as_deref() != self.body0.as_deref();
         if !head_changed && !body_changed {
             return InterceptCommand::Forward {
                 device: device.to_string(),
@@ -221,11 +262,26 @@ pub struct InterceptView {
     stale: bool,
     /// The settings in use (from the live settings).
     settings: InterceptSettings,
+    /// A change sent to the core and not yet in the live settings, and
+    /// when: shown instead of them until it is there (or for
+    /// [`PENDING_FOR`], when the core refused it).
+    pending: Option<(InterceptSettings, Instant)>,
     /// The pause condition being typed (sent when the field is left).
     pause_text: Option<String>,
-    /// Held items at the last pull.
+    /// Held items at the last pull (or count).
     waiting: usize,
+    /// When the list was last pulled (the countdown ticks from it).
+    pulled_at: Option<Instant>,
     editing: Option<Editing>,
+    /// The item whose editor was drawn in the last pass: the shortcut acts
+    /// only on that one.
+    shown: Option<HeldId>,
+    /// The item whose editor was on screen when the pointer was last
+    /// pressed: a button click acts only on that one (so a press made on
+    /// another item's button never lands on one that opened meanwhile).
+    armed: Option<HeldId>,
+    /// The open item's body text is wanted from the core.
+    want_body: Option<HeldId>,
     /// Why the core refused the last verdict on the item in the editor,
     /// plain text.
     refused: Option<String>,
@@ -267,14 +323,28 @@ impl InterceptView {
         }
     }
 
-    /// The settings in use (from the live settings, or the core's echo).
+    /// The live settings (every pass, and the core's echo). A change of
+    /// ours not in them yet stays shown until it is (or it times out).
     pub fn set_settings(&mut self, s: &InterceptSettings) {
+        if let Some((mine, at)) = &self.pending {
+            if mine != s && at.elapsed() < PENDING_FOR {
+                return;
+            }
+            self.pending = None;
+        }
         if self.settings != *s {
             if self.pause_text.as_deref() == Some(s.pause_when.as_str()) {
                 self.pause_text = None;
             }
             self.settings = s.clone();
         }
+    }
+
+    /// Sends new settings; they show until the live ones have them.
+    pub fn send_settings(&mut self, s: InterceptSettings, out: &mut Vec<Command>) {
+        self.settings = s.clone();
+        self.pending = Some((s.clone(), Instant::now()));
+        out.push(Command::Intercept(InterceptCommand::SetSettings(s)));
     }
 
     /// The settings in use.
@@ -287,9 +357,23 @@ impl InterceptView {
         std::mem::take(&mut self.stale)
     }
 
-    /// The device's held items now: the editor follows them (an item that
-    /// went away leaves it; with none open, the oldest opens).
-    pub fn held_changed(&mut self, held: &[HeldView]) {
+    /// The number of held items (pulled without the list).
+    pub fn set_waiting(&mut self, n: usize) {
+        self.waiting = n;
+    }
+
+    /// The device's held items (light views), pulled at `now`: the editor
+    /// follows them. An item that went away by itself leaves the editor
+    /// empty with a note (nothing else opens until a row is picked); after
+    /// the user's own verdict, or with nothing open before, the oldest
+    /// opens.
+    pub fn held_changed(&mut self, held: &[HeldView], now: Instant) {
+        self.pulled_at = Some(now);
+        self.follow(held);
+    }
+
+    /// The editor follows `held` (see [`held_changed`](Self::held_changed)).
+    fn follow(&mut self, held: &[HeldView]) {
         self.waiting = held.len();
         if let Some(e) = &mut self.editing {
             match held.iter().find(|h| h.id == e.id) {
@@ -298,15 +382,16 @@ impl InterceptView {
                     e.forwards_in = h.forwards_in;
                 }
                 None => {
-                    // Gone after our own verdict: no note.
                     self.gone = self.sent != Some(e.id);
                     self.editing = None;
+                    self.want_body = None;
                     self.refused = None;
                     self.sent = None;
                 }
             }
         }
         if self.editing.is_none()
+            && !self.gone
             && let Some(h) = held.first()
         {
             self.open(h);
@@ -314,12 +399,47 @@ impl InterceptView {
     }
 
     fn open(&mut self, h: &HeldView) {
-        self.editing = Some(Editing::of(h));
+        let e = Editing::of(h);
+        self.want_body = e.loading.then_some(e.id);
+        self.editing = Some(e);
         self.refused = None;
         self.sent = None;
+        self.gone = false;
     }
 
-    /// Held items at the last pull.
+    /// The open item whose body text should be fetched (once).
+    pub fn take_body_wanted(&mut self) -> Option<HeldId> {
+        self.want_body.take()
+    }
+
+    /// Whether a body fetch waits.
+    pub fn body_wanted(&self) -> bool {
+        self.want_body.is_some()
+    }
+
+    /// The open item with its body (`None`: it is gone; the next pull
+    /// says so).
+    pub fn body_arrived(&mut self, id: HeldId, full: Option<HeldView>) {
+        let Some(e) = self.editing.as_mut().filter(|e| e.id == id && e.loading) else {
+            return;
+        };
+        let Some(full) = full else {
+            return;
+        };
+        e.loading = false;
+        let text: Option<Arc<str>> = match &full.body {
+            HeldBody::Text(t) => Some(Arc::clone(t)),
+            HeldBody::Empty => Some(Arc::from("")),
+            _ => None,
+        };
+        let fresh = editor_for(&full);
+        e.editor.body_note = fresh.body_note;
+        e.editor.body = text.as_deref().map(str::to_string);
+        e.body0 = text;
+        e.count_invisible();
+    }
+
+    /// Held items at the last pull (or count).
     pub fn waiting(&self) -> usize {
         self.waiting
     }
@@ -329,6 +449,9 @@ impl InterceptView {
         self.on = false;
         self.waiting = 0;
         self.editing = None;
+        self.shown = None;
+        self.armed = None;
+        self.want_body = None;
         self.refused = None;
         self.gone = false;
         self.sent = None;
@@ -341,9 +464,13 @@ impl InterceptView {
     }
 
     /// The view: switch, settings, queue and editor. `held` are the
-    /// device's held items, oldest first.
+    /// device's held items (light views), oldest first.
     pub fn ui(&mut self, ui: &mut Ui, id: &str, held: &[HeldView], out: &mut Vec<Command>) {
-        self.held_changed(held);
+        if !held.is_empty() {
+            // The countdown ticks locally.
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        self.follow(held);
         self.controls(ui, id, out);
         ui.add_space(4.0);
         let room = ui.available_height();
@@ -351,6 +478,11 @@ impl InterceptView {
         self.queue(ui, id, held, queue);
         ui.add_space(6.0);
         self.editor_card(ui, id, out);
+    }
+
+    /// Time since the list was pulled.
+    fn elapsed(&self) -> Duration {
+        self.pulled_at.map_or(Duration::ZERO, |t| t.elapsed())
     }
 
     /// The switch, Forward all, the pause condition and the choices.
@@ -437,14 +569,16 @@ impl InterceptView {
             && let Some(t) = self.pause_text.take()
             && t != self.settings.pause_when
         {
-            self.settings.pause_when = t;
-            out.push(Command::Intercept(InterceptCommand::SetSettings(
-                self.settings.clone(),
-            )));
+            let s = InterceptSettings {
+                pause_when: t,
+                ..self.settings.clone()
+            };
+            self.send_settings(s, out);
         }
+        let mut s = self.settings.clone();
+        let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            let mut s = self.settings.clone();
-            let mut changed = ui.checkbox(&mut s.requests, REQUESTS).changed();
+            changed |= ui.checkbox(&mut s.requests, REQUESTS).changed();
             changed |= ui.checkbox(&mut s.responses, RESPONSES).changed();
             changed |= ui.checkbox(&mut s.skip_static, SKIP_STATIC).changed();
             ui.horizontal(|ui| {
@@ -465,17 +599,17 @@ impl InterceptView {
                     });
                 ui.label("min");
             });
-            if changed && s != self.settings {
-                self.settings = s.clone();
-                out.push(Command::Intercept(InterceptCommand::SetSettings(s)));
-            }
         });
+        if changed && s != self.settings {
+            self.send_settings(s, out);
+        }
     }
 
     /// The held items, oldest first; a click opens one in the editor.
     fn queue(&mut self, ui: &mut Ui, id: &str, held: &[HeldView], height: f32) {
         let p = theme::palette_of(ui);
         let open = self.editing.as_ref().map(|e| e.id);
+        let elapsed = self.elapsed();
         let mut clicked = None;
         ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
             super::list_background(ui, height);
@@ -508,7 +642,9 @@ impl InterceptView {
                         }
                         let color = if selected { p.on_accent } else { p.text };
                         let galley = egui::WidgetText::from(
-                            RichText::new(queue_row(h)).monospace().color(color),
+                            RichText::new(queue_row(h, elapsed))
+                                .monospace()
+                                .color(color),
                         )
                         .into_galley(
                             ui,
@@ -530,43 +666,59 @@ impl InterceptView {
         if let Some(h) = clicked
             && open != Some(h.id)
         {
-            self.gone = false;
             self.open(h);
         }
     }
 
     /// The open item: what it is, its countdown, Forward and Drop, and
-    /// its head and body.
+    /// its head and body. A verdict (button or ⌘/Ctrl+Enter) is taken only
+    /// for the item whose editor was already drawn in the last pass, so it
+    /// never lands on one that just opened.
     fn editor_card(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
         let p = theme::palette_of(ui);
-        if self.editing.is_none() {
+        let shown_before = self.shown.take();
+        if ui.input(|i| i.pointer.any_pressed()) {
+            self.armed = shown_before;
+        }
+        let elapsed = self.elapsed();
+        let Some(e) = &mut self.editing else {
             if self.gone {
                 muted(ui, GONE_NOTE);
             }
             return;
-        }
-        let busy = self
-            .editing
-            .as_ref()
-            .is_some_and(|e| self.sent == Some(e.id));
-        let shortcut = !busy && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+        };
+        let busy = self.sent == Some(e.id);
+        let seen = shown_before == Some(e.id);
+        let armed = self.armed == Some(e.id);
+        let mut clicked = false;
+        let editor_id = Id::unique(("intercept-editor", id, e.id.0));
+        // ⌘/Ctrl+Enter alone, with the focus in the editor or nowhere.
+        let focus = ui.memory(|m| m.focused());
+        let in_editor = focus.is_none_or(|f| {
+            f == RawEditor::head_id(editor_id) || f == RawEditor::body_id(editor_id)
+        });
+        let shortcut = !busy
+            && in_editor
+            && ui.input_mut(|i| {
+                // `consume_key` alone would also take ⌘⇧Enter.
+                let alone = i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+                        if modifiers.command_only())
+                });
+                alone && i.consume_key(Modifiers::COMMAND, Key::Enter)
+            });
         let mut verdict = shortcut.then_some(Verdict::Forward);
         let mut edited = false;
-        let (gone, refused) = (self.gone, self.refused.clone());
-        let Some(e) = &mut self.editing else {
-            return;
-        };
+        let refused = self.refused.clone();
         egui::Frame::new()
             .fill(p.elevated)
             .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(theme::card_radius())
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
-                if gone {
-                    muted(ui, GONE_NOTE);
-                }
                 ui.horizontal(|ui| {
-                    let countdown = format!("Forwards in {}", countdown_text(e.forwards_in));
+                    let left = e.forwards_in.saturating_sub(elapsed);
+                    let countdown = format!("Forwards in {}", countdown_text(left));
                     let layout = egui::Layout::right_to_left(egui::Align::Center);
                     ui.with_layout(layout, |ui| {
                         ui.label(RichText::new(countdown).color(p.warn_text));
@@ -588,16 +740,17 @@ impl InterceptView {
                     }
                     if forward.clicked() {
                         verdict = Some(Verdict::Forward);
+                        clicked = true;
                     }
                     if drop.clicked() {
                         verdict = Some(Verdict::Drop);
+                        clicked = true;
                     }
                 });
                 ui.add_space(4.0);
                 // The reason of a refused edit stays in view under the
                 // fields.
                 let reserve = if refused.is_some() { REFUSED_ROOM } else { 0.0 };
-                let editor_id = Id::unique(("intercept-editor", id, e.id.0));
                 egui::ScrollArea::vertical()
                     .id_salt(("intercept-editor-scroll", id))
                     .auto_shrink([false, true])
@@ -607,13 +760,24 @@ impl InterceptView {
                         if e.kind == HeldKind::Request {
                             ui.label(RichText::new(HOST_NOTE).color(p.muted).small());
                         }
+                        if e.invisible > 0 {
+                            ui.label(
+                                RichText::new(invisible_note(e.invisible))
+                                    .color(p.warn_text)
+                                    .small(),
+                            );
+                        }
                         edited |= e.editor.body_ui(ui, editor_id, busy);
                     });
                 if let Some(reason) = &refused {
                     ui.add(Label::new(RichText::new(reason.as_str()).color(p.bad_text)).wrap());
                 }
             });
+        if edited {
+            e.count_invisible();
+        }
         let command = match verdict {
+            Some(_) if busy || !seen || (clicked && !armed) => None,
             Some(Verdict::Forward) => Some(e.forward(id)),
             Some(Verdict::Drop) => Some(InterceptCommand::Drop {
                 device: id.to_string(),
@@ -622,17 +786,14 @@ impl InterceptView {
             None => None,
         };
         let held_id = e.id;
+        self.shown = Some(held_id);
         if edited {
             self.refused = None;
-            self.gone = false;
         }
-        if let Some(command) = command
-            && !busy
-        {
+        if let Some(command) = command {
             out.push(Command::Intercept(command));
             self.sent = Some(held_id);
             self.refused = None;
-            self.gone = false;
         }
     }
 }
@@ -683,7 +844,7 @@ pub mod testing {
             kind,
             flow,
             summary,
-            head,
+            head: head.into(),
             body,
             held_for: Duration::from_secs(28),
             forwards_in: Duration::from_secs(92),
@@ -783,7 +944,7 @@ mod tests {
         );
         // A changed head: ForwardEdited with the head, the body kept.
         let mut v = view();
-        v.held_changed(&held);
+        v.held_changed(&held, std::time::Instant::now());
         v.editor().expect("editor").head.push_str("X-Test: 1\r\n");
         let out = click(&mut v, &held, FORWARD);
         match out.as_slice() {
@@ -802,7 +963,7 @@ mod tests {
         }
         // A changed body is sent too.
         let mut v = view();
-        v.held_changed(&held);
+        v.held_changed(&held, std::time::Instant::now());
         *v.editor().expect("editor").body.as_mut().expect("body") = "a=1".into();
         let out = click(&mut v, &held, FORWARD);
         assert!(
@@ -871,7 +1032,7 @@ mod tests {
     fn refused_edit_shows_the_reason_under_the_editor() {
         let held = [request(1)];
         let mut v = view();
-        v.held_changed(&held);
+        v.held_changed(&held, std::time::Instant::now());
         v.editor().expect("editor").head.push_str("broken\r\n");
         click(&mut v, &held, FORWARD);
         let reason = "Line 3 isn't a header (name: value)";
@@ -949,6 +1110,7 @@ mod tests {
         // A response has no Host note.
         assert!(!shown.contains(&HOST_NOTE.to_owned()));
         // A request has.
+        let mut v = view();
         assert!(texts(&mut v, &[request(2)]).contains(&HOST_NOTE.to_owned()));
     }
 
@@ -1008,5 +1170,174 @@ mod tests {
         assert!(!shown.contains(&GONE_NOTE.to_owned()), "{shown:?}");
         assert_eq!(v.waiting(), 1);
         assert!(v.editor().is_some());
+    }
+
+    fn at(texts: &[(String, egui::Rect)], label: &str) -> egui::Pos2 {
+        texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+            .1
+            .center()
+    }
+
+    fn cmd_enter(modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn a_verdict_never_lands_on_an_item_the_user_did_not_open() {
+        let two = [request(1), request(2)];
+        let ctx = egui::Context::default();
+        let mut v = view();
+        pass(&ctx, &mut v, &two, vec![]);
+        let (_, texts) = pass(&ctx, &mut v, &two, vec![]);
+        let forward = at(&texts, FORWARD);
+        // Item 1 leaves by itself: nothing else opens, the note says so.
+        let rest = &two[1..];
+        v.held_changed(rest, Instant::now());
+        let (_, texts) = pass(&ctx, &mut v, rest, vec![]);
+        assert!(v.editor().is_none());
+        assert!(texts.iter().any(|(t, _)| t == GONE_NOTE), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == FORWARD), "{texts:?}");
+        // Forward clicked where it was, and the shortcut: nothing is sent.
+        let [down, up] = table::testing::click_at(forward);
+        assert!(pass(&ctx, &mut v, rest, down).0.is_empty());
+        assert!(pass(&ctx, &mut v, rest, up).0.is_empty());
+        let (out, _) = pass(
+            &ctx,
+            &mut v,
+            rest,
+            vec![cmd_enter(egui::Modifiers::COMMAND)],
+        );
+        assert!(out.is_empty(), "{out:?}");
+        // The user picks the row: then Forward acts on it.
+        let row = queue_row(&two[1], Duration::ZERO);
+        let (_, texts) = pass(&ctx, &mut v, rest, vec![]);
+        let [down, up] = table::testing::click_at(at(&texts, &row));
+        pass(&ctx, &mut v, rest, down);
+        pass(&ctx, &mut v, rest, up);
+        assert!(!texts_of(pass(&ctx, &mut v, rest, vec![]).1).contains(&GONE_NOTE.to_owned()));
+        let (out, _) = pass(
+            &ctx,
+            &mut v,
+            rest,
+            vec![cmd_enter(egui::Modifiers::COMMAND)],
+        );
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Intercept(InterceptCommand::Forward {
+                    id: HeldId(2),
+                    ..
+                })]
+            ),
+            "{out:?}"
+        );
+
+        // After the user's own Forward the next item opens, but a click in
+        // the pass it appears doesn't act on it.
+        let ctx = egui::Context::default();
+        let mut v = view();
+        let one = [request(1)];
+        pass(&ctx, &mut v, &one, vec![]);
+        let (_, texts) = pass(&ctx, &mut v, &one, vec![]);
+        let forward = at(&texts, FORWARD);
+        let [down, up] = table::testing::click_at(forward);
+        pass(&ctx, &mut v, &one, down);
+        assert_eq!(pass(&ctx, &mut v, &one, up).0.len(), 1, "item 1 forwarded");
+        let next = [request(3)];
+        let [down, up] = table::testing::click_at(forward);
+        assert!(pass(&ctx, &mut v, &next, down).0.is_empty());
+        assert!(
+            pass(&ctx, &mut v, &next, up).0.is_empty(),
+            "item 3 just opened"
+        );
+        assert!(v.editor().is_some());
+        let [down, up] = table::testing::click_at(forward);
+        pass(&ctx, &mut v, &next, down);
+        let (out, _) = pass(&ctx, &mut v, &next, up);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Intercept(InterceptCommand::Forward {
+                    id: HeldId(3),
+                    ..
+                })]
+            ),
+            "{out:?}"
+        );
+    }
+
+    fn texts_of(texts: Vec<(String, egui::Rect)>) -> Vec<String> {
+        texts.into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn the_shortcut_needs_the_editor_or_no_focus_and_only_the_command_key() {
+        let held = [request(1)];
+        let ctx = egui::Context::default();
+        let mut v = view();
+        pass(&ctx, &mut v, &held, vec![]);
+        pass(&ctx, &mut v, &held, vec![]);
+        let shift = egui::Modifiers {
+            shift: true,
+            ..egui::Modifiers::COMMAND
+        };
+        assert!(
+            pass(&ctx, &mut v, &held, vec![cmd_enter(shift)])
+                .0
+                .is_empty()
+        );
+        // Typing in the pause condition: ⌘/Ctrl+Enter doesn't forward.
+        ctx.memory_mut(|m| m.request_focus(Id::unique(("intercept-pause", "d"))));
+        pass(&ctx, &mut v, &held, vec![]);
+        let (out, _) = pass(
+            &ctx,
+            &mut v,
+            &held,
+            vec![cmd_enter(egui::Modifiers::COMMAND)],
+        );
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_settings_change_shows_until_the_live_settings_have_it() {
+        let mut v = view();
+        let out = click(&mut v, &[], RESPONSES);
+        let sent = match out.as_slice() {
+            [Command::Intercept(InterceptCommand::SetSettings(s))] => s.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(sent.responses);
+        // The live settings haven't got it yet: the choice stays.
+        v.set_settings(&InterceptSettings::default());
+        assert!(v.settings().responses);
+        // Now they have it; later live settings count again.
+        v.set_settings(&sent);
+        v.set_settings(&InterceptSettings::default());
+        assert!(!v.settings().responses);
+    }
+
+    #[test]
+    fn invisible_characters_in_a_held_item_are_counted() {
+        let mut h = request(1);
+        h.head = "GET /\u{202e}x HTTP/1.1\r\nHost: a\u{200b}\r\n".into();
+        let mut v = view();
+        let shown = texts(&mut v, &[h]);
+        assert!(shown.contains(&invisible_note(2)), "{shown:?}");
+        assert_eq!(invisible_note(1), "Holds 1 invisible character");
+        let mut v = view();
+        assert!(
+            !texts(&mut v, &[request(2)])
+                .iter()
+                .any(|t| t.starts_with("Holds"))
+        );
     }
 }

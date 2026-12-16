@@ -811,20 +811,30 @@ impl DeviceWindow {
         lock(&self.state).tools.traffic.set_intercept_settings(s);
     }
 
-    /// Whether the device's held Intercept items should be pulled now
-    /// (after a change, and once a second while some wait).
-    pub fn held_due(&self, now: std::time::Instant) -> bool {
-        lock(&self.state).tools.traffic.take_held_due(now)
+    /// What of the device's held Intercept items to pull now (after a
+    /// change: the list while the Intercept view shows, else the count).
+    pub fn held_pull(&self, now: std::time::Instant) -> crate::panels::traffic::HeldPull {
+        lock(&self.state).tools.traffic.held_pull(now)
     }
 
-    /// Whether held Intercept items wait (their countdown ticks).
-    pub fn has_held(&self) -> bool {
-        lock(&self.state).tools.traffic.has_held()
-    }
-
-    /// The device's held Intercept items, pulled at `now`.
+    /// The device's held Intercept items (light views), pulled at `now`.
     pub fn set_held(&self, held: Vec<aemu_core::HeldView>, now: std::time::Instant) {
         lock(&self.state).tools.traffic.set_held(held, now);
+    }
+
+    /// How many Intercept items the device holds.
+    pub fn set_held_count(&self, n: usize) {
+        lock(&self.state).tools.traffic.set_held_count(n);
+    }
+
+    /// The open Intercept item whose body text to fetch (once).
+    pub fn take_body_wanted(&self) -> Option<aemu_core::HeldId> {
+        lock(&self.state).tools.traffic.take_body_wanted()
+    }
+
+    /// The fetched Intercept item with its body (`None`: gone).
+    pub fn set_held_body(&self, id: aemu_core::HeldId, full: Option<aemu_core::HeldView>) {
+        lock(&self.state).tools.traffic.set_held_body(id, full);
     }
 
     /// The flows to show (and their store's epoch) and what the core said

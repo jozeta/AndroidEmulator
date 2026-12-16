@@ -41,11 +41,13 @@ fn hub_with(rig: &Rig, cfg: InterceptConfig) -> Arc<InterceptHub> {
     hub
 }
 
-/// The one held item, once it is there.
+/// The one held item with its body, once it is there.
 async fn held_one(hub: &InterceptHub) -> HeldView {
     eventually(20, || {
         let held = hub.held(DEVICE);
-        (held.len() == 1).then(|| held[0].clone())
+        (held.len() == 1)
+            .then(|| hub.held_body(DEVICE, held[0].id))
+            .flatten()
     })
     .await
 }
@@ -474,7 +476,7 @@ async fn held_large_upload_is_head_only_and_forwarded_whole() {
     assert_eq!(item.body, HeldBody::TooLarge);
     // A new body is refused; the head can still be edited.
     let err = hub
-        .decide(DEVICE, item.id, edited(item.head.clone(), Some("x")))
+        .decide(DEVICE, item.id, edited(item.head.to_string(), Some("x")))
         .unwrap_err();
     assert_eq!(err, DecideError::BodyNotEditable);
     let head = item.head.replace("\r\n\r\n", "\r\nx-big: 1\r\n\r\n");
