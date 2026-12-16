@@ -850,7 +850,7 @@ async fn device_task_noted(
         return Ok(());
     }
     let title = format!("Couldn't check the certificate on {}", core.name_of(id));
-    let t = crate::tools::target(core, id).await?;
+    let mut t = crate::tools::target(core, id).await?;
     t.require_root()?;
     let known = store(core, |s| Ok(known_certs(s)))
         .await
@@ -876,7 +876,7 @@ async fn device_task_noted(
         .iter()
         .map(|k| format!("{}.0", k.cert.subject_hash))
         .collect();
-    let state = run_status(&t.adb, &t.serial, &names, &title).await?;
+    let state = run_status(core, id, &mut t, &names, &title).await?;
     let (mut result, wanted) = evaluate(&state, &known, mine);
     let extra = state
         .ours
@@ -905,7 +905,7 @@ async fn device_task_noted(
     if install {
         let push = mine.map(|k| k.cert.bytes.as_slice());
         inject(core, id, &t.adb, &t.serial, mount, push, wanted).await?;
-        let state = run_status(&t.adb, &t.serial, &names, &title).await?;
+        let state = run_status(core, id, &mut t, &names, &title).await?;
         result = evaluate(&state, &known, mine).0;
     }
     emit_status(core, id, result, identity, detail);
@@ -934,26 +934,52 @@ fn evaluate(
     (aemu_certs::evaluate(state, active, &refs), wanted)
 }
 
-/// Runs `status.sh` (root) and parses its answer.
+/// Runs `status.sh` (root) and parses its answer. Output cut off before
+/// the marker (adbd or the emulator's adb link restarted while it ran, as in
+/// the first seconds after a quick boot; `exec-out` gives no exit status) is
+/// checked once more on a fresh target, with root made sure of again (see
+/// [`crate::tools::target_after_cut`]). Only this read-only check is
+/// retried, never an install.
 async fn run_status(
-    adb: &Adb,
-    serial: &str,
+    core: &SharedCore,
+    id: &str,
+    t: &mut crate::tools::Target,
     names: &[String],
     title: &str,
 ) -> Result<DeviceCertState, UserError> {
-    let marker = crate::tools::fresh_marker();
-    let out = run_script(
-        adb,
-        serial,
-        &aemu_certs::status_args(names, &marker),
-        &marker,
-        STATUS_CAP,
-        STATUS_TIMEOUT,
-    )
-    .await
-    .map_err(|details| uerr(title, "Restart the device and try again.", details))?;
+    let once = |t: &crate::tools::Target| {
+        let marker = crate::tools::fresh_marker();
+        let (adb, serial) = (t.adb.clone(), t.serial.clone());
+        async move {
+            let args = aemu_certs::status_args(names, &marker);
+            run_script(&adb, &serial, &args, &marker, STATUS_CAP, STATUS_TIMEOUT).await
+        }
+    };
+    let out = match once(t).await {
+        Err(details) if details == CUT_OFF => {
+            tracing::info!(device = id, "certificate check cut off; checking again");
+            *t = crate::tools::target_after_cut(core, id).await?;
+            t.require_root()?;
+            once(t).await
+        }
+        other => other,
+    };
+    let out = out.map_err(|details| {
+        let next = if details == CUT_OFF {
+            CUT_OFF_AGAIN
+        } else {
+            "Restart the device and try again."
+        };
+        uerr(title, next, details)
+    })?;
     aemu_certs::parse_status(&out).map_err(|e| cert_error(title, &e))
 }
+
+/// What [`run_script`] says when the output has no marker.
+const CUT_OFF: &str = "the device didn't run the script (no root, or the shell refused it)";
+/// The next step when the status check was cut off twice.
+const CUT_OFF_AGAIN: &str =
+    "It was checked twice. Make sure the device has root (id in its Shell tab shows uid=0).";
 
 /// Runs a device script given as `sh -c` arguments whose output ends in
 /// `marker`. Returns its output without the marker.
@@ -975,9 +1001,7 @@ async fn run_script(
     if out.truncated {
         return Err("the device printed too much".into());
     }
-    crate::tools::read_marked(out.bytes, marker).ok_or_else(|| {
-        "the device didn't run the script (no root, or the shell refused it)".to_owned()
-    })
+    crate::tools::read_marked(out.bytes, marker).ok_or_else(|| CUT_OFF.to_owned())
 }
 
 /// Checks, as root, in one call right before the push, that the push folder

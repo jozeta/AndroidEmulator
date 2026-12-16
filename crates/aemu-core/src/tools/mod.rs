@@ -757,6 +757,42 @@ pub(crate) async fn target(core: &SharedCore, id: &str) -> Result<Target, UserEr
     })
 }
 
+/// How long a root script cut off by an adbd restart waits before the
+/// device is asked again.
+const CUT_OFF_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+/// Longest wait for the device to answer again after that.
+const CUT_OFF_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A fresh target after a root script's output was cut off (adbd or the
+/// emulator's adb link restarted while it ran, as in the first seconds after
+/// a quick boot): waits until the device answers again, then makes sure
+/// adbd is root for the current generation. `adb root` is only issued (under
+/// the root lock, by [`ensure_rooted`]) when adbd no longer runs as root, so
+/// it never cuts off another job's root script.
+pub(crate) async fn target_after_cut(core: &SharedCore, id: &str) -> Result<Target, UserError> {
+    tokio::time::sleep(CUT_OFF_PAUSE).await;
+    let (adb, serial, generation) = plain_target(core, id).await?;
+    if let Err(e) = adb.wait_boot_completed(&serial, CUT_OFF_WAIT).await {
+        tracing::info!(
+            device = id,
+            "device not answering after a cut-off script: {e}"
+        );
+    }
+    let root = adb
+        .shell(&serial, &["id", "-u"])
+        .await
+        .is_ok_and(|uid| uid.trim() == "0");
+    if !root
+        && let Some(l) = core
+            .live()
+            .get_mut(id)
+            .filter(|l| l.generation == generation)
+    {
+        l.rooted = false;
+    }
+    target(core, id).await
+}
+
 /// A logcat or shell start whose target was taken before a snapshot load
 /// restarted adbd: it would reach the new adbd (not root yet), so it is
 /// refused instead.

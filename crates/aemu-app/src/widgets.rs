@@ -13,6 +13,9 @@ pub struct Message {
     pub title: String,
     pub next_step: String,
     pub details: String,
+    /// The device a device error is about (a certificate check, say): it
+    /// goes when that device stops or restarts, or its next check succeeds.
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,15 @@ impl Message {
             title: e.title,
             next_step: e.next_step,
             details: e.details,
+            device: None,
+        }
+    }
+
+    /// An error about device `id` (see [`Message::device`]).
+    pub fn device_error(id: String, e: UserError) -> Message {
+        Message {
+            device: Some(id),
+            ..Message::error(e)
         }
     }
 
@@ -37,6 +49,7 @@ impl Message {
             title: title.into(),
             next_step: String::new(),
             details: String::new(),
+            device: None,
         }
     }
 }

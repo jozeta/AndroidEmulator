@@ -192,7 +192,19 @@ impl ViewState {
         }
     }
 
+    /// Shows `message`; the same message shown before (same kind, text and
+    /// device) is replaced, so one problem is one banner.
     pub fn push_message(&mut self, message: Message) {
+        self.messages.retain(|m| {
+            (m.kind, &m.title, &m.next_step, &m.details, &m.device)
+                != (
+                    message.kind,
+                    &message.title,
+                    &message.next_step,
+                    &message.details,
+                    &message.device,
+                )
+        });
         self.messages.push(message);
         if self.messages.len() > MAX_MESSAGES {
             self.messages.remove(0);
@@ -272,6 +284,7 @@ impl ViewState {
             }
             Event::Devices(devices) => {
                 self.note_failures(&devices);
+                self.forget_stopped_device_errors(&devices);
                 self.devices = devices;
                 self.devices_loaded = true;
             }
@@ -305,15 +318,19 @@ impl ViewState {
             }
             // Shown by the certificate settings and the Traffic tab (later
             // tasks).
+            // A good check settles the device's earlier certificate error.
+            Event::DeviceCert { device, .. } => self.forget_device_errors(&device),
             Event::Identities(_)
-            | Event::DeviceCert { .. }
             | Event::ProxyState { .. }
             | Event::BodyDecoded { .. }
             | Event::FlowsChanged
             | Event::SessionLoaded { .. }
             | Event::ProxyNotice { .. }
             | Event::HostIsolation { .. } => {}
-            Event::CertFailed { error, .. } => self.push_error(error),
+            Event::CertFailed { device, error } => match device {
+                Some(id) => self.push_message(Message::device_error(id, error)),
+                None => self.push_error(error),
+            },
             Event::Accel(status) => self.accel = AccelState::Known(status),
             Event::QuitReady => {
                 self.quit.core_ready();
@@ -321,6 +338,30 @@ impl ViewState {
             }
         }
         vec![]
+    }
+
+    /// Drops the banners about device `id`.
+    fn forget_device_errors(&mut self, id: &str) {
+        self.messages.retain(|m| m.device.as_deref() != Some(id));
+    }
+
+    /// Drops the banners about devices that ran and no longer do (stopped,
+    /// restarting or gone): they were about that run.
+    fn forget_stopped_device_errors(&mut self, devices: &[DeviceSummary]) {
+        let still_running = |id: &str| {
+            devices
+                .iter()
+                .any(|d| d.id == id && d.state == RunState::Running)
+        };
+        let ended: Vec<String> = self
+            .devices
+            .iter()
+            .filter(|d| d.state == RunState::Running && !still_running(&d.id))
+            .map(|d| d.id.clone())
+            .collect();
+        for id in ended {
+            self.forget_device_errors(&id);
+        }
     }
 
     /// Remembers why devices that just failed did, and forgets devices that
@@ -698,6 +739,50 @@ mod tests {
         s.apply(Event::DeviceCreated(Ok("id".into())));
         assert_eq!(s.device_answers, [false, true]);
         assert_eq!(s.messages.len(), 2, "one banner per failure, no more");
+    }
+
+    #[test]
+    fn a_device_certificate_error_shows_once_and_goes_when_settled() {
+        use aemu_core::{CertCurrency, CertStatus, TrustStore};
+        let mut s = ViewState::new();
+        let with_state = |state: RunState| {
+            let mut d = sample_device();
+            d.state = state;
+            d
+        };
+        let failed = |device: &str| Event::CertFailed {
+            device: Some(device.into()),
+            error: UserError {
+                title: "Couldn't check the certificate on d".into(),
+                next_step: "x".into(),
+                details: "the device didn't run the script".into(),
+            },
+        };
+        let checked = Event::DeviceCert {
+            device: "d".into(),
+            status: CertStatus::Trusted(TrustStore::System),
+            currency: CertCurrency::Current,
+            identity: None,
+            detail: None,
+        };
+        s.apply(Event::Devices(vec![with_state(RunState::Running)]));
+        s.apply(failed("d"));
+        s.apply(failed("d"));
+        assert_eq!(s.messages.len(), 1, "the same error replaces the old one");
+        // The same error for another device is its own banner.
+        s.apply(failed("e"));
+        assert_eq!(s.messages.len(), 2);
+        // A later good check clears that device's error only.
+        s.apply(checked);
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.messages[0].device.as_deref(), Some("e"));
+        // Stopping (or restarting) the device clears its errors.
+        s.apply(failed("d"));
+        s.apply(Event::Error(err("Unrelated")));
+        assert_eq!(s.messages.len(), 3);
+        s.apply(Event::Devices(vec![with_state(RunState::Stopping)]));
+        let left: Vec<_> = s.messages.iter().map(|m| m.device.clone()).collect();
+        assert_eq!(left, [Some("e".to_owned()), None]);
     }
 
     #[test]

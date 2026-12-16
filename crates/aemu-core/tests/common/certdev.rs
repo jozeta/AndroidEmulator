@@ -42,6 +42,12 @@ case "$op" in
   root) echo "root" >> "$D/calls" ;;
   status)
     echo "status" >> "$D/calls"
+    # adbd restarted mid-script: part of the output, no marker, exit 0
+    # (exec-out has no exit status).
+    n=$(cat "$D/status-cut" 2>/dev/null || echo 0)
+    if [ "$n" -gt 0 ]; then
+      echo $((n - 1)) > "$D/status-cut"; echo "tmpfs no"; exit 0
+    fi
     if [ -f "$D/state" ]; then echo "tmpfs yes"; else echo "tmpfs no"; fi
     echo "system 00673b5b.0"
     if [ -f "$D/state" ]; then
@@ -121,7 +127,12 @@ impl FakeDevice {
         std::fs::write(self.dir.join("inject-mode"), mode).unwrap();
     }
 
-    /// The push folder check fails (a planted link, say).
+    /// The next `n` status checks are cut off before the marker, as when
+    /// adbd restarts while the script runs.
+    pub fn cut_status(&self, n: u32) {
+        std::fs::write(self.dir.join("status-cut"), n.to_string()).unwrap();
+    }
+
     /// The push folder check fails: `notdir` (a planted link, say) or
     /// `adberr` (adb itself fails).
     pub fn fail_prep(&self, mode: &str) {

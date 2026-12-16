@@ -121,6 +121,52 @@ fn device_up_injects_when_missing_then_rechecks() {
     );
 }
 
+/// How often the fake adb was asked whether adbd runs as root.
+fn root_checks(h: &Harness) -> usize {
+    let argv = aemu_testkit::scripts::argv(&h.adb_log);
+    argv.windows(2)
+        .filter(|w| w[0] == "'id'" && w[1] == "'-u'")
+        .count()
+}
+
+#[test]
+fn device_up_status_cut_off_by_an_adbd_restart_is_checked_again() {
+    // Right after a (quick) boot adbd restarts (into root, or as the
+    // emulator reconnects it): the status script's exec-out ends early,
+    // without the marker and without an error.
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    dev.cut_status(1);
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    let (status, currency, _, _) = device_cert(&mut h, &id, 1);
+    assert_eq!((status, currency), (TRUSTED, CertCurrency::Current));
+    assert_eq!(dev.calls(), ["status", "status"]);
+    assert!(
+        !h.seen.iter().any(|e| matches!(e, Event::CertFailed { .. })),
+        "no error for a check that worked the second time"
+    );
+    // Root is made sure of again before the second run.
+    assert_eq!(root_checks(&h), 2);
+}
+
+#[test]
+fn a_status_check_cut_off_again_is_reported_once() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    dev.cut_status(10);
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    let (device, error) = cert_failed(&mut h);
+    assert_eq!(device.as_deref(), Some(id.as_str()));
+    assert!(error.details.contains("didn't run the script"), "{error:?}");
+    // A restart doesn't help with this; it was already tried twice.
+    assert!(!error.next_step.contains("Restart the device"), "{error:?}");
+    // One retry, never more.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(dev.calls(), ["status", "status"]);
+}
+
 #[test]
 fn attach_without_grpc_still_runs_device_up() {
     let mut h = Harness::new();
@@ -610,6 +656,13 @@ fn broken_install_output_is_an_error_not_trust() {
             error.title.contains("Couldn't install"),
             "{mode}: {error:?}"
         );
+        // An install is never run twice.
+        let installs = dev
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("inject"))
+            .count();
+        assert_eq!(installs, 1, "{mode}: {:?}", dev.calls());
         assert!(
             !h.seen.iter().any(|e| matches!(
                 e,
