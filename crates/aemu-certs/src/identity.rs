@@ -145,6 +145,11 @@ pub(crate) fn check_stored_name(name: &str) -> Result<(), CertError> {
     if name.chars().count() > STORED_NAME_MAX_CHARS {
         return Err(CertError::InvalidName("The name is too long"));
     }
+    if name.trim() != name {
+        return Err(CertError::InvalidName(
+            "The name starts or ends with a space",
+        ));
+    }
     check_name_chars(name)
 }
 

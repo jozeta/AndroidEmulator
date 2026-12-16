@@ -22,7 +22,10 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::CertError;
-use crate::identity::{CaKey, Identity, IdentityId, IdentityStatus, check_name, check_stored_name};
+use crate::identity::{
+    CaKey, Identity, IdentityId, IdentityStatus, STORED_NAME_MAX_CHARS, check_name,
+    check_stored_name,
+};
 
 /// The metadata file in the certs folder.
 pub const IDENTITIES_FILE: &str = "identities.toml";
@@ -106,7 +109,7 @@ impl CertStore {
                 "An identity with this name already exists",
             ));
         }
-        self.add_new(name.to_owned(), |_, _| {})
+        self.add_new(name.to_owned(), VALIDITY, |_, _| {})
     }
 
     /// Renames an identity (any status). The certificate keeps the name it
@@ -137,8 +140,8 @@ impl CertStore {
             return Err(CertError::NotActive);
         }
         let name = old.name.clone();
-        let rotated_name = self.unique_name(&format!("{name} (rotated {})", local_date()));
-        let new_id = self.add_new(name, |next, _| {
+        let rotated_name = self.rotated_name(&name, &local_date());
+        let new_id = self.add_new(name, VALIDITY, |next, _| {
             next[index].name = rotated_name;
             next[index].status = IdentityStatus::Rotated;
         })?;
@@ -190,7 +193,7 @@ impl CertStore {
             return Ok(active.id.clone());
         }
         let name = self.unique_name(DEFAULT_NAME);
-        self.add_new(name, |_, _| {})
+        self.add_new(name, VALIDITY, |_, _| {})
     }
 
     /// The identity's certificate as PEM (checked against its fingerprint).
@@ -271,6 +274,34 @@ impl CertStore {
             .unwrap_or_else(|| base.to_owned())
     }
 
+    /// `<name> (rotated <date>)`, or with ` 2`, ` 3`, … added, whichever is
+    /// free first. The name part is shortened with `…` so the whole always
+    /// fits [`STORED_NAME_MAX_CHARS`] (a longer name would make the file
+    /// unreadable on the next start).
+    fn rotated_name(&self, name: &str, date: &str) -> String {
+        let candidate = |n: u32| {
+            let suffix = if n < 2 {
+                format!(" (rotated {date})")
+            } else {
+                format!(" (rotated {date}) {n}")
+            };
+            let room = STORED_NAME_MAX_CHARS.saturating_sub(suffix.chars().count());
+            let base = if name.chars().count() <= room {
+                name.to_owned()
+            } else {
+                let mut cut: String = name.chars().take(room.saturating_sub(1)).collect();
+                cut.truncate(cut.trim_end().len());
+                cut.push('…');
+                cut
+            };
+            format!("{base}{suffix}")
+        };
+        (1u32..)
+            .map(candidate)
+            .find(|candidate| !self.name_taken(candidate, None))
+            .unwrap_or_else(|| candidate(1))
+    }
+
     fn pem_path(&self, id: &IdentityId) -> PathBuf {
         self.dir.join(format!("{id}.pem"))
     }
@@ -281,9 +312,10 @@ impl CertStore {
     fn add_new(
         &mut self,
         name: String,
+        validity: Duration,
         change: impl FnOnce(&mut Vec<Identity>, &IdentityId),
     ) -> Result<IdentityId, CertError> {
-        let ca = generate(name)?;
+        let ca = generate(name, validity)?;
         let id = ca.identity.id.clone();
         self.keys.put_new(&id.account(), ca.key.serialized_der())?;
         drop(ca.key);
@@ -346,14 +378,14 @@ impl CertStore {
 /// `CN=AndroidEmulator CA (<name>) <id[0..8]>, O=AndroidEmulator local MITM`,
 /// valid from a day before now for two years, `CA:true, pathlen:0`, key usage
 /// `keyCertSign, cRLSign`, a 16-byte random serial.
-fn generate(name: String) -> Result<NewCa, CertError> {
+fn generate(name: String, validity: Duration) -> Result<NewCa, CertError> {
     let id = IdentityId::random()?;
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .map_err(|e| CertError::Parse(format!("The key can't be generated: {e}")))?;
     let created = OffsetDateTime::now_utc()
         .replace_nanosecond(0)
         .map_err(|_| CertError::Parse("The clock can't be read".into()))?;
-    let expires = created + VALIDITY;
+    let expires = created + validity;
     let mut params = CertificateParams::default();
     params.not_before = created - BACKDATE;
     params.not_after = expires;
@@ -1148,5 +1180,89 @@ mod tests {
             ));
         }
         f.store.create("..a").unwrap();
+    }
+
+    #[test]
+    fn rotating_a_long_stored_name_keeps_the_store_loadable() {
+        let mut f = fixture();
+        let id = f.store.create("Work").unwrap();
+        let path = f.dir.join(IDENTITIES_FILE);
+        let long = "w".repeat(crate::identity::STORED_NAME_MAX_CHARS);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            text.replace("name = \"Work\"", &format!("name = \"{long}\"")),
+        )
+        .unwrap();
+        f.store = f.reopen();
+        let first = f.store.rotate(&id).unwrap();
+        let second = f.store.rotate(&first).unwrap();
+        let reopened = f.reopen();
+        assert_eq!(reopened.list().len(), 3);
+        let suffix = format!(" (rotated {})", today());
+        for identity in reopened.list() {
+            assert!(
+                identity.name.chars().count() <= crate::identity::STORED_NAME_MAX_CHARS,
+                "{}",
+                identity.name
+            );
+            assert_eq!(crate::identity::check_stored_name(&identity.name), Ok(()));
+        }
+        let old = reopened.list().iter().find(|i| i.id == id).unwrap();
+        assert!(old.name.ends_with(&format!("…{suffix}")), "{}", old.name);
+        let mid = reopened.list().iter().find(|i| i.id == first).unwrap();
+        assert!(mid.name.ends_with(&format!("…{suffix} 2")), "{}", mid.name);
+        assert_ne!(old.name, mid.name);
+        let newest = reopened.list().iter().find(|i| i.id == second).unwrap();
+        assert_eq!(newest.name, long);
+    }
+
+    #[test]
+    fn stored_names_with_outer_spaces_are_refused_on_load() {
+        let mut f = fixture();
+        f.store.create("Work").unwrap();
+        let path = f.dir.join(IDENTITIES_FILE);
+        let good = std::fs::read_to_string(&path).unwrap();
+        for bad in [" Work", "Work ", "   "] {
+            let text = good.replace("name = \"Work\"", &format!("name = \"{bad}\""));
+            std::fs::write(&path, &text).unwrap();
+            match CertStore::open(&f.dir, f.keys.clone()) {
+                Err(CertError::Parse(message)) => {
+                    assert!(message.contains(IDENTITIES_FILE), "{message}")
+                }
+                Err(other) => panic!("{bad:?}: {other:?}"),
+                Ok(_) => panic!("{bad:?} opened"),
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn expired_certificate_refuses_to_sign() {
+        let mut f = fixture();
+        // A CA whose notAfter is already past, while the list says it is not.
+        let id = f
+            .store
+            .add_new(
+                "Short".to_owned(),
+                ::time::Duration::seconds(-10),
+                |_, _| {},
+            )
+            .unwrap();
+        let der = f.store.cert_der(&id).unwrap();
+        assert!(
+            parsed(&der).validity().not_after.to_datetime() < ::time::OffsetDateTime::now_utc()
+        );
+        let path = f.dir.join(IDENTITIES_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let shown = f
+            .identity(&id)
+            .expires
+            .format(&::time::format_description::well_known::Rfc3339)
+            .unwrap();
+        std::fs::write(&path, text.replace(&shown, "2099-01-01T00:00:00Z")).unwrap();
+        let reopened = f.reopen();
+        assert!(reopened.list()[0].expires > ::time::OffsetDateTime::now_utc());
+        assert_eq!(reopened.issuer(&id).unwrap_err(), CertError::Expired);
     }
 }
