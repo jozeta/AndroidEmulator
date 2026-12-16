@@ -77,6 +77,22 @@ x509-parser = "0.18"
 # `pbes1` feature: no legacy RC2/3DES; files are written with PBES2
 # (PBKDF2-HMAC-SHA256, AES-256-CBC) and an HMAC-SHA-256 MAC.
 p12-keystore = { version = "0.4", default-features = false }
+# The MITM proxy engine (aemu-proxy). Without its `decoder` feature (no
+# brotli/zstd C code: stored bodies are decoded by us with flate2) and
+# without `rustls-client` (no webpki-roots): we pass our own connector.
+hudsucker = { version = "0.25", default-features = false, features = ["rcgen-ca", "http2"] }
+# The proxy's upstream side (aemu-proxy); all already in the graph through
+# reqwest and hudsucker. `client-proxy` gives hyper-util's CONNECT `Tunnel`.
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "server-auto", "http1", "http2", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "tls12"] }
+http = "1"
+http-body-util = "0.1"
+tower-service = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+# The proxy's end-to-end tests (a local TLS server); already in the graph.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 # dev
 wiremock = "0.6"
 tempfile = "3"

@@ -1,0 +1,574 @@
+//! The proxy engine: one loopback listener per device.
+//!
+//! Each listener is our own accept loop on `127.0.0.1:<port>` that relays
+//! every connection to a hudsucker instance on a second, private loopback
+//! port. The relay gives each TCP connection an id and an `AcceptEvent`
+//! (for the UID-to-package mapping), caps concurrent connections, closes
+//! idle ones, and lets a stop cut every live connection at once (a revoked
+//! CA must not keep intercepting). hudsucker refuses connections that
+//! didn't come through the relay.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use hudsucker::Proxy;
+use hudsucker::hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::server::conn::auto::Builder as ServerBuilder;
+use rcgen::{Issuer, KeyPair};
+use time::OffsetDateTime;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::ca::{LEAF_CACHE, LeafAuthority};
+use crate::check::Checks;
+use crate::dest::Policy;
+use crate::handler::{FlowHandler, ListenerCtx};
+use crate::store::FlowStore;
+use crate::upstream::{Upstream, UpstreamConfig, UpstreamConnector};
+
+/// Accept events waiting for the core; beyond it new ones are dropped.
+const ACCEPT_QUEUE: usize = 1024;
+/// Client connections one listener serves at once; more are closed.
+const MAX_CONNECTIONS: usize = 1024;
+/// A connection with no byte either way for this long is closed.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// A client has this long to send a request's headers.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Request line plus headers (HTTP/1.1), and header list (h2).
+const MAX_HEAD_BYTES: usize = 128 * 1024;
+const MAX_HEADERS: usize = 200;
+const MAX_H2_HEADER_LIST: u32 = 128 * 1024;
+const MAX_H2_STREAMS: u32 = 128;
+/// Default for an intercepted TLS connection without a request.
+const TLS_REJECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle pooled upstream connections close after this (so an upstream
+/// change reaches every connection within it).
+const POOL_IDLE: Duration = Duration::from_secs(30);
+/// Idle pooled upstream connections kept per server.
+const MAX_IDLE_PER_HOST: usize = 16;
+
+/// One accepted TCP connection from a device.
+#[derive(Debug, Clone)]
+pub struct AcceptEvent {
+    pub device: String,
+    pub conn: u64,
+    pub client: SocketAddr,
+    pub at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProxyError {
+    #[error("The proxy can't listen: {0}")]
+    Bind(String),
+    #[error("The certificate identity can't be used: {0}")]
+    Ca(String),
+    #[error("The upstream connection can't be set up: {0}")]
+    Upstream(String),
+}
+
+/// The MITM proxy for every device. Dropping it stops every listener.
+pub struct ProxyEngine {
+    inner: Arc<EngineInner>,
+}
+
+struct EngineInner {
+    store: Arc<FlowStore>,
+    upstream: Arc<Upstream>,
+    policy: Arc<Policy>,
+    checks: Arc<Checks>,
+    accept_tx: mpsc::Sender<AcceptEvent>,
+    next_conn: AtomicU64,
+    tls_timeout_ms: Arc<AtomicU64>,
+    listeners: Mutex<HashMap<String, Running>>,
+}
+
+struct Running {
+    addr: SocketAddr,
+    inner_port: u16,
+    token: CancellationToken,
+    accept: JoinHandle<()>,
+    proxy: JoinHandle<()>,
+    ctx: Arc<ListenerCtx>,
+}
+
+impl std::fmt::Debug for ProxyEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyEngine")
+            .field("listeners", &self.inner.lock_listeners().len())
+            .finish()
+    }
+}
+
+impl EngineInner {
+    fn lock_listeners(&self) -> MutexGuard<'_, HashMap<String, Running>> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl ProxyEngine {
+    /// An engine recording into `store`, and the only receiver of its
+    /// accept events (bounded; events beyond it are dropped).
+    pub fn new(
+        store: Arc<FlowStore>,
+        upstream: UpstreamConfig,
+    ) -> (ProxyEngine, mpsc::Receiver<AcceptEvent>) {
+        let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE);
+        let policy = Arc::new(Policy::default());
+        let engine = ProxyEngine {
+            inner: Arc::new(EngineInner {
+                store,
+                upstream: Arc::new(Upstream::new(upstream, Arc::clone(&policy))),
+                policy,
+                checks: Arc::new(Checks::default()),
+                accept_tx,
+                next_conn: AtomicU64::new(1),
+                tls_timeout_ms: Arc::new(AtomicU64::new(millis(TLS_REJECT_TIMEOUT))),
+                listeners: Mutex::new(HashMap::new()),
+            }),
+        };
+        (engine, accept_rx)
+    }
+
+    /// Starts (or restarts) the device's listener on a free loopback port,
+    /// signing leaves with `issuer` (whose CA certificate expires at
+    /// `ca_expires`; leaves never outlive it).
+    pub async fn start_listener(
+        &self,
+        device: &str,
+        issuer: Issuer<'static, KeyPair>,
+        ca_expires: OffsetDateTime,
+    ) -> Result<u16, ProxyError> {
+        self.start_listener_on(device, issuer, ca_expires, 0).await
+    }
+
+    /// [`start_listener`](Self::start_listener) on `port` (0: any free
+    /// one), for a restart that keeps the device's proxy setting valid. A
+    /// listener the device already has is stopped first.
+    pub async fn start_listener_on(
+        &self,
+        device: &str,
+        issuer: Issuer<'static, KeyPair>,
+        ca_expires: OffsetDateTime,
+        port: u16,
+    ) -> Result<u16, ProxyError> {
+        let ca = LeafAuthority::new(issuer, ca_expires, LEAF_CACHE)?;
+        self.stop_listener(device).await;
+        let public = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .map_err(|e| ProxyError::Bind(e.to_string()))?;
+        let internal = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|e| ProxyError::Bind(e.to_string()))?;
+        let addr = public
+            .local_addr()
+            .map_err(|e| ProxyError::Bind(e.to_string()))?;
+        let inner_addr = internal
+            .local_addr()
+            .map_err(|e| ProxyError::Bind(e.to_string()))?;
+        let inner = &self.inner;
+        let ctx = Arc::new(ListenerCtx::new(
+            device.to_string(),
+            Arc::clone(&inner.store),
+            Arc::clone(&inner.policy),
+            Arc::clone(&inner.checks),
+            Arc::clone(&inner.tls_timeout_ms),
+        ));
+        let token = CancellationToken::new();
+        let proxy = Proxy::builder()
+            .with_listener(internal)
+            .with_ca(ca)
+            .with_http_connector(UpstreamConnector::new(Arc::clone(&inner.upstream)))
+            .with_http_handler(FlowHandler::new(Arc::clone(&ctx)))
+            .with_server(server_builder())
+            .with_client(client_builder())
+            .with_graceful_shutdown(token.clone().cancelled_owned())
+            .build()
+            .map_err(|e| ProxyError::Upstream(e.to_string()))?;
+        inner.policy.add_own_port(addr.port());
+        inner.policy.add_own_port(inner_addr.port());
+        let proxy = tokio::spawn(async move {
+            if let Err(e) = proxy.start().await {
+                tracing::warn!(error = %e, "the proxy stopped with an error");
+            }
+        });
+        let accept = tokio::spawn(accept_loop(AcceptLoop {
+            public,
+            inner_addr,
+            device: device.to_string(),
+            ctx: Arc::clone(&ctx),
+            accept_tx: inner.accept_tx.clone(),
+            next_conn: Arc::clone(inner),
+            token: token.clone(),
+        }));
+        tracing::info!(port = addr.port(), "proxy listener started");
+        let replaced = inner.lock_listeners().insert(
+            device.to_string(),
+            Running {
+                addr,
+                inner_port: inner_addr.port(),
+                token,
+                accept,
+                proxy,
+                ctx,
+            },
+        );
+        // Another start for the same device raced this one: stop it.
+        if let Some(old) = replaced {
+            self.stop_running(old).await;
+        }
+        Ok(addr.port())
+    }
+
+    /// Stops the device's listener and cuts its live connections; the port
+    /// is free again when this returns.
+    pub async fn stop_listener(&self, device: &str) {
+        let running = self.inner.lock_listeners().remove(device);
+        if let Some(running) = running {
+            self.stop_running(running).await;
+            tracing::info!("proxy listener stopped");
+        }
+    }
+
+    async fn stop_running(&self, running: Running) {
+        running.token.cancel();
+        running.accept.abort();
+        running.proxy.abort();
+        let _ = running.accept.await;
+        let _ = running.proxy.await;
+        running.ctx.clear();
+        self.inner.policy.remove_own_port(running.addr.port());
+        self.inner.policy.remove_own_port(running.inner_port);
+    }
+
+    pub fn listener_port(&self, device: &str) -> Option<u16> {
+        self.listener_addr(device).map(|a| a.port())
+    }
+
+    /// The address the device's listener is bound to (always 127.0.0.1).
+    pub fn listener_addr(&self, device: &str) -> Option<SocketAddr> {
+        self.inner.lock_listeners().get(device).map(|r| r.addr)
+    }
+
+    /// New upstream connections use `cfg`. A configuration that can't be
+    /// used (a bad CA file) makes every request fail with the reason.
+    pub fn set_upstream(&self, cfg: UpstreamConfig) {
+        self.inner.upstream.set(cfg);
+    }
+
+    /// Resolves when `https://check.androidemulator.invalid/<nonce>` is
+    /// fetched through any listener. At most 64 checks wait at once.
+    pub fn register_check(&self, nonce: &str) -> oneshot::Receiver<()> {
+        self.inner.checks.register(nonce)
+    }
+
+    /// Allows destinations on this computer's loopback (off by default;
+    /// for tests and local development servers). The engine's own ports,
+    /// the unspecified and the link-local addresses stay refused.
+    pub fn set_allow_loopback(&self, allow: bool) {
+        self.inner.policy.set_allow_loopback(allow);
+    }
+
+    /// Test knob: how long an intercepted TLS connection may stay without
+    /// a request before it counts as rejected (default 10 s).
+    #[doc(hidden)]
+    pub fn set_tls_reject_timeout(&self, timeout: Duration) {
+        self.inner
+            .tls_timeout_ms
+            .store(millis(timeout), Ordering::Relaxed);
+    }
+
+    /// Test knob: off, servers are checked against the extra roots only
+    /// (tests must not consult the OS trust store).
+    #[doc(hidden)]
+    pub fn set_os_trust(&self, on: bool) {
+        self.inner.upstream.set_os_trust(on);
+    }
+}
+
+impl Drop for ProxyEngine {
+    fn drop(&mut self) {
+        for (_, running) in self.inner.lock_listeners().drain() {
+            running.token.cancel();
+            running.accept.abort();
+            running.proxy.abort();
+            running.ctx.clear();
+        }
+    }
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The server side towards the device: header size and count caps, a
+/// header timeout (slowloris), bounded h2 streams.
+fn server_builder() -> ServerBuilder<TokioExecutor> {
+    let mut b = ServerBuilder::new(TokioExecutor::new());
+    b.http1()
+        .title_case_headers(true)
+        .preserve_header_case(true)
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT)
+        .max_buf_size(MAX_HEAD_BYTES)
+        .max_headers(MAX_HEADERS);
+    b.http2()
+        .timer(TokioTimer::new())
+        .max_header_list_size(MAX_H2_HEADER_LIST)
+        .max_concurrent_streams(MAX_H2_STREAMS);
+    b
+}
+
+/// The client side towards servers.
+fn client_builder() -> hyper_util::client::legacy::Builder {
+    let mut b = Client::builder(TokioExecutor::new());
+    b.http1_title_case_headers(true)
+        .http1_preserve_header_case(true)
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(POOL_IDLE)
+        .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
+        .timer(TokioTimer::new());
+    b
+}
+
+struct AcceptLoop {
+    public: TcpListener,
+    inner_addr: SocketAddr,
+    device: String,
+    ctx: Arc<ListenerCtx>,
+    accept_tx: mpsc::Sender<AcceptEvent>,
+    next_conn: Arc<EngineInner>,
+    token: CancellationToken,
+}
+
+async fn accept_loop(l: AcceptLoop) {
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        let accepted = tokio::select! {
+            r = l.public.accept() => r,
+            () = l.token.cancelled() => break,
+        };
+        let (client, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Out of file descriptors and the like: don't spin.
+                tracing::warn!(error = %e, "the proxy could not accept a connection");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+            tracing::warn!("too many proxy connections; one was closed");
+            continue;
+        }
+        let conn = l.next_conn.next_conn.fetch_add(1, Ordering::Relaxed);
+        let _ = l.accept_tx.try_send(AcceptEvent {
+            device: l.device.clone(),
+            conn,
+            client: peer,
+            at: Instant::now(),
+        });
+        active.fetch_add(1, Ordering::SeqCst);
+        let guard = ActiveGuard(Arc::clone(&active));
+        tokio::spawn(relay(
+            client,
+            l.inner_addr,
+            conn,
+            Arc::clone(&l.ctx),
+            l.token.clone(),
+            guard,
+        ));
+    }
+}
+
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Copies one client connection to hudsucker and back until either side
+/// closes, it idles out, or the listener stops.
+async fn relay(
+    mut client: TcpStream,
+    inner_addr: SocketAddr,
+    conn: u64,
+    ctx: Arc<ListenerCtx>,
+    token: CancellationToken,
+    _guard: ActiveGuard,
+) {
+    let Ok(Ok(inner)) =
+        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(inner_addr)).await
+    else {
+        return;
+    };
+    let Ok(relay_addr) = inner.local_addr() else {
+        return;
+    };
+    let _ = client.set_nodelay(true);
+    let _ = inner.set_nodelay(true);
+    ctx.opened(relay_addr, conn);
+    let activity = Arc::new(AtomicU64::new(0));
+    let start = tokio::time::Instant::now();
+    let mut inner = Tracked {
+        io: inner,
+        activity: Arc::clone(&activity),
+        start,
+    };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut inner) => {}
+        () = idle_watch(&activity, start) => {}
+        () = token.cancelled() => {}
+    }
+    ctx.closed(relay_addr, conn);
+}
+
+/// Returns once nothing moved for `IDLE_TIMEOUT`.
+async fn idle_watch(activity: &AtomicU64, start: tokio::time::Instant) {
+    loop {
+        let last = start + Duration::from_millis(activity.load(Ordering::Relaxed));
+        let deadline = last + IDLE_TIMEOUT;
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep_until(deadline).await;
+    }
+}
+
+/// The relay's inner socket, noting when bytes move either way.
+struct Tracked {
+    io: TcpStream,
+    activity: Arc<AtomicU64>,
+    start: tokio::time::Instant,
+}
+
+impl Tracked {
+    fn touch(&self) {
+        self.activity
+            .store(millis(self.start.elapsed()), Ordering::Relaxed);
+    }
+}
+
+impl AsyncRead for Tracked {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let res = Pin::new(&mut this.io).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.touch();
+        }
+        res
+    }
+}
+
+impl AsyncWrite for Tracked {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let res = Pin::new(&mut this.io).poll_write(cx, data);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
+            this.touch();
+        }
+        res
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::flow::StoreLimits;
+
+    fn issuer() -> (Issuer<'static, KeyPair>, OffsetDateTime) {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        let expires = OffsetDateTime::now_utc() + time::Duration::days(30);
+        params.not_after = expires;
+        let cert = params.self_signed(&key).unwrap();
+        (Issuer::from_ca_cert_der(cert.der(), key).unwrap(), expires)
+    }
+
+    async fn engine() -> (tempfile::TempDir, ProxyEngine, u16) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FlowStore::new(
+            dir.path().join("flows"),
+            StoreLimits::default(),
+        ));
+        let (engine, _rx) = ProxyEngine::new(store, UpstreamConfig::default());
+        engine.set_os_trust(false);
+        let (issuer, expires) = issuer();
+        let port = engine.start_listener("d", issuer, expires).await.unwrap();
+        (dir, engine, port)
+    }
+
+    async fn read_some(tcp: &mut TcpStream) -> Vec<u8> {
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        buf.truncate(n);
+        buf
+    }
+
+    #[tokio::test]
+    async fn the_inner_port_refuses_direct_clients() {
+        let (_dir, engine, _port) = engine().await;
+        let inner = engine.inner.lock_listeners()["d"].inner_port;
+        let mut tcp = TcpStream::connect(("127.0.0.1", inner)).await.unwrap();
+        tcp.write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let reply = read_some(&mut tcp).await;
+        assert!(reply.starts_with(b"HTTP/1.1 403"), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn stop_cuts_live_connections() {
+        let (_dir, engine, port) = engine().await;
+        let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        engine.stop_listener("d").await;
+        assert!(
+            read_some(&mut tcp).await.is_empty(),
+            "the connection is closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_engine_frees_the_port() {
+        let (_dir, engine, port) = engine().await;
+        drop(engine);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
+}

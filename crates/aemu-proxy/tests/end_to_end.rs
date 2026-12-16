@@ -1,0 +1,611 @@
+//! The proxy engine end to end, all on 127.0.0.1: a reqwest client sends
+//! through a listener to local test servers. No request leaves the machine,
+//! and the OS trust store is never consulted (the engine runs with
+//! `set_os_trust(false)` and the test CA as an extra root).
+
+mod support;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aemu_proxy::{
+    AcceptEvent, BodyForm, CHECK_HOST, FlowDetail, FlowState, FlowStore, Protocol, ProxyEngine,
+    Side, StoreLimits, UpstreamConfig, tls_rejected_label,
+};
+use support::{TestCa, eventually};
+use tokio::sync::mpsc::Receiver;
+
+const DEVICE: &str = "Pixel_Research";
+
+struct Rig {
+    engine: ProxyEngine,
+    accepts: Receiver<AcceptEvent>,
+    store: Arc<FlowStore>,
+    proxy_ca: TestCa,
+    server_ca: TestCa,
+    port: u16,
+    _dir: tempfile::TempDir,
+}
+
+fn trusted_upstream(server_ca: &TestCa) -> UpstreamConfig {
+    UpstreamConfig {
+        proxy: None,
+        extra_roots_pem: Some(server_ca.pem.as_bytes().to_vec()),
+        accept_invalid: false,
+    }
+}
+
+async fn rig_with(limits: StoreLimits, upstream: Option<UpstreamConfig>) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FlowStore::new(dir.path().join("flows"), limits));
+    let server_ca = TestCa::new("Test upstream CA");
+    let proxy_ca = TestCa::new("Test proxy CA");
+    let cfg = upstream.unwrap_or_else(|| trusted_upstream(&server_ca));
+    let (engine, accepts) = ProxyEngine::new(Arc::clone(&store), cfg);
+    engine.set_os_trust(false);
+    engine.set_allow_loopback(true);
+    let port = engine
+        .start_listener(DEVICE, proxy_ca.issuer(), proxy_ca.expires)
+        .await
+        .unwrap();
+    Rig {
+        engine,
+        accepts,
+        store,
+        proxy_ca,
+        server_ca,
+        port,
+        _dir: dir,
+    }
+}
+
+async fn rig() -> Rig {
+    rig_with(StoreLimits::default(), None).await
+}
+
+impl Rig {
+    fn client(&self) -> reqwest::Client {
+        self.client_builder().build().unwrap()
+    }
+
+    fn client_builder(&self) -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", self.port)).unwrap())
+            .tls_certs_only([self.proxy_ca.reqwest_cert()])
+            .timeout(Duration::from_secs(30))
+    }
+
+    /// The only flow, once it has finished.
+    async fn finished_flow(&self) -> FlowDetail {
+        self.finished_flows(1).await.remove(0)
+    }
+
+    async fn finished_flows(&self, n: usize) -> Vec<FlowDetail> {
+        let store = Arc::clone(&self.store);
+        eventually(20, move || {
+            let pull = store.summaries_since(0, 100);
+            let done: Vec<_> = pull
+                .rows
+                .iter()
+                .filter(|r| r.state != FlowState::Pending)
+                .map(|r| store.detail(r.id).unwrap())
+                .collect();
+            (done.len() >= n).then_some(done)
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn listener_binds_loopback_only() {
+    let rig = rig().await;
+    assert_eq!(rig.engine.listener_port(DEVICE), Some(rig.port));
+    let addr = rig.engine.listener_addr(DEVICE).unwrap();
+    assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], rig.port)));
+    tokio::net::TcpStream::connect(addr).await.unwrap();
+    if let Some(lan) = support::non_loopback_addr(rig.port) {
+        let reached =
+            tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(lan)).await;
+        assert!(
+            !matches!(reached, Ok(Ok(_))),
+            "the listener must not answer on {lan}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_get_is_recorded() {
+    let rig = rig().await;
+    let server = support::http_server().await;
+    let res = rig
+        .client()
+        .get(format!("http://127.0.0.1:{}/hello?q=1", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "hello");
+    let flow = rig.finished_flow().await;
+    let s = &flow.summary;
+    assert_eq!(s.method, "GET");
+    assert_eq!(s.scheme, "http");
+    assert_eq!(s.host, "127.0.0.1");
+    assert_eq!(s.path, "/hello?q=1");
+    assert_eq!(s.status, Some(200));
+    assert_eq!(s.res_size, 5);
+    assert_eq!(s.req_size, 0);
+    assert!(s.duration_ms.is_some());
+    assert_eq!(s.device, DEVICE);
+    assert_eq!(s.protocol, Some(Protocol::Http1));
+    assert_eq!(s.state, FlowState::Complete);
+    assert_eq!(
+        rig.store
+            .body(s.id, Side::Response, BodyForm::Raw, 0, 100)
+            .unwrap(),
+        b"hello"
+    );
+}
+
+#[tokio::test]
+async fn https_get_is_intercepted_and_recorded() {
+    let rig = rig().await;
+    let server = support::https_server(&rig.server_ca).await;
+    let res = rig
+        .client()
+        .get(format!("https://localhost:{}/hello", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "hello");
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.scheme, "https");
+    assert_eq!(flow.summary.host, "localhost");
+    assert_eq!(flow.summary.path, "/hello");
+    assert_eq!(flow.summary.status, Some(200));
+    assert_eq!(flow.summary.state, FlowState::Complete);
+    assert_eq!(server.hits(), 1);
+}
+
+#[tokio::test]
+async fn h2_is_recorded_as_h2() {
+    let rig = rig().await;
+    let server = support::https_server(&rig.server_ca).await;
+    let client = rig
+        .client_builder()
+        .http2_prior_knowledge()
+        .build()
+        .unwrap();
+    let res = client
+        .get(format!("https://localhost:{}/hello", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.version(), reqwest::Version::HTTP_2);
+    assert_eq!(res.status(), 200);
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.protocol, Some(Protocol::Http2));
+    assert_eq!(flow.summary.status, Some(200));
+}
+
+#[tokio::test]
+async fn untrusted_upstream_is_an_error_flow() {
+    let cfg = UpstreamConfig::default();
+    let rig = rig_with(StoreLimits::default(), Some(cfg)).await;
+    let server = support::https_server(&rig.server_ca).await;
+    let res = rig
+        .client()
+        .get(format!("https://localhost:{}/hello", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 502);
+    let flow = rig.finished_flow().await;
+    match &flow.summary.state {
+        FlowState::Error(text) => assert!(text.contains("certificate"), "{text}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    assert_eq!(server.hits(), 0);
+}
+
+#[tokio::test]
+async fn accept_invalid_upstream_allows_it() {
+    let cfg = UpstreamConfig {
+        accept_invalid: true,
+        ..UpstreamConfig::default()
+    };
+    let rig = rig_with(StoreLimits::default(), Some(cfg)).await;
+    let server = support::https_server(&rig.server_ca).await;
+    let res = rig
+        .client()
+        .get(format!("https://localhost:{}/hello", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(rig.finished_flow().await.summary.status, Some(200));
+}
+
+#[tokio::test]
+async fn set_upstream_applies_to_new_connections() {
+    let rig = rig_with(StoreLimits::default(), Some(UpstreamConfig::default())).await;
+    let server = support::https_server(&rig.server_ca).await;
+    rig.engine.set_upstream(trusted_upstream(&rig.server_ca));
+    let res = rig
+        .client()
+        .get(format!("https://localhost:{}/hello", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+#[tokio::test]
+async fn upstream_proxy_chaining_uses_connect() {
+    let rig = rig().await;
+    let server = support::https_server(&rig.server_ca).await;
+    let plain = support::http_server().await;
+    let upstream = support::connect_proxy().await;
+    rig.engine.set_upstream(UpstreamConfig {
+        proxy: Some(("127.0.0.1".into(), upstream.port)),
+        ..trusted_upstream(&rig.server_ca)
+    });
+    let client = rig.client();
+    let res = client
+        .get(format!("https://localhost:{}/hello", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = client
+        .get(format!("http://127.0.0.1:{}/hello", plain.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(upstream.hits(), 2, "both went through a CONNECT tunnel");
+    assert_eq!(server.hits(), 1);
+    assert_eq!(plain.hits(), 1);
+}
+
+#[tokio::test]
+async fn post_body_is_teed_and_forwarded_intact() {
+    let rig = rig().await;
+    let server = support::https_server(&rig.server_ca).await;
+    let body: Vec<u8> = (0..3 * 1024 * 1024u32)
+        .map(|i| (i * 7 % 251) as u8)
+        .collect();
+    let want = support::sha256_hex(&body);
+    let res = rig
+        .client()
+        .post(format!("https://localhost:{}/echo-hash", server.port))
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.text().await.unwrap(), want, "the server got it intact");
+    let flow = rig.finished_flow().await;
+    rig.store.sync();
+    let flow = rig.store.detail(flow.summary.id).unwrap();
+    assert_eq!(flow.summary.req_size, body.len() as u64);
+    assert_eq!(flow.req_body.len, body.len() as u64);
+    assert_eq!(flow.req_body.sha256.as_deref(), Some(want.as_str()));
+    assert!(!flow.req_body.truncated);
+}
+
+#[tokio::test]
+async fn gzip_bomb_is_forwarded_unchanged_and_stored_raw() {
+    let rig = rig().await;
+    let server = support::http_server().await;
+    let bomb = support::gzip_bomb();
+    assert!(bomb.len() < 2 * 1024 * 1024, "about 1 MiB: {}", bomb.len());
+    let res = rig
+        .client()
+        .get(format!("http://127.0.0.1:{}/bomb", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.headers()["content-encoding"], "gzip");
+    let got = res.bytes().await.unwrap();
+    assert!(got.as_ref() == bomb, "the client gets the compressed bytes");
+    let flow = rig.finished_flow().await;
+    rig.store.sync();
+    let flow = rig.store.detail(flow.summary.id).unwrap();
+    assert_eq!(flow.res_body.len, bomb.len() as u64);
+    assert_eq!(flow.res_body.encoding.as_deref(), Some("gzip"));
+    assert_eq!(flow.res_body.decoded, None, "nothing is decoded on the way");
+    let stored = rig
+        .store
+        .body(flow.summary.id, Side::Response, BodyForm::Raw, 0, 4 << 20)
+        .unwrap();
+    assert!(
+        stored == bomb,
+        "the stored raw body is the compressed bytes"
+    );
+}
+
+#[tokio::test]
+async fn endless_stream_does_not_grow_memory() {
+    let limits = StoreLimits {
+        max_body: 1024 * 1024,
+        ..StoreLimits::default()
+    };
+    let rig = rig_with(limits.clone(), None).await;
+    let server = support::http_server().await;
+    let mut res = rig
+        .client()
+        .get(format!("http://127.0.0.1:{}/endless", server.port))
+        .send()
+        .await
+        .unwrap();
+    let mut seen = 0u64;
+    while let Some(chunk) = res.chunk().await.unwrap() {
+        seen += chunk.len() as u64;
+    }
+    assert_eq!(
+        seen,
+        support::ENDLESS_TOTAL,
+        "the stream reaches the client"
+    );
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.res_size, support::ENDLESS_TOTAL);
+    assert!(flow.res_body.len <= limits.max_body);
+    assert!(flow.res_body.truncated);
+}
+
+#[tokio::test]
+async fn one_accept_event_per_connection() {
+    let mut rig = rig().await;
+    let server = support::http_server().await;
+    let client = rig.client();
+    for _ in 0..2 {
+        let res = client
+            .get(format!("http://127.0.0.1:{}/hello", server.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.text().await.unwrap(), "hello");
+    }
+    let flows = rig.finished_flows(2).await;
+    let event = tokio::time::timeout(Duration::from_secs(5), rig.accepts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.device, DEVICE);
+    assert!(event.client.ip().is_loopback());
+    assert!(rig.accepts.try_recv().is_err(), "one event per connection");
+    assert!(flows.iter().all(|f| f.summary.conn == event.conn));
+}
+
+#[tokio::test]
+async fn tls_rejected_by_client_becomes_a_flow() {
+    let rig = rig().await;
+    rig.engine.set_tls_reject_timeout(Duration::from_secs(1));
+    let server = support::https_server(&rig.server_ca).await;
+    // A client that doesn't trust the proxy's CA (like an app with pinning).
+    let other = TestCa::new("Some other CA");
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", rig.port)).unwrap())
+        .tls_certs_only([other.reqwest_cert()])
+        .build()
+        .unwrap();
+    let res = client
+        .get(format!("https://localhost:{}/hello", server.port))
+        .send()
+        .await;
+    assert!(res.is_err());
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.state, FlowState::TlsRejected);
+    assert_eq!(flow.summary.host, "localhost");
+    assert_eq!(flow.summary.protocol, None);
+    assert_eq!(server.hits(), 0);
+}
+
+#[tokio::test]
+async fn silent_tls_connection_becomes_tls_rejected_after_the_timer() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rig = rig().await;
+    rig.engine
+        .set_tls_reject_timeout(Duration::from_millis(500));
+    // re-start so the listener takes the shorter timer
+    let port = rig
+        .engine
+        .start_listener(DEVICE, rig.proxy_ca.issuer(), rig.proxy_ca.expires)
+        .await
+        .unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    tcp.write_all(b"CONNECT localhost:443 HTTP/1.1\r\nHost: localhost:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 1024];
+    let n = tcp.read(&mut buf).await.unwrap();
+    assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            rig.proxy_ca.der.clone(),
+        ))
+        .unwrap();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    // The handshake worked; the client sends nothing.
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.state, FlowState::TlsRejected);
+    assert_eq!(flow.summary.host, "localhost");
+    drop(tls);
+}
+
+#[test]
+fn ct_label_on_api_37_with_system_trust() {
+    let ct = "Likely blocked by Certificate Transparency (Android 17)";
+    let rejected = "Client rejected the certificate (pinning or untrusted CA)";
+    assert_eq!(tls_rejected_label(37, true), ct);
+    assert_eq!(tls_rejected_label(38, true), ct);
+    assert_eq!(tls_rejected_label(37, false), rejected);
+    assert_eq!(tls_rejected_label(36, true), rejected);
+}
+
+#[tokio::test]
+async fn check_host_is_answered_locally() {
+    let rig = rig().await;
+    let nonce = "n0nce-123";
+    let seen = rig.engine.register_check(nonce);
+    let res = rig
+        .client()
+        .get(format!("https://{CHECK_HOST}/{nonce}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    let text = res.text().await.unwrap();
+    assert!(
+        text.len() < 1024 && text.contains("AndroidEmulator"),
+        "{text}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), seen)
+        .await
+        .unwrap()
+        .unwrap();
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.host, CHECK_HOST);
+    assert_eq!(flow.summary.status, Some(200));
+}
+
+#[tokio::test]
+async fn unknown_check_nonce_does_not_resolve_another() {
+    let rig = rig().await;
+    let mut seen = rig.engine.register_check("right");
+    let res = rig
+        .client()
+        .get(format!("https://{CHECK_HOST}/wrong"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(seen.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn stop_listener_frees_the_port() {
+    let rig = rig().await;
+    rig.engine.stop_listener(DEVICE).await;
+    assert_eq!(rig.engine.listener_port(DEVICE), None);
+    std::net::TcpListener::bind(("127.0.0.1", rig.port)).expect("the port is free again");
+}
+
+#[tokio::test]
+async fn restart_on_the_same_port_and_replace() {
+    let rig = rig().await;
+    rig.engine.stop_listener(DEVICE).await;
+    let port = rig
+        .engine
+        .start_listener_on(
+            DEVICE,
+            rig.proxy_ca.issuer(),
+            rig.proxy_ca.expires,
+            rig.port,
+        )
+        .await
+        .unwrap();
+    assert_eq!(port, rig.port);
+    // A second start for the same device replaces the first (same port).
+    let again = rig
+        .engine
+        .start_listener_on(
+            DEVICE,
+            rig.proxy_ca.issuer(),
+            rig.proxy_ca.expires,
+            rig.port,
+        )
+        .await
+        .unwrap();
+    assert_eq!(again, rig.port);
+    let server = support::http_server().await;
+    let res = rig
+        .client()
+        .get(format!("http://127.0.0.1:{}/hello", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+#[tokio::test]
+async fn expired_ca_cannot_start() {
+    let rig = rig().await;
+    let past = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+    let err = rig
+        .engine
+        .start_listener("other", rig.proxy_ca.issuer(), past)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, aemu_proxy::ProxyError::Ca(_)), "{err:?}");
+}
+
+/// The host's own services (the private adb port, the emulator's gRPC, our
+/// own listeners) must not be reachable through the proxy.
+#[tokio::test]
+async fn host_loopback_and_link_local_are_refused() {
+    let rig = rig().await;
+    rig.engine.set_allow_loopback(false);
+    let http = support::http_server().await;
+    let https = support::https_server(&rig.server_ca).await;
+    let client = rig.client();
+    for url in [
+        format!("http://127.0.0.1:{}/hello", http.port),
+        format!("http://127.1.2.3:{}/hello", http.port),
+        format!("http://localhost:{}/hello", http.port),
+        format!("http://[::1]:{}/hello", http.port),
+        format!("http://[::ffff:127.0.0.1]:{}/hello", http.port),
+        format!("http://0.0.0.0:{}/hello", http.port),
+        "http://169.254.169.254/latest".to_string(),
+    ] {
+        let res = client.get(&url).send().await.unwrap();
+        assert_eq!(res.status(), 403, "{url}");
+    }
+    // CONNECT to the host is refused too.
+    let res = client
+        .get(format!("https://localhost:{}/hello", https.port))
+        .send()
+        .await;
+    assert!(res.is_err(), "CONNECT to localhost must fail");
+    assert_eq!(http.hits(), 0);
+    assert_eq!(https.hits(), 0);
+    let flows = rig.finished_flows(8).await;
+    for f in &flows {
+        match &f.summary.state {
+            FlowState::Error(text) => assert!(text.contains("refused"), "{text}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn own_listener_port_is_refused_even_with_loopback_allowed() {
+    let rig = rig().await;
+    let res = rig
+        .client()
+        .get(format!("http://127.0.0.1:{}/hello", rig.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+}

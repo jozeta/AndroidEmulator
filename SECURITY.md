@@ -109,6 +109,45 @@ Bounded buffers (every untrusted stream or result has a cap; past it the data is
 
 The private adb server listens on 127.0.0.1 only, on a free port picked at every start (a port that already answers is never used, so another local user can't pass off a server of their own as ours, apart from a race between checking the port and adb binding it), but on a shared computer other local users can connect to it, the same as with the standard adb server on port 5037.
 
+### Traffic proxy
+
+The proxy (one listener per device) is a man-in-the-middle by design: it decrypts the device's TLS
+with leaf certificates signed by the device's CA.
+
+- **Loopback only.** Each listener binds `127.0.0.1` on a free port (a test asserts the bound
+  address). It relays every connection to its own hudsucker instance on a second loopback port,
+  which answers only connections that came through the relay. A listener is stopped, and its live
+  connections are cut, when the device's proxy is turned off or the engine is dropped. Like the adb
+  server, other local users on a shared computer can connect to a running listener.
+- **No way back into the host.** Apps on the device must not reach the host's own services (the
+  private adb server, the emulator's gRPC and console, our listeners) through the proxy. Requests
+  and CONNECTs to loopback (127.0.0.0/8, ::1, `localhost`), the unspecified addresses (0.0.0.0/8,
+  ::), link-local addresses (169.254.0.0/16, fe80::/10, which includes cloud metadata services)
+  and their IPv4-mapped forms are refused with 403 and recorded as refused. Names are resolved by
+  the proxy itself and every address is checked before it connects. Two hudsucker paths connect
+  without our connector (a CONNECT tunnel that carries neither TLS nor HTTP, and WebSocket
+  upgrades); for those the name is looked up and checked first, which leaves a DNS-rebinding race
+  between that lookup and hudsucker's own. With an upstream proxy, names other than `localhost`
+  are resolved by that proxy.
+- **Leaf certificates.** Each listener has its own leaf key (P-256, in memory only; never the
+  CA's key). Leaves carry the Authority Key Identifier, `serverAuth`, the host as a DNS or IP
+  name, and never outlive the CA (at most a year). At most 1,000 are cached per listener.
+- **Connection limits.** 1,024 connections per listener; 30 seconds to send request headers;
+  128 KiB and 200 headers per HTTP/1.1 request head; 128 KiB header lists and 128 streams per h2
+  connection; a connection idle for 5 minutes is closed.
+- **Bodies are forwarded unchanged** (a gzip body stays compressed for the app) and stored raw
+  within the flow store's caps; nothing is decoded on the forward path, so a compression bomb
+  costs nothing there.
+- **Upstream TLS** uses rustls with aws-lc-rs and the OS trust store, plus an imported upstream CA
+  (at most 1 MiB of PEM; a file that can't be used makes every request fail with the reason rather
+  than fall back). "Accept invalid upstream certificates" turns certificate checks off for servers
+  (handshake signatures are still checked); it is off by default.
+- **The check host** `check.androidemulator.invalid` is answered by the proxy itself and never
+  resolved or forwarded.
+- **Logs** carry hosts and statuses only, never paths, headers or bodies. hudsucker's own spans
+  hold full URIs; they are INFO-level and the app logs dependencies from WARN, so they don't reach
+  the log file.
+
 ### Top risks
 
 - Untrusted device or download data handled as trusted: validate it where it comes in.

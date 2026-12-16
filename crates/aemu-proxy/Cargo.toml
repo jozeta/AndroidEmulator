@@ -9,12 +9,28 @@ publish.workspace = true
 aemu-platform = { path = "../aemu-platform" }
 aws-lc-rs = { workspace = true }
 hex = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hudsucker = { workspace = true }
+hyper = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tower-service = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
+reqwest = { workspace = true, features = ["http2"] }
 tempfile = { workspace = true }
+tokio-rustls = { workspace = true }
+x509-parser = { workspace = true }
 
 [lints]
 workspace = true
