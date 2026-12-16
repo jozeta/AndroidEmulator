@@ -602,19 +602,15 @@ enum Apply {
     Always,
 }
 
-/// A device came up (started, attached, or a snapshot was loaded): a
+/// A device came up (started, attached, or a snapshot was loaded): every
 /// Research device is checked after boot and its certificate installed if
 /// needed; one without an identity (or with a rotated, revoked or removed
-/// one) still gets every certificate of ours removed. Nothing happens
-/// before the first identity was ever created, and none is created here.
-/// A Play Store device with an identity is reported as unknown until
-/// Verify. Runs in the background.
+/// one) only gets certificates of ours removed, and only when the check
+/// finds one. No identity is created here. A Play Store device with an
+/// identity is reported as unknown until Verify; one without gets no call
+/// at all. Runs in the background.
 pub(crate) fn on_device_up(core: &SharedCore, id: &str) {
     let has_identity = identity_for(&core.settings(), id).is_some();
-    // Before the first identity there is nothing of ours on any device.
-    if !has_identity && !core.paths.certs.join(aemu_certs::IDENTITIES_FILE).exists() {
-        return;
-    }
     let (core, id) = (core.clone(), id.to_owned());
     tokio::spawn(async move {
         if let Err(e) = device_up(&core, &id, has_identity).await
@@ -875,10 +871,36 @@ async fn run_script(
     })
 }
 
-/// Creates the push folder (as root) and checks, in the same call, that it
-/// is a real folder and not a link, right before the push.
-const PREPARE_PUSH_SH: &str =
-    r#"mkdir -p -- "$1" && [ -d "$1" ] && [ ! -L "$1" ] && printf %s "$2""#;
+/// Checks, as root, in one call right before the push, that the push folder
+/// can be used: prints `root` (not root), `mkdir` (can't create it) or
+/// `notdir` (a link or not a folder), then the marker `$2`.
+const PREPARE_PUSH_SH: &str = r#"if [ "$(id -u)" != 0 ]; then echo root
+elif ! mkdir -p -- "$1" 2>/dev/null; then echo mkdir
+elif [ ! -d "$1" ] || [ -L "$1" ]; then echo notdir
+fi
+printf %s "$2""#;
+
+/// Runs [`PREPARE_PUSH_SH`]; the error says what failed.
+async fn prepare_push(adb: &Adb, serial: &str) -> Result<(), String> {
+    let marker = crate::tools::fresh_marker();
+    let args = ["sh", "-c", PREPARE_PUSH_SH, "sh", PUSH_DIR, &marker];
+    let out = adb
+        .exec_out_bytes(serial, &args, 1024, STATUS_TIMEOUT)
+        .await
+        .map_err(|e| format!("adb failed while checking {PUSH_DIR}: {e}"))?;
+    let Some(answer) = crate::tools::read_marked(out.bytes, &marker) else {
+        return Err(format!(
+            "the device didn't run the check of {PUSH_DIR} (no shell?)"
+        ));
+    };
+    match String::from_utf8_lossy(&answer).trim() {
+        "" => Ok(()),
+        "root" => Err(format!("{PUSH_DIR} can't be checked: no root")),
+        "mkdir" => Err(format!("{PUSH_DIR} couldn't be created")),
+        "notdir" => Err(format!("{PUSH_DIR} on the device isn't a plain folder")),
+        other => Err(format!("the check of {PUSH_DIR} answered: {other}")),
+    }
+}
 
 /// Pushes `push` (the bytes of the first `wanted` certificate, when the
 /// device should hold one) and runs the install script. A failed step is the error, in words.
@@ -896,20 +918,9 @@ async fn inject(
     if let Some(bytes) = push
         && let Some(cert) = wanted.first()
     {
-        let marker = crate::tools::fresh_marker();
-        let args: Vec<String> = ["sh", "-c", PREPARE_PUSH_SH, "sh", PUSH_DIR, &marker]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        run_script(adb, serial, &args, &marker, 1024, STATUS_TIMEOUT)
+        prepare_push(adb, serial)
             .await
-            .map_err(|_| {
-                uerr(
-                    &title,
-                    again,
-                    format!("{PUSH_DIR} on the device isn't a plain folder"),
-                )
-            })?;
+            .map_err(|details| uerr(&title, again, details))?;
         adb.push_bytes(serial, &cert.file_name, bytes, PUSH_DIR)
             .await
             .map_err(|e| uerr(&title, again, e.to_string()))?;

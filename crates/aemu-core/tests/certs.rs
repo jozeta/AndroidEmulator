@@ -38,7 +38,11 @@ case "$op" in
   push) echo "push $pushed" >> "$D/calls" ;;
   prep)
     echo "prep" >> "$D/calls"
-    [ -f "$D/prep-fails" ] || printf %s "$marker" ;;
+    case "$(cat "$D/prep-mode" 2>/dev/null)" in
+      notdir) echo notdir ;;
+      adberr) echo "error: device offline" >&2; exit 1 ;;
+    esac
+    printf %s "$marker" ;;
   root) echo "root" >> "$D/calls" ;;
   status)
     echo "status" >> "$D/calls"
@@ -122,8 +126,10 @@ impl FakeDevice {
     }
 
     /// The push folder check fails (a planted link, say).
-    fn fail_prep(&self) {
-        std::fs::write(self.dir.join("prep-fails"), "").unwrap();
+    /// The push folder check fails: `notdir` (a planted link, say) or
+    /// `adberr` (adb itself fails).
+    fn fail_prep(&self, mode: &str) {
+        std::fs::write(self.dir.join("prep-mode"), mode).unwrap();
     }
 
     fn calls(&self) -> Vec<String> {
@@ -544,7 +550,7 @@ fn identities_event_has_no_key_material() {
         format!("{:?}", &der[der.len() - 32..]),
         password.to_owned(),
     ];
-    let mut events: Vec<String> = h
+    let events: Vec<String> = h
         .seen
         .iter()
         .filter(|e| {
@@ -557,9 +563,12 @@ fn identities_event_has_no_key_material() {
         .collect();
     assert!(events.len() >= 3);
     // The core's harness has no log file; scan it when there is one.
-    if let Ok(log) = std::fs::read_to_string(h.paths.root.join("logs").join("app.log")) {
-        events.push(log);
-    }
+    // The log file is the app's (`aemu-app` `logging.rs`); the core writes
+    // none. Should it ever, this test must scan it.
+    assert!(
+        !h.paths.root.join("logs").join("app.log").exists(),
+        "the core now writes app.log: add it to the scan"
+    );
     for event in &events {
         for canary in &canaries {
             assert!(!event.contains(canary.as_str()), "key material in {event}");
@@ -780,11 +789,12 @@ fn broken_install_output_is_an_error_not_trust() {
 fn a_planted_push_folder_is_refused_before_the_push() {
     let mut h = Harness::new();
     let dev = FakeDevice::new(&h);
-    dev.fail_prep();
+    dev.fail_prep("notdir");
     let a = new_identity(&h, "Lab");
     let id = running_research(&mut h, &dev, &a, &[]);
-    let (device, _) = cert_failed(&mut h);
+    let (device, error) = cert_failed(&mut h);
     assert_eq!(device.as_deref(), Some(id.as_str()));
+    assert!(error.details.contains("isn't a plain folder"), "{error:?}");
     assert_eq!(dev.calls(), ["status", "prep"]);
 }
 
@@ -829,5 +839,77 @@ fn deleting_a_device_forgets_its_identity() {
             .0
             .device_identities
             .is_empty()
+    );
+}
+
+#[test]
+fn a_failed_push_folder_check_says_what_failed() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    dev.fail_prep("adberr");
+    let a = new_identity(&h, "Lab");
+    running_research(&mut h, &dev, &a, &[]);
+    let (_, error) = cert_failed(&mut h);
+    assert!(!error.details.contains("plain folder"), "{error:?}");
+    assert!(error.details.contains("device offline"), "{error:?}");
+}
+
+#[test]
+fn a_research_device_without_identity_is_only_checked() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    h.with_adb(&dev.rules());
+    let id = h.running(DeviceKind::Research);
+    let (status, _, identity, _) = device_cert(&mut h, &id, 1);
+    assert_eq!((status, identity), (CertStatus::NotTrusted, None));
+    assert_eq!(dev.calls(), ["status"]);
+    assert!(
+        CertStore::open(&h.paths.certs, h.keys.clone())
+            .unwrap()
+            .list()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_cert_of_ours_goes_even_when_the_store_file_was_deleted() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    std::fs::remove_file(h.paths.certs.join(aemu_certs::IDENTITIES_FILE)).unwrap();
+    dev.holds(&[&a]);
+    h.with_adb(&dev.rules());
+    let id = h.create("Phone");
+    let mut child = std::process::Command::new("sleep")
+        .arg("600")
+        .spawn()
+        .unwrap();
+    h.plant_discovery(child.id(), &id, "port.serial=5554\n");
+    h.start(h.options(RUN_FOREVER));
+    let (status, _, identity, _) = device_cert(&mut h, &id, 1);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!((status, identity), (CertStatus::NotTrusted, None));
+    assert_eq!(dev.calls(), ["status", "inject", "status"]);
+}
+
+#[test]
+fn a_play_store_device_without_identity_gets_no_calls() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    dev.holds(&[&a]);
+    h.with_adb(&dev.rules());
+    let id = h.running(DeviceKind::PlayStore);
+    // A Check answers without the device; by then device-up has run.
+    h.send(certs(CertCommand::Check(id.clone())));
+    device_cert(&mut h, &id, 1);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(dev.calls().is_empty(), "{:?}", dev.calls());
+    assert!(
+        !aemu_testkit::scripts::argv(&h.adb_log)
+            .iter()
+            .any(|a| a == "root"),
+        "no root call"
     );
 }
