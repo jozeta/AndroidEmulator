@@ -427,8 +427,11 @@ selected as HAR…** (the selected rows, or the row clicked). **Export HAR…** 
 the rows shown (as filtered). When the flows hold credentials, or bodies that can't be checked for
 them (compressed or binary), the app asks first and says which: **Copy without credentials** or
 **Export without credentials** masks them (`[redacted]`) and leaves unchecked bodies out; **Include
-them** keeps everything. A request with control characters can't be copied as cURL (the reason
-shows; export it as HAR). The HAR check runs in the background. **Save session…** saves all the
+them** keeps everything. A request with control characters, or with invisible characters that
+change how text reads (direction overrides and isolates, zero-width characters), can't be copied
+as cURL (the reason shows; export it as HAR), and a URL holding either can't be copied with Copy
+URL, so a pasted line always reads as what it does. Copy URL copies the URL as recorded and doesn't
+ask about credentials in it (such as `?access_token=…`); use Copy as cURL for that check. The HAR check runs in the background. **Save session…** saves all the
 traffic shown as a `.aemutraffic` file (always a new file: an existing one is refused with a
 message), **Open session…** shows a saved one read-only under the banner "Saved session: <name> —
 read-only" while live traffic keeps recording, and **Close session** goes back to it. What an
