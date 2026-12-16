@@ -214,7 +214,7 @@ pub(crate) async fn start_console_file(
 
 /// Whether `name` is one of ours in `console_out/`: `aemu-<16 hex
 /// digits>.pcap` or `.webm` (see [`bare_name`]).
-fn is_bare_recording(name: &str) -> bool {
+pub(crate) fn is_bare_recording(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("aemu-") else {
         return false;
     };

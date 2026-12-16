@@ -43,9 +43,10 @@ pub(crate) struct PcapRec {
     pub file: PathBuf,
     /// When it started (local time), for the final file name.
     pub started: OffsetDateTime,
-    /// The console said the capture runs. Until then Stop is refused, and
-    /// a device stop drops the (empty) staging file: the start itself
-    /// stops and saves what the emulator then writes.
+    /// The console said the capture runs. Until then Stop is refused, a
+    /// device stop saves nothing, and the staging folder stays with the
+    /// pending start, which itself stops and saves what the emulator then
+    /// writes (only from a folder we own, through a no-follow handle).
     pub confirmed: bool,
 }
 
@@ -176,13 +177,16 @@ async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
         )
     })?;
     // Registered before the console is asked, so a second Record is
-    // refused at once; taken back if the start fails.
+    // refused at once; taken back if the start fails. The staging folder
+    // stays with this start until the console answers (a device stop may
+    // take the record meanwhile), so the file is never one in a folder
+    // that is gone and could be made again by someone else.
     {
         let mut live = core.live();
         match live.get_mut(id) {
             Some(l) if l.state == RunState::Running && l.pcap.is_none() => {
                 l.pcap = Some(PcapRec {
-                    _dir: Some(dir),
+                    _dir: None,
                     file: file.clone(),
                     started,
                     confirmed: false,
@@ -216,6 +220,7 @@ async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
                 if let Some(p) = l.pcap.as_mut() {
                     p.file = written;
                     p.confirmed = true;
+                    p._dir = Some(dir);
                 }
                 // The console's start ends any capture that ran, so what this
                 // device captures is known from here on.
@@ -232,6 +237,7 @@ async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
                 let taken = mine.and_then(|l| l.pcap.take());
                 drop(live);
                 drop(taken);
+                drop(dir);
                 return Err(uerr(
                     "Couldn't start recording packets",
                     "Try again in a moment.",
@@ -240,17 +246,20 @@ async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
             }
         }
     };
-    orphaned(core, id, port, untracked, started).await
+    orphaned(core, id, port, untracked, dir, started).await
 }
 
 /// A recording the device's run no longer tracks (it stopped, or was left
 /// running at quit, while the start was pending): the capture is stopped
-/// if the console still answers, and what it wrote is saved.
+/// if the console still answers, and what it wrote is saved. Only a file
+/// in a folder we own is taken: the staging folder `dir` (still held), or
+/// one of our bare names directly in the AVD's `console_out/`.
 async fn orphaned(
     core: &SharedCore,
     id: &str,
     port: u16,
     written: PathBuf,
+    dir: tempfile::TempDir,
     started: OffsetDateTime,
 ) -> Result<(), UserError> {
     match console(core, id, port).await {
@@ -262,17 +271,82 @@ async fn orphaned(
         // The emulator is gone, and with it the capture.
         Err(e) => tracing::info!("no console to stop the capture of {id}: {}", e.details),
     }
-    let exists = std::fs::symlink_metadata(&written).is_ok_and(|m| m.is_file());
-    if !exists {
+    let console_out = crate::devices::find_avd(core, id)
+        .ok()
+        .map(|a| a.dir.join("console_out"));
+    if !importable(&written, dir.path(), console_out.as_deref()) {
+        tracing::warn!("a recording of {id} outside our folders was not taken");
         return Ok(());
     }
-    let rec = PcapRec {
-        _dir: None,
-        file: written,
-        started,
-        confirmed: true,
+    let paths = core.paths.clone();
+    let device = id.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        let r = import(&paths, &device, &written, started);
+        // The staging folder (and anything left in it) goes only now.
+        drop(dir);
+        r
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))
+    .and_then(|r| r);
+    match result {
+        Ok(None) => Ok(()),
+        Ok(Some(target)) => {
+            tracing::info!("packet recording of {id} saved");
+            core.emit(Event::Saved {
+                what: "Packet capture".into(),
+                path: target,
+            });
+            Ok(())
+        }
+        Err(e) => Err(uerr(
+            format!(
+                "The packet recording of {} couldn't be saved",
+                core.name_of(id)
+            ),
+            "Check that the app's data folder is writable.",
+            e.to_string(),
+        )),
+    }
+}
+
+/// Whether `written` lies in a folder we own: directly in the staging
+/// folder `staging`, or one of our bare names directly in `console_out`.
+fn importable(written: &Path, staging: &Path, console_out: Option<&Path>) -> bool {
+    let parent = written.parent();
+    let bare = written
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::media::is_bare_recording);
+    parent == Some(staging) || (bare && console_out.is_some() && parent == console_out)
+}
+
+/// Copies regular file `from` (opened without following a link; its
+/// handle is checked, not the path) into a new owner-only capture file,
+/// then removes `from`. `None` when there is no such file.
+fn import(
+    paths: &aemu_platform::AppPaths,
+    device: &str,
+    from: &Path,
+    started: OffsetDateTime,
+) -> std::io::Result<Option<PathBuf>> {
+    let mut src = match open_no_follow(from, false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    save(core, id, rec).await
+    let target = create_capture_file(paths, device, started)?;
+    let copied = open_no_follow(&target, true).and_then(|mut dst| {
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()
+    });
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&target);
+        return Err(e);
+    }
+    drop(src);
+    std::fs::remove_file(from)?;
+    Ok(Some(target))
 }
 
 async fn stop(core: &SharedCore, id: &str) -> Result<(), UserError> {
@@ -465,6 +539,51 @@ fn open_no_follow(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_untracked_recording_is_taken_only_from_folders_we_own() {
+        let staging = Path::new("/tmp/aemu-pcap-AbC123");
+        let out = Path::new("/avd/Phone.avd/console_out");
+        let bare = "aemu-0123456789abcdef.pcap";
+        assert!(importable(
+            &staging.join("Phone-1.pcap"),
+            staging,
+            Some(out)
+        ));
+        assert!(importable(&out.join(bare), staging, Some(out)));
+        // A staging folder that isn't the one still held, a name not ours,
+        // a deeper path, or no known console_out.
+        let other = Path::new("/tmp/aemu-pcap-Gone99");
+        assert!(!importable(&other.join("Phone-1.pcap"), staging, Some(out)));
+        assert!(!importable(&out.join("theirs.pcap"), staging, Some(out)));
+        assert!(!importable(&out.join("x").join(bare), staging, Some(out)));
+        assert!(!importable(&out.join(bare), staging, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_recording_that_is_a_link_is_never_imported() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = aemu_platform::AppPaths::from_root(root.path().join("data"));
+        std::fs::create_dir_all(&paths.captures).unwrap();
+        let out = root.path().join("console_out");
+        std::fs::create_dir(&out).unwrap();
+        let secret = root.path().join("secret");
+        std::fs::write(&secret, b"not a capture").unwrap();
+        let link = out.join("aemu-0123456789abcdef.pcap");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let now = crate::capture::local_now();
+        assert!(import(&paths, "Phone", &link, now).is_err());
+        assert_eq!(std::fs::read_dir(&paths.captures).unwrap().count(), 0);
+        assert!(secret.exists());
+        // A plain file is copied in, owner-only, and removed.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"pcap").unwrap();
+        let saved = import(&paths, "Phone", &link, now).unwrap().unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"pcap");
+        assert!(!link.exists());
+        assert!(import(&paths, "Phone", &link, now).unwrap().is_none());
+    }
 
     #[cfg(unix)]
     #[test]

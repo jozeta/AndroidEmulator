@@ -2703,6 +2703,39 @@ mod unix {
         h.quit(true);
     }
 
+    /// The same with an emulator that takes the staging path: the staging
+    /// folder stays ours until the start answers (never a path whose folder
+    /// is gone, which another process could make again), and what the
+    /// emulator wrote there is saved.
+    #[test]
+    fn a_device_stop_during_a_pending_staged_start_keeps_the_folder_and_saves() {
+        let (mut h, id, console, _rt) = console_device();
+        console
+            .capture_start_delay_ms
+            .store(400, std::sync::atomic::Ordering::SeqCst);
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        h.send(Command::StopDevice(id.clone()));
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        let captured = || {
+            std::fs::read_dir(&h.paths.captures)
+                .map(|r| r.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+                .unwrap_or_else(|_| Vec::<std::path::PathBuf>::new())
+        };
+        wait_until("the saved recording", || {
+            captured().iter().any(|p| {
+                std::fs::read(p)
+                    .is_ok_and(|b| b.starts_with(&aemu_testkit::fake_console::FAKE_PCAP_HEADER))
+            })
+        });
+        assert_eq!(captured().len(), 1, "{:?}", captured());
+        let staging = console_capture_path(&console);
+        wait_until("the staging folder removed after the save", || {
+            !staging.parent().unwrap().exists()
+        });
+        h.quit(true);
+    }
+
     /// Recordings a crash or a killed app left in console_out are removed
     /// when the device starts (nothing records then).
     #[test]
