@@ -1,0 +1,1457 @@
+//! Traffic session files: recorded flows saved as a zip and loaded back into
+//! a read-only store.
+//!
+//! A session file (`.aemutraffic`) is a zip (deflate) with
+//! `manifest.json` (`{"format":"aemu-traffic","version":1,"app":…,
+//! "created":…}`), `flows.jsonl` (one [`FlowRecord`] per line, no bodies)
+//! and `bodies/<flow id>-req` / `bodies/<flow id>-res` (the stored raw
+//! bytes). It holds only what the flows carried: no key, no certificate,
+//! no setting.
+//!
+//! A loaded file is hostile input (someone may have sent it). Entries are
+//! read only by those exact names, never by a name the file gives, and
+//! never extracted to a path; every read is capped with `take(cap + 1)`
+//! (the declared sizes can lie): the central directory, the entry count,
+//! each entry, each JSON line and the total. A file over a cap is refused;
+//! a line or record that doesn't fit is skipped and counted, and so are a
+//! body that the store's budgets can't keep and an entry name that isn't
+//! one of ours. The store obeys the live store's budgets.
+
+use std::fmt;
+use std::io::{self, BufRead, Read, Seek, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::flow::{
+    BodyInfo, FlowDetail, FlowId, FlowState, Header, Protocol, Side, StoreLimits, Transport,
+    path_without_query,
+};
+use crate::store::FlowStore;
+
+/// The `format` a session's manifest names.
+pub const SESSION_FORMAT: &str = "aemu-traffic";
+/// The newest session format this app reads and the one it writes.
+pub const SESSION_VERSION: u32 = 1;
+
+const MANIFEST: &str = "manifest.json";
+const FLOWS: &str = "flows.jsonl";
+
+/// One flow in a session file: its row, both header lists and both body
+/// facts. Everything in it is untrusted when loaded. `Debug` hides header
+/// values, the query and error text.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FlowRecord {
+    /// The flow's id in the file (bodies are named by it).
+    pub id: FlowId,
+    pub conn: u64,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started: OffsetDateTime,
+    pub device: String,
+    /// An inferred label (see `FlowSummary::package`); plain text.
+    pub package: Option<String>,
+    pub method: String,
+    pub scheme: String,
+    pub host: String,
+    pub path: String,
+    pub status: Option<u16>,
+    pub content_type: Option<String>,
+    pub req_size: u64,
+    pub res_size: u64,
+    pub duration_ms: Option<u64>,
+    pub state: FlowState,
+    pub transport: Transport,
+    pub protocol: Option<Protocol>,
+    pub req_headers: Vec<Header>,
+    pub res_headers: Vec<Header>,
+    pub headers_truncated: bool,
+    pub req_body: BodyInfo,
+    pub res_body: BodyInfo,
+}
+
+impl FlowRecord {
+    pub(crate) fn from_detail(d: FlowDetail) -> FlowRecord {
+        let s = d.summary;
+        FlowRecord {
+            id: s.id,
+            conn: s.conn,
+            started: s.started,
+            device: s.device,
+            package: s.package,
+            method: s.method,
+            scheme: s.scheme,
+            host: s.host,
+            path: s.path,
+            status: s.status,
+            content_type: s.content_type,
+            req_size: s.req_size,
+            res_size: s.res_size,
+            duration_ms: s.duration_ms,
+            state: s.state,
+            transport: s.transport,
+            protocol: s.protocol,
+            req_headers: d.req_headers,
+            res_headers: d.res_headers,
+            headers_truncated: d.headers_truncated,
+            req_body: d.req_body,
+            res_body: d.res_body,
+        }
+    }
+}
+
+impl fmt::Debug for FlowRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlowRecord")
+            .field("id", &self.id)
+            .field("conn", &self.conn)
+            .field("started", &self.started)
+            .field("device", &self.device)
+            .field("package", &self.package)
+            .field("method", &self.method)
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("path", &path_without_query(&self.path))
+            .field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .field("req_size", &self.req_size)
+            .field("res_size", &self.res_size)
+            .field("duration_ms", &self.duration_ms)
+            .field("state", &self.state)
+            .field("transport", &self.transport)
+            .field("protocol", &self.protocol)
+            .field("req_headers", &self.req_headers)
+            .field("res_headers", &self.res_headers)
+            .field("headers_truncated", &self.headers_truncated)
+            .field("req_body", &self.req_body)
+            .field("res_body", &self.res_body)
+            .finish()
+    }
+}
+
+/// What a load kept: `flows` loaded; `skipped` counts what was left out
+/// (a line too long or not a record, a record over a cap or beyond the
+/// store's budgets, a body the store couldn't keep, an entry name that
+/// isn't one of ours).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadReport {
+    pub flows: usize,
+    pub skipped: usize,
+}
+
+/// Why a session couldn't be saved or loaded. The texts name the file's
+/// parts, never its content.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("the file is not a traffic session")]
+    NotASession,
+    #[error("the session was saved by a newer version of the app (format version {0})")]
+    NewerVersion(u32),
+    #[error("the session is too large: {0}")]
+    TooLarge(&'static str),
+    #[error("the session file is damaged: {0}")]
+    Corrupt(String),
+    #[error("couldn't read or write the file: {0}")]
+    Io(String),
+}
+
+/// The caps on a session file. `Default` is the design's values.
+#[derive(Debug, Clone)]
+pub(crate) struct Caps {
+    /// Entries the zip may hold.
+    pub entries: usize,
+    /// Bytes read while parsing the zip's central directory.
+    pub directory: u64,
+    pub manifest: u64,
+    pub flows: u64,
+    /// One JSON line of `flows.jsonl`.
+    pub line: usize,
+    /// One body entry.
+    pub body: u64,
+    /// Uncompressed bytes of all entries together.
+    pub total: u64,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps {
+            entries: 110_000,
+            directory: 32 * 1024 * 1024,
+            manifest: 64 * 1024,
+            flows: 256 * 1024 * 1024,
+            line: 1024 * 1024,
+            body: 64 * 1024 * 1024,
+            total: 4 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// Saves the flows `ids` of `store` (in that order; ids no longer kept are
+/// left out) as a session at `dest`, a new owner-only file (`create_new`,
+/// 0600: an existing file or a link there is an error, never replaced or
+/// followed). A partly written file is removed. Blocking.
+pub fn save_session(
+    store: &FlowStore,
+    ids: &[FlowId],
+    dest: &Path,
+    app_version: &str,
+) -> Result<(), SessionError> {
+    save_capped(store, ids, dest, app_version, &Caps::default())
+}
+
+pub(crate) fn save_capped(
+    store: &FlowStore,
+    ids: &[FlowId],
+    dest: &Path,
+    app_version: &str,
+    caps: &Caps,
+) -> Result<(), SessionError> {
+    // Bytes still queued for the spill writer must be on disk first.
+    store.sync();
+    let file = aemu_platform::create_private_file(dest).map_err(io_error)?;
+    let written = write_session(store, ids, file, app_version, caps);
+    if written.is_err() {
+        // The file is ours (`create_new`); a partial session is no use.
+        let _ = std::fs::remove_file(dest);
+    }
+    written
+}
+
+/// The largest page read from a stored body while saving.
+const SAVE_PAGE: usize = 1024 * 1024;
+
+fn io_error(e: io::Error) -> SessionError {
+    SessionError::Io(e.to_string())
+}
+
+fn zip_write_error(e: zip::result::ZipError) -> SessionError {
+    match e {
+        zip::result::ZipError::Io(e) => io_error(e),
+        other => SessionError::Io(other.to_string()),
+    }
+}
+
+fn side_name(side: Side) -> &'static str {
+    match side {
+        Side::Request => "req",
+        Side::Response => "res",
+    }
+}
+
+fn body_name(file_id: u64, side: Side) -> String {
+    format!("bodies/{file_id}-{}", side_name(side))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    format: String,
+    version: u64,
+    #[serde(default)]
+    app: String,
+    #[serde(default)]
+    created: String,
+}
+
+/// Counts what goes into the zip against the session caps.
+struct Budget {
+    left: u64,
+}
+
+impl Budget {
+    fn spend(&mut self, n: u64, what: &'static str) -> Result<(), SessionError> {
+        self.left = self
+            .left
+            .checked_sub(n)
+            .ok_or(SessionError::TooLarge(what))?;
+        Ok(())
+    }
+}
+
+fn write_session(
+    store: &FlowStore,
+    ids: &[FlowId],
+    file: std::fs::File,
+    app_version: &str,
+    caps: &Caps,
+) -> Result<(), SessionError> {
+    let mut total = Budget { left: caps.total };
+    let mut zip = zip::ZipWriter::new(io::BufWriter::new(file));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    let created = OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let manifest = serde_json::to_vec(&Manifest {
+        format: SESSION_FORMAT.into(),
+        version: u64::from(SESSION_VERSION),
+        app: app_version.into(),
+        created,
+    })
+    .map_err(|e| SessionError::Io(e.to_string()))?;
+    total.spend(manifest.len() as u64, "the whole file")?;
+    zip.start_file(MANIFEST, options).map_err(zip_write_error)?;
+    zip.write_all(&manifest).map_err(io_error)?;
+
+    // The list first (each flow's facts as they are now), then the bodies.
+    let mut flows = Budget { left: caps.flows };
+    let mut bodies = Vec::new();
+    zip.start_file(FLOWS, options).map_err(zip_write_error)?;
+    for &id in ids {
+        let Some(detail) = store.detail(id) else {
+            continue;
+        };
+        for (side, info) in [
+            (Side::Request, &detail.req_body),
+            (Side::Response, &detail.res_body),
+        ] {
+            if info.len > 0 {
+                bodies.push((id, side, info.len));
+            }
+        }
+        let mut line = serde_json::to_vec(&FlowRecord::from_detail(detail))
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        line.push(b'\n');
+        flows.spend(line.len() as u64, "the flow list")?;
+        total.spend(line.len() as u64, "the whole file")?;
+        zip.write_all(&line).map_err(io_error)?;
+    }
+    for (id, side, len) in bodies {
+        zip.start_file(body_name(id.0, side), options)
+            .map_err(zip_write_error)?;
+        let mut offset = 0u64;
+        while offset < len {
+            let want = usize::try_from(len - offset).map_or(SAVE_PAGE, |l| l.min(SAVE_PAGE));
+            // A flow dropped meanwhile (the live store): what was read stays.
+            let Some(page) = store.body(id, side, crate::flow::BodyForm::Raw, offset, want) else {
+                break;
+            };
+            if page.is_empty() {
+                break;
+            }
+            total.spend(page.len() as u64, "the whole file")?;
+            zip.write_all(&page).map_err(io_error)?;
+            offset += page.len() as u64;
+        }
+    }
+    let out = zip.finish().map_err(zip_write_error)?;
+    let file = out.into_inner().map_err(|e| io_error(e.into_error()))?;
+    file.sync_all().map_err(io_error)
+}
+
+/// Loads the session at `src` into a new read-only store spilling into
+/// `spill_dir` (made owner-only; removed with the store). Blocking.
+pub fn load_session(
+    src: &Path,
+    spill_dir: PathBuf,
+) -> Result<(FlowStore, LoadReport), SessionError> {
+    load_capped(src, spill_dir, &Caps::default(), StoreLimits::default())
+}
+
+pub(crate) fn load_capped(
+    src: &Path,
+    spill_dir: PathBuf,
+    caps: &Caps,
+    limits: StoreLimits,
+) -> Result<(FlowStore, LoadReport), SessionError> {
+    // Only a plain file (a FIFO or device could block or never end).
+    if !std::fs::metadata(src).map_err(io_error)?.is_file() {
+        return Err(SessionError::NotASession);
+    }
+    let file = std::fs::File::open(src).map_err(io_error)?;
+    load_from(file, spill_dir, caps, limits)
+}
+
+/// A reader that fails once `left` bytes were read (the zip's central
+/// directory is parsed through it; afterwards it is lifted).
+struct Metered<R> {
+    inner: R,
+    left: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.left.get();
+        if left == 0 {
+            return Err(io::Error::other("read budget spent"));
+        }
+        let want = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+        let n = self.inner.read(&mut buf[..want])?;
+        self.left.set(left - n as u64);
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Metered<R> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Counts what passes through it.
+struct Counted<R> {
+    inner: R,
+    n: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.n += n as u64;
+        Ok(n)
+    }
+}
+
+fn corrupt(e: impl fmt::Display) -> SessionError {
+    SessionError::Corrupt(e.to_string())
+}
+
+/// What one load may still read, uncompressed, over all entries.
+struct Reads {
+    left: u64,
+}
+
+impl Reads {
+    /// The cap for one entry: its own, or what the whole load has left;
+    /// with what to call it when it is passed.
+    fn cap(&self, own: u64, what: &'static str) -> (u64, &'static str) {
+        if self.left < own {
+            (self.left, "the whole file")
+        } else {
+            (own, what)
+        }
+    }
+
+    fn spend(&mut self, n: u64) {
+        self.left = self.left.saturating_sub(n);
+    }
+}
+
+fn load_from<R: Read + Seek>(
+    reader: R,
+    spill_dir: PathBuf,
+    caps: &Caps,
+    limits: StoreLimits,
+) -> Result<(FlowStore, LoadReport), SessionError> {
+    let budget = std::rc::Rc::new(std::cell::Cell::new(caps.directory));
+    let metered = Metered {
+        inner: reader,
+        left: std::rc::Rc::clone(&budget),
+    };
+    let mut archive = match zip::ZipArchive::new(io::BufReader::new(metered)) {
+        Ok(archive) => archive,
+        Err(_) if budget.get() == 0 => return Err(SessionError::TooLarge("the list of entries")),
+        Err(_) => return Err(SessionError::NotASession),
+    };
+    budget.set(u64::MAX);
+    if archive.len() > caps.entries {
+        return Err(SessionError::TooLarge("the number of entries"));
+    }
+    let mut reads = Reads { left: caps.total };
+
+    // The manifest says whether this is a session we can read.
+    let manifest = {
+        let (cap, what) = reads.cap(caps.manifest, MANIFEST);
+        let mut entry = match archive.by_name(MANIFEST) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::FileNotFound) => return Err(SessionError::NotASession),
+            Err(e) => return Err(corrupt(e)),
+        };
+        if entry.size() > cap {
+            return Err(SessionError::TooLarge(what));
+        }
+        let mut bytes = Vec::new();
+        (&mut entry)
+            .take(cap + 1)
+            .read_to_end(&mut bytes)
+            .map_err(corrupt)?;
+        if bytes.len() as u64 > cap {
+            return Err(SessionError::TooLarge(what));
+        }
+        reads.spend(bytes.len() as u64);
+        serde_json::from_slice::<Manifest>(&bytes).map_err(|_| SessionError::NotASession)?
+    };
+    if manifest.format != SESSION_FORMAT {
+        return Err(SessionError::NotASession);
+    }
+    if manifest.version > u64::from(SESSION_VERSION) {
+        return Err(SessionError::NewerVersion(
+            u32::try_from(manifest.version).unwrap_or(u32::MAX),
+        ));
+    }
+    if manifest.version == 0 {
+        return Err(corrupt("the manifest names no format version"));
+    }
+
+    let mut skipped = foreign_entries(&archive);
+    let records = {
+        let (cap, what) = reads.cap(caps.flows, FLOWS);
+        let entry = match archive.by_name(FLOWS) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::FileNotFound) => {
+                return Err(corrupt("the flow list is missing"));
+            }
+            Err(e) => return Err(corrupt(e)),
+        };
+        if entry.size() > cap {
+            return Err(SessionError::TooLarge(what));
+        }
+        let mut counted = Counted {
+            inner: entry.take(cap + 1),
+            n: 0,
+        };
+        let (records, bad) =
+            read_records(&mut io::BufReader::new(&mut counted), caps.line, &limits)
+                .map_err(corrupt)?;
+        if counted.n > cap {
+            return Err(SessionError::TooLarge(what));
+        }
+        reads.spend(counted.n);
+        skipped += bad;
+        records
+    };
+
+    let body_cap = caps.body;
+    let mut bodies =
+        |file_id: u64, side: Side, out: &mut dyn Write| -> Result<bool, SessionError> {
+            let Some(index) = archive.index_for_name(&body_name(file_id, side)) else {
+                return Ok(false);
+            };
+            let (cap, what) = reads.cap(body_cap, "a body");
+            let entry = archive.by_index(index).map_err(corrupt)?;
+            if entry.size() > cap {
+                return Err(SessionError::TooLarge(what));
+            }
+            let mut counted = Counted {
+                inner: entry.take(cap + 1),
+                n: 0,
+            };
+            io::copy(&mut counted, out).map_err(corrupt)?;
+            if counted.n > cap {
+                return Err(SessionError::TooLarge(what));
+            }
+            reads.spend(counted.n);
+            Ok(true)
+        };
+    let (store, cut) = FlowStore::import_read_only(records, &mut bodies, spill_dir, limits)?;
+    let flows = store.ids().len();
+    Ok((
+        store,
+        LoadReport {
+            flows,
+            skipped: skipped + cut,
+        },
+    ))
+}
+
+/// Entries whose names are none of ours (never opened; counted).
+fn foreign_entries<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> usize {
+    archive
+        .file_names_raw()
+        .filter(|name| !is_our_name(name))
+        .count()
+}
+
+/// `manifest.json`, `flows.jsonl` or `bodies/<id>-req|res`, exactly as we
+/// write them (an id without leading zeros).
+fn is_our_name(name: &[u8]) -> bool {
+    if name == MANIFEST.as_bytes() || name == FLOWS.as_bytes() {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix(b"bodies/") else {
+        return false;
+    };
+    let Ok(rest) = std::str::from_utf8(rest) else {
+        return false;
+    };
+    let Some((id, side)) = rest.split_once('-') else {
+        return false;
+    };
+    let side = match side {
+        "req" => Side::Request,
+        "res" => Side::Response,
+        _ => return false,
+    };
+    id.parse::<u64>()
+        .is_ok_and(|id| body_name(id, side).as_bytes() == name)
+}
+
+/// The records of `flows.jsonl`, and how many lines were left out: too
+/// long, not a record, or beyond what the store can hold (`max_flows`, and
+/// about `max_meta` of memory, so a hostile list can't fill memory before
+/// the store's own checks). Blank lines are passed over.
+fn read_records(
+    reader: &mut impl BufRead,
+    max_line: usize,
+    limits: &StoreLimits,
+) -> io::Result<(Vec<FlowRecord>, usize)> {
+    let mut records = Vec::new();
+    let mut skipped = 0;
+    let mut meta = 0usize;
+    let mut buf = Vec::new();
+    while let Some(too_long) = read_line_capped(reader, &mut buf, max_line)? {
+        if too_long {
+            skipped += 1;
+            continue;
+        }
+        if buf.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<FlowRecord>(&buf) else {
+            skipped += 1;
+            continue;
+        };
+        let size = crate::store::record_meta(&record);
+        if records.len() >= limits.max_flows.max(1) || meta.saturating_add(size) > limits.max_meta {
+            skipped += 1;
+            continue;
+        }
+        meta += size;
+        records.push(record);
+    }
+    Ok((records, skipped))
+}
+
+/// Reads one line (without its `\n`) into `buf`, keeping at most `max`
+/// bytes: `Some(true)` when it was longer (the rest is passed over),
+/// `None` at the end.
+fn read_line_capped(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut too_long = false;
+    let mut any = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(avail) => avail,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            return Ok(any.then_some(too_long));
+        }
+        any = true;
+        let newline = avail.iter().position(|&b| b == b'\n');
+        let chunk = &avail[..newline.unwrap_or(avail.len())];
+        if !too_long {
+            if buf.len() + chunk.len() > max {
+                too_long = true;
+                buf.clear();
+                buf.shrink_to(max);
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+        }
+        let used = newline.map_or(avail.len(), |at| at + 1);
+        reader.consume(used);
+        if newline.is_some() {
+            return Ok(Some(too_long));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::{BodyForm, NewFlow};
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn new_flow(method: &str, path: &str) -> NewFlow {
+        NewFlow {
+            started: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+            device: "Pixel_Research".into(),
+            conn: 7,
+            method: method.into(),
+            scheme: "https".into(),
+            host: "api.example.com".into(),
+            path: path.into(),
+            protocol: Some(Protocol::Http2),
+            transport: Transport::Tcp,
+        }
+    }
+
+    fn header(name: &str, value: &[u8]) -> Header {
+        Header {
+            name: name.into(),
+            value: value.to_vec(),
+        }
+    }
+
+    /// 300 KiB: larger than the in-memory body limit, so it spills.
+    fn big_body() -> Vec<u8> {
+        (0..300 * 1024u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Three flows: a GET with a binary header value and a small response,
+    /// a POST with a spilled request body, and a failed one.
+    fn sample_store(dir: &Path) -> (FlowStore, Vec<FlowId>) {
+        let store = FlowStore::new(dir.join("live"), StoreLimits::default());
+        let a = store.begin(
+            new_flow("GET", "/v1/items?page=2"),
+            vec![
+                header("accept", b"*/*"),
+                header("x-bin", &[0xff, 0x00, 0x80]),
+            ],
+        );
+        store.set_package_for_conn("Pixel_Research", 7, "com.example.app".into());
+        store.respond(a, 200, vec![header("content-type", b"application/json")]);
+        let mut sink = store.body_sink(a, Side::Response);
+        sink.write(b"{\"items\":[1,2,3]}");
+        sink.close();
+        store.finish(a, FlowState::Complete);
+
+        let b = store.begin(new_flow("POST", "/upload"), vec![]);
+        let mut sink = store.body_sink(b, Side::Request);
+        for part in big_body().chunks(16 * 1024) {
+            sink.write(part);
+        }
+        sink.close();
+        store.respond(b, 201, vec![]);
+        store.finish(b, FlowState::Complete);
+
+        let c = store.begin(new_flow("GET", "/fails"), vec![]);
+        store.finish(c, FlowState::Error("connection reset".into()));
+        store.sync();
+        (store, vec![a, b, c])
+    }
+
+    fn saved(dir: &Path) -> (PathBuf, FlowStore, Vec<FlowId>) {
+        let (store, ids) = sample_store(dir);
+        let dest = dir.join("one.aemutraffic");
+        save_session(&store, &ids, &dest, "0.3.0").unwrap();
+        (dest, store, ids)
+    }
+
+    fn body_of(store: &FlowStore, id: FlowId, side: Side) -> Vec<u8> {
+        store.body(id, side, BodyForm::Raw, 0, 1 << 26).unwrap()
+    }
+
+    fn rows(store: &FlowStore) -> Vec<crate::flow::FlowSummary> {
+        store.summaries_since(0, 2000).rows
+    }
+
+    fn record(id: u64) -> FlowRecord {
+        FlowRecord {
+            id: FlowId(id),
+            conn: 1,
+            started: OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+            device: "Phone".into(),
+            package: Some("com.example".into()),
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "example.com".into(),
+            path: format!("/{id}"),
+            status: Some(200),
+            content_type: None,
+            req_size: 0,
+            res_size: 5,
+            duration_ms: Some(3),
+            state: FlowState::Complete,
+            transport: Transport::Tcp,
+            protocol: Some(Protocol::Http1),
+            req_headers: vec![],
+            res_headers: vec![],
+            headers_truncated: false,
+            req_body: BodyInfo::default(),
+            res_body: BodyInfo {
+                len: 5,
+                ..BodyInfo::default()
+            },
+        }
+    }
+
+    fn line(r: &FlowRecord) -> String {
+        serde_json::to_string(r).unwrap()
+    }
+
+    fn manifest(version: u32) -> String {
+        format!(
+            "{{\"format\":\"{SESSION_FORMAT}\",\"version\":{version},\"app\":\"0.3.0\",\"created\":\"2026-12-16T00:00:00Z\"}}"
+        )
+    }
+
+    /// One entry of a hand-built zip: stored (no compression), with an
+    /// optional declared (uncompressed) size that may lie.
+    struct Entry<'a> {
+        name: &'a str,
+        data: &'a [u8],
+        declared: Option<u64>,
+    }
+
+    fn e<'a>(name: &'a str, data: &'a [u8]) -> Entry<'a> {
+        Entry {
+            name,
+            data,
+            declared: None,
+        }
+    }
+
+    /// A zip written by hand, so names and sizes can be anything (zip64
+    /// extra fields when a declared size passes 4 GiB).
+    fn raw_zip(entries: &[Entry<'_>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for en in entries {
+            let mut crc = flate2::Crc::new();
+            crc.update(en.data);
+            let crc = crc.sum();
+            let csize = en.data.len() as u64;
+            let usize_ = en.declared.unwrap_or(csize);
+            let zip64 = usize_ > u32::MAX as u64;
+            let (c32, u32_) = if zip64 {
+                (u32::MAX, u32::MAX)
+            } else {
+                (csize as u32, usize_ as u32)
+            };
+            let mut extra = Vec::new();
+            if zip64 {
+                extra.extend_from_slice(&1u16.to_le_bytes());
+                extra.extend_from_slice(&16u16.to_le_bytes());
+                extra.extend_from_slice(&usize_.to_le_bytes());
+                extra.extend_from_slice(&csize.to_le_bytes());
+            }
+            let offset = out.len() as u32;
+            let version: u16 = if zip64 { 45 } else { 20 };
+            // Local header.
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&version.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0x21u16.to_le_bytes()); // date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&c32.to_le_bytes());
+            out.extend_from_slice(&u32_.to_le_bytes());
+            out.extend_from_slice(&(en.name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(en.name.as_bytes());
+            out.extend_from_slice(&extra);
+            out.extend_from_slice(en.data);
+            // Central directory header.
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&version.to_le_bytes());
+            central.extend_from_slice(&version.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&c32.to_le_bytes());
+            central.extend_from_slice(&u32_.to_le_bytes());
+            central.extend_from_slice(&(en.name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal
+            central.extend_from_slice(&0u32.to_le_bytes()); // external
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(en.name.as_bytes());
+            central.extend_from_slice(&extra);
+        }
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn load(path: &Path, dir: &Path) -> Result<(FlowStore, LoadReport), SessionError> {
+        load_session(path, dir.join("spill"))
+    }
+
+    /// Every file and folder below `dir` (relative paths).
+    fn tree(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).unwrap() {
+                let p = entry.unwrap().path();
+                out.push(p.strip_prefix(dir).unwrap().display().to_string());
+                if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+                    stack.push(p);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn save_then_load_roundtrips_flows_and_bodies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, live, ids) = saved(tmp.path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // `create_new`: an existing file is never replaced.
+        let before = std::fs::read(&dest).unwrap();
+        assert!(matches!(
+            save_session(&live, &ids, &dest, "0.3.0"),
+            Err(SessionError::Io(_))
+        ));
+        assert_eq!(std::fs::read(&dest).unwrap(), before);
+
+        let (loaded, report) = load(&dest, tmp.path()).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                flows: 3,
+                skipped: 0
+            }
+        );
+        assert!(loaded.read_only());
+        assert_ne!(loaded.version().0, live.version().0, "a new epoch");
+        let (old, new) = (rows(&live), rows(&loaded));
+        assert_eq!(new.len(), 3);
+        for (o, n) in old.iter().zip(&new) {
+            assert_eq!(o.started, n.started);
+            assert_eq!(o.device, n.device);
+            assert_eq!(o.package, n.package);
+            assert_eq!(o.method, n.method);
+            assert_eq!(o.url(), n.url());
+            assert_eq!(o.status, n.status);
+            assert_eq!(o.content_type, n.content_type);
+            assert_eq!((o.req_size, o.res_size), (n.req_size, n.res_size));
+            assert_eq!(o.duration_ms, n.duration_ms);
+            assert_eq!(o.state, n.state);
+            assert_eq!(o.protocol, n.protocol);
+            let (od, nd) = (live.detail(o.id).unwrap(), loaded.detail(n.id).unwrap());
+            assert_eq!(od.req_headers, nd.req_headers);
+            assert_eq!(od.res_headers, nd.res_headers);
+            assert_eq!(od.req_body, nd.req_body);
+            assert_eq!(od.res_body, nd.res_body);
+            for side in [Side::Request, Side::Response] {
+                assert_eq!(body_of(&live, o.id, side), body_of(&loaded, n.id, side));
+            }
+        }
+        assert_eq!(new[0].package.as_deref(), Some("com.example.app"));
+        assert_eq!(body_of(&loaded, new[1].id, Side::Request), big_body());
+        // The spilled body is in the loaded store's own folder.
+        assert!(tmp.path().join("spill").read_dir().unwrap().count() >= 1);
+        assert!(loaded.shutdown(WAIT));
+        assert!(!tmp.path().join("spill").exists());
+    }
+
+    #[test]
+    fn save_failure_removes_the_partial_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, ids) = sample_store(tmp.path());
+        let dest = tmp.path().join("big.aemutraffic");
+        let caps = Caps {
+            total: 64 * 1024,
+            ..Caps::default()
+        };
+        assert!(matches!(
+            save_capped(&store, &ids, &dest, "0.3.0", &caps),
+            Err(SessionError::TooLarge(_))
+        ));
+        assert!(!dest.exists());
+        // A link at the destination is an error, never followed.
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("precious.txt");
+            std::fs::write(&target, "keep me").unwrap();
+            let link = tmp.path().join("link.aemutraffic");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(save_session(&store, &ids, &link, "0.3.0").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
+    #[test]
+    fn newer_version_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flows = line(&record(1));
+        let m = manifest(2);
+        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
+        let path = write_file(tmp.path(), "new.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::NewerVersion(2))
+        ));
+        let m = "{\"format\":\"aemu-traffic\",\"version\":99}";
+        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
+        let path = write_file(tmp.path(), "v99.aemutraffic", &zip);
+        let err = load(&path, tmp.path()).unwrap_err();
+        assert!(matches!(err, SessionError::NewerVersion(99)));
+        assert!(err.to_string().contains("99"), "{err}");
+        // Another format is not a session.
+        let m = "{\"format\":\"something-else\",\"version\":1}";
+        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
+        let path = write_file(tmp.path(), "other.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::NotASession)
+        ));
+        assert!(!tmp.path().join("spill").exists(), "no store was made");
+    }
+
+    #[test]
+    fn foreign_entry_names_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let m = manifest(1);
+        let flows = line(&record(1));
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("bodies/1-res", b"hello"),
+            e("../evil", b"EVIL"),
+            e("/abs", b"ABS"),
+            e("bodies/../../x", b"X"),
+            e("bodies/01-res", b"leading zero"),
+        ]);
+        let path = write_file(tmp.path(), "names.aemutraffic", &zip);
+        let (store, report) = load_session(&path, work.join("spill")).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                flows: 1,
+                skipped: 4
+            }
+        );
+        let row = &rows(&store)[0];
+        assert_eq!(body_of(&store, row.id, Side::Response), b"hello");
+        // Nothing was written anywhere but the spill folder.
+        assert_eq!(tree(&work), ["spill"]);
+        assert_eq!(tree(&work.join("spill")), Vec::<String>::new());
+        assert!(!tmp.path().join("evil").exists());
+        assert!(!tmp.path().join("x").exists());
+        assert!(!Path::new("/abs").exists());
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn oversize_entry_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(1);
+        let flows = line(&record(1));
+        let ten_gib = 10 * 1024 * 1024 * 1024;
+        // A flow list that declares 10 GiB.
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            Entry {
+                name: FLOWS,
+                data: flows.as_bytes(),
+                declared: Some(ten_gib),
+            },
+        ]);
+        let path = write_file(tmp.path(), "a.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::TooLarge(_))
+        ));
+        // A body that declares 10 GiB.
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            Entry {
+                name: "bodies/1-res",
+                data: b"hello",
+                declared: Some(ten_gib),
+            },
+        ]);
+        let path = write_file(tmp.path(), "b.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::TooLarge(_))
+        ));
+        // Honest sizes over the caps.
+        let caps = Caps {
+            flows: 64,
+            ..Caps::default()
+        };
+        let long = format!("{flows}\n{flows}\n");
+        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, long.as_bytes())]);
+        let path = write_file(tmp.path(), "c.aemutraffic", &zip);
+        assert!(matches!(
+            load_capped(&path, tmp.path().join("s1"), &caps, StoreLimits::default()),
+            Err(SessionError::TooLarge(_))
+        ));
+        // The stream holds more than declared: reading stops at the cap.
+        let caps = Caps {
+            body: 1024,
+            ..Caps::default()
+        };
+        let big = vec![b'z'; 64 * 1024];
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            Entry {
+                name: "bodies/1-res",
+                data: &big,
+                declared: Some(5),
+            },
+        ]);
+        let path = write_file(tmp.path(), "d.aemutraffic", &zip);
+        assert!(matches!(
+            load_capped(&path, tmp.path().join("s2"), &caps, StoreLimits::default()),
+            Err(SessionError::TooLarge(_) | SessionError::Corrupt(_))
+        ));
+        // The total cap counts every entry.
+        let caps = Caps {
+            total: 1024,
+            ..Caps::default()
+        };
+        let body = vec![b'y'; 2048];
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("bodies/1-res", &body),
+        ]);
+        let path = write_file(tmp.path(), "e.aemutraffic", &zip);
+        assert!(matches!(
+            load_capped(&path, tmp.path().join("s3"), &caps, StoreLimits::default()),
+            Err(SessionError::TooLarge(_))
+        ));
+        // Too many entries.
+        let caps = Caps {
+            entries: 3,
+            ..Caps::default()
+        };
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("bodies/1-res", b"a"),
+            e("bodies/1-req", b"b"),
+        ]);
+        let path = write_file(tmp.path(), "f.aemutraffic", &zip);
+        assert!(matches!(
+            load_capped(&path, tmp.path().join("s4"), &caps, StoreLimits::default()),
+            Err(SessionError::TooLarge(_))
+        ));
+        assert_eq!(
+            tree(tmp.path())
+                .iter()
+                .filter(|n| n.starts_with('s'))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn oversize_json_line_is_skipped_and_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(1);
+        let mut huge = record(2);
+        huge.res_headers = vec![header("x-pad", &vec![b'p'; 1024 * 1024])];
+        let flows = format!(
+            "{}\n{}\n{}\n",
+            line(&record(1)),
+            line(&huge),
+            line(&record(3))
+        );
+        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
+        let path = write_file(tmp.path(), "lines.aemutraffic", &zip);
+        let (store, report) = load(&path, tmp.path()).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                flows: 2,
+                skipped: 1
+            }
+        );
+        let paths: Vec<_> = rows(&store).into_iter().map(|r| r.path).collect();
+        assert_eq!(paths, ["/1", "/3"]);
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn bad_json_line_is_skipped_and_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(1);
+        let mut long_url = record(4);
+        long_url.path = format!("/{}", "a".repeat(20_000));
+        let mut long_pkg = record(5);
+        long_pkg.package = Some("p".repeat(300));
+        let mut many = record(6);
+        many.req_headers = (0..201).map(|i| header(&format!("h{i}"), b"v")).collect();
+        let mut dup = record(1);
+        dup.path = "/dup".into();
+        let flows = [
+            line(&record(1)),
+            "{not json".to_string(),
+            "[]".to_string(),
+            "\u{0}\u{1}".to_string(),
+            line(&long_url),
+            line(&long_pkg),
+            line(&many),
+            line(&dup),
+            String::new(),
+            line(&record(2)),
+        ]
+        .join("\n");
+        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
+        let path = write_file(tmp.path(), "bad.aemutraffic", &zip);
+        let (store, report) = load(&path, tmp.path()).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                flows: 2,
+                skipped: 7
+            }
+        );
+        let paths: Vec<_> = rows(&store).into_iter().map(|r| r.path).collect();
+        assert_eq!(paths, ["/1", "/2"]);
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn not_a_zip_is_not_a_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            ("text.aemutraffic", b"just some text\n".to_vec()),
+            ("empty.aemutraffic", Vec::new()),
+            ("pk.aemutraffic", b"PK\x03\x04garbage".to_vec()),
+        ] {
+            let path = write_file(tmp.path(), name, &bytes);
+            assert!(
+                matches!(load(&path, tmp.path()), Err(SessionError::NotASession)),
+                "{name}"
+            );
+        }
+        // A zip without a manifest, a manifest that isn't JSON.
+        let flows = line(&record(1));
+        let zip = raw_zip(&[e(FLOWS, flows.as_bytes())]);
+        let path = write_file(tmp.path(), "nomanifest.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::NotASession)
+        ));
+        let zip = raw_zip(&[e(MANIFEST, b"<xml/>"), e(FLOWS, flows.as_bytes())]);
+        let path = write_file(tmp.path(), "xml.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::NotASession)
+        ));
+        // A folder.
+        assert!(matches!(
+            load(tmp.path(), tmp.path()),
+            Err(SessionError::NotASession)
+        ));
+        // A missing file.
+        assert!(matches!(
+            load(&tmp.path().join("missing"), tmp.path()),
+            Err(SessionError::Io(_))
+        ));
+        // A manifest without the flow list.
+        let m = manifest(1);
+        let zip = raw_zip(&[e(MANIFEST, m.as_bytes())]);
+        let path = write_file(tmp.path(), "noflows.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::Corrupt(_))
+        ));
+        assert!(!tmp.path().join("spill").exists());
+    }
+
+    #[test]
+    fn loaded_store_is_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, _live, _) = saved(tmp.path());
+        let (store, _) = load(&dest, tmp.path()).unwrap();
+        assert!(store.read_only());
+        let before = rows(&store);
+        let version = store.version();
+        let id = store.begin(new_flow("GET", "/new"), vec![]);
+        assert!(store.detail(id).is_none());
+        let first = before[0].id;
+        store.respond(first, 500, vec![]);
+        store.finish(first, FlowState::Error("x".into()));
+        store.set_package_for_conn("Pixel_Research", 7, "com.other".into());
+        let mut sink = store.body_sink(first, Side::Request);
+        sink.write(b"more");
+        sink.close();
+        store.clear();
+        assert_eq!(store.version(), version);
+        let after = rows(&store);
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after[0].status, before[0].status);
+        assert_eq!(after[0].state, before[0].state);
+        assert_eq!(after[0].package, before[0].package);
+        assert!(body_of(&store, first, Side::Request).is_empty());
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn loaded_session_keeps_the_store_budgets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, _live, _) = saved(tmp.path());
+        // Two flows at most: the third is skipped.
+        let limits = StoreLimits {
+            max_flows: 2,
+            ..StoreLimits::default()
+        };
+        let (store, report) =
+            load_capped(&dest, tmp.path().join("s1"), &Caps::default(), limits).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                flows: 2,
+                skipped: 1
+            }
+        );
+        assert!(store.shutdown(WAIT));
+        // No spill disk: the 300 KiB body can't be kept (cut, counted).
+        let limits = StoreLimits {
+            max_spill_total: 1024,
+            ..StoreLimits::default()
+        };
+        let (store, report) =
+            load_capped(&dest, tmp.path().join("s2"), &Caps::default(), limits).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                flows: 3,
+                skipped: 1
+            }
+        );
+        let post = rows(&store)[1].id;
+        let d = store.detail(post).unwrap();
+        assert!(d.req_body.truncated);
+        assert!(d.req_body.len < big_body().len() as u64);
+        assert!(store.shutdown(WAIT));
+    }
+
+    /// xorshift64: fixed seed, no dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    #[test]
+    fn random_bytes_never_panic() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, _live, _) = saved(tmp.path());
+        let valid = std::fs::read(&dest).unwrap();
+        // The saved list, to mutate inside a well-formed zip (whose CRCs
+        // match), so the JSON lines and the import see the damage.
+        let list = {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+            let mut s = Vec::new();
+            zip.by_name(FLOWS).unwrap().read_to_end(&mut s).unwrap();
+            s
+        };
+        let m = manifest(1);
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let path = tmp.path().join("fuzz.aemutraffic");
+        let (mut loaded, mut inner_loaded) = (0, 0);
+        for i in 0..10_000 {
+            let inner = i % 3 == 2;
+            let bytes = if inner {
+                let mut l = list.clone();
+                for _ in 0..1 + rng.below(16) {
+                    let at = rng.below(l.len());
+                    l[at] = match rng.below(4) {
+                        0 => b'"',
+                        1 => b'\n',
+                        2 => b'9',
+                        _ => rng.next() as u8,
+                    };
+                }
+                let body = (0..rng.below(64))
+                    .map(|_| rng.next() as u8)
+                    .collect::<Vec<_>>();
+                let name = [
+                    "bodies/1-res",
+                    "bodies/2-req",
+                    "bodies/3-res",
+                    "bodies/1-req",
+                ][rng.below(4)];
+                raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, &l), e(name, &body)])
+            } else if i % 3 == 0 {
+                let len = rng.below(4096);
+                let mut b: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                // Some start like a zip, some end like one.
+                if i % 6 == 0 && b.len() >= 4 {
+                    b[..4].copy_from_slice(b"PK\x03\x04");
+                }
+                if i % 10 == 0 {
+                    b.extend_from_slice(&valid[valid.len() - 22..]);
+                }
+                b
+            } else {
+                let mut b = valid.clone();
+                match rng.below(3) {
+                    0 => {
+                        for _ in 0..1 + rng.below(8) {
+                            let at = rng.below(b.len());
+                            b[at] = rng.next() as u8;
+                        }
+                    }
+                    1 => b.truncate(rng.below(b.len())),
+                    _ => {
+                        let at = rng.below(b.len());
+                        let n = rng.below(64);
+                        let junk: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+                        b.splice(at..at, junk);
+                    }
+                }
+                b
+            };
+            std::fs::write(&path, &bytes).unwrap();
+            let spill = tmp.path().join(format!("fuzz-{i}"));
+            if let Ok((store, report)) = load_session(&path, spill) {
+                loaded += 1;
+                inner_loaded += usize::from(inner);
+                assert_eq!(report.flows, store.ids().len());
+                assert!(store.shutdown(WAIT));
+            }
+        }
+        // A damaged list still loads (what parses is kept); a damaged zip
+        // mostly doesn't (its CRCs catch it).
+        assert!(inner_loaded > 1000, "{inner_loaded}");
+        assert!(loaded < 10_000, "{loaded}");
+    }
+
+    #[test]
+    fn record_debug_hides_values_and_query() {
+        let mut r = record(1);
+        r.path = "/login?token=QUERYSECRET".into();
+        r.req_headers = vec![header("authorization", b"Bearer HEADERSECRET")]; // secret-scan:allow
+        r.state = FlowState::Error("ERRSECRET".into());
+        let text = format!("{r:?}");
+        assert!(text.contains("/login"));
+        for secret in ["QUERYSECRET", "HEADERSECRET", "ERRSECRET"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+    }
+}

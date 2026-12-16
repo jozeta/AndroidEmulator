@@ -310,6 +310,7 @@ impl ViewState {
             | Event::ProxyState { .. }
             | Event::BodyDecoded { .. }
             | Event::FlowsChanged
+            | Event::SessionLoaded { .. }
             | Event::ProxyNotice { .. }
             | Event::HostIsolation { .. } => {}
             Event::CertFailed { error, .. } => self.push_error(error),

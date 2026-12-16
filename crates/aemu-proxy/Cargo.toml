@@ -19,6 +19,7 @@ hyper-util = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
@@ -26,6 +27,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tower-service = { workspace = true }
 tracing = { workspace = true }
+zip = { workspace = true }
 
 [features]
 # Test knobs on `ProxyEngine` (fake lookups, no OS trust, short timers,

@@ -7,7 +7,9 @@
 //! never puts header values or body bytes into `Debug` output or logs. The
 //! engine forwards bodies unchanged (a compressed body stays compressed) and
 //! stores the raw bytes; it logs hosts and statuses only. Recorded flows go
-//! out as HAR or a cURL command, with credentials masked on request.
+//! out as HAR or a cURL command, with credentials masked on request, and
+//! are saved and loaded as session files (a loaded file is hostile input:
+//! read by exact entry names, capped, into a read-only store).
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod body;
@@ -21,6 +23,7 @@ mod engine;
 mod flow;
 mod handler;
 mod har;
+mod session;
 mod spill;
 mod store;
 mod tee;
@@ -39,6 +42,10 @@ pub use handler::tls_rejected_label;
 pub use har::{
     ExportError, MAX_HAR_BYTES, flow_has_credentials, flows_have_credentials, write_har,
     write_har_checked,
+};
+pub use session::{
+    FlowRecord, LoadReport, SESSION_FORMAT, SESSION_VERSION, SessionError, load_session,
+    save_session,
 };
 pub use store::{FlowStore, StoreError};
 pub use tee::tee_body;

@@ -82,6 +82,17 @@ pub enum ProxyCommand {
         mode: CredentialMode,
         dest: PathBuf,
     },
+    /// Save every flow of the store shown as a traffic session at the path
+    /// (a new file: an existing one is an error, never replaced). Answered
+    /// with `Event::Saved`, or `Event::Error`.
+    SaveSession(PathBuf),
+    /// Load a traffic session file (untrusted) into a read-only store and
+    /// show it instead of the live one (which keeps recording); a session
+    /// shown before is closed. Answered with `Event::SessionLoaded`, or
+    /// `Event::Error` (the store shown stays).
+    LoadSession(PathBuf),
+    /// Show the live store again; the loaded session's files go.
+    CloseSession,
 }
 
 /// The settings keys a proxy can be in. `http_proxy` is ours; the others
@@ -109,6 +120,8 @@ const STORE_SHUTDOWN: Duration = Duration::from_secs(3);
 pub(crate) const QUIC_NEEDS_ROOT: &str = "Needs root. Apps that honour the proxy setting don't use QUIC through it; others may bypass the proxy.";
 /// The largest page read from a stored body while decoding.
 const DECODE_PAGE: usize = 1024 * 1024;
+/// A loaded session's spill folder in `<data>/tmp`: this and random hex.
+pub(crate) const SESSION_PREFIX: &str = "session-";
 
 /// `10.0.2.2:<1..=65535>`: a proxy value this app writes (of this run or
 /// an earlier one).
@@ -153,6 +166,10 @@ pub(crate) struct Proxy {
     accept_rx: Mutex<Option<tokio::sync::mpsc::Receiver<AcceptEvent>>>,
     /// `<data>/proxy`: one marker per device with the value last written.
     markers: PathBuf,
+    /// Where a loaded session's store spills (`session-<random>`).
+    tmp: PathBuf,
+    /// One session load or close at a time.
+    session_op: tokio::sync::Mutex<()>,
     /// The host isolation each device has now, and the devices whose
     /// failure was logged already (once per reason).
     isolation: Mutex<HashMap<String, HostIsolation>>,
@@ -180,6 +197,8 @@ impl Proxy {
             wake: Notify::new(),
             accept_rx: Mutex::new(Some(accept_rx)),
             markers,
+            tmp: tmp.to_path_buf(),
+            session_op: tokio::sync::Mutex::new(()),
             isolation: Mutex::default(),
             warned: Mutex::default(),
         }
@@ -338,6 +357,107 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                     }
                 }
             });
+        }
+        ProxyCommand::SaveSession(dest) => {
+            let store = c.proxy.shown_store();
+            tokio::spawn(async move {
+                match save_session_file(store, dest).await {
+                    Ok(path) => c.emit(Event::Saved {
+                        what: "Traffic session".into(),
+                        path,
+                    }),
+                    Err(why) => c.emit(Event::Error(uerr(
+                        "Couldn't save the traffic session",
+                        "Choose a new file name in a folder that is writable and has enough space.",
+                        why,
+                    ))),
+                }
+            });
+        }
+        ProxyCommand::LoadSession(src) => {
+            tokio::spawn(async move {
+                match load_session_into(&c.proxy, src).await {
+                    Ok((file, report)) => c.emit(Event::SessionLoaded {
+                        file,
+                        flows: report.flows,
+                        skipped: report.skipped,
+                    }),
+                    Err(why) => c.emit(Event::Error(uerr(
+                        "Couldn't open the traffic session",
+                        "The traffic shown hasn't changed.",
+                        why,
+                    ))),
+                }
+            });
+        }
+        ProxyCommand::CloseSession => {
+            tokio::spawn(async move {
+                close_session(&c.proxy).await;
+                c.emit(Event::FlowsChanged);
+            });
+        }
+    }
+}
+
+/// Saves every flow of `store` as a session at `dest` on a blocking
+/// worker; the path written. The error text never quotes flow content.
+pub(crate) async fn save_session_file(
+    store: Arc<FlowStore>,
+    dest: PathBuf,
+) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || {
+        let ids = store.ids();
+        aemu_proxy::save_session(&store, &ids, &dest, aemu_platform::app_version())
+            .map(|()| dest)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+/// Loads the session at `src` (on a blocking worker) and shows it with a
+/// new epoch; a session shown before is closed and its folder removed.
+/// The file's name and what was loaded. On an error the store shown stays.
+pub(crate) async fn load_session_into(
+    proxy: &Proxy,
+    src: PathBuf,
+) -> Result<(String, aemu_proxy::LoadReport), String> {
+    let _op = proxy.session_op.lock().await;
+    let dir = proxy.tmp.join(format!("{SESSION_PREFIX}{}", random_hex()));
+    let file = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (store, report) = tokio::task::spawn_blocking(move || aemu_proxy::load_session(&src, dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    show(proxy, Arc::new(store)).await;
+    Ok((file, report))
+}
+
+/// Shows the live store again (nothing happens when it is shown already).
+pub(crate) async fn close_session(proxy: &Proxy) {
+    let _op = proxy.session_op.lock().await;
+    if !Arc::ptr_eq(&proxy.shown_store(), &proxy.live) {
+        show(proxy, Arc::clone(&proxy.live)).await;
+    }
+}
+
+/// Makes `store` the one shown, with an epoch never used before; a loaded
+/// store shown until now is shut down (its spill folder removed).
+async fn show(proxy: &Proxy, store: Arc<FlowStore>) {
+    let old = {
+        let mut shown = lock(&proxy.shown);
+        let old = Arc::clone(&shown.0);
+        *shown = (store, crate::state::next_epoch());
+        old
+    };
+    proxy.wake.notify_one();
+    if !Arc::ptr_eq(&old, &proxy.live) {
+        let done = tokio::task::spawn_blocking(move || old.shutdown(STORE_SHUTDOWN)).await;
+        if !matches!(done, Ok(true)) {
+            tracing::warn!("a closed session's folder may be left for the next start");
         }
     }
 }
@@ -949,8 +1069,10 @@ pub(crate) async fn quit(core: &SharedCore) {
     }
 }
 
-/// At exit: the live store's spill folder goes (blocking, bounded).
+/// At exit: the live store's spill folder goes, and a loaded session's
+/// (blocking, bounded).
 pub(crate) async fn shutdown_store(core: &SharedCore) {
+    close_session(&core.proxy).await;
     let store = Arc::clone(&core.proxy.live);
     let done = tokio::task::spawn_blocking(move || store.shutdown(STORE_SHUTDOWN)).await;
     if !matches!(done, Ok(true)) {
@@ -1910,6 +2032,71 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn load_session_switches_the_shown_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = Proxy::new(&tmp.path().join("tmp"), tmp.path().join("markers"));
+        let (shown, live_epoch) = lock(&proxy.shown).clone();
+        assert!(Arc::ptr_eq(&shown, &proxy.live));
+        // A session saved from another store.
+        let (store, _) = store_with_body(tmp.path(), StoreLimits::default(), "", b"saved body");
+        let path = tmp.path().join("a.aemutraffic");
+        let s = Arc::new(store);
+        assert_eq!(
+            save_session_file(Arc::clone(&s), path.clone())
+                .await
+                .unwrap(),
+            path
+        );
+
+        let (file, report) = load_session_into(&proxy, path.clone()).await.unwrap();
+        assert_eq!(file, "a.aemutraffic");
+        assert_eq!((report.flows, report.skipped), (1, 0));
+        let (first, first_epoch) = lock(&proxy.shown).clone();
+        assert!(first.read_only());
+        assert_ne!(first_epoch, live_epoch);
+        let row = first.summaries_since(0, 10).rows.remove(0);
+        assert_eq!(
+            first
+                .body(row.id, Side::Response, aemu_proxy::BodyForm::Raw, 0, 100)
+                .unwrap(),
+            b"saved body"
+        );
+        let sessions = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("session-"))
+                .collect()
+        };
+        assert_eq!(sessions(&tmp.path().join("tmp")).len(), 1);
+
+        // Another load replaces it; the first one's folder goes.
+        let (_, _) = load_session_into(&proxy, path.clone()).await.unwrap();
+        let (second, second_epoch) = lock(&proxy.shown).clone();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second_epoch != first_epoch && second_epoch != live_epoch);
+        assert_eq!(sessions(&tmp.path().join("tmp")).len(), 1);
+
+        // A file that isn't a session leaves the shown store alone.
+        let bad = tmp.path().join("bad.aemutraffic");
+        std::fs::write(&bad, "not a zip").unwrap();
+        let err = load_session_into(&proxy, bad).await.unwrap_err();
+        assert!(err.contains("not a traffic session"), "{err}");
+        assert_eq!(lock(&proxy.shown).1, second_epoch);
+        assert_eq!(sessions(&tmp.path().join("tmp")).len(), 1);
+
+        // Close: back to the live store, with an epoch never used before.
+        close_session(&proxy).await;
+        let (back, back_epoch) = lock(&proxy.shown).clone();
+        assert!(Arc::ptr_eq(&back, &proxy.live));
+        assert!(![live_epoch, first_epoch, second_epoch].contains(&back_epoch));
+        assert!(sessions(&tmp.path().join("tmp")).is_empty());
+        // Closing again changes nothing.
+        close_session(&proxy).await;
+        assert_eq!(lock(&proxy.shown).1, back_epoch);
     }
 
     #[test]

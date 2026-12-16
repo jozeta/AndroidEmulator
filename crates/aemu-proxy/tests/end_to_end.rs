@@ -169,6 +169,86 @@ async fn https_get_is_intercepted_and_recorded() {
 }
 
 #[tokio::test]
+async fn session_holds_no_key_material() {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    let rig = rig().await;
+    let server = support::https_server(&rig.server_ca).await;
+    let client = rig.client();
+    for path in ["/hello", "/echo-hash"] {
+        let res = client
+            .post(format!("https://localhost:{}{path}", server.port))
+            .header("authorization", "Bearer test-token") // secret-scan:allow
+            .body("request body")
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success());
+        res.bytes().await.unwrap();
+    }
+    let flows = rig.finished_flows(2).await;
+    let ids: Vec<_> = flows.iter().map(|f| f.summary.id).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("keys.aemutraffic");
+    aemu_proxy::save_session(&rig.store, &ids, &dest, "0.3.0").unwrap();
+
+    // What the proxy signs with must not be in any entry, in any form.
+    let mut needles: Vec<(String, Vec<u8>)> = Vec::new();
+    for ca in [&rig.proxy_ca, &rig.server_ca] {
+        let der = ca.key_der();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+        needles.push(("PKCS#8 DER".into(), der));
+        needles.push(("PEM".into(), ca.key_pem().as_bytes().to_vec()));
+        needles.push(("base64".into(), b64.as_bytes().to_vec()));
+        // Each PEM body line alone, too.
+        for l in ca.key_pem().lines().filter(|l| !l.starts_with("-----")) {
+            needles.push(("PEM line".into(), l.as_bytes().to_vec()));
+        }
+    }
+    needles.push(("PEM marker".into(), b"PRIVATE KEY".to_vec()));
+    let file = std::fs::File::open(&dest).unwrap();
+    let mut zip = zip::ZipArchive::new(file).unwrap();
+    let mut names = Vec::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        names.push(name.clone());
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        for (what, needle) in &needles {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle.as_slice()),
+                "{} holds the CA key as {what}",
+                name
+            );
+        }
+    }
+    names.sort();
+    // Only what the flows carried: the list and their bodies.
+    let (a, b) = (ids[0].0, ids[1].0);
+    let mut want = vec![
+        "flows.jsonl".to_string(),
+        "manifest.json".to_string(),
+        format!("bodies/{a}-req"),
+        format!("bodies/{a}-res"),
+        format!("bodies/{b}-req"),
+        format!("bodies/{b}-res"),
+    ];
+    want.sort();
+    assert_eq!(names, want);
+    let flows_text = {
+        let mut s = String::new();
+        zip.by_name("flows.jsonl")
+            .unwrap()
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+    assert!(flows_text.contains("localhost"));
+    assert_eq!(flows_text.lines().count(), 2);
+}
+
+#[tokio::test]
 async fn h2_is_recorded_as_h2() {
     let rig = rig().await;
     let server = support::https_server(&rig.server_ca).await;

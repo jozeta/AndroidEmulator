@@ -234,6 +234,23 @@ impl Spill {
         }
     }
 
+    /// Whether the disk is below the floor, looked at again at most once
+    /// per `recheck` (for a writer that isn't the spill thread: a session
+    /// being loaded).
+    pub fn disk_low_throttled(&self) -> bool {
+        let due = self
+            .shared
+            .last_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none_or(|at| at.elapsed() >= self.shared.cfg.recheck);
+        if due {
+            self.shared.check_disk(&self.dir)
+        } else {
+            self.shared.disk_low.load(Ordering::Relaxed)
+        }
+    }
+
     /// Looks at the free space now; true when it is below the floor.
     pub fn check_disk_now(&self) -> bool {
         self.shared.check_disk(&self.dir)

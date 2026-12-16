@@ -60,6 +60,16 @@ impl TestCa {
         Issuer::from_ca_cert_der(&CertificateDer::from(self.der.clone()), key).unwrap()
     }
 
+    /// The CA's private key: PKCS#8 DER and PEM (to check that nothing
+    /// written out holds it).
+    pub fn key_der(&self) -> Vec<u8> {
+        KeyPair::from_pem(&self.key_pem).unwrap().serialize_der()
+    }
+
+    pub fn key_pem(&self) -> &str {
+        &self.key_pem
+    }
+
     pub fn reqwest_cert(&self) -> reqwest::Certificate {
         reqwest::Certificate::from_pem(self.pem.as_bytes()).unwrap()
     }

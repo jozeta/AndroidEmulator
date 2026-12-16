@@ -248,6 +248,16 @@ pub enum Event {
     /// The flows in [`CoreHandle::flows`] changed (at most every 100 ms):
     /// pull them again.
     FlowsChanged,
+    /// A traffic session file is shown (read-only, a new epoch in
+    /// [`CoreHandle::flows`]): its file name (plain text from a path the
+    /// user chose), the flows loaded and what was left out (lines or
+    /// records that weren't valid or didn't fit, bodies that couldn't be
+    /// kept, entries that aren't ours).
+    SessionLoaded {
+        file: String,
+        flows: usize,
+        skipped: usize,
+    },
     /// Something about device `device`'s proxy the user should know (for
     /// example a proxy set outside the app that was left alone).
     ProxyNotice {
@@ -559,13 +569,13 @@ async fn run(
             sweep::sweep_stale(&exports, &[tools::PULL_TEMP], tools::STALE_PULL_AGE);
         });
     }
-    // Database copies and flow spill folders left by an app that ended
+    // Database copies, flow and loaded-session spill folders left by an app that ended
     // without removing them (this run's folder is new).
     let tmp = tools::copies_dir(&core.paths.root);
     tokio::task::spawn_blocking(move || {
         sweep::sweep_stale(
             &tmp,
-            &[tools::DB_COPY_PREFIX, "flows-"],
+            &[tools::DB_COPY_PREFIX, "flows-", proxy::SESSION_PREFIX],
             tools::STALE_DB_AGE,
         );
     });

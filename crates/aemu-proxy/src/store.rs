@@ -11,14 +11,15 @@
 //! what changed; `epoch` (new on `clear`, unique in the process) and the
 //! oldest kept id tell it which rows to forget.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use aws_lc_rs::digest;
 use time::OffsetDateTime;
 
 use crate::body::{BodySink, BodyState};
@@ -26,7 +27,8 @@ use crate::flow::{
     BodyForm, BodyInfo, FlowDetail, FlowId, FlowState, FlowSummary, Header, NewFlow, Pull, Side,
     StoreLimits,
 };
-use crate::spill::{Spill, SpillConfig, SpillKey};
+use crate::session::{FlowRecord, SessionError};
+use crate::spill::{CHECK_EVERY, Spill, SpillConfig, SpillKey};
 
 /// Text cuts for fields the limits don't name (bytes, on a char boundary).
 const MAX_SCHEME: usize = 32;
@@ -41,6 +43,10 @@ const MAX_PULL: usize = 2000;
 /// (the structs themselves, map and index entries).
 const FLOW_OVERHEAD: usize = 512;
 const CONN_OVERHEAD: usize = 64;
+/// A body's sha256 in lower hex.
+const SHA_HEX: usize = 64;
+/// How long a load that failed may take to remove its spill folder.
+const IMPORT_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Epochs come from one counter for the whole process, so a store that
 /// replaces another (a loaded session) never repeats one.
@@ -525,10 +531,19 @@ impl FlowStore {
         limits: StoreLimits,
         cfg: SpillConfig,
     ) -> FlowStore {
+        FlowStore::build(spill_dir, limits, cfg, false)
+    }
+
+    fn build(
+        spill_dir: PathBuf,
+        limits: StoreLimits,
+        cfg: SpillConfig,
+        read_only: bool,
+    ) -> FlowStore {
         FlowStore {
             inner: Arc::new(Inner {
                 limits,
-                read_only: false,
+                read_only,
                 state: RwLock::new(State {
                     flows: BTreeMap::new(),
                     by_seq: BTreeMap::new(),
@@ -550,9 +565,13 @@ impl FlowStore {
 
     /// Adds a flow, dropping the oldest when the store is full by count or
     /// by metadata memory. Text is cut to the limits; a package known for
-    /// the connection is applied.
+    /// the connection is applied. A read-only store adds nothing (the id
+    /// returned, 0, names no flow).
     pub fn begin(&self, new: NewFlow, req_headers: Vec<Header>) -> FlowId {
         let inner = &self.inner;
+        if inner.read_only {
+            return FlowId(0);
+        }
         let limits = &inner.limits;
         let (req_headers, headers_truncated) = cap_headers(req_headers, limits);
         let req = BodyState {
@@ -615,6 +634,9 @@ impl FlowStore {
     /// The sink for one side's body. One per side: a second one, or one for
     /// a flow no longer kept, stores nothing.
     pub fn body_sink(&self, id: FlowId, side: Side) -> BodySink {
+        if self.inner.read_only {
+            return BodySink::new(None, id, side);
+        }
         let mut st = self.inner.write();
         let live = st.flows.get_mut(&id.0).is_some_and(|flow| {
             let body = flow.body_mut(side);
@@ -626,6 +648,9 @@ impl FlowStore {
     /// Records a response's status and headers (a later one, after a 1xx,
     /// replaces them).
     pub fn respond(&self, id: FlowId, status: u16, headers: Vec<Header>) {
+        if self.inner.read_only {
+            return;
+        }
         let (headers, truncated) = cap_headers(headers, &self.inner.limits);
         let content_type = header_text(&headers, "content-type");
         let encoding = header_text(&headers, "content-encoding");
@@ -645,6 +670,9 @@ impl FlowStore {
     }
 
     pub fn finish(&self, id: FlowId, state: FlowState) {
+        if self.inner.read_only {
+            return;
+        }
         let state = match state {
             FlowState::Error(text) => FlowState::Error(cut(text, MAX_ERROR)),
             other => other,
@@ -666,6 +694,9 @@ impl FlowStore {
     /// see `FlowSummary::package`): set on the flows
     /// already seen on it and remembered for later ones.
     pub fn set_package_for_conn(&self, device: &str, conn: u64, pkg: String) {
+        if self.inner.read_only {
+            return;
+        }
         let pkg = cut(pkg, MAX_PACKAGE);
         // Cut like `FlowSummary::device`, so the two match.
         let device = cut(device.to_string(), MAX_DEVICE);
@@ -880,6 +911,16 @@ impl FlowStore {
         Ok(())
     }
 
+    /// The ids of every flow kept, oldest first.
+    pub fn ids(&self) -> Vec<FlowId> {
+        self.inner
+            .read()
+            .flows
+            .keys()
+            .map(|&id| FlowId(id))
+            .collect()
+    }
+
     /// Flows dropped because the store was full (since the last `clear`).
     pub fn dropped(&self) -> u64 {
         self.inner.read().dropped
@@ -888,7 +929,11 @@ impl FlowStore {
     /// Forgets every flow and removes their spill files; gives the store a
     /// new `epoch`. Ids keep growing, so an old id never names a new flow.
     /// Remembered connection packages stay (connections outlive a clear).
+    /// A read-only store (a loaded session) is never cleared.
     pub fn clear(&self) {
+        if self.inner.read_only {
+            return;
+        }
         let mut guard = self.inner.write();
         let st = &mut *guard;
         st.flows.clear();
@@ -946,6 +991,381 @@ impl FlowStore {
     #[cfg(test)]
     pub(crate) fn spill_used(&self) -> u64 {
         self.inner.read().spill_used
+    }
+}
+
+/// Where a loaded flow's body comes from: copies the body of the file's
+/// flow `file_id` into the writer and says whether the file holds one. An
+/// error stops the whole load.
+pub(crate) type BodySource<'a> =
+    dyn FnMut(u64, Side, &mut dyn Write) -> Result<bool, SessionError> + 'a;
+
+impl FlowStore {
+    /// A read-only store holding `records` (a loaded session) and their
+    /// bodies from `bodies`, spilling into `spill_dir`; with the number of
+    /// records and bodies left out. It keeps the live store's budgets: a
+    /// record over a text or header cap, a repeated id, one beyond
+    /// `max_flows` or `max_meta` is skipped; a body is kept in memory
+    /// within `mem_body` and `mem_total`, else spilled within `max_body`,
+    /// `max_spill_total` and the free-space floor (one file open at a
+    /// time), else cut and counted. Flows are numbered anew (the file's ids
+    /// only name its bodies). A body's sha256 is computed here, never taken
+    /// from the file. Blocking.
+    pub(crate) fn import_read_only(
+        records: Vec<FlowRecord>,
+        bodies: &mut BodySource<'_>,
+        spill_dir: PathBuf,
+        limits: StoreLimits,
+    ) -> Result<(FlowStore, usize), SessionError> {
+        let store = FlowStore::build(spill_dir, limits, SpillConfig::default(), true);
+        match store.import(records, bodies) {
+            Ok(skipped) => Ok((store, skipped)),
+            Err(e) => {
+                store.shutdown(IMPORT_SHUTDOWN);
+                Err(e)
+            }
+        }
+    }
+
+    fn import(
+        &self,
+        records: Vec<FlowRecord>,
+        bodies: &mut BodySource<'_>,
+    ) -> Result<usize, SessionError> {
+        let inner = &self.inner;
+        let limits = &inner.limits;
+        let mut skipped = 0;
+        let mut seen = HashSet::new();
+        let mut kept = Vec::new();
+        {
+            let mut guard = inner.write();
+            let st = &mut *guard;
+            for rec in records {
+                let file_id = rec.id.0;
+                if !seen.insert(file_id)
+                    || !record_fits(&rec, limits)
+                    || st.flows.len() >= limits.max_flows.max(1)
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let id = st.next_id;
+                let infos = (rec.req_body.clone(), rec.res_body.clone());
+                let mut flow = flow_from_record(rec, id);
+                flow.meta = flow.measure();
+                // Room for the two hashes set once the bodies are in.
+                if st.meta_used + flow.meta + 2 * SHA_HEX > limits.max_meta {
+                    skipped += 1;
+                    continue;
+                }
+                st.next_id += 1;
+                st.meta_used += flow.meta;
+                st.flows.insert(id, flow);
+                st.touch(id);
+                kept.push((id, file_id, infos));
+            }
+        }
+        for (id, file_id, (req, res)) in kept {
+            for (side, info) in [(Side::Request, &req), (Side::Response, &res)] {
+                let mut body = ImportBody::new(inner, id, side);
+                let present = bodies(file_id, side, &mut body)?;
+                if body.finish(present, info) {
+                    skipped += 1;
+                }
+            }
+        }
+        Ok(skipped)
+    }
+}
+
+/// Whether a loaded record is within the caps the live store cuts to (a
+/// saved flow always is; anything over them was not written by us).
+fn record_fits(r: &FlowRecord, limits: &StoreLimits) -> bool {
+    let short = |t: &Option<String>, max: usize| t.as_ref().is_none_or(|t| t.len() <= max);
+    let headers_fit = |h: &[Header]| {
+        h.len() <= limits.max_headers
+            && h.iter()
+                .map(|h| h.name.len().saturating_add(h.value.len()))
+                .fold(0usize, usize::saturating_add)
+                <= limits.max_header_bytes
+    };
+    let error_fits = match &r.state {
+        FlowState::Error(e) => e.len() <= MAX_ERROR,
+        _ => true,
+    };
+    let url = r
+        .scheme
+        .len()
+        .saturating_add(3)
+        .saturating_add(r.host.len())
+        .saturating_add(r.path.len());
+    r.scheme.len() <= MAX_SCHEME
+        && r.method.len() <= MAX_METHOD
+        && r.device.len() <= MAX_DEVICE
+        && short(&r.package, MAX_PACKAGE)
+        && url <= limits.max_url
+        && short(&r.content_type, MAX_HEADER_TEXT)
+        && short(&r.req_body.encoding, MAX_HEADER_TEXT)
+        && short(&r.res_body.encoding, MAX_HEADER_TEXT)
+        && error_fits
+        && headers_fit(&r.req_headers)
+        && headers_fit(&r.res_headers)
+}
+
+/// About the memory a loaded record will take in the store (to stop
+/// collecting records once `max_meta` is reached).
+pub(crate) fn record_meta(r: &FlowRecord) -> usize {
+    let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+    let error = match &r.state {
+        FlowState::Error(e) => e.len(),
+        _ => 0,
+    };
+    let headers = |h: &[Header]| {
+        std::mem::size_of_val(h)
+            + h.iter()
+                .map(|h| h.name.len() + h.value.len())
+                .sum::<usize>()
+    };
+    FLOW_OVERHEAD
+        + r.device.len()
+        + text(&r.package)
+        + r.method.len()
+        + r.scheme.len()
+        + r.host.len()
+        + r.path.len()
+        + text(&r.content_type)
+        + error
+        + headers(&r.req_headers)
+        + headers(&r.res_headers)
+        + text(&r.req_body.encoding)
+        + text(&r.res_body.encoding)
+        + 2 * SHA_HEX
+}
+
+/// A loaded record as a stored flow (bodies empty until imported), without
+/// spare capacity. The record already fits the caps.
+fn flow_from_record(r: FlowRecord, id: u64) -> Flow {
+    let tight = |h: Vec<Header>| -> Vec<Header> {
+        let mut h: Vec<Header> = h
+            .into_iter()
+            .map(|mut h| {
+                h.name.shrink_to_fit();
+                h.value.shrink_to_fit();
+                h
+            })
+            .collect();
+        h.shrink_to_fit();
+        h
+    };
+    let text = |t: Option<String>| t.map(|t| cut(t, MAX_HEADER_TEXT));
+    let state = match r.state {
+        FlowState::Error(e) => FlowState::Error(cut(e, MAX_ERROR)),
+        other => other,
+    };
+    Flow {
+        summary: FlowSummary {
+            id: FlowId(id),
+            seq: 0,
+            conn: r.conn,
+            started: r.started,
+            device: cut(r.device, MAX_DEVICE),
+            package: r.package.map(|p| cut(p, MAX_PACKAGE)),
+            method: cut(r.method, MAX_METHOD),
+            scheme: cut(r.scheme, MAX_SCHEME),
+            host: cut(r.host, usize::MAX),
+            path: cut(r.path, usize::MAX),
+            status: r.status,
+            content_type: text(r.content_type),
+            req_size: r.req_size,
+            res_size: r.res_size,
+            duration_ms: r.duration_ms,
+            state,
+            transport: r.transport,
+            protocol: r.protocol,
+        },
+        req_headers: tight(r.req_headers),
+        res_headers: tight(r.res_headers),
+        headers_truncated: r.headers_truncated,
+        req: BodyState {
+            encoding: text(r.req_body.encoding),
+            ..BodyState::default()
+        },
+        res: BodyState {
+            encoding: text(r.res_body.encoding),
+            ..BodyState::default()
+        },
+        meta: 0,
+    }
+}
+
+/// One body of a flow being loaded. It stays in memory while it fits
+/// `mem_body` and `mem_total`, else moves to its own spill file (written
+/// here, not by the spill thread) within `max_spill_total` and the
+/// free-space floor; at most `max_body` is kept. Past a cap the rest is
+/// counted and dropped (`cut`); `write` never fails, so the reader goes on
+/// and its own caps still apply.
+pub(crate) struct ImportBody<'a> {
+    inner: &'a Inner,
+    id: u64,
+    side: Side,
+    mem: Vec<u8>,
+    file: Option<std::fs::File>,
+    /// Bytes kept (memory or file).
+    len: u64,
+    cut: bool,
+    since_check: u64,
+    hasher: digest::Context,
+}
+
+impl<'a> ImportBody<'a> {
+    fn new(inner: &'a Inner, id: u64, side: Side) -> ImportBody<'a> {
+        ImportBody {
+            inner,
+            id,
+            side,
+            mem: Vec::new(),
+            file: None,
+            len: 0,
+            cut: false,
+            since_check: 0,
+            hasher: digest::Context::new(&digest::SHA256),
+        }
+    }
+
+    fn store(&mut self, buf: &[u8]) {
+        if self.cut || buf.is_empty() {
+            return;
+        }
+        let limits = &self.inner.limits;
+        let room = limits.max_body.saturating_sub(self.len);
+        let mut take = usize::try_from(room).map_or(buf.len(), |r| r.min(buf.len()));
+        if take < buf.len() {
+            self.cut = true;
+        }
+        if take == 0 {
+            return;
+        }
+        let (mem_used, spill_used) = {
+            let st = self.inner.read();
+            (st.mem_used, st.spill_used)
+        };
+        if self.file.is_none() {
+            let need = self.mem.len() + take;
+            if need <= limits.mem_body && mem_used + need <= limits.mem_total {
+                self.mem.extend_from_slice(&buf[..take]);
+                self.hasher.update(&buf[..take]);
+                self.len += take as u64;
+                return;
+            }
+            if !self.open_file(spill_used) {
+                self.cut = true;
+                return;
+            }
+        }
+        let left = limits
+            .max_spill_total
+            .saturating_sub(spill_used.saturating_add(self.len));
+        if take as u64 > left {
+            // `left` is below `take`, so it fits a usize.
+            take = usize::try_from(left).unwrap_or(0);
+            self.cut = true;
+        }
+        if take == 0 {
+            return;
+        }
+        self.since_check += take as u64;
+        if self.since_check >= CHECK_EVERY {
+            self.since_check = 0;
+            if self.inner.spill.disk_low_throttled() {
+                self.cut = true;
+                return;
+            }
+        }
+        let part = &buf[..take];
+        let Some(file) = self.file.as_mut() else {
+            self.cut = true;
+            return;
+        };
+        match file.write_all(part) {
+            Ok(()) => {
+                self.hasher.update(part);
+                self.len += take as u64;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not write a loaded body's spill file");
+                // Whatever part of the chunk got out is not kept.
+                let _ = file.set_len(self.len);
+                self.cut = true;
+            }
+        }
+    }
+
+    /// Moves the in-memory part into a new spill file when the disk budget
+    /// and the free-space floor allow it.
+    fn open_file(&mut self, spill_used: u64) -> bool {
+        let inner = self.inner;
+        if !inner.spill.usable()
+            || spill_used.saturating_add(self.len) >= inner.limits.max_spill_total
+            || inner.spill.disk_low_throttled()
+        {
+            return false;
+        }
+        let path = inner.spill.path(SpillKey::raw(self.id, self.side));
+        let mut file = match aemu_platform::create_private_file(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not create a loaded body's spill file");
+                return false;
+            }
+        };
+        if let Err(e) = file.write_all(&self.mem) {
+            tracing::warn!(error = %e, "could not write a loaded body's spill file");
+            drop(file);
+            remove_file_quietly(&path);
+            return false;
+        }
+        self.mem = Vec::new();
+        self.file = Some(file);
+        true
+    }
+
+    /// Puts the body into its flow; whether it was cut here (the file held
+    /// more than the store keeps). `info` is what the file says about it.
+    fn finish(mut self, present: bool, info: &BodyInfo) -> bool {
+        let sha = (present || info.sha256.is_some()).then(|| hex::encode(self.hasher.finish()));
+        let file = self.file.take();
+        let mut guard = self.inner.write();
+        let st = &mut *guard;
+        let Some(flow) = st.flows.get_mut(&self.id) else {
+            return self.cut;
+        };
+        let body = flow.body_mut(self.side);
+        if let Some(file) = file {
+            drop(file);
+            body.spilled = true;
+            st.spill_used += self.len;
+        } else {
+            let mut mem = std::mem::take(&mut self.mem);
+            mem.shrink_to_fit();
+            st.mem_used += mem.capacity();
+            body.mem = mem;
+        }
+        body.len = self.len;
+        body.truncated = info.truncated || self.cut || self.len < info.len;
+        body.sha256 = sha;
+        st.remeasure(self.id);
+        self.cut
+    }
+}
+
+impl Write for ImportBody<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.store(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

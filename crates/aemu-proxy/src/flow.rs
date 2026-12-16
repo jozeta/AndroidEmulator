@@ -6,20 +6,22 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// A flow's id, assigned by the store in increasing order (never reused,
 /// also not after `clear`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct FlowId(pub u64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Transport {
     Tcp,
     Udp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Protocol {
     Http1,
     Http2,
@@ -35,7 +37,7 @@ impl Protocol {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlowState {
     Pending,
     Complete,
@@ -58,15 +60,35 @@ impl fmt::Debug for FlowState {
 }
 
 /// A path for `Debug` output: without its query, which often carries tokens.
-fn path_without_query(path: &str) -> &str {
+pub(crate) fn path_without_query(path: &str) -> &str {
     path.split(['?', '#']).next().unwrap_or("")
 }
 
-/// One header line. `value` is raw bytes (headers need not be UTF-8).
-#[derive(Clone, PartialEq, Eq)]
+/// One header line. `value` is raw bytes (headers need not be UTF-8); in a
+/// session file it is base64.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
     pub name: String,
+    #[serde(with = "base64_bytes")]
     pub value: Vec<u8>,
+}
+
+/// Raw bytes as one standard base64 string.
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        STANDARD
+            .decode(text.as_bytes())
+            .map_err(|_| serde::de::Error::custom("a header value is not base64"))
+    }
 }
 
 impl fmt::Debug for Header {
@@ -183,7 +205,7 @@ impl fmt::Debug for FlowSummary {
 /// more was seen or the spill could not keep up. `sha256` (lower hex) is of
 /// the stored bytes, set once the body is complete. `decoded` is the size of
 /// a decoded copy and whether it was cut.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BodyInfo {
     pub len: u64,
     pub truncated: bool,
