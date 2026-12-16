@@ -131,7 +131,8 @@ pub struct ToolState {
 /// What a click on a toolbar button does.
 #[derive(Debug, Clone)]
 pub enum ToolAction {
-    Send(Command),
+    /// Boxed: a `Command` can be large (`UpdateSettings`).
+    Send(Box<Command>),
     ToggleSnapshots,
     ShowLibrary,
     /// Open the file picker for APKs to install.
@@ -144,8 +145,9 @@ pub enum ToolAction {
 pub fn action_for(tool: Tool, id: &str, state: ToolState) -> ToolAction {
     let recording = state.recording;
     let id = id.to_string();
+    let send = |c: Command| ToolAction::Send(Box::new(c));
     let key = |key| {
-        ToolAction::Send(Command::Key {
+        send(Command::Key {
             id: id.clone(),
             key,
         })
@@ -157,17 +159,15 @@ pub fn action_for(tool: Tool, id: &str, state: ToolState) -> ToolAction {
         Tool::Back => key(KeyPress::Back),
         Tool::Home => key(KeyPress::Home),
         Tool::Recents => key(KeyPress::AppSwitch),
-        Tool::Rotate => ToolAction::Send(Command::Rotate(id)),
-        Tool::Screenshot => ToolAction::Send(Command::Screenshot(id)),
-        Tool::Record if recording => ToolAction::Send(Command::StopRecording(id)),
-        Tool::Record => ToolAction::Send(Command::StartRecording(id)),
+        Tool::Rotate => send(Command::Rotate(id)),
+        Tool::Screenshot => send(Command::Screenshot(id)),
+        Tool::Record if recording => send(Command::StopRecording(id)),
+        Tool::Record => send(Command::StartRecording(id)),
         Tool::Snapshot => ToolAction::ToggleSnapshots,
-        Tool::Settings => ToolAction::Send(Command::OpenAndroidSettings(id)),
+        Tool::Settings => send(Command::OpenAndroidSettings(id)),
         Tool::Library => ToolAction::ShowLibrary,
         Tool::InstallApk => ToolAction::PickApks,
-        Tool::Proxy => {
-            ToolAction::Send(crate::panels::traffic::proxy_command(&id, !state.proxy_on))
-        }
+        Tool::Proxy => send(crate::panels::traffic::proxy_command(&id, !state.proxy_on)),
         Tool::Tools => ToolAction::TogglePanel,
     }
 }
@@ -675,11 +675,11 @@ mod tests {
         };
         assert!(matches!(
             action_for(Tool::Proxy, "d", off),
-            ToolAction::Send(Command::Proxy(ProxyCommand::Enable(d))) if d == "d"
+            ToolAction::Send(c) if matches!(&*c, Command::Proxy(ProxyCommand::Enable(d)) if d == "d")
         ));
         assert!(matches!(
             action_for(Tool::Proxy, "d", on),
-            ToolAction::Send(Command::Proxy(ProxyCommand::Disable(d))) if d == "d"
+            ToolAction::Send(c) if matches!(&*c, Command::Proxy(ProxyCommand::Disable(d)) if d == "d")
         ));
         assert!(needs_running(Tool::Proxy));
     }

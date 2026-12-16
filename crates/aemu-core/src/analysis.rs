@@ -72,13 +72,6 @@ impl AnalysisBody {
 /// there is one, else the raw body, decoded by its `Content-Encoding`.
 /// Blocking (it may read a spill file); bytes still queued for the spill
 /// writer are not there yet (`FlowStore::sync` first).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the findings read bodies by id; the search has the facts already"
-    )
-)]
 pub(crate) fn body_for_analysis(store: &FlowStore, id: FlowId, side: Side) -> AnalysisBody {
     let Some(detail) = store.detail(id) else {
         return AnalysisBody::Unsearchable(NOT_STORED);

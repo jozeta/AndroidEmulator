@@ -322,6 +322,15 @@ pub fn render_response_head(h: &ResponseHead) -> String {
     out
 }
 
+/// The standard reason phrase of `status` (`""` when it has none), as a
+/// status line without the server's own shows it.
+pub fn canonical_reason(status: u16) -> &'static str {
+    http::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("")
+}
+
 /// The body as text if it can be edited: UTF-8 with no control character
 /// but tab, CR and LF.
 pub fn editable_text(body: &[u8]) -> Option<&str> {

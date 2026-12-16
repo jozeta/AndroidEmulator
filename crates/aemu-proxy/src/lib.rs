@@ -47,7 +47,7 @@ pub use flow::{
     BodyForm, BodyInfo, EditMark, FlowDetail, FlowId, FlowState, FlowSummary, Header, HoldOutcome,
     NewFlow, Origin, Original, Protocol, Pull, Side, StoreLimits, Transport,
 };
-pub use handler::{REMOVE_HSTS_RULE, tls_rejected_label};
+pub use handler::{REMOVE_HSTS_RULE, RULES_TIMED_OUT, tls_rejected_label};
 pub use har::{
     CredentialCheck, ExportError, MAX_HAR_BYTES, flow_credential_check, flow_has_credentials,
     flows_credential_check, flows_have_credentials, write_har, write_har_checked,
@@ -59,8 +59,9 @@ pub use intercept::{
 };
 pub use raw::{
     EditError, HOP_BY_HOP, MAX_EDIT_BODY, MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_TARGET, RequestHead,
-    ResponseHead, editable_text, fix_framing, fix_request_framing, parse_request_head,
-    parse_response_head, render_request_head, render_response_head, validate_headers,
+    ResponseHead, canonical_reason, editable_text, fix_framing, fix_request_framing,
+    parse_request_head, parse_response_head, render_request_head, render_response_head,
+    validate_headers,
 };
 pub use rules::{
     EditableMessage, MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME, MAX_RULE_OUTPUT,

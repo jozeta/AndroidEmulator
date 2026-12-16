@@ -982,6 +982,24 @@ impl FlowStore {
         self.inner.fit_meta(st, id.0);
     }
 
+    /// Adds `names` to the flow's rule names without marking it edited (a
+    /// note such as `RULES_TIMED_OUT`: rules ran but the flow went on as it
+    /// came). A read-only store ignores it.
+    pub fn note_rules(&self, id: FlowId, names: &[String]) {
+        if self.inner.read_only {
+            return;
+        }
+        let mut guard = self.inner.write();
+        let st = &mut *guard;
+        let Some(flow) = st.flows.get_mut(&id.0) else {
+            return;
+        };
+        flow.add_rules(names);
+        st.remeasure(id.0);
+        st.touch(id.0);
+        self.inner.fit_meta(st, id.0);
+    }
+
     /// A copy of one side's kept original body (for a session save).
     pub(crate) fn original_body(&self, id: FlowId, side: Side) -> Option<Vec<u8>> {
         let st = self.inner.read();

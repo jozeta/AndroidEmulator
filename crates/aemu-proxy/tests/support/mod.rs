@@ -111,6 +111,16 @@ pub fn gzip_bomb() -> &'static [u8] {
     })
 }
 
+/// The JSON the `/gzip-json` route sends gzip-compressed.
+pub const GZIP_JSON: &str = r#"{"debug": false, "name": "app"}"#;
+
+/// `bytes` gzip-compressed.
+pub fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
 /// The bytes the endless route streams.
 pub const ENDLESS_TOTAL: u64 = 200 * 1024 * 1024;
 
@@ -158,6 +168,12 @@ async fn route(req: Request<Incoming>, hits: Arc<AtomicU64>) -> Result<Response<
             full(200, "text/plain", sha256_hex(&body))
         }
         p if p.starts_with("/echo-all") => echo_all(req).await,
+        "/gzip-json" => Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(Full::new(Bytes::from(gzip(GZIP_JSON.as_bytes()))).boxed())
+            .unwrap(),
         "/bomb" => Response::builder()
             .status(200)
             .header("content-type", "application/octet-stream")

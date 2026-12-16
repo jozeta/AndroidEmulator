@@ -1,10 +1,11 @@
 //! The hudsucker handler: turns proxied exchanges into flows.
 //!
-//! Requests and responses are forwarded unchanged, unless the owner edited
-//! one at an Intercept breakpoint, Remove HSTS took a response's
-//! `Strict-Transport-Security` headers out (or, from Task 10, an enabled rule
-//! changed it); then the flow stores the version sent on and keeps the
-//! original.
+//! Requests and responses are forwarded unchanged, unless an enabled Match &
+//! Replace rule changed one, Remove HSTS took a response's
+//! `Strict-Transport-Security` headers out, or the owner edited one at an
+//! Intercept breakpoint; then the flow stores the version sent on and keeps
+//! the original. Rules run off the async workers, within their time budget;
+//! a message whose rules ran out of time goes on as it came.
 //! Bodies are teed raw into the store as sent. Destinations on the host
 //! itself are refused, and an edit never changes where a request goes. An
 //! intercepted TLS connection that sends no request within the timer, or is
@@ -42,6 +43,7 @@ use crate::raw::{
     fix_request_framing, parse_request_head, parse_response_head, render_request_head,
     render_response_head,
 };
+use crate::rules::{EditableMessage, RuleOutcome, RuleSet, RuleSide};
 use crate::store::FlowStore;
 use crate::tee::{End, tee_body, tee_body_then};
 use crate::upstream::{ServerBusy, is_response_timeout};
@@ -74,6 +76,8 @@ pub(crate) struct ListenerCtx {
     pub draining: Arc<AtomicBool>,
     /// The engine's Remove HSTS switches (see [`StripHsts`]).
     pub strip_hsts: StripHsts,
+    /// The engine's Match & Replace rules (see [`SharedRules`]).
+    pub rules: SharedRules,
     /// Our relay's socket (as hudsucker sees the client) → the connection.
     conns: Mutex<HashMap<SocketAddr, Conn>>,
     /// Intercepted TLS connections that haven't sent a request yet.
@@ -140,6 +144,14 @@ const CANCELLED_RESPONSE_TEXT: &str =
 /// The name a response changed by Remove HSTS shows under rules applied.
 pub const REMOVE_HSTS_RULE: &str = "Remove HSTS";
 
+/// The note a flow gets when its rules ran out of time: it went on as it
+/// came (shown with the names of the rules that changed a flow).
+pub const RULES_TIMED_OUT: &str = "Rules took too long; forwarded unchanged";
+
+/// The Match & Replace rules in use (one for the engine, so a change
+/// reaches every listener at once).
+pub(crate) type SharedRules = Arc<RwLock<Option<Arc<RuleSet>>>>;
+
 /// The devices whose responses lose their `Strict-Transport-Security`
 /// headers (one set for the engine, so it outlives a listener restart).
 pub(crate) type StripHsts = Arc<RwLock<HashSet<String>>>;
@@ -194,11 +206,22 @@ impl ListenerCtx {
             tls_timeout_ms,
             draining: Arc::new(AtomicBool::new(false)),
             strip_hsts: StripHsts::default(),
+            rules: SharedRules::default(),
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
             dial_share: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// The rules in use when any is for `side`.
+    fn rules_for(&self, side: RuleSide) -> Option<Arc<RuleSet>> {
+        self.rules
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|r| r.applies_to(side))
+            .map(Arc::clone)
     }
 
     /// Whether Remove HSTS is on for this listener's device now.
@@ -621,6 +644,39 @@ impl HeldRead {
     }
 }
 
+/// A message's body after the rule step: not read, or read for the rules
+/// (whole, or what came before the cap or the wait and the rest) with the
+/// buffer room it uses.
+enum Prepared {
+    Unread(Body),
+    Read(HeldRead, Option<BufferPermit>),
+}
+
+impl Prepared {
+    fn whole(&self) -> Option<&Bytes> {
+        match self {
+            Prepared::Read(read, _) => read.whole(),
+            Prepared::Unread(_) => None,
+        }
+    }
+
+    /// The body as it is; buffered bytes keep their room until sent.
+    fn into_body(self) -> Body {
+        match self {
+            Prepared::Unread(body) => body,
+            Prepared::Read(read, permit) => keeping(read.into_body(), permit),
+        }
+    }
+}
+
+/// What the rules did to a message.
+enum Ruled {
+    /// Nothing changed (or the rules couldn't run): it goes on as it came.
+    Same,
+    /// Changed: the message as rewritten and the names of the rules.
+    Changed(EditableMessage, Vec<String>),
+}
+
 /// Whether a message pauses: passed on with its body untouched, or to be
 /// held with what was read of its body (and the buffer room it uses).
 enum Pause {
@@ -894,9 +950,10 @@ fn end_state(end: End) -> FlowState {
     }
 }
 
-/// One Intercept step per side (Decision 1): the body is read up to the
-/// edit cap, then (from Task 10) the enabled rules run on it, then the
-/// breakpoint may hold it; what comes out is forwarded.
+/// One rewrite step per side (Decision 1): the body is read up to the edit
+/// cap when a rule or the pause condition needs it, the enabled rules run
+/// on the message, then the breakpoint may hold it (showing what would be
+/// sent); what comes out is forwarded.
 impl FlowHandler {
     /// The device's settings when `side` may be held for the current flow:
     /// interception on for that side and the path not a skipped static one.
@@ -924,15 +981,16 @@ impl FlowHandler {
     /// condition looks at the body. A body read for the condition alone is
     /// passed on untouched when it doesn't match. Out of budget, an item to
     /// hold is held head-only, and a condition on the body doesn't match.
-    /// The room is kept by the outgoing body until it has been sent.
-    /// `Err` when the body failed while being read.
+    /// The room is kept by the outgoing body until it has been sent. A body
+    /// the rules read already is not read again. `Err` when the body failed
+    /// while being read.
     async fn pause_read(
         &self,
         cfg: &InterceptConfig,
         side: Side,
         summary: &mut FlowSummary,
         headers: &[Header],
-        body: Body,
+        body: Prepared,
     ) -> Result<Pause, String> {
         let needs_body = cfg.needs_body(side);
         if let Some(head) = &cfg.head_when {
@@ -943,7 +1001,7 @@ impl FlowHandler {
                 body: None,
             };
             if !head(&facts) {
-                return Ok(Pause::Pass(body));
+                return Ok(Pause::Pass(body.into_body()));
             }
         }
         if let Some(when) = &cfg.when
@@ -956,22 +1014,25 @@ impl FlowHandler {
                 body: None,
             };
             if !when(&facts) {
-                return Ok(Pause::Pass(body));
+                return Ok(Pause::Pass(body.into_body()));
             }
         }
-        // Task 10: the enabled rules run here, on the head and the body
-        // read under the same budget.
-        let Some(permit) = self.ctx.intercept.reserve_buffer(&self.ctx.device) else {
-            if needs_body {
-                return Ok(Pause::Pass(body));
+        let (read, permit) = match body {
+            Prepared::Read(read, permit) => (read, permit),
+            Prepared::Unread(body) => {
+                let Some(permit) = self.ctx.intercept.reserve_buffer(&self.ctx.device) else {
+                    if needs_body {
+                        return Ok(Pause::Pass(body));
+                    }
+                    let unread = HeldRead::Partial {
+                        prefix: Bytes::new(),
+                        rest: body,
+                    };
+                    return Ok(Pause::Hold(unread, None));
+                };
+                (HeldRead::of(body).await?, Some(permit))
             }
-            let unread = HeldRead::Partial {
-                prefix: Bytes::new(),
-                rest: body,
-            };
-            return Ok(Pause::Hold(unread, None));
         };
-        let read = HeldRead::of(body).await?;
         if let Some(b) = read.whole() {
             let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
             match side {
@@ -990,10 +1051,10 @@ impl FlowHandler {
             };
             if !when(&facts) {
                 // Still buffered until it has left: the body keeps the room.
-                return Ok(Pause::Pass(keeping(read.into_body(), Some(permit))));
+                return Ok(Pause::Pass(keeping(read.into_body(), permit)));
             }
         }
-        Ok(Pause::Hold(read, Some(permit)))
+        Ok(Pause::Hold(read, permit))
     }
 
     /// The connection's app for a pause condition: waited for (once per
@@ -1021,17 +1082,22 @@ impl FlowHandler {
     }
 
     async fn intercept_request(&mut self, req: Request<Body>) -> Passed<Request<Body>> {
+        let (parts, body) = req.into_parts();
+        // Rules first, then the breakpoint (Decision 1).
+        let (parts, body) = match self.request_rules(parts, body).await {
+            Ok(rewritten) => rewritten,
+            Err(answer) => return Passed::Answer(*answer),
+        };
         let Some(cfg) = self.intercepting(Side::Request) else {
-            return Passed::On(req);
+            return Passed::On(Request::from_parts(parts, body.into_body()));
         };
         let package = self.package(&cfg).await;
         let Some(cur) = &self.current else {
-            return Passed::On(req);
+            return Passed::On(Request::from_parts(parts, body.into_body()));
         };
         let id = cur.id;
         let mut summary = cur.summary.clone();
         summary.package = package;
-        let (parts, body) = req.into_parts();
         let headers = headers_of(&parts.headers);
         let (read, permit) = match self
             .pause_read(&cfg, Side::Request, &mut summary, &headers, body)
@@ -1189,16 +1255,21 @@ impl FlowHandler {
     }
 
     async fn intercept_response(&mut self, res: Response<Body>) -> Passed<Response<Body>> {
+        let (parts, body) = res.into_parts();
+        // Rules first, then the breakpoint (Decision 1).
+        let (parts, body) = match self.response_rules(parts, body).await {
+            Ok(rewritten) => rewritten,
+            Err(answer) => return Passed::Answer(*answer),
+        };
         let Some(cfg) = self.intercepting(Side::Response) else {
-            return Passed::On(res);
+            return Passed::On(Response::from_parts(parts, body.into_body()));
         };
         let package = self.package(&cfg).await;
         let Some(cur) = &self.current else {
-            return Passed::On(res);
+            return Passed::On(Response::from_parts(parts, body.into_body()));
         };
         let id = cur.id;
         let mut summary = cur.summary.clone();
-        let (parts, body) = res.into_parts();
         let headers = headers_of(&parts.headers);
         summary.package = package;
         summary.status = Some(parts.status.as_u16());
@@ -1335,6 +1406,298 @@ impl FlowHandler {
         })
     }
 
+    /// Reads `body` for the rules of `side` when a body rule in scope for
+    /// `flow` needs it: up to
+    /// `MAX_EDIT_BODY`, at most [`HOLD_BODY_WAIT`], in the device's buffer
+    /// budget. Out of budget it isn't read (body rules skip it); a body
+    /// over the cap or too slow skips them too and is passed on whole.
+    /// `Err` when the body failed while being read.
+    async fn rules_read(
+        &self,
+        rules: &RuleSet,
+        side: RuleSide,
+        flow: &FlowSummary,
+        body: Body,
+    ) -> Result<Prepared, String> {
+        if !rules.needs_body_for(side, flow) {
+            return Ok(Prepared::Unread(body));
+        }
+        let Some(permit) = self.ctx.intercept.reserve_buffer(&self.ctx.device) else {
+            return Ok(Prepared::Unread(body));
+        };
+        Ok(Prepared::Read(HeldRead::of(body).await?, Some(permit)))
+    }
+
+    /// Runs the rules on `msg` on a blocking thread (they are CPU-bound,
+    /// up to their time budget). A run out of time leaves the message as
+    /// it came and notes it on the flow.
+    async fn rule_message(
+        &self,
+        rules: Arc<RuleSet>,
+        side: RuleSide,
+        summary: FlowSummary,
+        msg: EditableMessage,
+    ) -> Ruled {
+        let (id, host) = (summary.id, summary.host.clone());
+        let names = Arc::clone(&rules);
+        let run = tokio::task::spawn_blocking(move || {
+            let mut msg = msg;
+            let out = rules.apply(side, &summary, &mut msg);
+            (msg, out)
+        });
+        let Ok((msg, RuleOutcome { changed, timed_out })) = run.await else {
+            tracing::warn!(host = %host, "the Match & Replace rules could not run");
+            return Ruled::Same;
+        };
+        if timed_out {
+            tracing::info!(host = %host, "Match & Replace rules took too long; forwarded unchanged");
+            self.ctx
+                .store
+                .note_rules(id, &[RULES_TIMED_OUT.to_string()]);
+            return Ruled::Same;
+        }
+        if changed.is_empty() {
+            return Ruled::Same;
+        }
+        Ruled::Changed(msg, changed.into_iter().map(|i| names.name(i)).collect())
+    }
+
+    /// The rule step of a request: the message as the rules left it, with
+    /// its body (read when a body rule needed it). `Err` is the answer when
+    /// the body failed while being read.
+    async fn request_rules(
+        &mut self,
+        parts: http::request::Parts,
+        body: Body,
+    ) -> Result<(http::request::Parts, Prepared), Box<Response<Body>>> {
+        let Some(rules) = self.ctx.rules_for(RuleSide::Request) else {
+            return Ok((parts, Prepared::Unread(body)));
+        };
+        let Some(cur) = &self.current else {
+            return Ok((parts, Prepared::Unread(body)));
+        };
+        // A rule's scope sees the app known so far (it doesn't wait).
+        let mut summary = cur.summary.clone();
+        summary.package = self.ctx.store.conn_package(&self.ctx.device, cur.conn);
+        let prepared = match self
+            .rules_read(&rules, RuleSide::Request, &summary, body)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.end_current(&format!("The request body could not be read ({e})"));
+                return Err(Box::new(check::plain(
+                    StatusCode::BAD_REQUEST,
+                    "AndroidEmulator's proxy could not read the request body.\n",
+                )));
+            }
+        };
+        let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        let msg = EditableMessage {
+            start_line: format!("{} {target} HTTP/1.1", parts.method),
+            headers: without_hop_by_hop(headers_of(&parts.headers)),
+            body: prepared.whole().map(|b| b.to_vec()),
+        };
+        match self
+            .rule_message(rules, RuleSide::Request, summary, msg)
+            .await
+        {
+            Ruled::Same => Ok((parts, prepared)),
+            Ruled::Changed(msg, names) => Ok(self.ruled_request(parts, prepared, msg, &names)),
+        }
+    }
+
+    /// A request as the rules rewrote it: method, target, headers and body;
+    /// where it goes stays (the `Host` comes from the destination). The
+    /// flow records the wire version, the device's original and the rule
+    /// names. A result that can't be sent leaves the request as it came.
+    fn ruled_request(
+        &mut self,
+        mut parts: http::request::Parts,
+        prepared: Prepared,
+        msg: EditableMessage,
+        names: &[String],
+    ) -> (http::request::Parts, Prepared) {
+        let head = parse_request_head(&format!("{}\r\n\r\n", msg.start_line)).ok();
+        let method = head
+            .as_ref()
+            .and_then(|h| Method::from_bytes(h.method.as_bytes()).ok());
+        let uri = head
+            .as_ref()
+            .and_then(|h| with_target(&parts.uri, &h.target));
+        let (Some(head), Some(method), Some(uri)) = (head, method, uri) else {
+            tracing::warn!("a Match & Replace result could not be sent; the request went on");
+            return (parts, prepared);
+        };
+        let mut headers = without_hop_by_hop(msg.headers);
+        let host = sent_host(&uri);
+        if host.is_some() {
+            // hudsucker sets `Host` from the destination.
+            headers.retain(|h| !h.name.eq_ignore_ascii_case("host"));
+        }
+        if msg.body.is_none() {
+            // The body wasn't read: it goes on as it came, and so does its
+            // framing.
+            keep_framing(&parts.headers, &mut headers);
+        }
+        let Some(map) = header_map(&headers) else {
+            tracing::warn!("a Match & Replace result could not be sent; the request went on");
+            return (parts, prepared);
+        };
+        let original = Original {
+            head: self.original_request_head(parts.uri.authority().map(|a| a.as_str())),
+            body: prepared.whole().map(|b| b.to_vec()),
+        };
+        let mut sent = headers;
+        join_cookies(&mut sent);
+        if let Some(host) = host {
+            sent.insert(
+                0,
+                Header {
+                    name: "host".into(),
+                    value: host.into_bytes(),
+                },
+            );
+        }
+        let sent = RequestHead {
+            method: head.method,
+            target: head.target,
+            headers: sent,
+        };
+        if let Some(cur) = self.current.as_mut() {
+            cur.summary.method.clone_from(&sent.method);
+            cur.summary.path.clone_from(&sent.target);
+            let mark = EditMark {
+                rules: true,
+                hand: false,
+            };
+            self.ctx
+                .store
+                .edit_request(cur.id, &sent, mark, Some(original), names);
+        }
+        parts.method = method;
+        parts.uri = uri;
+        parts.headers = map;
+        (parts, with_rule_body(prepared, msg.body))
+    }
+
+    /// The rule step of a response, like [`request_rules`](Self::request_rules).
+    /// The body of a response to `HEAD` is never read: it has none, and its
+    /// `Content-Length` is the resource's.
+    async fn response_rules(
+        &mut self,
+        parts: http::response::Parts,
+        body: Body,
+    ) -> Result<(http::response::Parts, Prepared), Box<Response<Body>>> {
+        let Some(rules) = self.ctx.rules_for(RuleSide::Response) else {
+            return Ok((parts, Prepared::Unread(body)));
+        };
+        let Some(cur) = &self.current else {
+            return Ok((parts, Prepared::Unread(body)));
+        };
+        let to_head = cur.summary.method.eq_ignore_ascii_case("HEAD");
+        let mut summary = cur.summary.clone();
+        summary.package = self.ctx.store.conn_package(&self.ctx.device, cur.conn);
+        summary.status = Some(parts.status.as_u16());
+        summary.content_type = parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+        let prepared = if to_head {
+            Prepared::Unread(body)
+        } else {
+            match self
+                .rules_read(&rules, RuleSide::Response, &summary, body)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    self.end_current(&format!("The response body could not be read ({e})"));
+                    return Err(Box::new(check::plain(
+                        StatusCode::BAD_GATEWAY,
+                        "AndroidEmulator's proxy could not read the server's response.\n",
+                    )));
+                }
+            }
+        };
+        let status = parts.status.as_u16();
+        let reason = reason_of(&parts);
+        let start_line = if reason.is_empty() {
+            format!("HTTP/1.1 {status}")
+        } else {
+            format!("HTTP/1.1 {status} {reason}")
+        };
+        let msg = EditableMessage {
+            start_line,
+            headers: without_hop_by_hop(headers_of(&parts.headers)),
+            body: prepared.whole().map(|b| b.to_vec()),
+        };
+        match self
+            .rule_message(rules, RuleSide::Response, summary, msg)
+            .await
+        {
+            Ruled::Same => Ok((parts, prepared)),
+            Ruled::Changed(msg, names) => Ok(self.ruled_response(parts, prepared, msg, &names)),
+        }
+    }
+
+    /// A response as the rules rewrote it: status, reason, headers and
+    /// body; recorded like [`ruled_request`](Self::ruled_request).
+    fn ruled_response(
+        &mut self,
+        mut parts: http::response::Parts,
+        prepared: Prepared,
+        msg: EditableMessage,
+        names: &[String],
+    ) -> (http::response::Parts, Prepared) {
+        let head = parse_response_head(&format!("{}\r\n\r\n", msg.start_line)).ok();
+        let status = head
+            .as_ref()
+            .and_then(|h| StatusCode::from_u16(h.status).ok());
+        let (Some(head), Some(status)) = (head, status) else {
+            tracing::warn!("a Match & Replace result could not be sent; the response went on");
+            return (parts, prepared);
+        };
+        let mut headers = without_hop_by_hop(msg.headers);
+        if msg.body.is_none() {
+            // Not read (or a response to HEAD): framing as it came.
+            keep_framing(&parts.headers, &mut headers);
+        }
+        let Some(map) = header_map(&headers) else {
+            tracing::warn!("a Match & Replace result could not be sent; the response went on");
+            return (parts, prepared);
+        };
+        let original = Original {
+            head: self.original_response_head(&parts),
+            body: prepared.whole().map(|b| b.to_vec()),
+        };
+        parts.extensions.remove::<hyper::ext::ReasonPhrase>();
+        let canonical = status.canonical_reason().unwrap_or("");
+        if !head.reason.is_empty()
+            && head.reason != canonical
+            && let Ok(reason) = hyper::ext::ReasonPhrase::try_from(head.reason.as_bytes())
+        {
+            parts.extensions.insert(reason);
+        }
+        let sent = ResponseHead {
+            status: head.status,
+            reason: head.reason,
+            headers,
+        };
+        if let Some(cur) = self.current.as_ref() {
+            let mark = EditMark {
+                rules: true,
+                hand: false,
+            };
+            self.ctx
+                .store
+                .edit_response(cur.id, &sent, mark, Some(original), names);
+        }
+        parts.status = status;
+        parts.headers = map;
+        (parts, with_rule_body(prepared, msg.body))
+    }
+
     /// The response without its `Strict-Transport-Security` headers when
     /// Remove HSTS is on for the device; a response that had one is
     /// recorded as changed by a rule, with the server's head kept.
@@ -1384,6 +1747,17 @@ impl FlowHandler {
             StatusCode::BAD_GATEWAY,
             "AndroidEmulator's proxy could not send the edited message.\n",
         ))
+    }
+}
+
+/// The body to send after the rules: the rewritten one when they had it
+/// whole (it keeps the original's buffer room), else the body as it came.
+fn with_rule_body(prepared: Prepared, body: Option<Vec<u8>>) -> Prepared {
+    match (body, prepared) {
+        (Some(body), Prepared::Read(_, permit)) => {
+            Prepared::Read(HeldRead::Whole(Bytes::from(body)), permit)
+        }
+        (_, prepared) => prepared,
     }
 }
 

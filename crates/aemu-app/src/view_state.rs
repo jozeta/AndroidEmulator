@@ -493,7 +493,11 @@ impl ViewState {
                 self.traffic.entry(device).or_default().notice =
                     Some(sanitize_line(&truncate(&message, 500), false));
             }
+            // For the Traffic tabs (Match & Replace is the same for every
+            // window).
             Event::FlowsChanged
+            | Event::RulesState { .. }
+            | Event::RuleTest { .. }
             | Event::RemoveHsts { .. }
             | Event::ChromeHsts { .. }
             | Event::SessionLoaded { .. }

@@ -2523,3 +2523,222 @@ mod hsts {
         );
     }
 }
+
+mod rules {
+    use super::*;
+
+    fn tag_rule() -> Rule {
+        Rule {
+            name: "Tag".into(),
+            enabled: true,
+            side: RuleSide::Request,
+            target: RuleTarget::AddHeader,
+            mode: MatchMode::Literal,
+            find: String::new(),
+            replace: "X-Rule: 1".into(),
+            scope: String::new(),
+        }
+    }
+
+    fn send(h: &Harness, c: RulesCommand) {
+        h.send(Command::Rules(c));
+    }
+
+    /// The next `RulesState`: on, enabled count, error.
+    fn rules_state(h: &mut Harness) -> (bool, usize, Option<UserError>) {
+        match h.wait_for("a rules state", |e| matches!(e, Event::RulesState { .. })) {
+            Event::RulesState { on, count, error } => (on, count, error),
+            _ => unreachable!(),
+        }
+    }
+
+    /// A plain-HTTP GET of `http://192.0.2.1<path>` through the listener
+    /// on `port`, in the background (nothing answers there).
+    fn request(port: u16, path: &str) -> std::thread::JoinHandle<()> {
+        let url = format!("http://192.0.2.1{path}");
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let _ = reqwest::Client::builder()
+                    .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .unwrap()
+                    .get(url)
+                    .send()
+                    .await;
+            })
+        })
+    }
+
+    /// The flow whose path is `path`, once there is one.
+    fn flow(r: &Rig, path: &str) -> FlowSummary {
+        let store = r.h.handle().flows().0;
+        eventually("the flow", || {
+            store
+                .summaries_since(0, 100)
+                .rows
+                .iter()
+                .any(|f| f.path == path)
+        });
+        let rows = store.summaries_since(0, 100).rows;
+        rows.into_iter().find(|f| f.path == path).unwrap()
+    }
+
+    #[test]
+    fn rules_are_off_at_every_start() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        send(&r.h, RulesCommand::SetRules(vec![tag_rule()]));
+        assert_eq!(rules_state(&mut r.h), (false, 1, None));
+        send(&r.h, RulesCommand::SetOn(true));
+        assert_eq!(rules_state(&mut r.h), (true, 1, None));
+        let port = r.enable();
+        let _before = request(port, "/before");
+        let store = r.h.handle().flows().0;
+        eventually("the rule applied", || {
+            store
+                .summaries_since(0, 100)
+                .rows
+                .iter()
+                .any(|f| f.path == "/before" && f.req_edit.rules)
+        });
+        r.h.quit(true);
+
+        // The rules are saved; the switch isn't.
+        assert_eq!(
+            Settings::load(&r.h.paths.settings_file)
+                .0
+                .match_replace
+                .rules,
+            vec![tag_rule()]
+        );
+        r.h.seen.clear();
+        r.seen_states = 0;
+        r.h.start(r.h.options(RUN_FOREVER));
+        r.h.send(Command::StartDevice {
+            id: r.id.clone(),
+            cold_boot: false,
+            snapshot: None,
+            capture: false,
+        });
+        let id = r.id.clone();
+        r.h.wait_state(&id, |s| *s == RunState::Running);
+        let port = r.enable();
+        let _after = request(port, "/after");
+        flow(&r, "/after");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!flow(&r, "/after").req_edit.is_edited());
+        assert!(
+            !r.h.seen
+                .iter()
+                .any(|e| matches!(e, Event::RulesState { on: true, .. })),
+            "{:#?}",
+            r.h.seen
+        );
+        r.h.quit(true);
+    }
+
+    #[test]
+    fn bad_rule_is_refused_with_index_and_reason() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let bad = Rule {
+            target: RuleTarget::HeaderLine,
+            mode: MatchMode::Regex,
+            find: "(unclosed".into(),
+            ..tag_rule()
+        };
+        send(&h, RulesCommand::SetRules(vec![tag_rule(), bad]));
+        let (on, count, error) = rules_state(&mut h);
+        assert!(!on);
+        assert_eq!(count, 0, "nothing was saved");
+        let e = error.expect("refused");
+        assert!(e.details.contains("Rule 2:"), "{e:?}");
+        assert!(e.details.contains("isn't valid"), "{e:?}");
+        assert!(
+            Settings::load(&h.paths.settings_file)
+                .0
+                .match_replace
+                .rules
+                .is_empty()
+        );
+        // A scope the filter refuses, named with its token.
+        let scoped = Rule {
+            scope: "host:x status:abc".into(),
+            ..tag_rule()
+        };
+        send(&h, RulesCommand::SetRules(vec![scoped]));
+        let (_, _, error) = rules_state(&mut h);
+        let e = error.expect("refused");
+        assert!(e.details.contains("Rule 1:"), "{e:?}");
+        assert!(e.details.contains("status:abc"), "{e:?}");
+        h.quit(true);
+    }
+
+    #[test]
+    fn settings_dialog_cannot_overwrite_rules() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let file = h.paths.settings_file.clone();
+        send(&h, RulesCommand::SetRules(vec![tag_rule()]));
+        assert_eq!(rules_state(&mut h), (false, 1, None));
+        assert_eq!(
+            Settings::load(&file).0.match_replace.rules,
+            vec![tag_rule()]
+        );
+        // The settings dialog doesn't know them: they stay.
+        h.send(Command::UpdateSettings(Settings {
+            adb_port: h.adb_port,
+            channel: Channel::Beta,
+            ..Settings::default()
+        }));
+        h.wait_for("settings", |e| {
+            matches!(e, Event::Settings { settings, .. }
+                if settings.channel == Channel::Beta
+                    && settings.match_replace.rules == vec![tag_rule()])
+        });
+        assert_eq!(
+            Settings::load(&file).0.match_replace.rules,
+            vec![tag_rule()]
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn rules_tester_answers_with_its_token() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        send(
+            &h,
+            RulesCommand::Test {
+                token: 42,
+                rules: vec![tag_rule()],
+                id: FlowId(12345),
+                side: RuleSide::Request,
+            },
+        );
+        let e = h.wait_for("the test", |e| matches!(e, Event::RuleTest { .. }));
+        let Event::RuleTest { token, result } = e else {
+            unreachable!()
+        };
+        assert_eq!(token, 42);
+        assert!(result.unwrap_err().contains("no longer stored"));
+        h.quit(true);
+    }
+
+    #[test]
+    fn rules_switch_off_stops_rewriting() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        send(&r.h, RulesCommand::SetRules(vec![tag_rule()]));
+        rules_state(&mut r.h);
+        send(&r.h, RulesCommand::SetOn(true));
+        assert_eq!(rules_state(&mut r.h), (true, 1, None));
+        send(&r.h, RulesCommand::SetOn(false));
+        assert_eq!(rules_state(&mut r.h), (false, 1, None));
+        let port = r.enable();
+        let _c = request(port, "/off");
+        flow(&r, "/off");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!flow(&r, "/off").req_edit.is_edited());
+    }
+}

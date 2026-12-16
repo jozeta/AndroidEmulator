@@ -269,13 +269,21 @@ fn auto_forward_problem(secs: u16) -> Option<String> {
 /// control character, or the tokens the traffic filter refuses (at most
 /// three named, each made plain and cut).
 fn pause_problem(query: &str) -> Option<String> {
+    query_problem("The pause condition", query)
+}
+
+/// Why `query` can't be used as `what` (a traffic filter query, such as
+/// "The pause condition"), if it can't: see [`pause_problem`].
+pub(crate) fn query_problem(what: &str, query: &str) -> Option<String> {
     if query.chars().count() > MAX_QUERY_CHARS {
         return Some(format!(
-            "The pause condition is longer than {MAX_QUERY_CHARS} characters"
+            "{what} is longer than {MAX_QUERY_CHARS} characters"
         ));
     }
     if query.chars().any(char::is_control) {
-        return Some("The pause condition can't hold line breaks or control characters".into());
+        return Some(format!(
+            "{what} can't hold line breaks or control characters"
+        ));
     }
     let (_, errors) = crate::flowquery::FlowQuery::parse(query);
     if errors.is_empty() {
@@ -295,10 +303,7 @@ fn pause_problem(query: &str) -> Option<String> {
     } else {
         String::new()
     };
-    Some(format!(
-        "The pause condition can't be used: {}{more}",
-        named.join("; ")
-    ))
+    Some(format!("{what} can't be used: {}{more}", named.join("; ")))
 }
 
 /// A named log query the user saved.
@@ -348,6 +353,8 @@ pub struct Settings {
     pub traffic: TrafficPrefs,
     /// Intercept's auto-forward, sides, static files and pause condition.
     pub intercept: InterceptSettings,
+    /// The Match & Replace rules (default none; at most 100).
+    pub match_replace: crate::rules::MatchReplaceSettings,
 }
 
 impl Default for Settings {
@@ -364,6 +371,7 @@ impl Default for Settings {
             proxy: ProxySettings::default(),
             traffic: TrafficPrefs::default(),
             intercept: InterceptSettings::default(),
+            match_replace: crate::rules::MatchReplaceSettings::default(),
         }
     }
 }
@@ -383,6 +391,16 @@ struct SettingsFile {
     proxy: Option<ProxyFile>,
     traffic: Option<TrafficFile>,
     intercept: Option<InterceptFile>,
+    match_replace: Option<MatchReplaceFile>,
+}
+
+/// On-disk form of [`MatchReplaceSettings`](crate::rules::MatchReplaceSettings)
+/// (`[match_replace]`). Each rule is read on its own, so one that can't be
+/// used is dropped, not the file. There is no key for on: the switch starts
+/// off every run.
+#[derive(Serialize, Deserialize, Default)]
+struct MatchReplaceFile {
+    rules: Option<Vec<toml::Value>>,
 }
 
 /// On-disk form of [`InterceptSettings`] (`[intercept]`); every key
@@ -466,6 +484,9 @@ impl Settings {
             return Err(problem);
         }
         if let Some(problem) = self.intercept.problem() {
+            return Err(problem);
+        }
+        if let Some(problem) = self.match_replace.problem() {
             return Err(problem);
         }
         if let Some(path) = &self.proxy.upstream_ca {
@@ -587,7 +608,12 @@ impl Settings {
             proxy: ProxySettings::default(),
             traffic: TrafficPrefs::default(),
             intercept: InterceptSettings::default(),
+            match_replace: crate::rules::MatchReplaceSettings::default(),
         };
+        if let Some(m) = file.match_replace {
+            settings.match_replace.rules =
+                crate::rules::loaded(m.rules.unwrap_or_default(), &mut warnings);
+        }
         if let Some(i) = file.intercept {
             let d = InterceptSettings::default();
             // A hand-edited value that can't be used falls back to its
@@ -704,6 +730,16 @@ impl Settings {
                 skip_static: Some(self.intercept.skip_static),
                 pause_when: Some(self.intercept.pause_when.clone()),
             }),
+            match_replace: Some(MatchReplaceFile {
+                rules: Some(
+                    self.match_replace
+                        .rules
+                        .iter()
+                        .map(toml::Value::try_from)
+                        .collect::<Result<_, _>>()
+                        .map_err(io::Error::other)?,
+                ),
+            }),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
@@ -782,6 +818,47 @@ mod tests {
         let path = dir.path().join("settings.toml");
         std::fs::write(&path, text).unwrap();
         Settings::load(&path)
+    }
+
+    #[test]
+    fn match_replace_rules_roundtrip_and_bad_ones_are_dropped() {
+        assert!(load_text("").0.match_replace.rules.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut rules = aemu_proxy::presets();
+        rules[1].enabled = false;
+        rules[0].scope = "host:api.example.com".into();
+        rules[2].find = "line \"quoted\"\n$1 \\ tail".into();
+        let s = Settings {
+            match_replace: crate::rules::MatchReplaceSettings {
+                rules: rules.clone(),
+            },
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), (s, None));
+        // Whether rules are on is never read; a rule that can't be read or
+        // used is dropped alone.
+        let text = "[match_replace]\non = true\n\
+             [[match_replace.rules]]\nname = \"ok\"\nenabled = true\nside = \"request\"\n\
+             target = \"add_header\"\nmode = \"literal\"\nfind = \"\"\nreplace = \"X-A: 1\"\n\
+             [[match_replace.rules]]\nname = \"bad\"\nenabled = true\nside = \"request\"\n\
+             target = \"header_line\"\nmode = \"regex\"\nfind = \"(\"\nreplace = \"\"\n\
+             [[match_replace.rules]]\nname = \"odd\"\nside = \"sideways\"\n";
+        let (s, warning) = load_text(text);
+        assert_eq!(s.match_replace.rules.len(), 1);
+        assert_eq!(s.match_replace.rules[0].name, "ok");
+        assert!(warning.unwrap().contains("2 invalid Match & Replace rules"));
+        // The dialog's validation names a refused rule.
+        let mut bad = rules[0].clone();
+        bad.find = "(".into();
+        let settings = Settings {
+            match_replace: crate::rules::MatchReplaceSettings {
+                rules: vec![rules[0].clone(), bad],
+            },
+            ..Settings::default()
+        };
+        assert!(settings.validate().unwrap_err().contains("Rule 2:"));
     }
 
     #[test]

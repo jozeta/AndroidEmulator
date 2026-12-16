@@ -235,6 +235,8 @@ pub(crate) struct Proxy {
     warned: Mutex<HashMap<String, String>>,
     /// The devices with Intercept on (see `intercept`).
     pub(crate) intercept: crate::intercept::Switches,
+    /// Match & Replace's master switch (see `rules`).
+    pub(crate) rules: crate::rules::Switch,
     /// Each window's body search.
     pub(crate) searches: Arc<crate::flowsearch::Searches>,
 }
@@ -265,6 +267,7 @@ impl Proxy {
             isolation: Mutex::default(),
             warned: Mutex::default(),
             intercept: crate::intercept::Switches::default(),
+            rules: crate::rules::Switch::default(),
             searches: Arc::default(),
         }
     }
@@ -316,6 +319,16 @@ impl Proxy {
             .entry(device.to_owned())
             .or_default()
             .clone()
+    }
+
+    /// The Match & Replace rules every listener applies (`None`: none).
+    pub(crate) fn set_rules(&self, rules: Option<Arc<aemu_proxy::RuleSet>>) {
+        self.engine.set_rules(rules);
+    }
+
+    /// The store the UI is shown now (live or a loaded session).
+    pub(crate) fn shown_now(&self) -> Arc<FlowStore> {
+        self.shown_store()
     }
 
     /// Turns Remove HSTS on or off for `device`; `true` when it changed.

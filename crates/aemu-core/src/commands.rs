@@ -130,6 +130,8 @@ pub enum Command {
     Proxy(crate::ProxyCommand),
     /// An Intercept command (see [`crate::InterceptCommand`]).
     Intercept(crate::InterceptCommand),
+    /// A Match & Replace command (see [`crate::RulesCommand`]).
+    Rules(crate::RulesCommand),
     /// A raw capture command (see [`crate::CaptureCommand`]).
     Capture(crate::CaptureCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
@@ -325,6 +327,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         }
         Command::Proxy(cmd) => crate::proxy::handle(core, cmd),
         Command::Intercept(cmd) => crate::intercept::handle(core, cmd),
+        Command::Rules(cmd) => crate::rules::handle(core, cmd),
         Command::Capture(cmd) => crate::capture::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}

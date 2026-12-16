@@ -36,9 +36,10 @@ use crate::ca::{LEAF_CACHE, LeafAuthority};
 use crate::check::Checks;
 use crate::dest::Policy;
 use crate::dial::Dialer;
-use crate::handler::StripHsts;
 use crate::handler::{FlowHandler, ListenerCtx};
+use crate::handler::{SharedRules, StripHsts};
 use crate::intercept::InterceptHub;
+use crate::rules::RuleSet;
 use crate::store::FlowStore;
 use crate::upstream::{
     MAX_SERVER_CONNECTIONS, MAX_SERVER_PER_LISTENER, SERVER_WAIT, ServerSlots, Upstream,
@@ -172,6 +173,8 @@ struct EngineInner {
     /// Devices with Remove HSTS on (shared with every listener, so the
     /// option survives a listener restart).
     strip_hsts: StripHsts,
+    /// The Match & Replace rules in use (shared with every listener).
+    rules: SharedRules,
     listeners: Mutex<HashMap<String, Running>>,
     /// Per device: see [`BlindSince`].
     blind: Mutex<HashMap<String, BlindSince>>,
@@ -280,6 +283,7 @@ impl ProxyEngine {
                 next_conn: AtomicU64::new(1),
                 tls_timeout_ms: Arc::new(AtomicU64::new(millis(TLS_REJECT_TIMEOUT))),
                 strip_hsts: StripHsts::default(),
+                rules: SharedRules::default(),
                 listeners: Mutex::new(HashMap::new()),
                 blind: Mutex::new(HashMap::new()),
                 active_total: Arc::new(AtomicUsize::new(0)),
@@ -393,6 +397,7 @@ impl ProxyEngine {
             Arc::clone(&inner.tls_timeout_ms),
         );
         ctx.strip_hsts = Arc::clone(&inner.strip_hsts);
+        ctx.rules = Arc::clone(&inner.rules);
         let ctx = Arc::new(ctx);
         let token = CancellationToken::new();
         let proxy = Proxy::builder()
@@ -500,6 +505,17 @@ impl ProxyEngine {
         } else {
             set.remove(device)
         }
+    }
+
+    /// Sets the Match & Replace rules every listener applies (`None`: no
+    /// rules, nothing is read ahead for them). Applies to the next message
+    /// of every device at once; none at the start.
+    pub fn set_rules(&self, rules: Option<Arc<RuleSet>>) {
+        *self
+            .inner
+            .rules
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = rules;
     }
 
     /// A read-only view of the devices with Remove HSTS on (it stays valid

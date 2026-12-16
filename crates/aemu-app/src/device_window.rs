@@ -1328,10 +1328,10 @@ fn run_tool(
         // One switch at a time; the tab's switch shows it running.
         ToolAction::Send(command) if tool == Tool::Proxy => {
             if st.tools.traffic.begin_switch() {
-                out.push(command);
+                out.push(*command);
             }
         }
-        ToolAction::Send(command) => out.push(command),
+        ToolAction::Send(command) => out.push(*command),
         ToolAction::ShowLibrary => {
             // Visible: closing the library may have hidden it.
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));

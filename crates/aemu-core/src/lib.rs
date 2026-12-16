@@ -27,6 +27,7 @@ mod logevents;
 mod logquery;
 mod media;
 mod proxy;
+mod rules;
 mod secrets;
 mod settings;
 mod state;
@@ -61,8 +62,8 @@ pub use aemu_proxy::{
 };
 pub use aemu_proxy::{
     EditableMessage, MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME, MAX_RULE_OUTPUT,
-    MAX_RULES, MatchMode, Rule, RuleError, RuleOutcome, RuleSet, RuleSide, RuleTarget, ScopeFn,
-    presets, rule_body,
+    MAX_RULES, MatchMode, RULES_TIMED_OUT, Rule, RuleError, RuleOutcome, RuleSet, RuleSide,
+    RuleTarget, ScopeFn, presets, rule_body,
 };
 /// Session files, for the UI's tests (a read-only store); the app itself
 /// saves and loads them through `ProxyCommand`.
@@ -100,6 +101,7 @@ pub use proxy::{
     SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, TRAFFIC_CHANGED_EXPORT, TRAFFIC_CHANGED_SAVE,
     is_our_proxy_value,
 };
+pub use rules::{MAX_RULE_TEST_TEXT, MatchReplaceSettings, RuleTestResult, RulesCommand};
 pub use secrets::*;
 pub use settings::{
     DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, InterceptSettings, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS,
@@ -344,6 +346,20 @@ pub enum Event {
     /// The Intercept settings after an `InterceptCommand::SetSettings` was
     /// saved.
     InterceptSettings(InterceptSettings),
+    /// Whether Match & Replace is on and how many of the saved rules are
+    /// enabled (after `RulesCommand::SetRules` and `SetOn`); `error` says
+    /// why rules or the switch were refused.
+    RulesState {
+        on: bool,
+        count: usize,
+        error: Option<UserError>,
+    },
+    /// The answer to `RulesCommand::Test` with its `token`: the flow before
+    /// and after the rules, or why they can't be tried on it.
+    RuleTest {
+        token: u64,
+        result: Result<RuleTestResult, String>,
+    },
     /// Whether Remove HSTS is on for device `device` (after
     /// `ProxyCommand::SetStripHsts`, and when it goes off with the proxy,
     /// the window or a stop); `error` says why `On` was refused.

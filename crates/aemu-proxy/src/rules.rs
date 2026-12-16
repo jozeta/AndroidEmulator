@@ -75,7 +75,7 @@ pub enum MatchMode {
 }
 
 /// One Match & Replace rule, as the owner wrote it.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub name: String,
     pub enabled: bool,
@@ -159,6 +159,8 @@ struct Compiled {
 pub struct RuleSet {
     rules: Vec<Compiled>,
     scope: ScopeFn,
+    /// Every rule's name by index (disabled ones too).
+    names: Vec<String>,
 }
 
 impl fmt::Debug for RuleSet {
@@ -281,10 +283,37 @@ impl RuleSet {
             Ok(RuleSet {
                 rules: compiled,
                 scope,
+                names: rules.iter().map(|r| r.name.clone()).collect(),
             })
         } else {
             Err(errors)
         }
+    }
+
+    /// Whether any enabled rule is for this side.
+    pub fn applies_to(&self, side: RuleSide) -> bool {
+        self.rules.iter().any(|r| r.side == side)
+    }
+
+    /// The name of the rule at `index` (as given to [`compile`]); a blank
+    /// name is shown as `Rule N` (counted from 1).
+    ///
+    /// [`compile`]: RuleSet::compile
+    pub fn name(&self, index: usize) -> String {
+        match self.names.get(index).map(|n| n.trim()) {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => format!("Rule {}", index.saturating_add(1)),
+        }
+    }
+
+    /// Whether an enabled body rule for this side applies to `flow` (its
+    /// scope, if any, matches): only then is a body read for the rules.
+    pub fn needs_body_for(&self, side: RuleSide, flow: &FlowSummary) -> bool {
+        self.rules.iter().any(|r| {
+            r.side == side
+                && r.target == RuleTarget::Body
+                && (!r.scoped || (self.scope)(r.index, flow))
+        })
     }
 
     /// Whether any enabled body rule is for this side (so the caller buffers
