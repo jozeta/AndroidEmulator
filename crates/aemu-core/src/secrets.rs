@@ -53,7 +53,7 @@ pub const SECRET_RULES: &[SecretRule] = &[
     SecretRule {
         id: "password",
         label: "Password, key or token assignment",
-        pattern: "(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)\\\\?[\"']?[[:space:]]*[:=][[:space:]]*\\\\?[\"']?[^[:space:]\"',;&\\\\]{6,}",
+        pattern: "(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)\\\\?[\"']?[[:space:]]*[:=][[:space:]]*\\\\?[\"']?(\\\\[^[:space:]\"']|[^[:space:]\"',;&\\\\]){6,}",
         case_insensitive: true,
     },
     SecretRule {
@@ -433,6 +433,28 @@ mod tests {
         ); // secret-scan:allow
     }
 
+    /// Values holding an inner escape, which must stay inside the value.
+    const INNER_ESCAPES: [&str; 3] = [
+        r#"password=ab\/cdefgh"#,          // secret-scan:allow
+        r#"\"token\":\"ab\\\\cdefghij\""#, // secret-scan:allow
+        r#"secret=abcdef\nxyz"#,           // secret-scan:allow
+    ];
+
+    #[test]
+    fn inner_escapes_stay_inside_the_value() {
+        for t in INNER_ESCAPES {
+            assert_eq!(rules_of(t), vec!["password"], "{t}");
+            let r = redact_secrets(t);
+            for part in ["cdefgh", "xyz"] {
+                assert!(!r.contains(part), "{t} -> {r}");
+            }
+        }
+        assert_eq!(
+            redact_secrets(r#"token=\"ab\\cdefgh\" x"#),
+            r#"[redacted]\" x"#
+        ); // secret-scan:allow
+    }
+
     #[test]
     fn pem_block_kinds_are_redacted() {
         let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"; // secret-scan:allow
@@ -493,6 +515,9 @@ mod tests {
             ESCAPED_ASSIGNMENTS[3],
             ESCAPED_ASSIGNMENTS[4],
             r#"note=\"hello world\""#,
+            INNER_ESCAPES[0],
+            INNER_ESCAPES[1],
+            INNER_ESCAPES[2],
         ];
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("lines.txt");
