@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const BUFFER: usize = 1 << 20;
 /// Interfaces remembered per pcapng section; later ones count as skipped.
 const MAX_INTERFACES: usize = 4096;
-/// The cancel flag and the packet cap are looked at this often at most.
-const CANCEL_EVERY: u64 = 1024;
+/// The cancel flag is looked at after every refill and every this many blocks.
+const CANCEL_EVERY: u64 = 4096;
 
 const LINK_ETHERNET: u32 = 1;
 
@@ -287,6 +287,18 @@ impl State<'_> {
     }
 }
 
+/// A fixed description of a parser error. The parser's own text embeds the
+/// unread input (up to the whole buffer), so it is never used.
+fn describe(e: &PcapError<&[u8]>, at: u64) -> String {
+    match e {
+        PcapError::NomError(_, kind) | PcapError::OwnedNomError(_, kind) => {
+            format!("damaged block ({kind:?}) after {at} bytes")
+        }
+        PcapError::HeaderNotRecognized => format!("unknown header after {at} bytes"),
+        _ => format!("unreadable data after {at} bytes"),
+    }
+}
+
 fn open_error(e: PcapError<&[u8]>) -> CaptureError {
     match e {
         PcapError::ReadError => CaptureError::Io("read failed".to_string()),
@@ -325,11 +337,13 @@ pub fn summarize(
     };
     let mut consumed: u64 = 0;
     let mut blocks: u64 = 0;
+    let mut check_cancel = true;
     loop {
-        if blocks.is_multiple_of(CANCEL_EVERY) && cancel.load(Ordering::Relaxed) {
+        if (check_cancel || blocks.is_multiple_of(CANCEL_EVERY)) && cancel.load(Ordering::Relaxed) {
             st.s.truncated = true;
             break;
         }
+        check_cancel = false;
         blocks += 1;
         match reader.next() {
             Ok((offset, block)) => {
@@ -350,6 +364,7 @@ pub fn summarize(
                 break;
             }
             Err(PcapError::Incomplete(_)) => {
+                check_cancel = true;
                 let before = reader.data().len();
                 reader
                     .refill()
@@ -364,7 +379,7 @@ pub fn summarize(
                     "a record is larger than the read buffer".into(),
                 ));
             }
-            Err(e) => return Err(CaptureError::Corrupt(e.to_string())),
+            Err(e) => return Err(CaptureError::Corrupt(describe(&e, consumed))),
         }
     }
     Ok(st.s)

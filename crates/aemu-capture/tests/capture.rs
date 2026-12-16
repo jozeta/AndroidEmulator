@@ -409,3 +409,63 @@ fn fuzz_like_random_bytes_never_panic() {
         let _ = run_with(m, &l);
     }
 }
+
+#[test]
+fn error_text_is_short_and_holds_none_of_the_file() {
+    // A pcapng with a zero-length block followed by a recognisable tail.
+    let mut f = pcapng(&[1], &[]);
+    f.extend([0u8; 12]);
+    f.extend(vec![0xAB; 64 * 1024]);
+    let Err(e) = run(f) else {
+        panic!("expected an error")
+    };
+    let text = e.to_string();
+    assert!(text.len() < 256, "{} bytes", text.len());
+    assert!(!text.contains("171") && !text.contains("0xAB"));
+    assert!(!text.contains("[0, 0"));
+}
+
+struct Counting {
+    data: Cursor<Vec<u8>>,
+    read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    cancel: std::sync::Arc<AtomicBool>,
+    cancel_after: u64,
+}
+
+impl std::io::Read for Counting {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.data.read(buf)?;
+        let total = self
+            .read
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed)
+            + n as u64;
+        if total >= self.cancel_after {
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn cancel_lands_within_a_bounded_read() {
+    // About 90 MB of large packets; cancel is raised once the second MiB is read, after blocks were handled.
+    let big = vec![0u8; 60_000];
+    let recs: Vec<_> = (0..1_500u32)
+        .map(|i| rec(eth4(&udp4(A, B, 1000 + (i % 60000) as u16, 80, &big))))
+        .collect();
+    let f = pcap(ETH, &recs);
+    assert!(f.len() > 80_000_000);
+    let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let r = Counting {
+        data: Cursor::new(f),
+        read: read.clone(),
+        cancel: cancel.clone(),
+        cancel_after: 2 << 20,
+    };
+    let s = summarize(r, &Limits::default(), &cancel).unwrap();
+    assert!(s.truncated);
+    let n = read.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(n <= 4 << 20, "read {n} bytes after cancel");
+}
