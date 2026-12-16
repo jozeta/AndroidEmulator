@@ -257,6 +257,11 @@ impl Proxy {
         self.engine.intercept()
     }
 
+    /// The live flow store (the proxy records into it).
+    pub(crate) fn live_store(&self) -> Arc<FlowStore> {
+        Arc::clone(&self.live)
+    }
+
     /// Whether quit has begun.
     pub(crate) fn closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
@@ -1503,6 +1508,9 @@ async fn restart_listener(
         isolate(core, device, Some(&[old_port])).await;
         return Err(e);
     }
+    // The device uses the new port now; what is held on the old one is
+    // released (Intercept stays on) before the old listener stops.
+    crate::intercept::release_for_restart(core, device).await;
     let new_port = core.proxy.engine.promote(device, standby).await;
     isolate(core, device, Some(&[new_port])).await;
     if let Some(o) = core.proxy.devices().get_mut(device) {

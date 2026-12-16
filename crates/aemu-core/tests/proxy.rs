@@ -1993,6 +1993,86 @@ mod intercept {
         assert_eq!(reason, "It isn't held any more");
     }
 
+    /// A stand-in upstream proxy on loopback: every connection's CONNECT
+    /// is accepted, and the request inside gets `200 ok` (for 20 s).
+    fn answering_upstream() -> u16 {
+        use std::io::{BufRead, BufReader, Write};
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        upstream.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                let Ok((conn, _)) = upstream.accept() else {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                };
+                std::thread::spawn(move || {
+                    conn.set_nonblocking(false).unwrap();
+                    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut w = conn.try_clone().unwrap();
+                    let mut r = BufReader::new(conn);
+                    let head = |r: &mut BufReader<std::net::TcpStream>| {
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                        }
+                    };
+                    head(&mut r);
+                    let _ = w.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
+                    head(&mut r);
+                    let _ = w.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn intercept_listener_restart_releases_held_items_and_they_get_answers() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let client = request(port, "/restart");
+        let items = held(&r, 1);
+        // An upstream change restarts the device's listener.
+        let up = answering_upstream();
+        let mut s = Settings::load(&r.h.paths.settings_file).0;
+        s.proxy.upstream_host = Some("127.0.0.1".into());
+        s.proxy.upstream_port = Some(up);
+        r.h.send(Command::UpdateSettings(s));
+        // Released, not cut: the client gets the server's answer.
+        assert_eq!(client.join().unwrap(), Ok(200));
+        let store = r.h.handle().flows().0;
+        assert_eq!(outcome(&store, items[0].flow), Some(HoldOutcome::Released));
+        let s = r.state_where(|s| s.on && s.port.is_some());
+        let new_port = s.port.unwrap();
+        // Intercept stays on (no off state) and pauses on the new listener.
+        assert!(
+            !r.h.seen
+                .iter()
+                .any(|e| matches!(e, Event::InterceptState { on: false, .. })),
+            "{:#?}",
+            r.h.seen
+        );
+        let again = request(new_port, "/again");
+        let items = held(&r, 1);
+        assert_eq!(items[0].summary.path, "/again");
+        send(
+            &r,
+            InterceptCommand::Drop {
+                device: r.id.clone(),
+                id: items[0].id,
+            },
+        );
+        assert_eq!(again.join().unwrap(), Ok(502));
+    }
+
     #[test]
     fn intercept_forward_all_sends_every_held_item_on() {
         let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);

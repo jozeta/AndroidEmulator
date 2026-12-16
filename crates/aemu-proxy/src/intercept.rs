@@ -482,6 +482,25 @@ impl InterceptHub {
         }
     }
 
+    /// Releases every held item of `device` unchanged (`Released`), oldest
+    /// first, and keeps its settings: Intercept stays on (its listener is
+    /// about to restart, say).
+    pub fn release(&self, device: &str) {
+        let any = {
+            let mut devices = self.lock();
+            let items = devices
+                .get_mut(device)
+                .map(|q| std::mem::take(&mut q.items))
+                .unwrap_or_default();
+            let any = !items.is_empty();
+            send_all(items, HoldOutcome::Released);
+            any
+        };
+        if any {
+            self.bump();
+        }
+    }
+
     /// Releases every held item of every device unchanged (`Released`).
     /// The devices' settings stay.
     pub fn release_everything(&self) {
@@ -967,6 +986,36 @@ mod tests {
         assert!(is_forward(&r.0));
         hub.forward_all("b");
         b1.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_sends_one_devices_items_on_and_keeps_it_on() {
+        let hub = hub_on(&["a", "b"]);
+        let a = spawn_hold(&hub, "a", 1);
+        let b = spawn_hold(&hub, "b", 2);
+        until_held(&hub, "a", 1).await;
+        until_held(&hub, "b", 1).await;
+        let before = hub.version();
+        hub.release("a");
+        let (v, outcome) = a.await.unwrap();
+        assert!(is_forward(&v));
+        assert_eq!(outcome, HoldOutcome::Released);
+        assert!(hub.held("a").is_empty());
+        assert!(hub.version() > before);
+        // The other device's item stays, and "a" still pauses.
+        assert_eq!(hub.held("b").len(), 1);
+        assert!(hub.config("a").is_some());
+        let again = spawn_hold(&hub, "a", 3);
+        until_held(&hub, "a", 1).await;
+        hub.forward_all("a");
+        hub.forward_all("b");
+        again.await.unwrap();
+        b.await.unwrap();
+        // Nothing held: no change.
+        let v = hub.version();
+        hub.release("a");
+        hub.release("nobody");
+        assert_eq!(hub.version(), v);
     }
 
     #[tokio::test]

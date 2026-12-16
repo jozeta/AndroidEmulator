@@ -28,6 +28,11 @@ use tokio_util::sync::CancellationToken;
 
 /// `InterceptChanged` comes at most this often per device.
 const CHANGED_EVERY: Duration = Duration::from_millis(100);
+/// How long a listener restart waits for the answers of the items it
+/// released, at most.
+const RELEASE_DRAIN: Duration = Duration::from_secs(5);
+/// How often that wait looks.
+const DRAIN_POLL: Duration = Duration::from_millis(25);
 
 /// The file kinds "Skip images, fonts, CSS, scripts and media" passes.
 const STATIC_KINDS: [FlowKind; 5] = [
@@ -98,14 +103,7 @@ impl fmt::Debug for InterceptCommand {
                 .field("id", id)
                 .finish(),
             InterceptCommand::ForwardAll(d) => f.debug_tuple("ForwardAll").field(d).finish(),
-            InterceptCommand::SetSettings(s) => f
-                .debug_struct("SetSettings")
-                .field("auto_forward_secs", &s.auto_forward_secs)
-                .field("responses", &s.responses)
-                .field("requests", &s.requests)
-                .field("skip_static", &s.skip_static)
-                .field("pause_when", &Len(Some(&s.pause_when)))
-                .finish(),
+            InterceptCommand::SetSettings(s) => f.debug_tuple("SetSettings").field(s).finish(),
         }
     }
 }
@@ -213,14 +211,41 @@ pub(crate) fn quit(core: &SharedCore) {
     core.proxy.intercept.stop.cancel();
 }
 
+/// Before a device's listener restarts (another identity, a new upstream):
+/// its held items are released while Intercept stays on, and the restart
+/// waits (at most [`RELEASE_DRAIN`]) until their flows have ended, so the
+/// old listener doesn't cut the answers.
+pub(crate) async fn release_for_restart(core: &SharedCore, device: &str) {
+    let hub = core.proxy.hub();
+    let flows: Vec<aemu_proxy::FlowId> = hub.held(device).iter().map(|h| h.flow).collect();
+    if flows.is_empty() {
+        return;
+    }
+    hub.release(device);
+    let store = core.proxy.live_store();
+    let deadline = tokio::time::Instant::now() + RELEASE_DRAIN;
+    let pending = || {
+        flows.iter().any(|f| {
+            store
+                .detail(*f)
+                .is_some_and(|d| d.summary.state == aemu_proxy::FlowState::Pending)
+        })
+    };
+    while pending() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(DRAIN_POLL).await;
+    }
+}
+
 fn turn_on(core: &SharedCore, device: &str) -> Result<(), aemu_sdk::UserError> {
     let title = "Couldn't turn Intercept on";
     if core.proxy.closing() {
         return Err(uerr(title, "", "The app is quitting."));
     }
+    let mut on = core.proxy.intercept.on();
+    // Read under the switch lock: a `SetSettings` that re-applies its
+    // settings to the devices that are on can't miss this one.
     let cfg = config(&core.settings().intercept)
         .map_err(|problem| uerr(title, "Change the Intercept settings.", problem))?;
-    let mut on = core.proxy.intercept.on();
     // Checked under the switch lock: a device that stops runs `off` after
     // its state changed, so it can't be left on.
     if core.state_of(device) != RunState::Running {
@@ -425,6 +450,15 @@ mod tests {
             ..InterceptSettings::default()
         });
         assert!(!format!("{s:?}").contains("abc123"));
+        // The same in the echo event.
+        let InterceptCommand::SetSettings(settings) = s else {
+            unreachable!()
+        };
+        let echo = format!("{:?}", Event::InterceptSettings(settings));
+        assert!(
+            !echo.contains("abc123") && echo.contains("<24 bytes>"),
+            "{echo}"
+        );
         // And through the command the UI sends.
         let outer = format!("{:?}", crate::Command::Intercept(cmd));
         assert!(!outer.contains("sekrit") && !outer.contains("hunter2"));

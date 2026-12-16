@@ -188,6 +188,11 @@ impl TrafficPrefs {
 /// proxy's `MIN_AUTO_FORWARD` and `MAX_AUTO_FORWARD`).
 const MIN_AUTO_FORWARD_SECS: u16 = 60;
 const MAX_AUTO_FORWARD_SECS: u16 = 240;
+const _: () = assert!(
+    MIN_AUTO_FORWARD_SECS as u64 == aemu_proxy::MIN_AUTO_FORWARD.as_secs()
+        && MAX_AUTO_FORWARD_SECS as u64 == aemu_proxy::MAX_AUTO_FORWARD.as_secs()
+        && aemu_proxy::DEFAULT_AUTO_FORWARD.as_secs() == 120
+);
 /// The most query errors a refusal names.
 const MAX_NAMED_ERRORS: usize = 3;
 /// The longest token a refusal quotes, in characters.
@@ -198,7 +203,7 @@ const MAX_NAMED_TOKEN_CHARS: usize = 40;
 /// `InterceptCommand::SetSettings`, echoed as `Event::InterceptSettings`,
 /// and kept from the live settings by `UpdateSettings`. Whether Intercept
 /// is on is never stored: it starts off every run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InterceptSettings {
     /// Seconds until a held item is sent on unchanged (60 to 240, default
     /// 120).
@@ -224,6 +229,23 @@ impl Default for InterceptSettings {
             skip_static: true,
             pause_when: String::new(),
         }
+    }
+}
+
+/// The pause condition as its length (it may name what is being hunted
+/// for), like the edits of `InterceptCommand`.
+impl std::fmt::Debug for InterceptSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InterceptSettings")
+            .field("auto_forward_secs", &self.auto_forward_secs)
+            .field("responses", &self.responses)
+            .field("requests", &self.requests)
+            .field("skip_static", &self.skip_static)
+            .field(
+                "pause_when",
+                &format_args!("<{} bytes>", self.pause_when.len()),
+            )
+            .finish()
     }
 }
 
