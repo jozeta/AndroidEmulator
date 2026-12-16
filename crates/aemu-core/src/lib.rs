@@ -25,6 +25,7 @@ mod state;
 mod supervisor;
 mod sweep;
 mod tools;
+mod uidmap;
 mod view;
 
 pub use aemu_adb::{LINE_LIMIT, LogBufferKind, sanitize_line};
@@ -72,6 +73,7 @@ pub use tools::{
     parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
     valid_package_name, valid_permission,
 };
+pub use uidmap::{Assignment, UidCorrelator, package_for};
 pub use view::*;
 
 /// The read-only SQLite viewer's types (from `aemu-sqlite`): the UI opens a

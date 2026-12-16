@@ -4,6 +4,7 @@
 
 mod appinfo;
 mod netquic;
+mod nettable;
 mod ops;
 mod parse;
 mod plain;
@@ -13,6 +14,10 @@ mod stream;
 pub use appinfo::*;
 pub use netquic::{
     host_isolation_args, host_isolation_ipv6_failure, host_isolation_off_args, quic_block_args,
+};
+pub use nettable::{
+    GuestSocket, MAX_NET_ROWS, MAX_PACKAGE_NAME, NET_CAP, parse_guest_sockets,
+    parse_packages_with_uid, parse_proc_net_tcp,
 };
 pub use ops::*;
 pub use parse::*;

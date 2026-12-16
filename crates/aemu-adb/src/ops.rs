@@ -577,6 +577,47 @@ impl Adb {
         })
     }
 
+    /// `/proc/net/tcp` and `/proc/net/tcp6` in one device script, each after
+    /// its section marker (read with [`crate::parse_guest_sockets`]); call it
+    /// as root. At most [`crate::NET_CAP`] bytes: a longer output is cut
+    /// at its last whole line. Output without the first marker is the
+    /// device's error text.
+    pub async fn proc_net_tcp(&self, serial: &str) -> Result<String, AdbError> {
+        let out = self
+            .exec_out_bytes(
+                serial,
+                &["sh", "-c", crate::nettable::NET_SCRIPT],
+                crate::NET_CAP,
+                DUMP_TIMEOUT,
+            )
+            .await?;
+        let mut bytes = out.bytes;
+        if out.truncated {
+            // The last line may be cut anywhere (in a uid, say).
+            let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            bytes.truncate(whole);
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let marked = text
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim() == crate::nettable::TCP4_MARK);
+        if !marked {
+            return Err(AdbError::DeviceRefused {
+                reason: first_nonempty_line(&text),
+            });
+        }
+        Ok(text)
+    }
+
+    /// The packages with their uids, from `pm list packages -U`.
+    pub async fn packages_with_uid(&self, serial: &str) -> Result<Vec<(String, u32)>, AdbError> {
+        let out = self
+            .shell(serial, &["pm", "list", "packages", "-U"])
+            .await?;
+        Ok(crate::parse_packages_with_uid(&out))
+    }
+
     /// Installed packages (third-party only unless `include_system`).
     pub async fn list_packages(
         &self,
@@ -3222,6 +3263,64 @@ drwxr-xr-x root root 4096 2024-01-01 10:00 d\n\
         let err = adb.exec_out_to_file(S, &["x"], &dest, cap(4_000_000)).await;
         assert!(matches!(err, Err(AdbError::Io(_))));
         assert!(dest.exists());
+    }
+
+    #[tokio::test]
+    async fn nettable_script_reads_both_tables_and_cuts_at_the_cap() {
+        use aemu_testkit::fixtures::{PM_LIST_PACKAGES_U, PROC_NET_TCP, PROC_NET_TCP6};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out = format!("AEMU_TCP4\n{PROC_NET_TCP}AEMU_TCP6\n{PROC_NET_TCP6}AEMU_NET_END\n");
+        let (adb, log) = adb_with(
+            tmp.path(),
+            &[
+                AdbRule::ok("*\"cat /proc/net/tcp;\"*", &out),
+                AdbRule::ok("*\"'pm' 'list' 'packages' '-U'\"*", PM_LIST_PACKAGES_U),
+            ],
+        );
+        let text = adb.proc_net_tcp(S).await.expect("tables");
+        assert_eq!(text, out);
+        assert_eq!(crate::parse_guest_sockets(&text).len(), 5);
+        let lines = argv(&log);
+        assert!(
+            ends(
+                &lines,
+                &[
+                    "exec-out",
+                    "'sh'",
+                    "'-c'",
+                    "'echo AEMU_TCP4; cat /proc/net/tcp; echo AEMU_TCP6; cat /proc/net/tcp6; echo AEMU_NET_END'"
+                ]
+            ),
+            "{lines:?}"
+        );
+        let pkgs = adb.packages_with_uid(S).await.expect("packages");
+        assert_eq!(pkgs.len(), 5);
+        assert_eq!(pkgs[0], ("com.example.notes".to_owned(), 10190));
+
+        // Error text (no marker) is an error, with its first line.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "sh: cat: Permission denied\n")],
+        );
+        let e = adb.proc_net_tcp(S).await.expect_err("no marker");
+        assert!(
+            matches!(&e, AdbError::DeviceRefused { reason } if reason.contains("Permission denied")),
+            "{e:?}"
+        );
+
+        // A huge table is cut at NET_CAP, on a whole line.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let row = "   1: 0F02000A:C350 0202000A:A0B2 01 00000000:00000000 00:00000000 00000000 10190        0 54321 1";
+        let (adb, _) = adb_with(
+            tmp.path(),
+            &[AdbRule::ok("*exec-out*", "AEMU_TCP4\n")
+                .then(&format!("while :; do echo '{row}'; done"))],
+        );
+        let text = adb.proc_net_tcp(S).await.expect("cut, not an error");
+        assert!(text.len() <= crate::NET_CAP);
+        assert!(text.ends_with(&format!("{row}\n")));
+        assert_eq!(crate::parse_guest_sockets(&text).len(), crate::MAX_NET_ROWS);
     }
 
     #[tokio::test]

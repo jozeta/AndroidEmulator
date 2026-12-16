@@ -116,6 +116,8 @@ fn proxy_value(port: u16) -> String {
 #[derive(Debug, Clone)]
 struct On {
     port: u16,
+    /// The new listener's port while the device moves to it.
+    moving_to: Option<u16>,
     identity: String,
     /// `None` on a Play Store device (no QUIC switch); else whether the
     /// block is on.
@@ -490,6 +492,7 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
         device.to_owned(),
         On {
             port,
+            moving_to: None,
             identity,
             quic: research.then_some(false),
         },
@@ -1110,6 +1113,8 @@ async fn restart_listener(
         .await
         .map_err(|e| uerr(title, keep, e.to_string()))?;
     let new_port = standby.port();
+    // Connections to either port are mapped to their apps while it moves.
+    set_moving(core, device, Some(new_port));
     // The new port is reachable before the device is told about it.
     isolate(core, device, Some(&[old_port, new_port])).await;
     let moved = async {
@@ -1130,6 +1135,7 @@ async fn restart_listener(
     if let Err(e) = moved {
         // Dropping the standby stops it; the old listener keeps serving.
         drop(standby);
+        set_moving(core, device, None);
         isolate(core, device, Some(&[old_port])).await;
         return Err(e);
     }
@@ -1137,6 +1143,7 @@ async fn restart_listener(
     isolate(core, device, Some(&[new_port])).await;
     if let Some(o) = core.proxy.devices().get_mut(device) {
         o.port = new_port;
+        o.moving_to = None;
         identity.clone_into(&mut o.identity);
     }
     tracing::info!(device, port = new_port, "proxy listener restarted");
@@ -1238,14 +1245,123 @@ pub(crate) async fn verify(
     )))
 }
 
-/// Drains the engine's accept events. Placeholder: mapping a connection to
-/// the app that opened it comes with the Traffic tab; until then the events
-/// are only taken off the queue (the engine drops them when it is full).
+/// Accepts waiting for one device's mapper, at most (more are left without
+/// an app).
+const ACCEPTS_PER_DEVICE: usize = 1024;
+
+/// Takes the engine's accept events and hands each to its device's mapper
+/// (one task per device), which names the app of the connection in the
+/// live store (see `uidmap`). Holds the core only weakly: the events end
+/// when the core (and its engine) goes.
 pub(crate) async fn accept_worker(core: SharedCore) {
     let rx = lock(&core.proxy.accept_rx).take();
     let Some(mut rx) = rx else { return };
+    let weak = Arc::downgrade(&core);
     drop(core);
-    while rx.recv().await.is_some() {}
+    let mut mappers: HashMap<String, tokio::sync::mpsc::Sender<AcceptEvent>> = HashMap::new();
+    while let Some(event) = rx.recv().await {
+        let tx = mappers.entry(event.device.clone()).or_insert_with(|| {
+            let (tx, rx) = tokio::sync::mpsc::channel(ACCEPTS_PER_DEVICE);
+            tokio::spawn(map_device(weak.clone(), event.device.clone(), rx));
+            tx
+        });
+        if tx.try_send(event).is_err() {
+            tracing::debug!("too many connections waiting to be mapped; one has no app");
+        }
+    }
+}
+
+/// Maps one device's accepts in batches: one read of the device (when the
+/// gate allows) for everything waiting.
+async fn map_device(
+    core: std::sync::Weak<crate::state::Core>,
+    device: String,
+    mut rx: tokio::sync::mpsc::Receiver<AcceptEvent>,
+) {
+    let mut mapper = crate::uidmap::DeviceMapper::new();
+    // A device's kind never changes; it is looked up (a scan of the AVDs)
+    // until found.
+    let mut research = None;
+    while let Some(first) = rx.recv().await {
+        if let Some(at) = mapper.next_read(std::time::Instant::now()) {
+            tokio::time::sleep_until(at.into()).await;
+        }
+        let mut batch = vec![first];
+        while batch.len() < ACCEPTS_PER_DEVICE
+            && let Ok(e) = rx.try_recv()
+        {
+            batch.push(e);
+        }
+        let Some(core) = core.upgrade() else { return };
+        if research.is_none() {
+            research = devices::find_avd(&core, &device)
+                .ok()
+                .map(|a| a.meta.kind == DeviceKind::Research);
+        }
+        let mut guest = DeviceGuest {
+            core: &core,
+            device: &device,
+            research: research.unwrap_or(false),
+        };
+        let store = Arc::clone(&core.proxy.live);
+        let now = std::time::Instant::now();
+        crate::uidmap::map_accepts(&mut mapper, &mut guest, &store, &device, &batch, now).await;
+    }
+}
+
+/// A running device as the mapper sees it.
+struct DeviceGuest<'a> {
+    core: &'a SharedCore,
+    device: &'a str,
+    research: bool,
+}
+
+impl crate::uidmap::Guest for DeviceGuest<'_> {
+    fn research(&self) -> bool {
+        self.research
+    }
+
+    fn ports(&self) -> Vec<u16> {
+        self.core
+            .proxy
+            .devices()
+            .get(self.device)
+            .map(|o| o.moving_to.into_iter().chain([o.port]).collect())
+            .unwrap_or_default()
+    }
+
+    /// Read as root, under the device's operation lock (never while an
+    /// operation restarts adbd or moves the listener).
+    async fn sockets(&mut self) -> Result<(u64, Vec<aemu_adb::GuestSocket>), String> {
+        let lock = self.core.proxy.op_lock(self.device);
+        let _one = lock.lock().await;
+        let t = crate::tools::target(self.core, self.device)
+            .await
+            .map_err(|e| e.title)?;
+        t.require_root().map_err(|e| e.title)?;
+        let text = t
+            .adb
+            .proc_net_tcp(&t.serial)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((t.generation, aemu_adb::parse_guest_sockets(&text)))
+    }
+
+    async fn packages(&mut self) -> Result<Vec<(String, u32)>, String> {
+        let (adb, serial, _) = crate::tools::plain_target(self.core, self.device)
+            .await
+            .map_err(|e| e.title)?;
+        adb.packages_with_uid(&serial)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Notes the port the device's listener is moving to (`None`: done).
+fn set_moving(core: &SharedCore, device: &str, port: Option<u16>) {
+    if let Some(o) = core.proxy.devices().get_mut(device) {
+        o.moving_to = port;
+    }
 }
 
 /// Sends `Event::FlowsChanged` when the shown store changed, at most every

@@ -113,6 +113,23 @@ curl -q -sk --max-time 5 --noproxy '' --proxy "http://127.0.0.1:$p" "$u" > /dev/
 echo "browser $u" >> '{d}/calls'"#
             )),
         );
+        // The device's TCP tables: one socket of uid 10190 to the proxy's
+        // port (the one `http_proxy` names), and its package table.
+        rules.push(
+            AdbRule::ok("*\"cat /proc/net/tcp;\"*", "").then(&format!(
+                r#"p=$(cut -d: -f2 '{g}/http_proxy'); h=$(printf '%04X' "$p")
+echo "$p" >> '{d}/netreads'
+echo AEMU_TCP4
+echo "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+echo "   1: 0F02000A:C350 0202000A:$h 01 00000000:00000000 00:00000000 00000000 10190        0 54321 1"
+echo AEMU_TCP6
+echo AEMU_NET_END"#
+            )),
+        );
+        rules.push(AdbRule::ok(
+            "*\"'pm' 'list' 'packages' '-U'\"*",
+            aemu_testkit::fixtures::PM_LIST_PACKAGES_U,
+        ));
         rules.extend(dev.rules());
         rules
     }
@@ -368,6 +385,43 @@ fn check_through(port: u16, ca_pem: &str) -> Result<u16, String> {
             .map(|r| r.status().as_u16())
             .map_err(|e| format!("{e:?}"))
     })
+}
+
+/// Two GETs of the check page through the listener on `port`, on one
+/// connection (one client, keep-alive).
+fn two_checks_on_one_connection(port: u16, ca_pem: &str) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+            .tls_certs_only([reqwest::Certificate::from_pem(ca_pem.as_bytes()).unwrap()])
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for n in 0..2 {
+            let r = client
+                .get(format!("https://{CHECK_HOST}/probe{n}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 200);
+        }
+    });
+}
+
+/// The check page flows of the device, once there are `n`.
+fn check_flows(h: &Harness, n: usize) -> Vec<FlowSummary> {
+    let store = h.handle().flows().0;
+    let rows = || {
+        store
+            .summaries_since(0, 100)
+            .rows
+            .into_iter()
+            .filter(|f| f.host == CHECK_HOST)
+            .collect::<Vec<_>>()
+    };
+    eventually("the check page flows", || rows().len() >= n);
+    rows()
 }
 
 fn ca_pem(h: &Harness, id: &str) -> String {
@@ -1392,4 +1446,43 @@ fn a_check_page_hit_shows_up_as_flows_changed_and_clear_empties_the_store() {
     r.h.wait_for("flows changed", |e| matches!(e, Event::FlowsChanged));
     assert!(store.summaries_since(0, 100).rows.is_empty());
     assert_eq!(r.h.handle().flows().1, epoch, "still the live store");
+}
+
+#[test]
+fn research_connections_are_mapped_to_their_app() {
+    let (mut r, cert) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let port = r.enable();
+    two_checks_on_one_connection(port, &ca_pem(&r.h, &cert.unwrap().id));
+    let flows = check_flows(&r.h, 2);
+    assert_eq!(flows[0].conn, flows[1].conn, "one connection");
+    eventually("the app of the connection", || {
+        check_flows(&r.h, 2)
+            .iter()
+            .all(|f| f.package.as_deref() == Some("com.example.notes"))
+    });
+    // The device was read for the listener's port.
+    let reads = std::fs::read_to_string(r.dev.dir.join("netreads")).unwrap();
+    assert!(reads.lines().all(|l| l == port.to_string()), "{reads}");
+}
+
+#[test]
+fn play_store_connections_are_unknown_without_reading_the_device() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let port = r.enable();
+    let ca = {
+        let store = CertStore::open(&r.h.paths.certs, r.h.keys.clone()).unwrap();
+        store.list()[0].id.as_str().to_owned()
+    };
+    two_checks_on_one_connection(port, &ca_pem(&r.h, &ca));
+    eventually("the unknown app", || {
+        check_flows(&r.h, 2)
+            .iter()
+            .all(|f| f.package.as_deref() == Some("unknown"))
+    });
+    assert!(!r.dev.dir.join("netreads").exists());
+    assert!(
+        !r.shell_cmds()
+            .iter()
+            .any(|c| c.contains("/proc/net") || c.contains("'-U'"))
+    );
 }

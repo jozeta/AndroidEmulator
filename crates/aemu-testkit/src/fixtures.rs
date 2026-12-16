@@ -397,6 +397,35 @@ ok bind shell
 fail bind zygote64
 ";
 
+/// `/proc/net/tcp` written from the kernel's format (`%4d: %08X:%04X
+/// %08X:%04X %02X ...`, addresses in the device's byte order, so 10.0.2.2
+/// is `0202000A`). Rows: a listener on 127.0.0.1:5037, an app (uid 10190)
+/// connected from 10.0.2.15:50000 to the proxy at 10.0.2.2:41138, a
+/// `TIME_WAIT` row to the proxy (uid 0), and an app (uid 10191) on
+/// 8.8.8.8:443.
+pub const PROC_NET_TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:13AD 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 11111 1 0000000000000000 100 0 0 10 0
+   1: 0F02000A:C350 0202000A:A0B2 01 00000000:00000000 00:00000000 00000000 10190        0 54321 1 0000000000000000 20 4 30 10 -1
+   2: 0F02000A:C34F 0202000A:A0B2 06 00000000:00000000 03:00001579 00000000     0        0 0 3 0000000000000000
+   3: 0F02000A:C352 08080808:01BB 01 00000000:00000000 00:00000000 00000000 10191        0 54323 1 0000000000000000 20 4 30 10 -1
+";
+
+/// `/proc/net/tcp6` in the same format (IPv6 as four words in the device's
+/// byte order): an app (uid 10200) connected through a dual-stack socket
+/// to `::ffff:10.0.2.2:41138`.
+pub const PROC_NET_TCP6: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0000000000000000FFFF00000F02000A:C351 0000000000000000FFFF00000202000A:A0B2 01 00000000:00000000 00:00000000 00000000 10200        0 54322 1 0000000000000000 20 4 30 10 -1
+";
+
+/// `pm list packages -U`: one app on its own uid, two system packages
+/// sharing uid 1000, an app installed for two users.
+pub const PM_LIST_PACKAGES_U: &str = "\
+package:com.example.notes uid:10190
+package:com.android.settings uid:1000
+package:com.android.providers.settings uid:1000
+package:com.example.chat uid:10200,1010200
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
