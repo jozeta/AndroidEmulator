@@ -5,8 +5,13 @@
 //! over a channel whose backlog is bounded (bytes and messages). When the
 //! backlog is full the chunk is refused and the caller cuts the body there,
 //! so a slow disk costs stored bytes, never a stalled connection. Control
-//! messages (open, close, remove) are tiny, one per body or per flow, and
-//! always queued, so a file is never left behind because the queue was full.
+//! messages bypass the backlog so a Remove is never lost; their count is
+//! bounded by the flows that exist.
+//!
+//! Spilling stops while less than the free-space floor (1 GiB, shared with
+//! device transfers) is free on the volume: the floor protects the disk as a
+//! whole, while each store's own `max_spill_total` (4 GiB) bounds what one
+//! store may hold.
 //!
 //! File names are `<flow id>-req`, `<flow id>-res` and the same with
 //! `-decoded`; nothing in a name comes from traffic. The folder and its files
@@ -27,7 +32,9 @@ pub(crate) const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// Backlog the writer may have: data messages not yet written.
 pub(crate) const QUEUE_MSGS: usize = 4096;
 /// The writer looks at the free space again after this many bytes.
-const CHECK_EVERY: u64 = 16 * 1024 * 1024;
+pub(crate) const CHECK_EVERY: u64 = 16 * 1024 * 1024;
+/// While the disk is low, a spill attempt looks again at most this often.
+pub(crate) const RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// One spill file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +90,7 @@ pub(crate) struct SpillConfig {
     pub queue_msgs: usize,
     pub free: FreeSpaceFn,
     pub min_free: u64,
+    pub recheck: std::time::Duration,
     #[cfg(test)]
     pub delay: std::time::Duration,
 }
@@ -94,6 +102,7 @@ impl Default for SpillConfig {
             queue_msgs: QUEUE_MSGS,
             free: aemu_platform::free_space,
             min_free: aemu_platform::MIN_FREE_DISK,
+            recheck: RECHECK,
             #[cfg(test)]
             delay: std::time::Duration::ZERO,
         }
@@ -124,6 +133,8 @@ struct Shared {
     /// Less than `min_free` is free (or the free space can't be read): new
     /// spills are refused until a removal frees enough again.
     disk_low: AtomicBool,
+    /// When the free space was last looked at.
+    last_check: Mutex<Option<std::time::Instant>>,
 }
 
 impl Shared {
@@ -144,6 +155,10 @@ impl Shared {
     fn check_disk(&self, dir: &Path) -> bool {
         let low = (self.cfg.free)(dir).map_or(true, |free| free < self.cfg.min_free);
         self.disk_low.store(low, Ordering::Relaxed);
+        *self
+            .last_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(std::time::Instant::now());
         low
     }
 }
@@ -164,6 +179,7 @@ impl Spill {
             backlog: Mutex::new(Backlog::default()),
             short: Mutex::new(HashMap::new()),
             disk_low: AtomicBool::new(false),
+            last_check: Mutex::new(None),
         });
         let tx = match aemu_platform::ensure_private_dir(&dir) {
             Ok(()) => {
@@ -197,8 +213,28 @@ impl Spill {
     }
 
     /// Less than the free-space floor is free: nothing new is spilled.
-    pub fn disk_low(&self) -> bool {
-        self.shared.disk_low.load(Ordering::Relaxed)
+    /// While it is, a spill attempt looks again at most once per `recheck`,
+    /// so spilling resumes once space is freed.
+    fn disk_low(&self) -> bool {
+        if !self.shared.disk_low.load(Ordering::Relaxed) {
+            return false;
+        }
+        let due = self
+            .shared
+            .last_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none_or(|at| at.elapsed() >= self.shared.cfg.recheck);
+        if due {
+            self.shared.check_disk(&self.dir)
+        } else {
+            true
+        }
+    }
+
+    /// Looks at the free space now; true when it is below the floor.
+    pub fn check_disk_now(&self) -> bool {
+        self.shared.check_disk(&self.dir)
     }
 
     pub fn path(&self, key: SpillKey) -> PathBuf {

@@ -182,13 +182,43 @@ pub(crate) struct Inner {
 
 /// How a chunk would be stored.
 enum Mode {
-    Memory,
+    /// Appended in memory; the buffer grows to `cap` first when needed.
+    Memory { cap: usize },
     /// Appended to the body's open spill file.
     Spilled,
-    /// The body moves from memory to a new spill file.
-    Move {
-        held: usize,
-    },
+    /// The body (`held` bytes in a buffer of `held_cap`) moves from memory
+    /// to a new spill file.
+    Move { held: usize, held_cap: usize },
+}
+
+/// The capacity an in-memory body grows to for `take` more bytes:
+/// geometric (so many small chunks don't copy the body each time), never
+/// past `mem_body`, and only as far as `mem_total` allows (else exact).
+/// `None` when even the exact size doesn't fit.
+fn grown_capacity(
+    len: usize,
+    cap: usize,
+    take: usize,
+    limits: &StoreLimits,
+    mem_used: usize,
+) -> Option<usize> {
+    let need = len + take;
+    if need > limits.mem_body {
+        return None;
+    }
+    if need <= cap {
+        return Some(cap);
+    }
+    let geometric = need.max(cap.saturating_mul(2)).min(limits.mem_body);
+    [geometric, need]
+        .into_iter()
+        .find(|&target| mem_used + (target - cap) <= limits.mem_total)
+}
+
+/// Memory one remembered connection package holds: its key twice (map and
+/// order queue), the package and a fixed overhead.
+fn conn_meta(device_cap: usize, pkg_cap: usize) -> usize {
+    CONN_OVERHEAD + 2 * device_cap + pkg_cap
 }
 
 impl Inner {
@@ -205,7 +235,7 @@ impl Inner {
         st.by_seq.remove(&flow.summary.seq);
         st.mem_used = st
             .mem_used
-            .saturating_sub(flow.req.mem.len() + flow.res.mem.len());
+            .saturating_sub(flow.req.mem.capacity() + flow.res.mem.capacity());
         st.meta_used = st.meta_used.saturating_sub(flow.meta);
         st.spill_used = st.spill_used.saturating_sub(flow.spill_bytes());
         let open = usize::from(flow.req.open) + usize::from(flow.res.open);
@@ -237,11 +267,30 @@ impl Inner {
         false
     }
 
-    /// Keeps the metadata budget after flow `id` grew: drops older flows,
-    /// and when that is not enough, cuts that flow's headers further.
+    /// Makes room on disk for `incoming` spill bytes of flow `id` by dropping
+    /// older flows, but only when dropping them all would make enough room.
+    fn evict_for_spill(&self, st: &mut State, id: u64, incoming: u64) {
+        let max = self.limits.max_spill_total;
+        if st.spill_used + incoming <= max {
+            return;
+        }
+        let older: u64 = st.flows.range(..id).map(|(_, f)| f.spill_bytes()).sum();
+        if st.spill_used.saturating_sub(older) + incoming <= max {
+            self.evict_front_while(st, Some(id), |st| st.spill_used + incoming > max);
+        }
+    }
+
+    /// Keeps the metadata budget after flow `id` grew: drops older flows
+    /// when that makes room, else cuts that flow's headers (older flows are
+    /// never dropped in vain).
     fn fit_meta(&self, st: &mut State, id: u64) {
         let max = self.limits.max_meta;
-        if !self.evict_front_while(st, Some(id), |st| st.meta_used > max) {
+        if st.meta_used <= max {
+            return;
+        }
+        let older: usize = st.flows.range(..id).map(|(_, f)| f.meta).sum();
+        if st.meta_used.saturating_sub(older) <= max {
+            self.evict_front_while(st, Some(id), |st| st.meta_used > max);
             return;
         }
         while st.meta_used > max {
@@ -285,19 +334,24 @@ impl Inner {
             }
             let body = flow.body(side);
             if body.truncated {
-                (0, Mode::Memory)
+                (0, Mode::Spilled)
             } else {
                 let room = limits.max_body.saturating_sub(body.len);
                 let take = usize::try_from(room).map_or(chunk.len(), |r| r.min(chunk.len()));
                 let mode = if body.spilled {
                     Mode::Spilled
-                } else if body.mem.len() + take <= limits.mem_body
-                    && st.mem_used + take <= limits.mem_total
-                {
-                    Mode::Memory
+                } else if let Some(cap) = grown_capacity(
+                    body.mem.len(),
+                    body.mem.capacity(),
+                    take,
+                    limits,
+                    st.mem_used,
+                ) {
+                    Mode::Memory { cap }
                 } else {
                     Mode::Move {
                         held: body.mem.len(),
+                        held_cap: body.mem.capacity(),
                     }
                 };
                 (take, mode)
@@ -307,18 +361,19 @@ impl Inner {
         let mut refused = false;
         if take > 0 {
             let held = match mode {
-                Mode::Memory => None,
+                Mode::Memory { .. } => None,
                 Mode::Spilled => Some(0),
-                Mode::Move { held } => Some(held),
+                Mode::Move { held, .. } => Some(held),
             };
             if let Some(held) = held {
                 if matches!(mode, Mode::Move { .. }) && st.open_spills >= limits.max_open_spills {
                     refused = true;
                 } else {
-                    // Disk budget: older flows go first, then the body is cut.
+                    // Disk budget: older flows go first when that makes
+                    // room, else the body is cut.
                     let max = limits.max_spill_total;
                     let incoming = (held + take) as u64;
-                    self.evict_front_while(st, Some(id.0), |st| st.spill_used + incoming > max);
+                    self.evict_for_spill(st, id.0, incoming);
                     let left = max.saturating_sub(st.spill_used);
                     let allowed =
                         usize::try_from(left.saturating_sub(held as u64)).unwrap_or(usize::MAX);
@@ -342,10 +397,13 @@ impl Inner {
         } else if take > 0 {
             let part = &chunk[..take];
             match mode {
-                Mode::Memory => {
-                    body.mem.reserve_exact(take);
+                Mode::Memory { cap } => {
+                    let before = body.mem.capacity();
+                    if cap > before {
+                        body.mem.reserve_exact(cap - body.mem.len());
+                    }
                     body.mem.extend_from_slice(part);
-                    st.mem_used += take;
+                    st.mem_used = st.mem_used.saturating_sub(before) + body.mem.capacity();
                     stored = take;
                 }
                 Mode::Spilled => match self.spill.write(key, part.to_vec(), false) {
@@ -355,22 +413,24 @@ impl Inner {
                     }
                     Err(_) => body.truncated = true,
                 },
-                Mode::Move { held } => {
+                Mode::Move { held, held_cap } => {
                     // Too large for memory: the whole body moves to its file.
                     let mut bytes = std::mem::take(&mut body.mem);
+                    bytes.reserve_exact(take);
                     bytes.extend_from_slice(part);
                     match self.spill.write(key, bytes, true) {
                         Ok(()) => {
                             body.spilled = true;
                             body.open = true;
                             st.open_spills += 1;
-                            st.mem_used = st.mem_used.saturating_sub(held);
+                            st.mem_used = st.mem_used.saturating_sub(held_cap);
                             st.spill_used += (held + take) as u64;
                             stored = take;
                         }
                         Err(mut back) => {
                             back.truncate(held);
                             back.shrink_to_fit();
+                            st.mem_used = st.mem_used.saturating_sub(held_cap) + back.capacity();
                             body.mem = back;
                             body.truncated = true;
                         }
@@ -542,14 +602,12 @@ impl FlowStore {
             meta: 0,
         };
         flow.meta = flow.measure();
-        let incoming = flow.meta;
-        let (max_flows, max_meta) = (limits.max_flows.max(1), limits.max_meta);
-        inner.evict_front_while(st, None, |st| {
-            st.flows.len() >= max_flows || st.meta_used + incoming > max_meta
-        });
-        st.meta_used += incoming;
+        let max_flows = limits.max_flows.max(1);
+        inner.evict_front_while(st, None, |st| st.flows.len() >= max_flows);
+        st.meta_used += flow.meta;
         st.flows.insert(id, flow);
         st.touch(id);
+        // The metadata budget: older flows go when that makes room.
         inner.fit_meta(st, id);
         FlowId(id)
     }
@@ -614,12 +672,13 @@ impl FlowStore {
         let mut guard = self.inner.write();
         let st = &mut *guard;
         let key = (device, conn);
-        let entry_meta =
-            |k: &(String, u64), p: &String| CONN_OVERHEAD + k.0.capacity() + p.capacity();
-        let added = entry_meta(&key, &pkg);
+        let added = conn_meta(key.0.capacity(), pkg.capacity());
         match st.conn_packages.insert(key.clone(), pkg.clone()) {
             Some(old) => {
-                st.meta_used = st.meta_used.saturating_sub(entry_meta(&key, &old)) + added;
+                st.meta_used = st
+                    .meta_used
+                    .saturating_sub(conn_meta(key.0.capacity(), old.capacity()))
+                    + added;
             }
             None => {
                 st.meta_used += added;
@@ -647,10 +706,19 @@ impl FlowStore {
             st.remeasure(id);
             st.touch(id);
         }
+        // Over the budget: flows go when dropping them makes room, else the
+        // oldest remembered packages do.
         let max = limits.max_meta;
-        self.inner
-            .evict_front_while(st, None, |st| st.meta_used > max);
-        while st.meta_used > max && !st.conn_order.is_empty() {
+        while st.meta_used > max {
+            let flows: usize = st.flows.values().map(|f| f.meta).sum();
+            if st.meta_used.saturating_sub(flows) <= max {
+                self.inner
+                    .evict_front_while(st, None, |st| st.meta_used > max);
+                break;
+            }
+            if st.conn_order.is_empty() {
+                break;
+            }
             pop_conn(st);
         }
     }
@@ -748,9 +816,10 @@ impl FlowStore {
 
     /// Keeps a decoded copy of a body (read from `decoded`, for example a
     /// gzip decoder over the raw bytes) in its own spill file, cut at
-    /// `max_body` and at what is left of the spill disk budget: a
-    /// compression bomb stops there. Replaces an earlier copy. Blocking: run
-    /// it on a worker thread.
+    /// `max_body`: a compression bomb stops there. Its real size counts
+    /// against the spill disk budget (older flows go when that makes room,
+    /// else the copy is cut). Replaces an earlier copy. Refused while the
+    /// disk is low. Blocking: run it on a worker thread.
     pub fn store_decoded(
         &self,
         id: FlowId,
@@ -763,13 +832,8 @@ impl FlowStore {
         if !inner.spill.usable() {
             return Err(StoreError::Io("no private folder for them".into()));
         }
-        if inner.spill.disk_low() {
-            return Err(StoreError::Io(
-                "less than 1 GiB of disk space is free".into(),
-            ));
-        }
-        // Take the old copy (ours) out, and reserve room for the new one.
-        let (cap, epoch) = {
+        // Take the old copy (ours) out.
+        let epoch = {
             let mut guard = inner.write();
             let st = &mut *guard;
             let flow = st.flows.get_mut(&id.0).ok_or(StoreError::UnknownFlow)?;
@@ -777,37 +841,42 @@ impl FlowStore {
                 st.spill_used = st.spill_used.saturating_sub(old);
                 remove_file_quietly(&path);
             }
-            let max = inner.limits.max_spill_total;
-            let want = inner.limits.max_body;
-            inner.evict_front_while(st, Some(id.0), |st| st.spill_used + want > max);
-            let cap = want.min(max.saturating_sub(st.spill_used));
-            st.spill_used += cap;
-            (cap, st.epoch)
+            st.epoch
         };
-        let written = write_capped(&path, decoded, cap);
-        let mut st = inner.write();
-        // Give back the reservation unless a clear already zeroed the count.
-        if st.epoch == epoch {
-            st.spill_used = st.spill_used.saturating_sub(cap);
+        if inner.spill.check_disk_now() {
+            return Err(StoreError::Io(
+                "less than 1 GiB of disk space is free".into(),
+            ));
         }
-        let (len, truncated) = match written {
-            Ok(done) => done,
-            Err(e) => return Err(StoreError::Io(e.to_string())),
-        };
-        let live = st.epoch == epoch && st.flows.contains_key(&id.0);
-        match st.flows.get_mut(&id.0) {
-            Some(flow) if live => {
-                flow.body_mut(side).decoded = Some((len, truncated));
-                st.spill_used += len;
-                Ok(())
-            }
-            _ => {
-                // Dropped or cleared meanwhile; the file is ours.
-                drop(st);
+        let (file, mut len, mut truncated) = write_capped(&path, decoded, inner.limits.max_body)
+            .map_err(|e| StoreError::Io(e.to_string()))?;
+        let mut guard = inner.write();
+        let st = &mut *guard;
+        if st.epoch != epoch || !st.flows.contains_key(&id.0) {
+            // Dropped or cleared meanwhile; the file is ours.
+            drop(guard);
+            drop(file);
+            remove_file_quietly(&path);
+            return Err(StoreError::UnknownFlow);
+        }
+        inner.evict_for_spill(st, id.0, len);
+        let left = inner.limits.max_spill_total.saturating_sub(st.spill_used);
+        if len > left {
+            if let Err(e) = file.set_len(left) {
+                drop(guard);
+                drop(file);
                 remove_file_quietly(&path);
-                Err(StoreError::UnknownFlow)
+                return Err(StoreError::Io(e.to_string()));
             }
+            len = left;
+            truncated = true;
         }
+        drop(file);
+        if let Some(flow) = st.flows.get_mut(&id.0) {
+            flow.body_mut(side).decoded = Some((len, truncated));
+            st.spill_used += len;
+        }
+        Ok(())
     }
 
     /// Flows dropped because the store was full (since the last `clear`).
@@ -831,7 +900,7 @@ impl FlowStore {
         st.meta_used = st
             .conn_packages
             .iter()
-            .map(|(k, p)| CONN_OVERHEAD + k.0.capacity() + p.capacity())
+            .map(|(k, p)| conn_meta(k.0.capacity(), p.capacity()))
             .sum();
         self.inner.spill.remove_below(st.next_id);
     }
@@ -870,7 +939,7 @@ fn pop_conn(st: &mut State) {
     {
         st.meta_used = st
             .meta_used
-            .saturating_sub(CONN_OVERHEAD + old.0.capacity() + pkg.capacity());
+            .saturating_sub(conn_meta(old.0.capacity(), pkg.capacity()));
     }
 }
 
@@ -936,14 +1005,20 @@ fn remove_file_quietly(path: &Path) {
 /// Copies at most `max` bytes into a new private file; says whether the
 /// reader had more. A file it created is removed again on failure; a name
 /// it could not claim is left alone.
-fn write_capped(path: &Path, reader: impl Read, max: u64) -> io::Result<(u64, bool)> {
+fn write_capped(
+    path: &Path,
+    reader: impl Read,
+    max: u64,
+) -> io::Result<(std::fs::File, u64, bool)> {
     let mut file = aemu_platform::create_private_file(path)?;
-    let copied = copy_capped(&mut file, reader, max);
-    if copied.is_err() {
-        drop(file);
-        remove_file_quietly(path);
+    match copy_capped(&mut file, reader, max) {
+        Ok((len, more)) => Ok((file, len, more)),
+        Err(e) => {
+            drop(file);
+            remove_file_quietly(path);
+            Err(e)
+        }
     }
-    copied
 }
 
 fn copy_capped(file: &mut std::fs::File, reader: impl Read, max: u64) -> io::Result<(u64, bool)> {
@@ -1099,7 +1174,7 @@ mod tests {
                 .unwrap(),
             b"hello body"
         );
-        assert_eq!(store.mem_used(), 10);
+        assert_eq!(store.mem_used(), 16, "capacity: 4, 8, then 16");
     }
 
     #[test]
@@ -1841,5 +1916,239 @@ mod tests {
         a.clear();
         let ea2 = a.summaries_since(0, 1).epoch;
         assert!(ea2 != ea && ea2 != eb);
+    }
+
+    #[test]
+    fn memory_grows_geometrically_and_counts_capacity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        let id = store.begin(new_flow(1), vec![]);
+        let mut sink = store.body_sink(id, Side::Response);
+        for b in pattern(5) {
+            sink.write(&[b]);
+        }
+        {
+            let st = store.inner.read();
+            assert_eq!(st.flows[&id.0].res.mem.capacity(), 8, "doubles");
+            assert_eq!(st.mem_used, 8, "capacity is counted");
+        }
+        let start = Instant::now();
+        for b in pattern(256 * 1024 - 5) {
+            sink.write(&[b]);
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        sink.close();
+        let st = store.inner.read();
+        let body = &st.flows[&id.0].res;
+        assert_eq!(body.len, 256 * 1024);
+        assert!(!body.spilled);
+        assert!(body.mem.capacity() <= 256 * 1024);
+        assert_eq!(st.mem_used, body.mem.capacity());
+    }
+
+    static FREE_RECHECK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn free_recheck(_: &Path) -> std::io::Result<u64> {
+        Ok(FREE_RECHECK.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn spilling_resumes_when_disk_frees_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SpillConfig {
+            free: free_recheck,
+            recheck: Duration::ZERO,
+            ..SpillConfig::default()
+        };
+        let store = spill_store(spill_dir(&tmp), small(), cfg);
+        let low = store.begin(new_flow(1), vec![]);
+        write_all(&store, low, Side::Response, &pattern(2048), 1024);
+        assert_eq!(store.detail(low).unwrap().res_body.len, 1024);
+        FREE_RECHECK.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+        let later = store.begin(new_flow(1), vec![]);
+        write_all(&store, later, Side::Response, &pattern(2048), 1024);
+        let d = store.detail(later).unwrap();
+        assert_eq!(d.res_body.len, 2048);
+        assert!(!d.res_body.truncated);
+    }
+
+    static FREE_DECODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+    fn free_decode(_: &Path) -> std::io::Result<u64> {
+        Ok(FREE_DECODE.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn decoded_copy_checks_the_disk_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SpillConfig {
+            free: free_decode,
+            ..SpillConfig::default()
+        };
+        let store = spill_store(spill_dir(&tmp), small(), cfg);
+        let id = store.begin(new_flow(1), vec![]);
+        FREE_DECODE.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            store.store_decoded(id, Side::Response, &b"abc"[..]),
+            Err(StoreError::Io(_))
+        ));
+    }
+
+    static FREE_INTERVAL: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(u64::MAX);
+
+    fn free_interval(_: &Path) -> std::io::Result<u64> {
+        Ok(FREE_INTERVAL.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn writer_rechecks_free_space_every_16_mib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = SpillConfig {
+            free: free_interval,
+            ..SpillConfig::default()
+        };
+        let limits = StoreLimits {
+            max_body: 64 * 1024 * 1024,
+            ..small()
+        };
+        let store = spill_store(spill_dir(&tmp), limits, cfg);
+        let id = store.begin(new_flow(1), vec![]);
+        let mut sink = store.body_sink(id, Side::Response);
+        let chunk = pattern(1024 * 1024);
+        sink.write(&chunk);
+        store.sync();
+        FREE_INTERVAL.store(0, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..19 {
+            sink.write(&chunk);
+            store.sync();
+        }
+        sink.close();
+        let d = store.detail(id).unwrap();
+        assert!(d.res_body.truncated);
+        assert_eq!(d.res_body.len, crate::spill::CHECK_EVERY);
+    }
+
+    #[test]
+    fn dropping_a_flow_with_an_open_spill_frees_its_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let limits = StoreLimits {
+            max_flows: 2,
+            max_open_spills: 1,
+            ..small()
+        };
+        let store = FlowStore::new(spill_dir(&tmp), limits);
+        let a = store.begin(new_flow(1), vec![]);
+        let mut held = store.body_sink(a, Side::Response);
+        held.write(&pattern(2048));
+        assert_eq!(store.detail(a).unwrap().res_body.len, 2048);
+        store.begin(new_flow(2), vec![]);
+        let c = store.begin(new_flow(3), vec![]);
+        assert!(store.detail(a).is_none(), "the oldest went");
+        write_all(&store, c, Side::Response, &pattern(2048), 2048);
+        assert_eq!(store.detail(c).unwrap().res_body.len, 2048, "slot is free");
+        held.write(&pattern(10));
+        held.close();
+        assert_eq!(store.inner.read().open_spills, 0);
+    }
+
+    #[test]
+    fn package_memory_counts_against_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        let before = store.meta_used();
+        store.set_package_for_conn(DEVICE, 1, "com.a".into());
+        let one = store.meta_used();
+        assert!(
+            one >= before + CONN_OVERHEAD + 2 * DEVICE.len() + 5,
+            "{one}"
+        );
+        store.set_package_for_conn(DEVICE, 1, "com.abc".into());
+        assert_eq!(store.meta_used(), one + 2);
+        store.clear();
+        assert_eq!(store.meta_used(), one + 2, "the remembered package stays");
+
+        // Over the budget: flows go first, then the oldest packages.
+        let tmp = tempfile::tempdir().unwrap();
+        let limits = StoreLimits {
+            max_meta: 4096,
+            ..StoreLimits::default()
+        };
+        let store = FlowStore::new(spill_dir(&tmp), limits);
+        let first = store.begin(new_flow(100), vec![]);
+        for conn in 0..40 {
+            store.set_package_for_conn(DEVICE, conn, "p".repeat(100));
+            assert!(store.meta_used() <= 4096, "{}", store.meta_used());
+        }
+        assert!(store.detail(first).is_none());
+        assert!(store.inner.read().conn_packages.len() < 40);
+    }
+
+    #[test]
+    fn spill_budget_does_not_evict_in_vain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let limits = StoreLimits {
+            max_spill_total: 10 * 1024,
+            max_body: 16 * 1024,
+            ..small()
+        };
+        let store = FlowStore::new(spill_dir(&tmp), limits);
+        let a = store.begin(new_flow(1), vec![]);
+        write_all(&store, a, Side::Response, &pattern(2048), 1024);
+        let b = store.begin(new_flow(2), vec![]);
+        write_all(&store, b, Side::Response, &pattern(12 * 1024), 4096);
+        assert!(store.detail(a).is_some(), "evicting it would not make room");
+        let d = store.detail(b).unwrap();
+        assert!(d.res_body.truncated);
+        assert_eq!(d.res_body.len, 8 * 1024);
+        assert_eq!(store.dropped(), 0);
+    }
+
+    #[test]
+    fn decoded_copy_reserves_its_real_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let limits = StoreLimits {
+            max_spill_total: 10 * 1024,
+            ..small()
+        };
+        let store = FlowStore::new(spill_dir(&tmp), limits);
+        let a = store.begin(new_flow(1), vec![]);
+        write_all(&store, a, Side::Response, &pattern(8192), 1024);
+        let b = store.begin(new_flow(2), vec![]);
+        store.store_decoded(b, Side::Response, &b"abc"[..]).unwrap();
+        assert!(store.detail(a).is_some());
+        assert_eq!(store.detail(b).unwrap().res_body.decoded, Some((3, false)));
+        assert_eq!(store.spill_used(), 8192 + 3);
+        // Too big for what is left: older flows make room.
+        store
+            .store_decoded(b, Side::Request, &pattern(4096)[..])
+            .unwrap();
+        assert!(store.detail(a).is_none());
+        assert_eq!(
+            store.detail(b).unwrap().req_body.decoded,
+            Some((4096, false))
+        );
+        assert_eq!(store.spill_used(), 4096 + 3);
+    }
+
+    #[test]
+    fn meta_budget_does_not_evict_in_vain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let limits = StoreLimits {
+            max_meta: 32 * 1024,
+            ..StoreLimits::default()
+        };
+        let store = FlowStore::new(spill_dir(&tmp), limits);
+        let a = store.begin(new_flow(1), vec![]);
+        let b = store.begin(new_flow(2), vec![]);
+        let many: Vec<Header> = (0..50)
+            .map(|i| header(&format!("x-{i}"), &"v".repeat(1000)))
+            .collect();
+        store.respond(b, 200, many);
+        assert!(store.detail(a).is_some(), "evicting it would not make room");
+        assert!(store.detail(b).unwrap().headers_truncated);
+        assert!(store.meta_used() <= 32 * 1024);
+        assert_eq!(store.dropped(), 0);
     }
 }
