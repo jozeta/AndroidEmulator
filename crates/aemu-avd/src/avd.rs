@@ -571,7 +571,9 @@ fn copy_tree(from: &Path, to: &Path, top: bool) -> Result<(), AvdError> {
         if top
             && matches!(
                 &*lossy,
-                "snapshots" | "hardware-qemu.ini" | "emulator-user.ini"
+                // console_out: recordings the emulator wrote by bare name
+                // (raw traffic or screen), never part of a copy.
+                "snapshots" | "hardware-qemu.ini" | "emulator-user.ini" | "console_out"
             )
         {
             continue;

@@ -9,6 +9,7 @@ fn opts() -> LaunchOptions {
         console_port: 5554,
         grpc_port: 8554,
         cold_boot: false,
+        no_snapshot_save: false,
         snapshot: None,
         http_proxy: None,
         tcpdump: None,

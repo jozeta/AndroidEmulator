@@ -2617,6 +2617,115 @@ mod unix {
         h.quit(true);
     }
 
+    /// The recordings left in a device's `console_out/`.
+    fn console_out_files(h: &Harness, id: &str) -> Vec<String> {
+        std::fs::read_dir(avd_dir(h, id).join("console_out"))
+            .map(|r| {
+                r.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn wait_until(what: &str, cond: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + WAIT;
+        while !cond() {
+            assert!(
+                std::time::Instant::now() < end,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Stop while the bare-name start is still pending is refused (it
+    /// would end nothing, and the start would then record untracked).
+    #[test]
+    fn stop_recording_while_the_start_is_pending_is_refused() {
+        let (mut h, id, console, _rt) = console_device();
+        console.bare_names_in(avd_dir(&h, &id));
+        console
+            .capture_start_delay_ms
+            .store(400, std::sync::atomic::Ordering::SeqCst);
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        h.send(Command::Capture(CaptureCommand::StopRecording(id.clone())));
+        let e = h.wait_error("Still starting");
+        assert!(e.next_step.contains("moment"), "{e:?}");
+        // Once started, Stop saves it and nothing is left behind.
+        h.send(Command::Capture(CaptureCommand::List(id.clone())));
+        wait_recorder(&mut h, &id, "the size", |r| {
+            r.as_ref().is_some_and(|r| r.size >= 24)
+        });
+        h.send(Command::Capture(CaptureCommand::StopRecording(id.clone())));
+        let want = id.clone();
+        h.wait_for("the saved capture", |e| {
+            matches!(e, Event::Captures { device, files } if *device == want && files.len() == 1)
+        });
+        assert!(
+            console_out_files(&h, &id).is_empty(),
+            "{:?}",
+            console_out_files(&h, &id)
+        );
+        h.quit(true);
+    }
+
+    /// A device stop while the bare-name start is pending: when the start
+    /// answers, what the emulator writes is saved, not left in console_out.
+    #[test]
+    fn a_device_stop_during_a_pending_start_still_saves_the_recording() {
+        let (mut h, id, console, _rt) = console_device();
+        console.bare_names_in(avd_dir(&h, &id));
+        console
+            .capture_start_delay_ms
+            .store(400, std::sync::atomic::Ordering::SeqCst);
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        h.send(Command::StopDevice(id.clone()));
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        wait_until("console_out emptied", || {
+            console_args(&console, "network capture start ").len() == 2
+                && console_out_files(&h, &id).is_empty()
+        });
+        let files: Vec<_> = std::fs::read_dir(&h.paths.captures)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .collect();
+        assert_eq!(files.len(), 1, "one capture, not an empty extra: {files:?}");
+        assert!(
+            std::fs::read(&files[0])
+                .unwrap()
+                .starts_with(&aemu_testkit::fake_console::FAKE_PCAP_HEADER),
+            "{files:?}"
+        );
+        h.quit(true);
+    }
+
+    /// Recordings a crash or a killed app left in console_out are removed
+    /// when the device starts (nothing records then).
+    #[test]
+    fn leftover_recordings_in_console_out_are_removed_at_device_start() {
+        let mut h = Harness::new();
+        let id = h.create_kind("Phone", DeviceKind::Research);
+        let out = avd_dir(&h, &id).join("console_out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("aemu-0123456789abcdef.pcap"), "p").unwrap();
+        std::fs::write(out.join("aemu-fedcba9876543210.webm"), "w").unwrap();
+        std::fs::write(out.join("theirs.txt"), "t").unwrap();
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+            capture: false,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        assert_eq!(console_out_files(&h, &id), ["theirs.txt"]);
+        h.quit(true);
+    }
+
     #[test]
     fn screen_recording_falls_back_to_a_bare_name_in_console_out() {
         let (mut h, id, console, _rt) = console_device();
@@ -2693,6 +2802,40 @@ mod unix {
             capturable_wifi(&of(&play_capture)),
             "{:?}",
             of(&play_capture)
+        );
+        h.quit(true);
+    }
+
+    /// A Play Store device's Wi-Fi network differs between a normal start
+    /// and a start with capture, so a capture start is a real boot that
+    /// neither loads nor saves a snapshot; a Research device's network is
+    /// the same either way, so its snapshots are used as usual.
+    #[test]
+    fn a_play_store_start_with_capture_neither_loads_nor_saves_a_snapshot() {
+        let mut h = Harness::new();
+        let play = h.create_kind("PlayCap", DeviceKind::PlayStore);
+        let research = h.create_kind("ResCap", DeviceKind::Research);
+        h.start(h.options_logging_argv());
+        start_capture(&mut h, &play);
+        start_capture(&mut h, &research);
+        let launches = h.emulator_launches();
+        let of = |id: &str| {
+            launches
+                .iter()
+                .find(|l| l.windows(2).any(|w| w[0] == "-avd" && w[1] == id))
+                .unwrap_or_else(|| panic!("{id} in {launches:?}"))
+                .clone()
+        };
+        let has = |l: &[String], f: &str| l.iter().any(|a| a == f);
+        let p = of(&play);
+        assert!(
+            has(&p, "-no-snapshot-load") && has(&p, "-no-snapshot-save"),
+            "{p:?}"
+        );
+        let r = of(&research);
+        assert!(
+            !has(&r, "-no-snapshot-load") && !has(&r, "-no-snapshot-save"),
+            "{r:?}"
         );
         h.quit(true);
     }

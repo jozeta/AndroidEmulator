@@ -30,7 +30,11 @@ Only the latest version on the `main` branch receives security fixes.
   crash), and saved sessions (`.aemutraffic`) and HAR exports, which can hold credentials unless
   the user exported them without (the default when any are found).
 - Packet captures (`captures/*.pcap`, owner-only): a device's raw traffic, unencrypted where the
-  traffic was. They stay until the user deletes them.
+  traffic was. They stay until the user deletes them. While a recording runs on an emulator that
+  takes only a bare file name, the emulator writes it into the device's own `console_out/`
+  (owner-only) and it is moved into `captures/` when it stops; one left there by a crash, a killed
+  app or a failed save (the error names its path) is removed when the device next starts, and
+  Clone never copies `console_out/`. The same holds for screen recordings written there.
 - The proxy notes under `proxy/` (owner-only): the `http_proxy` value the app set on each device,
   so a crash can be cleaned up without touching a proxy the user set.
 

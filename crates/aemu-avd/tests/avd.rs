@@ -212,6 +212,9 @@ fn clone_skips_snapshots_and_locks() {
     fs::write(src.dir.join("snapshots/snap1/ram.bin"), "x").unwrap();
     fs::create_dir(src.dir.join("sub")).unwrap();
     fs::write(src.dir.join("sub/data"), "y").unwrap();
+    // Recordings the emulator writes by bare name: raw traffic, never copied.
+    fs::create_dir(src.dir.join("console_out")).unwrap();
+    fs::write(src.dir.join("console_out/aemu-0123456789abcdef.pcap"), "p").unwrap();
     fs::write(src.dir.join("hardware-qemu.ini"), "path=/old\n").unwrap();
     fs::write(src.dir.join("emulator-user.ini"), "x=1\n").unwrap();
     fs::write(src.dir.join("hardware-qemu.ini.lock"), "").unwrap();
@@ -235,6 +238,7 @@ fn clone_skips_snapshots_and_locks() {
     assert!(copy.dir.join("userdata-qemu.img").is_file());
     assert!(copy.dir.join("sub/data").is_file());
     assert!(!copy.dir.join("snapshots").exists());
+    assert!(!copy.dir.join("console_out").exists());
     assert!(!copy.dir.join("hardware-qemu.ini").exists());
     assert!(!copy.dir.join("emulator-user.ini").exists());
     assert!(src.dir.join("snapshots/snap1/ram.bin").is_file());

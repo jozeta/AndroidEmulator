@@ -270,6 +270,10 @@ async fn run_spawned(
     if let Err(e) = touch_last_used(&mut avd) {
         tracing::warn!("could not record the last launch of {id}: {e}");
     }
+    {
+        let dir = avd.dir.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::media::sweep_console_out(&dir)).await;
+    }
     // From the server that answered, not from a value another start may change.
     let env = emulator_env(&core.paths, adb.port());
     let adb = Some(adb);
@@ -322,19 +326,26 @@ async fn run_spawned(
             return;
         };
         tracing::info!("starting {id}: console port {console_port}, gRPC port {grpc_port}");
+        // Wi-Fi on the network captures see (not the network simulator):
+        // always on Research devices, and for every start with capture.
+        let research = avd.meta.kind == aemu_avd::DeviceKind::Research;
+        let legacy_wifi = research || capture;
+        // A Play Store device's network differs between a normal start and
+        // one with capture: that start is a real boot (so the capture is
+        // from boot) that leaves the snapshots alone.
+        let own_network = capture && !research;
         let opts = LaunchOptions {
             avd_id: id.clone(),
             console_port,
             grpc_port,
-            cold_boot,
-            snapshot: snapshot.clone(),
+            cold_boot: cold_boot || own_network,
+            no_snapshot_save: own_network,
+            snapshot: if own_network { None } else { snapshot.clone() },
             http_proxy: None,
             tcpdump: tcpdump.clone(),
             writable_system: false,
             wipe_data: false,
-            // Wi-Fi on the network captures see (not the network simulator):
-            // always on Research devices, and for every start with capture.
-            legacy_wifi: avd.meta.kind == aemu_avd::DeviceKind::Research || capture,
+            legacy_wifi,
         };
         let mut proc = match EmulatorProcess::spawn(
             &core.emulator_bin(),

@@ -10,6 +10,8 @@ pub struct LaunchOptions {
     pub console_port: u16,
     pub grpc_port: u16,
     pub cold_boot: bool,
+    /// `-no-snapshot-save`: the quick-boot snapshot isn't saved at exit.
+    pub no_snapshot_save: bool,
     pub snapshot: Option<String>,
     pub http_proxy: Option<String>,
     pub tcpdump: Option<PathBuf>,
@@ -39,6 +41,9 @@ impl LaunchOptions {
         ];
         if self.cold_boot {
             a.push("-no-snapshot-load".into());
+        }
+        if self.no_snapshot_save {
+            a.push("-no-snapshot-save".into());
         }
         if let Some(name) = &self.snapshot {
             a.push("-snapshot".into());
@@ -95,6 +100,7 @@ mod tests {
             console_port: 5556,
             grpc_port: 8556,
             cold_boot: false,
+            no_snapshot_save: false,
             snapshot: None,
             http_proxy: None,
             tcpdump: None,
@@ -134,6 +140,7 @@ mod tests {
     fn args_optional_flags() {
         let mut o = base();
         o.cold_boot = true;
+        o.no_snapshot_save = true;
         o.snapshot = Some("snap1".into());
         o.http_proxy = Some("http://127.0.0.1:8080".into());
         o.tcpdump = Some(PathBuf::from("/tmp/x.pcap"));
@@ -145,6 +152,7 @@ mod tests {
             a[11..],
             [
                 "-no-snapshot-load",
+                "-no-snapshot-save",
                 "-snapshot",
                 "snap1",
                 "-http-proxy",

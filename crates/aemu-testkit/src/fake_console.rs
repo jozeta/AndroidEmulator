@@ -51,6 +51,9 @@ pub struct FakeConsole {
     /// Milliseconds `screenrecord stop` waits before it is handled, so tests
     /// can make two stops overlap.
     pub stop_delay_ms: Arc<AtomicU64>,
+    /// Milliseconds every `network capture start` waits before it is
+    /// handled, so a test can act while a start is still pending.
+    pub capture_start_delay_ms: Arc<AtomicU64>,
     stops_received: Arc<AtomicUsize>,
     auths: Arc<AtomicUsize>,
 }
@@ -191,6 +194,10 @@ pub async fn start(token: &str) -> (u16, FakeConsole, tokio::task::JoinHandle<()
                     }
                     let delay = fake.stop_delay_ms.load(Ordering::SeqCst);
                     if delay > 0 && line.trim_end() == "screenrecord stop" {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    }
+                    let delay = fake.capture_start_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 && line.starts_with("network capture start ") {
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     }
                     let reply = fake.reply(line.trim_end());

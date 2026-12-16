@@ -212,6 +212,40 @@ pub(crate) async fn start_console_file(
     Ok(dir.join(name))
 }
 
+/// Whether `name` is one of ours in `console_out/`: `aemu-<16 hex
+/// digits>.pcap` or `.webm` (see [`bare_name`]).
+fn is_bare_recording(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("aemu-") else {
+        return false;
+    };
+    let Some((hex, ext)) = rest.split_once('.') else {
+        return false;
+    };
+    hex.len() == 16
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && matches!(ext, "pcap" | "webm")
+}
+
+/// Before a device starts nothing of ours records into its
+/// `console_out/`: recordings left there (a crash, a killed app, a save
+/// that failed) hold raw traffic or the screen, so they are removed. Only
+/// regular files with our names go; links and other files stay.
+pub(crate) fn sweep_console_out(avd_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(avd_dir.join("console_out")) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let ours = e.file_name().to_str().is_some_and(is_bare_recording);
+        let file = e.file_type().is_ok_and(|t| t.is_file());
+        if ours && file {
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => tracing::info!("removed a leftover recording in console_out"),
+                Err(err) => tracing::warn!("couldn't remove a leftover recording: {err}"),
+            }
+        }
+    }
+}
+
 /// `aemu-<16 hex digits>.<ext>`: a bare file name no earlier file has.
 fn bare_name(ext: &str) -> String {
     use std::hash::{BuildHasher, Hasher};

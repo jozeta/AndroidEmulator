@@ -36,12 +36,17 @@ use time::OffsetDateTime;
 /// A pcap recording in progress (state of a running device).
 pub(crate) struct PcapRec {
     /// Held only so the staging folder lives as long as the recording;
-    /// dropping it removes the folder and anything left in it.
-    pub _dir: tempfile::TempDir,
+    /// dropping it removes the folder and anything left in it. `None` for
+    /// a file the emulator writes in `console_out/`.
+    pub _dir: Option<tempfile::TempDir>,
     /// The file the emulator writes.
     pub file: PathBuf,
     /// When it started (local time), for the final file name.
     pub started: OffsetDateTime,
+    /// The console said the capture runs. Until then Stop is refused, and
+    /// a device stop drops the (empty) staging file: the start itself
+    /// stops and saves what the emulator then writes.
+    pub confirmed: bool,
 }
 
 /// A recording in progress, as the UI sees it.
@@ -177,9 +182,10 @@ async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
         match live.get_mut(id) {
             Some(l) if l.state == RunState::Running && l.pcap.is_none() => {
                 l.pcap = Some(PcapRec {
-                    _dir: dir,
+                    _dir: Some(dir),
                     file: file.clone(),
                     started,
+                    confirmed: false,
                 });
             }
             Some(l) if l.pcap.is_some() => {
@@ -198,49 +204,93 @@ async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
         }
         Err(e) => Err(format!("{}: {}", e.title, e.details)),
     };
-    let mut live = core.live();
-    let mine = live
-        .get_mut(id)
-        .filter(|l| l.pcap.as_ref().is_some_and(|p| p.file == file));
-    match (result, mine) {
-        (Ok(written), Some(l)) => {
-            // Where the emulator writes: the staging file, or a bare name
-            // in the AVD's console_out/.
-            if let Some(p) = l.pcap.as_mut() {
-                p.file = written;
+    let untracked = {
+        let mut live = core.live();
+        let mine = live
+            .get_mut(id)
+            .filter(|l| l.pcap.as_ref().is_some_and(|p| p.file == file));
+        match (result, mine) {
+            (Ok(written), Some(l)) => {
+                // Where the emulator writes: the staging file, or a bare name
+                // in the AVD's console_out/.
+                if let Some(p) = l.pcap.as_mut() {
+                    p.file = written;
+                    p.confirmed = true;
+                }
+                // The console's start ends any capture that ran, so what this
+                // device captures is known from here on.
+                l.capture_known = true;
+                tracing::info!("packet recording of {id} started");
+                return Ok(());
             }
-            // The console's start ends any capture that ran, so what this
-            // device captures is known from here on.
-            l.capture_known = true;
-            tracing::info!("packet recording of {id} started");
-            Ok(())
+            // The device stopped (or was left running at quit) meanwhile,
+            // and the not yet started recording was dropped: this capture
+            // runs untracked.
+            (Ok(written), None) => written,
+            (Err(details), mine) => {
+                // Removes the staging folder (after the lock is let go).
+                let taken = mine.and_then(|l| l.pcap.take());
+                drop(live);
+                drop(taken);
+                return Err(uerr(
+                    "Couldn't start recording packets",
+                    "Try again in a moment.",
+                    details,
+                ));
+            }
         }
-        // The device stopped meanwhile; its stop saved what there is.
-        (Ok(_), None) => Ok(()),
-        (Err(details), mine) => {
-            // Removes the staging folder (after the lock is let go).
-            let taken = mine.and_then(|l| l.pcap.take());
-            drop(live);
-            drop(taken);
-            Err(uerr(
-                "Couldn't start recording packets",
-                "Try again in a moment.",
-                details,
-            ))
+    };
+    orphaned(core, id, port, untracked, started).await
+}
+
+/// A recording the device's run no longer tracks (it stopped, or was left
+/// running at quit, while the start was pending): the capture is stopped
+/// if the console still answers, and what it wrote is saved.
+async fn orphaned(
+    core: &SharedCore,
+    id: &str,
+    port: u16,
+    written: PathBuf,
+    started: OffsetDateTime,
+) -> Result<(), UserError> {
+    match console(core, id, port).await {
+        Ok(mut c) => {
+            if let Err(e) = c.stop_capture().await {
+                tracing::warn!("network capture stop of {id} failed: {e}");
+            }
         }
+        // The emulator is gone, and with it the capture.
+        Err(e) => tracing::info!("no console to stop the capture of {id}: {}", e.details),
     }
+    let exists = std::fs::symlink_metadata(&written).is_ok_and(|m| m.is_file());
+    if !exists {
+        return Ok(());
+    }
+    let rec = PcapRec {
+        _dir: None,
+        file: written,
+        started,
+        confirmed: true,
+    };
+    save(core, id, rec).await
 }
 
 async fn stop(core: &SharedCore, id: &str) -> Result<(), UserError> {
-    let Some(port) = core
+    let Some((port, confirmed)) = core
         .live()
         .get(id)
-        .filter(|l| l.pcap.is_some())
-        .map(|l| l.console_port)
+        .and_then(|l| l.pcap.as_ref().map(|p| (l.console_port, p.confirmed)))
     else {
         // Already saved by another path (a device stop that raced).
         return Ok(());
     };
+    if !confirmed {
+        return Err(uerr(
+            "Still starting the packet recording",
+            "Try again in a moment.",
+            "",
+        ));
+    }
     let port = port.ok_or_else(|| not_running(id))?;
     let stopped = match console(core, id, port).await {
         Ok(mut c) => c.stop_capture().await.map_err(|e| e.to_string()),
@@ -291,7 +341,7 @@ pub(crate) async fn save_before_stop(core: &SharedCore, id: &str) {
         tracing::warn!("network capture stop of {id} failed: {e}");
     }
     let rec = core.live().get_mut(id).and_then(|l| l.pcap.take());
-    if let Some(rec) = rec
+    if let Some(rec) = rec.filter(|r| r.confirmed)
         && let Err(e) = save(core, id, rec).await
     {
         core.error(e);
@@ -301,6 +351,10 @@ pub(crate) async fn save_before_stop(core: &SharedCore, id: &str) {
 
 /// The emulator is gone (it exited or died): keeps what it wrote.
 pub(crate) fn keep_after_exit(core: &SharedCore, id: &str, rec: PcapRec) {
+    if !rec.confirmed {
+        // Not started yet: the pending start saves what was written.
+        return;
+    }
     let core = core.clone();
     let id = id.to_string();
     tokio::spawn(async move {
@@ -316,6 +370,12 @@ pub(crate) fn keep_after_exit(core: &SharedCore, id: &str, rec: PcapRec) {
 async fn save(core: &SharedCore, id: &str, rec: PcapRec) -> Result<(), UserError> {
     let paths = core.paths.clone();
     let device = id.to_string();
+    // A file in console_out/ stays there when the move fails: say where.
+    let staged = rec
+        ._dir
+        .as_ref()
+        .is_some_and(|d| rec.file.starts_with(d.path()));
+    let left = (!staged).then(|| rec.file.clone());
     let result = tokio::task::spawn_blocking(move || {
         let target = create_capture_file(&paths, &device, rec.started)?;
         if let Err(e) = move_into(&rec.file, &target) {
@@ -343,7 +403,13 @@ async fn save(core: &SharedCore, id: &str, rec: PcapRec) -> Result<(), UserError
                 core.name_of(id)
             ),
             "Check that the app's data folder is writable.",
-            e.to_string(),
+            match left {
+                Some(p) => format!(
+                    "{e}. The recording is still at {} until the device next starts.",
+                    p.display()
+                ),
+                None => e.to_string(),
+            },
         )),
     }
 }

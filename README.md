@@ -159,7 +159,9 @@ emulator's own `emulator-*.log` files are not redacted.
 <console> -no-metrics -crash-report-mode never`, so the emulator sends no usage statistics or crash
 reports to Google. Research devices, and every **Start with capture**, also get `-feature
 -WiFiPacketStream` (Wi-Fi on the emulator's own network, where captures see it), and a start with
-capture adds `-tcpdump <file>`.
+capture adds `-tcpdump <file>`. On a Play Store device, whose network differs between the two
+kinds of start, a start with capture also adds `-no-snapshot-load -no-snapshot-save`, so it is a
+real boot and its quick-boot and named snapshots stay those of normal starts.
 
 **One instance:** only one copy of the app runs at a time; starting a second one says
 "AndroidEmulator is already running".
@@ -308,7 +310,11 @@ greyed out with the reason.
 
 **Capture this boot (a boot's raw traffic).** The emulator can record a device's whole network
 traffic from the first packet, but only when it starts. Choose **Start with capture** in a stopped
-device's **⋯** menu in the library, or under Start in a stopped device's window. The capture goes to
+device's **⋯** menu in the library, or under Start in a stopped device's window. On a **Play
+Store** device this is always a full boot (about 40 seconds or more) that neither loads nor saves a
+snapshot, so the capture really starts at boot and the device's snapshots are left as they were. A
+**Research** device starts from its quick-boot snapshot as usual, so its capture begins where that
+snapshot left off, not at boot. The capture goes to
 `captures/<device>-<yyyymmdd-hhmmss>.pcap` in the data folder (the folder and the file are
 owner-only) and grows until the device stops. Restart starts without capture: a fresh capture needs
 Start with capture again. The **Raw capture** section at the bottom of the Traffic tab (click its
@@ -981,7 +987,8 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   the device's own folder instead, so this doesn't apply to them.
 - **What a capture sees.** Boot captures and Record see the emulator's own (QEMU) network. Research
   devices and starts with capture keep Wi-Fi there (`-feature -WiFiPacketStream`); a Play Store
-  device started normally sends Wi-Fi through the network simulator, which isn't captured. Not yet
+  device started normally sends Wi-Fi through the network simulator, which isn't captured, so its
+  Start with capture is always a full boot that neither loads nor saves a snapshot. Not yet
   checked live: that a capture holds an app's traffic, and that `10.0.2.2` and the proxy behave as
   before on that path.
 - **File names use UTC.** Screenshot, recording and export names carry the time in UTC, not local time.
@@ -1005,6 +1012,14 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **Brotli and zstd bodies are not decoded**; they show as encoded binary.
 - **WebSocket and HTTP/2 detail** come with M3b: WebSocket messages and HTTP/2 frames and streams
   aren't shown yet.
+- **Secure WebSockets (`wss://`) fail while the proxy is on.** The proxy refuses them (501, "WebSocket
+  over TLS isn't supported through the proxy yet"), so an app's chat, live updates or other
+  real-time features stop working on the proxy. Turn the proxy off for apps that need them; wss
+  support comes with M3b. Plain `ws://` passes through.
+- **Snapshots from before 1.0.** Research devices now start with `-feature -WiFiPacketStream` (see
+  What a capture holds). Named snapshots of a Research device saved before 1.0 were saved with the
+  other network and can't be saved again under it: loading one may need a cold boot (the emulator
+  may do one by itself) or leave the device without Wi-Fi. Delete such snapshots and take new ones.
 - **QUIC is never decrypted.** It is blocked on Research devices while the proxy is on (so apps fall
   back to HTTPS) and shows only as "QUIC (not decrypted)" in captures.
 - **Wi-Fi on Play Store devices isn't captured** unless the device is started with **Start with
