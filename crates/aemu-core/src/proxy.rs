@@ -581,6 +581,8 @@ enum IsoError {
     NotReady(String),
     /// The device answered but refused the rules.
     Failed(String),
+    /// The IPv4 rules are set, the IPv6 ones not (no `ip6tables`).
+    Ipv6Only(String),
 }
 
 /// What a device shows while it boots and no rule is set yet.
@@ -603,17 +605,27 @@ fn record_isolation(
             }
         }
         Err(IsoError::Unsupported) => HostIsolation::Unavailable(NO_ISOLATION_PLAY.to_owned()),
+        // Never full protection: say which half is missing.
+        Err(IsoError::Ipv6Only(why)) => warn_once(
+            core,
+            device,
+            format!("IPv6 rules could not be applied: {why}; IPv4 rules are active"),
+        ),
         Err(IsoError::NotReady(why) | IsoError::Failed(why)) => {
-            let why = format!("could not apply: {why}");
-            let first = lock(&core.proxy.warned).insert(device.to_owned(), why.clone())
-                != Some(why.clone());
-            if first {
-                tracing::warn!(device, "host isolation unavailable: {why}");
-            }
-            HostIsolation::Unavailable(why)
+            warn_once(core, device, format!("could not apply: {why}"))
         }
     };
     set_isolation(core, device, state);
+}
+
+/// `Unavailable(why)`, logged once per reason.
+fn warn_once(core: &SharedCore, device: &str, why: String) -> HostIsolation {
+    let first =
+        lock(&core.proxy.warned).insert(device.to_owned(), why.clone()) != Some(why.clone());
+    if first {
+        tracing::warn!(device, "host isolation unavailable: {why}");
+    }
+    HostIsolation::Unavailable(why)
 }
 
 fn set_isolation(core: &SharedCore, device: &str, state: HostIsolation) {
@@ -657,7 +669,12 @@ async fn isolation_rules(
         .await
         .map(drop)
         .map_err(|e| match e {
-            aemu_adb::AdbError::Failed { .. } => IsoError::Failed(e.to_string()),
+            aemu_adb::AdbError::Failed { ref stderr, .. } => {
+                match aemu_adb::host_isolation_ipv6_failure(stderr) {
+                    Some(why) => IsoError::Ipv6Only(why.to_owned()),
+                    None => IsoError::Failed(e.to_string()),
+                }
+            }
             e => IsoError::NotReady(e.to_string()),
         })
 }
@@ -702,6 +719,11 @@ async fn isolate_early(
                     return (true, None);
                 }
                 Err(IsoError::NotReady(why)) => last = Some(why),
+                Err(partial @ IsoError::Ipv6Only(_)) => {
+                    // The IPv4 set is in: nothing better comes from waiting.
+                    record_isolation(core, device, allow, Err(partial));
+                    return (true, None);
+                }
                 Err(other) => {
                     record_isolation(core, device, allow, Err(other));
                     return (false, None);
@@ -851,9 +873,25 @@ pub(crate) fn on_device_up(core: &SharedCore, device: &str) {
 }
 
 async fn device_up(core: &SharedCore, device: &str, was_on: bool) -> Result<(), UserError> {
-    let (adb, serial, generation) = crate::tools::plain_target(core, device).await?;
     let research = core.knobs.host_isolation
         && devices::find_avd(core, device).is_ok_and(|a| a.meta.kind == DeviceKind::Research);
+    let (adb, serial, generation) = match crate::tools::plain_target(core, device).await {
+        Ok(t) => t,
+        Err(e) => {
+            // No adb: never silently without rules (a device that went
+            // away meanwhile needs no state).
+            if research && running(core, device) {
+                let why = [e.title.as_str(), e.details.as_str()]
+                    .iter()
+                    .filter(|p| !p.is_empty())
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(": ");
+                record_isolation(core, device, None, Err(IsoError::NotReady(why)));
+            }
+            return Err(e);
+        }
+    };
     let deadline = tokio::time::Instant::now() + core.knobs.boot_timeout;
     let mut applied = false;
     let mut early_why = None;

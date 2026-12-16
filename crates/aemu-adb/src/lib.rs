@@ -11,7 +11,9 @@ mod procdetail;
 mod pty;
 mod stream;
 pub use appinfo::*;
-pub use netquic::{host_isolation_args, host_isolation_off_args, quic_block_args};
+pub use netquic::{
+    host_isolation_args, host_isolation_ipv6_failure, host_isolation_off_args, quic_block_args,
+};
 pub use ops::*;
 pub use parse::*;
 pub use plain::{LINE_LIMIT, is_invisible_format, sanitize_line, sanitize_text};

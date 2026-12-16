@@ -126,8 +126,8 @@ with leaf certificates signed by the device's CA.
   listener, and device A can use device B's listener (listeners don't check which device connects).
 - **The 10.0.2.2 exposure and host isolation.** Inside the emulator, slirp maps the guest's host
   aliases to this computer's loopback. The aliases are 10.0.2.2, the IPv6 alias fec0::2 when the
-  emulator's IPv6 is on, and the DNS aliases 10.0.2.3–10.0.2.6 when the host's resolver is a
-  loopback address. Through them, an app on the device (including a hostile app under analysis)
+  emulator's IPv6 is on, and the DNS aliases 10.0.2.3–10.0.2.6 (and fec0::3) when the host's
+  resolver is a loopback address. Through them, an app on the device (including a hostile app under analysis)
   can connect directly, without the proxy, to:
   - the private adb server, which has no authentication and gives a shell (and root) on every
     running device;
@@ -147,8 +147,8 @@ with leaf certificates signed by the device's CA.
     port. Nothing is lost, because the proxy already refuses loopback destinations.
     - Enable allows the listener before the device is pointed at it.
     - When the listener moves, both ports are allowed until the device has moved.
-  - **The DNS aliases 10.0.2.3–10.0.2.6** are refused everything but port 53 (UDP and TCP), in
-    both modes.
+  - **The DNS aliases 10.0.2.3–10.0.2.6 and fec0::3** are refused everything but port 53 (UDP and
+    TCP), in both modes.
   - **No gap between rule sets:** a new set is hooked in before the old one is removed.
 
   **When the rules arrive.** The first set is applied as soon as adbd answers with root, before
@@ -162,9 +162,12 @@ with leaf certificates signed by the device's CA.
     verified yet (see the live-run check below). The rules are applied again after every snapshot
     load either way.
 
-  **Failures are never silent.** If root or iptables fails, or the device doesn't finish starting
-  while no rule was set, the device reports `Unavailable("could not apply: <reason>")` through
-  `Event::HostIsolation`, logged once at WARN. The proxy still works, and turning the proxy on or
+  **Failures are never silent.** If adb isn't available, root or iptables fails, or the device
+  doesn't finish starting while no rule was set, the device reports
+  `Unavailable("could not apply: <reason>")` through `Event::HostIsolation`, logged once at WARN.
+  The IPv4 table is set first. If only the IPv6 one fails (an image without `ip6tables`), the
+  state is `Unavailable("IPv6 rules could not be applied: <reason>; IPv4 rules are active")`,
+  never full protection: fec0::2 and fec0::3 stay open on such a device if its IPv6 is on. The proxy still works, and turning the proxy on or
   restarting the device tries again.
 
   **Play Store devices have no root, so no rule can be set.** Any app on them can reach the private

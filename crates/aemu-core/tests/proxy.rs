@@ -83,12 +83,15 @@ impl Rig {
     ) -> Vec<AdbRule> {
         let mut rules = global_settings_rules(global);
         // The host isolation script: its port rules, one line per run
-        // (refused as "not root" while `<log>.fail` exists).
+        // (refused as "not root" while `<log>.fail` exists; with
+        // `<log>.v6fail` the IPv4 set is logged, then the IPv6 table fails).
         let iso = quic_log.with_file_name("hostiso");
         let i = iso.display();
         rules.push(AdbRule::ok("*AEMU_HOST_NEXT*", "").then(&format!(
             r#"[ -f '{i}.fail' ] && {{ echo "not root" >&2; exit 1; }}
-echo "$*" | grep -oE 'mode="[a-z]+" allow="[0-9 ]*" private="[0-9: ]*"' >> '{i}'"#
+echo "$*" | grep -oE 'mode="[a-z]+" allow="[0-9 ]*" private="[0-9: ]*"' >> '{i}'
+[ -f '{i}.v6fail' ] && {{ echo "ip6tables: the new chain can't be made" >&2; exit 1; }}
+exit 0"#
         )));
         let q = quic_log.display();
         rules.push(
@@ -1045,6 +1048,63 @@ fn a_play_store_device_runs_no_iptables_and_says_why() {
     r.enable();
     assert!(r.isolation().is_empty());
     assert!(!r.shell_cmds().iter().any(|c| c.contains("iptables")));
+}
+
+#[test]
+fn an_ipv6_only_failure_says_ipv4_is_active_and_never_claims_full_protection() {
+    let (mut h, dev, global, quic_log) = Rig::prepare();
+    std::fs::write(quic_log.with_file_name("hostiso.v6fail"), "").unwrap();
+    h.with_adb(&Rig::rules(&dev, &global, &quic_log));
+    let id = h.running(DeviceKind::Research);
+    let mut r = Rig {
+        h,
+        dev,
+        id,
+        global,
+        quic_log,
+        seen_states: 0,
+    };
+    let HostIsolation::Unavailable(why) = r.isolation_where(settled) else {
+        panic!("full protection claimed without IPv6 rules");
+    };
+    assert_eq!(
+        why,
+        "IPv6 rules could not be applied: the new chain can't be made; IPv4 rules are active"
+    );
+    assert!(r.isolation().iter().all(|s| is_base(s)));
+}
+
+#[test]
+fn a_device_up_without_adb_says_isolation_could_not_be_applied() {
+    let (mut h, dev, global, quic_log) = Rig::prepare();
+    // The private adb server never starts.
+    let mut rules = vec![AdbRule::ok("*start-server*", "").then("exit 1")];
+    rules.extend(Rig::rules(&dev, &global, &quic_log));
+    aemu_testkit::scripts::scripted_adb(&h.bin(), &rules);
+    // A device that already runs when the app starts.
+    let id = h.create_kind("Phone", DeviceKind::Research);
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    h.plant_discovery(child.id(), &id, "");
+    h.start(h.options(RUN_FOREVER));
+    let want = id.clone();
+    let e = h.wait_for("the isolation state", |e| {
+        matches!(e, Event::HostIsolation { device, state: HostIsolation::Unavailable(w) }
+            if *device == want && w.starts_with("could not apply"))
+    });
+    let Event::HostIsolation {
+        state: HostIsolation::Unavailable(why),
+        ..
+    } = e
+    else {
+        unreachable!()
+    };
+    assert!(why.contains("adb"), "{why}");
+    h.quit(true);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]

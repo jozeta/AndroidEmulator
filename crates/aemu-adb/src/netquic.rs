@@ -56,6 +56,8 @@ const HOST_V6: &str = "fec0::2";
 /// The emulator's DNS aliases (the host's first to fourth DNS servers);
 /// slirp forwards them on any port, to a loopback resolver too.
 const DNS_V4: [&str; 4] = ["10.0.2.3", "10.0.2.4", "10.0.2.5", "10.0.2.6"];
+/// The IPv6 DNS alias.
+const DNS_V6: &str = "fec0::3";
 /// The user's own adb server (Android Studio, the SDK): it may be trusted
 /// by our devices.
 const USER_ADB_PORT: u16 = 5037;
@@ -73,8 +75,12 @@ pub const EPHEMERAL_PORTS: (u16, u16) = (49152, 65535);
 /// - `allow_only: Some(ports)`: TCP is allowed only on `ports` (the proxy
 ///   listener; two while it moves), everything else refused.
 ///
-/// The DNS aliases `10.0.2.3`–`10.0.2.6` are refused everything but port 53
-/// in both modes.
+/// The DNS aliases `10.0.2.3`–`10.0.2.6` (and `fec0::3`) are refused
+/// everything but port 53 in both modes.
+///
+/// The IPv4 table is done first: a failure in the IPv6 one (no
+/// `ip6tables`) leaves the IPv4 rules in force and ends with an
+/// `ip6tables: ` line on stderr (see [`host_isolation_ipv6_failure`]).
 ///
 /// Per table, the new set is built in `AEMU_HOST_NEXT` and hooked in before
 /// the old chain is unhooked and removed, then renamed `AEMU_HOST`: there
@@ -118,7 +124,7 @@ pub fn host_isolation_args(
 fail() {{ echo "$t: $1" >&2; exit 1; }}
 add() {{ "$t" -w -A AEMU_HOST_NEXT "$@" || fail "a rule can't be added"; }}
 for t in iptables ip6tables; do
-  if [ "$t" = iptables ]; then h={HOST_V4}; d=$dns; else h={HOST_V6}; d=; fi
+  if [ "$t" = iptables ]; then h={HOST_V4}; d=$dns; else h={HOST_V6}; d={DNS_V6}; fi
   "$t" -w -N AEMU_HOST_NEXT 2>/dev/null
   "$t" -w -F AEMU_HOST_NEXT || fail "the new chain can't be made"
   if [ "$mode" = allow ]; then
@@ -139,6 +145,17 @@ done"#,
         dns = DNS_V4.join(" "),
     );
     ["sh".to_owned(), "-c".to_owned(), script].to_vec()
+}
+
+/// The reason, when a [`host_isolation_args`] script failed in the IPv6
+/// table only: the IPv4 table is done first, so its rules are in force.
+/// `None` for any other failure (root, the IPv4 table).
+pub fn host_isolation_ipv6_failure(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())?
+        .strip_prefix("ip6tables: ")
 }
 
 /// Unhooks (every copy, at most 8; also the `-d 10.0.2.2` hook of the
@@ -368,6 +385,71 @@ esac"#;
                 1
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_ipv6_dns_alias_is_limited_to_port_53_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_bin(tmp.path());
+        let state = tmp.path();
+        for allow in [None, Some(&[41000u16][..])] {
+            assert!(run(
+                &host_isolation_args(PRIVATE, &RANGES, allow),
+                &bin,
+                state
+            ));
+            assert_eq!(
+                rules_for(state, "ip6tables", "fec0::3"),
+                [
+                    "-p udp --dport 53 -j RETURN",
+                    "-p tcp --dport 53 -j RETURN",
+                    "-p tcp -j REJECT",
+                    "-p udp -j REJECT",
+                ],
+                "{allow:?}"
+            );
+            // The IPv4 aliases stay out of the IPv6 table.
+            assert!(rules_for(state, "ip6tables", "10.0.2.3").is_empty());
+        }
+    }
+
+    /// Runs `args`; its exit status and stderr.
+    #[cfg(unix)]
+    fn run_err(args: &[String], bin: &std::path::Path, state: &std::path::Path) -> (bool, String) {
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let out = std::process::Command::new(&args[0])
+            .args(&args[1..])
+            .env("PATH", path)
+            .env("STATE", state)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_ip6tables_leaves_the_ipv4_rules_and_says_only_ipv6_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_bin(tmp.path());
+        std::fs::remove_file(bin.join("ip6tables")).unwrap();
+        let state = tmp.path();
+        let (ok, stderr) = run_err(&host_isolation_args(PRIVATE, &RANGES, None), &bin, state);
+        assert!(!ok);
+        let why = host_isolation_ipv6_failure(&stderr).unwrap_or_else(|| panic!("{stderr}"));
+        assert!(why.contains("can't be made"), "{why}");
+        // The IPv4 set is in place.
+        assert!(!rules_for(state, "iptables", "10.0.2.2").is_empty());
+        assert!(table_of(state, "iptables").contains(&"OUTPUT -j AEMU_HOST".to_owned()));
+        // An IPv4 (or root) failure is never taken for an IPv6-only one.
+        assert_eq!(host_isolation_ipv6_failure("not root"), None);
+        assert_eq!(
+            host_isolation_ipv6_failure("iptables: a rule can't be added"),
+            None
+        );
     }
 
     #[cfg(unix)]
