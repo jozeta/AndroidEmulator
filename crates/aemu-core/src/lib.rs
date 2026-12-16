@@ -63,7 +63,7 @@ pub use commands::Command;
 pub use content::Content;
 pub use flowquery::{
     COMMON_METHODS, FLOW_IS_VALUES, FLOW_QUERY_KEYS, FlowKind, FlowQuery, FlowToken, SortKey,
-    flow_kind, flow_query_help, flow_token, is_decrypted_tunnel, sort_flows,
+    flow_kind, flow_query_help, flow_token, sort_flows,
 };
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};

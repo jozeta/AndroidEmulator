@@ -21,8 +21,9 @@
 //!   relayed without being inspected); `proto:h1|h2|quic`.
 //! - `is:error` (the exchange failed in the proxy or upstream),
 //!   `is:tls-rejected` (the app refused our certificate), `is:tunnel` (a
-//!   CONNECT tunnel whose TLS was decrypted: its requests are rows of their
-//!   own, so a new tab hides it with `-is:tunnel`; see [`is_decrypted_tunnel`]).
+//!   CONNECT tunnel whose TLS was decrypted; the live proxy records only
+//!   its requests, so this finds such rows in opened sessions; see
+//!   [`is_decrypted_tunnel`]).
 //! - A leading `-` negates any token; values may be quoted:
 //!   `type:"text/html"`.
 //!
@@ -322,11 +323,10 @@ pub const FLOW_QUERY_KEYS: [&str; 14] = KEYS;
 pub const FLOW_IS_VALUES: [&str; 3] = ["error", "tls-rejected", "tunnel"];
 
 /// Whether `s` is a CONNECT tunnel whose TLS was decrypted: it ended
-/// normally and is not a raw (uninspected) tunnel. Its requests are rows of
-/// their own, so the row adds nothing. A rejected (`TlsRejected`), refused
+/// normally and is not a raw (uninspected) tunnel. A rejected (`TlsRejected`), refused
 /// or failed (`Error`), still open (`Pending`) or raw (scheme `tunnel`)
 /// CONNECT is never one: those rows are the only record of what happened.
-pub fn is_decrypted_tunnel(s: &FlowSummary) -> bool {
+fn is_decrypted_tunnel(s: &FlowSummary) -> bool {
     s.method.eq_ignore_ascii_case("connect")
         && s.state == FlowState::Complete
         && s.transport == Transport::Tcp
@@ -383,7 +383,7 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                         .map(|v| format!("is:{v}"))
                         .collect::<Vec<_>>()
                         .join("  "),
-                    "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are their own rows; new tabs hide these with -is:tunnel)",
+                    "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are rows of their own)",
                 ),
                 other => (format!("{other}:"), "a key"),
             };

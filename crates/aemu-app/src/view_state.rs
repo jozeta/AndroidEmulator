@@ -1145,7 +1145,6 @@ mod tests {
         });
         let prefs = aemu_core::TrafficPrefs {
             columns: Some(vec!["path".into()]),
-            show_tunnels: true,
             filters_open: true,
         };
         s.apply(Event::TrafficPrefs(prefs.clone()));

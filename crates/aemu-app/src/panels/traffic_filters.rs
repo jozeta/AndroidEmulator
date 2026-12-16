@@ -62,10 +62,10 @@ pub const SCHEMES: [(&str, Option<&str>); 4] = [
     ("tunnel", Some("tunnel")),
 ];
 
-/// The token new tabs start with while decrypted tunnels are hidden
-/// (their requests are rows of their own). Rejected, refused and raw
-/// CONNECT rows never match `is:tunnel`, so they stay visible.
-pub const HIDE_TUNNELS: &str = "-is:tunnel";
+/// The query a tab starts with, and Reset filters goes back to: every
+/// flow, CONNECT rows included (each one is a rejected, refused or raw
+/// tunnel worth seeing).
+pub const DEFAULT_QUERY: &str = "";
 
 /// The unit of a size field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -140,8 +140,6 @@ pub struct Filters {
     pub status_off: Vec<&'static str>,
     pub errors: bool,
     pub tls_rejected: bool,
-    /// `-is:tunnel` is in the query.
-    pub hide_tunnels: bool,
     pub host: String,
     pub path: String,
     pub device: String,
@@ -242,7 +240,6 @@ pub fn read(query: &str) -> Filters {
         .unwrap_or_default();
     f.errors = listed(false, "is", "error");
     f.tls_rejected = listed(false, "is", "tls-rejected");
-    f.hide_tunnels = listed(true, "is", "tunnel");
     f.host = first(false, "host").unwrap_or_default();
     f.path = first(false, "path").unwrap_or_default();
     f.device = first(false, "device").unwrap_or_default();
@@ -401,11 +398,6 @@ pub fn set_is(query: &str, value: &str, on: bool) -> String {
     tokens.join(" ")
 }
 
-/// Turns the "Hide decrypted tunnels" checkbox on (`-is:tunnel`) or off.
-pub fn set_hide_tunnels(query: &str, hide: bool) -> String {
-    set_listed(query, "is", true, "tunnel", hide)
-}
-
 /// Turns a method checkbox on (no `-method:` for it) or off.
 pub fn set_method(query: &str, value: &str, on: bool) -> String {
     set_listed(query, "method", true, value, !on)
@@ -428,38 +420,15 @@ pub fn kind_chip_on(f: &Filters, values: &[&str]) -> bool {
     values.iter().any(|v| f.kinds.iter().any(|k| k == v))
 }
 
-/// The query a tab starts with, and Reset filters goes back to.
-pub fn default_query(show_tunnels: bool) -> &'static str {
-    if show_tunnels { "" } else { HIDE_TUNNELS }
-}
-
 /// Whether `query` is the one a tab starts with (Reset filters has
 /// nothing to do).
-pub fn is_default(query: &str, show_tunnels: bool) -> bool {
-    let (a, b) = (
-        query_tokens(query),
-        query_tokens(default_query(show_tunnels)),
-    );
-    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+pub fn is_default(query: &str) -> bool {
+    query_tokens(query).is_empty()
 }
 
-/// The number of filter tokens, not counting the token that hides
-/// decrypted tunnels by default.
-pub fn active_count(query: &str, show_tunnels: bool) -> usize {
-    query_tokens(query)
-        .iter()
-        .filter(|t| show_tunnels || !t.eq_ignore_ascii_case(HIDE_TUNNELS))
-        .count()
-}
-
-/// The line under the table while decrypted tunnels are hidden (a Show
-/// link follows it).
-pub fn tunnels_hidden_line(n: usize) -> String {
-    if n == 1 {
-        "1 decrypted tunnel hidden ·".to_string()
-    } else {
-        format!("{n} decrypted tunnels hidden ·")
-    }
+/// The number of filter tokens.
+pub fn active_count(query: &str) -> usize {
+    query_tokens(query).len()
 }
 
 #[cfg(test)]
@@ -602,27 +571,16 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_default_count_and_line() {
-        assert_eq!(default_query(false), "-is:tunnel");
-        assert_eq!(default_query(true), "");
-        assert_eq!(active_count("-is:tunnel", false), 0);
-        assert_eq!(active_count("-is:tunnel", true), 1);
-        assert_eq!(active_count("-is:tunnel host:a kind:css", false), 2);
-        assert!(is_default(" -IS:tunnel ", false));
-        assert!(!is_default("-is:tunnel", true));
-        assert!(is_default("", true));
-        assert!(!is_default("host:a -is:tunnel", false));
-        assert_eq!(tunnels_hidden_line(1), "1 decrypted tunnel hidden ·");
-        assert_eq!(tunnels_hidden_line(3), "3 decrypted tunnels hidden ·");
-        // The checkbox has its own token; CONNECT is a method like the others.
-        let f = read("-is:tunnel");
-        assert!(f.hide_tunnels);
-        assert!(f.methods_off.is_empty(), "CONNECT is on by default");
-        assert!(!read("is:tunnel").hide_tunnels);
-        assert_eq!(set_hide_tunnels("host:a", true), "host:a -is:tunnel");
-        assert_eq!(set_hide_tunnels("-is:tunnel host:a", false), "host:a");
-        assert_eq!(set_hide_tunnels("-is:tunnel", true), "-is:tunnel");
-        // The TLS rejected checkbox keeps the tunnel token.
+    fn the_default_is_empty_and_every_token_counts() {
+        assert_eq!(DEFAULT_QUERY, "");
+        assert_eq!(active_count(""), 0);
+        assert_eq!(active_count("-is:tunnel host:a kind:css"), 3);
+        assert!(is_default("  "));
+        assert!(!is_default("-method:connect"));
+        // CONNECT is a method like the others, on by default; an is: token
+        // the panel has no box for stays as typed.
+        assert!(read("").methods_off.is_empty());
+        assert_eq!(set_method("", "connect", false), "-method:connect");
         assert_eq!(
             set_is("-is:tunnel", "tls-rejected", true),
             "-is:tunnel is:tls-rejected"

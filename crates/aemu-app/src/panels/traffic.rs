@@ -24,8 +24,8 @@ use aemu_core::{
     HAR_EXPORT_FAILED, HarCredentials, HostIsolation, MAX_CURL_BODY, MAX_QUERY_CHARS, ProxyCommand,
     QUIC_NEEDS_ROOT, QueryError, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED,
     SESSION_SAVE_FAILED, Side, SortKey, TrafficPrefs, Transport, UserError, flow_kind,
-    flows_credential_check, has_secret, is_decrypted_tunnel, sanitize_line, sort_flows,
-    tls_rejected_label, to_curl_checked,
+    flows_credential_check, has_secret, sanitize_line, sort_flows, tls_rejected_label,
+    to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -561,11 +561,9 @@ pub struct TrafficView {
     new_rows: bool,
     /// The scroll offset of the last pass.
     last_offset: f32,
-    /// The rows in table order and the decrypted tunnels the filter hides,
-    /// and for which view.
-    shown: Option<(ShownKey, Vec<usize>, usize)>,
-    /// The Traffic choices in use (columns, decrypted tunnels, Filters
-    /// panel).
+    /// The rows in table order, and for which view.
+    shown: Option<(ShownKey, Vec<usize>)>,
+    /// The Traffic choices in use (columns, Filters panel).
     prefs: TrafficPrefs,
     /// The settings' choices last taken in (taken in again only when they
     /// change: the tab's own changes come back the same).
@@ -630,8 +628,8 @@ impl Default for TrafficView {
             next_seq: 0,
             store_epoch: 0,
             flow_epoch: 0,
-            query_text: filt::default_query(false).to_string(),
-            query: FlowQuery::parse(filt::default_query(false)).0,
+            query_text: filt::DEFAULT_QUERY.to_string(),
+            query: FlowQuery::parse(filt::DEFAULT_QUERY).0,
             errors: Vec::new(),
             sort: (SortKey::Time, false),
             all_devices: false,
@@ -791,51 +789,23 @@ impl TrafficView {
             all_devices: self.all_devices,
             device: device.to_string(),
         };
-        if let Some((k, rows, _)) = &self.shown
+        if let Some((k, rows)) = &self.shown
             && *k == key
         {
             return rows.clone();
         }
         let rows = self.visible(device);
-        let hidden = self.hidden_tunnels(device);
-        self.shown = Some((key, rows.clone(), hidden));
+        self.shown = Some((key, rows.clone()));
         rows
     }
 
-    /// The decrypted tunnels in scope that only `-is:tunnel` leaves out:
-    /// the rows Show would bring back (0 while tunnels aren't hidden).
-    pub fn hidden_tunnels(&self, device: &str) -> usize {
-        if !filt::read(&self.query_text).hide_tunnels {
-            return 0;
-        }
-        let without = filt::set_hide_tunnels(&self.query_text, false);
-        let (rest, _) = FlowQuery::parse(&without);
-        self.rows
-            .iter()
-            .filter(|r| {
-                (self.all_devices || r.device == device)
-                    && is_decrypted_tunnel(r)
-                    && rest.matches(r)
-            })
-            .count()
-    }
-
-    /// The hidden tunnel count of the last [`Self::shown`].
-    fn shown_hidden(&self) -> usize {
-        self.shown.as_ref().map_or(0, |(_, _, n)| *n)
-    }
-
     /// The settings' Traffic choices: taken in when they changed since
-    /// last time. A changed tunnel choice adds or removes its token.
+    /// last time.
     pub fn set_prefs(&mut self, prefs: &TrafficPrefs) {
         if self.prefs_in.as_ref() == Some(prefs) {
             return;
         }
         self.prefs_in = Some(prefs.clone());
-        if prefs.show_tunnels != self.prefs.show_tunnels {
-            let text = filt::set_hide_tunnels(&self.query_text, !prefs.show_tunnels);
-            self.set_query(&text);
-        }
         self.prefs = prefs.clone();
     }
 
@@ -846,15 +816,6 @@ impl TrafficView {
 
     fn save_prefs(&self, out: &mut Vec<Command>) {
         out.push(Command::SetTrafficPrefs(self.prefs.clone()));
-    }
-
-    /// Shows or hides decrypted tunnels (the filter's token and the choice
-    /// new tabs start with).
-    pub fn set_show_tunnels(&mut self, show: bool, out: &mut Vec<Command>) {
-        let text = filt::set_hide_tunnels(&self.query_text, !show);
-        self.set_query(&text);
-        self.prefs.show_tunnels = show;
-        self.save_prefs(out);
     }
 
     /// The columns that are on (indices into [`columns`], in order): the
@@ -917,7 +878,7 @@ impl TrafficView {
     /// its title counting the filter's tokens. Its controls edit the query
     /// and read their state back from it.
     fn filters_panel(&mut self, ui: &mut Ui, id: &str, kind: DeviceKind, out: &mut Vec<Command>) {
-        let n = filt::active_count(&self.query_text, self.prefs.show_tunnels);
+        let n = filt::active_count(&self.query_text);
         let title = if n > 0 {
             format!("Filters ({n})")
         } else {
@@ -925,12 +886,11 @@ impl TrafficView {
         };
         let before = self.query_text.clone();
         let mut q = before.clone();
-        let mut tunnels: Option<bool> = None;
         let response = egui::CollapsingHeader::new(RichText::new(title).strong())
             .id_salt(("traffic-filters", id))
             .open(Some(self.filters_open()))
             .show(ui, |ui| {
-                self.filter_controls(ui, id, kind, &mut q, &mut tunnels);
+                self.filter_controls(ui, id, kind, &mut q);
             });
         if response.header_response.clicked() {
             self.prefs.filters_open = !self.prefs.filters_open;
@@ -939,22 +899,10 @@ impl TrafficView {
         if q != before {
             self.set_query(&q);
         }
-        if let Some(show) = tunnels {
-            self.set_show_tunnels(show, out);
-        }
     }
 
-    /// The Filters panel's grid. `q` is the query being edited; a change of
-    /// "Hide decrypted tunnels" goes to `tunnels` as the new show choice
-    /// (it is also remembered in the settings).
-    fn filter_controls(
-        &mut self,
-        ui: &mut Ui,
-        id: &str,
-        kind: DeviceKind,
-        q: &mut String,
-        tunnels: &mut Option<bool>,
-    ) {
+    /// The Filters panel's grid. `q` is the query being edited.
+    fn filter_controls(&mut self, ui: &mut Ui, id: &str, kind: DeviceKind, q: &mut String) {
         let f = filt::read(q);
         egui::Grid::new(("traffic-filters-grid", id))
             .num_columns(2)
@@ -973,17 +921,6 @@ impl TrafficView {
                         if response.changed() {
                             *q = filt::set_method(q, value, on);
                         }
-                    }
-                    let mut hide = f.hide_tunnels;
-                    if ui
-                        .checkbox(&mut hide, "Hide decrypted tunnels")
-                        .on_hover_text(
-                            "CONNECT rows whose TLS was decrypted: their requests are rows of \
-                             their own (remembered). Rejected, refused and raw tunnels stay.",
-                        )
-                        .changed()
-                    {
-                        *tunnels = Some(!hide);
                     }
                 });
                 ui.end_row();
@@ -1144,15 +1081,14 @@ impl TrafficView {
                 });
                 ui.end_row();
             });
-        let default = filt::default_query(self.prefs.show_tunnels);
-        let at_default = filt::is_default(q, self.prefs.show_tunnels);
+        let at_default = filt::is_default(q);
         if ui
             .add_enabled(!at_default, Button::new("Reset filters"))
             .on_hover_text("Back to the filter a new tab starts with")
             .on_disabled_hover_text("Nothing is filtered")
             .clicked()
         {
-            *q = default.to_string();
+            *q = filt::DEFAULT_QUERY.to_string();
             self.editing = None;
         }
     }
@@ -1844,13 +1780,7 @@ impl TrafficView {
             } else {
                 header
             };
-        let hidden = self.shown_hidden();
-        let hidden_line = if hidden > 0 {
-            ui.spacing().interact_size.y + ui.spacing().item_spacing.y
-        } else {
-            0.0
-        };
-        let room = (ui.available_height() - bottom - hidden_line).max(60.0);
+        let room = (ui.available_height() - bottom).max(60.0);
         // The inspector takes the lower part, under a handle that moves
         // the split.
         let inspecting = !self.rows.is_empty() && source.is_some();
@@ -1885,18 +1815,6 @@ impl TrafficView {
                 sort_col,
             };
             self.table(ui, id, &shown, &view, table_height, out);
-        }
-        if hidden > 0 {
-            ui.horizontal(|ui| {
-                muted(ui, filt::tunnels_hidden_line(hidden));
-                if ui
-                    .link("Show")
-                    .on_hover_text("Show the CONNECT rows of decrypted tunnels")
-                    .clicked()
-                {
-                    self.set_show_tunnels(true, out);
-                }
-            });
         }
         if let Some((store, epoch)) = &source {
             if let Some(f) = self.focus
@@ -3221,7 +3139,7 @@ mod tests {
     }
 
     /// A store with a TLS-rejected, a raw-tunnel, a refused CONNECT, two
-    /// decrypted tunnels and a request.
+    /// CONNECT rows that ended normally and a request.
     fn tunnel_store(dir: &tempfile::TempDir) -> Arc<FlowStore> {
         let s = Arc::new(store(dir, 100));
         connect_row(&s, "rejected.test", "https", FlowState::TlsRejected, 1);
@@ -3240,21 +3158,34 @@ mod tests {
     }
 
     #[test]
-    fn rejected_raw_and_refused_connects_stay_visible_by_default() {
+    fn a_new_tab_starts_empty_and_shows_every_connect_row() {
         let dir = tempfile::tempdir().expect("dir");
         let s = tunnel_store(&dir);
         let mut v = TrafficView::default();
-        assert_eq!(v.query_text, "-is:tunnel");
+        assert_eq!(v.query_text, "");
         v.set_source(Arc::clone(&s), 1);
         v.pull(&s, 1);
         assert_eq!(
             hosts(&v, "d"),
-            ["rejected.test", "raw.test", "refused.test", "c.test"]
+            [
+                "rejected.test",
+                "raw.test",
+                "refused.test",
+                "tun1.test",
+                "tun2.test",
+                "c.test"
+            ]
         );
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(!texts.iter().any(|t| t.contains("hidden")), "{texts:?}");
+        // is:tunnel still finds the CONNECT rows that ended normally.
+        v.set_query("is:tunnel");
+        assert_eq!(hosts(&v, "d"), ["tun1.test", "tun2.test"]);
         // The TLS rejected chip and checkbox find the rejected row.
+        v.set_query("");
         v.toggle_token("is:tls-rejected");
         assert_eq!(hosts(&v, "d"), ["rejected.test"]);
-        v.set_query(&filt::set_is("-is:tunnel", "tls-rejected", true));
+        v.set_query(&filt::set_is("", "tls-rejected", true));
         assert_eq!(hosts(&v, "d"), ["rejected.test"]);
         let texts = drawn(&mut v, DeviceKind::Research);
         assert!(texts.iter().any(|t| t == "1 of 6 flows"), "{texts:?}");
@@ -3279,51 +3210,18 @@ mod tests {
     }
 
     #[test]
-    fn the_hidden_line_counts_only_decrypted_tunnels_and_show_reveals_them() {
-        let dir = tempfile::tempdir().expect("dir");
-        let s = tunnel_store(&dir);
-        let mut v = TrafficView::default();
-        v.set_source(Arc::clone(&s), 1);
-        let texts = drawn(&mut v, DeviceKind::Research);
-        assert!(
-            texts.iter().any(|t| t == "2 decrypted tunnels hidden ·"),
-            "{texts:?}"
-        );
-        // Only the tunnels Show would bring back: with host:tun1 one.
-        v.set_query("-is:tunnel host:tun1");
-        assert_eq!(v.hidden_tunnels("d"), 1);
-        v.set_query("-is:tunnel host:nothing");
-        assert_eq!(v.hidden_tunnels("d"), 0);
-        v.set_query("-is:tunnel");
-        let out = click_text(&mut v, DeviceKind::Research, "Show");
-        assert_eq!(v.query_text, "");
-        assert_eq!(saved_prefs(&out).map(|p| p.show_tunnels), Some(true));
-        assert_eq!(hosts(&v, "d").len(), 6);
-        let texts = drawn(&mut v, DeviceKind::Research);
-        assert!(!texts.iter().any(|t| t.contains("tunnel")), "{texts:?}");
-    }
-
-    #[test]
     fn settings_prefs_apply_once_and_keep_what_the_user_typed() {
         let mut v = TrafficView::default();
         let mut p = TrafficPrefs::default();
-        v.set_prefs(&p);
-        assert_eq!(v.query_text, "-is:tunnel");
-        p.show_tunnels = true;
-        v.set_prefs(&p);
-        assert_eq!(v.query_text, "");
         v.set_query("host:a");
         v.set_prefs(&p);
-        assert_eq!(
-            v.query_text, "host:a",
-            "the same prefs again change nothing"
-        );
-        p.show_tunnels = false;
-        v.set_prefs(&p);
-        assert_eq!(v.query_text, "host:a -is:tunnel");
+        assert_eq!(v.query_text, "host:a", "prefs never touch the query");
         p.filters_open = true;
         v.set_prefs(&p);
         assert!(v.filters_open());
+        v.prefs.filters_open = false;
+        v.set_prefs(&p);
+        assert!(!v.filters_open(), "the same prefs again change nothing");
     }
 
     #[test]
@@ -3390,25 +3288,21 @@ mod tests {
     #[test]
     fn filters_panel_counts_tokens_and_its_controls_edit_the_query() {
         let mut v = TrafficView::default();
-        v.set_query("-is:tunnel host:a");
+        v.set_query("host:a");
         let texts = drawn(&mut v, DeviceKind::Research);
         assert!(texts.iter().any(|t| t == "Filters (1)"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("tunnels")), "{texts:?}");
         let out = click_text(&mut v, DeviceKind::Research, "Filters (1)");
         assert!(v.filters_open());
         assert_eq!(saved_prefs(&out).map(|p| p.filters_open), Some(true));
         click_text(&mut v, DeviceKind::Research, "GET");
-        assert_eq!(v.query_text, "-is:tunnel host:a -method:get");
-        // CONNECT is a method like the others now.
+        assert_eq!(v.query_text, "host:a -method:get");
+        // CONNECT is a method like the others, on by default.
         let out = click_text(&mut v, DeviceKind::Research, "CONNECT");
-        assert_eq!(
-            v.query_text,
-            "-is:tunnel host:a -method:get -method:connect"
-        );
+        assert_eq!(v.query_text, "host:a -method:get -method:connect");
         assert_eq!(saved_prefs(&out), None);
         click_text(&mut v, DeviceKind::Research, "CONNECT");
-        let out = click_text(&mut v, DeviceKind::Research, "Hide decrypted tunnels");
         assert_eq!(v.query_text, "host:a -method:get");
-        assert_eq!(saved_prefs(&out).map(|p| p.show_tunnels), Some(true));
         click_text(&mut v, DeviceKind::Research, "Images");
         assert_eq!(v.query_text, "host:a -method:get kind:image");
         click_text(&mut v, DeviceKind::Research, "4xx");
@@ -3421,9 +3315,6 @@ mod tests {
         let texts = drawn(&mut v, DeviceKind::Research);
         assert!(texts.iter().any(|t| t == "Device"), "{texts:?}");
         click_text(&mut v, DeviceKind::Research, "Reset filters");
-        assert_eq!(
-            v.query_text, "",
-            "tunnels are shown now: the default is empty"
-        );
+        assert_eq!(v.query_text, "", "the default is empty");
     }
 }
