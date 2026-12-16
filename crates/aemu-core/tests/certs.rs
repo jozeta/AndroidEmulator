@@ -36,6 +36,9 @@ for a in "$@"; do
 done
 case "$op" in
   push) echo "push $pushed" >> "$D/calls" ;;
+  prep)
+    echo "prep" >> "$D/calls"
+    [ -f "$D/prep-fails" ] || printf %s "$marker" ;;
   root) echo "root" >> "$D/calls" ;;
   status)
     echo "status" >> "$D/calls"
@@ -51,6 +54,12 @@ case "$op" in
     printf %s "$marker" ;;
   inject)
     echo "inject$names" >> "$D/calls"
+    mode=$(cat "$D/inject-mode" 2>/dev/null)
+    case "$mode" in
+      nomarker) cat "$D/inject-out"; exit 0 ;;
+      nodone) grep -v '^done$' "$D/inject-out"; printf %s "$marker"; exit 0 ;;
+      adberr) echo "error: closed" >&2; exit 1 ;;
+    esac
     cat "$D/inject-out"
     if [ ! -f "$D/inject-fails" ]; then printf %s "$pairs" > "$D/state"; fi
     printf %s "$marker" ;;
@@ -71,7 +80,10 @@ impl FakeDevice {
     }
 
     fn run(&self, op: &str) -> String {
-        format!("sh '{}' {op} \"$@\"", self.dir.join("dev.sh").display())
+        format!(
+            "sh '{}' {op} \"$@\" || exit $?",
+            self.dir.join("dev.sh").display()
+        )
     }
 
     /// The adb rules of this device (booted, root, scripts, push).
@@ -81,6 +93,7 @@ impl FakeDevice {
             AdbRule::ok("*\"check arguments\"*", "").then(&self.run("inject")),
             AdbRule::ok("*\"error arguments\"*", "").then(&self.run("status")),
             AdbRule::ok("*\" push \"*", "").then(&self.run("push")),
+            AdbRule::ok("*\"mkdir -p --\"*", "").then(&self.run("prep")),
         ]
     }
 
@@ -101,6 +114,16 @@ impl FakeDevice {
     fn fail_inject(&self, out: &str) {
         std::fs::write(self.dir.join("inject-out"), out).unwrap();
         std::fs::write(self.dir.join("inject-fails"), "").unwrap();
+    }
+
+    /// The next install prints `mode`'s broken output (see `DEV_SH`).
+    fn break_inject(&self, mode: &str) {
+        std::fs::write(self.dir.join("inject-mode"), mode).unwrap();
+    }
+
+    /// The push folder check fails (a planted link, say).
+    fn fail_prep(&self) {
+        std::fs::write(self.dir.join("prep-fails"), "").unwrap();
     }
 
     fn calls(&self) -> Vec<String> {
@@ -246,6 +269,7 @@ fn device_up_injects_when_missing_then_rechecks() {
         dev.calls(),
         [
             "status".to_owned(),
+            "prep".to_owned(),
             format!("push {}", a.file_name),
             format!("inject {}", a.file_name),
             "status".to_owned(),
@@ -309,6 +333,7 @@ fn snapshot_load_rechecks_status() {
         [
             "status".to_owned(),
             "status".to_owned(),
+            "prep".to_owned(),
             format!("push {}", c.file_name),
             format!("inject {}", c.file_name),
             "status".to_owned(),
@@ -495,6 +520,17 @@ fn identities_event_has_no_key_material() {
     device_cert(&mut h, &id, 1);
     h.send(certs(CertCommand::List));
     identities(&mut h, |l| l.len() == 1);
+    // A failed export reads the key, then fails on the file: its error
+    // must not carry the key (or the password) either.
+    let taken = h.tmp.path().join("taken.p12");
+    std::fs::write(&taken, "x").unwrap();
+    let password = "canary-password-1234";
+    h.send(certs(CertCommand::ExportPkcs12 {
+        id: a.id.clone(),
+        password: ExportPassword::new(password, password).unwrap(),
+        dest: taken,
+    }));
+    cert_failed(&mut h);
     let der = h.keys.get(&format!("ca-{}", a.id)).unwrap().unwrap();
     let der = der.expose();
     assert!(der.len() > 64);
@@ -506,14 +542,24 @@ fn identities_event_has_no_key_material() {
         base64(der),
         base64(&der[der.len() - 48..]),
         format!("{:?}", &der[der.len() - 32..]),
+        password.to_owned(),
     ];
-    let events: Vec<String> = h
+    let mut events: Vec<String> = h
         .seen
         .iter()
-        .filter(|e| matches!(e, Event::Identities(_) | Event::DeviceCert { .. }))
+        .filter(|e| {
+            matches!(
+                e,
+                Event::Identities(_) | Event::DeviceCert { .. } | Event::CertFailed { .. }
+            )
+        })
         .map(|e| format!("{e:?}"))
         .collect();
-    assert!(events.len() >= 2);
+    assert!(events.len() >= 3);
+    // The core's harness has no log file; scan it when there is one.
+    if let Ok(log) = std::fs::read_to_string(h.paths.root.join("logs").join("app.log")) {
+        events.push(log);
+    }
     for event in &events {
         for canary in &canaries {
             assert!(!event.contains(canary.as_str()), "key material in {event}");
@@ -577,5 +623,211 @@ fn verify_waits_for_the_proxy() {
     assert_eq!(
         status,
         CertStatus::Unknown("Turn the proxy on to verify".into())
+    );
+}
+
+#[test]
+fn snapshot_load_removes_a_removed_identitys_cert() {
+    let dev_dir = std::cell::RefCell::new(None);
+    let cert = std::cell::RefCell::new(None);
+    let mut a = Attached::prepared(&[], 0.0, |h, _| {
+        let dev = FakeDevice::new(h);
+        let old = new_identity(h, "Old");
+        let mut store = CertStore::open(&h.paths.certs, h.keys.clone()).unwrap();
+        let old_id = aemu_certs::IdentityId::parse(&old.id).unwrap();
+        store.revoke(&old_id).unwrap();
+        store.remove(&old_id).unwrap();
+        // The device still holds the removed identity's certificate.
+        dev.holds(&[&old]);
+        h.with_adb(&dev.rules());
+        *dev_dir.borrow_mut() = Some(dev);
+        *cert.borrow_mut() = Some(old);
+    });
+    let dev = dev_dir.into_inner().unwrap();
+    let old = cert.into_inner().unwrap();
+    let id = a.id.clone();
+    let (status, _, identity, _) = device_cert(&mut a.h, &id, 1);
+    assert_eq!(identity, None);
+    assert_eq!(status, CertStatus::NotTrusted);
+    assert!(
+        dev.calls().contains(&"inject".to_owned()),
+        "{:?}",
+        dev.calls()
+    );
+    // A snapshot from before brings it back: it is removed again.
+    dev.holds(&[&old]);
+    a.fake.snapshots.lock().unwrap().push("before".into());
+    a.h.send(Command::LoadSnapshot {
+        id: id.clone(),
+        name: "before".into(),
+    });
+    assert_eq!(device_cert(&mut a.h, &id, 2).0, CertStatus::NotTrusted);
+    let injects = dev.calls().iter().filter(|c| *c == "inject").count();
+    assert_eq!(injects, 2, "{:?}", dev.calls());
+    a.end();
+}
+
+#[test]
+fn attach_removes_a_revoked_cert_when_no_identity_is_assigned() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let mut store = CertStore::open(&h.paths.certs, h.keys.clone()).unwrap();
+    store
+        .revoke(&aemu_certs::IdentityId::parse(&a.id).unwrap())
+        .unwrap();
+    dev.holds(&[&a]);
+    h.with_adb(&dev.rules());
+    let id = h.create("Phone");
+    let mut child = std::process::Command::new("sleep")
+        .arg("600")
+        .spawn()
+        .unwrap();
+    h.plant_discovery(child.id(), &id, "port.serial=5554\n");
+    h.start(h.options(RUN_FOREVER));
+    let (status, currency, identity, _) = device_cert(&mut h, &id, 1);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(identity, None);
+    assert_eq!(
+        (status, currency),
+        (CertStatus::NotTrusted, CertCurrency::Current)
+    );
+    assert_eq!(dev.calls(), ["status", "inject", "status"]);
+}
+
+#[test]
+fn removing_an_identity_updates_running_devices() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let b = new_identity(&h, "Client");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    assert_eq!(device_cert(&mut h, &id, 1).0, TRUSTED);
+    h.send(certs(CertCommand::Revoke(b.id.clone())));
+    identities(&mut h, |l| {
+        l.iter().any(|i| i.status == IdentityStatus::Revoked)
+    });
+    device_cert(&mut h, &id, 2);
+    // A snapshot brought `b`'s certificate back before it is removed.
+    dev.holds(&[&a, &b]);
+    let before = dev.calls().len();
+    h.send(certs(CertCommand::Remove(b.id.clone())));
+    identities(&mut h, |l| l.len() == 1);
+    let (status, currency, _, _) = device_cert(&mut h, &id, 3);
+    assert!(
+        dev.calls()[before..].contains(&format!("inject {}", a.file_name)),
+        "{:?}",
+        dev.calls()
+    );
+    assert_eq!((status, currency), (TRUSTED, CertCurrency::Current));
+    assert_eq!(
+        dev.calls().last().map(String::as_str),
+        Some("status"),
+        "{:?}",
+        dev.calls()
+    );
+    assert!(dev.calls().contains(&format!("inject {}", a.file_name)));
+}
+
+#[test]
+fn install_on_play_store_fails_once_and_creates_nothing() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    h.with_adb(&dev.rules());
+    let id = h.running(DeviceKind::PlayStore);
+    h.send(certs(CertCommand::Install(id.clone())));
+    let (device, _) = cert_failed(&mut h);
+    assert_eq!(device.as_deref(), Some(id.as_str()));
+    h.send(certs(CertCommand::List));
+    assert!(identities(&mut h, |_| true).is_empty());
+    let failures = h
+        .seen
+        .iter()
+        .filter(|e| matches!(e, Event::CertFailed { .. }))
+        .count();
+    assert_eq!(failures, 1);
+}
+
+#[test]
+fn broken_install_output_is_an_error_not_trust() {
+    for mode in ["nomarker", "nodone", "adberr"] {
+        let mut h = Harness::new();
+        let dev = FakeDevice::new(&h);
+        dev.break_inject(mode);
+        let a = new_identity(&h, "Lab");
+        let id = running_research(&mut h, &dev, &a, &[]);
+        let (device, error) = cert_failed(&mut h);
+        assert_eq!(device.as_deref(), Some(id.as_str()), "{mode}");
+        assert!(
+            error.title.contains("Couldn't install"),
+            "{mode}: {error:?}"
+        );
+        assert!(
+            !h.seen.iter().any(|e| matches!(
+                e,
+                Event::DeviceCert {
+                    status: CertStatus::Trusted(_),
+                    ..
+                }
+            )),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn a_planted_push_folder_is_refused_before_the_push() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    dev.fail_prep();
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[]);
+    let (device, _) = cert_failed(&mut h);
+    assert_eq!(device.as_deref(), Some(id.as_str()));
+    assert_eq!(dev.calls(), ["status", "prep"]);
+}
+
+#[test]
+fn an_unknown_android_version_is_noted_on_a_check() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    h.with_adb(&dev.rules());
+    let mut spec = spec_kind("Phone", DeviceKind::Research);
+    spec.api_level = "Baklava".into();
+    let id = aemu_avd::create_avd(&h.paths.avd_home, &spec).unwrap().id;
+    h.start(h.options(RUN_FOREVER));
+    h.send(Command::StartDevice {
+        id: id.clone(),
+        cold_boot: false,
+        snapshot: None,
+    });
+    h.wait_state(&id, |s| *s == RunState::Running);
+    h.send(certs(CertCommand::Check(id.clone())));
+    let (_, _, _, detail) = device_cert(&mut h, &id, 1);
+    let detail = detail.unwrap_or_default();
+    assert!(detail.contains("No certificate identity"), "{detail}");
+    assert!(detail.contains("Unknown Android version"), "{detail}");
+}
+
+#[test]
+fn deleting_a_device_forgets_its_identity() {
+    let mut h = Harness::new();
+    let a = new_identity(&h, "Lab");
+    let id = h.create("Phone");
+    h.start(h.options(RUN_FOREVER));
+    h.send(certs(CertCommand::AssignDevice {
+        device: id.clone(),
+        identity: Some(a.id.clone()),
+    }));
+    identities(&mut h, |l| l.iter().any(|i| !i.devices.is_empty()));
+    h.send(Command::DeleteDevice(id.clone()));
+    let list = identities(&mut h, |l| l.iter().all(|i| i.devices.is_empty()));
+    assert_eq!(list.len(), 1);
+    assert!(
+        Settings::load(&h.paths.settings_file)
+            .0
+            .device_identities
+            .is_empty()
     );
 }

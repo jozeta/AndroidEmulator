@@ -251,8 +251,26 @@ pub(crate) fn delete(core: &SharedCore, id: &str) -> Result<(), UserError> {
     core.live().remove(id);
     core.frames.remove(id);
     let home = core.paths.avd_home.clone();
-    in_background(core, guard, move || {
-        delete_avd(&home, &avd).map_err(|e| avd_error(e, "Couldn't delete the device"))
+    let (c, id) = (core.clone(), id.to_owned());
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            delete_avd(&home, &avd).map_err(|e| avd_error(e, "Couldn't delete the device"))
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(uerr(
+                "Something went wrong",
+                "Try again; see Details for the technical cause.",
+                e.to_string(),
+            ))
+        });
+        drop(guard);
+        match result {
+            // A later device with the same id must not inherit its choice.
+            Ok(()) => crate::certs::forget_device(&c, &id).await,
+            Err(e) => c.error(e),
+        }
+        c.emit_devices();
     });
     Ok(())
 }

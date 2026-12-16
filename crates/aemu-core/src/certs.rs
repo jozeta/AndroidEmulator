@@ -55,9 +55,11 @@ pub enum CertCommand {
     /// are updated.
     Rotate(String),
     /// Withdraws an identity (its key is deleted) and removes its
-    /// certificate from running Research devices.
+    /// certificate from running Research devices: every running Research
+    /// device is checked, also those that don't use it.
     Revoke(String),
-    /// Deletes a rotated or revoked identity.
+    /// Deletes a rotated or revoked identity; like Revoke, every running
+    /// Research device is checked.
     Remove(String),
     /// Writes the public certificate to `dest` (a new file).
     ExportPublic {
@@ -197,6 +199,8 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             let r = remove(core, id).await;
             report(core, None, r);
             emit_identities(core).await;
+            // Like Revoke: its certificate leaves every running device.
+            update_running(core, true);
         }
         CertCommand::ExportPublic { id, format, dest } => {
             let r = export(core, &id, dest, "Certificate", move |s, id, dest| {
@@ -216,11 +220,10 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             .await;
             report(core, None, r);
         }
-        CertCommand::Install(device) => {
-            let r = ensure_identity(core, &device).await;
-            report(core, Some(&device), r.map(|_| ()));
-            spawn_device(core, &device, Apply::Always);
-        }
+        CertCommand::Install(device) => match install_identity(core, &device).await {
+            Ok(()) => spawn_device(core, &device, Apply::Always),
+            Err(e) => failed(core, Some(&device), e),
+        },
         CertCommand::Check(device) => spawn_device(core, &device, Apply::CheckOnly),
         CertCommand::Verify(device) => {
             let identity = identity_for(&core.settings(), &device).map(str::to_owned);
@@ -385,6 +388,23 @@ async fn change_settings(
     Ok(())
 }
 
+/// A deleted device's own identity choice is dropped (then the list is
+/// sent again).
+pub(crate) async fn forget_device(core: &SharedCore, device: &str) {
+    if !core.settings().device_identities.contains_key(device) {
+        return;
+    }
+    let key = device.to_owned();
+    match change_settings(core, move |s| {
+        s.device_identities.remove(&key);
+    })
+    .await
+    {
+        Ok(()) => emit_identities(core).await,
+        Err(e) => failed(core, None, e),
+    }
+}
+
 /// Makes `id` the default when there is no active default.
 async fn default_if_none(core: &SharedCore, id: &str, list: &[Identity]) -> Result<(), UserError> {
     let current = core.settings().default_identity;
@@ -536,6 +556,23 @@ async fn export(
     Ok(())
 }
 
+/// Before an Install: refused for Play Store devices (no identity is made
+/// for them); otherwise the device gets an identity if it has none.
+async fn install_identity(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    if devices::find_avd(core, device)?.meta.kind == DeviceKind::PlayStore {
+        return Err(play_store_install());
+    }
+    ensure_identity(core, device).await.map(|_| ())
+}
+
+fn play_store_install() -> UserError {
+    uerr(
+        "Play Store devices can't get a system certificate",
+        "Use the guided install, or a Research device.",
+        crate::NO_ROOT,
+    )
+}
+
 /// The device's identity; when it has none, the store's first active one
 /// (created as "Default" when there is none) becomes the default. For
 /// explicit user actions only.
@@ -565,17 +602,22 @@ enum Apply {
     Always,
 }
 
-/// A device came up (started, attached, or a snapshot was loaded): when it
-/// has an identity, a Research device is checked after boot and its
-/// certificate installed if needed; a Play Store device is reported as
-/// unknown until Verify. Runs in the background.
+/// A device came up (started, attached, or a snapshot was loaded): a
+/// Research device is checked after boot and its certificate installed if
+/// needed; one without an identity (or with a rotated, revoked or removed
+/// one) still gets every certificate of ours removed. Nothing happens
+/// before the first identity was ever created, and none is created here.
+/// A Play Store device with an identity is reported as unknown until
+/// Verify. Runs in the background.
 pub(crate) fn on_device_up(core: &SharedCore, id: &str) {
-    if identity_for(&core.settings(), id).is_none() {
+    let has_identity = identity_for(&core.settings(), id).is_some();
+    // Before the first identity there is nothing of ours on any device.
+    if !has_identity && !core.paths.certs.join(aemu_certs::IDENTITIES_FILE).exists() {
         return;
     }
     let (core, id) = (core.clone(), id.to_owned());
     tokio::spawn(async move {
-        if let Err(e) = device_up(&core, &id).await
+        if let Err(e) = device_up(&core, &id, has_identity).await
             // A device that stopped meanwhile needs no message.
             && core.state_of(&id) == RunState::Running
         {
@@ -584,8 +626,12 @@ pub(crate) fn on_device_up(core: &SharedCore, id: &str) {
     });
 }
 
-async fn device_up(core: &SharedCore, id: &str) -> Result<(), UserError> {
-    if devices::find_avd(core, id)?.meta.kind == DeviceKind::Research {
+async fn device_up(core: &SharedCore, id: &str, has_identity: bool) -> Result<(), UserError> {
+    let kind = devices::find_avd(core, id)?.meta.kind;
+    if kind == DeviceKind::PlayStore && !has_identity {
+        return Ok(());
+    }
+    if kind == DeviceKind::Research {
         let (adb, serial, _) = crate::tools::plain_target(core, id).await?;
         adb.wait_boot_completed(&serial, core.knobs.boot_timeout)
             .await
@@ -685,11 +731,7 @@ async fn device_task(core: &SharedCore, id: &str, apply: Apply) -> Result<(), Us
     let identity = identity_for(&core.settings(), id).map(str::to_owned);
     if avd.meta.kind == DeviceKind::PlayStore {
         if apply == Apply::Always {
-            return Err(uerr(
-                "Play Store devices can't get a system certificate",
-                "Use the guided install, or a Research device.",
-                crate::NO_ROOT,
-            ));
+            return Err(play_store_install());
         }
         emit_status(
             core,
@@ -748,11 +790,14 @@ async fn device_task(core: &SharedCore, id: &str, apply: Apply) -> Result<(), Us
         }
         Apply::Always => mine.is_some() || extra,
     };
+    let (mount, note) = MountMode::for_api_level(&avd.api_level());
+    if let Some(note) = note {
+        detail = Some(match detail {
+            Some(d) => format!("{d}. {note}"),
+            None => note.to_owned(),
+        });
+    }
     if install {
-        let (mount, note) = MountMode::for_api_level(&avd.api_level());
-        if let Some(note) = note {
-            detail = Some(note.to_owned());
-        }
         let push = mine.map(|k| k.cert.bytes.as_slice());
         inject(core, id, &t.adb, &t.serial, mount, push, wanted).await?;
         let state = run_status(&t.adb, &t.serial, &names, &title).await?;
@@ -791,10 +836,12 @@ async fn run_status(
     names: &[String],
     title: &str,
 ) -> Result<DeviceCertState, UserError> {
+    let marker = crate::tools::fresh_marker();
     let out = run_script(
         adb,
         serial,
-        aemu_certs::status_args(names, &crate::tools::fresh_marker()),
+        &aemu_certs::status_args(names, &marker),
+        &marker,
         STATUS_CAP,
         STATUS_TIMEOUT,
     )
@@ -803,18 +850,16 @@ async fn run_status(
     aemu_certs::parse_status(&out).map_err(|e| cert_error(title, &e))
 }
 
-/// Runs a device script given as `sh -c` arguments ending in a marker
-/// (`args[5]` for the install script, `args[4]` for the status script: the
-/// marker is the first argument after the `sh` placeholder, or the second
-/// after a mode). Returns its output without the marker.
+/// Runs a device script given as `sh -c` arguments whose output ends in
+/// `marker`. Returns its output without the marker.
 async fn run_script(
     adb: &Adb,
     serial: &str,
-    args: Vec<String>,
+    args: &[String],
+    marker: &str,
     cap: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let marker = script_marker(&args).ok_or("no marker in the script arguments")?;
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     // `exec-out` has no exit status: a failed install still prints its
     // steps and the marker, which say what happened.
@@ -825,22 +870,15 @@ async fn run_script(
     if out.truncated {
         return Err("the device printed too much".into());
     }
-    crate::tools::read_marked(out.bytes, &marker).ok_or_else(|| {
+    crate::tools::read_marked(out.bytes, marker).ok_or_else(|| {
         "the device didn't run the script (no root, or the shell refused it)".to_owned()
     })
 }
 
-/// The marker of a script's arguments: the argument after the `sh`
-/// placeholder (status) or after the mode that follows it (install).
-fn script_marker(args: &[String]) -> Option<String> {
-    let after = args.get(4)?;
-    let marker = if matches!(after.as_str(), "classic" | "bind" | "rbind") {
-        args.get(5)?
-    } else {
-        after
-    };
-    Some(marker.clone())
-}
+/// Creates the push folder (as root) and checks, in the same call, that it
+/// is a real folder and not a link, right before the push.
+const PREPARE_PUSH_SH: &str =
+    r#"mkdir -p -- "$1" && [ -d "$1" ] && [ ! -L "$1" ] && printf %s "$2""#;
 
 /// Pushes `push` (the bytes of the first `wanted` certificate, when the
 /// device should hold one) and runs the install script. A failed step is the error, in words.
@@ -858,18 +896,34 @@ async fn inject(
     if let Some(bytes) = push
         && let Some(cert) = wanted.first()
     {
-        adb.shell(serial, &["mkdir", "-p", PUSH_DIR])
+        let marker = crate::tools::fresh_marker();
+        let args: Vec<String> = ["sh", "-c", PREPARE_PUSH_SH, "sh", PUSH_DIR, &marker]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        run_script(adb, serial, &args, &marker, 1024, STATUS_TIMEOUT)
             .await
-            .map_err(|e| uerr(&title, again, e.to_string()))?;
+            .map_err(|_| {
+                uerr(
+                    &title,
+                    again,
+                    format!("{PUSH_DIR} on the device isn't a plain folder"),
+                )
+            })?;
         adb.push_bytes(serial, &cert.file_name, bytes, PUSH_DIR)
             .await
             .map_err(|e| uerr(&title, again, e.to_string()))?;
     }
     let plan = InstallPlan { mount, wanted };
-    let args = aemu_certs::inject_args(&plan, &crate::tools::fresh_marker());
-    let out = run_script(adb, serial, args, INJECT_CAP, INJECT_TIMEOUT)
-        .await
-        .map_err(|details| uerr(&title, again, details))?;
+    let marker = crate::tools::fresh_marker();
+    let args = aemu_certs::inject_args(&plan, &marker);
+    let out = run_script(adb, serial, &args, &marker, INJECT_CAP, INJECT_TIMEOUT).await;
+    // The script removed the pushed copy; the empty folder goes too (best
+    // effort: `rmdir` leaves a folder that isn't empty alone).
+    if let Err(e) = adb.shell(serial, &["rmdir", PUSH_DIR]).await {
+        tracing::debug!("push folder not removed: {e}");
+    }
+    let out = out.map_err(|details| uerr(&title, again, details))?;
     let report = aemu_certs::parse_inject_output(&out).map_err(|e| cert_error(&title, &e))?;
     match report.failed {
         None => Ok(()),
@@ -1023,18 +1077,6 @@ mod tests {
                 assert!(!step_text(step).contains("install step"), "{step}");
             }
         }
-    }
-
-    #[test]
-    fn the_marker_is_found_in_both_scripts() {
-        let plan = InstallPlan {
-            mount: MountMode::ApexRbind,
-            wanted: vec![],
-        };
-        let args = aemu_certs::inject_args(&plan, "0123456789abcdef");
-        assert_eq!(script_marker(&args).as_deref(), Some("0123456789abcdef"));
-        let args = aemu_certs::status_args(&["92fe6ff2.0".into()], "fedcba9876543210");
-        assert_eq!(script_marker(&args).as_deref(), Some("fedcba9876543210"));
     }
 
     #[test]
