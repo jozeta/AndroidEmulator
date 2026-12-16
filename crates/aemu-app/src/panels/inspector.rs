@@ -2477,13 +2477,22 @@ mod tests {
         // Its send, its answer (another window's is not for it) and Copy
         // as cURL of the recorded flow.
         let (out, _) = click(&mut v, "Send");
-        let [Command::Repeater(RepeaterCommand::Send { window, tab, .. })] = out.as_slice() else {
+        let [
+            Command::Repeater(RepeaterCommand::Send {
+                window,
+                tab,
+                send_id,
+                ..
+            }),
+        ] = out.as_slice()
+        else {
             panic!("{out:?}");
         };
         assert_eq!(window, "d");
         let answer = |w: &str| Event::RepeaterResult {
             window: w.into(),
             tab: *tab,
+            send_id: *send_id,
             result: Ok(RepeaterResponse {
                 flow: Some(id),
                 head: "HTTP/1.1 418 I'm a teapot\r\n".into(),
@@ -2492,6 +2501,7 @@ mod tests {
                 truncated: false,
                 elapsed_ms: 5,
                 protocol: aemu_core::Protocol::Http1,
+                decoded: aemu_core::BodyDecoding::Plain,
             }),
         };
         v.on_event("d", &answer("other"));
@@ -2507,6 +2517,49 @@ mod tests {
             path: String::new(),
             ..s.detail(id).unwrap().summary
         }));
+    }
+
+    #[test]
+    fn copy_as_curl_never_uses_a_session_flow() {
+        use aemu_core::{RepeaterCommand, RepeaterResponse};
+        let dir = tempfile::tempdir().expect("dir");
+        let live = store(&dir);
+        let id = begin(&live, "api.test", vec![h("Accept", "*/*")]);
+        let mut v = view(&live, 1);
+        v.send_to_repeater(id);
+        let (out, _) = click(&mut v, "Send");
+        let [Command::Repeater(RepeaterCommand::Send { tab, send_id, .. })] = out.as_slice() else {
+            panic!("{out:?}");
+        };
+        // A saved session is shown now; its flow 1 is another request.
+        let dir2 = tempfile::tempdir().expect("dir");
+        let session = store(&dir2);
+        let other = begin(&session, "other.test", vec![h("X-Other", "1")]);
+        assert_eq!(other, id, "the same id in another store");
+        v.set_source(Arc::clone(&session), 2);
+        v.on_event(
+            "d",
+            &Event::RepeaterResult {
+                window: "d".into(),
+                tab: *tab,
+                send_id: *send_id,
+                result: Ok(RepeaterResponse {
+                    flow: Some(id),
+                    head: "HTTP/1.1 200 OK\r\n".into(),
+                    body: Vec::new(),
+                    body_len: 0,
+                    truncated: false,
+                    elapsed_ms: 5,
+                    protocol: aemu_core::Protocol::Http1,
+                    decoded: aemu_core::BodyDecoding::Plain,
+                }),
+            },
+        );
+        click(&mut v, "Copy as cURL");
+        let copied = v.take_copy().expect("copied");
+        assert!(copied.contains("https://api.test/x?q=1"), "{copied}");
+        assert!(!copied.contains("other.test"), "{copied}");
+        assert!(!copied.contains("X-Other"), "{copied}");
     }
 
     #[test]

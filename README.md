@@ -548,14 +548,19 @@ Each tab has:
 **Send** (⌘/Ctrl+Enter, with the cursor in the tab's fields or nowhere) sends the request through the
 proxy's own connection code, so the same rules apply as to the device's traffic: this computer, link-local
 addresses and the app's own ports are refused, and the upstream proxy and server certificate checks of
-**Settings → Proxy** are used. While it waits, **Cancel** stops waiting (the request may already have
-reached the server). Under the request the response shows: the status line, its size, the time and the
-protocol, the flow number, the headers and the body as plain text (the first 256 KiB; a binary body
-shows only its size), indented with **Pretty JSON**. **◀** and **▶** walk the tab's last 20 sends, each
-with its request back in the fields; **Copy as cURL** copies the request as sent (asking first when it
-holds credentials). Every send is recorded as a flow on the window's device, marked **↻** in the Path
-cell and found with `is:sent`. Double-click a tab (or right-click it and choose **Rename**) to rename it,
-**×** closes it (a send under way is cancelled). Limits: 20 tabs per window, one send at a time per tab,
+**Settings → Proxy** are used. While it waits, **Cancel** stops waiting ("Cancelled (the server may
+have received it)"); a late answer to a cancelled send is never shown as the next one's. Under the
+request the response shows: the status line, its size, the time and the protocol, the flow number, the
+headers and the body as plain text (the first 256 KiB; a binary body shows only its size), indented
+with **Pretty JSON**. A gzip or deflate body is shown decoded (the first 1 MiB, "gzip-decoded" in the
+facts line); other encodings such as `br` and `zstd` show as binary with the reason. What is sent is
+not changed: the request keeps its own `Accept-Encoding`. **◀** and **▶** walk the tab's last 20
+sends, each with its request back in the fields; **Copy as cURL** copies the shown send's request,
+built from the tab itself (asking first when it holds credentials). Every send is recorded as a flow
+on the window's device, marked **↻** in the Path cell and found with `is:sent`. Double-click a tab (or
+right-click it and choose **Rename**) to rename it, **×** closes it (a send under way is cancelled); a
+tab with sends or edits asks first ("Close "<name>"? Its history will be lost.", **Close tab** or
+**Keep it**), a blank one closes at once. Limits: 20 tabs per window, one send at a time per tab,
 at most 4 at once per window and at least 250 ms between a window's sends ("Wait a moment between
 sends"), request bodies up to 1 MiB, responses kept up to 4 MiB (older bodies in a tab's history are let
 go past 8 MiB; the flow keeps them). Tabs live in memory only: they are gone when the window closes or

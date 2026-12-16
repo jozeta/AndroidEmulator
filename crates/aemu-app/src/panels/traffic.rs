@@ -1996,7 +1996,13 @@ impl TrafficView {
             return;
         };
         let body = store.body(id, Side::Request, BodyForm::Raw, 0, MAX_CURL_BODY + 1);
-        let made = |mode| to_curl_checked(&d, body.as_deref(), mode, &has_secret);
+        self.copy_curl_of(&d, body.as_deref());
+    }
+
+    /// Copy as cURL of request `d` with body `body` (asks first when
+    /// Redact would change it).
+    fn copy_curl_of(&mut self, d: &aemu_core::FlowDetail, body: Option<&[u8]>) {
+        let made = |mode| to_curl_checked(d, body, mode, &has_secret);
         let (keep, redacted) = match (made(CredentialMode::Keep), made(CredentialMode::Redact)) {
             (Ok(k), Ok(r)) => (k, r),
             (Err(why), _) | (_, Err(why)) => {
@@ -2224,8 +2230,12 @@ impl TrafficView {
                 ui.add(Label::new(RichText::new(text.as_str()).color(color)).wrap());
             }
             self.repeater.ui(ui, id, out);
-            if let Some(flow) = self.repeater.take_curl() {
-                self.copy_curl(flow);
+            // The Repeater's request itself, never a flow id: the store
+            // shown may be a saved session with the same ids.
+            match self.repeater.take_curl() {
+                Some(Ok((d, body))) => self.copy_curl_of(&d, body.as_deref()),
+                Some(Err(why)) => self.say(false, &why),
+                None => {}
             }
             self.hand_off(ui, pick);
             return;

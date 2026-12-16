@@ -17,8 +17,9 @@
 use crate::Event;
 use crate::state::{SharedCore, uerr};
 use aemu_proxy::{
-    EditError, FlowId, FlowStore, MAX_EDIT_BODY, MAX_SEND_TIMEOUT, Origin, Protocol, RequestHead,
-    SendError, SendRequest, SendTarget, Side, parse_request_head, render_response_head,
+    EditError, FlowDetail, FlowId, FlowStore, Header, MAX_EDIT_BODY, MAX_SEND_TIMEOUT, Origin,
+    Protocol, RequestHead, SendError, SendRequest, SendTarget, Side, parse_request_head,
+    render_response_head,
 };
 use aemu_sdk::UserError;
 use std::collections::HashMap;
@@ -194,13 +195,16 @@ impl fmt::Debug for RepeaterRequest {
 
 /// A Repeater command (`Command::Repeater`); `window` is the device
 /// window's AVD id (the flow is recorded on that device), `tab` the tab's
-/// own number. A send is answered with `Event::RepeaterResult`; a cancel
-/// is not answered.
+/// own number. A send is answered with `Event::RepeaterResult` carrying
+/// its `send_id` (the UI's token for that one send, so a late answer of a
+/// cancelled send is never taken for the next one's); a cancel is not
+/// answered.
 #[derive(Debug, Clone)]
 pub enum RepeaterCommand {
     Send {
         window: String,
         tab: u64,
+        send_id: u64,
         request: RepeaterRequest,
     },
     Cancel {
@@ -209,10 +213,34 @@ pub enum RepeaterCommand {
     },
 }
 
+/// The response body for display: as it came (no `Content-Encoding`), its
+/// gzip or deflate decoding (at most 1 MiB), or why it isn't decoded.
+#[derive(Clone, PartialEq, Eq)]
+pub enum BodyDecoding {
+    Plain,
+    Decoded { encoding: String, body: Vec<u8> },
+    NotDecoded { encoding: String, why: String },
+}
+
+/// Lengths only.
+impl fmt::Debug for BodyDecoding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BodyDecoding::Plain => f.write_str("Plain"),
+            BodyDecoding::Decoded { encoding, body } => {
+                write!(f, "Decoded({encoding}, <{} bytes>)", body.len())
+            }
+            BodyDecoding::NotDecoded { encoding, why } => {
+                write!(f, "NotDecoded({encoding}: {why})")
+            }
+        }
+    }
+}
+
 /// The server's answer: the recorded flow, the response head as text, the
 /// first [`MAX_REPEATER_BODY`] bytes of the body as sent (not decoded),
-/// its whole length, and how long the exchange took. Network data,
-/// untrusted.
+/// its whole length, how long the exchange took, and the body decoded for
+/// display. Network data, untrusted.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RepeaterResponse {
     pub flow: Option<FlowId>,
@@ -222,6 +250,7 @@ pub struct RepeaterResponse {
     pub truncated: bool,
     pub elapsed_ms: u64,
     pub protocol: Protocol,
+    pub decoded: BodyDecoding,
 }
 
 /// Lengths only.
@@ -235,8 +264,118 @@ impl fmt::Debug for RepeaterResponse {
             .field("truncated", &self.truncated)
             .field("elapsed_ms", &self.elapsed_ms)
             .field("protocol", &self.protocol)
+            .field("decoded", &self.decoded)
             .finish()
     }
+}
+
+/// How the body `body` with response headers `headers` is shown: decoded
+/// by its `Content-Encoding` with the capped decoder of `analysis` (gzip
+/// and deflate, at most 1 MiB), else plain or with the reason it isn't.
+pub(crate) fn decoding_of(headers: &[Header], body: &[u8]) -> BodyDecoding {
+    let encoding = headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+        .map(|h| {
+            String::from_utf8_lossy(&h.value)
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    if body.is_empty() || encoding.is_empty() || encoding == "identity" {
+        return BodyDecoding::Plain;
+    }
+    match crate::analysis::decode_capped(&encoding, body, body) {
+        Ok(decoded) => BodyDecoding::Decoded {
+            encoding,
+            body: decoded,
+        },
+        Err(why) => BodyDecoding::NotDecoded {
+            encoding,
+            why: why.to_string(),
+        },
+    }
+}
+
+/// The request of a send as a flow and its body, for "Copy as cURL"
+/// (`to_curl_checked`): built from the request itself, never from a
+/// stored flow. A stored body (`stored_len` bytes) is left out.
+pub fn curl_parts(
+    req: &RepeaterRequest,
+    stored_len: u64,
+) -> Result<(FlowDetail, Option<Vec<u8>>), String> {
+    let target = parse_target(&req.target)?;
+    let head = parse_request_head(&req.head).map_err(|e| head_problem(&e))?;
+    let default = if target.scheme == "https" { 443 } else { 80 };
+    let host = if target.host.contains(':') && !target.host.starts_with('[') {
+        format!("[{}]", target.host)
+    } else {
+        target.host.clone()
+    };
+    let authority = if target.port == default {
+        host
+    } else {
+        format!("{host}:{}", target.port)
+    };
+    let (body, len) = match &req.body {
+        RepeaterBody::Text(t) => (Some(t.as_bytes().to_vec()), t.len() as u64),
+        RepeaterBody::Stored { .. } => (None, stored_len),
+    };
+    // A compressed body (the user's own Content-Encoding) is never inlined.
+    let encoding = head
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+        .map(|h| String::from_utf8_lossy(&h.value).into_owned());
+    let info = aemu_proxy::BodyInfo {
+        len,
+        truncated: false,
+        encoding,
+        sha256: None,
+        decoded: None,
+    };
+    let summary = aemu_proxy::FlowSummary {
+        id: FlowId(0),
+        seq: 0,
+        conn: 0,
+        started: time::OffsetDateTime::UNIX_EPOCH,
+        device: String::new(),
+        package: None,
+        method: head.method,
+        scheme: target.scheme,
+        host: authority,
+        path: head.target,
+        status: None,
+        content_type: None,
+        req_size: len,
+        res_size: 0,
+        duration_ms: None,
+        state: aemu_proxy::FlowState::Complete,
+        transport: aemu_proxy::Transport::Tcp,
+        protocol: None,
+        origin: Origin::Repeater,
+        req_edit: aemu_proxy::EditMark::default(),
+        res_edit: aemu_proxy::EditMark::default(),
+    };
+    let detail = FlowDetail {
+        summary,
+        req_headers: head.headers,
+        res_headers: Vec::new(),
+        headers_truncated: false,
+        req_body: info.clone(),
+        res_body: aemu_proxy::BodyInfo {
+            len: 0,
+            encoding: None,
+            ..info.clone()
+        },
+        req_original: None,
+        res_original: None,
+        rules_applied: Vec::new(),
+        req_hold: None,
+        res_hold: None,
+        trailers: Vec::new(),
+    };
+    Ok((detail, body))
 }
 
 /// The body to send: bytes, or a stored flow's request body (read when
@@ -422,6 +561,13 @@ fn send(
                 body = more;
             }
         }
+        let headers = r.head.headers.clone();
+        let (body, decoded) = tokio::task::spawn_blocking(move || {
+            let decoded = decoding_of(&headers, &body);
+            (body, decoded)
+        })
+        .await
+        .map_err(|e| refused(e.to_string()))?;
         Ok(RepeaterResponse {
             flow: r.flow,
             head: render_response_head(&r.head),
@@ -430,6 +576,7 @@ fn send(
             body_len: r.body_len,
             elapsed_ms: u64::try_from(r.elapsed.as_millis()).unwrap_or(u64::MAX),
             protocol: r.protocol,
+            decoded,
         })
     }
 }
@@ -440,6 +587,7 @@ pub(crate) fn handle(core: &SharedCore, cmd: RepeaterCommand) {
         RepeaterCommand::Send {
             window,
             tab,
+            send_id,
             request,
         } => {
             let weak = Arc::downgrade(core);
@@ -448,6 +596,7 @@ pub(crate) fn handle(core: &SharedCore, cmd: RepeaterCommand) {
                     core.emit(Event::RepeaterResult {
                         window: w.to_owned(),
                         tab,
+                        send_id,
                         result,
                     });
                 }
@@ -537,10 +686,12 @@ impl Repeaters {
     where
         F: Future<Output = Result<RepeaterResponse, UserError>> + Send + 'static,
     {
+        // Checked under the lock: quit drains the map under it after
+        // setting `closed`, so no send starts after the drain.
+        let mut map = lock(&self.map);
         if self.closed.load(Ordering::SeqCst) {
             return Err("The app is closing".into());
         }
-        let mut map = lock(&self.map);
         let w = map.entry(window.to_owned()).or_default();
         if w.sends.contains_key(&tab) {
             return Err("This tab is still sending; wait for its answer or cancel it".into());
@@ -635,8 +786,11 @@ impl Repeaters {
     /// Quit: every send ends (waited for, at most [`QUIT_WAIT`]) and no
     /// new one starts.
     pub(crate) async fn quit(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let windows: Vec<Window> = lock(&self.map).drain().map(|(_, w)| w).collect();
+        let windows: Vec<Window> = {
+            let mut map = lock(&self.map);
+            self.closed.store(true, Ordering::SeqCst);
+            map.drain().map(|(_, w)| w).collect()
+        };
         let mut tasks: Vec<JoinHandle<()>> = std::mem::take(&mut *lock(&self.retired));
         for w in windows {
             for (_, e) in w.sends {
@@ -808,6 +962,7 @@ mod tests {
         let cmd = Command::Repeater(RepeaterCommand::Send {
             window: "dev".into(),
             tab: 7,
+            send_id: 3,
             request: RepeaterRequest {
                 target: "https://secret-host.test".into(),
                 head: "GET /?token=hunter2 HTTP/1.1\r\nCookie: sid=hunter2\r\n".into(),
@@ -828,9 +983,85 @@ mod tests {
             truncated: false,
             elapsed_ms: 3,
             protocol: Protocol::Http1,
+            decoded: BodyDecoding::Decoded {
+                encoding: "gzip".into(),
+                body: b"hunter2".to_vec(),
+            },
         };
         let text = format!("{response:?}");
         assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    #[test]
+    fn gzip_response_is_decoded_for_display() {
+        use crate::analysis::testing::{gzip, header};
+        let json = br#"{"a":1}"#;
+        let ce = |v: &str| {
+            vec![
+                header("Content-Type", "application/json"),
+                header("Content-Encoding", v),
+            ]
+        };
+        assert_eq!(
+            decoding_of(&ce("gzip"), &gzip(json)),
+            BodyDecoding::Decoded {
+                encoding: "gzip".into(),
+                body: json.to_vec()
+            }
+        );
+        // No encoding (or identity): nothing to decode.
+        assert_eq!(decoding_of(&[], json), BodyDecoding::Plain);
+        assert_eq!(decoding_of(&ce("identity"), json), BodyDecoding::Plain);
+        // br and zstd stay as they are, with the reason.
+        let BodyDecoding::NotDecoded { encoding, why } = decoding_of(&ce("br"), b"\x0b\x02") else {
+            panic!("br decoded");
+        };
+        assert_eq!(encoding, "br");
+        assert!(why.contains("other than gzip or deflate"), "{why}");
+        // Damaged gzip says so.
+        let BodyDecoding::NotDecoded { why, .. } = decoding_of(&ce("gzip"), b"not gzip") else {
+            panic!("damaged decoded");
+        };
+        assert!(why.contains("damaged"), "{why}");
+        // An empty body needs nothing.
+        assert_eq!(decoding_of(&ce("gzip"), b""), BodyDecoding::Plain);
+    }
+
+    #[test]
+    fn curl_parts_are_the_request_as_sent() {
+        let req = RepeaterRequest {
+            target: "https://api.test:8443".into(),
+            head: "POST /login?x=1 HTTP/1.1\r\nHost: api.test:8443\r\nContent-Type: text/plain\r\n"
+                .into(),
+            body: RepeaterBody::Text("a=1".into()),
+            update_length: true,
+            timeout_secs: 30,
+        };
+        let (d, body) = curl_parts(&req, 0).expect("parts");
+        assert_eq!(d.summary.url(), "https://api.test:8443/login?x=1");
+        assert_eq!(d.summary.method, "POST");
+        assert_eq!(body.as_deref(), Some(&b"a=1"[..]));
+        let curl = aemu_proxy::to_curl(&d, body.as_deref(), aemu_proxy::CredentialMode::Keep)
+            .expect("curl");
+        assert!(
+            curl.contains("--url 'https://api.test:8443/login?x=1'"),
+            "{curl}"
+        );
+        assert!(curl.contains("--data-raw 'a=1'"), "{curl}");
+        // A stored body is left out with its size; IPv6 keeps its brackets.
+        let stored = RepeaterRequest {
+            target: "http://[::1]".into(),
+            body: RepeaterBody::Stored {
+                flow: FlowId(4),
+                epoch: 1,
+            },
+            ..req
+        };
+        let (d, body) = curl_parts(&stored, 12).expect("parts");
+        assert_eq!(d.summary.url(), "http://[::1]/login?x=1");
+        assert!(body.is_none());
+        let curl = aemu_proxy::to_curl(&d, None, aemu_proxy::CredentialMode::Keep).unwrap();
+        assert!(curl.starts_with("# body (12 bytes) not included"), "{curl}");
     }
 
     // --- A real send through the engine (a loopback test server) ---
@@ -949,6 +1180,7 @@ mod tests {
             truncated: false,
             elapsed_ms: 1,
             protocol: Protocol::Http1,
+            decoded: BodyDecoding::Plain,
         }
     }
 

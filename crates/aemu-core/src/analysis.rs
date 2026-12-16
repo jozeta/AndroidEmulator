@@ -143,7 +143,11 @@ pub(crate) fn is_zlib(head: &[u8]) -> bool {
 /// Reads `r` decoded by `encoding` (gzip, deflate, none or identity),
 /// stopping at [`ANALYSIS_BODY`] decoded bytes. `head` is the start of the
 /// encoded bytes (to tell zlib from raw deflate).
-fn decode_capped(encoding: &str, head: &[u8], r: impl Read) -> Result<Vec<u8>, &'static str> {
+pub(crate) fn decode_capped(
+    encoding: &str,
+    head: &[u8],
+    r: impl Read,
+) -> Result<Vec<u8>, &'static str> {
     let cap = ANALYSIS_BODY as u64;
     let mut out = Vec::new();
     let encoding = encoding.trim().to_ascii_lowercase();

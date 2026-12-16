@@ -104,8 +104,9 @@ pub use proxy::{
     is_our_proxy_value,
 };
 pub use repeater::{
-    MAX_REPEATER_BODY, MAX_WINDOW_SENDS, MIN_SEND_GAP, REPEATER_SEND_FAILED, RepeaterBody,
-    RepeaterCommand, RepeaterRequest, RepeaterResponse, WAIT_BETWEEN_SENDS, parse_target,
+    BodyDecoding, MAX_REPEATER_BODY, MAX_WINDOW_SENDS, MIN_SEND_GAP, REPEATER_SEND_FAILED,
+    RepeaterBody, RepeaterCommand, RepeaterRequest, RepeaterResponse, WAIT_BETWEEN_SENDS,
+    curl_parts, parse_target,
 };
 pub use rules::{MAX_RULE_TEST_TEXT, MatchReplaceSettings, RuleTestResult, RulesCommand};
 pub use secrets::*;
@@ -413,10 +414,11 @@ pub enum Event {
     },
     /// The answer to `RepeaterCommand::Send` for tab `tab` of window
     /// `window`: the server's response, or why it wasn't sent or failed.
-    /// A cancelled send has none.
+    /// A cancelled send has none. `send_id` is the send's own token.
     RepeaterResult {
         window: String,
         tab: u64,
+        send_id: u64,
         result: Result<RepeaterResponse, UserError>,
     },
     Accel(AccelStatus),

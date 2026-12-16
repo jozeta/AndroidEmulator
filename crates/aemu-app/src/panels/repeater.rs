@@ -19,9 +19,9 @@ use crate::model::format_bytes;
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    BodyForm, Command, Event, FlowDetail, FlowId, FlowStore, MAX_EDIT_BODY, Protocol, RepeaterBody,
-    RepeaterCommand, RepeaterRequest, RepeaterResponse, RequestHead, Side, editable_text,
-    parse_target, pretty_json, render_request_head, sanitize_line,
+    BodyDecoding, BodyForm, Command, Event, FlowDetail, FlowId, FlowStore, MAX_EDIT_BODY, Protocol,
+    RepeaterBody, RepeaterCommand, RepeaterRequest, RepeaterResponse, RequestHead, Side,
+    curl_parts, editable_text, parse_target, pretty_json, render_request_head, sanitize_line,
 };
 use egui::{Button, Id, Key, Label, Modifiers, RichText, ScrollArea, TextEdit, Ui, vec2};
 use std::fmt;
@@ -43,7 +43,7 @@ pub const NOT_SENT: &str = "Send the request to see the server's response here."
 /// While a send waits for its answer.
 pub const WAITING: &str = "Waiting for the server…";
 /// A send cancelled by the user.
-pub const CANCELLED: &str = "Cancelled";
+pub const CANCELLED: &str = "Cancelled (the server may have received it)";
 /// The Target field's hint.
 pub const TARGET_HINT: &str = "https://api.example.com";
 /// The head of a new tab.
@@ -92,6 +92,10 @@ struct Sent {
     body_dropped: bool,
 }
 
+/// "Copy as cURL" of a send: the request as a flow and its body, or why
+/// it can't be made.
+pub type CurlParts = Result<(FlowDetail, Option<Vec<u8>>), String>;
+
 /// A response made ready to draw.
 struct ResponseView {
     /// The history entry and Pretty JSON it was made for.
@@ -116,10 +120,15 @@ pub struct RepeaterTab {
     /// Show a JSON response body indented.
     pub pretty: bool,
     busy: bool,
+    /// The token of the send waiting (only its answer is taken).
+    send_id: u64,
     history: Vec<Sent>,
     /// The history entry shown.
     at: Option<usize>,
     view: Option<ResponseView>,
+    /// The request as the tab opened (closing an unchanged, never-sent
+    /// tab doesn't ask).
+    opened: RepeaterRequest,
 }
 
 /// Lengths only: the request may hold credentials.
@@ -149,9 +158,14 @@ fn binary_note(len: u64) -> String {
     format!("Binary body, {len} bytes")
 }
 
+/// The question before closing tab `name`.
+fn close_question(name: &str) -> String {
+    format!("Close \u{201c}{name}\u{201d}? Its history will be lost.")
+}
+
 impl RepeaterTab {
     fn new(id: u64, name: String) -> RepeaterTab {
-        RepeaterTab {
+        let mut t = RepeaterTab {
             id,
             name,
             target: String::new(),
@@ -165,10 +179,26 @@ impl RepeaterTab {
             timeout_secs: DEFAULT_TIMEOUT,
             pretty: false,
             busy: false,
+            send_id: 0,
             history: Vec::new(),
             at: None,
             view: None,
-        }
+            opened: RepeaterRequest {
+                target: String::new(),
+                head: String::new(),
+                body: RepeaterBody::Text(String::new()),
+                update_length: true,
+                timeout_secs: DEFAULT_TIMEOUT,
+            },
+        };
+        t.opened = t.request();
+        t
+    }
+
+    /// Closing asks first: the tab has sends, or a request changed from
+    /// how it opened.
+    fn asks_before_closing(&self) -> bool {
+        !self.history.is_empty() || self.request() != self.opened
     }
 
     /// The request as the tab holds it now.
@@ -257,11 +287,13 @@ impl RepeaterTab {
         self.view = None;
     }
 
-    /// Sends the request as it stands (once at a time).
-    fn send(&mut self, window: &str, out: &mut Vec<Command>) {
+    /// Sends the request as it stands (once at a time), as send
+    /// `send_id`.
+    fn send(&mut self, window: &str, send_id: u64, out: &mut Vec<Command>) {
         if self.busy {
             return;
         }
+        self.send_id = send_id;
         let request = self.request();
         self.history.push(Sent {
             request: request.clone(),
@@ -279,6 +311,7 @@ impl RepeaterTab {
         out.push(Command::Repeater(RepeaterCommand::Send {
             window: window.to_string(),
             tab: self.id,
+            send_id,
             request,
         }));
     }
@@ -308,10 +341,11 @@ impl RepeaterTab {
         self.keep_history_small();
     }
 
-    /// The core's answer for this tab (ignored unless a send waits: a
-    /// cancelled one may still answer).
-    fn answer(&mut self, result: &Result<RepeaterResponse, aemu_core::UserError>) {
-        if !self.busy {
+    /// The core's answer to send `send_id` of this tab (ignored unless
+    /// that send still waits: a cancelled one may still answer, also after
+    /// the next send started).
+    fn answer(&mut self, send_id: u64, result: &Result<RepeaterResponse, aemu_core::UserError>) {
+        if !self.busy || send_id != self.send_id {
             return;
         }
         self.busy = false;
@@ -382,19 +416,39 @@ impl ResponseView {
         if let Some(f) = r.flow {
             facts.push_str(&format!(" · flow {}", f.0));
         }
-        let shown = r
-            .body
-            .get(..r.body.len().min(SHOWN_BODY))
-            .unwrap_or_default();
+        // A gzip or deflate body is shown decoded (at most 1 MiB of it);
+        // another encoding stays binary, with the reason.
+        let (body, total, decoded, not_decoded) = match &r.decoded {
+            BodyDecoding::Decoded { encoding, body } if !sent.body_dropped => {
+                facts.push_str(&format!(
+                    " · {}-decoded",
+                    sanitize_line(&truncate(encoding, 20), false)
+                ));
+                (body.as_slice(), body.len() as u64, true, None)
+            }
+            BodyDecoding::NotDecoded { encoding, why } => (
+                r.body.as_slice(),
+                r.body_len,
+                false,
+                Some(format!(
+                    "{}: not decoded, {why}",
+                    sanitize_line(&truncate(encoding, 20), false)
+                )),
+            ),
+            _ => (r.body.as_slice(), r.body_len, false, None),
+        };
+        let shown = body.get(..body.len().min(SHOWN_BODY)).unwrap_or_default();
         let mut note = None;
         if sent.body_dropped {
             note = Some(match r.flow {
                 Some(f) => format!(
-                    "This older body isn't kept here; flow {} in Flows has it",
+                    "This older body isn't kept here; flow {} of the live traffic has it",
                     f.0
                 ),
                 None => "This older body isn't kept here".to_string(),
             });
+        } else if let Some(why) = not_decoded {
+            note = Some(format!("{} ({why})", binary_note(r.body_len)));
         } else if !shown.is_empty() {
             if is_text(shown) {
                 let text = match std::str::from_utf8(shown) {
@@ -408,13 +462,16 @@ impl ResponseView {
                         .split('\n')
                         .map(str::to_owned),
                 );
-                if r.body_len > shown.len() as u64 {
+                if total > shown.len() as u64 {
+                    let of = if decoded { " decoded" } else { "" };
                     note = Some(format!(
-                        "Showing the first {} of {}",
+                        "Showing the first {} of {}{of}",
                         format_bytes(shown.len() as u64),
-                        format_bytes(r.body_len)
+                        format_bytes(total)
                     ));
                 }
+            } else if decoded {
+                note = Some(format!("{} (gzip-decoded: binary)", binary_note(total)));
             } else {
                 note = Some(binary_note(r.body_len));
             }
@@ -507,8 +564,13 @@ pub struct RepeaterView {
     refusal: Option<String>,
     /// The tab being renamed and its new name.
     renaming: Option<(u64, String)>,
-    /// "Copy as cURL" was asked for this flow (the Traffic tab copies it).
-    curl: Option<FlowId>,
+    /// "Copy as cURL" was asked for this send's request (the Traffic tab
+    /// copies it).
+    curl: Option<CurlParts>,
+    /// The tab whose close waits for an answer.
+    closing: Option<u64>,
+    /// The last send's token (each send has its own).
+    sends: u64,
 }
 
 impl RepeaterView {
@@ -527,8 +589,9 @@ impl RepeaterView {
         self.tabs.get_mut(self.open)
     }
 
-    /// The flow whose "Copy as cURL" was clicked (once).
-    pub fn take_curl(&mut self) -> Option<FlowId> {
+    /// The request whose "Copy as cURL" was clicked (once): built from
+    /// the send itself, never looked up in a store.
+    pub fn take_curl(&mut self) -> Option<CurlParts> {
         self.curl.take()
     }
 
@@ -608,7 +671,26 @@ impl RepeaterView {
     #[cfg(test)]
     pub fn send_open(&mut self, window: &str, out: &mut Vec<Command>) {
         if let Some(t) = self.tabs.get_mut(self.open) {
-            t.send(window, out);
+            self.sends += 1;
+            t.send(window, self.sends, out);
+        }
+    }
+
+    /// Cancels the open tab's send (tests; the view's Cancel does it).
+    #[cfg(test)]
+    pub fn cancel_open(&mut self, window: &str, out: &mut Vec<Command>) {
+        if let Some(t) = self.tabs.get_mut(self.open) {
+            t.cancel(window, out);
+        }
+    }
+
+    /// Asks to close tab `id`: at once when it is blank and never sent,
+    /// else after the user confirms.
+    fn ask_close(&mut self, id: u64, window: &str, out: &mut Vec<Command>) {
+        match self.tabs.iter().find(|t| t.id == id) {
+            Some(t) if t.asks_before_closing() => self.closing = Some(id),
+            Some(_) => self.close_tab(id, window, out),
+            None => {}
         }
     }
 
@@ -626,6 +708,9 @@ impl RepeaterView {
         if self.renaming.as_ref().is_some_and(|(r, _)| *r == id) {
             self.renaming = None;
         }
+        if self.closing == Some(id) {
+            self.closing = None;
+        }
     }
 
     /// A core event for this window (`device`).
@@ -633,18 +718,20 @@ impl RepeaterView {
         if let Event::RepeaterResult {
             window,
             tab,
+            send_id,
             result,
         } = e
             && window == device
             && let Some(t) = self.tabs.iter_mut().find(|t| t.id == *tab)
         {
-            t.answer(result);
+            t.answer(*send_id, result);
         }
     }
 
     /// The view: the tab strip, then the open tab.
     pub fn ui(&mut self, ui: &mut Ui, window: &str, out: &mut Vec<Command>) {
         self.strip(ui, window, out);
+        self.close_question_ui(ui, window, out);
         if let Some(why) = &self.refusal {
             let p = theme::palette_of(ui);
             ui.add(Label::new(RichText::new(why.as_str()).color(p.bad_text)).wrap());
@@ -657,8 +744,36 @@ impl RepeaterView {
         let Some(t) = self.tabs.get_mut(self.open) else {
             return;
         };
-        if let Some(flow) = tab_ui(ui, window, t, out) {
-            self.curl = Some(flow);
+        if let Some(parts) = tab_ui(ui, window, t, &mut self.sends, out) {
+            self.curl = Some(parts);
+        }
+    }
+
+    /// "Close “name”? Its history will be lost." with Close tab and Keep
+    /// it, while a close waits for an answer.
+    fn close_question_ui(&mut self, ui: &mut Ui, window: &str, out: &mut Vec<Command>) {
+        let Some(id) = self.closing else {
+            return;
+        };
+        let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+            self.closing = None;
+            return;
+        };
+        let question = close_question(&t.name);
+        let mut answer = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(question).color(theme::palette_of(ui).warn_text));
+            if ui.button("Close tab").clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Keep it").clicked() {
+                answer = Some(false);
+            }
+        });
+        match answer {
+            Some(true) => self.close_tab(id, window, out),
+            Some(false) => self.closing = None,
+            None => {}
         }
     }
 
@@ -715,7 +830,7 @@ impl RepeaterView {
                 });
                 if ui
                     .small_button("×")
-                    .on_hover_text("Close this tab (a send under way is cancelled)")
+                    .on_hover_text("Close this tab (a send under way is cancelled; asks first when it has sends or edits)")
                     .clicked()
                 {
                     close = Some(t.id);
@@ -744,7 +859,7 @@ impl RepeaterView {
             self.open = i;
         }
         if let Some(id) = close {
-            self.close_tab(id, window, out);
+            self.ask_close(id, window, out);
         }
         if new {
             let _ = self.new_tab();
@@ -752,14 +867,16 @@ impl RepeaterView {
     }
 }
 
-/// The open tab: target, switches, request and response. The flow whose
-/// "Copy as cURL" was clicked, if any.
+/// The open tab: target, switches, request and response; `sends` counts
+/// the window's sends (each gets its own token). The request whose "Copy
+/// as cURL" was clicked, if any.
 fn tab_ui(
     ui: &mut Ui,
     window: &str,
     t: &mut RepeaterTab,
+    sends: &mut u64,
     out: &mut Vec<Command>,
-) -> Option<FlowId> {
+) -> Option<CurlParts> {
     let p = theme::palette_of(ui);
     let ids = (
         Id::unique(("repeater-target", window, t.id)),
@@ -795,7 +912,7 @@ fn tab_ui(
         if t.busy {
             if ui
                 .button("Cancel")
-                .on_hover_text("Stop waiting; the request may already have reached the server")
+                .on_hover_text("Stop waiting (the server may have received it)")
                 .clicked()
             {
                 cancel = true;
@@ -869,14 +986,15 @@ fn tab_ui(
     if cancel {
         t.cancel(window, out);
     } else if send && !t.busy {
-        t.send(window, out);
+        *sends += 1;
+        t.send(window, *sends, out);
     }
     curl
 }
 
 /// The response pane: ◀ ▶ over the sends, the status, the facts, Pretty
 /// JSON and Copy as cURL, then the headers and the body.
-fn response_ui(ui: &mut Ui, window: &str, t: &mut RepeaterTab) -> Option<FlowId> {
+fn response_ui(ui: &mut Ui, window: &str, t: &mut RepeaterTab) -> Option<CurlParts> {
     let p = theme::palette_of(ui);
     let mut curl = None;
     let Some(at) = t.at else {
@@ -903,16 +1021,13 @@ fn response_ui(ui: &mut Ui, window: &str, t: &mut RepeaterTab) -> Option<FlowId>
         ui.label(format!("Send {n} of {total}"));
         ui.checkbox(&mut t.pretty, "Pretty JSON")
             .on_hover_text("Indent a JSON body");
-        let flow = match t.history.get(at).map(|s| &s.outcome) {
-            Some(Outcome::Answered(r)) => r.flow,
-            _ => None,
-        };
-        if ui
-            .add_enabled(flow.is_some(), Button::new("Copy as cURL"))
-            .on_hover_text("Copy the request as sent as a curl command (bash/zsh)")
-            .clicked()
+        if let Some(sent) = t.history.get(at)
+            && ui
+                .button("Copy as cURL")
+                .on_hover_text("Copy this send's request as a curl command (bash/zsh)")
+                .clicked()
         {
-            curl = flow;
+            curl = Some(curl_parts(&sent.request, sent.stored_len));
         }
     });
     match step {
@@ -983,7 +1098,7 @@ mod tests {
     use super::*;
     use crate::panels::table;
     use aemu_core::{
-        FlowStore, Header, NewFlow, OffsetDateTime, Origin, Protocol, RepeaterBody,
+        BodyDecoding, FlowStore, Header, NewFlow, OffsetDateTime, Origin, Protocol, RepeaterBody,
         RepeaterCommand, RepeaterResponse, Side, StoreLimits, Transport, UserError,
     };
 
@@ -1034,6 +1149,7 @@ mod tests {
             truncated: false,
             elapsed_ms: 12,
             protocol: Protocol::Http1,
+            decoded: BodyDecoding::Plain,
         }
     }
 
@@ -1064,7 +1180,7 @@ mod tests {
     fn send_and_answer(v: &mut RepeaterView, result: Result<RepeaterResponse, UserError>) {
         let mut out = vec![];
         v.send_open("dev", &mut out);
-        let [Command::Repeater(RepeaterCommand::Send { tab, .. })] = out.as_slice() else {
+        let [Command::Repeater(RepeaterCommand::Send { tab, send_id, .. })] = out.as_slice() else {
             panic!("{out:?}");
         };
         v.on_event(
@@ -1072,9 +1188,208 @@ mod tests {
             &Event::RepeaterResult {
                 window: "dev".into(),
                 tab: *tab,
+                send_id: *send_id,
                 result,
             },
         );
+    }
+
+    /// Sends the open tab; its tab and send token.
+    fn send_only(v: &mut RepeaterView) -> (u64, u64) {
+        let mut out = vec![];
+        v.send_open("dev", &mut out);
+        let [Command::Repeater(RepeaterCommand::Send { tab, send_id, .. })] = out.as_slice() else {
+            panic!("{out:?}");
+        };
+        (*tab, *send_id)
+    }
+
+    fn result_for(tab: u64, send_id: u64, status: &str) -> Event {
+        Event::RepeaterResult {
+            window: "dev".into(),
+            tab,
+            send_id,
+            result: Ok(response(status, b"")),
+        }
+    }
+
+    #[test]
+    fn answer_after_cancel_never_shows_as_the_next_send() {
+        let mut v = RepeaterView::default();
+        v.new_tab().unwrap();
+        v.open_tab_mut().unwrap().target = "https://api.test".into();
+        let (tab, first) = send_only(&mut v);
+        let mut out = vec![];
+        v.cancel_open("dev", &mut out);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Repeater(RepeaterCommand::Cancel { .. })]
+            ),
+            "{out:?}"
+        );
+        let (_, second) = send_only(&mut v);
+        assert_ne!(first, second);
+        // The cancelled send's late answer is not the new send's.
+        v.on_event("dev", &result_for(tab, first, "HTTP/1.1 200 OLD"));
+        let t = v.open_tab().unwrap();
+        assert_eq!(t.shown_status(), None, "still waiting");
+        let shown = texts(&mut v);
+        assert!(shown.contains(&WAITING.to_owned()), "{shown:?}");
+        // The new send's own answer shows.
+        v.on_event("dev", &result_for(tab, second, "HTTP/1.1 201 NEW"));
+        assert_eq!(
+            v.open_tab().unwrap().shown_status().as_deref(),
+            Some("HTTP/1.1 201 NEW")
+        );
+        // The cancelled send says the server may have it.
+        assert!(v.open_tab_mut().unwrap().back());
+        let shown = texts(&mut v);
+        assert!(shown.contains(&CANCELLED.to_owned()), "{shown:?}");
+        assert!(CANCELLED.contains("may have received it"));
+    }
+
+    #[test]
+    fn gzip_response_shows_as_text() {
+        let mut v = RepeaterView::default();
+        v.new_tab().unwrap();
+        v.open_tab_mut().unwrap().target = "https://api.test".into();
+        let mut r = response("HTTP/1.1 200 OK", &[0x1f, 0x8b, 8, 0, 0xff, 0xfe]);
+        r.decoded = BodyDecoding::Decoded {
+            encoding: "gzip".into(),
+            body: b"{\"a\":\"\x1b1\"}".to_vec(),
+        };
+        send_and_answer(&mut v, Ok(r));
+        let shown = texts(&mut v);
+        assert!(shown.contains(&r#"{"a":"␛1"}"#.to_owned()), "{shown:?}");
+        assert!(
+            shown.iter().any(|s| s.contains("gzip-decoded")),
+            "{shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|s| s.starts_with("Binary body")),
+            "{shown:?}"
+        );
+        // Pretty JSON indents the decoded text.
+        v.open_tab_mut().unwrap().pretty = true;
+        let shown = texts(&mut v);
+        assert!(shown.iter().any(|s| s.starts_with("  \"a\"")), "{shown:?}");
+        // br stays binary, with the reason.
+        let mut r = response("HTTP/1.1 200 OK", &[0x0b, 0x02, 0x80]);
+        r.decoded = BodyDecoding::NotDecoded {
+            encoding: "br".into(),
+            why: "compressed with an encoding other than gzip or deflate".into(),
+        };
+        send_and_answer(&mut v, Ok(r));
+        let shown = texts(&mut v);
+        assert!(
+            shown
+                .iter()
+                .any(|s| s.starts_with("Binary body, 3 bytes") && s.contains("br")),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn closing_a_tab_with_history_asks_first() {
+        let mut v = RepeaterView::default();
+        // A blank, never-sent tab closes at once.
+        v.new_tab().unwrap();
+        let ctx = egui::Context::default();
+        pass(&ctx, &mut v);
+        let (_, drawn) = pass_at(&ctx, &mut v, None);
+        let x = at(&drawn, "×");
+        pass_at(&ctx, &mut v, Some(x));
+        assert_eq!(v.tab_count(), 0);
+        // A tab with a send asks, and Keep it keeps it.
+        v.new_tab().unwrap();
+        v.open_tab_mut().unwrap().target = "https://api.test".into();
+        send_and_answer(&mut v, Ok(response("HTTP/1.1 200 OK", b"")));
+        let name = v.open_tab().unwrap().name.clone();
+        let question = format!("Close \u{201c}{name}\u{201d}? Its history will be lost.");
+        let ctx = egui::Context::default();
+        pass(&ctx, &mut v);
+        let (_, drawn) = pass_at(&ctx, &mut v, None);
+        pass_at(&ctx, &mut v, Some(at(&drawn, "×")));
+        let (_, drawn) = pass_at(&ctx, &mut v, None);
+        assert!(drawn.iter().any(|(t, _)| *t == question), "{drawn:?}");
+        assert_eq!(v.tab_count(), 1);
+        pass_at(&ctx, &mut v, Some(at(&drawn, "Keep it")));
+        let (_, drawn) = pass_at(&ctx, &mut v, None);
+        assert!(!drawn.iter().any(|(t, _)| *t == question), "{drawn:?}");
+        assert_eq!(v.tab_count(), 1);
+        // Close tab closes it.
+        pass_at(&ctx, &mut v, Some(at(&drawn, "×")));
+        let (_, drawn) = pass_at(&ctx, &mut v, None);
+        pass_at(&ctx, &mut v, Some(at(&drawn, "Close tab")));
+        assert_eq!(v.tab_count(), 0);
+        // Unsent edits ask too.
+        v.new_tab().unwrap();
+        v.open_tab_mut().unwrap().editor.head = "POST / HTTP/1.1\r\n".into();
+        let ctx = egui::Context::default();
+        pass(&ctx, &mut v);
+        let (_, drawn) = pass_at(&ctx, &mut v, None);
+        pass_at(&ctx, &mut v, Some(at(&drawn, "×")));
+        assert_eq!(v.tab_count(), 1);
+        let (_, drawn) = pass_at(&ctx, &mut v, None);
+        assert!(
+            drawn
+                .iter()
+                .any(|(t, _)| t.ends_with("Its history will be lost.")),
+            "{drawn:?}"
+        );
+    }
+
+    /// One pass with a click at `click` (down and up in two passes); the
+    /// commands and the texts drawn with where.
+    fn pass_at(
+        ctx: &egui::Context,
+        v: &mut RepeaterView,
+        click: Option<egui::Pos2>,
+    ) -> (Vec<Command>, Vec<(String, egui::Rect)>) {
+        let events = match click {
+            Some(p) => {
+                let [down, up] = table::testing::click_at(p);
+                let mut out = vec![];
+                one(ctx, v, down, &mut out);
+                let drawn = one(ctx, v, up, &mut out);
+                return (out, drawn);
+            }
+            None => vec![],
+        };
+        let mut out = vec![];
+        let drawn = one(ctx, v, events, &mut out);
+        (out, drawn)
+    }
+
+    fn one(
+        ctx: &egui::Context,
+        v: &mut RepeaterView,
+        events: Vec<egui::Event>,
+        out: &mut Vec<Command>,
+    ) -> Vec<(String, egui::Rect)> {
+        let input = table::testing::input((900.0, 900.0), events);
+        let mut output = ctx.run_ui(input, |ui| v.ui(ui, "dev", out));
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn at(drawn: &[(String, egui::Rect)], label: &str) -> egui::Pos2 {
+        drawn
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {drawn:?}"))
+            .1
+            .center()
     }
 
     #[test]
