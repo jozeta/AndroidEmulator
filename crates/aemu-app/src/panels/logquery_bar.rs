@@ -8,7 +8,8 @@ use super::logbuffer::MARKER_TAG;
 use super::logcat::{LEVELS, LogcatView, level_name};
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    Command, LineFacts, LogLevel, LogLine, LogQuery, MAX_QUERY_CHARS, QueryError, SavedFilter,
+    Command, IsKey, LineFacts, LogLevel, LogLine, LogQuery, MAX_QUERY_CHARS, QueryError,
+    SavedFilter, TokenMeaning, query_tokens, token_meaning,
 };
 use egui::{ComboBox, RichText, TextEdit, Ui};
 use std::time::{Duration, Instant};
@@ -209,6 +210,93 @@ pub fn set_package_token(text: &str, package: Option<&str>) -> String {
     parts.join(" ")
 }
 
+/// The quick filters: chips that add or remove one token of the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickFilter {
+    Errors,
+    Warnings,
+    Crashes,
+    Secrets,
+}
+
+impl QuickFilter {
+    pub const ALL: [QuickFilter; 4] = [
+        QuickFilter::Errors,
+        QuickFilter::Warnings,
+        QuickFilter::Crashes,
+        QuickFilter::Secrets,
+    ];
+
+    /// The token the chip adds.
+    pub fn token(self) -> &'static str {
+        match self {
+            QuickFilter::Errors => "level:error",
+            QuickFilter::Warnings => "level:warn",
+            QuickFilter::Crashes => "is:crash",
+            QuickFilter::Secrets => "is:secret",
+        }
+    }
+
+    fn meaning(self) -> TokenMeaning {
+        match self {
+            QuickFilter::Errors => TokenMeaning::Level(LogLevel::Error),
+            QuickFilter::Warnings => TokenMeaning::Level(LogLevel::Warn),
+            QuickFilter::Crashes => TokenMeaning::Is(IsKey::Crash),
+            QuickFilter::Secrets => TokenMeaning::Is(IsKey::Secret),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            QuickFilter::Errors => "Errors",
+            QuickFilter::Warnings => "Warnings",
+            QuickFilter::Crashes => "Crashes",
+            QuickFilter::Secrets => "Secrets",
+        }
+    }
+
+    fn hover(self) -> &'static str {
+        match self {
+            QuickFilter::Errors => "Show errors and worse (adds level:error to the query)",
+            QuickFilter::Warnings => "Show warnings and worse (adds level:warn to the query)",
+            QuickFilter::Crashes => "Show crashes with their whole stack (adds is:crash)",
+            QuickFilter::Secrets => "Show lines that look like they hold a secret",
+        }
+    }
+
+    /// Whether the chip's level replaces any other plain `level:` token.
+    fn is_level(self) -> bool {
+        matches!(self.meaning(), TokenMeaning::Level(_))
+    }
+}
+
+/// Whether the query `text` has the token of `quick`, as the parser reads
+/// it (`level:e` is Errors; `-is:secret` is not Secrets).
+pub fn has_quick(text: &str, quick: QuickFilter) -> bool {
+    query_tokens(text)
+        .iter()
+        .any(|t| token_meaning(t) == Some(quick.meaning()))
+}
+
+/// `text` with the token of `quick` removed if it has it, else added at the
+/// end. Turning a level chip on removes the other plain `level:` tokens
+/// (Errors and Warnings exclude each other). Other tokens stay as typed.
+pub fn toggle_quick_token(text: &str, quick: QuickFilter) -> String {
+    let on = has_quick(text, quick);
+    let mut parts: Vec<String> = query_tokens(text)
+        .into_iter()
+        .filter(|t| match token_meaning(t) {
+            Some(m) if m == quick.meaning() => false,
+            Some(TokenMeaning::Level(_)) => on || !quick.is_level(),
+            _ => true,
+        })
+        .collect();
+    if !on {
+        parts.push(quick.token().to_owned());
+    }
+    parts.join(" ")
+}
+
 /// What the bar remembers between frames.
 #[derive(Debug, Default)]
 pub struct BarState {
@@ -281,6 +369,37 @@ impl LogcatView {
             .draft
             .as_deref()
             .unwrap_or(&self.active.filter.query_text)
+    }
+
+    /// Whether the chip `quick` is on: its token is in the query the field
+    /// shows (typed by hand or added by the chip).
+    pub fn quick_on(&self, quick: QuickFilter) -> bool {
+        has_quick(self.field_text(), quick)
+    }
+
+    /// Whether the chip `quick` can be clicked. Secrets can't be turned on
+    /// while no line looks like it holds one, but can always be turned off.
+    pub fn quick_enabled(&self, quick: QuickFilter) -> bool {
+        quick != QuickFilter::Secrets || self.buffer.secret_lines() > 0 || self.quick_on(quick)
+    }
+
+    /// A chip was clicked: adds or removes its token in the query the field
+    /// shows, keeping the rest of what was typed.
+    pub fn toggle_quick(&mut self, quick: QuickFilter) {
+        let text = toggle_quick_token(self.field_text(), quick);
+        self.set_query(&text);
+    }
+
+    /// Whether anything filters the view: a query (also one being typed) or a
+    /// level above Verbose.
+    pub fn is_filtered(&self) -> bool {
+        !self.field_text().trim().is_empty() || self.active.filter.min_level != LogLevel::Verbose
+    }
+
+    /// Clear filters: no query, every level.
+    pub fn clear_filters(&mut self) {
+        self.active.filter.min_level = LogFilter::default().min_level;
+        self.set_query("");
     }
 
     /// What is wrong with the query as it is typed.
@@ -424,6 +543,7 @@ impl LogcatView {
             let color = crate::theme::palette_of(ui).bad_text;
             ui.label(RichText::new(text).color(color).small());
         }
+        self.quick_filters(ui);
         ui.horizontal_wrapped(|ui| {
             self.app_picker(ui, id);
             self.saved_menu(ui, out);
@@ -442,6 +562,50 @@ impl LogcatView {
         if self.bar.syntax {
             syntax_help(ui);
         }
+    }
+
+    /// The quick filters (Errors, Warnings, Crashes, Secrets with its count)
+    /// and Clear filters. Each chip adds or removes its token in the query.
+    fn quick_filters(&mut self, ui: &mut Ui) {
+        let p = crate::theme::palette_of(ui);
+        ui.horizontal_wrapped(|ui| {
+            for quick in QuickFilter::ALL {
+                let on = self.quick_on(quick);
+                let secrets = quick == QuickFilter::Secrets;
+                let text = if secrets {
+                    let label = RichText::new(self.buffer.secret_chip_label());
+                    if self.buffer.secret_lines() > 0 {
+                        label.color(p.warn_text)
+                    } else {
+                        label
+                    }
+                } else {
+                    RichText::new(quick.label())
+                };
+                let hover = if secrets {
+                    self.buffer.secret_hover()
+                } else {
+                    quick.hover().to_owned()
+                };
+                let chip = ui
+                    .add_enabled(
+                        self.quick_enabled(quick),
+                        egui::Button::selectable(on, text),
+                    )
+                    .on_hover_text(hover)
+                    .on_disabled_hover_text("No line looks like it holds a secret");
+                if chip.clicked() {
+                    self.toggle_quick(quick);
+                }
+            }
+            let clear = ui
+                .add_enabled(self.is_filtered(), egui::Button::new("×"))
+                .on_hover_text("Clear filters")
+                .on_disabled_hover_text("Clear filters (nothing is filtered)");
+            if clear.clicked() {
+                self.clear_filters();
+            }
+        });
     }
 
     /// The app picker: sets the `package:` token of the query.

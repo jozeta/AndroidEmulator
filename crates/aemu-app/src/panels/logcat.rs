@@ -604,7 +604,6 @@ impl LogcatView {
             if clearing || saving {
                 ui.spinner();
             }
-            self.secrets_badge(ui);
             let copy = ui
                 .add_enabled(self.can_copy(), egui::Button::new("Copy"))
                 .on_hover_text("Copy the selected lines as plain text")
@@ -636,23 +635,6 @@ impl LogcatView {
 }
 
 impl LogcatView {
-    /// The badge beside Save: how many lines look like they hold a secret
-    /// (a count, never the text); a click shows only them.
-    fn secrets_badge(&mut self, ui: &mut Ui) {
-        let Some(label) = self.buffer.secret_badge() else {
-            return;
-        };
-        let p = theme::palette_of(ui);
-        let badge = ui
-            .add(egui::Button::new(
-                RichText::new(label).small().color(p.warn_text),
-            ))
-            .on_hover_text(self.buffer.secret_hover());
-        if badge.clicked() {
-            self.set_query("is:secret");
-        }
-    }
-
     /// The buffers to read. At least one stays on.
     fn buffers_menu(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
         ui.menu_button("Buffers", |ui| {
@@ -986,7 +968,7 @@ fn tool(id: &str, cmd: ToolCommand) -> Command {
 mod tests {
     use super::*;
     use crate::panels::logbuffer::{LOG_MAX_LINES, PROCESS_LIMIT, REPLAY_WINDOW};
-    use crate::panels::logquery_bar::{package_token, set_package_token};
+    use crate::panels::logquery_bar::{QuickFilter, package_token, set_package_token};
     use aemu_core::{LogBufferKind, UserError};
     use std::collections::BTreeSet;
 
@@ -1736,7 +1718,7 @@ mod tests {
     fn badge_counts_lines_without_text() {
         let b = secret_buffer();
         assert_eq!(b.secret_lines(), 3);
-        assert_eq!(b.secret_badge().as_deref(), Some("3 secrets"));
+        assert_eq!(b.secret_chip_label(), "Secrets 3");
         let hover = b.secret_hover();
         for secret in [
             "eyJhbGciOiJIUzI1NiJ9",
@@ -1751,8 +1733,8 @@ mod tests {
         assert!(hover.contains('3'));
         let mut one = LogBuffer::default();
         one.push(vec![from(300, "Auth", PASSWORD_LINE)]);
-        assert_eq!(one.secret_badge().as_deref(), Some("1 secret"));
-        assert_eq!(LogBuffer::default().secret_badge(), None);
+        assert_eq!(one.secret_chip_label(), "Secrets 1");
+        assert_eq!(LogBuffer::default().secret_chip_label(), "Secrets");
     }
 
     #[test]
@@ -1766,7 +1748,7 @@ mod tests {
                 .collect(),
         );
         assert_eq!(b.secret_lines(), 0);
-        assert_eq!(b.secret_badge(), None);
+        assert_eq!(b.secret_chip_label(), "Secrets");
         b.push(vec![from(300, "Auth", BEARER_LINE)]);
         assert_eq!(b.secret_lines(), 1);
         b.clear();
@@ -1986,7 +1968,7 @@ mod tests {
             o.textures_delta.clear();
             assert!(out.is_empty(), "{out:?}");
         }
-        assert_eq!(v.buffer.secret_badge().as_deref(), Some("1 secret"));
+        assert_eq!(v.buffer.secret_chip_label(), "Secrets 1");
         assert!(v.buffer.look(0).secret);
         assert!(!v.buffer.look(1).secret);
         let info = v.buffer.secret_info(0).expect("a secret row");
@@ -2364,5 +2346,219 @@ mod tests {
         assert!(text.contains("FATAL EXCEPTION") && text.contains("SIGABRT"));
         v.active.filter.query_text = "nomatch".into();
         assert!(!v.can_save());
+    }
+
+    /// The owner's bug: after a click on the secrets control the filter
+    /// could not be turned off from it, and it replaced the whole query.
+    #[test]
+    fn clicking_secrets_again_turns_the_filter_off_and_keeps_the_rest() {
+        let mut v = LogcatView {
+            buffer: secret_buffer(),
+            ..Default::default()
+        };
+        v.set_query("tag:Auth");
+        v.toggle_quick(QuickFilter::Secrets);
+        assert_eq!(v.active.filter.query_text, "tag:Auth is:secret");
+        assert!(v.quick_on(QuickFilter::Secrets));
+        v.toggle_quick(QuickFilter::Secrets);
+        assert_eq!(v.active.filter.query_text, "tag:Auth");
+        assert!(!v.quick_on(QuickFilter::Secrets));
+    }
+
+    #[test]
+    fn the_secrets_chip_stays_usable_while_its_filter_is_on() {
+        let mut v = LogcatView {
+            buffer: secret_buffer(),
+            ..Default::default()
+        };
+        assert!(v.quick_enabled(QuickFilter::Secrets));
+        v.toggle_quick(QuickFilter::Secrets);
+        // Clear empties the log: no line holds a secret any more, but the
+        // filter is still on and must stay reachable.
+        v.clear_view();
+        assert!(
+            v.quick_enabled(QuickFilter::Secrets),
+            "nothing left to turn it off"
+        );
+        v.toggle_quick(QuickFilter::Secrets);
+        assert_eq!(v.active.filter.query_text, "");
+        assert!(
+            !v.quick_enabled(QuickFilter::Secrets),
+            "off, and nothing to show"
+        );
+        for q in [
+            QuickFilter::Errors,
+            QuickFilter::Warnings,
+            QuickFilter::Crashes,
+        ] {
+            assert!(v.quick_enabled(q), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn each_chip_toggles_its_token() {
+        for (q, token) in [
+            (QuickFilter::Errors, "level:error"),
+            (QuickFilter::Warnings, "level:warn"),
+            (QuickFilter::Crashes, "is:crash"),
+            (QuickFilter::Secrets, "is:secret"),
+        ] {
+            let mut v = LogcatView::default();
+            v.set_query("tag:a");
+            v.toggle_quick(q);
+            assert_eq!(
+                v.active.filter.query_text,
+                format!("tag:a {token}"),
+                "{q:?}"
+            );
+            assert!(v.quick_on(q), "{q:?}");
+            v.toggle_quick(q);
+            assert_eq!(v.active.filter.query_text, "tag:a", "{q:?}");
+            assert!(!v.quick_on(q), "{q:?}");
+            // From an empty query too.
+            v.set_query("");
+            v.toggle_quick(q);
+            assert_eq!(v.active.filter.query_text, token, "{q:?}");
+        }
+    }
+
+    #[test]
+    fn errors_and_warnings_exclude_each_other() {
+        let mut v = LogcatView::default();
+        v.set_query("tag:a level:warn is:crash");
+        v.toggle_quick(QuickFilter::Errors);
+        assert_eq!(v.active.filter.query_text, "tag:a is:crash level:error");
+        assert!(v.quick_on(QuickFilter::Errors) && !v.quick_on(QuickFilter::Warnings));
+        v.toggle_quick(QuickFilter::Warnings);
+        assert_eq!(v.active.filter.query_text, "tag:a is:crash level:warn");
+        assert!(!v.quick_on(QuickFilter::Errors) && v.quick_on(QuickFilter::Warnings));
+        // Another level typed by hand gives way too; a negated one stays.
+        v.set_query("level:info -level:fatal");
+        v.toggle_quick(QuickFilter::Errors);
+        assert_eq!(v.active.filter.query_text, "-level:fatal level:error");
+        // Crashes and Secrets combine with them.
+        v.toggle_quick(QuickFilter::Crashes);
+        v.toggle_quick(QuickFilter::Secrets);
+        assert_eq!(
+            v.active.filter.query_text,
+            "-level:fatal level:error is:crash is:secret"
+        );
+    }
+
+    #[test]
+    fn a_chip_lights_up_from_a_typed_token() {
+        use std::time::Instant;
+        let mut v = LogcatView::default();
+        // While typing (before the pause) and once settled.
+        v.edit_query("tag:x level:e", Instant::now());
+        assert!(v.quick_on(QuickFilter::Errors));
+        assert!(!v.quick_on(QuickFilter::Warnings));
+        v.settle_now();
+        assert!(v.quick_on(QuickFilter::Errors));
+        v.set_query("IS:Crash level:Warning");
+        assert!(v.quick_on(QuickFilter::Crashes) && v.quick_on(QuickFilter::Warnings));
+        // Clicking a chip keeps what is being typed.
+        v.edit_query("tag:typed", Instant::now());
+        v.toggle_quick(QuickFilter::Secrets);
+        assert_eq!(v.active.filter.query_text, "tag:typed is:secret");
+        // A token that only looks alike lights nothing.
+        v.set_query("message:\"is:secret\" -is:crash \"level:error\"");
+        for q in QuickFilter::ALL {
+            assert!(!v.quick_on(q), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn the_secrets_chip_leaves_a_negated_token_and_quotes_alone() {
+        let mut v = LogcatView::default();
+        v.set_query("-is:secret message:\"slow  query\"");
+        assert!(!v.quick_on(QuickFilter::Secrets));
+        v.toggle_quick(QuickFilter::Secrets);
+        assert_eq!(
+            v.active.filter.query_text,
+            "-is:secret message:\"slow  query\" is:secret"
+        );
+        v.toggle_quick(QuickFilter::Secrets);
+        assert_eq!(
+            v.active.filter.query_text,
+            "-is:secret message:\"slow  query\""
+        );
+        // A typed duplicate goes with the chip.
+        v.set_query("is:secret tag:a is:SECRET");
+        v.toggle_quick(QuickFilter::Secrets);
+        assert_eq!(v.active.filter.query_text, "tag:a");
+    }
+
+    #[test]
+    fn clear_filters_resets_the_query_and_the_level() {
+        let mut v = view_with_lines(5);
+        assert!(!v.is_filtered(), "nothing to clear");
+        v.active.filter.min_level = LogLevel::Warn;
+        assert!(v.is_filtered());
+        v.active.filter.min_level = LogLevel::Verbose;
+        v.set_query("tag:a is:secret");
+        assert!(v.is_filtered());
+        v.select_click(1, false);
+        v.active.filter.min_level = LogLevel::Error;
+        v.clear_filters();
+        assert_eq!(v.active.filter.query_text, "");
+        assert_eq!(v.active.filter.min_level, LogLevel::Verbose);
+        assert!(v.nav.selected.is_none() && v.selected.is_empty());
+        assert!(!v.is_filtered());
+        // A query still being typed counts, and is cleared too.
+        v.edit_query("tag:b", std::time::Instant::now());
+        assert!(v.is_filtered());
+        v.clear_filters();
+        assert!(!v.is_filtered());
+        assert!(!v.settle_now(), "no draft is left to come back");
+        assert_eq!(v.active.filter.query_text, "");
+    }
+
+    #[test]
+    fn the_secrets_chip_shows_the_count_only() {
+        let b = secret_buffer();
+        assert_eq!(b.secret_chip_label(), "Secrets 3");
+        let mut one = LogBuffer::default();
+        one.push(vec![from(300, "Auth", JWT_LINE)]);
+        assert_eq!(one.secret_chip_label(), "Secrets 1");
+        assert_eq!(LogBuffer::default().secret_chip_label(), "Secrets");
+        for label in [b.secret_chip_label(), b.secret_hover()] {
+            for secret in ["eyJhbGciOiJIUzI1NiJ9", "abcdef0123456789", "hunter2"] {
+                assert!(!label.contains(secret), "{label:?} leaks {secret:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_quick_filter_row_draws_and_its_chips_follow_the_query() {
+        let ctx = egui::Context::default();
+        let mut v = LogcatView {
+            buffer: secret_buffer(),
+            ..Default::default()
+        };
+        v.set_query("is:secret");
+        let busy = Busy::default();
+        let mut out = vec![];
+        let mut o = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(420.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| v.ui(ui, "d", &busy, &mut out),
+        );
+        o.textures_delta.clear();
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(
+            v.active.filter.query_text, "is:secret",
+            "drawing changes nothing"
+        );
+        // The Clear filters button's × is in egui's own fonts.
+        use egui::epaint::text::{FontDefinitions, Fonts, TextOptions};
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let mut view = fonts.with_pixels_per_point(1.0);
+        assert!(view.has_glyphs(&egui::FontId::proportional(13.0), "×"));
     }
 }

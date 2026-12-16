@@ -236,6 +236,41 @@ pub(crate) fn tokenize(input: &str) -> Vec<Token> {
     out
 }
 
+/// The tokens of a query as typed (quotes kept), split the way
+/// [`LogQuery::parse`] splits them: joined with spaces they are the same
+/// query.
+pub fn query_tokens(text: &str) -> Vec<String> {
+    tokenize(text).into_iter().map(|t| t.raw).collect()
+}
+
+/// What one token of a query asks for, when it is a plain (not negated)
+/// `level:` or `is:` token that parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenMeaning {
+    Level(LogLevel),
+    Is(IsKey),
+}
+
+/// The meaning of `raw`, one token of [`query_tokens`], read the way the
+/// parser reads it. `None` for any other token, negated or quoted ones too.
+pub fn token_meaning(raw: &str) -> Option<TokenMeaning> {
+    let [tok] = tokenize(raw).try_into().ok()?;
+    if tok.unterminated {
+        return None;
+    }
+    match parse_token(&tok, None) {
+        Ok(Some(Condition {
+            negated: false,
+            test,
+        })) => match test {
+            Test::Level(level) => Some(TokenMeaning::Level(level)),
+            Test::Is(key) => Some(TokenMeaning::Is(key)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn build_regex(pattern: &str) -> Result<Matcher, String> {
     RegexBuilder::new(pattern)
         .case_insensitive(true)
@@ -726,6 +761,39 @@ mod tests {
         ] {
             let (query, _) = LogQuery::parse(q, None);
             assert_eq!(query.matches(&ln, &facts, 0), want, "{q}");
+        }
+    }
+
+    #[test]
+    fn query_tokens_split_like_the_parser_and_keep_quotes() {
+        assert_eq!(
+            query_tokens("  tag:a  message:\"slow  query\" -is:secret "),
+            ["tag:a", "message:\"slow  query\"", "-is:secret"]
+        );
+        assert!(query_tokens("   ").is_empty());
+        assert_eq!(query_tokens("message:\"open"), ["message:\"open"]);
+    }
+
+    #[test]
+    fn token_meaning_reads_plain_level_and_is_tokens_only() {
+        use TokenMeaning::{Is, Level};
+        for (raw, want) in [
+            ("level:error", Some(Level(LogLevel::Error))),
+            ("level:e", Some(Level(LogLevel::Error))),
+            ("LEVEL:Warning", Some(Level(LogLevel::Warn))),
+            ("level:w", Some(Level(LogLevel::Warn))),
+            ("is:secret", Some(Is(IsKey::Secret))),
+            ("is:CRASH", Some(Is(IsKey::Crash))),
+            ("-is:secret", None),
+            ("-level:error", None),
+            ("level:nope", None),
+            ("message:\"is:secret\"", None),
+            ("\"is:secret\"", None),
+            ("is:secret", Some(Is(IsKey::Secret))),
+            ("secret", None),
+            ("tag:a b", None),
+        ] {
+            assert_eq!(token_meaning(raw), want, "{raw}");
         }
     }
 }

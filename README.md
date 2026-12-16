@@ -234,9 +234,19 @@ separated by spaces and all must match. Examples:
   new process is followed from its first line and a reused process id doesn't show up as the old app.
 - `message~:"timeout|refused"` a regular expression (case-insensitive; add `(?-i)` for case).
 
+**Quick filters.** The row under the field has four chips that switch one token of the query on
+and off, leaving the rest of what you typed as it is: **Errors** (`level:error`, errors and
+fatals), **Warnings** (`level:warn`, warnings and worse), **Crashes** (`is:crash`) and **Secrets**
+(`is:secret`, with the number of lines that look like they hold one). Errors and Warnings exclude
+each other: turning one on takes the other's token (and any other plain `level:` token) out. A chip
+lights up whenever its token is in the query, also when you type it yourself (`level:e` lights
+Errors); click a lit chip to turn it off. Negated tokens such as `-is:secret` belong to the query,
+not to a chip, and are never touched. **×** (Clear filters) empties the query and sets the level
+back to Verbose; it is greyed out while nothing is filtered.
+
 Keys: `tag`, `message` (`tag~:` and `message~:` take a regular expression), `level` (`v d i w e f`
 or a name; that level and above), `age` (`30s`, `5m`, `2h`, `1d`, measured against the newest line),
-`package`, `pid`, `tid` and `is:` (`crash`, `anr`, `stacktrace`, `marker`). A leading `-` leaves
+`package`, `pid`, `tid` and `is:` (`crash`, `anr`, `stacktrace`, `secret`, `marker`). A leading `-` leaves
 matching lines out; quotes keep a value together. A bad token turns into a red hint under the field
 and the rest of the query still applies; a query is at most 500 characters. **Saved** lists your saved
 queries (click one to use it, `x` deletes it after a confirmation), has a name field with **Save
@@ -252,9 +262,11 @@ stream starts) are dimmed and count for nothing, since any app can write such a 
 **Find secrets in the log.** Lines that look like they hold a secret (a JSON Web Token, a Bearer
 token, a `password=` or `api_key=` assignment, an AWS or Google key, a private key block, an email
 address) get the part that matched on an amber background, and their hover text names the kind of
-secret instead of repeating the line. A badge beside Save counts them (`3 secrets`; a count only, it
-never shows the text); click it to show only those lines (the query `is:secret`; `-is:secret`
-leaves them out). The check uses fixed local rules on the first 4 KiB of a message and on the
+secret instead of repeating the line. The **Secrets** quick filter counts them (`Secrets 3`; a count
+only, it never shows the text); click it to show only those lines (it adds `is:secret` to the
+query) and click it again to show all lines again (`-is:secret` typed in the query leaves them
+out). With no such line it shows no count and can't be turned on, but while its filter is on it
+stays clickable. The check uses fixed local rules on the first 4 KiB of a message and on the
 newest 20 000 lines; nothing leaves the computer. Remember that the highlighted text is shown as it
 is in the list, in saved files and in copies.
 
@@ -391,7 +403,8 @@ draws the newest 500 lines). Hover a row for the whole line. The log streams whi
 open (on any tab). When you close the panel and open it again, or the stream ends, the same log
 goes on from its newest line with a "reconnected" marker, so what you were reading stays. Pick a
 level (named, that level and above) and type a query in the field under it (see **Filter the log**
-below); the app picker next to it adds `package:` for one app. Lines of an app that has just
+below); the quick filters under it switch Errors, Warnings, Crashes and Secrets on and off, **×**
+clears every filter, and the app picker adds `package:` for one app. Lines of an app that has just
 started wait up to two seconds for its name, so the first lines of a launch are not lost to a
 package filter. Errors and
 fatals are red, warnings amber. **Pause** stops the list (new lines are still collected and the

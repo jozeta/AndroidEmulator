@@ -59,7 +59,10 @@ pub use flowquery::{FlowQuery, SortKey, sort_flows};
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
-pub use logquery::{IsKey, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError, parse_log_time_ms};
+pub use logquery::{
+    IsKey, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError, TokenMeaning, parse_log_time_ms,
+    query_tokens, token_meaning,
+};
 pub use proxy::{HostIsolation, ProxyCommand, is_our_proxy_value};
 pub use secrets::*;
 pub use settings::{

@@ -441,19 +441,21 @@ impl LogBuffer {
         self.secret_lines
     }
 
-    /// The text of the badge beside Save: a count, never the lines.
-    pub fn secret_badge(&self) -> Option<String> {
+    /// The text of the Secrets quick filter: a count, never the lines, and
+    /// no count when there are none.
+    pub fn secret_chip_label(&self) -> String {
         match self.secret_lines() {
-            0 => None,
-            1 => Some("1 secret".into()),
-            n => Some(format!("{n} secrets")),
+            0 => "Secrets".into(),
+            n => format!("Secrets {n}"),
         }
     }
 
-    /// The hover text of the badge: what it counts and what a click does.
+    /// The hover text of the Secrets quick filter: what it counts and what a
+    /// click does.
     pub fn secret_hover(&self) -> String {
         format!(
-            "{} of the lines in this log look like they hold a secret. Click to show only them.",
+            "{} of the lines in this log look like they hold a secret. Click to show only them, \
+             again to turn it off.",
             self.secret_lines()
         )
     }
