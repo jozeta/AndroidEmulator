@@ -54,6 +54,14 @@ fn main() -> eframe::Result {
         eprintln!("AndroidEmulator couldn't open its log file: {e}");
     }
     tracing::info!("AndroidEmulator {} starting", aemu_platform::app_version());
+    // Temporary key files a crash left behind (they may hold a key): only
+    // while this instance holds the lock, before any key is written.
+    if _instance.is_some() {
+        let swept = aemu_platform::FileKeyStore::new(paths.keys.clone()).sweep_leftovers();
+        if swept > 0 {
+            tracing::warn!("removed {swept} temporary key files left by an earlier run");
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AndroidEmulator")

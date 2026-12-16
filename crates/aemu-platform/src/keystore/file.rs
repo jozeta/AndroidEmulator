@@ -64,8 +64,7 @@ impl FileKeyStore {
 
     /// Creates the folder (owner-only) when missing.
     fn prepare_dir(&self) -> Result<(), KeyStoreError> {
-        crate::ensure_private_dir(&self.dir)
-            .map_err(|e| io_error("Couldn't create the key folder", &e))
+        prepare_key_dir(&self.dir).map_err(|e| io_error("Couldn't create the key folder", &e))
     }
 
     /// Writes `secret` to a new owner-only file under a temporary name and
@@ -78,7 +77,7 @@ impl FileKeyStore {
             let tmp = self
                 .dir
                 .join(format!(".{account}.{}.{n}.tmp", std::process::id()));
-            let mut file = match crate::create_private_file(&tmp) {
+            let mut file = match create_key_file(&tmp) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     last = Some(e);
@@ -160,10 +159,48 @@ fn io_error(what: &str, e: &io::Error) -> KeyStoreError {
     KeyStoreError::Unavailable(format!("{what}: {e}"))
 }
 
-/// Opens an existing file without following a link at its name.
+/// Creates the key folder when missing and makes it owner-only: 0700 on
+/// Unix; on Windows a protected DACL with one entry, full access for the
+/// current user (wherever the data folder is). A link or a file under its
+/// name is an error.
+pub(crate) fn prepare_key_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        super::winacl::create_dir(dir)?;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(io::Error::other("The key folder is not a plain folder"));
+        }
+        super::winacl::protect_dir(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::ensure_private_dir(dir)
+    }
+}
+
+/// Creates a new key file that only the current user can use from the
+/// start (0600 on Unix; on Windows owned by the user with a protected DACL
+/// holding only the user). An existing file or link is an error.
+fn create_key_file(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        super::winacl::create_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::create_private_file(path)
+    }
+}
+
+/// Opens an existing file without following a link at its name (for
+/// writing: read access too, so its owner and links can be checked).
 fn open_no_follow(path: &Path, write: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.read(!write).write(write);
+    options.read(true).write(write);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -203,7 +240,84 @@ fn check_opened(file: &File) -> Result<(), KeyStoreError> {
             ));
         }
     }
+    #[cfg(windows)]
+    {
+        let owner_only = super::winacl::owner_only_file(file)
+            .map_err(|e| io_error("Couldn't read the key file's permissions", &e))?;
+        if !owner_only {
+            return Err(unavailable(
+                "The key file is open to other users or belongs to another user; it was not used",
+            ));
+        }
+    }
     Ok(())
+}
+
+/// True when zeros may be written over the opened file: a plain file with
+/// one name only (zeros would land in every other name of it too) that
+/// belongs to the current user.
+fn safe_to_zero(file: &File) -> bool {
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(windows)]
+    {
+        super::winacl::single_link_owned_by_user(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// A leftover of the store's temporary files: `.<account>.<pid>.<n>.tmp`.
+fn is_leftover(name: &str) -> bool {
+    name.len() > ".x.tmp".len() && name.starts_with('.') && name.ends_with(".tmp")
+}
+
+impl FileKeyStore {
+    /// Removes the temporary files a crash between writing a key and
+    /// linking it into place left in the folder (`.<account>.<pid>.<n>.tmp`,
+    /// which may hold a key): zeroed, then removed; a link with such a name
+    /// is removed without touching its target. Call it at start, under the
+    /// instance lock, before any key is written. Returns how many it removed.
+    pub fn sweep_leftovers(&self) -> usize {
+        if !matches!(self.dir_exists(), Ok(true)) {
+            return 0;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            if !entry.file_name().to_str().is_some_and(is_leftover) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            if meta.is_file() {
+                let _ = zero_fill(&path);
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
 }
 
 impl KeyStore for FileKeyStore {
@@ -295,12 +409,13 @@ impl KeyStore for FileKeyStore {
 }
 
 /// Writes zeros over the whole file (up to [`ZERO_MAX`]) and syncs it.
+/// Nothing is written unless [`safe_to_zero`] says so.
 fn zero_fill(path: &Path) -> io::Result<()> {
     let mut file = open_no_follow(path, true)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !safe_to_zero(&file) {
         return Ok(());
     }
+    let meta = file.metadata()?;
     let zeros = [0u8; 4096];
     let mut left = meta.len().min(ZERO_MAX);
     while left > 0 {
@@ -489,6 +604,64 @@ mod tests {
         assert_eq!(store.delete("ca-1"), Ok(()));
         store.put_new("ca-1", b"again").unwrap();
         assert_eq!(store.get("ca-1").unwrap().unwrap().expose(), b"again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_zeroes_the_file_first() {
+        use std::io::{Read, Seek};
+        let (_tmp, store) = store();
+        store.put_new("ca-1", b"secret").unwrap();
+        let mut open = File::open(store.dir.join("ca-1.key")).unwrap();
+        store.delete("ca-1").unwrap();
+        let mut left = Vec::new();
+        open.rewind().unwrap();
+        open.read_to_end(&mut left).unwrap();
+        assert_eq!(left, [0u8; 6]);
+    }
+
+    /// A key name hard-linked to another file is only unlinked: zeros would
+    /// land in the other file too.
+    #[test]
+    fn delete_never_zeroes_a_hard_linked_file() {
+        let (tmp, store) = store();
+        store.put_new("ca-1", b"secret").unwrap();
+        let other = tmp.path().join("other");
+        std::fs::hard_link(store.dir.join("ca-1.key"), &other).unwrap();
+        store.delete("ca-1").unwrap();
+        assert!(!store.dir.join("ca-1.key").exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn leftover_temp_files_are_swept() {
+        let (tmp, store) = store();
+        assert_eq!(
+            FileKeyStore::new(tmp.path().join("none")).sweep_leftovers(),
+            0
+        );
+        store.put_new("ca-1", b"keep").unwrap();
+        let left = store.dir.join(".ca-2.123.0.tmp");
+        crate::create_private_file(&left)
+            .unwrap()
+            .write_all(b"secret")
+            .unwrap();
+        let notes = store.dir.join("notes.tmp");
+        std::fs::write(&notes, b"not ours").unwrap();
+        let swept = if cfg!(unix) { 2 } else { 1 };
+        let target = tmp.path().join("target");
+        std::fs::write(&target, b"other").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, store.dir.join(".x.1.0.tmp")).unwrap();
+        }
+        assert_eq!(store.sweep_leftovers(), swept);
+        assert!(!left.exists());
+        assert!(std::fs::symlink_metadata(store.dir.join(".x.1.0.tmp")).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"other");
+        assert_eq!(std::fs::read(&notes).unwrap(), b"not ours");
+        assert_eq!(store.get("ca-1").unwrap().unwrap().expose(), b"keep");
+        assert_eq!(store.sweep_leftovers(), 0);
     }
 
     #[test]

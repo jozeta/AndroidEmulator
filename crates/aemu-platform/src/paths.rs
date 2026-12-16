@@ -81,9 +81,10 @@ impl AppPaths {
         ] {
             std::fs::create_dir_all(dir)?;
         }
-        for dir in [&self.certs, &self.captures, &self.tmp, &self.keys] {
+        for dir in [&self.certs, &self.captures, &self.tmp] {
             ensure_private_dir(dir)?;
         }
+        crate::keystore::prepare_key_dir(&self.keys)?;
         Ok(())
     }
 }
@@ -93,7 +94,7 @@ impl AppPaths {
 /// link (or anything but a folder) under the name is an error, so the
 /// permissions of a folder elsewhere are never changed.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    mkdir_private(dir)?;
     let meta = std::fs::symlink_metadata(dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(io::Error::other(format!(
@@ -107,6 +108,26 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Creates `dir` (its parents as usual) with the folder itself owner-only
+/// (0700 on Unix) from the moment it exists; an existing folder is left as
+/// it is (callers check and fix its mode).
+pub(crate) fn mkdir_private(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(dir) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        other => other,
+    }
 }
 
 /// Creates a new file that is owner-only (0600 on Unix) from the start. An
@@ -207,6 +228,20 @@ mod tests {
             let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{d:?}");
         }
+    }
+
+    /// No chmod afterwards: the mode comes from the creation itself (the
+    /// usual umask 022 would make a plain folder 0755).
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_0700_from_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a").join("keys");
+        mkdir_private(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        mkdir_private(&dir).unwrap();
     }
 
     #[cfg(unix)]

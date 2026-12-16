@@ -512,6 +512,10 @@ async fn store<T: Send + 'static>(
 /// A user-facing error for a failed certificate action.
 fn cert_error(title: &str, e: &CertError) -> UserError {
     let next = match e {
+        CertError::Keystore(KeyStoreError::MoveDenied) => {
+            "Try again and click Allow or Always Allow when macOS asks; the key is then moved to a \
+             private file and you won't be asked again."
+        }
         CertError::Keystore(KeyStoreError::Denied) => {
             "Allow access to the key store when asked, then try again."
         }
@@ -1529,6 +1533,25 @@ mod tests {
             .insert("dev".into(), "bbbbbbbbbbbbbbbb".into());
         assert_eq!(identity_for(&s, "dev"), Some("bbbbbbbbbbbbbbbb"));
         assert_eq!(identity_for(&s, "other"), Some("aaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn a_refused_key_move_says_what_to_do() {
+        let e = cert_error(
+            "Couldn't start the proxy",
+            &CertError::Keystore(KeyStoreError::MoveDenied),
+        );
+        assert!(
+            e.next_step.contains("Allow or Always Allow"),
+            "{}",
+            e.next_step
+        );
+        assert!(
+            e.next_step.contains("won't be asked again"),
+            "{}",
+            e.next_step
+        );
+        assert!(e.details.contains("Keychain"), "{}", e.details);
     }
 
     #[test]

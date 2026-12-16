@@ -75,9 +75,14 @@ impl KeyStore for MigratingKeyStore {
         if gone.contains(account) {
             return Ok(None);
         }
-        // Errors other than "not there" (a refused prompt too) go back as
-        // they are; the next read asks again.
-        let Some(old) = absent_if_invalid(self.old.get(account))? else {
+        // Errors other than "not there" go back as they are, a refused
+        // prompt as `MoveDenied` (which says what to do); the next read
+        // asks again.
+        let found = match absent_if_invalid(self.old.get(account)) {
+            Err(KeyStoreError::Denied) => return Err(KeyStoreError::MoveDenied),
+            other => other?,
+        };
+        let Some(old) = found else {
             gone.insert(account.to_owned());
             return Ok(None);
         };
@@ -197,10 +202,15 @@ mod tests {
             deny: true,
             ..Old::default()
         });
-        assert_eq!(
-            store.get("ca-1").map(|s| s.is_some()),
-            Err(KeyStoreError::Denied)
+        // A refused prompt names the one-time move; nothing is written.
+        let denied = store.get("ca-1").map(|s| s.is_some());
+        assert_eq!(denied, Err(KeyStoreError::MoveDenied));
+        let text = KeyStoreError::MoveDenied.to_string();
+        assert!(
+            text.contains("Keychain") && text.contains("one-time move"),
+            "{text}"
         );
+        assert!(!store.primary.dir().exists());
         let (_tmp, _old, store) = stores(Old::default());
         let refusing = MigratingKeyStore::new(store.primary.clone(), Arc::new(RefusingKeyStore));
         assert!(matches!(

@@ -20,8 +20,10 @@ mod file;
 #[cfg(target_os = "macos")]
 mod macos;
 mod migrating;
+mod winacl;
 
 pub use file::FileKeyStore;
+pub(crate) use file::prepare_key_dir;
 pub use migrating::MigratingKeyStore;
 #[cfg(windows)]
 mod windows;
@@ -64,6 +66,10 @@ pub enum KeyStoreError {
     /// authentication, access denied).
     #[error("Access to the key store was denied")]
     Denied,
+    /// The OS keystore refused to hand over a key for its one-time move
+    /// into a key file (the user clicked Deny); nothing was changed.
+    #[error("The Keychain didn't hand over this key for its one-time move to a private file")]
+    MoveDenied,
     /// The store can't be used; the text says why (an OS error code or
     /// message, never the secret).
     #[error("{0}")]

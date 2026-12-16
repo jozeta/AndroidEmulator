@@ -55,27 +55,40 @@ the host's own browsers or other computers, which never trust this CA.
 `<data folder>/keys/ca-<identity id>.key` (the id is 16 hex digits from the OS's cryptographic
 random generator; the data folder is `~/Library/Application Support/AndroidEmulator` on macOS and
 `%LOCALAPPDATA%\AndroidEmulator` on Windows, or `AEMU_DATA_DIR`). On macOS the `keys` folder is
-0700 and each file 0600, created that way from the start. A key file is refused when read if it is
-a link, can be read or written by the group or others, or belongs to another user; a link or a
-file in place of the `keys` folder is refused too. On Windows there is no 0600/0700 equivalent: the
-folder and files inherit the ACL of the user profile (only the user, SYSTEM and administrators),
-and a link (reparse point) under a key's name is refused. Anyone running as the same user (or as an
-administrator) can read the files, as they can read the rest of the data folder; backups of the
-data folder include them. Account names are 1 to 128 of `A-Z a-z 0-9 . _ -`, never `.`, `..` or a
+0700 and each file 0600, both created with that mode (the folder's mode is checked and set again
+at every start). A key file is refused when read if it is a link, can be read or written by the
+group or others, or belongs to another user; a link or a file in place of the `keys` folder is
+refused too. On Windows the `keys` folder and every key file are created with an explicit,
+protected access list (nothing inherited from the folder above) holding one entry: full access for
+the current user; the folder's list is set again at every start. This holds wherever the data
+folder is, `AEMU_DATA_DIR` included, so a data folder under, say, `C:\data` (where `Users` may
+read by default) doesn't open the keys to other users. A key file is refused when read if it
+doesn't belong to the current user, has no access list, or its list grants anyone else anything
+(SYSTEM and Administrators included), and a link (reparse point) under a key's name is refused.
+Programs running as the same user can still read the files, as they can read the rest of the data
+folder, and an administrator can take them over; backups of the data folder include them. Account names are 1 to 128 of `A-Z a-z 0-9 . _ -`, never `.`, `..` or a
 Windows device name, so they can't leave the folder.
 
 - **New keys are add-only.** A new key is written in full to an owner-only temporary file and then
   hard-linked to its name; an existing file (or a link) under the name makes the link fail, so a
   file another program planted in advance is never overwritten or adopted.
 - **Deleting** (rotation, revocation, removal) overwrites the file with zeros and then removes it.
-  On an SSD or a copy-on-write file system (APFS) old blocks may survive; full-disk encryption
+  Zeros are written only when the file has a single name and belongs to the current user: a key
+  name hard-linked to another file is only unlinked, so the other file is never overwritten.
+- **Leftovers of a crash:** a key is first written to `keys/.<account>.<pid>.<n>.tmp`. A crash
+  before it is linked into place leaves that file; at the next start, while the app holds its
+  one-instance lock and before any key is written, such files are zeroed (same rule as above) and
+  removed.
+- **Zeroing is best effort:** on an SSD or a copy-on-write file system (APFS) old blocks may survive; full-disk encryption
   (FileVault, BitLocker) is the protection for those.
 - **Moving old keys out of the OS keystore.** Earlier versions kept the keys in the Keychain
   (service `io.github.jozeta.androidemulator`, account `ca-<identity id>`, labelled "AndroidEmulator
   CA private key") or Credential Manager. The app never writes there any more. The first time a key
   is needed and has no file, the app reads it from the OS keystore once (macOS may ask for the
-  password one last time; refusing leaves everything as it was and the action fails with "Access to
-  the key store was denied"), writes it to a new key file, reads the file back, compares it, and
+  password one last time; refusing leaves everything as it was and the action fails with "The
+  Keychain didn't hand over this key for its one-time move to a private file" and the advice to
+  click Allow or Always Allow when macOS asks, after which the key is in its file and macOS won't ask
+  again), writes it to a new key file, reads the file back, compares it, and
   only then deletes the OS entry. Deleting an identity's key also deletes a leftover OS entry. There
   is no setting to keep keys in the Keychain.
 - **Copies in memory:** the key is read into a buffer that is wiped when dropped and prints only its
@@ -84,7 +97,8 @@ Windows device name, so they can't leave the folder.
   is accepted.
 
 The `certs` folder (0700) holds the public certificates (`<id>.pem`, 0600) and `identities.toml`
-(0600: names, dates, fingerprints, status); on Windows these inherit the profile's ACL. The
+(0600: names, dates, fingerprints, status); on Windows these (unlike `keys`) inherit the data
+folder's ACL, which is owner-only only under the default `%LOCALAPPDATA%` location. The
 `certs`, `captures`, `tmp` and `keys` folders are refused when a link or a file stands under their
 name. Names read back from `identities.toml` are checked again (visible characters only, at most 128).
 Key bytes in the app are wiped when dropped and print as `[private key]` in debug output; errors

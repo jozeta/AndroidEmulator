@@ -57,8 +57,9 @@ license §3.1 before the first public release. Version 1.0.0 is set locally; no 
   limit, row and cell caps; the app reaches it only through aemu-core re-exports).
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
 - Signing/notarization set up in M1. **CA private keys (every secret the app keeps) are owner-only
-  files** in the data folder, `keys/<account>.key` (0700 folder, 0600 files; `aemu-platform`
-  `FileKeyStore`), owner decision 2026-12-16 (the Keychain prompted again for every new unsigned
+  files** in the data folder, `keys/<account>.key` (0700 folder, 0600 files; on Windows a
+  protected DACL with one ACE for the current user, set by `keystore/winacl.rs` for any data
+  folder, and checked on read; `aemu-platform` `FileKeyStore`), owner decision 2026-12-16 (the Keychain prompted again for every new unsigned
   build). There is no Keychain option. The OS keystore (Keychain, Credential Manager) is only the
   source of a one-time move (`MigratingKeyStore`: read, write the file, read back, compare, then
   delete the OS entry); nothing is ever written to it. No `keyring` crate.
