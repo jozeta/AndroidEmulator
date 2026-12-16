@@ -1,0 +1,975 @@
+//! The Intercept hub: requests and responses held until the owner forwards,
+//! edits or drops them, or their auto-forward deadline passes.
+//!
+//! Each device has its own queue of at most [`MAX_HELD`] items; past that
+//! items pass through without pausing (and are counted). A held item waits
+//! on a `oneshot` for its verdict, at most until its deadline, which is
+//! always shorter than the relay's idle cut. The hub's lock is never held
+//! across an await, and a hold whose future is dropped (the client went
+//! away) takes its item out of the queue.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::{oneshot, watch};
+use tokio::time::{Instant, timeout_at};
+
+use crate::flow::{FlowId, FlowSummary, Header, HoldOutcome, Side};
+use crate::raw::{EditError, MAX_EDIT_BODY, parse_request_head, parse_response_head};
+
+/// The shortest auto-forward deadline.
+pub const MIN_AUTO_FORWARD: Duration = Duration::from_secs(60);
+/// The longest auto-forward deadline (below the relay's 5-minute idle cut,
+/// so a held request never outlives its connection's patience).
+pub const MAX_AUTO_FORWARD: Duration = Duration::from_secs(240);
+/// The auto-forward deadline the app starts with.
+pub const DEFAULT_AUTO_FORWARD: Duration = Duration::from_secs(120);
+/// Items held per device at most; more pass through without pausing.
+pub const MAX_HELD: usize = 64;
+
+/// A held item, unique over the hub's life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HeldId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HeldKind {
+    Request,
+    Response,
+}
+
+/// A held item's body as the owner sees it. Untrusted text.
+#[derive(Clone, PartialEq, Eq)]
+pub enum HeldBody {
+    Empty,
+    /// Editable text (at most `MAX_EDIT_BODY` bytes).
+    Text(String),
+    /// Not text: shown as its length, forwarded unchanged.
+    Binary {
+        len: u64,
+    },
+    /// Larger than `MAX_EDIT_BODY`, or it didn't arrive in time: only the
+    /// head can be edited; the body is forwarded unchanged.
+    TooLarge,
+}
+
+impl fmt::Debug for HeldBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeldBody::Empty => f.write_str("Empty"),
+            HeldBody::Text(t) => write!(f, "Text(<{} bytes>)", t.len()),
+            HeldBody::Binary { len } => write!(f, "Binary {{ len: {len} }}"),
+            HeldBody::TooLarge => f.write_str("TooLarge"),
+        }
+    }
+}
+
+/// One held item, as the UI shows it.
+#[derive(Clone)]
+pub struct HeldView {
+    pub id: HeldId,
+    pub kind: HeldKind,
+    pub flow: FlowId,
+    pub summary: FlowSummary,
+    /// The editable head (start line and headers). Untrusted text.
+    pub head: String,
+    pub body: HeldBody,
+    pub held_for: Duration,
+    /// Time left until it is forwarded unchanged.
+    pub forwards_in: Duration,
+}
+
+impl fmt::Debug for HeldView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldView")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("flow", &self.flow)
+            .field("summary", &self.summary)
+            .field("head", &format_args!("<{} bytes>", self.head.len()))
+            .field("body", &self.body)
+            .field("held_for", &self.held_for)
+            .field("forwards_in", &self.forwards_in)
+            .finish()
+    }
+}
+
+/// The owner's decision on a held item.
+pub enum Verdict {
+    /// Send it on unchanged.
+    Forward,
+    /// Send the edited head (and body; `None` keeps the original body).
+    Edited { head: String, body: Option<String> },
+    /// Don't send it on.
+    Drop,
+}
+
+impl fmt::Debug for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Verdict::Forward => f.write_str("Forward"),
+            Verdict::Drop => f.write_str("Drop"),
+            Verdict::Edited { head, body } => {
+                let body = body.as_ref().map(String::len);
+                f.debug_struct("Edited")
+                    .field("head", &format_args!("<{} bytes>", head.len()))
+                    .field(
+                        "body",
+                        &format_args!("{}", body.map_or("none".into(), |n| format!("<{n} bytes>"))),
+                    )
+                    .finish()
+            }
+        }
+    }
+}
+
+/// Why a verdict wasn't taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecideError {
+    /// The item isn't held any more (forwarded, auto-forwarded, released,
+    /// or its client went away).
+    Gone,
+    /// The edit was refused; the item stays held.
+    Invalid(EditError),
+}
+
+impl fmt::Display for DecideError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecideError::Gone => f.write_str("It isn't held any more"),
+            DecideError::Invalid(e) => fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl std::error::Error for DecideError {}
+
+/// What a pause condition looks at.
+pub struct PauseFacts<'a> {
+    pub side: Side,
+    pub summary: &'a FlowSummary,
+    pub headers: &'a [Header],
+    /// The collected body, when it was collected whole.
+    pub body: Option<&'a [u8]>,
+}
+
+/// A condition that decides whether an item is held.
+pub type PauseWhen = Arc<dyn Fn(&PauseFacts<'_>) -> bool + Send + Sync>;
+
+/// A device's interception settings.
+#[derive(Clone)]
+pub struct InterceptConfig {
+    pub requests: bool,
+    pub responses: bool,
+    /// True for a path (static assets) that is never held.
+    pub skip_static: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Clamped to [`MIN_AUTO_FORWARD`]..=[`MAX_AUTO_FORWARD`] when an item
+    /// is held.
+    pub auto_forward: Duration,
+    pub when: Option<PauseWhen>,
+    /// The condition needs the connection's app, so wait for it.
+    pub waits_for_package: bool,
+}
+
+impl fmt::Debug for InterceptConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InterceptConfig")
+            .field("requests", &self.requests)
+            .field("responses", &self.responses)
+            .field("auto_forward", &self.auto_forward)
+            .field("when", &self.when.is_some())
+            .field("waits_for_package", &self.waits_for_package)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An item the proxy path asks the hub to hold.
+pub(crate) struct Pending {
+    pub kind: HeldKind,
+    pub flow: FlowId,
+    pub summary: FlowSummary,
+    pub head: String,
+    pub body: HeldBody,
+}
+
+type Reply = (Verdict, HoldOutcome);
+
+struct Entry {
+    id: HeldId,
+    item: Pending,
+    since: Instant,
+    deadline: Instant,
+    tx: oneshot::Sender<Reply>,
+}
+
+#[derive(Default)]
+struct DeviceQueue {
+    cfg: Option<InterceptConfig>,
+    /// In arrival order.
+    items: Vec<Entry>,
+    passed: u64,
+}
+
+impl DeviceQueue {
+    fn take(&mut self, id: HeldId) -> Option<Entry> {
+        let i = self.items.iter().position(|e| e.id == id)?;
+        Some(self.items.remove(i))
+    }
+}
+
+/// The held items of every device. Shared by the proxy path (which holds)
+/// and the app (which decides).
+pub struct InterceptHub {
+    devices: Mutex<HashMap<String, DeviceQueue>>,
+    next_id: AtomicU64,
+    version: watch::Sender<u64>,
+}
+
+impl Default for InterceptHub {
+    fn default() -> Self {
+        InterceptHub::new()
+    }
+}
+
+impl fmt::Debug for InterceptHub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InterceptHub")
+            .field("version", &self.version())
+            .finish_non_exhaustive()
+    }
+}
+
+fn clamp_auto_forward(d: Duration) -> Duration {
+    d.clamp(MIN_AUTO_FORWARD, MAX_AUTO_FORWARD)
+}
+
+impl InterceptHub {
+    pub fn new() -> InterceptHub {
+        InterceptHub {
+            devices: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            version: watch::Sender::new(0),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, DeviceQueue>> {
+        self.devices.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Never called with the devices lock held (a watcher's callback may
+    /// read the hub).
+    fn bump(&self) {
+        self.version.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Sets (or with `None` turns off) interception for `device`. Turning
+    /// it off releases the device's held items unchanged (`Released`).
+    pub fn set_config(&self, device: &str, cfg: Option<InterceptConfig>) {
+        let released = {
+            let mut devices = self.lock();
+            match cfg {
+                Some(cfg) => {
+                    devices.entry(device.to_string()).or_default().cfg = Some(cfg);
+                    Vec::new()
+                }
+                None => devices.remove(device).map(|q| q.items).unwrap_or_default(),
+            }
+        };
+        send_all(released, HoldOutcome::Released);
+        self.bump();
+    }
+
+    /// The device's settings, when interception is on for it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the proxy path uses it from Task 4")
+    )]
+    pub(crate) fn config(&self, device: &str) -> Option<InterceptConfig> {
+        self.lock().get(device).and_then(|q| q.cfg.clone())
+    }
+
+    /// The device's held items, oldest first.
+    pub fn held(&self, device: &str) -> Vec<HeldView> {
+        let now = Instant::now();
+        let devices = self.lock();
+        let Some(q) = devices.get(device) else {
+            return Vec::new();
+        };
+        q.items
+            .iter()
+            .map(|e| HeldView {
+                id: e.id,
+                kind: e.item.kind,
+                flow: e.item.flow,
+                summary: e.item.summary.clone(),
+                head: e.item.head.clone(),
+                body: e.item.body.clone(),
+                held_for: now.saturating_duration_since(e.since),
+                forwards_in: e.deadline.saturating_duration_since(now),
+            })
+            .collect()
+    }
+
+    /// Takes the owner's verdict on a held item. An edit is checked first
+    /// (the head parsed as a request or response, the body at most
+    /// `MAX_EDIT_BODY`); a refused edit leaves the item held.
+    pub fn decide(&self, device: &str, id: HeldId, v: Verdict) -> Result<(), DecideError> {
+        let kind = {
+            let devices = self.lock();
+            devices
+                .get(device)
+                .and_then(|q| q.items.iter().find(|e| e.id == id))
+                .map(|e| e.item.kind)
+                .ok_or(DecideError::Gone)?
+        };
+        // Parsed outside the lock; the item may go meanwhile (then `Gone`).
+        let outcome = match &v {
+            Verdict::Forward => HoldOutcome::Forwarded,
+            Verdict::Drop => HoldOutcome::Dropped,
+            Verdict::Edited { head, body } => {
+                if body.as_ref().is_some_and(|b| b.len() > MAX_EDIT_BODY) {
+                    return Err(DecideError::Invalid(EditError::BodyTooLarge));
+                }
+                match kind {
+                    HeldKind::Request => parse_request_head(head).map(drop),
+                    HeldKind::Response => parse_response_head(head).map(drop),
+                }
+                .map_err(DecideError::Invalid)?;
+                HoldOutcome::Edited
+            }
+        };
+        let entry = self
+            .lock()
+            .get_mut(device)
+            .and_then(|q| q.take(id))
+            .ok_or(DecideError::Gone)?;
+        let sent = entry.tx.send((v, outcome)).is_ok();
+        self.bump();
+        if sent { Ok(()) } else { Err(DecideError::Gone) }
+    }
+
+    /// Forwards every held item of `device` unchanged, oldest first.
+    pub fn forward_all(&self, device: &str) {
+        let items = self
+            .lock()
+            .get_mut(device)
+            .map(|q| std::mem::take(&mut q.items))
+            .unwrap_or_default();
+        if items.is_empty() {
+            return;
+        }
+        send_all(items, HoldOutcome::Forwarded);
+        self.bump();
+    }
+
+    /// Releases every held item of every device unchanged (`Released`).
+    /// The devices' settings stay.
+    pub fn release_everything(&self) {
+        let items: Vec<Entry> = self
+            .lock()
+            .values_mut()
+            .flat_map(|q| std::mem::take(&mut q.items))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        send_all(items, HoldOutcome::Released);
+        self.bump();
+    }
+
+    /// Goes up on every change to the held items or the settings.
+    pub fn version(&self) -> u64 {
+        *self.version.borrow()
+    }
+
+    /// Items that passed without pausing because the device's queue was
+    /// full (since interception was turned on).
+    pub fn passed_unpaused(&self, device: &str) -> u64 {
+        self.lock().get(device).map_or(0, |q| q.passed)
+    }
+
+    /// A receiver woken on every version change.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.version.subscribe()
+    }
+
+    /// Holds `item` until a verdict, the device's auto-forward deadline, or
+    /// interception being turned off. Returns at once with `Forward` and
+    /// `Released` when interception is off for the device or its queue is
+    /// full (counted in [`passed_unpaused`](Self::passed_unpaused)).
+    /// Dropping the future takes the item out of the queue.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the proxy path uses it from Task 4")
+    )]
+    pub(crate) async fn hold(&self, device: &str, item: Pending) -> Reply {
+        let (tx, mut rx) = oneshot::channel();
+        let id = HeldId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let deadline = {
+            let mut devices = self.lock();
+            let Some(q) = devices.get_mut(device) else {
+                return (Verdict::Forward, HoldOutcome::Released);
+            };
+            let Some(cfg) = &q.cfg else {
+                return (Verdict::Forward, HoldOutcome::Released);
+            };
+            if q.items.len() >= MAX_HELD {
+                q.passed = q.passed.saturating_add(1);
+                drop(devices);
+                self.bump();
+                return (Verdict::Forward, HoldOutcome::Released);
+            }
+            let since = Instant::now();
+            let deadline = since + clamp_auto_forward(cfg.auto_forward);
+            q.items.push(Entry {
+                id,
+                item,
+                since,
+                deadline,
+                tx,
+            });
+            deadline
+        };
+        self.bump();
+        // From here on, however this future ends, the item leaves the queue.
+        let guard = Unqueue {
+            hub: self,
+            device,
+            id,
+        };
+        match timeout_at(deadline, &mut rx).await {
+            Ok(Ok(reply)) => reply,
+            // The sender went without a verdict: only if the hub dropped
+            // the entry, which it doesn't; send it on.
+            Ok(Err(_)) => (Verdict::Forward, HoldOutcome::Released),
+            Err(_) => {
+                if guard.unqueue() {
+                    (Verdict::Forward, HoldOutcome::AutoForwarded)
+                } else {
+                    // A verdict was taken just as the deadline passed.
+                    rx.try_recv()
+                        .unwrap_or((Verdict::Forward, HoldOutcome::AutoForwarded))
+                }
+            }
+        }
+    }
+}
+
+fn send_all(items: Vec<Entry>, outcome: HoldOutcome) {
+    for e in items {
+        // A hold that already went away has nothing to receive it.
+        let _ = e.tx.send((Verdict::Forward, outcome));
+    }
+}
+
+/// Takes a hold's item out of the queue when the hold ends or is dropped.
+struct Unqueue<'a> {
+    hub: &'a InterceptHub,
+    device: &'a str,
+    id: HeldId,
+}
+
+impl Unqueue<'_> {
+    /// Removes the item if it is still queued; true if it was.
+    fn unqueue(&self) -> bool {
+        let removed = self
+            .hub
+            .lock()
+            .get_mut(self.device)
+            .and_then(|q| q.take(self.id))
+            .is_some();
+        if removed {
+            self.hub.bump();
+        }
+        removed
+    }
+}
+
+impl Drop for Unqueue<'_> {
+    fn drop(&mut self) {
+        self.unqueue();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use time::OffsetDateTime;
+    use tokio::task::JoinHandle;
+
+    use super::*;
+    use crate::flow::{EditMark, FlowId, FlowState, FlowSummary, Origin, Protocol, Transport};
+    use crate::raw::EditError;
+
+    fn summary(n: u64, device: &str) -> FlowSummary {
+        FlowSummary {
+            id: FlowId(n),
+            seq: 1,
+            conn: 1,
+            started: OffsetDateTime::UNIX_EPOCH,
+            device: device.into(),
+            package: None,
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "example.com".into(),
+            path: "/".into(),
+            status: None,
+            content_type: None,
+            req_size: 0,
+            res_size: 0,
+            duration_ms: None,
+            state: FlowState::Pending,
+            transport: Transport::Tcp,
+            protocol: Some(Protocol::Http1),
+            origin: Origin::Device,
+            req_edit: EditMark::default(),
+            res_edit: EditMark::default(),
+        }
+    }
+
+    fn pending(n: u64, device: &str) -> Pending {
+        Pending {
+            kind: HeldKind::Request,
+            flow: FlowId(n),
+            summary: summary(n, device),
+            head: "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".into(),
+            body: HeldBody::Empty,
+        }
+    }
+
+    fn config(auto_forward: Duration) -> InterceptConfig {
+        InterceptConfig {
+            requests: true,
+            responses: false,
+            skip_static: Arc::new(|_| false),
+            auto_forward,
+            when: None,
+            waits_for_package: false,
+        }
+    }
+
+    fn hub_on(devices: &[&str]) -> Arc<InterceptHub> {
+        let hub = Arc::new(InterceptHub::new());
+        for d in devices {
+            hub.set_config(d, Some(config(DEFAULT_AUTO_FORWARD)));
+        }
+        hub
+    }
+
+    fn spawn_hold(
+        hub: &Arc<InterceptHub>,
+        device: &str,
+        n: u64,
+    ) -> JoinHandle<(Verdict, HoldOutcome)> {
+        let hub = Arc::clone(hub);
+        let device = device.to_string();
+        tokio::spawn(async move { hub.hold(&device, pending(n, &device)).await })
+    }
+
+    /// Yields until `device` has `n` items held.
+    async fn until_held(hub: &InterceptHub, device: &str, n: usize) {
+        for _ in 0..10_000 {
+            if hub.held(device).len() == n {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("{device} never had {n} held");
+    }
+
+    fn is_forward(v: &Verdict) -> bool {
+        matches!(v, Verdict::Forward)
+    }
+
+    #[tokio::test]
+    async fn hold_waits_for_a_verdict() {
+        let hub = hub_on(&["d"]);
+        let task = spawn_hold(&hub, "d", 1);
+        until_held(&hub, "d", 1).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished());
+        let view = &hub.held("d")[0];
+        assert_eq!(view.kind, HeldKind::Request);
+        assert_eq!(view.flow, FlowId(1));
+        assert_eq!(view.summary.id, FlowId(1));
+        assert!(view.head.starts_with("GET / HTTP/1.1"));
+        assert_eq!(view.body, HeldBody::Empty);
+
+        assert!(hub.config("d").is_some_and(|c| c.requests));
+        assert!(hub.config("other").is_none());
+        hub.decide("d", view.id, Verdict::Forward).unwrap();
+        let (v, outcome) = task.await.unwrap();
+        assert!(is_forward(&v));
+        assert_eq!(outcome, HoldOutcome::Forwarded);
+        assert!(hub.held("d").is_empty());
+    }
+
+    #[tokio::test]
+    async fn edit_and_drop_verdicts_reach_the_hold() {
+        let hub = hub_on(&["d"]);
+        let a = spawn_hold(&hub, "d", 1);
+        until_held(&hub, "d", 1).await;
+        let b = spawn_hold(&hub, "d", 2);
+        until_held(&hub, "d", 2).await;
+        let held = hub.held("d");
+        let edited = Verdict::Edited {
+            head: "POST /x HTTP/1.1\r\nHost: example.com\r\n\r\n".into(),
+            body: Some("hi".into()),
+        };
+        hub.decide("d", held[0].id, edited).unwrap();
+        hub.decide("d", held[1].id, Verdict::Drop).unwrap();
+        let (v, outcome) = a.await.unwrap();
+        assert!(matches!(v, Verdict::Edited { ref head, body: Some(ref b) }
+            if head.starts_with("POST /x") && b == "hi"));
+        assert_eq!(outcome, HoldOutcome::Edited);
+        let (v, outcome) = b.await.unwrap();
+        assert!(matches!(v, Verdict::Drop));
+        assert_eq!(outcome, HoldOutcome::Dropped);
+    }
+
+    #[tokio::test]
+    async fn forward_all_releases_in_order() {
+        let hub = hub_on(&["d"]);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for n in 1..=3u64 {
+            let hub2 = Arc::clone(&hub);
+            let order = Arc::clone(&order);
+            tasks.push(tokio::spawn(async move {
+                let r = hub2.hold("d", pending(n, "d")).await;
+                order.lock().unwrap().push(n);
+                r
+            }));
+            until_held(&hub, "d", n as usize).await;
+        }
+        let flows: Vec<FlowId> = hub.held("d").iter().map(|v| v.flow).collect();
+        assert_eq!(flows, vec![FlowId(1), FlowId(2), FlowId(3)]);
+        let ids: Vec<u64> = hub.held("d").iter().map(|v| v.id.0).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+
+        hub.forward_all("d");
+        for t in tasks {
+            let (v, outcome) = t.await.unwrap();
+            assert!(is_forward(&v));
+            assert_eq!(outcome, HoldOutcome::Forwarded);
+        }
+        assert_eq!(*order.lock().unwrap(), vec![1, 2, 3]);
+        assert!(hub.held("d").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_forward_at_the_deadline() {
+        let hub = Arc::new(InterceptHub::new());
+        hub.set_config("d", Some(config(Duration::from_secs(60))));
+        let task = spawn_hold(&hub, "d", 1);
+        until_held(&hub, "d", 1).await;
+
+        tokio::time::advance(Duration::from_secs(59)).await;
+        let view = &hub.held("d")[0];
+        assert_eq!(view.held_for, Duration::from_secs(59));
+        assert_eq!(view.forwards_in, Duration::from_secs(1));
+        assert!(!task.is_finished());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (v, outcome) = task.await.unwrap();
+        assert!(is_forward(&v));
+        assert_eq!(outcome, HoldOutcome::AutoForwarded);
+        assert!(hub.held("d").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_forward_is_clamped_to_1_to_4_minutes() {
+        assert_eq!(MIN_AUTO_FORWARD, Duration::from_secs(60));
+        assert_eq!(MAX_AUTO_FORWARD, Duration::from_secs(240));
+        assert_eq!(DEFAULT_AUTO_FORWARD, Duration::from_secs(120));
+
+        let hub = Arc::new(InterceptHub::new());
+        hub.set_config("short", Some(config(Duration::from_secs(1))));
+        hub.set_config("long", Some(config(Duration::from_secs(3600))));
+        let _a = spawn_hold(&hub, "short", 1);
+        let _b = spawn_hold(&hub, "long", 2);
+        until_held(&hub, "short", 1).await;
+        until_held(&hub, "long", 1).await;
+        assert_eq!(hub.held("short")[0].forwards_in, MIN_AUTO_FORWARD);
+        assert_eq!(hub.held("short")[0].held_for, Duration::ZERO);
+        assert_eq!(hub.held("long")[0].forwards_in, MAX_AUTO_FORWARD);
+    }
+
+    #[test]
+    fn max_auto_forward_is_below_the_relay_idle_cut() {
+        const { assert!(MAX_AUTO_FORWARD.as_secs() < crate::engine::IDLE_TIMEOUT.as_secs()) };
+    }
+
+    #[tokio::test]
+    async fn queue_full_passes_without_pausing_and_counts() {
+        assert_eq!(MAX_HELD, 64);
+        let hub = hub_on(&["d", "other"]);
+        let mut tasks = Vec::new();
+        for n in 0..MAX_HELD as u64 {
+            tasks.push(spawn_hold(&hub, "d", n));
+        }
+        until_held(&hub, "d", MAX_HELD).await;
+        assert_eq!(hub.passed_unpaused("d"), 0);
+
+        let r = tokio::time::timeout(Duration::from_secs(5), hub.hold("d", pending(99, "d")))
+            .await
+            .expect("the 65th item passes at once");
+        assert!(is_forward(&r.0));
+        assert_eq!(hub.passed_unpaused("d"), 1);
+        assert_eq!(hub.held("d").len(), MAX_HELD);
+        // Another device's queue is its own.
+        let _c = spawn_hold(&hub, "other", 100);
+        until_held(&hub, "other", 1).await;
+        assert_eq!(hub.passed_unpaused("other"), 0);
+
+        hub.forward_all("d");
+        for t in tasks {
+            assert!(is_forward(&t.await.unwrap().0));
+        }
+    }
+
+    #[tokio::test]
+    async fn hold_without_interception_passes_at_once() {
+        let hub = Arc::new(InterceptHub::new());
+        let r = tokio::time::timeout(Duration::from_secs(5), hub.hold("d", pending(1, "d")))
+            .await
+            .expect("not held");
+        assert!(is_forward(&r.0));
+        assert!(hub.held("d").is_empty());
+    }
+
+    #[tokio::test]
+    async fn config_off_releases_everything_held_for_that_device_only() {
+        let hub = hub_on(&["a", "b"]);
+        let a1 = spawn_hold(&hub, "a", 1);
+        let a2 = spawn_hold(&hub, "a", 2);
+        let b1 = spawn_hold(&hub, "b", 3);
+        until_held(&hub, "a", 2).await;
+        until_held(&hub, "b", 1).await;
+
+        hub.set_config("a", None);
+        for t in [a1, a2] {
+            let (v, outcome) = t.await.unwrap();
+            assert!(is_forward(&v));
+            assert_eq!(outcome, HoldOutcome::Released);
+        }
+        assert!(hub.held("a").is_empty());
+        assert_eq!(hub.held("b").len(), 1);
+        assert!(!b1.is_finished());
+        // Off means new items aren't held.
+        let r = tokio::time::timeout(Duration::from_secs(5), hub.hold("a", pending(4, "a")))
+            .await
+            .expect("not held");
+        assert!(is_forward(&r.0));
+        hub.forward_all("b");
+        b1.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_everything_releases_all_devices() {
+        let hub = hub_on(&["a", "b"]);
+        let a = spawn_hold(&hub, "a", 1);
+        let b = spawn_hold(&hub, "b", 2);
+        until_held(&hub, "a", 1).await;
+        until_held(&hub, "b", 1).await;
+        hub.release_everything();
+        for t in [a, b] {
+            let (v, outcome) = t.await.unwrap();
+            assert!(is_forward(&v));
+            assert_eq!(outcome, HoldOutcome::Released);
+        }
+        assert!(hub.held("a").is_empty());
+        assert!(hub.held("b").is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropped_hold_future_leaves_the_queue() {
+        let hub = hub_on(&["d"]);
+        let task = spawn_hold(&hub, "d", 1);
+        until_held(&hub, "d", 1).await;
+        let id = hub.held("d")[0].id;
+        let before = hub.version();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(hub.held("d").is_empty());
+        assert!(hub.version() > before);
+        assert!(matches!(
+            hub.decide("d", id, Verdict::Forward),
+            Err(DecideError::Gone)
+        ));
+
+        // A future dropped before it is ever polled leaves nothing either.
+        drop(hub.hold("d", pending(2, "d")));
+        assert!(hub.held("d").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn decide_on_a_gone_item_says_gone() {
+        let hub = hub_on(&["d"]);
+        assert!(matches!(
+            hub.decide("d", HeldId(999), Verdict::Forward),
+            Err(DecideError::Gone)
+        ));
+        let task = spawn_hold(&hub, "d", 1);
+        until_held(&hub, "d", 1).await;
+        let id = hub.held("d")[0].id;
+        // Another device can't decide it.
+        assert!(matches!(
+            hub.decide("other", id, Verdict::Forward),
+            Err(DecideError::Gone)
+        ));
+        tokio::time::advance(DEFAULT_AUTO_FORWARD).await;
+        assert_eq!(task.await.unwrap().1, HoldOutcome::AutoForwarded);
+        assert!(matches!(
+            hub.decide("d", id, Verdict::Drop),
+            Err(DecideError::Gone)
+        ));
+
+        let task = spawn_hold(&hub, "d", 2);
+        until_held(&hub, "d", 1).await;
+        let id = hub.held("d")[0].id;
+        hub.forward_all("d");
+        task.await.unwrap();
+        assert!(matches!(
+            hub.decide("d", id, Verdict::Forward),
+            Err(DecideError::Gone)
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_edit_keeps_the_item_held() {
+        let hub = hub_on(&["d"]);
+        let task = spawn_hold(&hub, "d", 1);
+        until_held(&hub, "d", 1).await;
+        let id = hub.held("d")[0].id;
+        let bad = Verdict::Edited {
+            head: "GET / HTTP/1.1\r\nX-A: a\0b\r\n\r\n".into(),
+            body: None,
+        };
+        assert!(matches!(
+            hub.decide("d", id, bad),
+            Err(DecideError::Invalid(EditError::ControlCharacter {
+                line: 2
+            }))
+        ));
+        let absolute = Verdict::Edited {
+            head: "GET http://elsewhere/ HTTP/1.1\r\n\r\n".into(),
+            body: None,
+        };
+        assert!(matches!(
+            hub.decide("d", id, absolute),
+            Err(DecideError::Invalid(EditError::AbsoluteTarget))
+        ));
+        let big = Verdict::Edited {
+            head: "POST / HTTP/1.1\r\n\r\n".into(),
+            body: Some("x".repeat(crate::raw::MAX_EDIT_BODY + 1)),
+        };
+        assert!(matches!(
+            hub.decide("d", id, big),
+            Err(DecideError::Invalid(EditError::BodyTooLarge))
+        ));
+        assert_eq!(hub.held("d").len(), 1);
+        assert!(!task.is_finished());
+        hub.decide("d", id, Verdict::Forward).unwrap();
+        assert_eq!(task.await.unwrap().1, HoldOutcome::Forwarded);
+    }
+
+    #[tokio::test]
+    async fn response_edits_are_parsed_as_responses() {
+        let hub = hub_on(&["d"]);
+        let h = Arc::clone(&hub);
+        let mut item = pending(1, "d");
+        item.kind = HeldKind::Response;
+        item.head = "HTTP/1.1 200 OK\r\n\r\n".into();
+        let task = tokio::spawn(async move { h.hold("d", item).await });
+        until_held(&hub, "d", 1).await;
+        let id = hub.held("d")[0].id;
+        let as_request = Verdict::Edited {
+            head: "GET / HTTP/1.1\r\n\r\n".into(),
+            body: None,
+        };
+        assert!(matches!(
+            hub.decide("d", id, as_request),
+            Err(DecideError::Invalid(_))
+        ));
+        let ok = Verdict::Edited {
+            head: "HTTP/1.1 404 Not Found\r\n\r\n".into(),
+            body: None,
+        };
+        hub.decide("d", id, ok).unwrap();
+        assert_eq!(task.await.unwrap().1, HoldOutcome::Edited);
+    }
+
+    #[tokio::test]
+    async fn version_bumps_on_every_change() {
+        let hub = Arc::new(InterceptHub::new());
+        let mut rx = hub.changes();
+        let mut last = hub.version();
+        let mut bumped = |hub: &InterceptHub| {
+            let now = hub.version();
+            let up = now > last;
+            last = now;
+            up
+        };
+
+        hub.set_config("d", Some(config(DEFAULT_AUTO_FORWARD)));
+        assert!(bumped(&hub));
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+
+        let t1 = spawn_hold(&hub, "d", 1);
+        until_held(&hub, "d", 1).await;
+        assert!(bumped(&hub));
+        assert!(rx.has_changed().unwrap());
+
+        let id = hub.held("d")[0].id;
+        let bad = Verdict::Edited {
+            head: "nonsense".into(),
+            body: None,
+        };
+        assert!(hub.decide("d", id, bad).is_err());
+        assert!(!bumped(&hub), "a refused edit changes nothing");
+
+        hub.decide("d", id, Verdict::Forward).unwrap();
+        assert!(bumped(&hub));
+        t1.await.unwrap();
+
+        let t2 = spawn_hold(&hub, "d", 2);
+        until_held(&hub, "d", 1).await;
+        assert!(bumped(&hub));
+        hub.forward_all("d");
+        assert!(bumped(&hub));
+        t2.await.unwrap();
+
+        let t3 = spawn_hold(&hub, "d", 3);
+        until_held(&hub, "d", 1).await;
+        assert!(bumped(&hub));
+        hub.release_everything();
+        assert!(bumped(&hub));
+        t3.await.unwrap();
+
+        hub.set_config("d", None);
+        assert!(bumped(&hub));
+        assert_eq!(*rx.borrow_and_update(), hub.version());
+    }
+
+    #[test]
+    fn verdict_debug_shows_lengths_only() {
+        let v = Verdict::Edited {
+            head: "GET /?token=HEADSECRET HTTP/1.1\r\n\r\n".into(),
+            body: Some("password=BODYSECRET".into()),
+        };
+        let s = format!("{v:?}");
+        assert!(!s.contains("HEADSECRET"), "{s}");
+        assert!(!s.contains("BODYSECRET"), "{s}");
+        assert!(s.contains("bytes"), "{s}");
+        let view = HeldBody::Text("password=BODYSECRET".into());
+        assert!(!format!("{view:?}").contains("BODYSECRET"));
+    }
+}

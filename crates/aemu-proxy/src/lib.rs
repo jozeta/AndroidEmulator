@@ -15,6 +15,11 @@
 mod body;
 mod ca;
 mod check;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the proxy path uses it from Task 4")
+)]
+mod collect;
 mod credentials;
 mod curl;
 mod dest;
@@ -23,6 +28,7 @@ mod engine;
 mod flow;
 mod handler;
 mod har;
+mod intercept;
 mod raw;
 mod session;
 mod spill;
@@ -43,6 +49,10 @@ pub use handler::tls_rejected_label;
 pub use har::{
     CredentialCheck, ExportError, MAX_HAR_BYTES, flow_credential_check, flow_has_credentials,
     flows_credential_check, flows_have_credentials, write_har, write_har_checked,
+};
+pub use intercept::{
+    DEFAULT_AUTO_FORWARD, DecideError, HeldBody, HeldId, HeldKind, HeldView, InterceptConfig,
+    InterceptHub, MAX_AUTO_FORWARD, MAX_HELD, MIN_AUTO_FORWARD, PauseFacts, PauseWhen, Verdict,
 };
 pub use raw::{
     EditError, HOP_BY_HOP, MAX_EDIT_BODY, MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_TARGET, RequestHead,

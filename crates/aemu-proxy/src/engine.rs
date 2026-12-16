@@ -37,6 +37,7 @@ use crate::check::Checks;
 use crate::dest::Policy;
 use crate::dial::Dialer;
 use crate::handler::{FlowHandler, ListenerCtx};
+use crate::intercept::InterceptHub;
 use crate::store::FlowStore;
 use crate::upstream::{
     MAX_SERVER_CONNECTIONS, MAX_SERVER_PER_LISTENER, SERVER_WAIT, ServerSlots, Upstream,
@@ -138,6 +139,7 @@ pub struct ProxyEngine {
 
 struct EngineInner {
     store: Arc<FlowStore>,
+    intercept: Arc<InterceptHub>,
     upstream: Arc<Upstream>,
     policy: Arc<Policy>,
     dialer: Arc<Dialer>,
@@ -242,6 +244,7 @@ impl ProxyEngine {
         let engine = ProxyEngine {
             inner: Arc::new(EngineInner {
                 store,
+                intercept: Arc::new(InterceptHub::new()),
                 upstream: Arc::new(Upstream::new(upstream, Arc::clone(&policy))),
                 dialer: Arc::new(Dialer::new(Arc::clone(&policy))),
                 policy,
@@ -434,6 +437,11 @@ impl ProxyEngine {
             .entry(device.to_string())
             .or_default()
             .clone()
+    }
+
+    /// The Intercept hub shared by every listener of this engine.
+    pub fn intercept(&self) -> Arc<InterceptHub> {
+        Arc::clone(&self.inner.intercept)
     }
 
     /// See [`BoundPorts`].

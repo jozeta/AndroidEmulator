@@ -40,6 +40,7 @@ aemu-proxy = { path = ".", features = ["test-knobs"] }
 flate2 = { workspace = true }
 reqwest = { workspace = true, features = ["http2"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { workspace = true }
 x509-parser = { workspace = true }
 
