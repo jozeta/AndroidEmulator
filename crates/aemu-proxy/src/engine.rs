@@ -91,6 +91,24 @@ pub enum ProxyError {
     Upstream(String),
 }
 
+/// A read-only view of the loopback ports the engine holds now: every
+/// listener's and standby's port, their inner ports and waiting pinned dial
+/// ports. A port leaves it once its socket is stopped.
+#[derive(Clone)]
+pub struct BoundPorts(Arc<Policy>);
+
+impl BoundPorts {
+    pub fn contains(&self, port: u16) -> bool {
+        self.0.has_own_port(port)
+    }
+}
+
+impl std::fmt::Debug for BoundPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BoundPorts")
+    }
+}
+
 /// The MITM proxy for every device. Dropping it stops every listener.
 pub struct ProxyEngine {
     inner: Arc<EngineInner>,
@@ -377,6 +395,11 @@ impl ProxyEngine {
         running.ctx.clear();
         self.inner.policy.remove_own_port(running.addr.port());
         self.inner.policy.remove_own_port(running.inner_port);
+    }
+
+    /// See [`BoundPorts`].
+    pub fn bound_ports(&self) -> BoundPorts {
+        BoundPorts(Arc::clone(&self.inner.policy))
     }
 
     pub fn listener_port(&self, device: &str) -> Option<u16> {

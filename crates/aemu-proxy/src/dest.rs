@@ -94,6 +94,10 @@ impl Policy {
         self.ports().remove(&port);
     }
 
+    pub fn has_own_port(&self, port: u16) -> bool {
+        self.ports().contains(&port)
+    }
+
     fn ports(&self) -> std::sync::MutexGuard<'_, HashSet<u16>> {
         self.own_ports
             .lock()

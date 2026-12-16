@@ -171,6 +171,10 @@ impl Proxy {
         }
     }
 
+    pub(crate) fn bound_ports(&self) -> aemu_proxy::BoundPorts {
+        self.engine.bound_ports()
+    }
+
     pub(crate) fn shown(&self) -> Shown {
         Arc::clone(&self.shown)
     }

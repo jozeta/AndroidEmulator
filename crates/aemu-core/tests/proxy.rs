@@ -333,8 +333,17 @@ fn position(cmds: &[String], cmd: &str) -> usize {
 
 const CLEAR: &str = "'settings' 'put' 'global' 'http_proxy' ':0'";
 
-fn port_closed(port: u16) -> bool {
-    std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+/// Whether the core's proxy has let go of `port`. Asked of the engine, not
+/// by connecting: the OS may hand a freed port to another test's listener
+/// at once.
+fn port_closed(h: &Harness, port: u16) -> bool {
+    !h.handle.as_ref().unwrap().proxy_ports().contains(port)
+}
+
+/// Our listener holds `port` and answers on it.
+fn port_open(h: &Harness, port: u16) -> bool {
+    h.handle.as_ref().unwrap().proxy_ports().contains(port)
+        && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
 }
 
 fn ours(port: u16) -> String {
@@ -378,7 +387,7 @@ fn enable_sets_global_proxy_to_the_listener_port() {
     assert_eq!(r.marker(), None);
     let port = r.enable();
     assert_eq!(r.setting("http_proxy"), Some(ours(port)));
-    assert!(!port_closed(port), "the listener answers on 127.0.0.1");
+    assert!(port_open(&r.h, port), "the listener answers on 127.0.0.1");
     // A Play Store device has no QUIC switch, and no root was asked for.
     let s = r.h.seen.iter().rev().find_map(|e| match e {
         Event::ProxyState { quic_blocked, .. } => Some(*quic_blocked),
@@ -489,7 +498,7 @@ fn disable_deletes_all_three_settings() {
         assert!(cleared < deleted, "{key}: {cmds:?}");
     }
     assert_eq!(r.marker(), None, "the marker goes after a clear");
-    assert!(port_closed(port));
+    assert!(port_closed(&r.h, port));
     assert_eq!(r.quic(), ["on", "off"], "the QUIC block went with it");
 }
 
@@ -668,7 +677,7 @@ fn device_up_keeps_an_enabled_proxy_and_reapplies_quic() {
     eventually("the QUIC block again", || r.quic() == ["on", "on"]);
     assert_eq!(r.setting("http_proxy"), Some(ours(port)));
     assert!(!r.shell_cmds().iter().any(|c| c.contains("'delete'")));
-    assert!(!port_closed(port));
+    assert!(port_open(&r.h, port));
     std::mem::swap(&mut a.h, &mut r.h);
     a.end();
 }
@@ -677,9 +686,12 @@ fn device_up_keeps_an_enabled_proxy_and_reapplies_quic() {
 fn quit_turns_every_proxy_off() {
     let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
     let port = r.enable();
+    // The handle goes with quit; its view of the ports stays.
+    let ports = r.h.handle.as_ref().unwrap().proxy_ports();
+    assert!(ports.contains(port));
     r.h.quit(true);
     assert_eq!(r.setting("http_proxy"), None);
-    assert!(port_closed(port));
+    assert!(!ports.contains(port));
     // Off went out before the device was stopped.
     let cmds = r.shell_cmds();
     assert!(cmds.contains(&"'settings' 'delete' 'global' 'http_proxy'".to_owned()));
@@ -693,7 +705,7 @@ fn stop_request_turns_proxy_off() {
     let id = r.id.clone();
     r.h.wait_state(&id, |s| *s == RunState::Stopped);
     assert_eq!(r.setting("http_proxy"), None);
-    assert!(port_closed(port));
+    assert!(port_closed(&r.h, port));
 }
 
 #[test]
@@ -704,7 +716,7 @@ fn window_close_turns_proxy_off() {
     let s = r.state_where(|s| !s.on);
     assert!(s.error.is_none(), "{s:?}");
     assert_eq!(r.setting("http_proxy"), None);
-    assert!(port_closed(port));
+    assert!(port_closed(&r.h, port));
     assert_eq!(r.h.wait_state(&r.id.clone(), |_| true), RunState::Running);
 }
 
@@ -719,7 +731,10 @@ fn device_exit_stops_its_listener() {
         .unwrap();
     let s = r.state_where(|s| !s.on);
     assert_eq!(s.port, None);
-    assert!(port_closed(port), "no MITM listener outlives its device");
+    assert!(
+        port_closed(&r.h, port),
+        "no MITM listener outlives its device"
+    );
 }
 
 #[test]
@@ -735,7 +750,7 @@ fn rotate_restarts_listeners_with_the_new_issuer() {
     let old = port;
     let port = s.port.unwrap();
     assert_ne!(port, old);
-    assert!(port_closed(old));
+    assert!(port_closed(&r.h, old));
     assert_eq!(r.marker(), Some(ours(port)));
     let two = |e: &Event| matches!(e, Event::Identities(l) if l.len() == 2);
     let seen = r.h.seen.iter().find(|e| two(e)).cloned();
@@ -774,7 +789,7 @@ fn a_restart_whose_put_fails_keeps_the_old_listener() {
     let s = r.state_where(|s| !s.on);
     assert!(s.error.is_none(), "{s:?}");
     assert_eq!(r.setting("http_proxy"), None);
-    assert!(port_closed(port));
+    assert!(port_closed(&r.h, port));
 }
 
 #[test]
@@ -787,14 +802,14 @@ fn a_failed_clear_keeps_the_proxy_on_with_an_error() {
     // The device may still use the proxy: the record and listener stay.
     assert!(s.on, "{s:?}");
     assert_eq!(s.port, Some(port));
-    assert!(!port_closed(port));
+    assert!(port_open(&r.h, port));
     assert_eq!(r.marker(), Some(ours(port)));
     // Once the device takes it, off works.
     fail_global_puts(&r.global, false);
     r.send(ProxyCommand::Disable(r.id.clone()));
     let s = r.state_where(|s| !s.on);
     assert!(s.error.is_none(), "{s:?}");
-    assert!(port_closed(port));
+    assert!(port_closed(&r.h, port));
     assert_eq!(r.setting("http_proxy"), None);
     assert_eq!(r.marker(), None);
 }
@@ -853,7 +868,7 @@ fn revoke_stops_the_listener_even_when_the_device_cant_be_cleared() {
     // A revoked CA never signs again: the listener stops regardless.
     let e = s.error.expect("says why");
     assert!(e.next_step.contains("no network"), "{e:?}");
-    assert!(port_closed(port));
+    assert!(port_closed(&r.h, port));
     // The device still holds our value, and the marker says so.
     assert_eq!(r.setting("http_proxy"), Some(ours(port)));
     assert_eq!(r.marker(), Some(ours(port)));
@@ -1139,7 +1154,7 @@ fn revoke_stops_listeners_using_it() {
         format!("{} {}", e.title, e.next_step).contains("revoked"),
         "{e:?}"
     );
-    assert!(port_closed(port));
+    assert!(port_closed(&r.h, port));
     assert_eq!(r.setting("http_proxy"), None);
 }
 

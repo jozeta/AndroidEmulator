@@ -340,6 +340,7 @@ pub struct CoreHandle {
     /// Latest screen frame per device.
     pub frames: FrameStore,
     flows: proxy::Shown,
+    proxy_ports: aemu_proxy::BoundPorts,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -350,6 +351,13 @@ impl CoreHandle {
     pub fn flows(&self) -> (Arc<FlowStore>, u64) {
         let shown = self.flows.lock().unwrap_or_else(|e| e.into_inner());
         (Arc::clone(&shown.0), shown.1)
+    }
+
+    /// A read-only view of the loopback ports the traffic proxy holds now
+    /// (listeners, standbys, inner and dial ports); it stays valid after
+    /// the core has quit.
+    pub fn proxy_ports(&self) -> aemu_proxy::BoundPorts {
+        self.proxy_ports.clone()
     }
 
     /// Waits for the core thread to end (after `QuitReady`, or after the
@@ -397,6 +405,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let (certs_tx, certs_rx) = tokio::sync::mpsc::unbounded_channel();
     let proxy = proxy::Proxy::new(&paths.tmp, paths.root.join("proxy"));
     let flows = proxy.shown();
+    let proxy_ports = proxy.bound_ports();
     let core = Arc::new(Core {
         paths,
         host,
@@ -439,6 +448,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         events: ev_rx,
         frames,
         flows,
+        proxy_ports,
         thread,
     }
 }
