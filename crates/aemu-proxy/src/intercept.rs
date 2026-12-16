@@ -133,6 +133,10 @@ pub enum DecideError {
     Gone,
     /// The edit was refused; the item stays held.
     Invalid(EditError),
+    /// A new body was given for a body that can't be edited (binary, too
+    /// large, or not all arrived); only the head can be. The item stays
+    /// held.
+    BodyNotEditable,
 }
 
 impl fmt::Display for DecideError {
@@ -140,6 +144,9 @@ impl fmt::Display for DecideError {
         match self {
             DecideError::Gone => f.write_str("It isn't held any more"),
             DecideError::Invalid(e) => fmt::Display::fmt(e, f),
+            DecideError::BodyNotEditable => {
+                f.write_str("Only the head can be edited; the body is sent on unchanged")
+            }
         }
     }
 }
@@ -225,6 +232,12 @@ pub struct InterceptHub {
     devices: Mutex<HashMap<String, DeviceQueue>>,
     next_id: AtomicU64,
     version: watch::Sender<u64>,
+    /// The shortest deadline in milliseconds: [`MIN_AUTO_FORWARD`] except
+    /// in tests.
+    floor_ms: AtomicU64,
+    /// Runs inside `decide` just before the verdict is sent (tests only).
+    #[cfg(test)]
+    race_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for InterceptHub {
@@ -241,17 +254,46 @@ impl fmt::Debug for InterceptHub {
     }
 }
 
-fn clamp_auto_forward(d: Duration) -> Duration {
-    d.clamp(MIN_AUTO_FORWARD, MAX_AUTO_FORWARD)
-}
-
 impl InterceptHub {
     pub fn new() -> InterceptHub {
         InterceptHub {
             devices: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             version: watch::Sender::new(0),
+            floor_ms: AtomicU64::new(millis(MIN_AUTO_FORWARD)),
+            #[cfg(test)]
+            race_hook: Mutex::new(None),
         }
+    }
+
+    /// Lowers the shortest deadline (tests only; capped at the longest).
+    #[cfg(test)]
+    pub(crate) fn set_auto_forward_floor(&self, floor: Duration) {
+        self.floor_ms.store(millis(floor), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn set_race_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self
+            .race_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn race_hook(&self) {
+        if let Some(hook) = &*self
+            .race_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            hook();
+        }
+    }
+
+    fn clamp_auto_forward(&self, d: Duration) -> Duration {
+        let floor = Duration::from_millis(self.floor_ms.load(Ordering::Relaxed));
+        d.clamp(floor.min(MAX_AUTO_FORWARD), MAX_AUTO_FORWARD)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, DeviceQueue>> {
@@ -267,17 +309,17 @@ impl InterceptHub {
     /// Sets (or with `None` turns off) interception for `device`. Turning
     /// it off releases the device's held items unchanged (`Released`).
     pub fn set_config(&self, device: &str, cfg: Option<InterceptConfig>) {
-        let released = {
+        {
             let mut devices = self.lock();
             match cfg {
-                Some(cfg) => {
-                    devices.entry(device.to_string()).or_default().cfg = Some(cfg);
-                    Vec::new()
+                Some(cfg) => devices.entry(device.to_string()).or_default().cfg = Some(cfg),
+                None => {
+                    if let Some(q) = devices.remove(device) {
+                        send_all(q.items, HoldOutcome::Released);
+                    }
                 }
-                None => devices.remove(device).map(|q| q.items).unwrap_or_default(),
             }
-        };
-        send_all(released, HoldOutcome::Released);
+        }
         self.bump();
     }
 
@@ -314,14 +356,20 @@ impl InterceptHub {
 
     /// Takes the owner's verdict on a held item. An edit is checked first
     /// (the head parsed as a request or response, the body at most
-    /// `MAX_EDIT_BODY`); a refused edit leaves the item held.
+    /// `MAX_EDIT_BODY`, and a new body only where the held body is empty or
+    /// text); a refused edit leaves the item held. `Ok` means the hold got
+    /// this verdict: the item leaves the queue and the verdict is sent in
+    /// one step under the lock, so it can't race the deadline.
     pub fn decide(&self, device: &str, id: HeldId, v: Verdict) -> Result<(), DecideError> {
-        let kind = {
+        let (kind, body_editable) = {
             let devices = self.lock();
             devices
                 .get(device)
                 .and_then(|q| q.items.iter().find(|e| e.id == id))
-                .map(|e| e.item.kind)
+                .map(|e| {
+                    let editable = matches!(e.item.body, HeldBody::Empty | HeldBody::Text(_));
+                    (e.item.kind, editable)
+                })
                 .ok_or(DecideError::Gone)?
         };
         // Parsed outside the lock; the item may go meanwhile (then `Gone`).
@@ -329,6 +377,9 @@ impl InterceptHub {
             Verdict::Forward => HoldOutcome::Forwarded,
             Verdict::Drop => HoldOutcome::Dropped,
             Verdict::Edited { head, body } => {
+                if body.is_some() && !body_editable {
+                    return Err(DecideError::BodyNotEditable);
+                }
                 if body.as_ref().is_some_and(|b| b.len() > MAX_EDIT_BODY) {
                     return Err(DecideError::Invalid(EditError::BodyTooLarge));
                 }
@@ -340,43 +391,55 @@ impl InterceptHub {
                 HoldOutcome::Edited
             }
         };
-        let entry = self
-            .lock()
-            .get_mut(device)
-            .and_then(|q| q.take(id))
-            .ok_or(DecideError::Gone)?;
-        let sent = entry.tx.send((v, outcome)).is_ok();
+        let sent = {
+            let mut devices = self.lock();
+            let entry = devices
+                .get_mut(device)
+                .and_then(|q| q.take(id))
+                .ok_or(DecideError::Gone)?;
+            #[cfg(test)]
+            self.race_hook();
+            // Sent before the lock goes: once the item is out of the queue
+            // its reply is already in the channel (see `hold`).
+            entry.tx.send((v, outcome)).is_ok()
+        };
         self.bump();
         if sent { Ok(()) } else { Err(DecideError::Gone) }
     }
 
     /// Forwards every held item of `device` unchanged, oldest first.
     pub fn forward_all(&self, device: &str) {
-        let items = self
-            .lock()
-            .get_mut(device)
-            .map(|q| std::mem::take(&mut q.items))
-            .unwrap_or_default();
-        if items.is_empty() {
-            return;
+        let any = {
+            let mut devices = self.lock();
+            let items = devices
+                .get_mut(device)
+                .map(|q| std::mem::take(&mut q.items))
+                .unwrap_or_default();
+            let any = !items.is_empty();
+            send_all(items, HoldOutcome::Forwarded);
+            any
+        };
+        if any {
+            self.bump();
         }
-        send_all(items, HoldOutcome::Forwarded);
-        self.bump();
     }
 
     /// Releases every held item of every device unchanged (`Released`).
     /// The devices' settings stay.
     pub fn release_everything(&self) {
-        let items: Vec<Entry> = self
-            .lock()
-            .values_mut()
-            .flat_map(|q| std::mem::take(&mut q.items))
-            .collect();
-        if items.is_empty() {
-            return;
+        let any = {
+            let mut devices = self.lock();
+            let items: Vec<Entry> = devices
+                .values_mut()
+                .flat_map(|q| std::mem::take(&mut q.items))
+                .collect();
+            let any = !items.is_empty();
+            send_all(items, HoldOutcome::Released);
+            any
+        };
+        if any {
+            self.bump();
         }
-        send_all(items, HoldOutcome::Released);
-        self.bump();
     }
 
     /// Goes up on every change to the held items or the settings.
@@ -422,7 +485,7 @@ impl InterceptHub {
                 return (Verdict::Forward, HoldOutcome::Released);
             }
             let since = Instant::now();
-            let deadline = since + clamp_auto_forward(cfg.auto_forward);
+            let deadline = since + self.clamp_auto_forward(cfg.auto_forward);
             q.items.push(Entry {
                 id,
                 item,
@@ -445,18 +508,25 @@ impl InterceptHub {
             // the entry, which it doesn't; send it on.
             Ok(Err(_)) => (Verdict::Forward, HoldOutcome::Released),
             Err(_) => {
+                // Whoever takes the item out of the queue owns it. Every
+                // other taker sends its reply under the same lock, so if
+                // the item is gone the reply is already in `rx`.
                 if guard.unqueue() {
                     (Verdict::Forward, HoldOutcome::AutoForwarded)
                 } else {
-                    // A verdict was taken just as the deadline passed.
                     rx.try_recv()
-                        .unwrap_or((Verdict::Forward, HoldOutcome::AutoForwarded))
+                        .unwrap_or((Verdict::Forward, HoldOutcome::Released))
                 }
             }
         }
     }
 }
 
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Called with the devices lock held (a send never blocks).
 fn send_all(items: Vec<Entry>, outcome: HoldOutcome) {
     for e in items {
         // A hold that already went away has nothing to receive it.
@@ -840,6 +910,74 @@ mod tests {
             hub.decide("d", id, Verdict::Forward),
             Err(DecideError::Gone)
         ));
+    }
+
+    /// `decide` takes the item well before the deadline, then is held up
+    /// (by the hook) until past it. Whoever takes the item out of the queue
+    /// owns it: the hold must get the owner's verdict, never auto-forward
+    /// while `decide` says the verdict was taken.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verdict_racing_the_deadline_is_applied_exactly_once() {
+        let hub = Arc::new(InterceptHub::new());
+        hub.set_auto_forward_floor(Duration::from_millis(100));
+        hub.set_config("d", Some(config(Duration::from_millis(100))));
+        let task = spawn_hold(&hub, "d", 1);
+        until_held(&hub, "d", 1).await;
+        let id = hub.held("d")[0].id;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let done_rx = Mutex::new(done_rx);
+        // Waits until the hold has returned, or 500 ms (well past the
+        // deadline) if the hold can't return before the verdict is sent.
+        hub.set_race_hook(move || {
+            let _ = done_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(500));
+        });
+        let waiter = tokio::spawn(async move {
+            let r = task.await.unwrap();
+            let _ = done_tx.send(());
+            r
+        });
+        let h = Arc::clone(&hub);
+        let decided = tokio::task::spawn_blocking(move || h.decide("d", id, Verdict::Drop))
+            .await
+            .unwrap();
+        let (v, outcome) = waiter.await.unwrap();
+        assert_eq!(decided, Ok(()));
+        assert!(matches!(v, Verdict::Drop));
+        assert_eq!(outcome, HoldOutcome::Dropped);
+        assert!(hub.held("d").is_empty());
+    }
+
+    #[tokio::test]
+    async fn body_edit_is_refused_when_the_body_is_not_editable() {
+        let hub = hub_on(&["d"]);
+        for body in [HeldBody::Binary { len: 10 }, HeldBody::TooLarge] {
+            let h = Arc::clone(&hub);
+            let mut item = pending(1, "d");
+            item.body = body;
+            let task = tokio::spawn(async move { h.hold("d", item).await });
+            until_held(&hub, "d", 1).await;
+            let id = hub.held("d")[0].id;
+            let with_body = Verdict::Edited {
+                head: "POST / HTTP/1.1\r\n\r\n".into(),
+                body: Some("x".into()),
+            };
+            assert_eq!(
+                hub.decide("d", id, with_body),
+                Err(DecideError::BodyNotEditable)
+            );
+            assert_eq!(hub.held("d").len(), 1);
+            // The head alone can still be edited.
+            let head_only = Verdict::Edited {
+                head: "POST / HTTP/1.1\r\n\r\n".into(),
+                body: None,
+            };
+            hub.decide("d", id, head_only).unwrap();
+            assert_eq!(task.await.unwrap().1, HoldOutcome::Edited);
+        }
     }
 
     #[tokio::test]

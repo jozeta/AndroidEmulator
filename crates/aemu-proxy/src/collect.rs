@@ -4,7 +4,6 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -42,7 +41,8 @@ impl fmt::Debug for Collected {
 
 /// Reads `body` until it ends, more than `cap` bytes came, a non-data frame
 /// (trailers) came, or `wait` has passed since the call. Nothing read is
-/// lost: see [`Collected`]. Never holds more than `cap` bytes of its own.
+/// lost: see [`Collected`]. Keeps at most `cap` bytes in the prefix; the
+/// frame that would have gone past it is kept whole at the front of `rest`.
 pub(crate) async fn collect_capped(body: Body, cap: usize, wait: Duration) -> Collected {
     let deadline = Instant::now() + wait;
     let mut body = body;
@@ -90,23 +90,14 @@ pub(crate) fn resume(prefix: Bytes, rest: Body) -> Body {
 
 fn in_front(first: Frame<Bytes>, rest: Body) -> Body {
     Body::from(BoxBody::new(Resume {
-        // The mutex only makes the frame `Sync` for `BoxBody`.
-        first: Mutex::new(Some(first)),
+        first: Some(first),
         rest,
     }))
 }
 
 struct Resume {
-    first: Mutex<Option<Frame<Bytes>>>,
+    first: Option<Frame<Bytes>>,
     rest: Body,
-}
-
-impl Resume {
-    fn first_mut(&mut self) -> &mut Option<Frame<Bytes>> {
-        self.first
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 }
 
 impl HttpBody for Resume {
@@ -118,26 +109,19 @@ impl HttpBody for Resume {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = self.get_mut();
-        if let Some(frame) = this.first_mut().take() {
+        if let Some(frame) = this.first.take() {
             return Poll::Ready(Some(Ok(frame)));
         }
         Pin::new(&mut this.rest).poll_frame(cx)
     }
 
     fn is_end_stream(&self) -> bool {
-        let first_pending = self
-            .first
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
-        !first_pending && self.rest.is_end_stream()
+        self.first.is_none() && self.rest.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
         let first = self
             .first
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(Frame::data_ref)
             .map_or(0, |d| d.len() as u64);
@@ -224,7 +208,7 @@ mod tests {
         let (all, frames) = chunked(MIB + 1);
         match collect_capped(body(frames, false), MIB, Duration::from_secs(30)).await {
             Collected::Over { prefix, rest } => {
-                assert!(prefix.len() <= MIB + 64 * 1024);
+                assert!(prefix.len() <= MIB);
                 assert_eq!(all_bytes(resume(prefix, rest)).await, all);
             }
             other => panic!("expected Over, got {other:?}"),
