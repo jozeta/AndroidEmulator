@@ -283,6 +283,21 @@ pub fn proxy_availability(running: bool, pending: bool) -> Availability {
     }
 }
 
+/// The proxy switch's hover text: on a Research device turning it on also
+/// installs the certificate.
+pub fn proxy_switch_hover(on: bool, kind: DeviceKind) -> String {
+    if on {
+        "Take this device off the proxy".to_owned()
+    } else if kind == DeviceKind::Research {
+        format!(
+            "Send this device's HTTP and HTTPS traffic through the app's proxy. {}",
+            crate::toolbar::PROXY_TRUSTS
+        )
+    } else {
+        "Send this device's HTTP and HTTPS traffic through the app's proxy".to_owned()
+    }
+}
+
 /// Whether the QUIC switch can be used.
 pub fn quic_availability(kind: DeviceKind, running: bool, proxy_on: bool) -> Availability {
     if !running {
@@ -2031,11 +2046,7 @@ impl TrafficView {
             );
             match available {
                 Ok(()) => {
-                    let response = response.on_hover_text(if self.proxy.on {
-                        "Take this device off the proxy"
-                    } else {
-                        "Send this device's HTTP and HTTPS traffic through the app's proxy"
-                    });
+                    let response = response.on_hover_text(proxy_switch_hover(self.proxy.on, kind));
                     if response.clicked() {
                         self.toggle_proxy(id, out);
                     }
@@ -2361,6 +2372,14 @@ mod tests {
         FlowState, NewFlow, OffsetDateTime, Protocol, ProxyCommand, QUIC_NEEDS_ROOT, StoreLimits,
         Transport,
     };
+
+    #[test]
+    fn the_proxy_switch_says_it_installs_the_certificate_on_research_devices() {
+        let trusts = crate::toolbar::PROXY_TRUSTS;
+        assert!(proxy_switch_hover(false, DeviceKind::Research).contains(trusts));
+        assert!(!proxy_switch_hover(false, DeviceKind::PlayStore).contains(trusts));
+        assert!(!proxy_switch_hover(true, DeviceKind::Research).contains(trusts));
+    }
 
     fn store(dir: &tempfile::TempDir, max_flows: usize) -> FlowStore {
         FlowStore::new(

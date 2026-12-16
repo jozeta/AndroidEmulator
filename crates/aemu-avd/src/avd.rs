@@ -675,20 +675,49 @@ pub fn touch_last_used(avd: &mut Avd) -> Result<(), AvdError> {
 
 /// Changes the AVD's `aemu.toml`: read again from disk first (another
 /// change may have been saved since `avd` was listed; `avd.meta` when the
-/// file can't be read), then written whole through a temporary file, so a
-/// reader never sees half of it.
+/// file can't be read), then written whole through a temporary file of its
+/// own, so a reader never sees half of it. One change at a time per AVD
+/// folder in this process, so two changes made at once both stay.
 pub fn update_meta(avd: &mut Avd, change: impl FnOnce(&mut AvdMeta)) -> Result<(), AvdError> {
+    let lock = meta_lock(&avd.dir);
+    let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut meta = fs::read_to_string(avd.dir.join(META_FILE))
         .ok()
         .and_then(|t| AvdMeta::from_toml(&t).ok())
         .unwrap_or_else(|| avd.meta.clone());
     change(&mut meta);
-    let tmp = avd.dir.join(format!("{META_FILE}.new"));
-    fs::write(&tmp, meta.to_toml()?)?;
-    if let Err(e) = fs::rename(&tmp, avd.dir.join(META_FILE)) {
+    let text = meta.to_toml()?;
+    let tmp = meta_temp_name(&avd.dir);
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .and_then(|()| fs::rename(&tmp, avd.dir.join(META_FILE)));
+    if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
     avd.meta = meta;
     Ok(())
+}
+
+/// The lock of an AVD folder's `aemu.toml` (by path, kept for the process).
+fn meta_lock(dir: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(dir.to_path_buf())
+        .or_default()
+        .clone()
+}
+
+/// A temporary file name next to `aemu.toml` used by no other change.
+fn meta_temp_name(dir: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!("{META_FILE}.{}.{n}.new", std::process::id()))
 }

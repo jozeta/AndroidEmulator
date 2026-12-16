@@ -441,12 +441,17 @@ and the **Certificate** section at the bottom of the tab opens by itself. Instal
 system CA; a spinner shows while it runs, then the status line ("Trusted as a system CA"). If a step
 fails, it is named where the button is (for example "Couldn't bind the certificate folder into
 zygote64"). After an install that worked, restart the browser or app: Chrome keeps its earlier trust
-decisions. The install lasts until the device restarts. Once you have installed it on a device
-(Install certificate, Re-apply, or turning the proxy on), the app installs it again by itself after
-every cold boot, quick boot, snapshot load or restart of that device, once Android has started
-(trying once more if the device is still offline); the status then says "Installed again after the
-device started" and asks you to restart apps that were already open, such as Chrome. A device you
-never installed it on is only checked, never given the certificate by itself. **Verify** (with the
+decisions. Installing it is a lasting choice for that device: Android itself forgets the
+certificate when the device stops, but once you have installed it (Install certificate, Re-apply, or
+turning the proxy on, whose hover says so) the app installs it again by itself after every cold
+boot, quick boot, snapshot load or restart of that device, once Android has started (trying once
+more if the device is still offline); the status then says "Installed again after the device
+started" and asks you to restart apps that were already open, such as Chrome. A device you never
+installed it on is only checked, never given the certificate by itself. **Stop trusting on this
+device** (in the section, after a confirmation) takes the choice back: the certificate is removed
+from the device now if it runs, and is not installed again after a restart until you install it or
+turn the proxy on again. Revoking an identity takes the choice back on every device that used it,
+so a new default is not installed there by itself. **Verify** (with the
 proxy on) opens a check page in the device's browser and says whether it got through. The **Identity** choice picks which identity this device uses (**Default**,
 or one of its own). On Android 17 (API 37) the section notes that apps targeting Android 17 require
 Certificate Transparency and won't accept this CA.
@@ -940,8 +945,9 @@ saves it first; if that isn't possible, the app says so.
 (API 37) on Apple Silicon, Chrome's Vulkan renderer draws corrupted blocks. On a **Research** device
 the **Chrome graphics fix** (library → **⋯** → **Chrome graphics fix (turn off Vulkan in Chrome)**,
 on by default) gives Chrome the command line `_ --disable-features=Vulkan` after every boot, in
-`/data/local/chrome-command-line` and `/data/local/tmp/chrome-command-line` (Research images are
-debuggable, so Chrome reads them). Android's own drawing (`skiagl`) is not changed. Then restart
+`/data/local/chrome-command-line` (written as root) and `/data/local/tmp/chrome-command-line`
+(written as the shell user, never as root; Research images are debuggable, so Chrome reads them).
+Neither name is ever written or changed through a link. Android's own drawing (`skiagl`) is not changed. Then restart
 Chrome: swipe it away in Recents and open it again (the app never stops Chrome itself; it says
 "Restart Chrome for the graphics fix to take effect." once). If Chrome already has a command line
 of yours there, the app leaves it and says "Chrome already has its own command line; the graphics

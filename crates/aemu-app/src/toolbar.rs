@@ -103,6 +103,21 @@ pub const NAV_BAR: &[ToolButton] = &[
 
 /// Tooltip of the Record button while a recording runs.
 pub const STOP_RECORDING: &str = "Stop recording";
+/// Added to the Proxy button's tooltip on Research devices, where turning
+/// the proxy on installs the certificate (and records that choice).
+pub const PROXY_TRUSTS: &str =
+    "Turning the proxy on also makes this device trust the proxy's certificate";
+
+/// A button's tooltip before its shortcut: Stop recording while a
+/// recording runs (`recording`), and on a Research device (`research`) the
+/// Proxy button says that it installs the certificate.
+pub fn tooltip_text(b: &ToolButton, recording: bool, research: bool) -> String {
+    match b.tool {
+        Tool::Record if recording => STOP_RECORDING.to_owned(),
+        Tool::Proxy if research => format!("{}. {PROXY_TRUSTS}", b.tooltip),
+        _ => b.tooltip.to_owned(),
+    }
+}
 
 /// What a toolbar button does depends on: whether a screen recording runs
 /// (Record stops it) and whether the device is on the proxy (Proxy turns it
@@ -667,6 +682,18 @@ mod tests {
             ToolAction::Send(Command::Proxy(ProxyCommand::Disable(d))) if d == "d"
         ));
         assert!(needs_running(Tool::Proxy));
+    }
+
+    #[test]
+    fn the_proxy_tooltip_says_it_installs_the_certificate_on_research_devices() {
+        let proxy = TOOLBAR.iter().find(|b| b.tool == Tool::Proxy).unwrap();
+        let research = tooltip_text(proxy, false, true);
+        assert!(research.starts_with("Proxy on/off"), "{research}");
+        assert!(research.contains(PROXY_TRUSTS), "{research}");
+        assert_eq!(tooltip_text(proxy, false, false), "Proxy on/off");
+        let record = TOOLBAR.iter().find(|b| b.tool == Tool::Record).unwrap();
+        assert_eq!(tooltip_text(record, true, true), STOP_RECORDING);
+        assert_eq!(tooltip_text(record, false, true), record.tooltip);
     }
 
     #[test]

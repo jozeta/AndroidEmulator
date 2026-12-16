@@ -1741,14 +1741,8 @@ fn tool_button(
     let enabled = running || !toolbar::needs_running(b.tool);
     let recording = b.tool == Tool::Record && st.device.recording;
     let proxy_on = b.tool == Tool::Proxy && st.tools.traffic.proxy.on;
-    let tooltip = toolbar::tooltip(
-        b.tool,
-        if recording {
-            toolbar::STOP_RECORDING
-        } else {
-            b.tooltip
-        },
-    );
+    let research = st.device.kind == aemu_core::DeviceKind::Research;
+    let tooltip = toolbar::tooltip(b.tool, &toolbar::tooltip_text(b, recording, research));
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::CLICK);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &tooltip));
     if enabled && (response.hovered() || response.has_focus()) {

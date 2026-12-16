@@ -16,33 +16,41 @@ use std::time::{Duration, Instant};
 const LINE: &str = "_ --disable-features=Vulkan\n";
 
 /// The device's two command-line files under `root`, and a log of the
-/// script's runs (`apply` or `remove`, one per line).
+/// script's runs (`<op> <user> <device path>`, one per line).
 struct Chrome {
     root: PathBuf,
 }
+
+const ROOT_FILE: &str = "/data/local/chrome-command-line";
+const SHELL_FILE: &str = "/data/local/tmp/chrome-command-line";
 
 impl Chrome {
     fn new(h: &Harness) -> Chrome {
         let root = h.tmp.path().join("chrome-device");
         std::fs::create_dir_all(root.join("data/local/tmp")).unwrap();
-        // `id -u` answers 0 here: the script runs "as root".
-        let bin = root.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("id"), "#!/bin/sh\necho 0\n").unwrap();
-        std::fs::set_permissions(bin.join("id"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `id -u` answers 0 for root and 2000 for the shell user.
+        for (who, uid) in [("root", 0), ("shell", 2000)] {
+            let bin = root.join(format!("bin-{who}"));
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("id"), format!("#!/bin/sh\necho {uid}\n")).unwrap();
+            std::fs::set_permissions(bin.join("id"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
         Chrome { root }
     }
 
-    /// `$@` ends in `sh -c <script> sh <marker> <op> <file>...` (after
-    /// adb's own options): the script runs with every file moved under
+    /// `$@` ends in `[su 2000] sh -c <script> sh <marker> <op> <uid>
+    /// <file>` (after adb's own options): the script runs as root, or as
+    /// the shell user when `su 2000` comes first, with the file moved under
     /// `root`.
     fn rule(&self) -> AdbRule {
         let r = self.root.display();
         AdbRule::ok("*\"disable-features=Vulkan\"*", "").then(&format!(
-            "while [ $# -gt 0 ] && [ \"$1\" != -c ]; do shift; done; \
-             s=$2; m=$4; op=$5; shift 5; echo \"$op\" >> '{r}/runs'; \
-             set -- \"$m\" \"$op\" $(for f; do printf '%s ' \"{r}$f\"; done); \
-             PATH='{r}/bin':$PATH sh -c \"$s\" sh \"$@\" || exit $?"
+            "who=root; while [ $# -gt 0 ] && [ \"$1\" != -c ]; do \
+             if [ \"$1\" = su ]; then if [ \"$2\" = 2000 ]; then who=shell; else who=other; fi; fi; \
+             shift; done; \
+             s=$2; m=$4; op=$5; u=$6; f=$7; echo \"$op $who $f\" >> '{r}/runs'; \
+             PATH=\"{r}/bin-$who\":$PATH sh -c \"$s\" sh \"$m\" \"$op\" \"$u\" \"{r}$f\" || exit $?"
         ))
     }
 
@@ -67,6 +75,14 @@ impl Chrome {
             .collect()
     }
 
+    /// Only the operations of the runs.
+    fn ops(&self) -> Vec<String> {
+        self.runs()
+            .iter()
+            .map(|r| r.split(' ').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
     fn wait_runs(&self, n: usize) {
         let end = Instant::now() + WAIT;
         while self.runs().len() < n {
@@ -74,6 +90,32 @@ impl Chrome {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+
+    /// A file outside the two places (`content`, mode 600), and a link to
+    /// it planted at file `n`.
+    fn plant_link(&self, h: &Harness, n: usize, content: &str) -> PathBuf {
+        let target = h.tmp.path().join(format!("outside-{n}"));
+        std::fs::write(&target, content).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, self.file(n)).unwrap();
+        target
+    }
+}
+
+/// The content and mode of `path`.
+fn content_and_mode(path: &std::path::Path) -> (String, u32) {
+    let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    (std::fs::read_to_string(path).unwrap(), mode)
+}
+
+/// The runs of a whole apply: the shell file's state, then each file by
+/// its own user (root only in `/data/local`, never in `/data/local/tmp`).
+fn apply_runs() -> Vec<String> {
+    vec![
+        format!("state shell {SHELL_FILE}"),
+        format!("apply root {ROOT_FILE}"),
+        format!("apply shell {SHELL_FILE}"),
+    ]
 }
 
 /// The fake adb: the certificate device (so device-up's check stays quiet)
@@ -140,7 +182,7 @@ fn research_devices_get_both_files_at_boot_by_default() {
             .mode();
         assert_eq!(mode & 0o777, 0o644, "file {n}");
     }
-    assert_eq!(chrome.runs(), ["apply"]);
+    assert_eq!(chrome.runs(), apply_runs());
     assert!(summary(&mut h, &id).chrome_fix, "on by default");
 }
 
@@ -153,7 +195,7 @@ fn files_already_there_are_kept_without_a_note() {
     }
     adb(&h, &chrome);
     let id = h.running(DeviceKind::Research);
-    chrome.wait_runs(1);
+    chrome.wait_runs(3);
     h.drain(Duration::from_millis(300));
     assert!(notes(&h).is_empty(), "{:?}", notes(&h));
     assert_eq!(chrome.read(0).as_deref(), Some(LINE));
@@ -197,8 +239,9 @@ fn a_different_command_line_is_never_overwritten() {
         chrome.read(1).as_deref(),
         Some("_ --enable-features=Mine\n")
     );
-    // Nothing written next to it either.
+    // Nothing written next to it either: only its state was read.
     assert_eq!(chrome.read(0), None);
+    assert_eq!(chrome.runs(), [format!("state shell {SHELL_FILE}")]);
 }
 
 #[test]
@@ -215,6 +258,94 @@ fn a_link_in_place_of_a_file_is_left_alone() {
 }
 
 #[test]
+fn links_at_both_names_are_never_written_or_changed_through() {
+    let mut h = Harness::new();
+    let chrome = Chrome::new(&h);
+    let targets: Vec<PathBuf> = (0..2)
+        .map(|n| chrome.plant_link(&h, n, "secret\n"))
+        .collect();
+    adb(&h, &chrome);
+    let id = h.running(DeviceKind::Research);
+    assert_eq!(note(&mut h, &id), CHROME_FIX_FOREIGN);
+    h.drain(Duration::from_millis(300));
+    for (n, t) in targets.iter().enumerate() {
+        assert_eq!(
+            content_and_mode(t),
+            ("secret\n".into(), 0o600),
+            "target {n}"
+        );
+        assert!(chrome.file(n).is_symlink(), "link {n} kept");
+    }
+    // Turning it off leaves them too.
+    h.send(Command::SetChromeFix {
+        id: id.clone(),
+        on: false,
+    });
+    let before = chrome.runs().len();
+    chrome.wait_runs(before + 2);
+    h.drain(Duration::from_millis(300));
+    for (n, t) in targets.iter().enumerate() {
+        assert_eq!(
+            content_and_mode(t),
+            ("secret\n".into(), 0o600),
+            "target {n}"
+        );
+        assert!(chrome.file(n).is_symlink(), "link {n} kept");
+    }
+}
+
+#[test]
+fn a_link_that_holds_our_line_is_still_not_ours() {
+    let mut h = Harness::new();
+    let chrome = Chrome::new(&h);
+    // A link to a file that holds exactly our line: never chmodded,
+    // replaced or removed through.
+    let targets: Vec<PathBuf> = (0..2).map(|n| chrome.plant_link(&h, n, LINE)).collect();
+    adb(&h, &chrome);
+    let id = h.running(DeviceKind::Research);
+    assert_eq!(note(&mut h, &id), CHROME_FIX_FOREIGN);
+    h.send(Command::SetChromeFix {
+        id: id.clone(),
+        on: false,
+    });
+    let before = chrome.runs().len();
+    chrome.wait_runs(before + 2);
+    h.drain(Duration::from_millis(300));
+    for (n, t) in targets.iter().enumerate() {
+        assert_eq!(content_and_mode(t), (LINE.into(), 0o600), "target {n}");
+        assert!(chrome.file(n).is_symlink(), "link {n} kept");
+    }
+}
+
+#[test]
+fn temporary_files_left_by_a_cut_off_run_are_cleaned_up() {
+    let mut h = Harness::new();
+    let chrome = Chrome::new(&h);
+    let stale: Vec<PathBuf> = (0..2)
+        .map(|n| {
+            let p = PathBuf::from(format!("{}.Ab12Cd", chrome.file(n).display()));
+            std::fs::write(&p, LINE).unwrap();
+            p
+        })
+        .collect();
+    // A link with such a name is not followed and its target stays.
+    let outside = h.tmp.path().join("outside-stale");
+    std::fs::write(&outside, "secret\n").unwrap();
+    let link = PathBuf::from(format!("{}.Zz99Yy", chrome.file(1).display()));
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    adb(&h, &chrome);
+    let id = h.running(DeviceKind::Research);
+    assert_eq!(note(&mut h, &id), CHROME_FIX_RESTART);
+    for p in &stale {
+        assert!(!p.exists(), "{} removed", p.display());
+    }
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret\n");
+    for n in 0..2 {
+        assert_eq!(chrome.read(n).as_deref(), Some(LINE), "file {n}");
+    }
+}
+
+#[test]
 fn turning_it_off_removes_only_our_own_files() {
     let mut h = Harness::new();
     let chrome = Chrome::new(&h);
@@ -227,8 +358,18 @@ fn turning_it_off_removes_only_our_own_files() {
         id: id.clone(),
         on: false,
     });
-    chrome.wait_runs(2);
-    assert_eq!(chrome.runs(), ["apply", "remove"]);
+    chrome.wait_runs(5);
+    assert_eq!(
+        chrome.ops(),
+        ["state", "apply", "apply", "remove", "remove"]
+    );
+    assert_eq!(
+        chrome.runs()[3..],
+        [
+            format!("remove root {ROOT_FILE}"),
+            format!("remove shell {SHELL_FILE}")
+        ]
+    );
     let end = Instant::now() + WAIT;
     while chrome.read(0).is_some() {
         assert!(Instant::now() < end, "ours not removed");
@@ -260,8 +401,8 @@ fn a_device_with_it_off_gets_our_files_removed_at_boot() {
             .unwrap();
         aemu_avd::update_meta(&mut avd, |m| m.chrome_fix = Some(false)).unwrap();
     });
-    chrome.wait_runs(1);
-    assert_eq!(chrome.runs(), ["remove"]);
+    chrome.wait_runs(2);
+    assert_eq!(chrome.ops(), ["remove", "remove"]);
     let end = Instant::now() + WAIT;
     while chrome.read(0).is_some() || chrome.read(1).is_some() {
         assert!(Instant::now() < end, "not removed");

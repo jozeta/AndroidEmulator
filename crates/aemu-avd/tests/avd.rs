@@ -468,3 +468,39 @@ fn update_meta_keeps_changes_saved_meanwhile_and_clones_start_unrecorded() {
     assert!(!copy.meta.ca_installed, "a copy is not trusted by itself");
     assert_eq!(copy.meta.kind, DeviceKind::Research);
 }
+
+#[test]
+fn update_meta_loses_no_change_when_several_run_at_once() {
+    let h = home();
+    create_avd(h.path(), &spec("Lab", DeviceKind::Research, "37")).unwrap();
+    let start = list_avds(h.path()).into_iter().next().unwrap();
+    // Each change adds one to a count kept in `last_used`: a change lost
+    // between two writers shows as a smaller count, a torn file as a
+    // failed read.
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let mut avd = start.clone();
+            std::thread::spawn(move || {
+                for _ in 0..25 {
+                    update_meta(&mut avd, |m| {
+                        let n: u32 = m.last_used.as_deref().map_or(0, |t| t.parse().unwrap_or(0));
+                        m.last_used = Some((n + 1).to_string());
+                    })
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let end = list_avds(h.path()).into_iter().next().unwrap();
+    assert_eq!(end.meta.last_used.as_deref(), Some("100"));
+    let left: Vec<String> = fs::read_dir(h.path().join("Lab.avd"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("aemu.toml.") || n.ends_with(".new"))
+        .collect();
+    assert!(left.is_empty(), "temporary files left: {left:?}");
+}

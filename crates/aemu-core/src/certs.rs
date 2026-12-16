@@ -57,7 +57,9 @@ pub enum CertCommand {
     Rotate(String),
     /// Withdraws an identity (its key is deleted) and removes its
     /// certificate from running Research devices: every running Research
-    /// device is checked, also those that don't use it.
+    /// device is checked, also those that don't use it. Devices that used
+    /// it no longer get a certificate installed after a boot by themselves
+    /// (as after `StopTrusting`).
     Revoke(String),
     /// Deletes a rotated or revoked identity; like Revoke, every running
     /// Research device is checked.
@@ -76,8 +78,15 @@ pub enum CertCommand {
         dest: PathBuf,
     },
     /// Installs the device's certificate again (Research devices), making
-    /// a default identity first if there is none.
+    /// a default identity first if there is none. Recorded: from then on it
+    /// is installed again after every boot, until `StopTrusting`.
     Install(String),
+    /// Withdraws the user's choice for a Research device: it is no longer
+    /// installed after a boot, and a running device has our certificates
+    /// removed now (a stopped one holds none: the install lasts until the
+    /// device stops). Refused for Play Store devices (their user CA is
+    /// removed in Android's Settings).
+    StopTrusting(String),
     /// Checks a device's trust (answered with `Event::DeviceCert`).
     Check(String),
     /// Checks trust through the browser: with the device's proxy on, opens
@@ -197,12 +206,16 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             crate::proxy::identities_changed(core);
         }
         CertCommand::Revoke(id) => {
+            let users = devices_using(core, &id);
             let r = match with_id(&id) {
                 Ok(id) => store(core, move |s| s.revoke(&id))
                     .await
                     .map_err(|e| cert_error("Couldn't revoke the identity", &e)),
                 Err(e) => Err(e),
             };
+            if r.is_ok() {
+                forget_installs(core, users).await;
+            }
             report(core, None, r);
             emit_identities(core).await;
             // Also after a failure: whatever the store says now is applied.
@@ -245,6 +258,13 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
                 }
                 spawn_device(core, &device, Apply::Always);
             }
+            Err(e) => failed(core, Some(&device), e),
+        },
+        CertCommand::StopTrusting(device) => match stop_trusting(core, &device).await {
+            Ok(()) if core.state_of(&device) == RunState::Running => {
+                spawn_device(core, &device, Apply::Withdraw);
+            }
+            Ok(()) => {}
             Err(e) => failed(core, Some(&device), e),
         },
         CertCommand::Check(device) => spawn_device(core, &device, Apply::CheckOnly),
@@ -380,21 +400,80 @@ pub(crate) async fn ensure_trusted(core: &SharedCore, device: &str) -> Result<()
 /// gets it installed again by itself after a boot. Play Store devices are
 /// never recorded.
 async fn record_install(core: &SharedCore, device: &str) -> Result<(), UserError> {
-    let mut avd = devices::find_avd(core, device)?;
+    let avd = devices::find_avd(core, device)?;
     if avd.meta.kind != DeviceKind::Research || avd.meta.ca_installed {
         return Ok(());
     }
-    tokio::task::spawn_blocking(move || aemu_avd::update_meta(&mut avd, |m| m.ca_installed = true))
+    set_installed(avd, true).await.map_err(|details| {
+        uerr(
+            "Couldn't save that the certificate was installed",
+            "It is not installed again by itself after the device restarts. Check that the app's data folder is writable.",
+            details,
+        )
+    })
+}
+
+/// `StopTrusting`: the record of the user's install is cleared (Research
+/// devices only).
+async fn stop_trusting(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let avd = devices::find_avd(core, device)?;
+    let title = format!(
+        "Couldn't stop trusting the certificate on {}",
+        avd.display_name
+    );
+    if avd.meta.kind != DeviceKind::Research {
+        return Err(uerr(
+            title,
+            "Remove the certificate in Android's Settings (Encryption & credentials, User credentials).",
+            crate::NO_ROOT,
+        ));
+    }
+    set_installed(avd, false).await.map_err(|details| {
+        uerr(
+            title,
+            "Check that the app's data folder is writable.",
+            details,
+        )
+    })
+}
+
+/// After a revoke: devices that used the identity no longer get a
+/// certificate installed by themselves (a new default would otherwise be
+/// installed where the user meant to take the old one off). `users` were
+/// read before the revoke. A failure is logged; those devices still have
+/// the revoked certificate removed.
+async fn forget_installs(core: &SharedCore, users: Vec<String>) {
+    for id in users {
+        let Ok(avd) = devices::find_avd(core, &id) else {
+            continue;
+        };
+        if !avd.meta.ca_installed {
+            continue;
+        }
+        if let Err(e) = set_installed(avd, false).await {
+            tracing::warn!(device = %id, "couldn't forget the certificate install: {e}");
+        }
+    }
+}
+
+/// The Research devices whose identity is `identity` (their own, or the
+/// default they follow).
+fn devices_using(core: &SharedCore, identity: &str) -> Vec<String> {
+    let settings = core.settings();
+    aemu_avd::list_avds(&core.paths.avd_home)
+        .into_iter()
+        .filter(|a| a.meta.kind == DeviceKind::Research)
+        .filter(|a| identity_for(&settings, &a.id) == Some(identity))
+        .map(|a| a.id)
+        .collect()
+}
+
+/// Saves `ca_installed` in the device's `aemu.toml` (on a blocking thread).
+async fn set_installed(mut avd: aemu_avd::Avd, on: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || aemu_avd::update_meta(&mut avd, |m| m.ca_installed = on))
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()))
-        .map_err(|details| {
-            uerr(
-                "Couldn't save that the certificate was installed",
-                "It is not installed again by itself after the device restarts. Check that the app's data folder is writable.",
-                details,
-            )
-        })
 }
 
 /// Runs `f` on the identity store on a blocking thread, opening the store
@@ -742,6 +821,9 @@ enum Apply {
     /// rotated, removed) are removed; its own is kept only if it already
     /// trusts it.
     NoNew,
+    /// The user stopped trusting the certificate on the device: every
+    /// certificate of ours goes, its own too.
+    Withdraw,
 }
 
 /// The detail of a device whose certificate was installed again after it
@@ -1029,7 +1111,8 @@ async fn device_task_noted(
         );
     // Without the user's choice the device keeps its own certificate only
     // if it already trusts it; nothing is pushed.
-    let (push_mine, wanted) = if apply == Apply::NoNew && !trusted {
+    // After Stop trusting it keeps none.
+    let (push_mine, wanted) = if (apply == Apply::NoNew && !trusted) || apply == Apply::Withdraw {
         (None, Vec::new())
     } else {
         (mine, wanted)
@@ -1042,7 +1125,7 @@ async fn device_task_noted(
         Apply::CheckOnly => false,
         Apply::IfNeeded | Apply::AfterBoot => extra || (mine.is_some() && !trusted),
         Apply::Always => mine.is_some() || extra,
-        Apply::NoNew => extra,
+        Apply::NoNew | Apply::Withdraw => extra,
     };
     if apply == Apply::NoNew && mine.is_some() && !trusted {
         tracing::info!(

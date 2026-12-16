@@ -487,6 +487,103 @@ fn revoke_removes_from_running_devices_and_refuses_signing() {
 }
 
 #[test]
+fn stop_trusting_removes_the_certificate_and_it_stays_off_after_a_boot() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    assert_eq!(device_cert(&mut h, &id, 1).0, TRUSTED);
+    h.send(certs(CertCommand::StopTrusting(id.clone())));
+    let (status, _, _, _) = device_cert(&mut h, &id, 2);
+    assert_eq!(status, CertStatus::NotTrusted);
+    assert!(!install_recorded(&h, &id), "the choice is withdrawn");
+    assert_eq!(injects(&dev), 1, "removed: {:?}", dev.calls());
+    // A cold boot brings nothing back.
+    h.send(Command::RestartDevice(id.clone()));
+    h.wait_state(&id, |s| *s == RunState::Stopped);
+    h.wait_state(&id, |s| *s == RunState::Running);
+    assert_eq!(device_cert(&mut h, &id, 3).0, CertStatus::NotTrusted);
+    h.drain(std::time::Duration::from_millis(300));
+    assert_eq!(injects(&dev), 1, "{:?}", dev.calls());
+    assert!(
+        !h.seen.iter().any(|e| matches!(e, Event::CertFailed { .. })),
+        "no error"
+    );
+}
+
+#[test]
+fn stop_trusting_a_stopped_device_only_forgets_the_install() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    dev.reset();
+    h.with_adb(&dev.rules());
+    set_default(&h, &a.id);
+    let id = h.create_kind("Phone", DeviceKind::Research);
+    record_install(&h, &id);
+    h.start(h.options(RUN_FOREVER));
+    h.send(certs(CertCommand::StopTrusting(id.clone())));
+    let end = std::time::Instant::now() + WAIT;
+    while install_recorded(&h, &id) {
+        assert!(std::time::Instant::now() < end, "record not cleared");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    h.drain(std::time::Duration::from_millis(300));
+    assert!(dev.calls().is_empty(), "{:?}", dev.calls());
+    assert!(
+        !h.seen.iter().any(|e| matches!(e, Event::CertFailed { .. })),
+        "no error"
+    );
+}
+
+#[test]
+fn stop_trusting_is_refused_on_a_play_store_device() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    h.with_adb(&dev.rules());
+    let id = h.running(DeviceKind::PlayStore);
+    h.send(certs(CertCommand::StopTrusting(id.clone())));
+    let (device, error) = cert_failed(&mut h);
+    assert_eq!(device.as_deref(), Some(id.as_str()));
+    assert!(error.next_step.contains("Settings"), "{error:?}");
+    assert!(dev.calls().is_empty(), "{:?}", dev.calls());
+}
+
+#[test]
+fn revoking_an_identity_forgets_the_install_on_the_devices_that_used_it() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let b = new_identity(&h, "Other");
+    let id = running_research(&mut h, &dev, &a, &[&a]);
+    assert_eq!(device_cert(&mut h, &id, 1).0, TRUSTED);
+    // A second device that uses its own identity, also recorded.
+    let other = h.create_kind("Second", DeviceKind::Research);
+    record_install(&h, &other);
+    h.send(certs(CertCommand::AssignDevice {
+        device: other.clone(),
+        identity: Some(b.id.clone()),
+    }));
+    let want = other.clone();
+    identities(&mut h, |l| l.iter().any(|i| i.devices.contains(&want)));
+    h.send(certs(CertCommand::Revoke(a.id.clone())));
+    identities(&mut h, |l| {
+        l.iter().any(|i| i.status == IdentityStatus::Revoked)
+    });
+    assert!(
+        !install_recorded(&h, &id),
+        "the default's user is forgotten"
+    );
+    assert!(install_recorded(&h, &other), "its own identity stays");
+    // A new default made now is not installed on the device by itself.
+    assert_eq!(device_cert(&mut h, &id, 2).0, CertStatus::NotTrusted);
+    h.send(certs(CertCommand::SetDefault(b.id.clone())));
+    let (status, _, identity, _) = device_cert(&mut h, &id, 3);
+    assert_eq!(identity.as_deref(), Some(b.id.as_str()));
+    assert_eq!(status, CertStatus::NotTrusted);
+}
+
+#[test]
 fn assign_device_overrides_default() {
     let mut h = Harness::new();
     let dev = FakeDevice::new(&h);

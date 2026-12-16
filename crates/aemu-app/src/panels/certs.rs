@@ -28,6 +28,22 @@ pub const GUIDE_LABEL: &str = "Install guide";
 pub const VERIFY_LABEL: &str = "Verify";
 /// After an install that worked: Chrome keeps its trust decisions.
 pub const RESTART_NOTE: &str = "Restart the browser or app to pick up the new certificate.";
+/// Research devices: withdraw the choice that Install (or the proxy) made.
+pub const STOP_LABEL: &str = "Stop trusting on this device";
+/// The question before Stop trusting.
+pub const STOP_CONFIRM: &str = "Stop trusting the proxy's certificate on this device? It is removed now and not installed again after a restart. Turning the proxy on installs it again.";
+pub const STOP_YES: &str = "Stop trusting";
+/// After Stop trusting on a running device.
+pub const STOPPED_NOTE: &str =
+    "This device no longer trusts the proxy's certificate and won't get it again after a restart.";
+/// After Stop trusting on a stopped device (it holds no certificate while
+/// stopped: the install lasts until the device stops).
+pub const STOPPED_OFF_NOTE: &str =
+    "This device won't get the proxy's certificate again when it starts.";
+/// Install and Re-apply on a Research device: the choice is kept.
+const INSTALL_HOVER: &str = "Installs the certificate now and again after every restart of this device, until you choose Stop trusting on this device";
+const STOP_HOVER: &str =
+    "Remove the proxy's certificate from this device and don't install it again after a restart";
 /// Verify needs the proxy (it watches for the check page).
 pub const VERIFY_NEEDS_PROXY: &str = "Turn the proxy on to verify";
 pub const CERT_NOT_RUNNING: &str = "Start the device first";
@@ -54,6 +70,7 @@ const NOT_CHECKED: &str = "Not checked yet";
 const INSTALLING: &str = "Installing the certificate…";
 const VERIFYING: &str = "Opening the check page in the device's browser…";
 const GUIDING: &str = "Copying the certificate to the device and opening Settings…";
+const WITHDRAWING: &str = "Removing the certificate from the device…";
 /// Characters of a core text shown.
 const TEXT_CHARS: usize = 500;
 
@@ -145,6 +162,18 @@ pub enum Busy {
     Install,
     Verify,
     Guide,
+    /// Stop trusting on a running device.
+    Withdraw,
+}
+
+/// The main action's hover text.
+fn primary_hover(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::PlayStore => {
+            "Copy the certificate to the device's Download folder, open Settings and show the steps"
+        }
+        DeviceKind::Research => INSTALL_HOVER,
+    }
 }
 
 /// Whether Install, Re-apply or the guide can be used.
@@ -185,6 +214,8 @@ pub struct CertSection {
     /// The warning showed in the last pass (the section opens when it
     /// appears, not again while it stays).
     warned: bool,
+    /// Stop trusting was pressed: the question shows.
+    confirm_stop: bool,
 }
 
 impl CertSection {
@@ -194,6 +225,9 @@ impl CertSection {
         let was = self.busy.take();
         if was == Some(Busy::Install) && is_trusted(&status) {
             self.note = Some(RESTART_NOTE);
+        }
+        if was == Some(Busy::Withdraw) {
+            self.note = Some(STOPPED_NOTE);
         }
         self.status = Some(status);
     }
@@ -222,6 +256,48 @@ impl CertSection {
     /// The device stopped: nothing is under way any more.
     pub fn device_stopped(&mut self) {
         self.busy = None;
+    }
+
+    /// Stop trusting (Research devices), behind a question. A running
+    /// device shows the spinner until its new status; a stopped one has no
+    /// certificate to remove, so the note shows at once.
+    fn stop_trusting(&mut self, ui: &mut Ui, id: &str, d: DeviceFacts, out: &mut Vec<Command>) {
+        if !self.confirm_stop {
+            let available = if self.busy.is_some() {
+                Err(CERT_BUSY)
+            } else {
+                Ok(())
+            };
+            if button(ui, STOP_LABEL, STOP_HOVER, available) {
+                self.confirm_stop = true;
+            }
+            return;
+        }
+        let mut answer = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(Label::new(STOP_CONFIRM).wrap());
+            if ui.button(STOP_YES).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+        match answer {
+            Some(true) => {
+                self.confirm_stop = false;
+                let command = CertCommand::StopTrusting(id.to_string());
+                if d.running {
+                    self.start(Busy::Withdraw, command, out);
+                } else {
+                    self.error = None;
+                    self.note = Some(STOPPED_OFF_NOTE);
+                    out.push(Command::Certs(command));
+                }
+            }
+            Some(false) => self.confirm_stop = false,
+            None => {}
+        }
     }
 
     /// The identity device `id` chose itself (`None`: the default).
@@ -273,15 +349,7 @@ impl CertSection {
     fn primary_button(&mut self, ui: &mut Ui, id: &str, d: DeviceFacts, out: &mut Vec<Command>) {
         let (label, busy, command) = self.primary(id, d.kind);
         let available = action_availability(d.running, self.busy.is_some());
-        let hover = match d.kind {
-            DeviceKind::PlayStore => {
-                "Copy the certificate to the device's Download folder, open Settings and show the steps"
-            }
-            DeviceKind::Research => {
-                "Install the proxy's certificate as a system CA (needs root; lasts until the device restarts)"
-            }
-        };
-        if button(ui, label, hover, available) {
+        if button(ui, label, primary_hover(d.kind), available) {
             self.start(busy, command, out);
         }
     }
@@ -298,6 +366,7 @@ impl CertSection {
                         Busy::Install => INSTALLING,
                         Busy::Verify => VERIFYING,
                         Busy::Guide => GUIDING,
+                        Busy::Withdraw => WITHDRAWING,
                     },
                 );
             });
@@ -395,6 +464,9 @@ impl CertSection {
         // what is under way).
         if !busy && let Err(reason) = verify {
             muted(ui, reason);
+        }
+        if d.kind == DeviceKind::Research {
+            self.stop_trusting(ui, id, d, out);
         }
         self.outcome(ui);
         if d.kind == DeviceKind::PlayStore {
@@ -792,5 +864,71 @@ mod tests {
         s.identities[1].devices = vec!["d".into()];
         let texts = drawn(&mut s, research(true));
         assert!(texts.iter().any(|t| t == "Work"), "{texts:?}");
+    }
+
+    #[test]
+    fn the_install_hover_says_it_lasts_until_stop_trusting() {
+        let hover = primary_hover(DeviceKind::Research);
+        assert_eq!(
+            hover,
+            "Installs the certificate now and again after every restart of this device, until you choose Stop trusting on this device"
+        );
+        assert!(hover.contains(STOP_LABEL));
+        assert!(!primary_hover(DeviceKind::PlayStore).contains(STOP_LABEL));
+    }
+
+    #[test]
+    fn stop_trusting_asks_first_then_sends_the_command() {
+        let mut s = opened();
+        s.set_status(view(
+            CertStatus::Trusted(TrustStore::System),
+            CertCurrency::Current,
+        ));
+        // The first click only asks.
+        assert!(click(&mut s, research(false), STOP_LABEL).is_empty());
+        let texts = drawn(&mut s, research(false));
+        assert!(texts.iter().any(|t| t == STOP_CONFIRM), "{texts:?}");
+        // Cancel: nothing sent, the question goes.
+        assert!(click(&mut s, research(false), "Cancel").is_empty());
+        assert!(!drawn(&mut s, research(false)).contains(&STOP_CONFIRM.to_owned()));
+        // Asked again and confirmed: the command, the spinner, then the note.
+        click(&mut s, research(false), STOP_LABEL);
+        let out = click(&mut s, research(false), STOP_YES);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Certs(CertCommand::StopTrusting(d))] if d == "d"
+            ),
+            "{out:?}"
+        );
+        assert!(!drawn(&mut s, research(false)).contains(&STOP_CONFIRM.to_owned()));
+        s.set_status(view(CertStatus::NotTrusted, CertCurrency::Current));
+        let texts = drawn(&mut s, research(false));
+        assert!(texts.iter().any(|t| t == STOPPED_NOTE), "{texts:?}");
+    }
+
+    #[test]
+    fn stop_trusting_a_stopped_device_says_it_wont_come_back() {
+        let mut s = opened();
+        let stopped = DeviceFacts {
+            running: false,
+            ..research(false)
+        };
+        click(&mut s, stopped, STOP_LABEL);
+        let out = click(&mut s, stopped, STOP_YES);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Certs(CertCommand::StopTrusting(_))]
+        ));
+        // No status comes from a stopped device: the note shows at once.
+        let texts = drawn(&mut s, stopped);
+        assert!(texts.iter().any(|t| t == STOPPED_OFF_NOTE), "{texts:?}");
+    }
+
+    #[test]
+    fn play_store_devices_have_no_stop_trusting() {
+        let mut s = opened();
+        let texts = drawn(&mut s, play(true));
+        assert!(!texts.iter().any(|t| t == STOP_LABEL), "{texts:?}");
     }
 }
