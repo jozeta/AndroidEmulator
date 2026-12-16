@@ -29,6 +29,8 @@ fn main() -> eframe::Result {
         println!("AndroidEmulator {}", aemu_platform::app_version());
         return Ok(());
     }
+    // The proxy's connections need more than macOS's default 256 files.
+    aemu_platform::raise_open_file_limit();
     let paths = match AppPaths::resolve() {
         Ok(paths) => paths,
         Err(e) => {

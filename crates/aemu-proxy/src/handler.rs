@@ -20,10 +20,11 @@ use rustls::server::ClientHello;
 use time::OffsetDateTime;
 
 use crate::check::{self, Checks, is_check_host};
-use crate::dest::{Policy, Refusal};
+use crate::dest::{Policy, Refusal, ResolveError};
 use crate::flow::{FlowId, FlowState, Header, NewFlow, Protocol, Side, Transport};
 use crate::store::FlowStore;
 use crate::tee::{End, tee_body, tee_body_then};
+use crate::upstream::Upstream;
 
 /// The label a `TlsRejected` flow is shown with, picked when drawn from the
 /// device's current trust: on Android 17 (API 37) and later with our CA in
@@ -45,6 +46,8 @@ pub(crate) struct ListenerCtx {
     /// Milliseconds an intercepted TLS connection may stay without a
     /// request (shared with the engine, so a change applies at once).
     pub tls_timeout_ms: Arc<AtomicU64>,
+    /// Whether an upstream proxy is set (then it resolves names, not us).
+    upstream: Arc<Upstream>,
     /// Our relay's socket (as hudsucker sees the client) → the connection.
     conns: Mutex<HashMap<SocketAddr, Conn>>,
     /// Intercepted TLS connections that haven't sent a request yet.
@@ -55,8 +58,27 @@ pub(crate) struct ListenerCtx {
 #[derive(Debug, Clone)]
 struct Conn {
     id: u64,
-    connect_host: Option<String>,
+    tunnel: Option<Tunnel>,
 }
+
+/// A CONNECT on this connection.
+#[derive(Debug, Clone)]
+struct Tunnel {
+    host: String,
+    port: u16,
+    /// The checked `ip:port` hudsucker was given instead of the name
+    /// (what its raw tunnel connects to).
+    pinned: Option<String>,
+    started: OffsetDateTime,
+    /// TLS or HTTP was seen inside, so its flows show it.
+    inspected: bool,
+}
+
+/// Where a check-host CONNECT is pinned: port 0 never accepts, so a raw
+/// tunnel to the check host fails at once and no lookup happens.
+const CHECK_HOST_SINK: &str = "127.0.0.1:0";
+
+const WSS_TEXT: &str = "WebSocket over TLS isn't supported through the proxy yet";
 
 #[derive(Debug)]
 struct PendingTls {
@@ -76,6 +98,7 @@ impl ListenerCtx {
         policy: Arc<Policy>,
         checks: Arc<Checks>,
         tls_timeout_ms: Arc<AtomicU64>,
+        upstream: Arc<Upstream>,
     ) -> ListenerCtx {
         ListenerCtx {
             device,
@@ -83,6 +106,7 @@ impl ListenerCtx {
             policy,
             checks,
             tls_timeout_ms,
+            upstream,
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
@@ -95,18 +119,21 @@ impl ListenerCtx {
             relay,
             Conn {
                 id: conn,
-                connect_host: None,
+                tunnel: None,
             },
         );
     }
 
-    /// The connection is gone: a TLS interception without a request is
-    /// recorded now.
+    /// The connection is gone: a TLS interception without a request, and
+    /// a tunnel that carried neither TLS nor HTTP, are recorded now.
     pub fn closed(&self, relay: SocketAddr, conn: u64) {
-        lock(&self.conns).remove(&relay);
+        let gone = lock(&self.conns).remove(&relay);
         let pending = lock(&self.pending).remove(&conn);
         if let Some(p) = pending {
             self.record_rejected(conn, p);
+        }
+        if let Some(t) = gone.and_then(|c| c.tunnel).filter(|t| !t.inspected) {
+            self.record_raw_tunnel(conn, t);
         }
     }
 
@@ -120,10 +147,46 @@ impl ListenerCtx {
         lock(&self.conns).get(&relay).cloned()
     }
 
-    fn set_connect_host(&self, relay: SocketAddr, host: &str) {
+    fn set_tunnel(&self, relay: SocketAddr, tunnel: Tunnel) {
         if let Some(c) = lock(&self.conns).get_mut(&relay) {
-            c.connect_host = Some(host.to_string());
+            c.tunnel = Some(tunnel);
         }
+    }
+
+    /// TLS or HTTP showed up inside the connection's tunnel.
+    fn inspected(&self, relay: SocketAddr) {
+        if let Some(t) = lock(&self.conns)
+            .get_mut(&relay)
+            .and_then(|c| c.tunnel.as_mut())
+        {
+            t.inspected = true;
+        }
+    }
+
+    fn record_raw_tunnel(&self, conn: u64, t: Tunnel) {
+        tracing::debug!(host = %t.host, "a tunnel that wasn't inspected ended");
+        let state = if is_check_host(&t.host) {
+            FlowState::Error(
+                "The proxy refused it: a tunnel to the check host that isn't TLS".into(),
+            )
+        } else {
+            FlowState::Complete
+        };
+        let id = self.store.begin(
+            NewFlow {
+                started: t.started,
+                device: self.device.clone(),
+                conn,
+                method: "CONNECT".into(),
+                scheme: "tunnel".into(),
+                host: t.host,
+                path: String::new(),
+                protocol: None,
+                transport: Transport::Tcp,
+            },
+            Vec::new(),
+        );
+        self.store.finish(id, state);
     }
 
     fn start_pending(self: &Arc<Self>, conn: u64, host: String) {
@@ -251,17 +314,49 @@ fn headers_of(map: &http::HeaderMap) -> Vec<Header> {
         .collect()
 }
 
-/// `true` for a WebSocket upgrade request (hudsucker passes those through).
+/// `true` for a WebSocket upgrade request, read byte for byte like
+/// hyper-tungstenite does (so values that aren't valid text count too).
 fn is_upgrade<B>(req: &Request<B>) -> bool {
-    let has = |name: http::header::HeaderName, word: &str| {
+    let has = |name: http::header::HeaderName, word: &[u8]| {
         req.headers().get_all(name).iter().any(|v| {
-            v.to_str().is_ok_and(|s| {
-                s.split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case(word))
-            })
+            v.as_bytes()
+                .split(|b| *b == b',')
+                .any(|part| part.trim_ascii().eq_ignore_ascii_case(word))
         })
     };
-    has(http::header::CONNECTION, "upgrade") && has(http::header::UPGRADE, "websocket")
+    has(http::header::CONNECTION, b"upgrade") && has(http::header::UPGRADE, b"websocket")
+}
+
+/// `uri` with its authority replaced by `authority` (scheme and path kept).
+fn with_authority(uri: &http::Uri, authority: &str) -> Option<http::Uri> {
+    let mut parts = uri.clone().into_parts();
+    parts.authority = Some(authority.parse().ok()?);
+    if parts.scheme.is_none() {
+        parts.scheme = Some(http::uri::Scheme::HTTP);
+    }
+    if parts.path_and_query.is_none() {
+        parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/"));
+    }
+    http::Uri::from_parts(parts).ok()
+}
+
+/// `host:port` for a URI authority (IPv6 in brackets).
+fn authority_text(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// A flow's text for a refused or failed lookup.
+fn resolve_refusal(e: &ResolveError) -> String {
+    match e {
+        ResolveError::Refused(r) => r.text().to_string(),
+        ResolveError::Lookup(e) => {
+            format!("The proxy refused it: the name could not be resolved ({e})")
+        }
+    }
 }
 
 /// An error and its causes, one line (no request data in it).
@@ -290,9 +385,19 @@ impl FlowHandler {
     }
 
     fn refuse(&self, conn: u64, target: &Target, method: &Method, r: Refusal) -> Response<Body> {
-        tracing::info!(host = %target.host, "refused a destination on this computer");
+        self.refuse_with(conn, target, method, r.text().into())
+    }
+
+    fn refuse_with(
+        &self,
+        conn: u64,
+        target: &Target,
+        method: &Method,
+        text: String,
+    ) -> Response<Body> {
+        tracing::debug!(host = %target.host, "refused a destination");
         self.ctx
-            .record_local(conn, target, method, FlowState::Error(r.text().into()));
+            .record_local(conn, target, method, FlowState::Error(text));
         check::plain(
             StatusCode::FORBIDDEN,
             "AndroidEmulator's proxy refused this destination: it is this computer or a link-local address.\n",
@@ -303,28 +408,99 @@ impl FlowHandler {
         &mut self,
         relay: SocketAddr,
         conn: u64,
-        req: Request<Body>,
+        mut req: Request<Body>,
     ) -> RequestOrResponse {
         let Some(target) = Target::of(&req) else {
-            return req.into();
+            return check::plain(StatusCode::BAD_REQUEST, "The CONNECT names no host.\n").into();
         };
         let method = req.method().clone();
         if let Err(r) = self.ctx.policy.check_host(&target.host, target.port) {
             return self.refuse(conn, &target, &method, r).into();
         }
-        // A CONNECT whose tunnel turns out not to be TLS or HTTP is relayed
-        // by hudsucker straight to the host, so check its addresses now.
-        // The check host is never resolved.
-        if !is_check_host(&target.host)
-            && let Err(r) = self
-                .ctx
-                .policy
-                .check_resolved(&target.host, target.port)
-                .await
-        {
-            return self.refuse(conn, &target, &method, r).into();
+        // A tunnel that turns out to be neither TLS nor HTTP is relayed by
+        // hudsucker straight to the CONNECT's authority: pin it to the
+        // address we checked (no second lookup). The check host is pinned
+        // to a port that never answers and is never resolved. With an
+        // upstream proxy, names are its to resolve (the literal check
+        // above still applies).
+        let pinned = if is_check_host(&target.host) {
+            Some(CHECK_HOST_SINK.to_string())
+        } else if self.ctx.upstream.via_proxy() {
+            None
+        } else {
+            match self.ctx.policy.resolve(&target.host, target.port).await {
+                Ok(addrs) => addrs.first().map(ToString::to_string),
+                Err(e) => {
+                    return self
+                        .refuse_with(conn, &target, &method, resolve_refusal(&e))
+                        .into();
+                }
+            }
+        };
+        if let Some(p) = &pinned {
+            match p.parse::<http::Uri>() {
+                Ok(uri) => *req.uri_mut() = uri,
+                Err(_) => {
+                    return check::plain(StatusCode::BAD_REQUEST, "The CONNECT names no host.\n")
+                        .into();
+                }
+            }
         }
-        self.ctx.set_connect_host(relay, &target.host);
+        self.ctx.set_tunnel(
+            relay,
+            Tunnel {
+                host: target.host,
+                port: target.port,
+                pinned,
+                started: OffsetDateTime::now_utc(),
+                inspected: false,
+            },
+        );
+        req.into()
+    }
+
+    /// A WebSocket upgrade: hudsucker connects it itself (not through our
+    /// connector), so it goes to a checked address. Not inspected (M3b);
+    /// over TLS it isn't supported yet.
+    async fn on_upgrade(
+        &self,
+        conn: u64,
+        target: &Target,
+        mut req: Request<Body>,
+    ) -> RequestOrResponse {
+        let method = req.method().clone();
+        if target.scheme == "https" || target.scheme == "wss" {
+            self.ctx
+                .record_local(conn, target, &method, FlowState::Error(WSS_TEXT.into()));
+            return check::plain(
+                StatusCode::NOT_IMPLEMENTED,
+                "WebSocket over TLS isn't supported through AndroidEmulator's proxy yet.\n",
+            )
+            .into();
+        }
+        if !self.ctx.upstream.via_proxy() {
+            let addrs = match self.ctx.policy.resolve(&target.host, target.port).await {
+                Ok(addrs) => addrs,
+                Err(e) => {
+                    return self
+                        .refuse_with(conn, target, &method, resolve_refusal(&e))
+                        .into();
+                }
+            };
+            // The client's Host header stays; only where we connect changes.
+            let pinned = addrs
+                .first()
+                .and_then(|a| with_authority(req.uri(), &a.to_string()));
+            match pinned {
+                Some(uri) => *req.uri_mut() = uri,
+                None => {
+                    return check::plain(StatusCode::BAD_REQUEST, "The request names no host.\n")
+                        .into();
+                }
+            }
+        }
+        self.ctx
+            .record_local(conn, target, &method, FlowState::Complete);
         req.into()
     }
 
@@ -393,6 +569,19 @@ impl HttpHandler for FlowHandler {
             return self.on_connect(hctx.client_addr, conn.id, req).await;
         }
         self.ctx.request_seen(conn.id);
+        self.ctx.inspected(hctx.client_addr);
+        let mut req = req;
+        // hudsucker gives HTTP/1 requests inside a tunnel the CONNECT's
+        // (pinned) authority: put the name back, so upstream TLS checks it
+        // and the connector checks its addresses again.
+        if let Some(t) = &conn.tunnel
+            && let Some(pinned) = &t.pinned
+            && req.version() != Version::HTTP_2
+            && req.uri().authority().is_some_and(|a| a.as_str() == pinned)
+            && let Some(uri) = with_authority(req.uri(), &authority_text(&t.host, t.port))
+        {
+            *req.uri_mut() = uri;
+        }
         let Some(target) = Target::of(&req) else {
             return check::plain(StatusCode::BAD_REQUEST, "The request names no host.\n").into();
         };
@@ -404,19 +593,7 @@ impl HttpHandler for FlowHandler {
             return self.refuse(conn.id, &target, &method, r).into();
         }
         if is_upgrade(&req) {
-            // hudsucker connects WebSocket upgrades itself (not through our
-            // connector): check the addresses now. Not inspected (M3b).
-            if let Err(r) = self
-                .ctx
-                .policy
-                .check_resolved(&target.host, target.port)
-                .await
-            {
-                return self.refuse(conn.id, &target, &method, r).into();
-            }
-            self.ctx
-                .record_local(conn.id, &target, &method, FlowState::Complete);
-            return req.into();
+            return self.on_upgrade(conn.id, &target, req).await;
         }
         let id = self.ctx.store.begin(
             target.new_flow(&self.ctx, conn.id, &method),
@@ -466,10 +643,11 @@ impl HttpHandler for FlowHandler {
 
     async fn should_intercept_tls(&mut self, hctx: &HttpContext, hello: ClientHello<'_>) -> bool {
         if let Some(conn) = self.ctx.conn(hctx.client_addr) {
+            self.ctx.inspected(hctx.client_addr);
             let host = hello
                 .server_name()
                 .map(str::to_string)
-                .or(conn.connect_host)
+                .or(conn.tunnel.map(|t| t.host))
                 .unwrap_or_default();
             self.ctx.start_pending(conn.id, host);
         }
@@ -492,6 +670,25 @@ mod tests {
         assert!(is_upgrade(&req));
         let plain = Request::builder().uri("http://h/").body(()).unwrap();
         assert!(!is_upgrade(&plain));
+    }
+
+    /// hyper-tungstenite reads the raw bytes, so a value that isn't valid
+    /// text must still count, or an upgrade would slip past the checks.
+    #[test]
+    fn obs_text_connection_header_is_still_an_upgrade() {
+        let req = Request::builder()
+            .uri("http://h/")
+            .header(
+                "connection",
+                http::HeaderValue::from_bytes(b"\xff\xfe, Upgrade").unwrap(),
+            )
+            .header(
+                "upgrade",
+                http::HeaderValue::from_bytes(b"websocket, \x80x").unwrap(),
+            )
+            .body(())
+            .unwrap();
+        assert!(is_upgrade(&req));
     }
 
     #[test]

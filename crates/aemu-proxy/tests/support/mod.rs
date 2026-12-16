@@ -286,6 +286,51 @@ pub async fn connect_proxy() -> Server {
     Server { port, hits }
 }
 
+/// A raw TCP echo server on 127.0.0.1; `hits` counts connections.
+pub async fn echo_server() -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicU64::new(0));
+    let h = Arc::clone(&hits);
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                continue;
+            };
+            h.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (mut r, mut w) = tcp.into_split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    Server { port, hits }
+}
+
+/// Sends `head` on a new connection to the proxy and reads its reply head.
+pub async fn raw_request(proxy_port: u16, head: &str) -> (TcpStream, String) {
+    let mut tcp = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    let reply = read_head(&mut tcp).await;
+    (tcp, reply)
+}
+
+/// Reads up to the end of a response head (or EOF), at most 5 s.
+pub async fn read_head<S: tokio::io::AsyncRead + Unpin>(io: &mut S) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 16384 {
+            match io.read(&mut byte).await {
+                Ok(1) => head.push(byte[0]),
+                _ => break,
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&head).to_string()
+}
+
 /// Polls `f` until it gives `Some`, for at most `secs` seconds.
 pub async fn eventually<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);

@@ -38,8 +38,16 @@ use crate::upstream::{Upstream, UpstreamConfig, UpstreamConnector};
 
 /// Accept events waiting for the core; beyond it new ones are dropped.
 const ACCEPT_QUEUE: usize = 1024;
-/// Client connections one listener serves at once; more are closed.
-const MAX_CONNECTIONS: usize = 1024;
+/// The accept loop's pause after an accept error (EMFILE, ENFILE).
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// h2 pings towards the device, and how long an answer may take.
+const H2_KEEPALIVE: Duration = Duration::from_secs(30);
+const H2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Client connections all listeners together serve at once; more are
+/// closed at accept.
+const MAX_CONNECTIONS_TOTAL: usize = 256;
+/// Client connections one listener serves at once.
+const MAX_CONNECTIONS_PER_LISTENER: usize = 128;
 /// A connection with no byte either way for this long is closed.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// A client has this long to send a request's headers.
@@ -90,6 +98,10 @@ struct EngineInner {
     next_conn: AtomicU64,
     tls_timeout_ms: Arc<AtomicU64>,
     listeners: Mutex<HashMap<String, Running>>,
+    /// Client connections open over all listeners, and the budgets.
+    active_total: Arc<AtomicUsize>,
+    limit_total: AtomicUsize,
+    limit_listener: AtomicUsize,
 }
 
 struct Running {
@@ -136,6 +148,9 @@ impl ProxyEngine {
                 next_conn: AtomicU64::new(1),
                 tls_timeout_ms: Arc::new(AtomicU64::new(millis(TLS_REJECT_TIMEOUT))),
                 listeners: Mutex::new(HashMap::new()),
+                active_total: Arc::new(AtomicUsize::new(0)),
+                limit_total: AtomicUsize::new(MAX_CONNECTIONS_TOTAL),
+                limit_listener: AtomicUsize::new(MAX_CONNECTIONS_PER_LISTENER),
             }),
         };
         (engine, accept_rx)
@@ -184,6 +199,7 @@ impl ProxyEngine {
             Arc::clone(&inner.policy),
             Arc::clone(&inner.checks),
             Arc::clone(&inner.tls_timeout_ms),
+            Arc::clone(&inner.upstream),
         ));
         let token = CancellationToken::new();
         let proxy = Proxy::builder()
@@ -209,7 +225,7 @@ impl ProxyEngine {
             device: device.to_string(),
             ctx: Arc::clone(&ctx),
             accept_tx: inner.accept_tx.clone(),
-            next_conn: Arc::clone(inner),
+            engine: Arc::clone(inner),
             token: token.clone(),
         }));
         tracing::info!(port = addr.port(), "proxy listener started");
@@ -295,6 +311,23 @@ impl ProxyEngine {
     pub fn set_os_trust(&self, on: bool) {
         self.inner.upstream.set_os_trust(on);
     }
+
+    /// Test knob: names resolve only through `hosts` (every other name
+    /// fails to resolve), so tests never do a real lookup.
+    #[doc(hidden)]
+    pub fn set_test_hosts(&self, hosts: Vec<(String, Vec<std::net::IpAddr>)>) {
+        self.inner.policy.set_test_hosts(Some(hosts));
+    }
+
+    /// Test knob: the connection budgets (engine-wide, per listener;
+    /// defaults 256 and 128).
+    #[doc(hidden)]
+    pub fn set_connection_limits(&self, total: usize, per_listener: usize) {
+        self.inner.limit_total.store(total, Ordering::SeqCst);
+        self.inner
+            .limit_listener
+            .store(per_listener, Ordering::SeqCst);
+    }
 }
 
 impl Drop for ProxyEngine {
@@ -326,7 +359,9 @@ fn server_builder() -> ServerBuilder<TokioExecutor> {
     b.http2()
         .timer(TokioTimer::new())
         .max_header_list_size(MAX_H2_HEADER_LIST)
-        .max_concurrent_streams(MAX_H2_STREAMS);
+        .max_concurrent_streams(MAX_H2_STREAMS)
+        .keep_alive_interval(H2_KEEPALIVE)
+        .keep_alive_timeout(H2_KEEPALIVE_TIMEOUT);
     b
 }
 
@@ -348,7 +383,7 @@ struct AcceptLoop {
     device: String,
     ctx: Arc<ListenerCtx>,
     accept_tx: mpsc::Sender<AcceptEvent>,
-    next_conn: Arc<EngineInner>,
+    engine: Arc<EngineInner>,
     token: CancellationToken,
 }
 
@@ -362,17 +397,23 @@ async fn accept_loop(l: AcceptLoop) {
         let (client, peer) = match accepted {
             Ok(pair) => pair,
             Err(e) => {
-                // Out of file descriptors and the like: don't spin.
+                // Out of file descriptors (EMFILE, ENFILE) and the like:
+                // don't spin.
                 tracing::warn!(error = %e, "the proxy could not accept a connection");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
                 continue;
             }
         };
-        if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
-            tracing::warn!("too many proxy connections; one was closed");
+        let engine = &l.engine;
+        let total = &engine.active_total;
+        if active.load(Ordering::SeqCst) >= engine.limit_listener.load(Ordering::SeqCst)
+            || total.load(Ordering::SeqCst) >= engine.limit_total.load(Ordering::SeqCst)
+        {
+            tracing::debug!("over the proxy's connection budget; a connection was closed");
+            drop(client);
             continue;
         }
-        let conn = l.next_conn.next_conn.fetch_add(1, Ordering::Relaxed);
+        let conn = engine.next_conn.fetch_add(1, Ordering::Relaxed);
         let _ = l.accept_tx.try_send(AcceptEvent {
             device: l.device.clone(),
             conn,
@@ -380,7 +421,8 @@ async fn accept_loop(l: AcceptLoop) {
             at: Instant::now(),
         });
         active.fetch_add(1, Ordering::SeqCst);
-        let guard = ActiveGuard(Arc::clone(&active));
+        total.fetch_add(1, Ordering::SeqCst);
+        let guard = ActiveGuard(Arc::clone(&active), Arc::clone(total));
         tokio::spawn(relay(
             client,
             l.inner_addr,
@@ -392,11 +434,13 @@ async fn accept_loop(l: AcceptLoop) {
     }
 }
 
-struct ActiveGuard(Arc<AtomicUsize>);
+/// Counts one connection against the listener's and the engine's budget.
+struct ActiveGuard(Arc<AtomicUsize>, Arc<AtomicUsize>);
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+        self.1.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -570,5 +614,53 @@ mod tests {
         drop(engine);
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
+
+    #[test]
+    fn default_budgets() {
+        assert_eq!(
+            (MAX_CONNECTIONS_TOTAL, MAX_CONNECTIONS_PER_LISTENER),
+            (256, 128)
+        );
+    }
+
+    /// Closed at once (EOF), or still open after a moment.
+    async fn closed(tcp: &mut TcpStream) -> bool {
+        let mut buf = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_millis(300), tcp.read(&mut buf)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    async fn open(port: u16) -> TcpStream {
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        // Let the accept loop take it before the next one.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tcp
+    }
+
+    #[tokio::test]
+    async fn connection_budgets_per_listener_and_engine_wide() {
+        let (_dir, engine, a) = engine().await;
+        engine.set_connection_limits(3, 2);
+        let (issuer, expires) = issuer();
+        let b = engine.start_listener("e", issuer, expires).await.unwrap();
+        // Listener a: two fit, the third is over its own budget.
+        let mut a1 = open(a).await;
+        let mut a2 = open(a).await;
+        let mut a3 = open(a).await;
+        assert!(!closed(&mut a1).await && !closed(&mut a2).await);
+        assert!(closed(&mut a3).await, "over the per-listener budget");
+        // Listener b: one fits, then the engine-wide budget (3) is full.
+        let mut b1 = open(b).await;
+        let mut b2 = open(b).await;
+        assert!(!closed(&mut b1).await);
+        assert!(closed(&mut b2).await, "over the engine-wide budget");
+        // A closed connection frees its place.
+        drop(a1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut b3 = open(b).await;
+        assert!(!closed(&mut b3).await);
     }
 }

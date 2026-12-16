@@ -115,38 +115,53 @@ The proxy (one listener per device) is a man-in-the-middle by design: it decrypt
 with leaf certificates signed by the device's CA.
 
 - **Loopback only.** Each listener binds `127.0.0.1` on a free port (a test asserts the bound
-  address). It relays every connection to its own hudsucker instance on a second loopback port,
-  which answers only connections that came through the relay. A listener is stopped, and its live
-  connections are cut, when the device's proxy is turned off or the engine is dropped. Like the adb
-  server, other local users on a shared computer can connect to a running listener.
-- **No way back into the host.** Apps on the device must not reach the host's own services (the
-  private adb server, the emulator's gRPC and console, our listeners) through the proxy. Requests
-  and CONNECTs to loopback (127.0.0.0/8, ::1, `localhost`), the unspecified addresses (0.0.0.0/8,
-  ::), link-local addresses (169.254.0.0/16, fe80::/10, which includes cloud metadata services)
-  and their IPv4-mapped forms are refused with 403 and recorded as refused. Names are resolved by
-  the proxy itself and every address is checked before it connects. Two hudsucker paths connect
-  without our connector (a CONNECT tunnel that carries neither TLS nor HTTP, and WebSocket
-  upgrades); for those the name is looked up and checked first, which leaves a DNS-rebinding race
-  between that lookup and hudsucker's own. With an upstream proxy, names other than `localhost`
-  are resolved by that proxy.
+  address). It relays every connection to its own hudsucker instance on a second loopback port;
+  that inner port answers 403 to any client that didn't come through the relay. A listener is
+  stopped, and its live connections are cut, when the device's proxy is turned off or the engine is
+  dropped. Like the adb server, other local users on a shared computer can connect to a running
+  listener, and device A can use device B's listener (listeners don't check which device connects).
+- **The 10.0.2.2 residual.** The emulator maps the guest's 10.0.2.2 to the host's loopback, so any
+  app on the device reaches host loopback services directly, without the proxy: the private adb
+  server, our listeners and their inner ports, and other devices' listeners. The refusal rule
+  below is therefore defense in depth, not the boundary.
+- **The refusal rule.** Requests, CONNECTs and WebSocket upgrades to loopback (127.0.0.0/8, ::1,
+  `localhost`), the unspecified addresses (0.0.0.0/8, ::), link-local addresses (169.254.0.0/16,
+  fe80::/10, which includes cloud metadata services), their IPv4-mapped forms, and numeric hosts
+  in any form other than a canonical a.b.c.d (`127.1`, `2130706433`, `0x7f.1`, `0177.0.0.1`) are
+  refused with 403 and recorded as refused. Without an upstream proxy, names are resolved by the
+  proxy itself, a failed or slow lookup is refused (fail closed), and every address is checked
+  before it connects. Raw CONNECT tunnels (neither TLS nor HTTP inside) and WebSocket upgrades are
+  connected by hudsucker itself; they are pinned to the address the proxy checked, so there is no
+  second lookup. A raw tunnel to the check host is refused. Raw tunnels are recorded as
+  "Tunnel (not inspected)" flows when they close; WebSocket over TLS isn't supported yet (501).
+- **With an upstream proxy**, names are resolved by the upstream proxy, not checked locally (the
+  literal and numeric checks still apply). Raw tunnels and WebSocket upgrades bypass a configured
+  upstream proxy and connect directly.
+- **Host LAN addresses are not refused.** Services the host exposes on its LAN addresses (for
+  example 192.168.x.y) are reachable through the proxy like any other server.
 - **Leaf certificates.** Each listener has its own leaf key (P-256, in memory only; never the
   CA's key). Leaves carry the Authority Key Identifier, `serverAuth`, the host as a DNS or IP
   name, and never outlive the CA (at most a year). At most 1,000 are cached per listener.
-- **Connection limits.** 1,024 connections per listener; 30 seconds to send request headers;
-  128 KiB and 200 headers per HTTP/1.1 request head; 128 KiB header lists and 128 streams per h2
-  connection; a connection idle for 5 minutes is closed.
+- **Connection limits.** 128 connections per listener and 256 over all listeners (more are closed
+  at accept); the app raises its open-file limit to 10,240 (or the hard limit) at start; 30 seconds
+  to send request headers; 128 KiB and 200 headers per HTTP/1.1 request head; 128 KiB header lists
+  and 128 streams per h2 connection, with a ping every 30 seconds that must be answered within 20;
+  a connection idle for 5 minutes is closed; after an accept error (out of files) the listener
+  pauses 50 ms.
 - **Bodies are forwarded unchanged** (a gzip body stays compressed for the app) and stored raw
   within the flow store's caps; nothing is decoded on the forward path, so a compression bomb
   costs nothing there.
 - **Upstream TLS** uses rustls with aws-lc-rs and the OS trust store, plus an imported upstream CA
   (at most 1 MiB of PEM; a file that can't be used makes every request fail with the reason rather
   than fall back). "Accept invalid upstream certificates" turns certificate checks off for servers
-  (handshake signatures are still checked); it is off by default.
+  (handshake signatures are still checked); it is off by default. A changed upstream setting
+  applies to new upstream connections; idle pooled ones close within 30 seconds, but busy pooled
+  connections persist, so the listeners are restarted when the upstream setting changes.
 - **The check host** `check.androidemulator.invalid` is answered by the proxy itself and never
   resolved or forwarded.
-- **Logs** carry hosts and statuses only, never paths, headers or bodies. hudsucker's own spans
-  hold full URIs; they are INFO-level and the app logs dependencies from WARN, so they don't reach
-  the log file.
+- **Logs** carry hosts and statuses only, never paths, headers or bodies; refusals are logged at
+  debug level. hudsucker's own events and spans hold full URIs, so the app's log filter turns the
+  `hudsucker` target off at every level.
 
 ### Top risks
 

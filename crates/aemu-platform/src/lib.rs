@@ -6,6 +6,7 @@ pub mod disk;
 pub mod host;
 pub mod instance;
 pub mod keystore;
+pub mod limits;
 pub mod paths;
 pub mod process;
 pub mod time;
@@ -19,6 +20,7 @@ pub use keystore::{
     KEYSTORE_SERVICE, KeyStore, KeyStoreError, MAX_SECRET, MemoryKeyStore, OsKeyStore,
     RefusingKeyStore, SecretBytes, valid_account,
 };
+pub use limits::raise_open_file_limit;
 pub use paths::{AppPaths, PlatformError, create_private_file, ensure_private_dir};
 pub use process::reveal_in_file_manager;
 pub use time::local_offset_secs;

@@ -85,20 +85,26 @@ fn open_fresh(dir: &Path) -> io::Result<File> {
 /// failure the app runs without it.
 pub fn init(dir: &Path) -> io::Result<()> {
     let file = open_fresh(dir)?;
-    let targets = OWN_CRATES
-        .iter()
-        .fold(Targets::new().with_default(LevelFilter::WARN), |t, c| {
-            t.with_target(*c, LevelFilter::INFO)
-        });
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_writer(RedactingMakeWriter(Locked(Mutex::new(file)))),
         )
-        .with(targets)
+        .with(targets())
         .try_init()
         .map_err(io::Error::other)
+}
+
+/// INFO for our crates, WARN for dependencies, nothing from hudsucker: its
+/// events and spans carry full request URIs (queries hold tokens).
+fn targets() -> Targets {
+    OWN_CRATES
+        .iter()
+        .fold(Targets::new().with_default(LevelFilter::WARN), |t, c| {
+            t.with_target(*c, LevelFilter::INFO)
+        })
+        .with_target("hudsucker", LevelFilter::OFF)
 }
 
 #[cfg(test)]
@@ -122,6 +128,21 @@ mod tests {
         assert_eq!(read(log_file(&dir, 4)), "start 3");
         assert!(!log_file(&dir, 5).exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn hudsucker_is_never_logged() {
+        use tracing::Level;
+        let t = targets();
+        for level in [Level::ERROR, Level::WARN, Level::INFO, Level::DEBUG] {
+            assert!(!t.would_enable("hudsucker", &level), "{level}");
+            assert!(
+                !t.would_enable("hudsucker::proxy::internal", &level),
+                "{level}"
+            );
+        }
+        assert!(t.would_enable("aemu_proxy", &Level::INFO));
+        assert!(t.would_enable("hyper", &Level::WARN));
     }
 
     #[cfg(unix)]

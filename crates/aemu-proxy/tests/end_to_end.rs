@@ -609,3 +609,202 @@ async fn own_listener_port_is_refused_even_with_loopback_allowed() {
         .unwrap();
     assert_eq!(res.status(), 403);
 }
+
+// ---- Fix round 1: raw tunnels, WebSockets, lookups, numeric hosts ----
+
+fn ws_head(host_port: &str) -> String {
+    format!(
+        "GET http://{host_port}/ws HTTP/1.1\r\nHost: {host_port}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    )
+}
+
+fn connect_head(host: &str, port: u16) -> String {
+    format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n")
+}
+
+fn test_host(name: &str) -> Vec<(String, Vec<std::net::IpAddr>)> {
+    vec![(name.into(), vec!["127.0.0.1".parse().unwrap()])]
+}
+
+#[tokio::test]
+async fn ws_upgrade_to_a_name_resolving_to_loopback_is_refused() {
+    let rig = rig().await;
+    rig.engine.set_allow_loopback(false);
+    let echo = support::echo_server().await;
+    rig.engine.set_test_hosts(test_host("evil.test"));
+    for host in ["evil.test", "localhost."] {
+        let (_tcp, reply) =
+            support::raw_request(rig.port, &ws_head(&format!("{host}:{}", echo.port))).await;
+        assert!(reply.starts_with("HTTP/1.1 403"), "{host}: {reply}");
+    }
+    assert_eq!(echo.hits(), 0);
+}
+
+#[tokio::test]
+async fn wss_upgrade_gets_501_and_no_upstream_connect() {
+    use tokio::io::AsyncWriteExt;
+    let rig = rig().await;
+    let server = support::https_server(&rig.server_ca).await;
+    let (tcp, reply) =
+        support::raw_request(rig.port, &connect_head("localhost", server.port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            rig.proxy_ca.der.clone(),
+        ))
+        .unwrap();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    let head = format!(
+        "GET /ws HTTP/1.1\r\nHost: localhost:{}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        server.port
+    );
+    tls.write_all(head.as_bytes()).await.unwrap();
+    let reply = support::read_head(&mut tls).await;
+    assert!(reply.starts_with("HTTP/1.1 501"), "{reply}");
+    assert_eq!(server.hits(), 0);
+    let flow = rig.finished_flow().await;
+    match &flow.summary.state {
+        FlowState::Error(text) => assert!(text.contains("WebSocket over TLS"), "{text}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn failed_lookup_refuses_connect() {
+    let rig = rig().await;
+    // Test hosts on: every other name fails to resolve (no real DNS).
+    rig.engine.set_test_hosts(Vec::new());
+    let (_tcp, reply) = support::raw_request(rig.port, &connect_head("nowhere.test", 443)).await;
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    let flow = rig.finished_flow().await;
+    assert!(matches!(flow.summary.state, FlowState::Error(_)));
+}
+
+#[tokio::test]
+async fn raw_tunnel_connects_only_to_the_checked_address() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rig = rig().await;
+    let echo = support::echo_server().await;
+    // `raw.test` exists only in the engine's test hosts: hudsucker's own
+    // lookup of it would fail, so an echo proves the CONNECT was pinned.
+    rig.engine.set_test_hosts(test_host("raw.test"));
+    let (mut tcp, reply) =
+        support::raw_request(rig.port, &connect_head("raw.test", echo.port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    tcp.write_all(b"PING\n").await.unwrap();
+    let mut buf = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"PING\n");
+    // Refused when the checked address is refused.
+    rig.engine.set_allow_loopback(false);
+    let (_tcp, reply) = support::raw_request(rig.port, &connect_head("raw.test", echo.port)).await;
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert_eq!(echo.hits(), 1);
+}
+
+#[tokio::test]
+async fn raw_tunnel_is_recorded() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rig = rig().await;
+    let echo = support::echo_server().await;
+    rig.engine.set_test_hosts(test_host("raw.test"));
+    let (mut tcp, reply) =
+        support::raw_request(rig.port, &connect_head("raw.test", echo.port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    tcp.write_all(b"PING\n").await.unwrap();
+    let mut buf = [0u8; 5];
+    tcp.read_exact(&mut buf).await.unwrap();
+    drop(tcp);
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.method, "CONNECT");
+    assert_eq!(flow.summary.scheme, "tunnel");
+    assert_eq!(flow.summary.host, "raw.test");
+    assert_eq!(flow.summary.state, FlowState::Complete);
+}
+
+#[tokio::test]
+async fn tls_tunnels_are_not_recorded_twice() {
+    let rig = rig().await;
+    let server = support::https_server(&rig.server_ca).await;
+    let res = rig
+        .client()
+        .get(format!("https://localhost:{}/hello", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.text().await.unwrap(), "hello");
+    rig.engine.stop_listener(DEVICE).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pull = rig.store.summaries_since(0, 100);
+    assert_eq!(pull.rows.len(), 1, "{:?}", pull.rows);
+    assert_eq!(pull.rows[0].scheme, "https");
+}
+
+#[tokio::test]
+async fn raw_tunnel_to_check_host_is_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rig = rig().await;
+    // Test hosts on: no real lookup could happen even by mistake.
+    rig.engine.set_test_hosts(Vec::new());
+    let (mut tcp, reply) = support::raw_request(rig.port, &connect_head(CHECK_HOST, 443)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let _ = tcp.write_all(b"PING\n").await;
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(n, 0, "nothing comes back");
+    drop(tcp);
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.scheme, "tunnel");
+    match &flow.summary.state {
+        FlowState::Error(text) => assert!(text.contains("refused"), "{text}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn connect_without_target_gets_400() {
+    let rig = rig().await;
+    let (_tcp, reply) = support::raw_request(rig.port, "CONNECT / HTTP/1.1\r\n\r\n").await;
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+}
+
+#[tokio::test]
+async fn non_canonical_numeric_hosts_are_refused() {
+    // Loopback allowed: the canonical 127.0.0.1 would pass, these must not
+    // (they mean other things to other parsers, and an upstream resolves them).
+    let rig = rig().await;
+    let http = support::http_server().await;
+    for host in ["2130706433", "0177.0.0.1", "0x7f.1", "127.1"] {
+        let (_tcp, reply) = support::raw_request(
+            rig.port,
+            &format!(
+                "GET http://{host}:{p}/hello HTTP/1.1\r\nHost: {host}:{p}\r\n\r\n",
+                p = http.port
+            ),
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 403"), "{host}: {reply}");
+    }
+    assert_eq!(http.hits(), 0);
+}

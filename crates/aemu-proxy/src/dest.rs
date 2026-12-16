@@ -9,7 +9,7 @@
 //! the same in IPv4-mapped form. Loopback can be allowed explicitly (tests,
 //! a local development server); the engine's own ports stay refused then.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -24,11 +24,15 @@ pub(crate) enum Refusal {
     ThisComputer,
     LinkLocal,
     OwnPort,
+    NonCanonical,
 }
 
 impl Refusal {
     pub fn text(self) -> &'static str {
         match self {
+            Refusal::NonCanonical => {
+                "The proxy refused it: the host is a number in a non-standard form (only a.b.c.d is accepted)"
+            }
             Refusal::ThisComputer => {
                 "The proxy refused it: the destination is this computer (loopback), which apps must not reach"
             }
@@ -44,9 +48,23 @@ impl Refusal {
 pub(crate) struct Policy {
     allow_loopback: AtomicBool,
     own_ports: Mutex<HashSet<u16>>,
+    /// Test knob: when set, names resolve only through this table (no
+    /// real lookups at all).
+    test_hosts: Mutex<Option<HashMap<String, Vec<IpAddr>>>>,
 }
 
 impl Policy {
+    pub fn set_test_hosts(&self, hosts: Option<Vec<(String, Vec<IpAddr>)>>) {
+        *self
+            .test_hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hosts.map(|h| {
+            h.into_iter()
+                .map(|(n, a)| (n.to_ascii_lowercase(), a))
+                .collect()
+        });
+    }
+
     pub fn set_allow_loopback(&self, allow: bool) {
         self.allow_loopback.store(allow, Ordering::SeqCst);
     }
@@ -79,38 +97,64 @@ impl Policy {
     }
 
     /// Checks a host as written in a request (before any lookup): an IP
-    /// literal (IPv6 with or without brackets) or a `localhost` name.
-    /// Other names pass; their addresses are checked when resolved.
+    /// literal (IPv6 with or without brackets, one trailing dot allowed), a
+    /// `localhost` name, or a number in a non-standard form (refused: other
+    /// parsers, an upstream proxy among them, read `127.1` or `2130706433`
+    /// as 127.0.0.1). Other names pass; their addresses are checked when
+    /// resolved.
     pub fn check_host(&self, host: &str, port: u16) -> Result<(), Refusal> {
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
-        if let Ok(ip) = bare.parse::<IpAddr>() {
+        let bare = strip_brackets(host);
+        let undotted = bare.strip_suffix('.').unwrap_or(bare);
+        if let Ok(ip) = undotted.parse::<IpAddr>() {
             return self.check_ip(ip, port);
         }
-        let name = bare.trim_end_matches('.').to_ascii_lowercase();
+        if is_numeric_host(undotted) {
+            return Err(Refusal::NonCanonical);
+        }
+        let name = undotted.to_ascii_lowercase();
         if name == "localhost" || name.ends_with(".localhost") {
             return self.check_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         }
         Ok(())
     }
 
+    /// Every address of `host` (the test table instead, when set).
+    async fn lookup(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, ResolveError> {
+        let bare = strip_brackets(host);
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let table = self
+            .test_hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|t| {
+                t.get(&bare.trim_end_matches('.').to_ascii_lowercase())
+                    .cloned()
+            });
+        if let Some(found) = table {
+            return found
+                .map(|ips| {
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect()
+                })
+                .ok_or_else(|| ResolveError::Lookup("not in the test hosts".into()));
+        }
+        match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((bare, port))).await {
+            Ok(Ok(addrs)) => Ok(addrs.collect()),
+            Ok(Err(e)) => Err(ResolveError::Lookup(e.to_string())),
+            Err(_) => Err(ResolveError::Lookup("the name lookup timed out".into())),
+        }
+    }
+
     /// The addresses `host` resolves to, with the refused ones removed.
-    /// `Err` when every address was refused (the first reason).
+    /// Fails closed: `Err` on a failed or timed-out lookup, and when every
+    /// address was refused (the first reason).
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, ResolveError> {
         self.check_host(host, port).map_err(ResolveError::Refused)?;
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
-        let found: Vec<SocketAddr> =
-            match tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((bare, port))).await
-            {
-                Ok(Ok(addrs)) => addrs.collect(),
-                Ok(Err(e)) => return Err(ResolveError::Lookup(e.to_string())),
-                Err(_) => return Err(ResolveError::Lookup("the name lookup timed out".into())),
-            };
+        let found = self.lookup(host, port).await?;
         let mut first_refusal = None;
         let allowed: Vec<SocketAddr> = found
             .into_iter()
@@ -128,26 +172,25 @@ impl Policy {
             (false, _) => Ok(allowed),
         }
     }
+}
 
-    /// For paths that connect without our connector (hudsucker's raw
-    /// CONNECT tunnel and WebSocket upgrades): refused when any address
-    /// of `host` is. A failed lookup passes (that connection fails anyway).
-    pub async fn check_resolved(&self, host: &str, port: u16) -> Result<(), Refusal> {
-        self.check_host(host, port)?;
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(host);
-        let Ok(Ok(addrs)) =
-            tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host((bare, port))).await
-        else {
-            return Ok(());
-        };
-        for a in addrs {
-            self.check_ip(a.ip(), a.port())?;
-        }
-        Ok(())
-    }
+fn strip_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// A host made only of numbers: dot-separated parts that are decimal
+/// digits or `0x` hex (what inet_aton-style parsers accept as an address).
+fn is_numeric_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.split('.').all(|part| {
+            let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"));
+            match hex {
+                Some(h) => h.bytes().all(|b| b.is_ascii_hexdigit()),
+                None => !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
+            }
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +293,59 @@ mod tests {
     }
 
     #[test]
+    fn non_canonical_numeric_hosts_are_refused() {
+        let p = Policy::default();
+        p.set_allow_loopback(true);
+        for host in [
+            "2130706433",
+            "0177.0.0.1",
+            "0x7f.1",
+            "0x7f000001",
+            "127.1",
+            "1.2.3",
+            "010.0.0.1",
+            "1.2.3.4.5",
+        ] {
+            assert_eq!(p.check_host(host, 80), Err(Refusal::NonCanonical), "{host}");
+        }
+        // Canonical quads and real names pass.
+        for host in [
+            "127.0.0.1",
+            "8.8.8.8",
+            "1x.example",
+            "0xdead.example",
+            "123abc",
+        ] {
+            assert_eq!(p.check_host(host, 80), Ok(()), "{host}");
+        }
+    }
+
+    #[test]
+    fn a_trailing_dot_does_not_hide_an_ip_literal() {
+        let p = Policy::default();
+        assert_eq!(p.check_host("127.0.0.1.", 80), Err(Refusal::ThisComputer));
+        assert_eq!(
+            p.check_host("169.254.169.254.", 80),
+            Err(Refusal::LinkLocal)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_hosts_replace_real_lookups() {
+        let p = Policy::default();
+        p.set_allow_loopback(true);
+        p.set_test_hosts(Some(vec![("a.test".into(), vec![ip("127.0.0.1")])]));
+        assert_eq!(
+            p.resolve("a.test", 80).await.unwrap(),
+            vec![SocketAddr::from(([127, 0, 0, 1], 80))]
+        );
+        assert!(matches!(
+            p.resolve("b.test", 80).await,
+            Err(ResolveError::Lookup(_))
+        ));
+    }
+
+    #[test]
     fn other_addresses_and_names_pass() {
         let p = Policy::default();
         for host in [
@@ -288,8 +384,8 @@ mod tests {
             Err(ResolveError::Refused(Refusal::ThisComputer))
         );
         assert_eq!(
-            p.check_resolved("127.0.0.1", 80).await,
-            Err(Refusal::ThisComputer)
+            p.resolve("127.0.0.1", 80).await,
+            Err(ResolveError::Refused(Refusal::ThisComputer))
         );
         p.set_allow_loopback(true);
         let addrs = p.resolve("127.0.0.1", 80).await.unwrap();
