@@ -53,7 +53,7 @@ pub const SECRET_RULES: &[SecretRule] = &[
     SecretRule {
         id: "password",
         label: "Password, key or token assignment",
-        pattern: "(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)[\"']?[[:space:]]*[:=][[:space:]]*[\"']?[^[:space:]\"',;&]{6,}",
+        pattern: "(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)\\\\?[\"']?[[:space:]]*[:=][[:space:]]*\\\\?[\"']?[^[:space:]\"',;&\\\\]{6,}",
         case_insensitive: true,
     },
     SecretRule {
@@ -409,6 +409,50 @@ mod tests {
         );
     }
 
+    /// Key-value forms as they appear in `Debug` output and escaped JSON.
+    const ESCAPED_ASSIGNMENTS: [&str; 5] = [
+        r#"{\"password\":\"hunter22\"}"#,  // secret-scan:allow
+        r#"password=\"hunter22\""#,        // secret-scan:allow
+        r#"token=\"hunter22\""#,           // secret-scan:allow
+        "api_key: 'hunter22'",             // secret-scan:allow
+        r#"\"api_key\": \"hunter22\", x"#, // secret-scan:allow
+    ];
+
+    #[test]
+    fn escaped_quote_assignments_are_found() {
+        for t in ESCAPED_ASSIGNMENTS {
+            assert_eq!(rules_of(t), vec!["password"], "{t}");
+            let r = redact_secrets(t);
+            assert!(!r.contains("hunter22"), "{r}");
+            assert!(r.contains("[redacted]"), "{r}");
+        }
+        // The value stops at an escaped closing quote.
+        assert_eq!(
+            redact_secrets(r#"password=\"hunter22\" x"#),
+            r#"[redacted]\" x"#
+        ); // secret-scan:allow
+    }
+
+    #[test]
+    fn pem_block_kinds_are_redacted() {
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7"; // secret-scan:allow
+        for (kind, nl) in [
+            ("ENCRYPTED PRIVATE KEY", "\n"),
+            ("OPENSSH PRIVATE KEY", "\n"),
+            ("PGP PRIVATE KEY BLOCK", "\n"),
+            ("RSA PRIVATE KEY", "\r\n"),
+            ("EC PRIVATE KEY", "\\n"), // a key inside a `Debug` string
+        ] {
+            let t = format!(
+                "a -----BEGIN {kind}-----{nl}{body}{nl}{body}{nl}-----END {kind}-----{nl} z" // secret-scan:allow
+            );
+            let r = redact_secrets(&t);
+            assert!(!r.contains(body), "{kind}: {r}");
+            assert!(!r.contains("PRIVATE"), "{kind}: {r}");
+            assert_eq!(r, format!("a [redacted]{nl} z"), "{kind}");
+        }
+    }
+
     #[test]
     fn pem_rule_is_not_in_secret_rules() {
         assert_eq!(SECRET_RULES.len(), 7);
@@ -443,6 +487,12 @@ mod tests {
             "mail jane.doe@example.com now",
             "just some text with an @ sign",
             "PASSWORD: Swordfish99", // secret-scan:allow
+            ESCAPED_ASSIGNMENTS[0],
+            ESCAPED_ASSIGNMENTS[1],
+            ESCAPED_ASSIGNMENTS[2],
+            ESCAPED_ASSIGNMENTS[3],
+            ESCAPED_ASSIGNMENTS[4],
+            r#"note=\"hello world\""#,
         ];
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("lines.txt");

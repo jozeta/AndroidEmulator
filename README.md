@@ -134,7 +134,8 @@ existing Android SDK or `~/.android`.
 The app's own log is `logs/app.log` (readable only by you; each start begins a new one and the
 previous four are kept as `app.1.log` ... `app.4.log`). Tokens never appear in it: every entry is
 checked against the secret rules before it is written, and matches (private-key blocks included)
-show as `[redacted]`; an entry longer than 64 KiB is cut and ends in `…[cut]`.
+show as `[redacted]`; an entry still longer than 64 KiB after that is cut and ends in `…[cut]`. The
+emulator's own `emulator-*.log` files are not redacted.
 
 **Emulator flags:** every device starts with `-grpc <port> -grpc-use-token -qt-hide-window -port
 <console> -no-metrics -crash-report-mode never`, so the emulator sends no usage statistics or crash

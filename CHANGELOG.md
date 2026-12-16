@@ -4,7 +4,8 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
-- Security: the log file is redacted. Every entry in `logs/app.log` is checked whole (up to 64 KiB; a longer entry is cut and marked `…[cut]`) against the secret rules, and whatever they match, including whole PEM private-key blocks over several lines, is written as `[redacted]`.
+- Security: the log file is redacted. Every entry in `logs/app.log` is checked whole against the secret rules, and whatever they match, including whole PEM private-key blocks over several lines, is written as `[redacted]`; only then is an entry longer than 64 KiB cut and marked `…[cut]`. The emulator's own log files are not redacted.
+- The password and key rule also finds escaped forms such as `\"password\":\"…\"` and `token=\"…\"` (in Logcat, the secret search and the log file).
 - Files: items whose names hold a zero-width joiner or non-joiner (Persian and emoji names) can be deleted and renamed again; only a new name (a rename target, a new folder) is still refused when it holds direction-control or invisible characters.
 - Files: the path field shows the plain form of a path that holds characters that don't show; editing such a path by hand is refused with a reason (pick it from the list instead).
 - Closing or losing a device lets a running folder pull clean up its temporary folder instead of cutting it off.
