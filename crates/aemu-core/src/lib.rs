@@ -49,7 +49,7 @@ pub use aemu_sdk::{
     UserError,
 };
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
-pub use certs::{CertCommand, IdentityView, identity_for};
+pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use commands::Command;
 pub use content::Content;
 pub use flowquery::{FlowQuery, SortKey, sort_flows};

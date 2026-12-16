@@ -159,12 +159,41 @@ fn a_status_check_cut_off_again_is_reported_once() {
     let id = running_research(&mut h, &dev, &a, &[&a]);
     let (device, error) = cert_failed(&mut h);
     assert_eq!(device.as_deref(), Some(id.as_str()));
-    assert!(error.details.contains("didn't run the script"), "{error:?}");
-    // A restart doesn't help with this; it was already tried twice.
-    assert!(!error.next_step.contains("Restart the device"), "{error:?}");
+    // The script never ran without root here: its answer ended early.
+    assert!(error.details.contains("ended early"), "{error:?}");
+    assert!(!error.details.contains("no root"), "{error:?}");
+    assert!(!error.next_step.contains("root"), "{error:?}");
+    assert!(error.next_step.contains("Wait"), "{error:?}");
     // One retry, never more.
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(dev.calls(), ["status", "status"]);
+}
+
+#[test]
+fn a_status_check_that_finds_the_device_offline_is_checked_again() {
+    for stderr in ["error: device offline", "error: no devices/emulators found"] {
+        let mut h = Harness::new();
+        let dev = FakeDevice::new(&h);
+        dev.fail_status(1, stderr);
+        let a = new_identity(&h, "Lab");
+        let id = running_research(&mut h, &dev, &a, &[&a]);
+        let (status, _, _, _) = device_cert(&mut h, &id, 1);
+        assert_eq!(status, TRUSTED, "{stderr}");
+        assert_eq!(dev.calls(), ["status", "status"], "{stderr}");
+    }
+}
+
+#[test]
+fn a_status_check_failing_in_adb_for_another_reason_is_not_retried() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    dev.fail_status(10, "error: something else entirely");
+    let a = new_identity(&h, "Lab");
+    running_research(&mut h, &dev, &a, &[&a]);
+    let (_, error) = cert_failed(&mut h);
+    assert!(error.details.contains("something else"), "{error:?}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(dev.calls(), ["status"]);
 }
 
 #[test]

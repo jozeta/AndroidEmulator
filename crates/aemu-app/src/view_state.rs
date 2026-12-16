@@ -318,8 +318,12 @@ impl ViewState {
             }
             // Shown by the certificate settings and the Traffic tab (later
             // tasks).
-            // A good check settles the device's earlier certificate error.
-            Event::DeviceCert { device, .. } => self.forget_device_errors(&device),
+            // A good check settles the device's earlier failed checks (not
+            // its other certificate errors).
+            Event::DeviceCert { device, .. } => self.messages.retain(|m| {
+                m.device.as_deref() != Some(device.as_str())
+                    || !m.title.starts_with(aemu_core::CERT_CHECK_FAILED)
+            }),
             Event::Identities(_)
             | Event::ProxyState { .. }
             | Event::BodyDecoded { .. }
@@ -345,21 +349,39 @@ impl ViewState {
         self.messages.retain(|m| m.device.as_deref() != Some(id));
     }
 
-    /// Drops the banners about devices that ran and no longer do (stopped,
-    /// restarting or gone): they were about that run.
+    /// Drops the banners about devices whose run ended (stopped, restarting
+    /// or gone) or whose new run began (starting, or attached straight as
+    /// running): they were about an earlier run. One that arrives after its
+    /// device stopped so goes at the next start.
     fn forget_stopped_device_errors(&mut self, devices: &[DeviceSummary]) {
-        let still_running = |id: &str| {
-            devices
-                .iter()
-                .any(|d| d.id == id && d.state == RunState::Running)
-        };
-        let ended: Vec<String> = self
+        let starting = |s: &RunState| matches!(s, RunState::Starting | RunState::Booting);
+        let mut done: Vec<String> = self
             .devices
             .iter()
-            .filter(|d| d.state == RunState::Running && !still_running(&d.id))
+            .filter(|d| {
+                d.state == RunState::Running
+                    && !devices
+                        .iter()
+                        .any(|n| n.id == d.id && n.state == RunState::Running)
+            })
             .map(|d| d.id.clone())
             .collect();
-        for id in ended {
+        for n in devices {
+            let before = self.devices.iter().find(|d| d.id == n.id).map(|d| &d.state);
+            let began = match &n.state {
+                s if starting(s) => !before.is_some_and(starting),
+                // Only a device listed before: at app start an attached
+                // device's error can come before its first list.
+                RunState::Running => {
+                    before.is_some_and(|b| !starting(b) && *b != RunState::Running)
+                }
+                _ => false,
+            };
+            if began {
+                done.push(n.id.clone());
+            }
+        }
+        for id in done {
             self.forget_device_errors(&id);
         }
     }
@@ -783,6 +805,75 @@ mod tests {
         s.apply(Event::Devices(vec![with_state(RunState::Stopping)]));
         let left: Vec<_> = s.messages.iter().map(|m| m.device.clone()).collect();
         assert_eq!(left, [Some("e".to_owned()), None]);
+    }
+
+    #[test]
+    fn a_good_check_clears_only_the_devices_check_error() {
+        use aemu_core::{CertCurrency, CertStatus};
+        let mut s = ViewState::new();
+        let mut d = sample_device();
+        d.state = RunState::Running;
+        s.apply(Event::Devices(vec![d]));
+        let failed = |title: &str| Event::CertFailed {
+            device: Some("d".into()),
+            error: err(title),
+        };
+        s.apply(failed("Couldn't check the certificate on d"));
+        s.apply(failed("Couldn't install the certificate on d"));
+        s.apply(Event::DeviceCert {
+            device: "d".into(),
+            status: CertStatus::Unknown("Use Verify to check".into()),
+            currency: CertCurrency::Current,
+            identity: None,
+            detail: None,
+        });
+        let left: Vec<_> = s.messages.iter().map(|m| m.title.as_str()).collect();
+        assert_eq!(left, ["Couldn't install the certificate on d"]);
+    }
+
+    #[test]
+    fn a_cert_error_before_the_first_device_list_stays() {
+        // An attached device's check can answer before the list that shows
+        // it running: that is this run's error, not an earlier one's.
+        let mut s = ViewState::new();
+        s.apply(Event::CertFailed {
+            device: Some("d".into()),
+            error: err("Couldn't check the certificate on d"),
+        });
+        let mut d = sample_device();
+        d.state = RunState::Running;
+        s.apply(Event::Devices(vec![d]));
+        assert_eq!(s.messages.len(), 1);
+    }
+
+    #[test]
+    fn a_cert_error_after_the_device_stopped_goes_when_it_starts_again() {
+        let mut s = ViewState::new();
+        let with_state = |state: RunState| {
+            let mut d = sample_device();
+            d.state = state;
+            d
+        };
+        s.apply(Event::Devices(vec![with_state(RunState::Running)]));
+        s.apply(Event::Devices(vec![with_state(RunState::Stopped)]));
+        // A check that was still running when the device stopped.
+        s.apply(Event::CertFailed {
+            device: Some("d".into()),
+            error: err("Couldn't check the certificate on d"),
+        });
+        s.apply(Event::Error(err("Unrelated")));
+        assert_eq!(s.messages.len(), 2);
+        s.apply(Event::Devices(vec![with_state(RunState::Starting)]));
+        let left: Vec<_> = s.messages.iter().map(|m| m.title.as_str()).collect();
+        assert_eq!(left, ["Unrelated"]);
+        // An attach (stopped straight to running) counts as a start too.
+        s.apply(Event::Devices(vec![with_state(RunState::Stopped)]));
+        s.apply(Event::CertFailed {
+            device: Some("d".into()),
+            error: err("Couldn't check the certificate on d"),
+        });
+        s.apply(Event::Devices(vec![with_state(RunState::Running)]));
+        assert_eq!(s.messages.len(), 1);
     }
 
     #[test]

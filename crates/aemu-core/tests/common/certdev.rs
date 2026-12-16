@@ -48,6 +48,11 @@ case "$op" in
     if [ "$n" -gt 0 ]; then
       echo $((n - 1)) > "$D/status-cut"; echo "tmpfs no"; exit 0
     fi
+    # adb itself fails: `error: <text>` on stderr, exit 1.
+    f=$(cat "$D/status-fail" 2>/dev/null || echo 0)
+    if [ "$f" -gt 0 ]; then
+      echo $((f - 1)) > "$D/status-fail"; cat "$D/status-fail-text" >&2; exit 1
+    fi
     if [ -f "$D/state" ]; then echo "tmpfs yes"; else echo "tmpfs no"; fi
     echo "system 00673b5b.0"
     if [ -f "$D/state" ]; then
@@ -131,6 +136,12 @@ impl FakeDevice {
     /// adbd restarts while the script runs.
     pub fn cut_status(&self, n: u32) {
         std::fs::write(self.dir.join("status-cut"), n.to_string()).unwrap();
+    }
+
+    /// The next `n` status calls fail in adb itself with `stderr` (exit 1).
+    pub fn fail_status(&self, n: u32, stderr: &str) {
+        std::fs::write(self.dir.join("status-fail-text"), stderr).unwrap();
+        std::fs::write(self.dir.join("status-fail"), n.to_string()).unwrap();
     }
 
     /// The push folder check fails: `notdir` (a planted link, say) or

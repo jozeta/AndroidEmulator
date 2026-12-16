@@ -25,7 +25,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ### Fixed
 
-- A Research device that starts from a quick-boot snapshot no longer reports "Couldn't check the certificate … the device didn't run the script" when adbd restarts during the first check: a check cut off that way is run once more after the device answers again and root is confirmed (installs are never repeated). The library shows one banner per problem: the same error replaces the old one, and a device's certificate error goes when its next check succeeds or when it stops or restarts.
+- A Research device that starts from a quick-boot snapshot no longer reports "Couldn't check the certificate … the device didn't run the script" when adbd restarts during the first check: a check cut off that way, or one that finds the device offline for a moment, is run once more after the device answers again and root is confirmed (installs are never repeated). The library shows one banner per problem: the same error replaces the old one, a failed check's banner goes when the device's next check succeeds (other certificate errors stay), and a device's certificate errors go when it stops or starts again.
 
 ## 0.3.0 (2026-12-16), milestone M2b: researcher tools
 
