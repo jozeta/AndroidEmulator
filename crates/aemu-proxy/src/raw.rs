@@ -81,6 +81,8 @@ pub enum EditError {
     TooManyHeaders,
     StartLine(String),
     AbsoluteTarget,
+    Target,
+    AfterHead,
     HeaderName { line: usize },
     HeaderValue { line: usize },
     ControlCharacter { line: usize },
@@ -98,6 +100,12 @@ impl fmt::Display for EditError {
             }
             EditError::TooManyHeaders => write!(f, "More than {MAX_EDIT_HEADERS} headers"),
             EditError::StartLine(why) => write!(f, "Line 1: {why}"),
+            EditError::Target => f.write_str(
+                "Line 1: the path can't hold spaces, '#' or non-ASCII characters; percent-encode them",
+            ),
+            EditError::AfterHead => f.write_str(
+                "The head ends at the first blank line; text after it isn't part of the head (edit the body separately)",
+            ),
             EditError::AbsoluteTarget => f.write_str(
                 "Line 1: the target must be a path like /index.html (or *); the destination can't be changed here",
             ),
@@ -128,8 +136,20 @@ pub fn validate_headers(headers: &[Header]) -> Result<(), EditError> {
     if headers.len() > MAX_EDIT_HEADERS {
         return Err(EditError::TooManyHeaders);
     }
+    let mut size = 0usize;
+    let mut hosts = 0;
     for (i, h) in headers.iter().enumerate() {
         let line = i + 2;
+        size = size.saturating_add(h.name.len() + h.value.len() + 4);
+        if size > MAX_EDIT_HEAD {
+            return Err(EditError::HeadTooLarge);
+        }
+        if h.name.eq_ignore_ascii_case("host") {
+            hosts += 1;
+            if hosts > 1 {
+                return Err(EditError::HeaderName { line });
+            }
+        }
         if !check_name(&h.name) {
             return Err(EditError::HeaderName { line });
         }
@@ -156,9 +176,7 @@ fn head_lines(text: &str) -> Result<Vec<&str>, EditError> {
         lines.push(line);
     }
     if rest.any(|l| !l.strip_suffix('\r').unwrap_or(l).is_empty()) {
-        return Err(EditError::StartLine(
-            "text after the blank line isn't part of the head; edit the body separately".into(),
-        ));
+        return Err(EditError::AfterHead);
     }
     for (i, line) in lines.iter().enumerate() {
         if line.chars().any(|c| c.is_control() && c != '\t') {
@@ -173,6 +191,7 @@ fn parse_headers(lines: &[&str]) -> Result<Vec<Header>, EditError> {
         return Err(EditError::TooManyHeaders);
     }
     let mut headers = Vec::with_capacity(lines.len());
+    let mut has_host = false;
     for (i, line) in lines.iter().enumerate() {
         let n = i + 2;
         let Some((name, value)) = line.split_once(':') else {
@@ -180,6 +199,12 @@ fn parse_headers(lines: &[&str]) -> Result<Vec<Header>, EditError> {
         };
         if !check_name(name) {
             return Err(EditError::HeaderName { line: n });
+        }
+        if name.eq_ignore_ascii_case("host") {
+            if has_host {
+                return Err(EditError::HeaderName { line: n });
+            }
+            has_host = true;
         }
         let value = value.trim_matches([' ', '\t']);
         if HeaderValue::from_bytes(value.as_bytes()).is_err() {
@@ -191,6 +216,10 @@ fn parse_headers(lines: &[&str]) -> Result<Vec<Header>, EditError> {
         });
     }
     Ok(headers)
+}
+
+fn is_supported_version(v: &str) -> bool {
+    matches!(v, "HTTP/1.1" | "HTTP/1.0")
 }
 
 /// Parses an edited request head (origin-form or `*` targets only).
@@ -208,8 +237,10 @@ pub fn parse_request_head(text: &str) -> Result<RequestHead, EditError> {
     if method.len() > MAX_METHOD || Method::from_bytes(method.as_bytes()).is_err() {
         return Err(EditError::StartLine("the method isn't valid".into()));
     }
-    if !version.starts_with("HTTP/") {
-        return Err(EditError::StartLine("the HTTP version is missing".into()));
+    if !is_supported_version(version) {
+        return Err(EditError::StartLine(
+            "the version must be HTTP/1.1 or HTTP/1.0".into(),
+        ));
     }
     if target.len() > MAX_TARGET {
         return Err(EditError::StartLine(
@@ -217,11 +248,10 @@ pub fn parse_request_head(text: &str) -> Result<RequestHead, EditError> {
         ));
     }
     if !(target.starts_with('/') || target == "*") {
-        return Err(if target.contains("://") {
-            EditError::AbsoluteTarget
-        } else {
-            EditError::StartLine("the target must start with /".into())
-        });
+        return Err(EditError::AbsoluteTarget);
+    }
+    if !target.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
+        return Err(EditError::Target);
     }
     let headers = parse_headers(rest)?;
     Ok(RequestHead {
@@ -239,7 +269,7 @@ pub fn parse_response_head(text: &str) -> Result<ResponseHead, EditError> {
     };
     let mut parts = start.splitn(3, ' ');
     let version = parts.next().unwrap_or("");
-    if !version.starts_with("HTTP/") {
+    if !is_supported_version(version) {
         return Err(EditError::StartLine("expected HTTP/1.1 200 OK".into()));
     }
     let code = parts.next().unwrap_or("");
@@ -507,6 +537,77 @@ mod tests {
         assert_eq!(
             EditError::HeaderValue { line: 4 }.to_string(),
             "Line 4: a header value can't hold a line break, NUL or other control character"
+        );
+    }
+
+    #[test]
+    fn odd_targets_are_refused() {
+        for t in ["/a\tb", "/a#b", "/ä", "/a\u{85}b"] {
+            let r = parse_request_head(&format!("GET {t} HTTP/1.1\r\n\r\n"));
+            assert!(
+                matches!(
+                    r,
+                    Err(EditError::Target) | Err(EditError::ControlCharacter { .. })
+                ),
+                "{t:?}"
+            );
+        }
+        let r = parse_request_head("GET /a\tHTTP/1.0 HTTP/1.1\r\n\r\n");
+        assert_eq!(r.unwrap_err(), EditError::Target);
+        assert_eq!(
+            EditError::Target.to_string(),
+            "Line 1: the path can't hold spaces, '#' or non-ASCII characters; percent-encode them"
+        );
+        assert!(parse_request_head("GET /a%20b?q=1&r=%C3%A4 HTTP/1.1\r\n\r\n").is_ok());
+        assert_eq!(
+            parse_request_head("CONNECT example.com:443 HTTP/1.1\r\n\r\n").unwrap_err(),
+            EditError::AbsoluteTarget
+        );
+    }
+
+    #[test]
+    fn only_http_1_versions_are_accepted() {
+        assert!(parse_request_head("GET / HTTP/1.0\r\n\r\n").is_ok());
+        for v in ["HTTP/9", "HTTP/2", "HTTP/", "HTTP/1.2", "http/1.1"] {
+            assert!(
+                matches!(
+                    parse_request_head(&format!("GET / {v}\r\n\r\n")),
+                    Err(EditError::StartLine(_))
+                ),
+                "{v}"
+            );
+            assert!(
+                matches!(
+                    parse_response_head(&format!("{v} 200 OK\r\n\r\n")),
+                    Err(EditError::StartLine(_))
+                ),
+                "{v}"
+            );
+        }
+        assert!(parse_response_head("HTTP/1.0 200 OK\r\n\r\n").is_ok());
+    }
+
+    #[test]
+    fn built_heads_are_capped_by_size() {
+        let big = [h("X", &"a".repeat(65 * 1024))];
+        assert_eq!(validate_headers(&big), Err(EditError::HeadTooLarge));
+        assert!(validate_headers(&[h("X", &"a".repeat(1000))]).is_ok());
+    }
+
+    #[test]
+    fn duplicate_host_is_refused() {
+        let r = parse_request_head("GET / HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n");
+        assert_eq!(r.unwrap_err(), EditError::HeaderName { line: 3 });
+        assert!(validate_headers(&[h("Host", "a"), h("HOST", "b")]).is_err());
+    }
+
+    #[test]
+    fn text_after_the_blank_line_names_its_own_error() {
+        let e = parse_request_head("GET / HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\n").unwrap_err();
+        assert_eq!(e, EditError::AfterHead);
+        assert!(
+            e.to_string()
+                .starts_with("The head ends at the first blank line")
         );
     }
 
