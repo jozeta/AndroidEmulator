@@ -850,7 +850,8 @@ impl FlowStore {
     /// gzip decoder over the raw bytes) in its own spill file, cut at
     /// `max_body`: a compression bomb stops there. Its real size counts
     /// against the spill disk budget (older flows go when that makes room,
-    /// else the copy is cut). Replaces an earlier copy. Refused while the
+    /// else the copy is cut; in a read-only store no flow ever goes, the
+    /// copy is cut). Replaces an earlier copy. Refused while the
     /// disk is low. Blocking: run it on a worker thread.
     pub fn store_decoded(
         &self,
@@ -891,7 +892,11 @@ impl FlowStore {
             remove_file_quietly(&path);
             return Err(StoreError::UnknownFlow);
         }
-        inner.evict_for_spill(st, id.0, len);
+        // A read-only store (a loaded session) never drops a flow: the copy
+        // is cut at what is left instead.
+        if !inner.read_only {
+            inner.evict_for_spill(st, id.0, len);
+        }
         let left = inner.limits.max_spill_total.saturating_sub(st.spill_used);
         if len > left {
             if let Err(e) = file.set_len(left) {

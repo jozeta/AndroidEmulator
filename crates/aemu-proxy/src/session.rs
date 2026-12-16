@@ -170,7 +170,13 @@ pub(crate) struct Caps {
     pub body: u64,
     /// Uncompressed bytes of all entries together.
     pub total: u64,
+    /// The session file itself.
+    pub file: u64,
 }
+
+/// What a session file may hold beyond its entries' bytes (headers, the
+/// central directory, compression overhead).
+const FILE_SLACK: u64 = 64 * 1024 * 1024;
 
 impl Default for Caps {
     fn default() -> Self {
@@ -182,6 +188,8 @@ impl Default for Caps {
             line: 1024 * 1024,
             body: 64 * 1024 * 1024,
             total: 4 * 1024 * 1024 * 1024,
+            // The total, the central directory's budget and some slack.
+            file: 4 * 1024 * 1024 * 1024 + 32 * 1024 * 1024 + FILE_SLACK,
         }
     }
 }
@@ -322,13 +330,20 @@ fn write_session(
         let mut offset = 0u64;
         while offset < len {
             let want = usize::try_from(len - offset).map_or(SAVE_PAGE, |l| l.min(SAVE_PAGE));
-            // A flow dropped meanwhile (the live store): what was read stays.
-            let Some(page) = store.body(id, side, crate::flow::BodyForm::Raw, offset, want) else {
-                break;
+            let page = store
+                .body(id, side, crate::flow::BodyForm::Raw, offset, want)
+                .filter(|page| !page.is_empty());
+            let Some(page) = page else {
+                // A flow dropped meanwhile (the live store): what was read
+                // stays. Anything else (a spill file that can't be read or
+                // is gone, a store shut down) fails the save: the file would
+                // be short. The spill writer was synced above, so a body
+                // file is never just not written yet.
+                if store.detail(id).is_none() {
+                    break;
+                }
+                return Err(SessionError::Io("a stored body couldn't be read".into()));
             };
-            if page.is_empty() {
-                break;
-            }
             total.spend(page.len() as u64, "the whole file")?;
             zip.write_all(&page).map_err(io_error)?;
             offset += page.len() as u64;
@@ -427,12 +442,123 @@ impl Reads {
     }
 }
 
+const EOCD_SIG: [u8; 4] = 0x0605_4b50u32.to_le_bytes();
+const LOCATOR_SIG: [u8; 4] = 0x0706_4b50u32.to_le_bytes();
+const EOCD64_SIG: [u8; 4] = 0x0606_4b50u32.to_le_bytes();
+const EOCD_LEN: usize = 22;
+const LOCATOR_LEN: usize = 20;
+/// A zip64 end record without extensible data (what the zip crate, and so
+/// `save_session`, writes): signature, size field and 44 bytes.
+const EOCD64_LEN: u64 = 56;
+/// Where the zip crate looks for the end record: the last 22 bytes plus a
+/// comment of at most 64 KiB (and its signature).
+const EOCD_SEARCH: u64 = EOCD_LEN as u64 + 4 + (1 << 16);
+
+fn le_u16(b: &[u8], at: usize) -> u64 {
+    b.get(at..at + 2)
+        .map_or(0, |s| u64::from(u16::from_le_bytes([s[0], s[1]])))
+}
+
+fn le_u32(b: &[u8], at: usize) -> u64 {
+    b.get(at..at + 4).map_or(0, |s| {
+        u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    })
+}
+
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    b.get(at..at + 8).map_or(0, |s| {
+        u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+    })
+}
+
+/// Reads exactly `len` bytes at `offset` (bounded by the caller).
+fn read_at<R: Read + Seek>(r: &mut R, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    r.seek(io::SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Checks the file size and every end record the zip crate could pick,
+/// before it is called: the zip crate reserves memory for the entry count
+/// an end record declares (a zip64 one can declare billions) before it
+/// reads a single header. Every end-record signature in the crate's search
+/// window counts: one declaring more entries than `caps.entries`, or a
+/// central directory over `caps.directory`, refuses the file. A zip64
+/// locator must point at a plain 56-byte zip64 record right before it (the
+/// only kind we write), so the crate has no other one to find. Only
+/// bounded reads: the last 64 KiB and 76 bytes per locator.
+fn check_end_records<R: Read + Seek>(r: &mut R, caps: &Caps) -> Result<(), SessionError> {
+    let len = r.seek(io::SeekFrom::End(0)).map_err(io_error)?;
+    if len > caps.file {
+        return Err(SessionError::TooLarge("the file"));
+    }
+    let start = len.saturating_sub(EOCD_SEARCH);
+    // At most `EOCD_SEARCH` bytes.
+    let tail = read_at(r, start, usize::try_from(len - start).unwrap_or(0)).map_err(io_error)?;
+    let over = |entries: u64, directory: u64| -> Result<(), SessionError> {
+        if entries > caps.entries as u64 {
+            return Err(SessionError::TooLarge("the number of entries"));
+        }
+        if directory > caps.directory {
+            return Err(SessionError::TooLarge("the list of entries"));
+        }
+        Ok(())
+    };
+    for at in (0..tail.len().saturating_sub(3)).filter(|&i| tail[i..i + 4] == EOCD_SIG) {
+        let eocd = &tail[at..];
+        // Total entries and the directory's size (absent bytes read as 0,
+        // which the zip crate refuses; all ones means "see the zip64
+        // record", checked below).
+        let directory = le_u32(eocd, 12);
+        over(
+            le_u16(eocd, 10),
+            if directory == u64::from(u32::MAX) {
+                0
+            } else {
+                directory
+            },
+        )?;
+        let eocd_offset = start + at as u64;
+        let Some(locator_offset) = eocd_offset.checked_sub(LOCATOR_LEN as u64) else {
+            continue;
+        };
+        let locator = read_at(r, locator_offset, LOCATOR_LEN).map_err(io_error)?;
+        if locator[..4] != LOCATOR_SIG {
+            continue;
+        }
+        let record_offset = le_u64(&locator, 8);
+        if locator_offset.checked_sub(record_offset) != Some(EOCD64_LEN) {
+            return Err(SessionError::NotASession);
+        }
+        // The crate takes any zip64 record ending at the locator from that
+        // offset on: with a 56-byte window, these are all of them. Its
+        // fields are read on into the locator and end record, as the
+        // crate would.
+        let to_end = (EOCD64_LEN as usize + LOCATOR_LEN + EOCD_LEN)
+            .min(usize::try_from(len - record_offset).unwrap_or(0));
+        let window = read_at(r, record_offset, to_end).map_err(io_error)?;
+        let starts = (EOCD64_LEN as usize).min(window.len().saturating_sub(3));
+        for i in (0..starts).filter(|&i| window[i..i + 4] == EOCD64_SIG) {
+            let record = &window[i..];
+            over(
+                le_u64(record, 32).max(le_u64(record, 24)),
+                le_u64(record, 40),
+            )?;
+        }
+    }
+    r.seek(io::SeekFrom::Start(0)).map_err(io_error)?;
+    Ok(())
+}
+
 fn load_from<R: Read + Seek>(
     reader: R,
     spill_dir: PathBuf,
     caps: &Caps,
     limits: StoreLimits,
 ) -> Result<(FlowStore, LoadReport), SessionError> {
+    let mut reader = reader;
+    check_end_records(&mut reader, caps)?;
     let budget = std::rc::Rc::new(std::cell::Cell::new(caps.directory));
     let metered = Metered {
         inner: reader,
@@ -1440,6 +1566,207 @@ mod tests {
         // mostly doesn't (its CRCs catch it).
         assert!(inner_loaded > 1000, "{inner_loaded}");
         assert!(loaded < 10_000, "{loaded}");
+    }
+
+    /// A zip64 end (record, locator, end record) declaring `entries`, with
+    /// the central directory at `cd_offset` of `cd_size` bytes; the record
+    /// starts at `at`.
+    fn zip64_end(at: u64, entries: u64, cd_size: u64, cd_offset: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&EOCD64_SIG);
+        out.extend_from_slice(&44u64.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&entries.to_le_bytes());
+        out.extend_from_slice(&entries.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&LOCATOR_SIG);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&at.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&EOCD_SIG);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn huge_declared_entry_count_is_refused_before_the_zip_crate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(1);
+        let flows = line(&record(1));
+        // A real session whose end says 85 million entries (zip64).
+        let mut zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
+        let eocd = zip.split_off(zip.len() - EOCD_LEN);
+        let (cd_size, cd_offset) = (le_u32(&eocd, 12), le_u32(&eocd, 16));
+        let at = zip.len() as u64;
+        zip.extend_from_slice(&zip64_end(at, 85_000_000, cd_size, cd_offset));
+        let path = write_file(tmp.path(), "count.aemutraffic", &zip);
+        let started = std::time::Instant::now();
+        let err = load(&path, tmp.path()).unwrap_err();
+        assert!(
+            matches!(err, SessionError::TooLarge("the number of entries")),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!tmp.path().join("spill").exists());
+    }
+
+    /// The case the zip crate would really reserve memory for: a sparse
+    /// 3.9 GB file whose zip64 end sits after 85 million × 46 bytes.
+    #[cfg(unix)]
+    #[test]
+    fn sparse_file_declaring_85_million_entries_is_refused_quickly() {
+        use std::io::{Seek as _, SeekFrom};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sparse.aemutraffic");
+        let n: u64 = 85_000_000;
+        let at = n * 46;
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.set_len(at).unwrap();
+        f.seek(SeekFrom::Start(at)).unwrap();
+        f.write_all(&zip64_end(at, n, at, 0)).unwrap();
+        drop(f);
+        let started = std::time::Instant::now();
+        let err = load(&path, tmp.path()).unwrap_err();
+        assert!(
+            matches!(err, SessionError::TooLarge("the number of entries")),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn oversized_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, _live, _) = saved(tmp.path());
+        let size = std::fs::metadata(&dest).unwrap().len();
+        let caps = Caps {
+            file: size - 1,
+            ..Caps::default()
+        };
+        assert!(matches!(
+            load_capped(&dest, tmp.path().join("s"), &caps, StoreLimits::default()),
+            Err(SessionError::TooLarge("the file"))
+        ));
+        // The default cap, on a sparse file just over it.
+        #[cfg(unix)]
+        {
+            let big = tmp.path().join("big.aemutraffic");
+            let f = std::fs::File::create(&big).unwrap();
+            f.set_len(Caps::default().file + 1).unwrap();
+            drop(f);
+            assert!(matches!(
+                load(&big, tmp.path()),
+                Err(SessionError::TooLarge("the file"))
+            ));
+        }
+        // Under the caps it still loads.
+        let (store, report) = load(&dest, tmp.path()).unwrap();
+        assert_eq!(report.flows, 3);
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn a_zip64_session_still_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("z64.aemutraffic");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(true);
+        zip.start_file(MANIFEST, opts).unwrap();
+        zip.write_all(manifest(1).as_bytes()).unwrap();
+        zip.start_file(FLOWS, opts).unwrap();
+        zip.write_all(line(&record(1)).as_bytes()).unwrap();
+        zip.start_file("bodies/1-res", opts).unwrap();
+        zip.write_all(b"hello").unwrap();
+        zip.finish().unwrap();
+        let (store, report) = load(&path, tmp.path()).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                flows: 1,
+                skipped: 0
+            }
+        );
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn decoding_in_a_loaded_session_never_drops_flows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = FlowStore::new(tmp.path().join("live"), StoreLimits::default());
+        // An older flow with a 200 KiB body, a newer one with a gzip body
+        // that inflates to 100 KiB.
+        let old = live.begin(new_flow("POST", "/old"), vec![]);
+        let mut sink = live.body_sink(old, Side::Request);
+        sink.write(&vec![7u8; 200 * 1024]);
+        sink.close();
+        let gz = {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(&vec![0u8; 100 * 1024]).unwrap();
+            enc.finish().unwrap()
+        };
+        let new = live.begin(new_flow("GET", "/new"), vec![]);
+        live.respond(new, 200, vec![header("content-encoding", b"gzip")]);
+        let mut sink = live.body_sink(new, Side::Response);
+        sink.write(&gz);
+        sink.close();
+        live.sync();
+        let dest = tmp.path().join("gz.aemutraffic");
+        save_session(&live, &live.ids(), &dest, "0.3.0").unwrap();
+        // The older body spills and fills the disk budget but for 10 KiB.
+        let limits = StoreLimits {
+            mem_body: 1024,
+            max_spill_total: 210 * 1024,
+            ..StoreLimits::default()
+        };
+        let (store, report) =
+            load_capped(&dest, tmp.path().join("s"), &Caps::default(), limits).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                flows: 2,
+                skipped: 0
+            }
+        );
+        let ids = store.ids();
+        let raw = body_of(&store, ids[1], Side::Response);
+        store
+            .store_decoded(
+                ids[1],
+                Side::Response,
+                flate2::read::GzDecoder::new(&raw[..]),
+            )
+            .unwrap();
+        assert_eq!(store.ids(), ids, "no flow of a loaded session goes");
+        assert_eq!(store.dropped(), 0);
+        let d = store.detail(ids[1]).unwrap();
+        let (len, cut) = d.res_body.decoded.unwrap();
+        assert!(cut && len <= 10 * 1024, "{len} {cut}");
+        assert_eq!(body_of(&store, ids[0], Side::Request).len(), 200 * 1024);
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn save_fails_when_a_body_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, ids) = sample_store(tmp.path());
+        // Shut down (its spill folder, with the 300 KiB body, is gone).
+        assert!(store.shutdown(WAIT));
+        let dest = tmp.path().join("short.aemutraffic");
+        let err = save_session(&store, &ids, &dest, "0.3.0").unwrap_err();
+        assert!(matches!(err, SessionError::Io(_)), "{err:?}");
+        assert!(!dest.exists(), "the partial file is removed");
     }
 
     #[test]
