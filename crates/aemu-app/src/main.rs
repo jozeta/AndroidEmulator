@@ -6,6 +6,7 @@
 //! device library. All work happens in `aemu-core`; this crate only draws.
 
 mod app;
+mod certs_settings;
 mod components_view;
 mod device_window;
 mod dialogs;

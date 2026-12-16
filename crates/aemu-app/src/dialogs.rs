@@ -1,6 +1,8 @@
-//! Modal dialogs: settings, about, clone, confirm and the components list.
+//! Modal dialogs: settings, certificates, about, clone, confirm and the
+//! components list.
 
 use crate::app::{Action, Dialog};
+use crate::certs_settings::{self, CertsData};
 use crate::components_view::{self, ComponentsDialogView};
 use crate::model::format_bytes;
 use crate::theme;
@@ -261,12 +263,20 @@ pub fn show(
     ctx: &egui::Context,
     dialog: &mut Dialog,
     components: &ComponentsDialogView,
+    certs: &CertsData,
     restart_required: bool,
     actions: &mut Vec<Action>,
 ) -> bool {
     let response = Modal::new(Id::unique("dialog")).show(ctx, |ui| {
-        ui.set_width(440.0);
+        // The identities table needs the room.
+        let width = if matches!(dialog, Dialog::Certificates(_)) {
+            640.0
+        } else {
+            440.0
+        };
+        ui.set_width(width);
         match dialog {
+            Dialog::Certificates(s) => certs_settings::show(ui, s, certs, actions),
             Dialog::Settings(draft) => settings(ui, draft, restart_required, actions),
             Dialog::About => about(ui),
             Dialog::Components => components_view::show(ui, components, actions),
@@ -364,6 +374,17 @@ fn settings(
         "Stable is the default. The channel applies at once; the adb port applies the next time the app starts.",
     );
     ui.add_space(8.0);
+    ui.label(RichText::new("Certificates").strong());
+    muted(
+        ui,
+        "The proxy signs with a certificate identity whose private key stays in the system's key store.",
+    );
+    let mut manage = false;
+    if ui.button("Manage certificates…").clicked() {
+        actions.push(Action::OpenCertificates);
+        manage = true;
+    }
+    ui.add_space(8.0);
     proxy_section(ui, &mut draft.proxy);
     let check = draft.check();
     if let Err(reason) = &check {
@@ -381,7 +402,7 @@ fn settings(
             close = true;
         }
     });
-    close
+    close || manage
 }
 
 /// Settings → Proxy: the upstream proxy (a preset or host and port), an

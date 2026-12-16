@@ -1,6 +1,9 @@
 //! The application: owns the core handle, feeds core events into
 //! [`ViewState`], routes between first run and the library, and quits.
 
+use crate::certs_settings::{
+    self, CertExport, CertsData, CertsSettings, KeyStoreChoice, keystore_choice,
+};
 use crate::components_view::ComponentsDialogView;
 use crate::device_window::{DeviceWindow, PendingOpens, hand_off_window_events};
 use crate::dialogs::{self, SettingsDraft};
@@ -15,7 +18,9 @@ use crate::widgets;
 use crate::widgets::Message;
 use crate::wizard::{self, WizardState, WizardView};
 use aemu_core::Event;
-use aemu_core::{AppPaths, Command, ComponentsView, CoreHandle, Settings, ToolCommand, ToolUpdate};
+use aemu_core::{
+    AppPaths, CertCommand, Command, ComponentsView, CoreHandle, Settings, ToolCommand, ToolUpdate,
+};
 use aemu_platform::Host;
 use egui::{CentralPanel, Frame, Id, Margin, Modal, Panel, RichText, Ui};
 use std::collections::BTreeMap;
@@ -45,6 +50,10 @@ pub enum Action {
     Quit,
     /// Close now, without waiting for the devices.
     QuitAnyway,
+    /// Ask where to write a certificate export, then send it.
+    CertExport(crate::certs_settings::CertExport),
+    /// Open Settings → Certificates (and ask for the identity list).
+    OpenCertificates,
 }
 
 impl Action {
@@ -75,6 +84,7 @@ pub enum Dialog {
         confirm: String,
         command: Box<Command>,
     },
+    Certificates(Box<CertsSettings>),
 }
 
 pub struct App {
@@ -94,6 +104,21 @@ pub struct App {
     open_when_running: PendingOpens,
     /// Closing the library hid it (device windows were open).
     library_hidden: bool,
+    /// Keys live in memory (a debug build with `AEMU_KEYSTORE=memory`).
+    memory_keystore: bool,
+}
+
+/// The keystore the core gets: the OS keystore, or in a debug build with
+/// `AEMU_KEYSTORE=memory` one in memory (keys gone at quit). Tests never
+/// come here: they build the core with a `MemoryKeyStore` themselves.
+fn make_keystore(choice: KeyStoreChoice) -> std::sync::Arc<dyn aemu_platform::KeyStore> {
+    #[cfg(debug_assertions)]
+    if choice == KeyStoreChoice::Memory {
+        tracing::warn!("using a test key store in memory; keys are lost at quit");
+        return std::sync::Arc::new(aemu_platform::MemoryKeyStore::new());
+    }
+    let _ = choice;
+    std::sync::Arc::new(aemu_platform::OsKeyStore::new())
 }
 
 /// What the core calls (from its own threads) when it has new events. Always
@@ -144,8 +169,12 @@ impl App {
         theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         // The composition root: the only place the OS keystore is made.
+        let choice = keystore_choice(
+            cfg!(debug_assertions),
+            std::env::var("AEMU_KEYSTORE").ok().as_deref(),
+        );
         let options = aemu_core::CoreOptions {
-            keystore: Some(std::sync::Arc::new(aemu_platform::OsKeyStore::new())),
+            keystore: Some(make_keystore(choice)),
             ..aemu_core::CoreOptions::default()
         };
         let core = aemu_core::start_with(paths, core_waker(ctx), options);
@@ -163,8 +192,11 @@ impl App {
             panel_width_loaded: false,
             open_when_running: PendingOpens::default(),
             library_hidden: false,
+            memory_keystore: choice == KeyStoreChoice::Memory,
         };
         app.send(Command::RefreshComponents);
+        // The identities, for the devices' Certificate sections.
+        app.send(Command::Certs(CertCommand::List));
         app
     }
 
@@ -246,6 +278,14 @@ impl App {
         if let Some(settings) = &self.state.settings {
             for window in self.windows.values() {
                 window.set_saved_filters(&settings.saved_filters);
+            }
+        }
+        if std::mem::take(&mut self.state.want_identities) {
+            self.send(Command::Certs(CertCommand::List));
+        }
+        for window in self.windows.values() {
+            if window.set_identities(self.state.identities_seq, &self.state.identities) {
+                ctx.request_repaint_of(window.viewport());
             }
         }
         // The flows shown (live or a saved session) and each device's proxy.
@@ -415,7 +455,34 @@ impl App {
                 self.state.quit.force();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            Action::CertExport(export) => self.run_cert_export(export),
+            Action::OpenCertificates => {
+                self.send(Command::Certs(CertCommand::List));
+                let seen = self.state.cert_note.as_ref().map_or(0, |n| n.seq);
+                self.dialog = Some(Dialog::Certificates(Box::new(CertsSettings::new(seen))));
+            }
         }
+    }
+
+    /// Asks where to write a certificate export (a native save dialog),
+    /// then sends it; an existing file is refused (exports are new files).
+    fn run_cert_export(&mut self, export: CertExport) {
+        let (title, filter, ext) = certs_settings::export_picker(&export);
+        let chosen = rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter(filter, &[ext])
+            .set_file_name(certs_settings::export_file_name(export.name(), ext))
+            .save_file();
+        let Some(dest) = chosen else {
+            return;
+        };
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            if let Some(Dialog::Certificates(s)) = &mut self.dialog {
+                s.refuse(certs_settings::EXPORT_EXISTS);
+            }
+            return;
+        }
+        self.send(certs_settings::export_command(export, dest));
     }
 
     fn show_messages(&mut self, ui: &mut Ui) {
@@ -451,6 +518,18 @@ impl App {
                 actions.push(Action::dialog(Dialog::Settings(Box::new(
                     SettingsDraft::from_settings(&settings),
                 ))));
+            }
+            if ui
+                .link("Certificates")
+                .on_hover_text("The proxy's certificate identities")
+                .clicked()
+            {
+                actions.push(Action::OpenCertificates);
+            }
+            if self.memory_keystore {
+                let p = theme::palette_of(ui);
+                ui.label(RichText::new("Test key store").small().color(p.warn_text))
+                    .on_hover_text(certs_settings::TEST_KEYSTORE_BANNER);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tools = ui
@@ -490,7 +569,19 @@ impl App {
             devices_active: self.state.devices.iter().any(|d| is_active(&d.state)),
         };
         let restart_required = self.state.restart_required;
-        if !dialogs::show(ctx, &mut dialog, &components, restart_required, actions) {
+        let certs = CertsData {
+            identities: &self.state.identities,
+            note: self.state.cert_note.as_ref(),
+            memory_keystore: self.memory_keystore,
+        };
+        if !dialogs::show(
+            ctx,
+            &mut dialog,
+            &components,
+            &certs,
+            restart_required,
+            actions,
+        ) {
             self.dialog = Some(dialog);
         }
     }

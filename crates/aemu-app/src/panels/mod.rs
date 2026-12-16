@@ -14,6 +14,7 @@ pub mod adb_complete;
 pub mod app_detail;
 pub mod apps;
 pub mod capture;
+pub mod certs;
 pub mod clipboard;
 pub mod context;
 pub mod database;

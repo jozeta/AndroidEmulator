@@ -7,6 +7,7 @@
 //! it is cut, made plain by `sanitize_line` and drawn as a plain label only.
 
 use super::capture::CaptureView;
+use super::certs::{CertSection, DeviceFacts};
 use super::inspector::{
     CRED_FOUND, CRED_UNCHECKED, CredAction, CredChoice, CredDialog, GONE, Inspector, QUIC_LABEL,
 };
@@ -506,6 +507,8 @@ pub struct TrafficView {
     pub api: u32,
     /// The device trusts its certificate as a system CA.
     pub system_trusted: bool,
+    /// The Certificate section (and the warning over the table).
+    pub cert: CertSection,
 }
 
 impl Default for TrafficView {
@@ -552,6 +555,7 @@ impl Default for TrafficView {
             running: false,
             api: 0,
             system_trusted: false,
+            cert: CertSection::default(),
         }
     }
 }
@@ -853,6 +857,17 @@ impl TrafficView {
         self.proxy.quic_blocked = None;
         self.nav.release();
         self.confirm_clear = false;
+        self.cert.device_stopped();
+    }
+
+    /// What the Certificate section needs to know about the device.
+    fn cert_facts(&self, kind: DeviceKind) -> DeviceFacts {
+        DeviceFacts {
+            kind,
+            api: self.api,
+            running: self.running,
+            proxy_on: self.proxy.on,
+        }
     }
 
     /// A core event about the traffic or the captures (each window gets
@@ -1225,6 +1240,8 @@ impl TrafficView {
             self.session_banner(ui, out);
         }
         self.switches(ui, id, kind, out);
+        let facts = self.cert_facts(kind);
+        self.cert.warning_line(ui, id, facts, out);
         self.filter_bar(ui, id, kind, read_only, out);
         let shown = self.shown(id);
         self.export_bar(ui, &shown);
@@ -1247,13 +1264,20 @@ impl TrafficView {
         };
         muted(ui, count);
         ui.add_space(2.0);
-        // The Raw capture section keeps the bottom of the tab.
+        // The Certificate and Raw capture sections keep the bottom of the
+        // tab.
         let header = ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 6.0;
-        let bottom = if self.capture_open {
-            (ui.available_height() * 0.45).clamp(header, 340.0)
+        let cert_room = if self.cert.open {
+            (ui.available_height() * 0.4).clamp(header, 320.0)
         } else {
             header
         };
+        let bottom = cert_room
+            + if self.capture_open {
+                (ui.available_height() * 0.45).clamp(header, 340.0)
+            } else {
+                header
+            };
         let room = (ui.available_height() - bottom).max(60.0);
         // The inspector takes the lower part, under a handle that moves
         // the split.
@@ -1320,6 +1344,7 @@ impl TrafficView {
                 });
             }
         }
+        self.cert_section(ui, id, facts, cert_room, out);
         self.capture_section(ui, id, out);
         if let Some(text) = self.copy.take() {
             ui.ctx().copy_text(text.clone());
@@ -1756,6 +1781,27 @@ impl TrafficView {
         focus_ring(ui, t.rect, self.nav.focused);
     }
 
+    /// The Certificate section over the Raw capture section, in at most
+    /// `room` points (it scrolls when open and taller).
+    fn cert_section(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        facts: DeviceFacts,
+        room: f32,
+        out: &mut Vec<Command>,
+    ) {
+        ui.add_space(4.0);
+        let height = (room - 4.0).max(ui.spacing().interact_size.y);
+        ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("traffic-cert", id))
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.cert.section(ui, id, facts, out));
+        });
+    }
+
     /// The Raw capture section at the bottom of the tab.
     fn capture_section(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
         ui.add_space(4.0);
@@ -2155,6 +2201,103 @@ mod tests {
             out.as_slice(),
             [Command::Proxy(ProxyCommand::Disable(d))] if d == "d"
         ));
+    }
+
+    #[test]
+    fn untrusted_ca_warning_shows_over_the_table_and_opens_the_certificate_section() {
+        use super::super::certs::{DeviceCertView, GUIDE_LABEL, INSTALL_LABEL, UNTRUSTED_WARNING};
+        use aemu_core::{CertCommand, CertCurrency, CertStatus, TrustStore};
+        let cert = |status| DeviceCertView {
+            status,
+            currency: CertCurrency::Current,
+            identity: None,
+            detail: None,
+        };
+        let on = ProxyStatus {
+            on: true,
+            port: Some(41234),
+            quic_blocked: Some(true),
+            error: None,
+        };
+        let has = |texts: &[String], want: &str| texts.iter().any(|t| t == want);
+        // Proxy off: no warning, the section stays shut.
+        let mut v = TrafficView {
+            running: true,
+            ..TrafficView::default()
+        };
+        v.cert.set_status(cert(CertStatus::NotTrusted));
+        assert!(!has(
+            &drawn(&mut v, DeviceKind::Research),
+            UNTRUSTED_WARNING
+        ));
+        assert!(!v.cert.open);
+        // Proxy on and not trusted: the line over the table, with Install,
+        // and the Certificate section opens by itself.
+        v.set_proxy(on.clone());
+        let ctx = egui::Context::default();
+        pass(&ctx, &mut v, DeviceKind::Research, vec![]);
+        let (_, texts) = pass(&ctx, &mut v, DeviceKind::Research, vec![]);
+        let at = |want: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == want)
+                .unwrap_or_else(|| panic!("{want} in {texts:?}"))
+                .1
+        };
+        assert!(at(UNTRUSTED_WARNING).max.y <= at("Waiting for traffic…").min.y);
+        assert!(at(INSTALL_LABEL).min.y < at("Waiting for traffic…").min.y);
+        assert!(v.cert.open);
+        let out = click_text(&mut v, DeviceKind::Research, INSTALL_LABEL);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Certs(CertCommand::Install(d))] if d == "d"
+            ),
+            "{out:?}"
+        );
+        // Closed by the user while the warning stays: it stays closed.
+        v.cert.open = false;
+        drawn(&mut v, DeviceKind::Research);
+        assert!(!v.cert.open);
+        // Trusted: no warning.
+        v.cert
+            .set_status(cert(CertStatus::Trusted(TrustStore::System)));
+        assert!(!has(
+            &drawn(&mut v, DeviceKind::Research),
+            UNTRUSTED_WARNING
+        ));
+        // A Play Store device not yet verified: the guide.
+        let mut v = TrafficView {
+            running: true,
+            ..TrafficView::default()
+        };
+        v.set_proxy(on);
+        v.cert
+            .set_status(cert(CertStatus::Unknown("Use Verify to check".into())));
+        let texts = drawn(&mut v, DeviceKind::PlayStore);
+        assert!(
+            has(&texts, UNTRUSTED_WARNING) && has(&texts, GUIDE_LABEL),
+            "{texts:?}"
+        );
+        assert!(!has(&texts, INSTALL_LABEL));
+        let out = click_text(&mut v, DeviceKind::PlayStore, GUIDE_LABEL);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Certs(CertCommand::PlayGuide(d))] if d == "d"
+            ),
+            "{out:?}"
+        );
+        // No status heard yet counts as not trusted.
+        let mut v = TrafficView {
+            running: true,
+            ..TrafficView::default()
+        };
+        v.set_proxy(ProxyStatus {
+            on: true,
+            ..ProxyStatus::default()
+        });
+        assert!(has(&drawn(&mut v, DeviceKind::Research), UNTRUSTED_WARNING));
     }
 
     #[test]

@@ -122,6 +122,8 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Stop devices when the app quits (`stop_devices_on_quit`) | `true` | Stops all of this app's running devices when you quit, also those still running from an earlier session. Off: they keep running and the app finds them again at its next start. |
 | Remember command history, adb and Shell tabs (`remember_history`) | `false` | Keeps the adb tab's typed lines in `history/adb.txt` and the Shell tab's in `history/shell.txt` (owner-only; lines that look like secrets are never written) so they are there after a restart. Off: the histories live in memory only, and turning it off deletes both files. |
 | Saved log queries (`saved_filters`) | none | Named Logcat queries (at most 50; name up to 40 characters, query up to 500). Saved and deleted from the Logcat tab's **Saved** menu, not in the dialog; the file is readable only by you. |
+| Default certificate identity (`default_identity`) | none | Settings → Certificates → **Set as default**. The identity the proxy signs with for every device that didn't choose its own. The first identity made becomes the default. |
+| Per-device identity (`device_identities`) | none | The **Identity** choice in a device's Traffic tab → Certificate section. **Default** follows the default identity. |
 | Developer panel width (`panel_width`) | `440` | Set by dragging the window edge while the panel is open, not in the dialog. 320 to 1000 points, the same for all devices. |
 | Upstream proxy (`[proxy]` `upstream_host`, `upstream_port`) | none | Settings → Proxy. Where the app's proxy sends the traffic it records: **None** (straight to the servers), the presets **Burp Suite** and **mitmproxy** (both `127.0.0.1:8080`) and **HTTP Toolkit** (`127.0.0.1:8000`), or **Custom** (a host name or IP address and a port, 1 to 65535). A host that isn't this computer shows "Traffic will go to another computer". Applies at once to devices on the proxy. |
 | Upstream CA file (`[proxy]` `upstream_ca`) | none | Settings → Proxy. The path of a PEM file with extra CA certificates the proxy trusts for servers (for example your upstream proxy's own CA). At most 1 MiB; a file that can't be read or holds no PEM certificate can't be saved, and the reason is shown. |
@@ -380,6 +382,40 @@ the proxy is on, so those apps fall back to HTTPS through the proxy; it is on by
 Proxy → **Block QUIC when the proxy goes on**) and goes away when the proxy is switched off or the
 device restarts. On a Play Store device it is off: "Needs root. Apps that honour the proxy setting
 don't use QUIC through it; others may bypass the proxy."
+
+**Trust the proxy on a Research device.** Switch **Proxy** on in the Traffic tab. While the device
+doesn't trust the proxy's certificate, a line over the table says "Apps and the browser will show
+certificate errors until this device trusts the proxy's certificate." with **Install certificate**,
+and the **Certificate** section at the bottom of the tab opens by itself. Install certificate (or
+**Re-apply** in the section, when it already trusts it) uses root to install the certificate as a
+system CA; a spinner shows while it runs, then the status line ("Trusted as a system CA"). If a step
+fails, it is named where the button is (for example "Couldn't bind the certificate folder into
+zygote64"). After an install that worked, restart the browser or app: Chrome keeps its earlier trust
+decisions. The install lasts until the device restarts; the app installs it again whenever the
+device comes up. **Verify** (with the proxy on) opens a check page in the device's browser and says
+whether it got through. The **Identity** choice picks which identity this device uses (**Default**,
+or one of its own). On Android 17 (API 37) the section notes that apps targeting Android 17 require
+Certificate Transparency and won't accept this CA.
+
+**Trust the proxy on a Play Store device.** A Play Store device has no root, so the certificate can
+only be a user CA. Open the **Certificate** section of the Traffic tab (it opens by itself while the
+proxy is on and the device isn't known to trust it) and press **Install guide**: the app copies the
+certificate into the device's Download folder, opens the security settings and shows numbered steps
+(Encryption & credentials → Install a certificate → CA certificate → the AndroidEmulator-CA file).
+Then turn the proxy on and press **Verify**; "Trusted as a user CA by the browser" means Chrome
+accepts it. Most other apps ignore user CAs and will still refuse the proxy; use a Research device
+for them.
+
+**Manage certificates.** Open **Certificates** in the library footer (or Settings → **Manage
+certificates…**). The table lists each identity with its status (Active, Rotated, Revoked), dates
+and how many devices chose it; the default is marked "(default)". Type a name and press **New** to
+make one. Select a row for **Rename…**, **Set as default**, **Rotate…** (a new certificate takes its
+place; the old key is deleted), **Revoke…** ("Devices that trust it will stop trusting it; the
+private key is deleted.") and **Remove…** (only a rotated or revoked identity); the last three ask
+first, and buttons that don't apply are off with the reason. **Export certificate (PEM)…** or
+**(DER)…** writes the public certificate to a new file. **Export private key…** shows a warning,
+asks for a password of at least 12 characters twice and writes a PKCS#12 file; this is the only way
+a private key leaves the key store.
 
 **Snapshots.** In the device window, Snapshots saves the current state under a name and restores
 or deletes a saved one. A stopped device can also boot into a snapshot from the library. A loaded
@@ -869,6 +905,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace          # tests needing a real emulator are #[ignore]d
 cargo deny check                # licenses and advisories
 ```
+
+A debug build started with `AEMU_KEYSTORE=memory` keeps certificate keys in memory instead of the
+Keychain or Credential Manager (lost at quit; the footer says "Test key store" and Settings →
+Certificates shows a banner). Release builds ignore it. Automated tests always use the memory store.
 
 Dependencies are optimised even in dev builds, so debug runs are usable; for the
 smoothest screen and touch response when testing by hand, run

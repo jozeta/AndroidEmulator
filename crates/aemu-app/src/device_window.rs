@@ -555,6 +555,9 @@ pub struct WindowState {
     tools: Tools,
     /// The last `DeviceTraffic::proxy_seq` taken.
     proxy_seq: u64,
+    /// The last `DeviceTraffic::cert_seq` and identity list taken.
+    cert_seq: u64,
+    identities_seq: u64,
     /// A file picker to show once the window's lock is released.
     pending_pick: Option<Pick>,
     /// A native window animation (the width change in points) to run once
@@ -701,6 +704,8 @@ impl DeviceWindow {
                 closed: false,
                 tools: Tools::default(),
                 proxy_seq: 0,
+                cert_seq: 0,
+                identities_seq: 0,
                 pending_pick: None,
                 pending_animation: None,
                 native_ok: false,
@@ -828,7 +833,30 @@ impl DeviceWindow {
             t.notice = Some(notice);
             changed = true;
         }
+        if st.cert_seq != info.cert_seq {
+            st.cert_seq = info.cert_seq;
+            if let Some(cert) = &info.cert {
+                t.cert.set_status(cert.clone());
+            }
+            changed = true;
+        }
+        if let Some(error) = info.cert_error.take() {
+            t.cert.failed(error);
+            changed = true;
+        }
         changed
+    }
+
+    /// The certificate identities (for the Certificate section's choice);
+    /// true if the window must redraw.
+    pub fn set_identities(&self, seq: u64, identities: &[aemu_core::IdentityView]) -> bool {
+        let mut st = lock(&self.state);
+        if st.identities_seq == seq {
+            return false;
+        }
+        st.identities_seq = seq;
+        st.tools.traffic.cert.identities = identities.to_vec();
+        true
     }
 
     /// Makes the panel slide (tests run without it unless they ask).

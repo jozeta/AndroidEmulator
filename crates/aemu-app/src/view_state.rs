@@ -1,12 +1,14 @@
 //! What the window knows, folded from core events. No egui in here, so the
 //! rules (refresh result, quit, accel check, installs) are unit-tested.
 
+use crate::certs_settings::CertNote;
 use crate::first_run::Progress;
+use crate::panels::certs::DeviceCertView;
 use crate::panels::traffic::ProxyStatus;
 use crate::widgets::{Message, truncate};
 use aemu_core::{
     AccelStatus, CertStatus, ComponentEvent, ComponentsView, DeviceSummary, Event, HostIsolation,
-    RunState, Settings, ToolUpdate, TrustStore, UserError, sanitize_line,
+    IdentityView, RunState, Settings, ToolUpdate, TrustStore, UserError, sanitize_line,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -140,6 +142,28 @@ pub struct DeviceTraffic {
     pub notice: Option<String>,
     /// The device trusts its certificate as a system CA.
     pub system_trusted: bool,
+    /// What the core last said about the device's certificate.
+    pub cert: Option<DeviceCertView>,
+    /// Bumped by every `DeviceCert`, so a window sees each answer.
+    pub cert_seq: u64,
+    /// A certificate error not yet taken by the device's window (plain
+    /// text).
+    pub cert_error: Option<String>,
+}
+
+/// The certificate export answers the Certificates dialog shows.
+fn is_cert_export(what: &str) -> bool {
+    what.starts_with("Certificate")
+}
+
+/// A core error as one line of text (title and next step).
+fn error_text(e: &UserError) -> String {
+    let text = if e.next_step.is_empty() {
+        e.title.clone()
+    } else {
+        format!("{} {}", e.title, e.next_step)
+    };
+    sanitize_line(&truncate(&text, 500), false)
 }
 
 pub struct ViewState {
@@ -174,6 +198,17 @@ pub struct ViewState {
     pub tools_line: Option<String>,
     /// The license on screen and when it first appeared.
     license_shown: Option<(String, f64)>,
+    /// The certificate identities (`Event::Identities`), and a number
+    /// bumped with each list.
+    pub identities: Vec<IdentityView>,
+    pub identities_seq: u64,
+    /// The last certificate error without a device, or the last saved
+    /// export, for the Certificates dialog.
+    pub cert_note: Option<CertNote>,
+    /// A device named an identity the list doesn't hold: the app asks for
+    /// the list (once per such identity).
+    pub want_identities: bool,
+    asked_identities: BTreeSet<String>,
 }
 
 impl ViewState {
@@ -199,7 +234,18 @@ impl ViewState {
             tools_line: None,
             quit: Quit::new(),
             license_shown: None,
+            identities: vec![],
+            identities_seq: 0,
+            cert_note: None,
+            want_identities: false,
+            asked_identities: BTreeSet::new(),
         }
+    }
+
+    /// Notes a certificate answer for the Certificates dialog.
+    fn note_cert(&mut self, ok: bool, text: String) {
+        let seq = self.cert_note.as_ref().map_or(0, |n| n.seq) + 1;
+        self.cert_note = Some(CertNote { seq, ok, text });
     }
 
     /// Whether Accept may be clicked for this license: it must have been
@@ -266,6 +312,11 @@ impl ViewState {
     }
 
     pub fn apply(&mut self, event: Event) -> Vec<Effect> {
+        if let Event::Saved { what, path } = &event
+            && is_cert_export(what)
+        {
+            self.note_cert(true, crate::panels::saved_text(what, path));
+        }
         match event {
             Event::Components(view) => self.view = Some(view),
             Event::ComponentsRefreshed(Ok(())) => self.refresh = Refresh::Done,
@@ -356,11 +407,28 @@ impl ViewState {
             // The Traffic tab labels TLS-rejected flows by it; a good check
             // settles the device's earlier failed checks (not its other
             // certificate errors).
-            Event::DeviceCert { device, status, .. } => {
-                self.traffic
-                    .entry(device.clone())
-                    .or_default()
-                    .system_trusted = status == CertStatus::Trusted(TrustStore::System);
+            Event::DeviceCert {
+                device,
+                status,
+                currency,
+                identity,
+                detail,
+            } => {
+                if let Some(id) = &identity
+                    && !self.identities.iter().any(|i| &i.id == id)
+                    && self.asked_identities.insert(id.clone())
+                {
+                    self.want_identities = true;
+                }
+                let t = self.traffic.entry(device.clone()).or_default();
+                t.system_trusted = status == CertStatus::Trusted(TrustStore::System);
+                t.cert = Some(DeviceCertView {
+                    status,
+                    currency,
+                    identity,
+                    detail,
+                });
+                t.cert_seq += 1;
                 self.messages.retain(|m| {
                     m.device.as_deref() != Some(device.as_str())
                         || !m.title.starts_with(aemu_core::CERT_CHECK_FAILED)
@@ -404,11 +472,22 @@ impl ViewState {
                     self.window_events.push(WindowEvent::Traffic(event));
                 }
             }
-            // The certificate settings and the inspector (later tasks).
-            Event::Identities(_) => {}
+            Event::Identities(list) => {
+                self.identities = list;
+                self.identities_seq += 1;
+            }
+            // Also shown where the action was started: by the device's
+            // button, or in the Certificates dialog.
             Event::CertFailed { device, error } => match device {
-                Some(id) => self.push_message(Message::device_error(id, error)),
-                None => self.push_error(error),
+                Some(id) => {
+                    self.traffic.entry(id.clone()).or_default().cert_error =
+                        Some(error_text(&error));
+                    self.push_message(Message::device_error(id, error));
+                }
+                None => {
+                    self.note_cert(false, error_text(&error));
+                    self.push_error(error);
+                }
             },
             Event::Accel(status) => self.accel = AccelState::Known(status),
             Event::QuitReady => {
@@ -904,6 +983,62 @@ mod tests {
         });
         let left: Vec<_> = s.messages.iter().map(|m| m.title.as_str()).collect();
         assert_eq!(left, ["Couldn't install the certificate on d"]);
+    }
+
+    #[test]
+    fn certs_events_reach_the_device_and_the_dialog() {
+        use aemu_core::{CertCurrency, CertStatus, IdentityStatus, IdentityView};
+        let mut s = ViewState::new();
+        // A device names an identity the list doesn't hold: ask once.
+        let cert = |identity: &str| Event::DeviceCert {
+            device: "d".into(),
+            status: CertStatus::NotTrusted,
+            currency: CertCurrency::Current,
+            identity: Some(identity.into()),
+            detail: Some("no root\u{1b}".into()),
+        };
+        s.apply(cert("0123456789abcdef"));
+        assert!(std::mem::take(&mut s.want_identities));
+        s.apply(cert("0123456789abcdef"));
+        assert!(!s.want_identities, "asked once");
+        let t = &s.traffic["d"];
+        assert_eq!(t.cert_seq, 2);
+        assert_eq!(
+            t.cert.as_ref().map(|c| c.status.clone()),
+            Some(CertStatus::NotTrusted)
+        );
+        // The list is kept, with a number that changes.
+        s.apply(Event::Identities(vec![IdentityView {
+            id: "0123456789abcdef".into(),
+            name: "Default".into(),
+            created: "2026-12-16".into(),
+            expires: "2028-12-16".into(),
+            fingerprint: "ab".repeat(32),
+            status: IdentityStatus::Active,
+            is_default: true,
+            devices: vec![],
+        }]));
+        assert_eq!((s.identities.len(), s.identities_seq), (1, 1));
+        // A device's error goes to its button (and a banner); one without
+        // a device to the dialog.
+        s.apply(Event::CertFailed {
+            device: Some("d".into()),
+            error: err("Couldn't install the certificate on d"),
+        });
+        let e = s.traffic.get_mut("d").and_then(|t| t.cert_error.take());
+        assert!(e.is_some_and(|e| e.starts_with("Couldn't install")));
+        s.apply(Event::CertFailed {
+            device: None,
+            error: err("Couldn't rotate the identity"),
+        });
+        let note = s.cert_note.clone().expect("note");
+        assert!(!note.ok && note.text.starts_with("Couldn't rotate") && note.seq == 1);
+        s.apply(Event::Saved {
+            what: "Certificate".into(),
+            path: "/tmp/ca.pem".into(),
+        });
+        let note = s.cert_note.clone().expect("note");
+        assert!(note.ok && note.seq == 2, "{note:?}");
     }
 
     #[test]

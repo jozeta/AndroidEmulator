@@ -57,6 +57,11 @@ name (kept within 64 characters); the full name stays in the list.
   Foundation data on macOS, the credential block on Windows, whose returned copy the app
   overwrites before freeing it). The app cannot wipe the OS's internal copies or memory that
   `rcgen` and the crypto library use while signing; this residue in process memory is accepted.
+- **The PKCS#12 export password** is typed into two fields whose strings are wiped when the dialog
+  closes (Cancel, Export, Close) and on drop, and the checked password is wiped after the export.
+  egui keeps copies of its own that the app can't wipe: each field's undo history in the UI's memory
+  (dropped, not wiped, when the dialog closes) and the text laid out for the frame. This residue in
+  process memory is accepted, like the keystore copies above.
 - **Rotation and revocation** delete the key from the keystore once the new state is saved; a
   rotated or revoked identity can never sign again. A key that has gone missing is reported, never
   regenerated under the same identity. A stored certificate is checked against its recorded
