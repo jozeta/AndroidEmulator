@@ -19,9 +19,10 @@ use crate::model::format_bytes;
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    BodyDecoding, BodyForm, Command, Event, FlowDetail, FlowId, FlowStore, MAX_EDIT_BODY, Protocol,
-    RepeaterBody, RepeaterCommand, RepeaterRequest, RepeaterResponse, RequestHead, Side,
-    curl_parts, editable_text, parse_target, pretty_json, render_request_head, sanitize_line,
+    ANALYSIS_BODY, BodyDecoding, BodyForm, CUT_NOT_DECODED, Command, Event, FlowDetail, FlowId,
+    FlowStore, MAX_EDIT_BODY, Protocol, RepeaterBody, RepeaterCommand, RepeaterRequest,
+    RepeaterResponse, RequestHead, Side, curl_parts, editable_text, parse_target, pretty_json,
+    render_request_head, sanitize_line,
 };
 use egui::{Button, Id, Key, Label, Modifiers, RichText, ScrollArea, TextEdit, Ui, vec2};
 use std::fmt;
@@ -90,6 +91,22 @@ struct Sent {
     outcome: Outcome,
     /// The response body was let go to keep the history small.
     body_dropped: bool,
+}
+
+impl Sent {
+    /// Response bytes this send holds: its body and its decoded copy.
+    fn held(&self) -> usize {
+        match &self.outcome {
+            Outcome::Answered(r) => {
+                r.body.len()
+                    + match &r.decoded {
+                        BodyDecoding::Decoded { body, .. } => body.len(),
+                        _ => 0,
+                    }
+            }
+            _ => 0,
+        }
+    }
 }
 
 /// "Copy as cURL" of a send: the request as a flow and its body, or why
@@ -224,6 +241,12 @@ impl RepeaterTab {
         self.at.map(|i| (i + 1, self.history.len()))
     }
 
+    /// Response bytes the history holds, raw and decoded (tests).
+    #[cfg(test)]
+    pub fn held_bytes(&self) -> usize {
+        self.history.iter().map(Sent::held).sum()
+    }
+
     /// The status line of the response shown, plain (tests).
     #[cfg(test)]
     pub fn shown_status(&self) -> Option<String> {
@@ -355,24 +378,24 @@ impl RepeaterTab {
         });
     }
 
-    /// Lets the oldest response bodies go while the history holds more
-    /// than [`HISTORY_BYTES`] of them (the newest stays).
+    /// Lets the oldest response bodies go, each with its decoded copy,
+    /// while the history holds more than [`HISTORY_BYTES`] of both (the
+    /// newest stays).
     fn keep_history_small(&mut self) {
-        let size = |s: &Sent| match &s.outcome {
-            Outcome::Answered(r) => r.body.len(),
-            _ => 0,
-        };
-        let mut total: usize = self.history.iter().map(size).sum();
+        let mut total: usize = self.history.iter().map(Sent::held).sum();
         let last = self.history.len().saturating_sub(1);
         for (i, s) in self.history.iter_mut().enumerate() {
             if total <= HISTORY_BYTES || i == last {
                 break;
             }
-            if let Outcome::Answered(r) = &mut s.outcome
-                && !r.body.is_empty()
+            let held = s.held();
+            if held > 0
+                && let Outcome::Answered(r) = &mut s.outcome
             {
-                total -= r.body.len();
+                // The raw body and its decoded copy go together.
+                total -= held;
                 r.body = Vec::new();
+                r.decoded = BodyDecoding::Plain;
                 s.body_dropped = true;
             }
         }
@@ -426,6 +449,12 @@ impl ResponseView {
                 ));
                 (body.as_slice(), body.len() as u64, true, None)
             }
+            BodyDecoding::Cut { .. } => (
+                r.body.as_slice(),
+                r.body_len,
+                false,
+                Some(CUT_NOT_DECODED.to_string()),
+            ),
             BodyDecoding::NotDecoded { encoding, why } => (
                 r.body.as_slice(),
                 r.body_len,
@@ -447,6 +476,8 @@ impl ResponseView {
                 ),
                 None => "This older body isn't kept here".to_string(),
             });
+        } else if matches!(r.decoded, BodyDecoding::Cut { .. }) {
+            note = not_decoded;
         } else if let Some(why) = not_decoded {
             note = Some(format!("{} ({why})", binary_note(r.body_len)));
         } else if !shown.is_empty() {
@@ -463,15 +494,22 @@ impl ResponseView {
                         .map(str::to_owned),
                 );
                 if total > shown.len() as u64 {
-                    let of = if decoded { " decoded" } else { "" };
+                    // The decoder stops at 1 MiB: its length is then a
+                    // floor, not the body's size.
+                    let of = match decoded {
+                        true if total >= ANALYSIS_BODY as u64 => {
+                            format!("the first {} decoded", format_bytes(total))
+                        }
+                        true => format!("{} decoded", format_bytes(total)),
+                        false => format_bytes(total),
+                    };
                     note = Some(format!(
-                        "Showing the first {} of {}{of}",
-                        format_bytes(shown.len() as u64),
-                        format_bytes(total)
+                        "Showing the first {} of {of}",
+                        format_bytes(shown.len() as u64)
                     ));
                 }
             } else if decoded {
-                note = Some(format!("{} (gzip-decoded: binary)", binary_note(total)));
+                note = Some(format!("{} (decoded: binary)", binary_note(total)));
             } else {
                 note = Some(binary_note(r.body_len));
             }
@@ -1098,8 +1136,9 @@ mod tests {
     use super::*;
     use crate::panels::table;
     use aemu_core::{
-        BodyDecoding, FlowStore, Header, NewFlow, OffsetDateTime, Origin, Protocol, RepeaterBody,
-        RepeaterCommand, RepeaterResponse, Side, StoreLimits, Transport, UserError,
+        BodyDecoding, CUT_NOT_DECODED, FlowStore, Header, NewFlow, OffsetDateTime, Origin,
+        Protocol, RepeaterBody, RepeaterCommand, RepeaterResponse, Side, StoreLimits, Transport,
+        UserError,
     };
 
     /// A store with one flow: `method` `https://api.test` `path`, the
@@ -1447,6 +1486,63 @@ mod tests {
         );
         let shown = texts(&mut v);
         assert!(shown.contains(&note), "{shown:?}");
+    }
+
+    #[test]
+    fn decoded_bodies_count_toward_the_history_cap() {
+        let mut v = RepeaterView::default();
+        v.new_tab().unwrap();
+        v.open_tab_mut().unwrap().target = "https://api.test".into();
+        // Small raw bodies, each decoding to 1 MiB: 12 sends would hold
+        // 12 MiB of decoded copies.
+        for _ in 0..12 {
+            let mut r = response("HTTP/1.1 200 OK", b"\x1f\x8b small");
+            r.decoded = BodyDecoding::Decoded {
+                encoding: "gzip".into(),
+                body: vec![b'a'; 1024 * 1024],
+            };
+            send_and_answer(&mut v, Ok(r));
+        }
+        let t = v.open_tab().unwrap();
+        assert!(
+            t.held_bytes() <= HISTORY_BYTES,
+            "{} bytes held",
+            t.held_bytes()
+        );
+        // The newest keeps its decoded copy.
+        assert_eq!(t.shown_status().as_deref(), Some("HTTP/1.1 200 OK"));
+        let shown = texts(&mut v);
+        assert!(
+            shown.iter().any(|s| s.contains("gzip-decoded")),
+            "{shown:?}"
+        );
+        // An older one says its body went (raw and decoded alike).
+        assert!(v.open_tab_mut().unwrap().back());
+        let mut first = v.open_tab_mut().unwrap().back();
+        while first {
+            first = v.open_tab_mut().unwrap().back();
+        }
+        let shown = texts(&mut v);
+        assert!(
+            shown
+                .iter()
+                .any(|s| s.starts_with("This older body isn't kept here")),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn cut_compressed_body_says_so() {
+        let mut v = RepeaterView::default();
+        v.new_tab().unwrap();
+        v.open_tab_mut().unwrap().target = "https://api.test".into();
+        let mut r = response("HTTP/1.1 200 OK", &[0x1f, 0x8b, 8, 0]);
+        r.decoded = BodyDecoding::Cut {
+            encoding: "gzip".into(),
+        };
+        send_and_answer(&mut v, Ok(r));
+        let shown = texts(&mut v);
+        assert!(shown.contains(&CUT_NOT_DECODED.to_owned()), "{shown:?}");
     }
 
     #[test]

@@ -213,12 +213,18 @@ pub enum RepeaterCommand {
     },
 }
 
+/// What the response pane says for a compressed body cut at
+/// [`MAX_REPEATER_BODY`] that couldn't be decoded.
+pub const CUT_NOT_DECODED: &str = "Body larger than 4 MiB; showing the start, not decoded";
+
 /// The response body for display: as it came (no `Content-Encoding`), its
-/// gzip or deflate decoding (at most 1 MiB), or why it isn't decoded.
+/// gzip or deflate decoding (at most 1 MiB), cut at [`MAX_REPEATER_BODY`]
+/// before it could be decoded, or why it isn't decoded.
 #[derive(Clone, PartialEq, Eq)]
 pub enum BodyDecoding {
     Plain,
     Decoded { encoding: String, body: Vec<u8> },
+    Cut { encoding: String },
     NotDecoded { encoding: String, why: String },
 }
 
@@ -230,6 +236,7 @@ impl fmt::Debug for BodyDecoding {
             BodyDecoding::Decoded { encoding, body } => {
                 write!(f, "Decoded({encoding}, <{} bytes>)", body.len())
             }
+            BodyDecoding::Cut { encoding } => write!(f, "Cut({encoding})"),
             BodyDecoding::NotDecoded { encoding, why } => {
                 write!(f, "NotDecoded({encoding}: {why})")
             }
@@ -272,7 +279,9 @@ impl fmt::Debug for RepeaterResponse {
 /// How the body `body` with response headers `headers` is shown: decoded
 /// by its `Content-Encoding` with the capped decoder of `analysis` (gzip
 /// and deflate, at most 1 MiB), else plain or with the reason it isn't.
-pub(crate) fn decoding_of(headers: &[Header], body: &[u8]) -> BodyDecoding {
+/// `cut`: the body is only the start of a longer one (a decode that fails
+/// then is `Cut`, not damaged data).
+pub(crate) fn decoding_of(headers: &[Header], body: &[u8], cut: bool) -> BodyDecoding {
     let encoding = headers
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("content-encoding"))
@@ -290,6 +299,7 @@ pub(crate) fn decoding_of(headers: &[Header], body: &[u8]) -> BodyDecoding {
             encoding,
             body: decoded,
         },
+        Err(_) if cut => BodyDecoding::Cut { encoding },
         Err(why) => BodyDecoding::NotDecoded {
             encoding,
             why: why.to_string(),
@@ -562,8 +572,9 @@ fn send(
             }
         }
         let headers = r.head.headers.clone();
+        let cut = (body.len() as u64) < r.body_len;
         let (body, decoded) = tokio::task::spawn_blocking(move || {
-            let decoded = decoding_of(&headers, &body);
+            let decoded = decoding_of(&headers, &body, cut);
             (body, decoded)
         })
         .await
@@ -1003,28 +1014,44 @@ mod tests {
             ]
         };
         assert_eq!(
-            decoding_of(&ce("gzip"), &gzip(json)),
+            decoding_of(&ce("gzip"), &gzip(json), false),
             BodyDecoding::Decoded {
                 encoding: "gzip".into(),
                 body: json.to_vec()
             }
         );
         // No encoding (or identity): nothing to decode.
-        assert_eq!(decoding_of(&[], json), BodyDecoding::Plain);
-        assert_eq!(decoding_of(&ce("identity"), json), BodyDecoding::Plain);
+        assert_eq!(decoding_of(&[], json, false), BodyDecoding::Plain);
+        assert_eq!(
+            decoding_of(&ce("identity"), json, false),
+            BodyDecoding::Plain
+        );
         // br and zstd stay as they are, with the reason.
-        let BodyDecoding::NotDecoded { encoding, why } = decoding_of(&ce("br"), b"\x0b\x02") else {
+        let BodyDecoding::NotDecoded { encoding, why } = decoding_of(&ce("br"), b"\x0b\x02", false)
+        else {
             panic!("br decoded");
         };
         assert_eq!(encoding, "br");
         assert!(why.contains("other than gzip or deflate"), "{why}");
         // Damaged gzip says so.
-        let BodyDecoding::NotDecoded { why, .. } = decoding_of(&ce("gzip"), b"not gzip") else {
+        let BodyDecoding::NotDecoded { why, .. } = decoding_of(&ce("gzip"), b"not gzip", false)
+        else {
             panic!("damaged decoded");
         };
         assert!(why.contains("damaged"), "{why}");
         // An empty body needs nothing.
-        assert_eq!(decoding_of(&ce("gzip"), b""), BodyDecoding::Plain);
+        assert_eq!(decoding_of(&ce("gzip"), b"", false), BodyDecoding::Plain);
+        // A body cut at the display cap that can't be decoded says so,
+        // not "damaged".
+        let whole = gzip(json);
+        let cut = whole.get(..whole.len() / 2).unwrap();
+        assert_eq!(
+            decoding_of(&ce("gzip"), cut, true),
+            BodyDecoding::Cut {
+                encoding: "gzip".into()
+            }
+        );
+        assert!(CUT_NOT_DECODED.starts_with("Body larger than 4 MiB"));
     }
 
     #[test]
