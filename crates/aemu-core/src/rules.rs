@@ -457,10 +457,8 @@ pub(crate) fn test_rules(
             if !set_has_head_rules(rules, side) {
                 return Err(format!("Body rules can't change this body: {why}."));
             }
-            if body.is_some() {
-                // Head rules still run; say why the body rules can't.
-                return run_test(&set, side, &summary, start_line, headers, body, Some(why));
-            }
+            // Head rules still run; say why the body rules can't.
+            return run_test(&set, side, &summary, start_line, headers, body, Some(why));
         }
     }
     run_test(&set, side, &summary, start_line, headers, body, None)
@@ -635,6 +633,24 @@ mod tests {
         )];
         let r = test_rules(&store, &rules, id, RuleSide::Response).expect("a result");
         assert!(r.after.contains("X-Rule: 1\r\n"), "{:?}", r.after);
+    }
+
+    #[test]
+    fn tester_says_why_an_unread_body_is_left_when_head_rules_run() {
+        let (_dir, store) = store();
+        let big = vec![b'a'; 2 * 1024 * 1024];
+        let id = add_flow(&store, "api.test", b"", vec![], &big, false);
+        let rules = vec![
+            rule(RuleSide::Response, RuleTarget::AddHeader, "", "X-Rule: 1"),
+            rule(RuleSide::Response, RuleTarget::Body, "a", "b"),
+        ];
+        let r = test_rules(&store, &rules, id, RuleSide::Response).expect("a result");
+        assert!(r.after.contains("X-Rule: 1\r\n"), "{:?}", r.after);
+        assert!(
+            r.after.contains("(Body rules can't change this body: "),
+            "{:?}",
+            r.after
+        );
     }
 
     #[test]

@@ -192,6 +192,17 @@ fn kept_original(o: Original) -> Original {
     }
 }
 
+/// Keeps the first original (the message as it came from the network). A
+/// later step that read the body fills in a body the first one lacked: an
+/// unread body went on unchanged, so it is still the network's.
+fn keep_first(slot: &mut Option<Original>, new: Option<Original>) {
+    match (slot.as_mut(), new) {
+        (None, new) => *slot = new,
+        (Some(kept), Some(new)) if kept.body.is_none() => kept.body = new.body,
+        _ => {}
+    }
+}
+
 fn headers_meta(headers: &Vec<Header>) -> usize {
     headers.capacity() * std::mem::size_of::<Header>()
         + headers
@@ -935,9 +946,7 @@ impl FlowStore {
         flow.req_headers = headers;
         flow.headers_truncated |= truncated;
         flow.req.encoding = encoding;
-        if flow.req_original.is_none() {
-            flow.req_original = original;
-        }
+        keep_first(&mut flow.req_original, original);
         flow.add_rules(rules);
         st.remeasure(id.0);
         st.touch(id.0);
@@ -973,9 +982,7 @@ impl FlowStore {
         flow.res_headers = headers;
         flow.headers_truncated |= truncated;
         flow.res.encoding = encoding;
-        if flow.res_original.is_none() {
-            flow.res_original = original;
-        }
+        keep_first(&mut flow.res_original, original);
         flow.add_rules(rules);
         st.remeasure(id.0);
         st.touch(id.0);

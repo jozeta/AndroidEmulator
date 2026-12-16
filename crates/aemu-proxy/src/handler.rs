@@ -21,14 +21,14 @@ use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Method, StatusCode, Version};
-use hudsucker::hyper::body::Bytes;
+use hudsucker::hyper::body::{Body as HttpBody, Bytes};
 use hudsucker::hyper::{Request, Response};
 use hudsucker::{Body, HttpContext, HttpHandler, RequestOrResponse};
 use rustls::server::ClientHello;
 use time::OffsetDateTime;
 
 use crate::check::{self, Checks, is_check_host};
-use crate::collect::{Collected, collect_capped, keeping, resume};
+use crate::collect::{Collected, collect_capped, keeping, resume, with_trailers};
 use crate::dest::{Policy, Refusal, ResolveError};
 use crate::dial::{CANCELLED_TEXT, Dial, DialState, Dialer, OpenError};
 use crate::flow::{
@@ -43,7 +43,7 @@ use crate::raw::{
     fix_request_framing, parse_request_head, parse_response_head, render_request_head,
     render_response_head,
 };
-use crate::rules::{EditableMessage, RuleOutcome, RuleSet, RuleSide};
+use crate::rules::{BodySkip, EditableMessage, RuleOutcome, RuleSet, RuleSide};
 use crate::store::FlowStore;
 use crate::tee::{End, tee_body, tee_body_then};
 use crate::upstream::{ServerBusy, is_response_timeout};
@@ -158,6 +158,9 @@ pub(crate) type StripHsts = Arc<RwLock<HashSet<String>>>;
 
 /// A held body that takes longer than this to arrive is held head-only.
 const HOLD_BODY_WAIT: Duration = Duration::from_secs(30);
+/// How long body rules wait for a body without a stated length (a stream
+/// that isn't marked as one must not stall for long).
+const RULES_UNSIZED_WAIT: Duration = Duration::from_secs(5);
 /// How long a `package:` condition waits for the connection's app.
 const PACKAGE_WAIT: Duration = Duration::from_millis(2500);
 
@@ -607,6 +610,11 @@ impl HeldRead {
     async fn of(body: Body) -> Result<HeldRead, String> {
         match collect_capped(body, MAX_EDIT_BODY, HOLD_BODY_WAIT).await {
             Collected::Whole(b) => Ok(HeldRead::Whole(b)),
+            // A hold can't edit a body with trailers: shown as too large.
+            Collected::Trailed { data, trailers } => Ok(HeldRead::Partial {
+                prefix: data,
+                rest: with_trailers(Bytes::new(), trailers),
+            }),
             Collected::Over { prefix, rest } | Collected::Slow { prefix, rest } => {
                 Ok(HeldRead::Partial { prefix, rest })
             }
@@ -645,18 +653,33 @@ impl HeldRead {
 }
 
 /// A message's body after the rule step: not read, or read for the rules
-/// (whole, or what came before the cap or the wait and the rest) with the
-/// buffer room it uses.
+/// (whole, or what came before the cap or the wait and the rest; or whole
+/// with its trailers) with the buffer room it uses.
 enum Prepared {
     Unread(Body),
     Read(HeldRead, Option<BufferPermit>),
+    Trailed {
+        data: Bytes,
+        trailers: HeaderMap,
+        permit: Option<BufferPermit>,
+    },
 }
 
 impl Prepared {
     fn whole(&self) -> Option<&Bytes> {
         match self {
             Prepared::Read(read, _) => read.whole(),
+            Prepared::Trailed { data, .. } => Some(data),
             Prepared::Unread(_) => None,
+        }
+    }
+
+    /// Whether trailers go on after the body (an unread body keeps any it
+    /// has).
+    fn keeps_trailers(&self) -> bool {
+        match self {
+            Prepared::Unread(_) | Prepared::Trailed { .. } => true,
+            Prepared::Read(read, _) => read.whole().is_none(),
         }
     }
 
@@ -665,6 +688,11 @@ impl Prepared {
         match self {
             Prepared::Unread(body) => body,
             Prepared::Read(read, permit) => keeping(read.into_body(), permit),
+            Prepared::Trailed {
+                data,
+                trailers,
+                permit,
+            } => keeping(with_trailers(data, trailers), permit),
         }
     }
 }
@@ -1019,6 +1047,18 @@ impl FlowHandler {
         }
         let (read, permit) = match body {
             Prepared::Read(read, permit) => (read, permit),
+            // A hold can't edit a body with trailers: shown as too large.
+            Prepared::Trailed {
+                data,
+                trailers,
+                permit,
+            } => (
+                HeldRead::Partial {
+                    prefix: data,
+                    rest: with_trailers(Bytes::new(), trailers),
+                },
+                permit,
+            ),
             Prepared::Unread(body) => {
                 let Some(permit) = self.ctx.intercept.reserve_buffer(&self.ctx.device) else {
                     if needs_body {
@@ -1407,25 +1447,72 @@ impl FlowHandler {
     }
 
     /// Reads `body` for the rules of `side` when a body rule in scope for
-    /// `flow` needs it: up to
-    /// `MAX_EDIT_BODY`, at most [`HOLD_BODY_WAIT`], in the device's buffer
-    /// budget. Out of budget it isn't read (body rules skip it); a body
-    /// over the cap or too slow skips them too and is passed on whole.
-    /// `Err` when the body failed while being read.
+    /// `flow` needs it: up to `MAX_EDIT_BODY`, in the device's buffer
+    /// budget, at most [`HOLD_BODY_WAIT`] with a known length and
+    /// [`RULES_UNSIZED_WAIT`] without. A stream, a stated length over the
+    /// cap or no buffer room skip body rules at once (nothing is read); a
+    /// body over the cap or too slow skips them too and goes on whole. A
+    /// skip is noted on the flow. `Err` when the body failed while being
+    /// read.
     async fn rules_read(
         &self,
         rules: &RuleSet,
         side: RuleSide,
         flow: &FlowSummary,
+        headers: &HeaderMap,
         body: Body,
     ) -> Result<Prepared, String> {
         if !rules.needs_body_for(side, flow) {
             return Ok(Prepared::Unread(body));
         }
+        let skip = |why: BodySkip| {
+            self.ctx
+                .store
+                .note_rules(flow.id, &[why.note().to_string()]);
+        };
+        if is_stream(headers) {
+            skip(match side {
+                RuleSide::Request => BodySkip::StreamingRequest,
+                RuleSide::Response => BodySkip::Streaming,
+            });
+            return Ok(Prepared::Unread(body));
+        }
+        let len = stated_length(headers).or_else(|| HttpBody::size_hint(&body).exact());
+        if len.is_some_and(|n| n > MAX_EDIT_BODY as u64) {
+            skip(BodySkip::Large);
+            return Ok(Prepared::Unread(body));
+        }
         let Some(permit) = self.ctx.intercept.reserve_buffer(&self.ctx.device) else {
+            skip(BodySkip::BufferFull);
             return Ok(Prepared::Unread(body));
         };
-        Ok(Prepared::Read(HeldRead::of(body).await?, Some(permit)))
+        let wait = if len.is_some() {
+            HOLD_BODY_WAIT
+        } else {
+            RULES_UNSIZED_WAIT
+        };
+        let permit = Some(permit);
+        Ok(match collect_capped(body, MAX_EDIT_BODY, wait).await {
+            Collected::Whole(b) => Prepared::Read(HeldRead::Whole(b), permit),
+            Collected::Trailed { data, trailers } => Prepared::Trailed {
+                data,
+                trailers,
+                permit,
+            },
+            Collected::Over { prefix, rest } => {
+                skip(BodySkip::Large);
+                Prepared::Read(HeldRead::Partial { prefix, rest }, permit)
+            }
+            Collected::Slow { prefix, rest } => {
+                skip(if len.is_some() {
+                    BodySkip::Slow
+                } else {
+                    BodySkip::SlowUnsized
+                });
+                Prepared::Read(HeldRead::Partial { prefix, rest }, permit)
+            }
+            Collected::Failed(e) => return Err(e),
+        })
     }
 
     /// Runs the rules on `msg` on a blocking thread (they are CPU-bound,
@@ -1445,10 +1532,21 @@ impl FlowHandler {
             let out = rules.apply(side, &summary, &mut msg);
             (msg, out)
         });
-        let Ok((msg, RuleOutcome { changed, timed_out })) = run.await else {
+        let Ok((
+            msg,
+            RuleOutcome {
+                changed,
+                timed_out,
+                body_skipped,
+            },
+        )) = run.await
+        else {
             tracing::warn!(host = %host, "the Match & Replace rules could not run");
             return Ruled::Same;
         };
+        if let Some(why) = body_skipped {
+            self.ctx.store.note_rules(id, &[why.note().to_string()]);
+        }
         if timed_out {
             tracing::info!(host = %host, "Match & Replace rules took too long; forwarded unchanged");
             self.ctx
@@ -1480,7 +1578,7 @@ impl FlowHandler {
         let mut summary = cur.summary.clone();
         summary.package = self.ctx.store.conn_package(&self.ctx.device, cur.conn);
         let prepared = match self
-            .rules_read(&rules, RuleSide::Request, &summary, body)
+            .rules_read(&rules, RuleSide::Request, &summary, &parts.headers, body)
             .await
         {
             Ok(prepared) => prepared,
@@ -1540,6 +1638,12 @@ impl FlowHandler {
             // framing.
             keep_framing(&parts.headers, &mut headers);
         }
+        keep_transfer(&parts.headers, &mut headers, prepared.keeps_trailers());
+        if matches!(prepared, Prepared::Trailed { .. }) {
+            // Sent with its trailers: chunked on h1, the only framing that
+            // carries them.
+            headers.retain(|h| !h.name.eq_ignore_ascii_case("content-length"));
+        }
         let Some(map) = header_map(&headers) else {
             tracing::warn!("a Match & Replace result could not be sent; the request went on");
             return (parts, prepared);
@@ -1595,7 +1699,13 @@ impl FlowHandler {
         let Some(cur) = &self.current else {
             return Ok((parts, Prepared::Unread(body)));
         };
-        let to_head = cur.summary.method.eq_ignore_ascii_case("HEAD");
+        // A response to HEAD, a 1xx, 204 or 304 has no body to read (and
+        // must not get one); a HEAD response's length is the resource's.
+        let status = parts.status;
+        let bodiless = cur.summary.method.eq_ignore_ascii_case("HEAD")
+            || status.is_informational()
+            || status == StatusCode::NO_CONTENT
+            || status == StatusCode::NOT_MODIFIED;
         let mut summary = cur.summary.clone();
         summary.package = self.ctx.store.conn_package(&self.ctx.device, cur.conn);
         summary.status = Some(parts.status.as_u16());
@@ -1603,11 +1713,11 @@ impl FlowHandler {
             .headers
             .get(http::header::CONTENT_TYPE)
             .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
-        let prepared = if to_head {
+        let prepared = if bodiless {
             Prepared::Unread(body)
         } else {
             match self
-                .rules_read(&rules, RuleSide::Response, &summary, body)
+                .rules_read(&rules, RuleSide::Response, &summary, &parts.headers, body)
                 .await
             {
                 Ok(prepared) => prepared,
@@ -1662,6 +1772,12 @@ impl FlowHandler {
         if msg.body.is_none() {
             // Not read (or a response to HEAD): framing as it came.
             keep_framing(&parts.headers, &mut headers);
+        }
+        keep_transfer(&parts.headers, &mut headers, prepared.keeps_trailers());
+        if matches!(prepared, Prepared::Trailed { .. }) {
+            // Sent with its trailers: chunked on h1, the only framing that
+            // carries them.
+            headers.retain(|h| !h.name.eq_ignore_ascii_case("content-length"));
         }
         let Some(map) = header_map(&headers) else {
             tracing::warn!("a Match & Replace result could not be sent; the response went on");
@@ -1751,12 +1867,23 @@ impl FlowHandler {
 }
 
 /// The body to send after the rules: the rewritten one when they had it
-/// whole (it keeps the original's buffer room), else the body as it came.
+/// whole (it keeps the original's buffer room and trailers), else the body
+/// as it came.
 fn with_rule_body(prepared: Prepared, body: Option<Vec<u8>>) -> Prepared {
     match (body, prepared) {
         (Some(body), Prepared::Read(_, permit)) => {
             Prepared::Read(HeldRead::Whole(Bytes::from(body)), permit)
         }
+        (
+            Some(body),
+            Prepared::Trailed {
+                trailers, permit, ..
+            },
+        ) => Prepared::Trailed {
+            data: Bytes::from(body),
+            trailers,
+            permit,
+        },
         (_, prepared) => prepared,
     }
 }
@@ -1841,6 +1968,57 @@ fn without_hop_by_hop(headers: Vec<Header>) -> Vec<Header> {
                 && !named.iter().any(|n| h.name.eq_ignore_ascii_case(n))
         })
         .collect()
+}
+
+/// A body that is a stream by its type (server-sent events, gRPC, a
+/// multipart replace stream) or an upgrade: body rules never wait on it.
+fn is_stream(headers: &HeaderMap) -> bool {
+    if headers.contains_key(http::header::UPGRADE) {
+        return true;
+    }
+    headers.get_all(http::header::CONTENT_TYPE).iter().any(|v| {
+        let t = String::from_utf8_lossy(v.as_bytes()).to_ascii_lowercase();
+        let t = t.split(';').next().unwrap_or("").trim().to_string();
+        t == "text/event-stream"
+            || t.starts_with("application/grpc")
+            || t == "multipart/x-mixed-replace"
+    })
+}
+
+/// The `Content-Length` the message states (one valid value), if any.
+fn stated_length(headers: &HeaderMap) -> Option<u64> {
+    let mut values = headers.get_all(http::header::CONTENT_LENGTH).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    first.to_str().ok()?.trim().parse().ok()
+}
+
+/// What the rule path keeps of the transfer headers it drops: `TE:
+/// trailers` on a request (the one value allowed, and gRPC needs it), and
+/// the `Trailer` announcement when the trailers go on.
+fn keep_transfer(original: &HeaderMap, headers: &mut Vec<Header>, trailers_go_on: bool) {
+    let te_trailers = original.get_all(http::header::TE).iter().any(|v| {
+        String::from_utf8_lossy(v.as_bytes())
+            .split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("trailers"))
+    });
+    if te_trailers {
+        headers.push(Header {
+            name: "te".into(),
+            value: b"trailers".to_vec(),
+        });
+    }
+    if !trailers_go_on {
+        return;
+    }
+    for value in original.get_all(http::header::TRAILER) {
+        headers.push(Header {
+            name: "trailer".into(),
+            value: value.as_bytes().to_vec(),
+        });
+    }
 }
 
 /// Several `Cookie` headers as one, joined with `; `, where the first was

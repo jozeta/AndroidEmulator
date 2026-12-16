@@ -362,6 +362,9 @@ impl RuleSet {
             };
             match step {
                 Step::Same => {}
+                Step::Skipped(why) => {
+                    out.body_skipped.get_or_insert(why);
+                }
                 Step::Changed => out.changed.push(r.index),
                 Step::TimedOut => {
                     out.timed_out = true;
@@ -384,11 +387,72 @@ pub struct RuleOutcome {
     /// A rule went over its time budget: its change was dropped and the
     /// rules after it were not run.
     pub timed_out: bool,
+    /// A body rule in scope couldn't read the body, and why (the first
+    /// reason).
+    pub body_skipped: Option<BodySkip>,
+}
+
+/// Body rules skipped: the body is over 1 MiB (as sent or decoded).
+pub const BODY_RULES_SKIPPED_LARGE: &str = "Body rules skipped: body larger than 1 MiB";
+/// Body rules skipped: a body with a length didn't come within 30 s.
+pub const BODY_RULES_SKIPPED_SLOW: &str = "Body rules skipped: body took longer than 30 s";
+/// Body rules skipped: a body without a length didn't end within 5 s.
+pub const BODY_RULES_SKIPPED_SLOW_UNSIZED: &str = "Body rules skipped: body took longer than 5 s";
+/// Body rules skipped: a stream (server-sent events, gRPC, a multipart
+/// replace stream or an upgrade) is never held for them.
+pub const BODY_RULES_SKIPPED_STREAMING: &str = "Body rules skipped: streaming response";
+/// Body rules skipped: a streaming request body.
+pub const BODY_RULES_SKIPPED_STREAMING_REQUEST: &str = "Body rules skipped: streaming request";
+/// Body rules skipped: the device's buffer room is in use.
+pub const BODY_RULES_SKIPPED_BUFFER: &str = "Body rules skipped: buffer full";
+/// Body rules skipped: a `br`-encoded body.
+pub const BODY_RULES_SKIPPED_BR: &str = "Body rules skipped: br-encoded body";
+/// Body rules skipped: a `zstd`-encoded body.
+pub const BODY_RULES_SKIPPED_ZSTD: &str = "Body rules skipped: zstd-encoded body";
+/// Body rules skipped: another encoding, or several.
+pub const BODY_RULES_SKIPPED_ENCODING: &str = "Body rules skipped: unsupported encoding";
+/// Body rules skipped: a gzip or deflate body that doesn't decode.
+pub const BODY_RULES_SKIPPED_BROKEN: &str = "Body rules skipped: body could not be decoded";
+
+/// Why body rules in scope left a body alone; [`note`](Self::note) is what
+/// the flow shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodySkip {
+    Large,
+    Slow,
+    SlowUnsized,
+    Streaming,
+    StreamingRequest,
+    BufferFull,
+    Brotli,
+    Zstd,
+    Encoding,
+    Broken,
+}
+
+impl BodySkip {
+    /// The note the flow shows.
+    pub fn note(self) -> &'static str {
+        match self {
+            BodySkip::Large => BODY_RULES_SKIPPED_LARGE,
+            BodySkip::Slow => BODY_RULES_SKIPPED_SLOW,
+            BodySkip::SlowUnsized => BODY_RULES_SKIPPED_SLOW_UNSIZED,
+            BodySkip::Streaming => BODY_RULES_SKIPPED_STREAMING,
+            BodySkip::StreamingRequest => BODY_RULES_SKIPPED_STREAMING_REQUEST,
+            BodySkip::BufferFull => BODY_RULES_SKIPPED_BUFFER,
+            BodySkip::Brotli => BODY_RULES_SKIPPED_BR,
+            BodySkip::Zstd => BODY_RULES_SKIPPED_ZSTD,
+            BodySkip::Encoding => BODY_RULES_SKIPPED_ENCODING,
+            BodySkip::Broken => BODY_RULES_SKIPPED_BROKEN,
+        }
+    }
 }
 
 /// One rule's result on a message.
 enum Step {
     Same,
+    /// A body rule couldn't read the body.
+    Skipped(BodySkip),
     Changed,
     TimedOut,
 }
@@ -590,18 +654,19 @@ fn body(
     let first = encodings.next();
     // Two Content-Encoding headers are ambiguous: leave the body alone.
     if encodings.next().is_some() {
-        return Step::Same;
+        return Step::Skipped(BodySkip::Encoding);
     }
     // A header that isn't UTF-8 can't name a known encoding.
     let encoding = match first {
         Some(h) => match std::str::from_utf8(&h.value) {
             Ok(v) => Some(v),
-            Err(_) => return Step::Same,
+            Err(_) => return Step::Skipped(BodySkip::Encoding),
         },
         None => None,
     };
-    let Some(text) = rule_body(encoding, raw) else {
-        return Step::Same;
+    let text = match decode_body(encoding, raw) {
+        Ok(text) => text,
+        Err(why) => return Step::Skipped(why),
     };
     let out = match replace_all(re, &text, with, expand, deadline) {
         Ok(Some(out)) if out != text => out,
@@ -638,24 +703,37 @@ fn refresh_framing(side: RuleSide, msg: &mut EditableMessage) {
 /// most [`MAX_EDIT_BODY`]. `None` for anything else (`br`, `zstd`, several
 /// encodings, a broken stream, or a body over the cap).
 pub fn rule_body(encoding: Option<&str>, raw: &[u8]) -> Option<Vec<u8>> {
+    decode_body(encoding, raw).ok()
+}
+
+/// [`rule_body`] with the reason it gave nothing.
+fn decode_body(encoding: Option<&str>, raw: &[u8]) -> Result<Vec<u8>, BodySkip> {
     let enc = encoding.map_or("", str::trim).to_ascii_lowercase();
     let cap = MAX_EDIT_BODY as u64 + 1;
     let out = match enc.as_str() {
         "" | "identity" => {
             if raw.len() > MAX_EDIT_BODY {
-                return None;
+                return Err(BodySkip::Large);
             }
             raw.to_vec()
         }
-        "gzip" | "x-gzip" => read_capped(flate2::read::MultiGzDecoder::new(raw), cap)?,
+        "gzip" | "x-gzip" => {
+            read_capped(flate2::read::MultiGzDecoder::new(raw), cap).ok_or(BodySkip::Broken)?
+        }
         "deflate" => {
             // HTTP deflate is zlib-wrapped; some servers send a raw stream.
             read_capped(flate2::read::ZlibDecoder::new(raw), cap)
-                .or_else(|| read_capped(flate2::read::DeflateDecoder::new(raw), cap))?
+                .or_else(|| read_capped(flate2::read::DeflateDecoder::new(raw), cap))
+                .ok_or(BodySkip::Broken)?
         }
-        _ => return None,
+        "br" => return Err(BodySkip::Brotli),
+        "zstd" => return Err(BodySkip::Zstd),
+        _ => return Err(BodySkip::Encoding),
     };
-    (out.len() <= MAX_EDIT_BODY).then_some(out)
+    if out.len() > MAX_EDIT_BODY {
+        return Err(BodySkip::Large);
+    }
+    Ok(out)
 }
 
 fn read_capped(reader: impl Read, cap: u64) -> Option<Vec<u8>> {
@@ -998,6 +1076,52 @@ mod tests {
             assert_eq!(m.body, before.body);
             assert_eq!(m.headers, before.headers);
         }
+    }
+
+    #[test]
+    fn body_skip_says_why() {
+        let set = compile(&[rule(
+            RuleSide::Response,
+            RuleTarget::Body,
+            MatchMode::Regex,
+            ".*",
+            "x",
+        )]);
+        let big = vec![b'a'; MAX_EDIT_BODY + 1];
+        let cases: [(Vec<Header>, &[u8], BodySkip); 6] = [
+            (vec![h("Content-Encoding", "br")], b"abc", BodySkip::Brotli),
+            (vec![h("Content-Encoding", "zstd")], b"abc", BodySkip::Zstd),
+            (
+                vec![h("Content-Encoding", "gzip, br")],
+                b"abc",
+                BodySkip::Encoding,
+            ),
+            (
+                vec![h("Content-Encoding", "gzip"), h("Content-Encoding", "br")],
+                b"abc",
+                BodySkip::Encoding,
+            ),
+            (
+                vec![h("Content-Encoding", "gzip")],
+                b"abc",
+                BodySkip::Broken,
+            ),
+            (vec![], &big, BodySkip::Large),
+        ];
+        for (headers, body, why) in cases {
+            let mut m = res(headers, Some(body));
+            let out = set.apply(RuleSide::Response, &summary("x"), &mut m);
+            assert!(out.changed.is_empty());
+            assert_eq!(out.body_skipped, Some(why));
+        }
+        assert_eq!(
+            BodySkip::Brotli.note(),
+            "Body rules skipped: br-encoded body"
+        );
+        // A body the rules could read has no skip.
+        let mut m = res(vec![], Some(b"abc"));
+        let out = set.apply(RuleSide::Response, &summary("x"), &mut m);
+        assert_eq!(out.body_skipped, None);
     }
 
     #[test]

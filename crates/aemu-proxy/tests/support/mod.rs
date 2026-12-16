@@ -152,16 +152,40 @@ async fn route(req: Request<Incoming>, hits: Arc<AtomicU64>) -> Result<Response<
             .body(Full::new(Bytes::from_static(b"secure")).boxed())
             .unwrap(),
         "/big" => full(200, "text/plain", vec![b'x'; BIG_BODY]),
+        "/not-modified" => Response::builder()
+            .status(304)
+            .header("etag", "\"v1\"")
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap(),
         "/trickle" => Response::builder()
             .status(200)
             .header("content-type", "text/event-stream")
             .body(
                 Trickle {
                     left: TRICKLE_CHUNKS,
+                    total: TRICKLE_CHUNKS,
                     sleep: None,
                 }
                 .boxed(),
             )
+            .unwrap(),
+        "/slow-plain" => Response::builder()
+            .status(200)
+            .header("content-type", "text/plain")
+            .body(
+                Trickle {
+                    left: SLOW_PLAIN_CHUNKS,
+                    total: SLOW_PLAIN_CHUNKS,
+                    sleep: None,
+                }
+                .boxed(),
+            )
+            .unwrap(),
+        "/trailers" => Response::builder()
+            .status(200)
+            .header("content-type", "text/plain")
+            .header("trailer", "x-check")
+            .body(WithTrailers { step: 0 }.boxed())
             .unwrap(),
         "/echo-hash" => {
             let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -220,9 +244,17 @@ pub const BIG_BODY: usize = 900 * 1024;
 /// Events the trickle route sends: one at once, then one a second.
 pub const TRICKLE_CHUNKS: u32 = 5;
 
+/// Frames the `/slow-plain` route sends (a plain-text body without a
+/// length that takes longer than 5 s).
+pub const SLOW_PLAIN_CHUNKS: u32 = 9;
+
+/// The `/trailers` route's body, then its trailer `x-check: done`.
+pub const TRAILERS_BODY: &str = "hello trailers";
+
 /// A server-sent-events-like body: `data: n` frames a second apart.
 struct Trickle {
     left: u32,
+    total: u32,
     sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -242,9 +274,36 @@ impl hyper::body::Body for Trickle {
         }
         self.sleep = Some(Box::pin(tokio::time::sleep(Duration::from_secs(1))));
         self.left -= 1;
-        let n = TRICKLE_CHUNKS - self.left;
+        let n = self.total - self.left;
         let data = Bytes::from(format!("data: {n}\n\n"));
         std::task::Poll::Ready(Some(Ok(Frame::data(data))))
+    }
+}
+
+/// [`TRAILERS_BODY`] in one frame, then the trailer `x-check: done`.
+struct WithTrailers {
+    step: u8,
+}
+
+impl hyper::body::Body for WithTrailers {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.step += 1;
+        let frame = match self.step {
+            1 => Frame::data(Bytes::from_static(TRAILERS_BODY.as_bytes())),
+            2 => {
+                let mut trailers = hyper::HeaderMap::new();
+                trailers.insert("x-check", hyper::header::HeaderValue::from_static("done"));
+                Frame::trailers(trailers)
+            }
+            _ => return std::task::Poll::Ready(None),
+        };
+        std::task::Poll::Ready(Some(Ok(frame)))
     }
 }
 

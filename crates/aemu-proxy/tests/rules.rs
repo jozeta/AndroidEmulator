@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aemu_proxy::{
+    BODY_RULES_SKIPPED_LARGE, BODY_RULES_SKIPPED_SLOW_UNSIZED, BODY_RULES_SKIPPED_STREAMING,
     BodyForm, DEFAULT_AUTO_FORWARD, FlowDetail, FlowState, HeldBody, InterceptConfig, MatchMode,
     RULES_TIMED_OUT, Rule, RuleSet, RuleSide, RuleTarget, Side, Verdict,
 };
@@ -231,7 +232,10 @@ async fn body_rule_leaves_a_body_over_1_mib_unchanged() {
     assert_eq!(flow.summary.state, FlowState::Complete);
     assert!(!flow.summary.req_edit.is_edited());
     assert_eq!(flow.summary.req_size, body.len() as u64);
-    assert!(flow.rules_applied.is_empty());
+    assert_eq!(
+        flow.rules_applied,
+        vec![BODY_RULES_SKIPPED_LARGE.to_string()]
+    );
 }
 
 #[tokio::test]
@@ -263,6 +267,10 @@ async fn gzip_bomb_body_rule_stops_at_the_cap() {
     assert_eq!(flow.summary.state, FlowState::Complete);
     assert!(!flow.summary.res_edit.is_edited());
     assert!(flow.res_original.is_none());
+    assert_eq!(
+        flow.rules_applied,
+        vec![BODY_RULES_SKIPPED_LARGE.to_string()]
+    );
 }
 
 #[tokio::test]
@@ -649,4 +657,227 @@ async fn out_of_scope_body_rule_never_buffers() {
     let waited = started.elapsed();
     assert!(first.starts_with(b"data: 1"), "{first:?}");
     assert!(waited < Duration::from_secs(1), "{waited:?}");
+}
+
+#[tokio::test]
+async fn hsts_and_a_body_rule_keep_the_servers_body_as_original() {
+    let rig = rig().await;
+    rig.engine.set_strip_hsts(DEVICE, true);
+    set_rules(
+        &rig,
+        &[rule(
+            "Swap the word",
+            RuleSide::Response,
+            RuleTarget::Body,
+            MatchMode::Literal,
+            "secure",
+            "changed",
+        )],
+    );
+    let server = support::http_server().await;
+    let res = rig
+        .client()
+        .get(http(&server, "/hsts"))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.headers().get("strict-transport-security").is_none());
+    assert_eq!(res.text().await.unwrap(), "changed");
+    let flow = rig.finished_flow().await;
+    assert!(
+        flow.rules_applied.contains(&"Swap the word".to_string()),
+        "{:?}",
+        flow.rules_applied
+    );
+    let original = flow.res_original.as_ref().expect("the server's version");
+    assert!(
+        original
+            .head
+            .to_ascii_lowercase()
+            .contains("strict-transport-security"),
+        "{:?}",
+        original.head
+    );
+    assert_eq!(original.body.as_deref(), Some(&b"secure"[..]));
+    assert_eq!(stored_body(&rig, &flow, Side::Response), b"changed");
+}
+
+#[tokio::test]
+async fn grpc_like_request_keeps_te_trailers_after_a_header_rule() {
+    let rig = rig().await;
+    set_rules(
+        &rig,
+        &[rule(
+            "Set the User-Agent",
+            RuleSide::Request,
+            RuleTarget::HeaderLine,
+            MatchMode::Regex,
+            "(?i)^user-agent:.*$",
+            "User-Agent: rules-test",
+        )],
+    );
+    let server = support::https_server(&rig.server_ca).await;
+    let text = rig
+        .client()
+        .post(format!("https://localhost:{}/echo-all/grpc", server.port))
+        .header("te", "trailers")
+        .header("content-type", "application/grpc")
+        .header("user-agent", "grpc-app/1.0")
+        .body("frame")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(text.contains("user-agent: rules-test\n"), "{text}");
+    assert!(text.contains("te: trailers\n"), "{text}");
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.protocol, Some(aemu_proxy::Protocol::Http2));
+    assert!(flow.summary.req_edit.rules);
+}
+
+/// Sends `head` to the proxy on a new connection and reads until it closes
+/// (at most 5 s).
+async fn raw_exchange(rig: &Rig, head: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    let mut all = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut all)).await;
+    String::from_utf8_lossy(&all).to_ascii_lowercase()
+}
+
+#[tokio::test]
+async fn trailers_survive_a_body_rule() {
+    let rig = rig().await;
+    set_rules(
+        &rig,
+        &[rule(
+            "Say bye",
+            RuleSide::Response,
+            RuleTarget::Body,
+            MatchMode::Literal,
+            "hello",
+            "bye",
+        )],
+    );
+    let server = support::http_server().await;
+    let p = server.port;
+    let text = raw_exchange(
+        &rig,
+        &format!(
+            "GET http://127.0.0.1:{p}/trailers HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\
+             TE: trailers\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(text.contains("bye trailers"), "{text}");
+    assert!(text.contains("trailer: x-check\r\n"), "{text}");
+    assert!(text.contains("\r\nx-check: done\r\n"), "{text}");
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.rules_applied, vec!["Say bye".to_string()]);
+}
+
+#[tokio::test]
+async fn sse_stream_is_not_held_by_a_body_rule() {
+    let rig = rig().await;
+    set_rules(
+        &rig,
+        &[rule(
+            "Change events",
+            RuleSide::Response,
+            RuleTarget::Body,
+            MatchMode::Literal,
+            "data",
+            "x",
+        )],
+    );
+    let server = support::http_server().await;
+    let started = Instant::now();
+    let mut res = rig
+        .client()
+        .get(http(&server, "/trickle"))
+        .send()
+        .await
+        .unwrap();
+    let first = res.chunk().await.unwrap().unwrap();
+    let waited = started.elapsed();
+    assert!(first.starts_with(b"data: 1"), "{first:?}");
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    while res.chunk().await.unwrap().is_some() {}
+    let flow = rig.finished_flow().await;
+    assert_eq!(
+        flow.rules_applied,
+        vec![BODY_RULES_SKIPPED_STREAMING.to_string()]
+    );
+    assert!(!flow.summary.res_edit.is_edited());
+}
+
+#[tokio::test]
+async fn unknown_length_body_waits_at_most_5_s_for_rules() {
+    let rig = rig().await;
+    set_rules(
+        &rig,
+        &[rule(
+            "Change lines",
+            RuleSide::Response,
+            RuleTarget::Body,
+            MatchMode::Literal,
+            "data",
+            "x",
+        )],
+    );
+    let server = support::http_server().await;
+    let started = Instant::now();
+    let res = rig
+        .client()
+        .get(http(&server, "/slow-plain"))
+        .send()
+        .await
+        .unwrap();
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(4500), "{waited:?}");
+    assert!(waited < Duration::from_millis(6500), "{waited:?}");
+    let text = res.text().await.unwrap();
+    assert!(text.starts_with("data: 1"), "{text}");
+    let flow = rig.finished_flow().await;
+    assert_eq!(
+        flow.rules_applied,
+        vec![BODY_RULES_SKIPPED_SLOW_UNSIZED.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn body_rule_never_gives_a_304_a_body() {
+    let rig = rig().await;
+    set_rules(
+        &rig,
+        &[rule(
+            "Fill empty bodies",
+            RuleSide::Response,
+            RuleTarget::Body,
+            MatchMode::Regex,
+            "^",
+            "x",
+        )],
+    );
+    let server = support::http_server().await;
+    let res = rig
+        .client()
+        .get(http(&server, "/not-modified"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 304);
+    let len = res.headers().get("content-length").cloned();
+    assert!(
+        len.is_none() || len.as_ref().is_some_and(|v| v == "0"),
+        "{len:?}"
+    );
+    let flow = rig.finished_flow().await;
+    assert!(!flow.summary.res_edit.is_edited());
+    assert!(flow.rules_applied.is_empty(), "{:?}", flow.rules_applied);
 }

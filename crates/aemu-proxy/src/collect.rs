@@ -10,6 +10,7 @@ use std::time::Duration;
 use http_body_util::BodyExt;
 use http_body_util::combinators::BoxBody;
 use hudsucker::Body;
+use hudsucker::hyper::HeaderMap;
 use hudsucker::hyper::body::{Body as HttpBody, Bytes, Frame, SizeHint};
 use tokio::time::{Instant, timeout_at};
 
@@ -18,9 +19,11 @@ pub(crate) enum Collected {
     /// The whole body: it ended within the cap and the wait, with no
     /// trailers.
     Whole(Bytes),
-    /// More than the cap, or a body with trailers (a whole body can't carry
-    /// them): `prefix` is what was read (at most the cap), `rest` the
-    /// remainder, starting with the frame that didn't fit.
+    /// The whole body (within the cap and the wait), then its trailers.
+    Trailed { data: Bytes, trailers: HeaderMap },
+    /// More than the cap, or something after the trailers: `prefix` is
+    /// what was read (at most the cap), `rest` the remainder, starting with
+    /// the frame that didn't fit.
     Over { prefix: Bytes, rest: Body },
     /// The body didn't end within the wait: what came so far, and the rest.
     Slow { prefix: Bytes, rest: Body },
@@ -32,6 +35,12 @@ impl fmt::Debug for Collected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Collected::Whole(b) => write!(f, "Whole(<{} bytes>)", b.len()),
+            Collected::Trailed { data, trailers } => write!(
+                f,
+                "Trailed(<{} bytes>, <{} trailers>)",
+                data.len(),
+                trailers.len()
+            ),
             Collected::Over { prefix, .. } => write!(f, "Over(<{} bytes>, ..)", prefix.len()),
             Collected::Slow { prefix, .. } => write!(f, "Slow(<{} bytes>, ..)", prefix.len()),
             Collected::Failed(_) => f.write_str("Failed(..)"),
@@ -39,8 +48,8 @@ impl fmt::Debug for Collected {
     }
 }
 
-/// Reads `body` until it ends, more than `cap` bytes came, a non-data frame
-/// (trailers) came, or `wait` has passed since the call. Nothing read is
+/// Reads `body` until it ends (trailers end it too), more than `cap` bytes
+/// came, or `wait` has passed since the call. Nothing read is
 /// lost: see [`Collected`]. Keeps at most `cap` bytes in the prefix; the
 /// frame that would have gone past it is kept whole at the front of `rest`.
 pub(crate) async fn collect_capped(body: Body, cap: usize, wait: Duration) -> Collected {
@@ -70,12 +79,75 @@ pub(crate) async fn collect_capped(body: Body, cap: usize, wait: Duration) -> Co
                 };
             }
             Err(frame) => {
-                return Collected::Over {
-                    prefix: Bytes::from(buf),
-                    rest: in_front(frame, body),
+                let trailers = match frame.into_trailers() {
+                    Ok(trailers) => trailers,
+                    Err(frame) => {
+                        return Collected::Over {
+                            prefix: Bytes::from(buf),
+                            rest: in_front(frame, body),
+                        };
+                    }
+                };
+                // Trailers come last; anything after them goes on as it
+                // came.
+                let prefix = Bytes::from(buf);
+                return match timeout_at(deadline, body.frame()).await {
+                    Ok(None) => Collected::Trailed {
+                        data: prefix,
+                        trailers,
+                    },
+                    Ok(Some(Ok(next))) => Collected::Over {
+                        prefix,
+                        rest: in_front(Frame::trailers(trailers), in_front(next, body)),
+                    },
+                    Ok(Some(Err(e))) => Collected::Failed(e.to_string()),
+                    Err(_) => Collected::Slow {
+                        prefix,
+                        rest: in_front(Frame::trailers(trailers), body),
+                    },
                 };
             }
         }
+    }
+}
+
+/// `data` then `trailers`, with no exact length: an h1 peer gets it
+/// chunked, the only framing that carries trailers.
+pub(crate) fn with_trailers(data: Bytes, trailers: HeaderMap) -> Body {
+    Body::from(BoxBody::new(Trailing {
+        data: Some(data),
+        trailers: Some(trailers),
+    }))
+}
+
+struct Trailing {
+    data: Option<Bytes>,
+    trailers: Option<HeaderMap>,
+}
+
+impl HttpBody for Trailing {
+    type Data = Bytes;
+    type Error = hudsucker::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(data) = this.data.take().filter(|d| !d.is_empty()) {
+            return Poll::Ready(Some(Ok(Frame::data(data))));
+        }
+        Poll::Ready(this.trailers.take().map(|t| Ok(Frame::trailers(t))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.trailers.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = SizeHint::new();
+        hint.set_lower(self.data.as_ref().map_or(0, |d| d.len() as u64));
+        hint
     }
 }
 
@@ -460,16 +532,36 @@ mod tests {
             Frame::data(Bytes::from_static(b"abc")),
             Frame::trailers(trailers.clone()),
         ];
-        // A body with trailers is never Whole (that would lose them).
+        // A whole body with trailers comes with them.
+        let (data, got) =
+            match collect_capped(body(frames, false), MIB, Duration::from_secs(1)).await {
+                Collected::Trailed { data, trailers } => (data, trailers),
+                other => panic!("expected Trailed, got {other:?}"),
+            };
+        assert_eq!(data.as_ref(), b"abc");
+        assert_eq!(got, trailers);
+        // Sent on with them, and with no exact length (so h1 goes chunked
+        // and can carry them).
+        let again = with_trailers(Bytes::from_static(b"abcd"), got);
+        assert_eq!(again.size_hint().exact(), None);
+        let collected = again.collect().await.unwrap();
+        assert_eq!(collected.trailers(), Some(&trailers));
+        assert_eq!(collected.to_bytes().as_ref(), b"abcd");
+
+        // Anything after the trailers (not expected) keeps it Over, whole.
+        let frames = vec![
+            Frame::data(Bytes::from_static(b"abc")),
+            Frame::trailers(trailers.clone()),
+            Frame::data(Bytes::from_static(b"x")),
+        ];
         let (prefix, rest) =
             match collect_capped(body(frames, false), MIB, Duration::from_secs(1)).await {
                 Collected::Over { prefix, rest } => (prefix, rest),
                 other => panic!("expected Over, got {other:?}"),
             };
-        assert_eq!(prefix.as_ref(), b"abc");
         let collected = resume(prefix, rest).collect().await.unwrap();
         assert_eq!(collected.trailers(), Some(&trailers));
-        assert_eq!(collected.to_bytes().as_ref(), b"abc");
+        assert_eq!(collected.to_bytes().as_ref(), b"abcx");
 
         // resume on its own passes the rest's trailers on.
         let rest = body(

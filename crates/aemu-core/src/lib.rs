@@ -61,9 +61,9 @@ pub use aemu_proxy::{
     validate_headers,
 };
 pub use aemu_proxy::{
-    EditableMessage, MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME, MAX_RULE_OUTPUT,
-    MAX_RULES, MatchMode, RULES_TIMED_OUT, Rule, RuleError, RuleOutcome, RuleSet, RuleSide,
-    RuleTarget, ScopeFn, presets, rule_body,
+    BodySkip, EditableMessage, MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME,
+    MAX_RULE_OUTPUT, MAX_RULES, MatchMode, RULES_TIMED_OUT, Rule, RuleError, RuleOutcome, RuleSet,
+    RuleSide, RuleTarget, ScopeFn, presets, rule_body,
 };
 /// Session files, for the UI's tests (a read-only store); the app itself
 /// saves and loads them through `ProxyCommand`.
