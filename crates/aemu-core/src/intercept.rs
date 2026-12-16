@@ -14,7 +14,9 @@
 //! with the reason only, which names a line, never its text).
 
 use crate::Event;
-use crate::flowquery::{BodyText, FlowContent, FlowKind, FlowQuery, body_text, request_kind};
+use crate::flowquery::{
+    BodyText, ContentQuery, FlowContent, FlowKind, FlowQuery, body_text, request_kind,
+};
 use crate::settings::InterceptSettings;
 use crate::state::{SharedCore, not_running, uerr};
 use aemu_emulator::RunState;
@@ -142,8 +144,18 @@ impl Switches {
 /// other message is taken as empty). A body that was not collected whole
 /// or can't be decoded never matches.
 pub(crate) fn pause_when(query: &FlowQuery) -> PauseWhen {
-    let meta = query.clone();
-    let content = query.content();
+    pause_condition(query.clone(), query.content())
+}
+
+/// The part of [`pause_when`] the head decides: the summary and the
+/// `header:` conditions. `None` when the query has no content part (it
+/// is all head then).
+fn head_when(query: &FlowQuery) -> Option<PauseWhen> {
+    let content = query.content()?;
+    Some(pause_condition(query.clone(), content.headers_only()))
+}
+
+fn pause_condition(meta: FlowQuery, content: Option<ContentQuery>) -> PauseWhen {
     Arc::new(move |facts: &PauseFacts<'_>| {
         if !meta.matches_meta(facts.summary) {
             return false;
@@ -204,7 +216,8 @@ pub(crate) fn config(s: &InterceptSettings) -> Result<InterceptConfig, String> {
         auto_forward: Duration::from_secs(u64::from(s.auto_forward_secs)),
         waits_for_package: query.names_package(),
         when: (!query.is_empty()).then(|| pause_when(&query)),
-        when_uses_body: query.content().is_some(),
+        head_when: head_when(&query),
+        uses_body: query.content().map(|c| c.body_sides()).unwrap_or_default(),
     })
 }
 
@@ -580,13 +593,14 @@ mod tests {
             ..InterceptSettings::default()
         })
         .unwrap();
-        assert!(cfg.when_uses_body);
+        assert_eq!(cfg.uses_body, (true, true));
+        assert!(cfg.head_when.is_some());
         let cfg = config(&InterceptSettings {
             pause_when: "host:x".into(),
             ..InterceptSettings::default()
         })
         .unwrap();
-        assert!(!cfg.when_uses_body);
+        assert_eq!(cfg.uses_body, (false, false));
     }
 
     #[test]
@@ -594,7 +608,7 @@ mod tests {
         let d = config(&InterceptSettings::default()).unwrap();
         assert!(d.requests && !d.responses);
         assert_eq!(d.auto_forward, aemu_proxy::DEFAULT_AUTO_FORWARD);
-        assert!(d.when.is_none() && !d.waits_for_package && !d.when_uses_body);
+        assert!(d.when.is_none() && !d.waits_for_package && d.uses_body == (false, false));
         assert!((d.skip_static)("/a.png") && !(d.skip_static)("/api"));
 
         let s = InterceptSettings {

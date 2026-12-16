@@ -22,7 +22,8 @@ fn config() -> InterceptConfig {
         skip_static: Arc::new(|_| false),
         auto_forward: DEFAULT_AUTO_FORWARD,
         when: None,
-        when_uses_body: false,
+        uses_body: (false, false),
+        head_when: None,
         waits_for_package: false,
     }
 }
@@ -504,7 +505,8 @@ async fn pause_when_false_passes_through() {
                         .body
                         .is_some_and(|b| b.windows(6).any(|w| w == b"secret"))
             })),
-            when_uses_body: true,
+            uses_body: (true, true),
+            head_when: None,
             ..config()
         },
     );
@@ -830,7 +832,8 @@ async fn buffer_budget_exhausted_holds_head_only() {
                     .body
                     .is_none_or(|b| b.windows(6).any(|w| w == b"secret"))
             })),
-            when_uses_body: true,
+            uses_body: (true, true),
+            head_when: None,
             ..config()
         }),
     );
@@ -915,7 +918,8 @@ async fn budget_stays_with_a_body_the_client_has_not_read() {
             when: Some(Arc::new(|facts: &aemu_proxy::PauseFacts<'_>| {
                 facts.body.is_some_and(|b| b.starts_with(b"never"))
             })),
-            when_uses_body: true,
+            uses_body: (true, true),
+            head_when: None,
             ..responses_only()
         },
     );
@@ -972,7 +976,8 @@ async fn whole_unread_body_keeps_the_budget_over_h2() {
             when: Some(Arc::new(|facts: &aemu_proxy::PauseFacts<'_>| {
                 facts.body.is_some_and(|b| b.starts_with(b"never"))
             })),
-            when_uses_body: true,
+            uses_body: (true, true),
+            head_when: None,
             ..responses_only()
         },
     );
@@ -1054,4 +1059,88 @@ async fn a_draining_listener_passes_requests_on_an_old_connection() {
         0,
         "not counted as a full queue"
     );
+}
+
+/// A condition that holds nothing and records what it was shown: the side
+/// and whether the body had been read.
+type Seen = Arc<std::sync::Mutex<Vec<(Side, bool)>>>;
+
+fn recording_when(seen: &Seen) -> aemu_proxy::PauseWhen {
+    let seen = Arc::clone(seen);
+    Arc::new(move |facts: &aemu_proxy::PauseFacts<'_>| {
+        seen.lock()
+            .unwrap()
+            .push((facts.side, facts.body.is_some()));
+        false
+    })
+}
+
+async fn one_post_through(rig: &Rig) {
+    let server = support::http_server().await;
+    let url = format!("http://127.0.0.1:{}/echo-hash", server.port);
+    let res = rig.client().post(url).body("payload").send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let flow = rig.finished_flow().await;
+    assert_eq!((flow.req_hold, flow.res_hold), (None, None));
+}
+
+#[tokio::test]
+async fn req_only_body_query_never_buffers_responses() {
+    let rig = rig().await;
+    let seen = Seen::default();
+    hub_with(
+        &rig,
+        InterceptConfig {
+            responses: true,
+            when: Some(recording_when(&seen)),
+            uses_body: (true, false),
+            ..config()
+        },
+    );
+    one_post_through(&rig).await;
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains(&(Side::Request, true)), "{seen:?}");
+    assert!(seen.contains(&(Side::Response, false)), "{seen:?}");
+    assert!(!seen.contains(&(Side::Response, true)), "{seen:?}");
+}
+
+#[tokio::test]
+async fn header_only_query_never_buffers() {
+    let rig = rig().await;
+    let seen = Seen::default();
+    hub_with(
+        &rig,
+        InterceptConfig {
+            responses: true,
+            when: Some(recording_when(&seen)),
+            uses_body: (false, false),
+            ..config()
+        },
+    );
+    one_post_through(&rig).await;
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|(_, read)| !read), "{seen:?}");
+}
+
+#[tokio::test]
+async fn failing_meta_part_never_buffers() {
+    let rig = rig().await;
+    let seen = Seen::default();
+    let head_seen = Seen::default();
+    hub_with(
+        &rig,
+        InterceptConfig {
+            responses: true,
+            when: Some(recording_when(&seen)),
+            head_when: Some(recording_when(&head_seen)),
+            uses_body: (true, true),
+            ..config()
+        },
+    );
+    one_post_through(&rig).await;
+    assert!(seen.lock().unwrap().is_empty(), "the full condition ran");
+    let head_seen = head_seen.lock().unwrap().clone();
+    assert!(!head_seen.is_empty());
+    assert!(head_seen.iter().all(|(_, read)| !read), "{head_seen:?}");
 }

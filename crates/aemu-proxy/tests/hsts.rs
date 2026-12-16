@@ -129,7 +129,8 @@ async fn held_response_shows_the_stripped_head() {
             skip_static: Arc::new(|_| false),
             auto_forward: DEFAULT_AUTO_FORWARD,
             when: None,
-            when_uses_body: false,
+            uses_body: (false, false),
+            head_when: None,
             waits_for_package: false,
         }),
     );

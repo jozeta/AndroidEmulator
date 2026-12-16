@@ -389,6 +389,28 @@ impl ContentQuery {
             .all(|(negated, t)| t.eval(c).is_some_and(|found| found != *negated))
     }
 
+    /// Whether a condition looks at a body of the request (`.0`) or the
+    /// response (`.1`): `body:`, `req:`, `res:`, but not `header:`.
+    pub fn body_sides(&self) -> (bool, bool) {
+        self.conditions
+            .iter()
+            .filter(|(_, t)| t.part != Part::Header)
+            .fold((false, false), |(rq, rs), (_, t)| {
+                (rq || t.scope != Scope::Res, rs || t.scope != Scope::Req)
+            })
+    }
+
+    /// Only the `header:` conditions (what the head decides), if any.
+    pub fn headers_only(&self) -> Option<ContentQuery> {
+        let conditions: Vec<_> = self
+            .conditions
+            .iter()
+            .filter(|(_, t)| t.part == Part::Header)
+            .cloned()
+            .collect();
+        (!conditions.is_empty()).then_some(ContentQuery { conditions })
+    }
+
     /// Which messages the conditions look at: `(request, response)`.
     pub fn sides(&self) -> (bool, bool) {
         self.conditions
@@ -1633,7 +1655,6 @@ mod tests {
             "no content, no facts needed"
         );
         assert!(NoFacts.findings(aemu_proxy::FlowId(1)).is_none());
-        let _ = FindingTag("x");
     }
 
     #[test]
@@ -1694,5 +1715,92 @@ mod tests {
         }
         r.origin = aemu_proxy::Origin::Device;
         assert!(!q("is:sent").matches(&r));
+    }
+
+    fn enc(name: &str) -> Vec<Header> {
+        vec![hdr("Content-Encoding", name)]
+    }
+
+    fn deflated(data: &[u8], zlib: bool) -> Vec<u8> {
+        use std::io::Write;
+        if zlib {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        } else {
+            let mut e =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        }
+    }
+
+    #[test]
+    fn body_text_caps_plain_text_at_1_mib() {
+        let big = vec![b'a'; MAX_SEARCH_BYTES + 5000];
+        assert_eq!(body_text(&[], &big).unwrap().len(), MAX_SEARCH_BYTES);
+        assert_eq!(body_text(&enc("identity"), b"hi").as_deref(), Some("hi"));
+        assert_eq!(
+            body_text(&[], b"\xff\xfeok").as_deref(),
+            Some("\u{fffd}\u{fffd}ok")
+        );
+    }
+
+    #[test]
+    fn body_text_stops_a_gzip_bomb_at_1_mib() {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        e.write_all(&vec![0u8; 8 * 1024 * 1024]).unwrap();
+        let bomb = e.finish().unwrap();
+        assert!(bomb.len() < 100 * 1024);
+        let text = body_text(&enc("GZIP"), &bomb).expect("readable");
+        assert_eq!(text.len(), MAX_SEARCH_BYTES);
+        let z = deflated(&vec![b'x'; 4 * 1024 * 1024], true);
+        assert_eq!(
+            body_text(&enc("deflate"), &z).unwrap().len(),
+            MAX_SEARCH_BYTES
+        );
+    }
+
+    #[test]
+    fn body_text_reads_zlib_and_raw_deflate() {
+        for zlib in [true, false] {
+            let data = deflated(b"hello deflate", zlib);
+            assert_eq!(
+                body_text(&enc("deflate"), &data).as_deref(),
+                Some("hello deflate"),
+                "zlib: {zlib}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_text_leaves_unreadable_bodies_unsearchable() {
+        assert!(body_text(&enc("br"), b"anything").is_none());
+        assert!(body_text(&enc("zstd"), b"anything").is_none());
+        assert!(body_text(&enc("gzip, br"), b"anything").is_none());
+        assert!(body_text(&enc("gzip"), b"not gzip at all").is_none());
+        let mut bad = Vec::new();
+        {
+            use std::io::Write;
+            let mut e = flate2::write::GzEncoder::new(&mut bad, flate2::Compression::default());
+            e.write_all(&vec![7u8; 10_000]).unwrap();
+            e.finish().unwrap();
+        }
+        bad.truncate(bad.len() / 2);
+        assert!(body_text(&enc("gzip"), &bad).is_none(), "truncated gzip");
+        assert!(body_text(&enc("deflate"), b"\x00garbage\xff").is_none());
+    }
+
+    #[test]
+    fn body_sides_ignore_headers_and_split_by_side() {
+        let sides = |t: &str| cq(t).body_sides();
+        assert_eq!(sides("header:x"), (false, false));
+        assert_eq!(sides("req:x"), (true, false));
+        assert_eq!(sides("res:x"), (false, true));
+        assert_eq!(sides("body:x"), (true, true));
+        assert_eq!(sides("header:a req:b"), (true, false));
+        assert!(cq("body:x").headers_only().is_none());
+        assert!(cq("body:x header:y").headers_only().is_some());
     }
 }

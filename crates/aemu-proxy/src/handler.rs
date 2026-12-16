@@ -934,9 +934,20 @@ impl FlowHandler {
         headers: &[Header],
         body: Body,
     ) -> Result<Pause, String> {
-        let needs_body = cfg.when.is_some() && cfg.when_uses_body;
+        let needs_body = cfg.needs_body(side);
+        if let Some(head) = &cfg.head_when {
+            let facts = PauseFacts {
+                side,
+                summary,
+                headers,
+                body: None,
+            };
+            if !head(&facts) {
+                return Ok(Pause::Pass(body));
+            }
+        }
         if let Some(when) = &cfg.when
-            && !cfg.when_uses_body
+            && !needs_body
         {
             let facts = PauseFacts {
                 side,

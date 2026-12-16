@@ -188,12 +188,28 @@ pub struct InterceptConfig {
     /// is held.
     pub auto_forward: Duration,
     pub when: Option<PauseWhen>,
-    /// The condition looks at the body (`body:`), so it is read before the
-    /// condition runs. Otherwise the condition is decided on the head and
-    /// a body is read only for an item that will be held.
-    pub when_uses_body: bool,
+    /// The part of `when` the head decides (the summary and the headers,
+    /// the body counting as not read). It runs first: an item it refuses
+    /// passes on without its body being read.
+    pub head_when: Option<PauseWhen>,
+    /// Whether `when` looks at the body of (request, response) messages
+    /// (`body:`, `req:`, `res:`; not `header:`). Only then is a body read
+    /// before `when` runs; otherwise `when` is decided on the head and a
+    /// body is read only for an item that will be held.
+    pub uses_body: (bool, bool),
     /// The condition needs the connection's app, so wait for it.
     pub waits_for_package: bool,
+}
+
+impl InterceptConfig {
+    /// Whether `when` needs the body of a `side` message read first.
+    pub fn needs_body(&self, side: Side) -> bool {
+        self.when.is_some()
+            && match side {
+                Side::Request => self.uses_body.0,
+                Side::Response => self.uses_body.1,
+            }
+    }
 }
 
 impl fmt::Debug for InterceptConfig {
@@ -203,7 +219,7 @@ impl fmt::Debug for InterceptConfig {
             .field("responses", &self.responses)
             .field("auto_forward", &self.auto_forward)
             .field("when", &self.when.is_some())
-            .field("when_uses_body", &self.when_uses_body)
+            .field("uses_body", &self.uses_body)
             .field("waits_for_package", &self.waits_for_package)
             .finish_non_exhaustive()
     }
@@ -759,7 +775,8 @@ mod tests {
             skip_static: Arc::new(|_| false),
             auto_forward,
             when: None,
-            when_uses_body: false,
+            uses_body: (false, false),
+            head_when: None,
             waits_for_package: false,
         }
     }
