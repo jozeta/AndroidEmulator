@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 
-use crate::credentials::{CredentialMode, MAX_PARAMS, REDACTED, Redactor, overlap_tail};
+use crate::credentials::{CredentialMode, MAX_PARAMS, Redactor, is_compressed, overlap_tail};
 use crate::flow::{BodyForm, BodyInfo, FlowDetail, FlowId, FlowState, Header, Protocol, Side};
 use crate::store::FlowStore;
 
@@ -33,8 +33,8 @@ pub enum ExportError {
 /// Writes the flows `ids` (in that order; ids no longer in the store are
 /// left out) as HAR 1.2. In Redact mode the `Authorization`,
 /// `Proxy-Authorization`, `Cookie` and `Set-Cookie` values become
-/// `[redacted]`; nothing else is checked (see [`write_har_checked`], which
-/// the app uses, for the secret rules).
+/// `[redacted]`, and bodies that can't be checked are left out; the secret
+/// rules aren't applied (see [`write_har_checked`], which the app uses).
 pub fn write_har(
     store: &FlowStore,
     ids: &[FlowId],
@@ -46,8 +46,13 @@ pub fn write_har(
 
 /// [`write_har`], where Redact mode also masks what `is_secret` flags
 /// (for example `aemu_core::has_secret`): any other header value, a path
-/// segment or query value (`[redacted]`), and a body, which is left out
-/// with a note (`[body omitted: contains credentials]`, `"_omitted": true`).
+/// segment or query value (`[redacted]`; a flagged query or cookie name
+/// masks the whole pair), and a body, which is left out with a note
+/// (`[body omitted: contains credentials]`, `"_omitted": true`). In Redact
+/// mode a body goes out only when its text could be checked: a compressed
+/// body without a decoded copy, or one that isn't text, is left out with
+/// `[body omitted: could not be checked for credentials]` (this applies to
+/// [`write_har`] too).
 pub fn write_har_checked(
     store: &FlowStore,
     ids: &[FlowId],
@@ -217,7 +222,7 @@ fn cookies_json(headers: &[Header], name: &str, all_pairs: bool, r: &Redactor<'_
                 continue;
             }
             let (n, v) = pair.split_once('=').unwrap_or((pair, ""));
-            let v = if r.redacting() { REDACTED } else { v };
+            let (n, v) = r.cookie(n, v);
             out.push(json!({"name": n, "value": v}));
         }
     }
@@ -388,29 +393,87 @@ struct Scan {
     readable: bool,
 }
 
-fn scan(src: &Source<'_>, r: &Redactor<'_>) -> io::Result<Scan> {
+fn scan(src: &Source<'_>, r: &Redactor<'_>) -> Scan {
     let mut carry = Vec::new();
     let mut tail = String::new();
     let mut text = true;
     let mut secret = false;
-    let readable = src.pages(|page, last| {
-        if page.contains(&0) {
-            text = false;
-        }
-        let (piece, ok) = next_text(&mut carry, page, last);
-        text &= ok;
-        if r.redacting() && !secret {
-            let joined = format!("{tail}{piece}");
-            secret = r.hides_body(&joined);
-            tail = overlap_tail(&joined).to_owned();
-        }
-        Ok(())
-    })?;
-    Ok(Scan {
+    let readable = src
+        .pages(|page, last| {
+            if page.contains(&0) {
+                text = false;
+            }
+            let (piece, ok) = next_text(&mut carry, page, last);
+            text &= ok;
+            if r.redacting() && !secret {
+                let joined = format!("{tail}{piece}");
+                secret = r.hides_body(&joined);
+                tail = overlap_tail(&joined).to_owned();
+            }
+            Ok(())
+        })
+        // The callback never fails; a failure would mean "can't be read".
+        .unwrap_or(false);
+    Scan {
         text: text && carry.is_empty(),
         secret,
         readable,
-    })
+    }
+}
+
+/// How a body goes out.
+enum Plan {
+    /// Nothing stored.
+    Empty,
+    /// A page couldn't be read: no text, marked cut.
+    Unreadable,
+    Text,
+    Base64,
+    /// Left out in Redact mode, with this note.
+    Omit(&'static str),
+}
+
+/// Where a body's bytes come from: the decoded copy when there is one
+/// (that is what HAR means by text), else the raw bytes; and whether they
+/// were cut.
+fn source<'a>(store: &'a FlowStore, id: FlowId, side: Side, info: &BodyInfo) -> (Source<'a>, bool) {
+    let (form, len, truncated) = match info.decoded {
+        Some((len, cut)) => (BodyForm::Decoded, len, cut),
+        None => (BodyForm::Raw, info.len, info.truncated),
+    };
+    let src = Source {
+        store,
+        id,
+        side,
+        form,
+        len,
+    };
+    (src, truncated)
+}
+
+/// Decides how a body goes out. In Redact mode a body goes out only when
+/// its text was checked: one stored compressed without a decoded copy, or
+/// one that isn't text, is left out as unchecked; one the rules flag is
+/// left out as holding credentials.
+fn plan(src: &Source<'_>, info: &BodyInfo, r: &Redactor<'_>) -> Plan {
+    if src.len == 0 {
+        return Plan::Empty;
+    }
+    if r.redacting() && src.form == BodyForm::Raw && is_compressed(info) {
+        return Plan::Omit(UNCHECKED);
+    }
+    let found = scan(src, r);
+    if !found.readable {
+        Plan::Unreadable
+    } else if found.secret {
+        Plan::Omit(OMITTED)
+    } else if !found.text && r.redacting() {
+        Plan::Omit(UNCHECKED)
+    } else if !found.text {
+        Plan::Base64
+    } else {
+        Plan::Text
+    }
 }
 
 /// Writes one body object: HAR `content` (`response`, with `size`) or
@@ -426,44 +489,37 @@ fn write_body(
     r: &Redactor<'_>,
     w: &mut dyn Write,
 ) -> io::Result<()> {
-    // The decoded copy when there is one: that is what HAR means by text.
-    let (form, len, truncated) = match info.decoded {
-        Some((len, cut)) => (BodyForm::Decoded, len, cut),
-        None => (BodyForm::Raw, info.len, info.truncated),
-    };
-    let src = Source {
-        store,
-        id,
-        side,
-        form,
-        len,
-    };
+    let (src, truncated) = source(store, id, side, info);
     let mut o = Obj::open(w)?;
     if response {
-        o.field("size", &json!(len))?;
+        o.field("size", &json!(src.len))?;
     }
     o.field("mimeType", &json!(mime))?;
-    if form == BodyForm::Raw
+    if src.form == BodyForm::Raw
+        && is_compressed(info)
         && let Some(enc) = info.encoding.as_deref()
-        && !enc.trim().eq_ignore_ascii_case("identity")
     {
         o.field("_contentEncoding", &json!(enc))?;
     }
-    let found = scan(&src, r)?;
-    let mut complete = found.readable;
-    if found.secret {
-        o.field("text", &json!(OMITTED))?;
-        o.field("_omitted", &json!(true))?;
-    } else if len > 0 && found.readable {
-        o.key("text")?;
-        o.w.write_all(b"\"")?;
-        complete = if found.text {
-            write_text(&src, &mut *o.w)?
-        } else {
-            write_base64(&src, &mut *o.w)?
-        };
-        o.w.write_all(b"\"")?;
-        if !found.text {
+    let mut complete = true;
+    match plan(&src, info, r) {
+        Plan::Empty => {}
+        Plan::Unreadable => complete = false,
+        Plan::Omit(note) => {
+            o.field("text", &json!(note))?;
+            o.field("_omitted", &json!(true))?;
+        }
+        Plan::Text => {
+            o.key("text")?;
+            o.w.write_all(b"\"")?;
+            complete = write_text(&src, &mut *o.w)?;
+            o.w.write_all(b"\"")?;
+        }
+        Plan::Base64 => {
+            o.key("text")?;
+            o.w.write_all(b"\"")?;
+            complete = write_base64(&src, &mut *o.w)?;
+            o.w.write_all(b"\"")?;
             o.field("encoding", &json!("base64"))?;
         }
     }
@@ -475,6 +531,48 @@ fn write_body(
 
 /// What a body left out in Redact mode says.
 const OMITTED: &str = "[body omitted: contains credentials]";
+/// What a body says that Redact mode can't check (compressed without a
+/// decoded copy, or not text).
+const UNCHECKED: &str = "[body omitted: could not be checked for credentials]";
+
+/// Whether exporting flow `id` without credentials would change it: what
+/// [`write_har_checked`] masks or leaves out in Redact mode (headers, URL
+/// parts, request and response bodies, including bodies that can't be
+/// checked). Reads the bodies: blocking, not for the UI thread with large
+/// bodies. `false` for a flow no longer in the store.
+pub fn flow_has_credentials(
+    store: &FlowStore,
+    id: FlowId,
+    is_secret: &dyn Fn(&str) -> bool,
+) -> bool {
+    let Some(d) = store.detail(id) else {
+        return false;
+    };
+    let r = Redactor {
+        mode: CredentialMode::Redact,
+        is_secret,
+    };
+    if r.meta_changes(&d) {
+        return true;
+    }
+    store.sync();
+    [(Side::Request, &d.req_body), (Side::Response, &d.res_body)]
+        .into_iter()
+        .any(|(side, info)| {
+            let (src, _) = source(store, id, side, info);
+            matches!(plan(&src, info, &r), Plan::Omit(_))
+        })
+}
+
+/// [`flow_has_credentials`] for any of `ids` (blocking).
+pub fn flows_have_credentials(
+    store: &FlowStore,
+    ids: &[FlowId],
+    is_secret: &dyn Fn(&str) -> bool,
+) -> bool {
+    ids.iter()
+        .any(|&id| flow_has_credentials(store, id, is_secret))
+}
 
 /// The body as the inside of a JSON string.
 fn write_text(src: &Source<'_>, w: &mut dyn Write) -> io::Result<bool> {
@@ -833,5 +931,144 @@ mod tests {
         let r = write_capped(&s, &[id], CredentialMode::Keep, &|_| false, &mut out, 4096);
         assert!(matches!(r, Err(ExportError::TooLarge)), "{r:?}");
         assert!(out.len() <= 4096);
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(bytes).unwrap();
+        e.finish().unwrap()
+    }
+
+    fn checked(s: &FlowStore, id: FlowId, mode: CredentialMode) -> (Value, String) {
+        let mut out = Vec::new();
+        write_har_checked(s, &[id], mode, &test_secret, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        (serde_json::from_str(&text).unwrap(), text)
+    }
+
+    fn test_secret(t: &str) -> bool {
+        t.get(..t.len().min(4096)).unwrap_or(t).contains("hunter2")
+    }
+
+    /// A flow with a gzip request body and a gzip response body (no
+    /// decoded copies yet).
+    fn gzip_flow(s: &FlowStore, plain: &[u8]) -> FlowId {
+        let id = begin(
+            s,
+            "/token",
+            Some(Protocol::Http1),
+            vec![h("Content-Encoding", "gzip")],
+        );
+        body(s, id, Side::Request, &gzip(plain));
+        s.respond(
+            id,
+            200,
+            vec![
+                h("Content-Encoding", "gzip"),
+                h("Content-Type", "application/json"),
+            ],
+        );
+        body(s, id, Side::Response, &gzip(plain));
+        s.finish(id, FlowState::Complete);
+        id
+    }
+
+    #[test]
+    fn redact_omits_a_compressed_body_without_a_decoded_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let plain = br#"{"access_token":"hunter2-abcdef"}"#;
+        let id = gzip_flow(&s, plain);
+        let raw_b64 = STANDARD.encode(gzip(plain));
+        let (v, text) = checked(&s, id, CredentialMode::Redact);
+        assert!(
+            !text.contains(&raw_b64[..16]),
+            "no compressed bytes: {text}"
+        );
+        let e = &v["log"]["entries"][0];
+        for body in [&e["request"]["postData"], &e["response"]["content"]] {
+            assert_eq!(body["text"], UNCHECKED, "{body}");
+            assert_eq!(body["_omitted"], true);
+            assert!(body["encoding"].is_null());
+        }
+        assert!(flow_has_credentials(&s, id, &test_secret));
+        // Keep mode still exports them (as base64).
+        let (v, _) = checked(&s, id, CredentialMode::Keep);
+        assert_eq!(
+            v["log"]["entries"][0]["response"]["content"]["encoding"],
+            "base64"
+        );
+    }
+
+    #[test]
+    fn redact_scans_the_decoded_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let secret = br#"{"access_token":"hunter2-abcdef"}"#;
+        let id = gzip_flow(&s, secret);
+        for side in [Side::Request, Side::Response] {
+            s.store_decoded(id, side, &secret[..]).unwrap();
+        }
+        let (v, text) = checked(&s, id, CredentialMode::Redact);
+        assert!(!text.contains("hunter2"), "{text}");
+        let e = &v["log"]["entries"][0];
+        for body in [&e["request"]["postData"], &e["response"]["content"]] {
+            assert_eq!(body["text"], OMITTED, "{body}");
+        }
+        assert!(flow_has_credentials(&s, id, &test_secret));
+
+        let clean = br#"{"ok":true}"#;
+        let id = gzip_flow(&s, clean);
+        for side in [Side::Request, Side::Response] {
+            s.store_decoded(id, side, &clean[..]).unwrap();
+        }
+        let (v, _) = checked(&s, id, CredentialMode::Redact);
+        let e = &v["log"]["entries"][0];
+        assert_eq!(e["request"]["postData"]["text"], r#"{"ok":true}"#);
+        assert_eq!(e["response"]["content"]["text"], r#"{"ok":true}"#);
+        assert!(!flow_has_credentials(&s, id, &test_secret));
+    }
+
+    #[test]
+    fn redact_omits_bodies_that_are_not_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let id = begin(&s, "/img", Some(Protocol::Http1), vec![]);
+        s.respond(id, 200, vec![h("Content-Type", "image/png")]);
+        body(&s, id, Side::Response, &[0x89, b'P', b'N', b'G', 0, 0xff]);
+        s.finish(id, FlowState::Complete);
+        let (v, _) = checked(&s, id, CredentialMode::Redact);
+        assert_eq!(
+            v["log"]["entries"][0]["response"]["content"]["text"],
+            UNCHECKED
+        );
+        assert!(flow_has_credentials(&s, id, &test_secret));
+    }
+
+    #[test]
+    fn flow_has_credentials_sees_response_bodies_and_clean_flows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let id = begin(&s, "/me", Some(Protocol::Http1), vec![]);
+        s.respond(id, 200, vec![]);
+        body(&s, id, Side::Response, b"{\"t\":\"hunter2\"}");
+        s.finish(id, FlowState::Complete);
+        assert!(flow_has_credentials(&s, id, &test_secret));
+        let clean = begin(&s, "/ok", Some(Protocol::Http1), vec![h("Accept", "*/*")]);
+        s.respond(clean, 200, vec![]);
+        body(&s, clean, Side::Response, b"fine");
+        s.finish(clean, FlowState::Complete);
+        assert!(!flow_has_credentials(&s, clean, &test_secret));
+        assert!(!flow_has_credentials(&s, FlowId(999), &test_secret));
+        // Cookie names the rules flag are masked in the cookie array too.
+        let c = begin(&s, "/", None, vec![h("Cookie", "hunter2=1; a=2")]);
+        let (v, text) = checked(&s, c, CredentialMode::Redact);
+        assert!(!text.contains("hunter2"), "{text}");
+        assert_eq!(
+            v["log"]["entries"][0]["request"]["cookies"][0]["name"],
+            "[redacted]"
+        );
+        assert_eq!(v["log"]["entries"][0]["request"]["cookies"][1]["name"], "a");
     }
 }

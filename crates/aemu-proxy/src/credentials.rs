@@ -7,7 +7,7 @@
 //! check looks only at the start of the text it gets (4 KiB for
 //! `has_secret`), so longer text is checked in overlapping windows.
 
-use crate::flow::{FlowDetail, FlowSummary, Header};
+use crate::flow::{BodyInfo, FlowDetail, FlowSummary, Header};
 
 /// Whether an export keeps credentials or masks them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,26 +85,43 @@ pub(crate) fn any_secret(text: &str, is_secret: &dyn Fn(&str) -> bool) -> bool {
     }
 }
 
-/// Whether a flow carries credentials: an `Authorization`,
-/// `Proxy-Authorization`, `Cookie` or `Set-Cookie` header on either side,
-/// or a secret (`is_secret`, for example `aemu_core::has_secret`) in a
-/// header, the URL or `req_body` (the request body, or the part of it the
-/// caller has; invalid UTF-8 is checked lossily).
+/// Whether a flow carries credentials, that is whether Redact mode would
+/// change what goes out of its request: a header on either side that
+/// Redact masks (`Authorization`, `Proxy-Authorization`, `Cookie`,
+/// `Set-Cookie`, or one `is_secret` flags, raw or percent-decoded), a URL
+/// part it masks, or a request body it leaves out. `req_body` is the raw
+/// request body (or the part the caller has); a body that is compressed,
+/// isn't text, or isn't handed over counts, as it can't be checked.
+/// `is_secret` is for example `aemu_core::has_secret`. For a HAR, whose
+/// response bodies count too, use `flow_has_credentials`.
 pub fn has_credentials(d: &FlowDetail, req_body: &[u8], is_secret: impl Fn(&str) -> bool) -> bool {
-    let check = |text: &str| any_secret(text, &is_secret);
-    let headers = d.req_headers.iter().chain(&d.res_headers);
-    for h in headers {
-        if is_credential_header(&h.name)
-            || check(&format!(
-                "{}: {}",
-                h.name,
-                String::from_utf8_lossy(&h.value)
-            ))
-        {
-            return true;
-        }
+    let r = Redactor {
+        mode: CredentialMode::Redact,
+        is_secret: &is_secret,
+    };
+    if r.meta_changes(d) {
+        return true;
     }
-    check(&d.summary.url()) || check(&String::from_utf8_lossy(req_body))
+    let present = d.summary.req_size > 0 || d.req_body.len > 0 || !req_body.is_empty();
+    if !present {
+        return false;
+    }
+    if is_compressed(&d.req_body) || req_body.is_empty() || req_body.contains(&0) {
+        return true;
+    }
+    match std::str::from_utf8(req_body) {
+        Ok(text) => r.flags(text),
+        Err(_) => true,
+    }
+}
+
+/// Whether a body is stored compressed (a `Content-Encoding` other than
+/// `identity`): its raw bytes can't be checked for credentials.
+pub(crate) fn is_compressed(info: &BodyInfo) -> bool {
+    info.encoding
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"))
 }
 
 /// `%XX` decoded (other bytes as they are; `+` is a space when `plus`),
@@ -166,27 +183,67 @@ impl Redactor<'_> {
     pub(crate) fn header_value(&self, h: &Header) -> String {
         let value = String::from_utf8_lossy(&h.value).into_owned();
         if self.redacting()
-            && (is_credential_header(&h.name) || self.flags(&format!("{}: {value}", h.name)))
+            && (is_credential_header(&h.name)
+                || self.flags(&format!("{}: {value}", h.name))
+                || self.flags(&format!("{}: {}", h.name, percent_decode(&value, true))))
         {
             return REDACTED.to_owned();
         }
         value
     }
 
-    /// Whether a query pair (raw, as in the URL) must be masked.
-    fn masks_pair(&self, name: &str, value: &str) -> bool {
-        self.redacting()
-            && (self.flags(&format!("{name}={value}"))
+    /// Whether Redact mode changes the URL or a header of `d`.
+    pub(crate) fn meta_changes(&self, d: &FlowDetail) -> bool {
+        self.url(&d.summary) != d.summary.url()
+            || d.req_headers
+                .iter()
+                .chain(&d.res_headers)
+                .any(|h| self.header_value(h) != String::from_utf8_lossy(&h.value))
+    }
+
+    /// Whether `text` is flagged, raw or percent-decoded.
+    fn flags_either(&self, text: &str) -> bool {
+        self.flags(text) || self.flags(&percent_decode(text, true))
+    }
+
+    /// How Redact mode treats a query or cookie pair (raw, as sent):
+    /// `(mask the name, mask the value)`. A flagged name masks both; a
+    /// value flagged alone or as `name=value` masks the value.
+    fn pair_mask(&self, name: &str, value: Option<&str>) -> (bool, bool) {
+        if !self.redacting() {
+            return (false, false);
+        }
+        if self.flags_either(name) {
+            return (true, true);
+        }
+        let value_flagged = value.is_some_and(|v| {
+            self.flags_either(v)
+                || self.flags(&format!("{name}={v}"))
                 || self.flags(&format!(
                     "{}={}",
                     percent_decode(name, true),
-                    percent_decode(value, true)
-                )))
+                    percent_decode(v, true)
+                ))
+        });
+        (false, value_flagged)
+    }
+
+    /// A cookie's name and value for the HAR `cookies` array: in Redact
+    /// mode the value is always `[redacted]` (the header is a credential),
+    /// and a flagged name too.
+    pub(crate) fn cookie(&self, name: &str, value: &str) -> (String, String) {
+        if !self.redacting() {
+            return (name.to_owned(), value.to_owned());
+        }
+        let (mask_name, _) = self.pair_mask(name, None);
+        let name = if mask_name { REDACTED } else { name };
+        (name.to_owned(), REDACTED.to_owned())
     }
 
     /// The flow's URL; in Redact mode every path segment, query value and
-    /// fragment that `is_secret` flags (a query value alone or as
-    /// `name=value`) is `[redacted]`.
+    /// fragment that `is_secret` flags (raw or percent-decoded; a query
+    /// value alone or as `name=value`) is `[redacted]`, and a query pair
+    /// whose name is flagged becomes `[redacted]=[redacted]`.
     pub(crate) fn url(&self, s: &FlowSummary) -> String {
         if !self.redacting() {
             return s.url();
@@ -204,10 +261,17 @@ impl Redactor<'_> {
             out.push('?');
             let pairs: Vec<String> = q
                 .split('&')
-                .map(|pair| match pair.split_once('=') {
-                    Some((n, v)) if self.masks_pair(n, v) => format!("{n}={REDACTED}"),
-                    Some(_) => pair.to_owned(),
-                    None => mask(pair),
+                .map(|pair| {
+                    let (n, v) = match pair.split_once('=') {
+                        Some((n, v)) => (n, Some(v)),
+                        None => (pair, None),
+                    };
+                    match (self.pair_mask(n, v), v) {
+                        ((true, _), Some(_)) => format!("{REDACTED}={REDACTED}"),
+                        ((true, _), None) => REDACTED.to_owned(),
+                        ((false, true), _) => format!("{n}={REDACTED}"),
+                        _ => pair.to_owned(),
+                    }
                 })
                 .collect();
             out.push_str(&pairs.join("&"));
@@ -233,18 +297,21 @@ impl Redactor<'_> {
         q.split('&')
             .filter(|pair| !pair.is_empty())
             .take(MAX_PARAMS)
-            .map(|pair| match pair.split_once('=') {
-                Some((n, v)) if self.masks_pair(n, v) => {
-                    (percent_decode(n, true), REDACTED.to_owned())
+            .map(|pair| {
+                let (n, v) = match pair.split_once('=') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (pair, None),
+                };
+                match (self.pair_mask(n, v), v) {
+                    ((true, _), Some(_)) => (REDACTED.to_owned(), REDACTED.to_owned()),
+                    // A bare word: masked whole, like in the URL.
+                    ((true, _), None) => (REDACTED.to_owned(), String::new()),
+                    ((false, true), _) => (percent_decode(n, true), REDACTED.to_owned()),
+                    (_, v) => (
+                        percent_decode(n, true),
+                        percent_decode(v.unwrap_or(""), true),
+                    ),
                 }
-                Some((n, v)) => (percent_decode(n, true), percent_decode(v, true)),
-                // A bare word: masked whole, like in the URL.
-                None if self.redacting()
-                    && (self.flags(pair) || self.flags(&percent_decode(pair, true))) =>
-                {
-                    (REDACTED.to_owned(), String::new())
-                }
-                None => (percent_decode(pair, true), String::new()),
             })
             .collect()
     }
@@ -414,5 +481,103 @@ pub(crate) mod tests {
             value: vec![0xff, b'a', 0],
         };
         assert_eq!(r.header_value(&h), "\u{fffd}a\0");
+    }
+
+    fn redact() -> Redactor<'static> {
+        Redactor {
+            mode: CredentialMode::Redact,
+            is_secret: &test_secret,
+        }
+    }
+
+    /// What Redact mode changes in the URL or the headers.
+    fn redaction_changes(d: &FlowDetail) -> bool {
+        let r = redact();
+        r.url(&d.summary) != d.summary.url()
+            || d.req_headers
+                .iter()
+                .chain(&d.res_headers)
+                .any(|h| r.header_value(h) != String::from_utf8_lossy(&h.value))
+    }
+
+    #[test]
+    fn has_credentials_is_true_whenever_redact_changes_the_output() {
+        let cases = [
+            // Percent-encoded secrets in a path segment, a query value, a
+            // query name and the fragment.
+            detail("/a/hunt%65r2/b", &[], &[]),
+            detail("/v1/login?k=hunt%65r2", &[], &[]),
+            detail("/v1/login?hunt%65r2=1", &[], &[]),
+            detail("/x#hunt%65r2", &[], &[]),
+            // A percent-encoded secret in a header (Referer, Location).
+            detail("/", &[("Referer", "https://a/cb?t=hunt%65r2")], &[]),
+            detail("/", &[], &[("Location", "/cb?t=hunt%65r2")]),
+            detail("/clean?q=1", &[("Accept", "*/*")], &[("Server", "x")]),
+        ];
+        for d in &cases {
+            assert_eq!(
+                has_credentials(d, b"", test_secret),
+                redaction_changes(d),
+                "{:?}",
+                d.summary.path
+            );
+        }
+        assert!(!has_credentials(&cases[6], b"", test_secret));
+        assert!(
+            cases[..6]
+                .iter()
+                .all(|d| has_credentials(d, b"", test_secret))
+        );
+    }
+
+    #[test]
+    fn has_credentials_counts_bodies_that_cant_be_checked() {
+        let mut d = detail("/", &[], &[]);
+        d.summary.req_size = 20;
+        d.req_body.len = 20;
+        // Compressed: its text can't be checked.
+        d.req_body.encoding = Some("gzip".into());
+        assert!(has_credentials(&d, &[0x1f, 0x8b, 8, 0], test_secret));
+        d.req_body.encoding = Some("identity".into());
+        assert!(!has_credentials(&d, b"plain text", test_secret));
+        // Not text (Redact mode leaves it out).
+        assert!(has_credentials(&d, &[0xff, 0x00, 0x9b], test_secret));
+        // There but not handed over.
+        assert!(has_credentials(&d, b"", test_secret));
+    }
+
+    #[test]
+    fn flagged_names_mask_the_whole_pair() {
+        let r = redact();
+        let d = detail("/p?hunter2=x&a=1&hunt%65r2=y&AKIA", &[], &[]);
+        assert_eq!(
+            r.url(&d.summary),
+            "https://api.example.com/p?[redacted]=[redacted]&a=1&[redacted]=[redacted]&[redacted]"
+        );
+        assert_eq!(
+            r.query(&d.summary),
+            vec![
+                ("[redacted]".to_string(), "[redacted]".to_string()),
+                ("a".into(), "1".into()),
+                ("[redacted]".into(), "[redacted]".into()),
+                ("[redacted]".into(), String::new()),
+            ]
+        );
+        assert_eq!(
+            r.cookie("hunt%65r2", "v"),
+            ("[redacted]".to_string(), "[redacted]".to_string())
+        );
+        assert_eq!(
+            r.cookie("sid", "v"),
+            ("sid".to_string(), "[redacted]".to_string())
+        );
+        let keep = Redactor {
+            mode: CredentialMode::Keep,
+            is_secret: &test_secret,
+        };
+        assert_eq!(
+            keep.cookie("hunter2", "v"),
+            ("hunter2".to_string(), "v".to_string())
+        );
     }
 }

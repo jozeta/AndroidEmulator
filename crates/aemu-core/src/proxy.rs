@@ -1930,6 +1930,22 @@ mod tests {
         let mut far = vec![b'a'; 20_000];
         far.extend_from_slice(b" AKIAABCDEFGHIJKLMNOP "); // secret-scan:allow
         assert!(aemu_proxy::has_credentials(&d, &far, crate::has_secret));
+        // Percent-encoded: masked by Redact, so it counts.
+        let mut enc = d.clone();
+        enc.summary.path = "/v1/login?api%5Fkey=abcdef123".into();
+        assert!(aemu_proxy::has_credentials(&enc, b"", crate::has_secret));
+        // A response body the rules flag counts for a HAR.
+        let (store, id) = store_with_body(
+            tmp.path(),
+            StoreLimits::default(),
+            "",
+            b"{\"password\":\"hunter22\"}", // secret-scan:allow
+        );
+        assert!(aemu_proxy::flow_has_credentials(
+            &store,
+            id,
+            &crate::has_secret
+        ));
     }
 
     #[tokio::test(start_paused = true)]

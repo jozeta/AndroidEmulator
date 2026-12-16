@@ -36,7 +36,10 @@ pub use flow::{
     Pull, Side, StoreLimits, Transport,
 };
 pub use handler::tls_rejected_label;
-pub use har::{ExportError, MAX_HAR_BYTES, write_har, write_har_checked};
+pub use har::{
+    ExportError, MAX_HAR_BYTES, flow_has_credentials, flows_have_credentials, write_har,
+    write_har_checked,
+};
 pub use store::{FlowStore, StoreError};
 pub use tee::tee_body;
 pub use upstream::{MAX_ROOTS_PEM, UpstreamConfig, check_roots_pem};
