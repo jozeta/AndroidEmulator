@@ -32,7 +32,7 @@ mod tools;
 mod uidmap;
 mod view;
 
-pub use aemu_adb::{LINE_LIMIT, LogBufferKind, sanitize_line, sanitize_text};
+pub use aemu_adb::{LINE_LIMIT, LogBufferKind, is_invisible_format, sanitize_line, sanitize_text};
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
 };
@@ -663,14 +663,22 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
-    /// aemu-sqlite keeps its own copy of the invisible-character rule (it
-    /// doesn't depend on aemu-adb): both must drop the same characters.
+    /// aemu-sqlite and aemu-proxy (Copy as cURL) keep their own copies of
+    /// the invisible-character rule (they don't depend on aemu-adb): all
+    /// must take the same characters.
     #[test]
     fn device_and_database_text_drop_the_same_invisible_characters() {
         for c in (0..=0x10ffff_u32).filter_map(char::from_u32) {
+            let device = aemu_adb::is_invisible_format(c);
             assert_eq!(
-                aemu_adb::is_invisible_format(c),
+                device,
                 aemu_sqlite::is_invisible_format(c),
+                "U+{:04X}",
+                c as u32
+            );
+            assert_eq!(
+                device,
+                aemu_proxy::is_invisible_format(c),
                 "U+{:04X}",
                 c as u32
             );

@@ -263,6 +263,21 @@ impl SettingsDraft {
     }
 }
 
+/// What follows a dialog that closed: Settings again (with its unsaved
+/// edits) after Certificates opened from it. The identity choices come from
+/// `settings` as they are now, since Certificates may have changed them.
+pub fn after_close(dialog: Dialog, settings: Option<&Settings>) -> Option<Dialog> {
+    let Dialog::Certificates(mut certs) = dialog else {
+        return None;
+    };
+    let mut draft = certs.back.take()?;
+    if let Some(s) = settings {
+        draft.default_identity = s.default_identity.clone();
+        draft.device_identities = s.device_identities.clone();
+    }
+    Some(Dialog::Settings(draft))
+}
+
 /// Shows the open dialog. Returns true when it should close.
 pub fn show(
     ctx: &egui::Context,
@@ -385,8 +400,14 @@ fn settings(
         "The proxy signs with a certificate identity whose private key stays in the system's key store.",
     );
     let mut manage = false;
-    if ui.button("Manage certificates…").clicked() {
-        actions.push(Action::OpenCertificates);
+    if ui
+        .button("Manage certificates…")
+        .on_hover_text(
+            "Your changes here are kept: Settings comes back when you close Certificates",
+        )
+        .clicked()
+    {
+        actions.push(Action::OpenCertificates(Some(Box::new(draft.clone()))));
         manage = true;
     }
     ui.add_space(8.0);
@@ -658,6 +679,70 @@ mod tests {
         assert_eq!(saved.proxy, s.proxy);
         assert_eq!(saved.panel_width, 700);
         assert!(!saved.stop_devices_on_quit);
+    }
+
+    /// "Manage certificates…" keeps the Settings draft: Certificates opens
+    /// with it, and closing Certificates brings Settings back with the
+    /// edits, its identity choices taken from the settings as they are now
+    /// (Certificates may have changed them).
+    #[test]
+    fn manage_certificates_keeps_the_settings_draft() {
+        use crate::panels::table::testing::{click_at, input};
+        let mut draft = SettingsDraft::from_settings(&Settings::default());
+        draft.stop_devices_on_quit = false;
+        draft.proxy.host = "typed.example".into();
+        let ctx = egui::Context::default();
+        let mut pass = |events: Vec<egui::Event>| {
+            let mut actions = vec![];
+            let mut close = false;
+            let mut output = ctx.run_ui(input((600.0, 1600.0), events), |ui| {
+                close = settings(ui, &mut draft, false, &mut actions);
+            });
+            output.textures_delta.clear();
+            let at = output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Manage certificates…" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            (actions, close, at)
+        };
+        pass(vec![]);
+        let (_, _, at) = pass(vec![]);
+        let [down, up] = click_at(at.expect("the button"));
+        let (mut actions, _, _) = pass(down);
+        let (more, close, _) = pass(up);
+        actions.extend(more);
+        assert!(close, "Settings makes way for Certificates");
+        let back = actions
+            .into_iter()
+            .find_map(|a| match a {
+                Action::OpenCertificates(back) => Some(back),
+                _ => None,
+            })
+            .expect("opens Certificates")
+            .expect("with the draft");
+        assert!(!back.stop_devices_on_quit);
+        assert_eq!(back.proxy.host, "typed.example");
+        // Certificates closes: Settings is back, with the identities of now.
+        let mut certs = crate::certs_settings::CertsSettings::new(0);
+        certs.back = Some(back);
+        let now = Settings {
+            default_identity: Some("0123456789abcdef".into()),
+            ..Settings::default()
+        };
+        let Some(Dialog::Settings(d)) =
+            after_close(Dialog::Certificates(Box::new(certs)), Some(&now))
+        else {
+            panic!("Settings again");
+        };
+        assert!(!d.stop_devices_on_quit);
+        assert_eq!(d.proxy.host, "typed.example");
+        assert_eq!(d.default_identity, now.default_identity);
+        // Opened from the library footer: nothing comes back.
+        let plain = Dialog::Certificates(Box::new(crate::certs_settings::CertsSettings::new(0)));
+        assert!(after_close(plain, Some(&now)).is_none());
+        assert!(after_close(Dialog::About, Some(&now)).is_none());
     }
 
     /// The texts one pass of the Settings dialog draws.

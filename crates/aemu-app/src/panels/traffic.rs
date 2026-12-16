@@ -89,7 +89,9 @@ pub struct ProxyStatus {
 }
 
 impl ProxyStatus {
-    /// The status an `Event::ProxyState` carries (`None` for other events).
+    /// The status an `Event::ProxyState` carries (`None` for other events,
+    /// and for an export's or decode's error: that belongs to its control,
+    /// and is no answer of the proxy switch).
     pub fn of_event(event: &Event) -> Option<(&str, ProxyStatus)> {
         let Event::ProxyState {
             device,
@@ -101,9 +103,10 @@ impl ProxyStatus {
         else {
             return None;
         };
-        // An export's or decode's error belongs to that control, not to the
-        // proxy switch.
-        let error = error.as_ref().filter(|e| !is_action_error(e)).map(|e| {
+        if error.as_ref().is_some_and(is_action_error) {
+            return None;
+        }
+        let error = error.as_ref().map(|e| {
             let text = if e.next_step.is_empty() {
                 e.title.clone()
             } else {
@@ -299,11 +302,19 @@ pub fn proxy_switch_hover(on: bool, kind: DeviceKind) -> String {
 }
 
 /// Whether the QUIC switch can be used.
-pub fn quic_availability(kind: DeviceKind, running: bool, proxy_on: bool) -> Availability {
+pub fn quic_availability(
+    kind: DeviceKind,
+    running: bool,
+    proxy_on: bool,
+    pending: bool,
+) -> Availability {
     if !running {
         Err(NOT_RUNNING)
     } else if kind == DeviceKind::PlayStore {
         Err(QUIC_NEEDS_ROOT)
+    } else if pending {
+        // Its answer would end the pending switch early.
+        Err(PROXY_WAIT)
     } else if !proxy_on {
         Err(QUIC_PROXY_OFF)
     } else {
@@ -1503,7 +1514,8 @@ impl TrafficView {
     }
 
     /// Copy URL: the flow's URL as recorded; refused when it holds control
-    /// characters (they would act in a terminal).
+    /// characters (they would act in a terminal) or invisible format
+    /// characters (two URLs must not look alike on the clipboard).
     pub fn copy_url(&mut self, id: FlowId) {
         let Ok(i) = self.rows.binary_search_by_key(&id, |r| r.id) else {
             self.say(false, GONE);
@@ -1514,6 +1526,13 @@ impl TrafficView {
             self.say(
                 false,
                 "The URL contains control characters, so it can't be copied safely",
+            );
+            return;
+        }
+        if url.chars().any(aemu_core::is_invisible_format) {
+            self.say(
+                false,
+                "The URL contains invisible characters that change how it reads, so it can't be copied safely",
             );
             return;
         }
@@ -2061,7 +2080,7 @@ impl TrafficView {
                 muted(ui, format!("On · 127.0.0.1:{port}"));
             }
             let blocked = self.proxy.quic_blocked == Some(true);
-            let available = quic_availability(kind, self.running, self.proxy.on);
+            let available = quic_availability(kind, self.running, self.proxy.on, self.pending);
             let response = ui.add_enabled(
                 available.is_ok(),
                 Button::selectable(blocked, "Block QUIC"),
@@ -2413,6 +2432,27 @@ mod tests {
             .iter()
             .map(|&i| v.rows()[i].host.clone())
             .collect()
+    }
+
+    /// A URL with a direction override or another invisible character
+    /// would read differently on the clipboard: refused like a control.
+    #[test]
+    fn copy_url_refuses_invisible_characters() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir, 100);
+        let plain = begin(&s, "d", "a.test", 1);
+        let bidi = begin(&s, "d", "ev\u{202e}il.test", 2);
+        let zero = begin(&s, "d", "b\u{200b}.test", 3);
+        let mut v = TrafficView::default();
+        v.pull(&s, 1);
+        v.copy_url(plain);
+        assert_eq!(v.take_copy().as_deref(), Some("https://a.test/x"));
+        for id in [bidi, zero] {
+            v.copy_url(id);
+            assert_eq!(v.take_copy(), None);
+            let (ok, text) = v.action_line().expect("says why");
+            assert!(!ok && text.contains("invisible"), "{text}");
+        }
     }
 
     #[test]
@@ -2847,18 +2887,26 @@ mod tests {
     #[test]
     fn quic_switch_disabled_on_play_with_reason() {
         assert_eq!(
-            quic_availability(DeviceKind::PlayStore, true, true),
+            quic_availability(DeviceKind::PlayStore, true, true, false),
             Err(QUIC_NEEDS_ROOT)
         );
         assert_eq!(
-            quic_availability(DeviceKind::Research, true, false),
+            quic_availability(DeviceKind::Research, true, false, false),
             Err(QUIC_PROXY_OFF)
         );
         assert_eq!(
-            quic_availability(DeviceKind::Research, false, false),
+            quic_availability(DeviceKind::Research, false, false, false),
             Err(NOT_RUNNING)
         );
-        assert_eq!(quic_availability(DeviceKind::Research, true, true), Ok(()));
+        assert_eq!(
+            quic_availability(DeviceKind::Research, true, true, false),
+            Ok(())
+        );
+        // Its answer would end the pending switch early.
+        assert_eq!(
+            quic_availability(DeviceKind::Research, true, true, true),
+            Err(PROXY_WAIT)
+        );
         // On a Play Store device the switch sends nothing; on a Research
         // device with the proxy on it switches the block.
         let mut v = TrafficView {

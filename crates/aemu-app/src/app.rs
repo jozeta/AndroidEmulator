@@ -52,8 +52,9 @@ pub enum Action {
     QuitAnyway,
     /// Ask where to write a certificate export, then send it.
     CertExport(crate::certs_settings::CertExport),
-    /// Open Settings → Certificates (and ask for the identity list).
-    OpenCertificates,
+    /// Open Settings → Certificates (and ask for the identity list); with
+    /// the Settings draft it was opened from, which comes back on close.
+    OpenCertificates(Option<Box<crate::dialogs::SettingsDraft>>),
 }
 
 impl Action {
@@ -457,10 +458,12 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Action::CertExport(export) => self.run_cert_export(export),
-            Action::OpenCertificates => {
+            Action::OpenCertificates(back) => {
                 self.send(Command::Certs(CertCommand::List));
                 let seen = self.state.cert_note.as_ref().map_or(0, |n| n.seq);
-                self.dialog = Some(Dialog::Certificates(Box::new(CertsSettings::new(seen))));
+                let mut certs = CertsSettings::new(seen);
+                certs.back = back;
+                self.dialog = Some(Dialog::Certificates(Box::new(certs)));
             }
         }
     }
@@ -525,7 +528,7 @@ impl App {
                 .on_hover_text("The proxy's certificate identities")
                 .clicked()
             {
-                actions.push(Action::OpenCertificates);
+                actions.push(Action::OpenCertificates(None));
             }
             if self.memory_keystore {
                 let p = theme::palette_of(ui);
@@ -584,6 +587,8 @@ impl App {
             actions,
         ) {
             self.dialog = Some(dialog);
+        } else {
+            self.dialog = dialogs::after_close(dialog, self.state.settings.as_ref());
         }
     }
 

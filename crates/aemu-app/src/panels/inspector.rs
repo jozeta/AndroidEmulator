@@ -505,8 +505,13 @@ fn lines_with_hits(text: &str) -> Vec<(String, Vec<Hit>)> {
 struct LoadedBody {
     side: Side,
     form: BodyForm,
-    /// The summary's `seq` it was read at (a growing body is read again).
-    seq: u64,
+    /// The stored length and decoded copy it was read at: only a change of
+    /// these reads it again (a newer row alone doesn't).
+    len: u64,
+    decoded: Option<(u64, bool)>,
+    /// When it was last read: a growing body is read at most every
+    /// [`GROW_THROTTLE`].
+    read_at: std::time::Instant,
     bytes: Vec<u8>,
     pager: BodyPager,
     view: BodyView,
@@ -514,7 +519,16 @@ struct LoadedBody {
     lines: Vec<(String, Vec<Hit>)>,
     /// The syntax colours of each line (empty: none).
     colors: Vec<Vec<Span>>,
+    /// A request's form fields as lines (worked out once per read).
+    fields: Option<Lines>,
 }
+
+/// How often a body that grows while it is shown is read again.
+const GROW_THROTTLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What the Raw view was built from: the flow, its version, the side and
+/// the body page.
+type RawKey = (Option<FlowId>, u64, Side, Option<(BodyForm, usize)>);
 
 /// The image preview of the body shown.
 #[derive(Default)]
@@ -552,10 +566,27 @@ pub struct Inspector {
     /// The flow (or a page of it) went away.
     gone: bool,
     preview: Preview,
+    /// The side and form the preview was made for.
+    preview_for: Option<(Side, BodyForm)>,
+    /// The Raw view's lines and colours, and what they were built from.
+    raw: Option<(RawKey, Lines, Vec<Vec<Span>>)>,
     /// A decode was asked for and not answered.
     decoding: Option<Side>,
     /// What the last decode said, if it failed.
     pub decode_error: Option<String>,
+    /// What was read and built (tests).
+    #[cfg(test)]
+    pub work: Work,
+}
+
+/// What the inspector read and built, counted for tests.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct Work {
+    /// Body reads from the store: `(offset, bytes)`.
+    pub reads: Vec<(u64, usize)>,
+    pub raw_builds: usize,
+    pub form_parses: usize,
 }
 
 impl Default for Inspector {
@@ -570,8 +601,12 @@ impl Default for Inspector {
             body: None,
             gone: false,
             preview: Preview::None,
+            preview_for: None,
+            raw: None,
             decoding: None,
             decode_error: None,
+            #[cfg(test)]
+            work: Work::default(),
         }
     }
 }
@@ -581,7 +616,9 @@ impl Inspector {
     fn drop_cache(&mut self) {
         self.detail = None;
         self.body = None;
+        self.raw = None;
         self.preview = Preview::None;
+        self.preview_for = None;
         self.decoding = None;
         self.decode_error = None;
     }
@@ -596,6 +633,23 @@ impl Inspector {
     #[cfg(test)]
     pub fn is_gone(&self) -> bool {
         self.gone
+    }
+
+    /// The body held was read long enough ago for growth to be read (tests).
+    #[cfg(test)]
+    fn age_body(&mut self) {
+        if let Some(b) = self.body.as_mut()
+            && let Some(t) = b.read_at.checked_sub(GROW_THROTTLE)
+        {
+            b.read_at = t;
+        }
+    }
+
+    /// Sets the preview of the body shown (tests).
+    #[cfg(test)]
+    fn set_preview(&mut self, preview: Preview) {
+        self.preview_for = self.body.as_ref().map(|b| (b.side, b.form));
+        self.preview = preview;
     }
 
     /// Follows the focused flow `focus` of `store` (whose epoch from the
@@ -662,36 +716,67 @@ impl Inspector {
     }
 
     /// Reads the first page of the side shown (the decoded copy when there
-    /// is one), unless it is held for this row already.
-    pub fn ensure_body(&mut self, store: &FlowStore) {
+    /// is one), unless it is held as it is now. A row change that leaves
+    /// the body as it was reads nothing; a raw body that grew is read again
+    /// at most every [`GROW_THROTTLE`], and then only its new part. Returns
+    /// true while growth waits for the throttle (draw again after it).
+    pub fn ensure_body(&mut self, store: &FlowStore) -> bool {
         let (Some(id), Some(info)) = (self.flow, self.info(self.side).cloned()) else {
-            return;
+            return false;
         };
         let (form, total) = match info.decoded {
             Some((len, _)) => (BodyForm::Decoded, len),
             None => (BodyForm::Raw, info.len),
         };
-        let held = self
+        let same = self
             .body
             .as_ref()
-            .is_some_and(|b| b.side == self.side && b.form == form && b.seq == self.seq);
-        if held {
-            return;
+            .filter(|b| b.side == self.side && b.form == form);
+        if same.is_some_and(|b| b.len == info.len && b.decoded == info.decoded) {
+            return false;
+        }
+        // A raw body that only grew: its new part, not too often.
+        if let Some(b) =
+            same.filter(|b| form == BodyForm::Raw && b.decoded == info.decoded && info.len > b.len)
+        {
+            if b.read_at.elapsed() < GROW_THROTTLE {
+                return true;
+            }
+            let pager = BodyPager {
+                shown: b.pager.shown.max(total.min(PAGE)).min(total),
+                total,
+            };
+            let offset = b.bytes.len() as u64;
+            let want = usize::try_from(pager.shown.saturating_sub(offset)).unwrap_or(usize::MAX);
+            let more = if want == 0 {
+                Vec::new()
+            } else {
+                let Some(more) = store.body(id, self.side, form, offset, want) else {
+                    self.lose();
+                    return false;
+                };
+                #[cfg(test)]
+                self.work.reads.push((offset, more.len()));
+                more
+            };
+            let mut bytes = self.body.take().map(|b| b.bytes).unwrap_or_default();
+            bytes.extend_from_slice(&more);
+            self.set_body(form, bytes, pager, &info);
+            return false;
         }
         let mut pager = BodyPager::new(total);
-        if let Some(b) = self
-            .body
-            .as_ref()
-            .filter(|b| b.side == self.side && b.form == form)
-        {
+        if let Some(b) = same {
             pager.shown = b.pager.shown.min(total).max(pager.shown);
         }
         let want = usize::try_from(pager.shown).unwrap_or(usize::MAX);
         let Some(bytes) = store.body(id, self.side, form, 0, want) else {
             self.lose();
-            return;
+            return false;
         };
+        #[cfg(test)]
+        self.work.reads.push((0, bytes.len()));
         self.set_body(form, bytes, pager, &info);
+        false
     }
 
     fn set_body(&mut self, form: BodyForm, bytes: Vec<u8>, pager: BodyPager, info: &BodyInfo) {
@@ -708,18 +793,35 @@ impl Inspector {
             _ => Vec::new(),
         };
         let colors = colors_of(&view);
-        if !matches!(view, BodyView::Image) {
+        let fields = match (self.side, ct.as_deref()) {
+            (Side::Request, Some(ct)) => {
+                #[cfg(test)]
+                {
+                    self.work.form_parses += 1;
+                }
+                form_fields(&bytes, ct)
+                    .filter(|f| !f.is_empty())
+                    .map(|f| pair_lines(&f, " = "))
+            }
+            _ => None,
+        };
+        // A preview is of one side and form only.
+        if !matches!(view, BodyView::Image) || self.preview_for != Some((self.side, form)) {
             self.preview = Preview::None;
+            self.preview_for = None;
         }
         self.body = Some(LoadedBody {
             side: self.side,
             form,
-            seq: self.seq,
+            len: info.len,
+            decoded: info.decoded,
+            read_at: std::time::Instant::now(),
             bytes,
             pager,
             view,
             lines,
             colors,
+            fields,
         });
     }
 
@@ -736,6 +838,8 @@ impl Inspector {
             self.lose();
             return;
         };
+        #[cfg(test)]
+        self.work.reads.push((offset, more.len()));
         let Some(info) = self.info(side).cloned() else {
             self.lose();
             return;
@@ -826,7 +930,9 @@ impl Inspector {
         });
         ui.add_space(2.0);
         if matches!(self.tab, InspectTab::Body | InspectTab::Raw) {
-            self.ensure_body(store);
+            if self.ensure_body(store) {
+                ui.ctx().request_repaint_after(GROW_THROTTLE);
+            }
             if self.gone {
                 muted(ui, GONE);
                 return;
@@ -972,15 +1078,11 @@ impl Inspector {
         }
         // The request's form fields, above its text.
         if self.side == Side::Request
-            && let Some(ct) = self.content_type(Side::Request)
-            && let Some(b) = self.body.as_ref()
-            && let Some(fields) = form_fields(&b.bytes, &ct)
-            && !fields.is_empty()
+            && let Some(lines) = self.body.as_ref().and_then(|b| b.fields.as_ref())
         {
             ui.label(RichText::new("Form fields").strong());
-            let lines = pair_lines(&fields, " = ");
             let h = (lines.len() as f32 * 20.0).min(height * 0.4);
-            text_lines(ui, ("inspector-form", salt), &lines, &[], h, p);
+            text_lines(ui, ("inspector-form", salt), lines, &[], h, p);
             ui.add_space(4.0);
         }
         let rest = ui.available_height().max(40.0);
@@ -1063,6 +1165,10 @@ impl Inspector {
             .map(|c| sanitize_line(&truncate(&mime_of(&c), 100), false))
             .unwrap_or_default();
         muted(ui, format!("Image · {ct} · {}", format_bytes(total)));
+        if self.preview_for != Some((self.side, form)) {
+            self.preview = Preview::None;
+            self.preview_for = None;
+        }
         match &self.preview {
             Preview::None => {
                 if ui
@@ -1071,6 +1177,7 @@ impl Inspector {
                     .clicked()
                 {
                     let ctx = ui.ctx().clone();
+                    self.preview_for = Some((self.side, form));
                     self.preview = Preview::Decoding(PreviewJob::spawn(
                         Arc::clone(store),
                         id,
@@ -1107,6 +1214,27 @@ impl Inspector {
         height: f32,
         p: &theme::Palette,
     ) {
+        let key: RawKey = (
+            self.flow,
+            d.summary.seq,
+            self.side,
+            self.body.as_ref().map(|b| (b.form, b.bytes.len())),
+        );
+        if self.raw.as_ref().is_none_or(|(k, ..)| *k != key) {
+            let (lines, colors) = self.build_raw(d);
+            self.raw = Some((key, lines, colors));
+        }
+        if let Some((_, lines, colors)) = &self.raw {
+            text_lines(ui, ("inspector-raw", salt), lines, colors, height, p);
+        }
+    }
+
+    /// The Raw view of the side shown, built once per [`RawKey`].
+    fn build_raw(&mut self, d: &FlowDetail) -> (Lines, Vec<Vec<Span>>) {
+        #[cfg(test)]
+        {
+            self.work.raw_builds += 1;
+        }
         let s = &d.summary;
         let version = match s.protocol {
             Some(aemu_core::Protocol::Http2) => "HTTP/2",
@@ -1145,8 +1273,7 @@ impl Inspector {
                 }
             }
         });
-        let (lines, colors) = raw_lines(&text, body.as_ref().map(|(t, l)| (t.as_str(), *l)));
-        text_lines(ui, ("inspector-raw", salt), &lines, &colors, height, p);
+        raw_lines(&text, body.as_ref().map(|(t, l)| (t.as_str(), *l)))
     }
 }
 
@@ -1784,6 +1911,114 @@ mod tests {
         let (more, p2, _) = pass(&ctx, v, up);
         out.extend(more);
         (out, p1.or(p2))
+    }
+
+    /// The inspector following `id` on `tab`, `side`, synced and read.
+    fn follow(s: &FlowStore, id: FlowId, tab: InspectTab, side: Side) -> Inspector {
+        let mut i = Inspector {
+            tab,
+            side,
+            ..Inspector::default()
+        };
+        i.sync(s, 1, Some(id));
+        i.ensure_body(s);
+        i
+    }
+
+    /// The table's row of `id` changed: the inspector sees its new seq.
+    fn row_changed(i: &mut Inspector, s: &FlowStore, id: FlowId) {
+        i.row_seq(s.detail(id).expect("flow").summary.seq);
+        i.sync(s, 1, Some(id));
+        i.ensure_body(s);
+    }
+
+    /// A body that grows while it is shown: a row change that leaves it as
+    /// it was reads nothing, growth is read at most every
+    /// `GROW_THROTTLE`, and then only its new tail.
+    #[test]
+    fn a_growing_body_is_read_again_only_for_its_new_tail_and_throttled() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "a.test", vec![h("Content-Type", "text/plain")]);
+        let mut sink = s.body_sink(id, Side::Request);
+        sink.write(b"hello\n");
+        let mut i = follow(&s, id, InspectTab::Body, Side::Request);
+        assert_eq!(i.work.reads, [(0, 6)]);
+        // The response comes: a newer row, the request body unchanged.
+        s.respond(id, 200, vec![]);
+        row_changed(&mut i, &s, id);
+        assert_eq!(i.work.reads, [(0, 6)], "nothing read again");
+        // It grows: not read again within the throttle...
+        sink.write(b"world\n");
+        row_changed(&mut i, &s, id);
+        assert_eq!(i.work.reads.len(), 1);
+        // ...then only the new part.
+        i.age_body();
+        row_changed(&mut i, &s, id);
+        assert_eq!(i.work.reads, [(0, 6), (6, 6)]);
+        let b = i.body.as_ref().expect("held");
+        assert_eq!(b.bytes, b"hello\nworld\n");
+        assert_eq!(b.lines[1].0, "world");
+    }
+
+    /// The Raw view and the form fields are built once per flow version,
+    /// not on every frame.
+    #[test]
+    fn raw_lines_and_form_fields_are_built_once_per_version() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(
+            &s,
+            "a.test",
+            vec![h("Content-Type", "application/x-www-form-urlencoded")],
+        );
+        let mut sink = s.body_sink(id, Side::Request);
+        sink.write(b"a=1&b=2");
+        drop(sink);
+        let mut v = view(&s, 1);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, egui::Modifiers::NONE);
+        v.inspector.side = Side::Request;
+        v.inspector.tab = InspectTab::Body;
+        let texts = drawn(&mut v);
+        assert!(texts.iter().any(|t| t == "a = 1"), "{texts:?}");
+        drawn(&mut v);
+        assert_eq!(v.inspector.work.form_parses, 1);
+        v.inspector.tab = InspectTab::Raw;
+        drawn(&mut v);
+        drawn(&mut v);
+        assert_eq!(v.inspector.work.raw_builds, 1);
+        // A new version of the flow builds them again.
+        s.respond(id, 200, vec![]);
+        v.pull(&s, 1);
+        drawn(&mut v);
+        assert_eq!(v.inspector.work.raw_builds, 2);
+    }
+
+    /// A preview belongs to the side (and form) it was made for: switching
+    /// sides never shows the response's image under "Request".
+    #[test]
+    fn an_image_preview_never_shows_under_the_other_side() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let png = b"\x89PNG\r\n\x1a\n0000";
+        let id = begin(&s, "a.test", vec![h("Content-Type", "image/png")]);
+        let mut req = s.body_sink(id, Side::Request);
+        req.write(png);
+        drop(req);
+        s.respond(id, 200, vec![h("Content-Type", "image/png")]);
+        let mut res = s.body_sink(id, Side::Response);
+        res.write(png);
+        drop(res);
+        let mut i = follow(&s, id, InspectTab::Body, Side::Response);
+        i.set_preview(Preview::Failed("the response's preview"));
+        i.side = Side::Request;
+        i.ensure_body(&s);
+        assert!(matches!(i.preview, Preview::None), "{:?}", i.preview);
+        i.set_preview(Preview::Failed("the request's preview"));
+        i.side = Side::Response;
+        i.ensure_body(&s);
+        assert!(matches!(i.preview, Preview::None), "{:?}", i.preview);
     }
 
     #[test]

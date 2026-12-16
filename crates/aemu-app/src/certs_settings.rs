@@ -289,6 +289,8 @@ pub struct CertsSettings {
     seen: u64,
     /// Said by the app (an export refused before it was sent).
     error: Option<&'static str>,
+    /// The Settings draft this was opened from, shown again on close.
+    pub back: Option<Box<crate::dialogs::SettingsDraft>>,
 }
 
 impl Default for CertsSettings {
@@ -353,6 +355,7 @@ impl CertsSettings {
             nav: ListNav::default(),
             seen,
             error: None,
+            back: None,
         }
     }
 

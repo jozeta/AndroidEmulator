@@ -1169,6 +1169,29 @@ mod tests {
         let t = s.traffic.get("d").expect("kept");
         assert!(t.proxy.on && t.proxy.port == Some(4000));
         assert_eq!(t.proxy_seq, 2, "every answer counts, also an equal one");
+        // A failed export or decode is no proxy answer: the switch (its
+        // pending state and real error) is left alone, and no device entry
+        // is made for a flow of an unknown device.
+        for (device, title) in [
+            ("d", aemu_core::HAR_EXPORT_FAILED),
+            ("gone", aemu_core::DECODE_FAILED),
+        ] {
+            s.apply(Event::ProxyState {
+                device: device.into(),
+                on: false,
+                port: None,
+                quic_blocked: None,
+                error: Some(aemu_core::UserError {
+                    title: title.into(),
+                    next_step: String::new(),
+                    details: String::new(),
+                }),
+            });
+        }
+        let t = s.traffic.get("d").expect("kept");
+        assert!(t.proxy.on && t.proxy_seq == 2, "unchanged");
+        assert!(!s.traffic.contains_key("gone"));
+        s.window_events.clear();
         s.apply(Event::ProxyNotice {
             device: "d".into(),
             message: "A proxy set outside the app was left alone".into(),
