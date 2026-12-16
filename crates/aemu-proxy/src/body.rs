@@ -75,9 +75,13 @@ impl BodySink {
         }
     }
 
-    /// Records the body's trailers on the flow (in order, at most 64 and
-    /// 8 KiB; the rest is left out).
+    /// Records a response body's trailers on the flow (in order, at most 64
+    /// and 8 KiB; the rest is left out). A request body's trailers are not
+    /// recorded: `FlowDetail::trailers` holds the response's.
     pub fn trailers(&self, trailers: &http::HeaderMap) {
+        if self.side != Side::Response {
+            return;
+        }
         let Some(inner) = &self.inner else {
             return;
         };

@@ -1356,7 +1356,7 @@ impl FlowStore {
 
 /// Whether a loaded record is within the caps the live store cuts to (a
 /// saved flow always is; anything over them was not written by us).
-fn record_fits(r: &FlowRecord, limits: &StoreLimits) -> bool {
+pub(crate) fn record_fits(r: &FlowRecord, limits: &StoreLimits) -> bool {
     let short = |t: &Option<String>, max: usize| t.as_ref().is_none_or(|t| t.len() <= max);
     let headers_fit = |h: &[Header]| {
         h.len() <= limits.max_headers

@@ -719,9 +719,15 @@ fn load_from<R: Read + Seek>(
     let (mut records, mut meta) = records;
 
     // Original bodies, for records that name an original, within the
-    // metadata budget the records started.
+    // metadata budget the records started. Not for a record the import
+    // will leave out (a repeated id, or over a cap): its body would only
+    // use up the budget.
+    let mut seen = std::collections::HashSet::new();
     for record in &mut records {
         let file_id = record.id.0;
+        if !seen.insert(file_id) || !crate::store::record_fits(record, &limits) {
+            continue;
+        }
         for side in [Side::Request, Side::Response] {
             let Some(original) = record.original_mut(side).as_mut() else {
                 continue;
@@ -2211,6 +2217,50 @@ mod tests {
             load_capped(&path, tmp.path().join("s-e"), &caps, StoreLimits::default()),
             Err(SessionError::TooLarge(_))
         ));
+    }
+
+    #[test]
+    fn originals_of_dropped_records_do_not_use_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(2);
+        let mut long_head = edited_record(4);
+        long_head.req_original = Some(Original {
+            head: "h".repeat(200 * 1024),
+            body: None,
+        });
+        let flows = [
+            line(&long_head),
+            line(&edited_record(1)),
+            line(&edited_record(1)),
+            line(&edited_record(5)),
+        ]
+        .join("\n");
+        let body = vec![b'o'; 600 * 1024];
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("bodies/4-req-orig", &body),
+            e("bodies/1-req-orig", &body),
+            e("bodies/5-req-orig", &body),
+        ]);
+        let path = write_file(tmp.path(), "a.aemutraffic", &zip);
+        // Room for the records and two bodies: the over-cap record's and
+        // the repeated id's would otherwise take it.
+        let limits = StoreLimits {
+            max_meta: 1536 * 1024,
+            ..StoreLimits::default()
+        };
+        let (store, report) =
+            load_capped(&path, tmp.path().join("s"), &Caps::default(), limits).unwrap();
+        assert_eq!(report.flows, 2, "{report:?}");
+        let with_body = store
+            .ids()
+            .into_iter()
+            .filter_map(|id| store.detail(id).unwrap().req_original)
+            .filter(|o| o.body.is_some())
+            .count();
+        assert_eq!(with_body, 2);
+        assert!(store.shutdown(WAIT));
     }
 
     #[test]

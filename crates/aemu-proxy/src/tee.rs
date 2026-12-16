@@ -20,8 +20,9 @@ pub(crate) enum End {
 type OnEnd = Box<dyn FnOnce(End) + Send + Sync>;
 
 /// `body` with every frame passed on unchanged (data, trailers, sizes) and
-/// each data frame copied into `sink` (a trailers frame is recorded on the
-/// flow), which is closed when the body ends or is dropped. Nothing is decoded: a compressed body stays compressed.
+/// each data frame copied into `sink` (a response's trailers frame is
+/// recorded on the flow), which is closed when the body ends or is dropped.
+/// Nothing is decoded: a compressed body stays compressed.
 pub fn tee_body(body: Body, sink: BodySink) -> Body {
     tee_body_then(body, sink, |_| {})
 }
@@ -279,5 +280,28 @@ mod tests {
                 value: b"0".to_vec(),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn request_trailers_are_not_recorded_as_the_responses() {
+        let (_dir, store) = store();
+        let id = flow(&store);
+        let sink = store.body_sink(id, Side::Request);
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-checksum", http::HeaderValue::from_static("abc"));
+        let frames = Frames(
+            [
+                Frame::data(Bytes::from_static(b"upload")),
+                Frame::trailers(trailers.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let body = tee_body(Body::from(BoxBody::new(frames)), sink);
+        let collected = body.collect().await.unwrap();
+        assert_eq!(collected.trailers(), Some(&trailers), "passed on unchanged");
+        let detail = store.detail(id).unwrap();
+        assert_eq!(detail.req_body.len, 6);
+        assert!(detail.trailers.is_empty(), "{:?}", detail.trailers);
     }
 }
