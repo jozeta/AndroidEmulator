@@ -5,6 +5,7 @@
 //! findings list: never in a notice, a hover text or a file.
 
 use super::Busy;
+use super::lines::fixed_row;
 use crate::model::format_bytes;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
@@ -322,11 +323,23 @@ fn secrets_summary(s: &SecretResult) -> String {
     }
 }
 
+/// The height of a recent file's row, without the spacing between rows.
+fn recent_row_height(ui: &Ui) -> f32 {
+    ui.spacing().interact_size.y
+}
+
+/// The height of a finding's row, without the spacing between rows: the
+/// path as a button, then the excerpt in small text.
+fn secret_row_height(ui: &Ui) -> f32 {
+    let s = ui.spacing();
+    s.interact_size.y + s.item_spacing.y + ui.text_style_height(&TextStyle::Small)
+}
+
 /// The rows of the recent files: time, size and path; a click opens the file
 /// when its path is certain.
 fn recent_list(ui: &mut Ui, id: &str, r: &RecentResult) -> Option<FindAction> {
     let mut action = None;
-    let row_height = ui.spacing().interact_size.y;
+    let row_height = recent_row_height(ui);
     ScrollArea::vertical()
         .id_salt(("recent", id))
         .max_height(LIST_HEIGHT)
@@ -367,34 +380,42 @@ fn recent_row(ui: &mut Ui, e: &aemu_core::RecentEntry) -> egui::Response {
 /// The rows of the findings: rule, path and line, and the excerpt below.
 fn secret_list(ui: &mut Ui, id: &str, s: &SecretResult) -> Option<FindAction> {
     let mut action = None;
-    let line = ui.text_style_height(&TextStyle::Body);
-    let row_height = 2.0 * line + ui.spacing().item_spacing.y * 2.0;
+    let row_height = secret_row_height(ui);
     ScrollArea::vertical()
         .id_salt(("secrets", id))
         .max_height(LIST_HEIGHT)
         .auto_shrink([false, true])
         .show_rows(ui, row_height, s.findings.len(), |ui, range| {
             for f in &s.findings[range] {
-                let head = format!(
-                    "{} · {}:{}",
-                    rule_label(f.rule),
-                    truncate(&sanitize_line(&f.path, false), PATH_LIMIT),
-                    f.line
-                );
-                // No hover text: the path is the only thing a row says twice,
-                // and the excerpt must not be copied anywhere else.
-                let row = ui.add_enabled(f.openable, Button::new(head).frame(false).truncate());
-                if !f.openable {
-                    row.on_disabled_hover_text(
-                        "This file's name has characters that can't be shown or opened safely.",
-                    );
-                } else if row.clicked() {
+                let top_down = egui::Layout::top_down(egui::Align::Min);
+                if fixed_row(ui, row_height, top_down, |ui| secret_row(ui, f)) {
                     action = Some(FindAction::Open(f.path.clone()));
                 }
-                ui.add(Label::new(RichText::new(&f.excerpt).monospace().small()).truncate());
             }
         });
     action
+}
+
+/// One finding: rule, path and line (a button that opens the file), and the
+/// excerpt below. True when it was clicked.
+fn secret_row(ui: &mut Ui, f: &SecretFinding) -> bool {
+    let head = format!(
+        "{} · {}:{}",
+        rule_label(f.rule),
+        truncate(&sanitize_line(&f.path, false), PATH_LIMIT),
+        f.line
+    );
+    // No hover text: the path is the only thing a row says twice, and the
+    // excerpt must not be copied anywhere else.
+    let row = ui.add_enabled(f.openable, Button::new(head).frame(false).truncate());
+    ui.add(Label::new(RichText::new(&f.excerpt).monospace().small()).truncate());
+    if !f.openable {
+        row.on_disabled_hover_text(
+            "This file's name has characters that can't be shown or opened safely.",
+        );
+        return false;
+    }
+    row.clicked()
 }
 
 #[cfg(test)]
@@ -497,6 +518,88 @@ mod tests {
         assert!(drawn.right() <= width + 0.5, "{drawn:?}");
         // One line, as high as the list's rows (it doesn't wrap over the next).
         assert!(drawn.height() <= 20.5, "{drawn:?}");
+    }
+
+    /// The recent files and the secret findings are drawn as far apart as
+    /// `show_rows` counts them, so the lists end at the bottom when scrolled
+    /// to the end.
+    #[test]
+    fn rows_are_drawn_as_tall_as_the_lists_count_them() {
+        let entry = |i: usize| aemu_core::RecentEntry {
+            path: format!("/sdcard/f{i}.txt"),
+            entry: aemu_core::FileEntry {
+                name: format!("f{i}.txt"),
+                display_name: format!("f{i}.txt"),
+                kind: aemu_core::FileKind::File,
+                size: Some(10),
+                mode: "-rw-r--r--".into(),
+                owner: "u0_a1".into(),
+                group: "u0_a1".into(),
+                context: None,
+                modified: "2026-12-15 10:00".into(),
+                link_target: None,
+                exact: true,
+            },
+        };
+        let recent = RecentResult {
+            dir: "/sdcard".into(),
+            minutes: 60,
+            listing: RecentListing {
+                entries: (0..40).map(entry).collect(),
+                truncated: false,
+                hidden: 0,
+            },
+        };
+        let secrets = SecretResult {
+            dir: "/sdcard".into(),
+            findings: (0..40)
+                .map(|i| SecretFinding {
+                    path: format!("/sdcard/s{i}.txt"),
+                    openable: true,
+                    line: 1,
+                    rule: LIKELY_RULE,
+                    excerpt: format!("password=x{i}"),
+                })
+                .collect(),
+            truncated: false,
+        };
+        let ctx = egui::Context::default();
+        for list in ["recent", "secrets"] {
+            let (mut recent_h, mut secret_h, mut spacing) = (0.0, 0.0, 0.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                spacing = ui.spacing().item_spacing.y;
+                recent_h = recent_row_height(ui);
+                secret_h = secret_row_height(ui);
+                if list == "recent" {
+                    recent_list(ui, "d", &recent);
+                } else {
+                    secret_list(ui, "d", &secrets);
+                }
+            });
+            out.textures_delta.clear();
+            let (texts, want) = if list == "recent" {
+                let row = |i: usize| {
+                    let e = &recent.listing.entries[i];
+                    format!("{}  {}  {}", e.entry.modified, format_bytes(10), e.path)
+                };
+                ([row(0), row(5)], recent_h + spacing)
+            } else {
+                let row = |i: usize| format!("{} · /sdcard/s{i}.txt:1", rule_label(LIKELY_RULE));
+                ([row(0), row(5)], secret_h + spacing)
+            };
+            let step = super::super::lines::row_step(&out.shapes, [&texts[0], &texts[1]], [0, 5]);
+            assert!(
+                (step - want).abs() < 0.5,
+                "{list}: rows {step} apart, counted {want}"
+            );
+        }
     }
 
     #[test]

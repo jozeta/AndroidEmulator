@@ -44,7 +44,9 @@ pub(super) fn output_ui(
     super::list_background(ui, height);
     let p = theme::palette_of(ui);
     let font = egui::TextStyle::Monospace.resolve(ui.style());
-    let row_height = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().item_spacing.y;
+    // `show_rows` adds the spacing between rows itself; each row is one
+    // monospace label, exactly this tall.
+    let row_height = ui.fonts_mut(|f| f.row_height(&font));
     let mut area = ScrollArea::both();
     if let Some(x) = scroll_x {
         area = area.horizontal_scroll_offset(x);
@@ -68,6 +70,30 @@ pub(super) fn output_ui(
         })
 }
 
+/// Draws a row of a `show_rows` list with `add` (laid out by `layout`),
+/// taking exactly `height` (plus the spacing) of the list however tall its
+/// contents are: the scroll area counts on it, and a list scrolled to the end
+/// ends at the bottom of the view. The row is as wide as its contents, so a
+/// list can still scroll sideways.
+pub(super) fn fixed_row<R>(
+    ui: &mut Ui,
+    height: f32,
+    layout: egui::Layout,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), height));
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    let clip = ui.clip_rect();
+    row.set_clip_rect(clip.intersect(egui::Rect::from_x_y_ranges(clip.x_range(), rect.y_range())));
+    let inner = add(&mut row);
+    let width = row.min_rect().width().max(rect.width());
+    ui.allocate_rect(
+        egui::Rect::from_min_size(rect.min, egui::vec2(width, height)),
+        egui::Sense::hover(),
+    );
+    inner
+}
+
 pub(super) fn tool(id: &str, cmd: ToolCommand) -> Command {
     Command::Tool {
         id: id.to_string(),
@@ -75,9 +101,77 @@ pub(super) fn tool(id: &str, cmd: ToolCommand) -> Command {
     }
 }
 
+/// Where the first text that `want` accepts was drawn in `shapes`, if one
+/// was (tests of the scrolling lists).
+#[cfg(test)]
+pub(super) fn text_rect(
+    shapes: &[egui::epaint::ClippedShape],
+    want: impl Fn(&str) -> bool,
+) -> Option<egui::Rect> {
+    fn walk(shape: &egui::Shape, want: &dyn Fn(&str) -> bool) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Text(t) if want(t.galley.text()) => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, want)),
+            _ => None,
+        }
+    }
+    shapes.iter().find_map(|c| walk(&c.shape, &want))
+}
+
+/// How far apart the rows of a list are drawn, per row: from the top of the
+/// text `texts[0]` (row `rows[0]`) to that of `texts[1]` (row `rows[1]`).
+#[cfg(test)]
+pub(super) fn row_step(
+    shapes: &[egui::epaint::ClippedShape],
+    texts: [&str; 2],
+    rows: [usize; 2],
+) -> f32 {
+    let top = |t: &str| {
+        text_rect(shapes, |s| s == t)
+            .unwrap_or_else(|| panic!("{t:?} is drawn"))
+            .top()
+    };
+    (top(texts[1]) - top(texts[0])) / (rows[1] - rows[0]) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_output_stuck_to_the_bottom_fills_the_view() {
+        let output: VecDeque<Row> = (0..500).map(|i| Row::Out(format!("out {i}"))).collect();
+        let ctx = egui::Context::default();
+        let height = 300.0;
+        let (mut top, mut row) = (0.0, 0.0);
+        let mut last = None;
+        // A few passes, so sticking to the bottom has settled.
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                top = ui.cursor().top();
+                row = ui.text_style_height(&egui::TextStyle::Monospace);
+                output_ui(ui, ("adb-output", "d"), &output, height, None);
+            });
+            out.textures_delta.clear();
+            last = text_rect(&out.shapes, |t| t == "out 499");
+        }
+        let last = last.expect("the newest line is drawn").bottom();
+        let bottom = top + height;
+        assert!(
+            bottom - last <= row + 4.0,
+            "the newest line ends at {last}, the view at {bottom} (a row is {row})"
+        );
+        assert!(last <= bottom + 1.0, "the newest line ends below the view");
+    }
 
     #[test]
     fn a_long_line_scrolls_sideways() {

@@ -689,6 +689,61 @@ mod tests {
         assert!(v.kind().is_none());
     }
 
+    /// Each view's rows are drawn as far apart as `show_rows` counts them
+    /// (its row height plus the spacing), so a list scrolled to the end ends
+    /// at the bottom of the view.
+    #[test]
+    fn rows_are_drawn_as_tall_as_the_list_counts_them() {
+        let text: String = (0..100).map(|i| format!("l{i}\n")).collect();
+        let prefs: String = (0..100)
+            .map(|i| format!("<string name=\"k{i}\">v</string>"))
+            .collect();
+        let cases = [
+            ("/x/a.txt", text.into_bytes(), Mode::Raw),
+            (
+                "/x/p.xml",
+                format!("<map>{prefs}</map>").into_bytes(),
+                Mode::Table,
+            ),
+            ("/x/b.bin", vec![0u8; 4096], Mode::Hex),
+        ];
+        let ctx = egui::Context::default();
+        for (path, bytes, mode) in cases {
+            let c = Content::build(path, bytes, false, &AtomicBool::new(false)).expect("built");
+            let c = Content { mode, ..c };
+            let mut want = 0.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                want =
+                    ui.text_style_height(&egui::TextStyle::Monospace) + ui.spacing().item_spacing.y;
+                draw(ui, &c);
+            });
+            out.textures_delta.clear();
+            let texts = match mode {
+                Mode::Table => [
+                    format!("{:<28} {:<8} {}", "k0", "string", "v"),
+                    format!("{:<28} {:<8} {}", "k5", "string", "v"),
+                ],
+                Mode::Hex => [
+                    hex_line(&hex_rows(&c.bytes, 0, 1)[0]),
+                    hex_line(&hex_rows(&c.bytes, 5 * HEX_WIDTH, 1)[0]),
+                ],
+                _ => ["l0".to_string(), "l5".to_string()],
+            };
+            let step = super::super::lines::row_step(&out.shapes, [&texts[0], &texts[1]], [0, 5]);
+            assert!(
+                (step - want).abs() < 0.5,
+                "{mode:?}: rows {step} apart, counted {want}"
+            );
+        }
+    }
+
     #[test]
     fn every_state_draws() {
         let ctx = egui::Context::default();

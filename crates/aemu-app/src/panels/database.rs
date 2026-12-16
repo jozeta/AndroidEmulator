@@ -779,6 +779,34 @@ mod tests {
         (back, out)
     }
 
+    /// The table list's rows are drawn as far apart as `show_rows` counts
+    /// them, so the list ends at the bottom when scrolled to the end.
+    #[test]
+    fn table_rows_are_drawn_as_tall_as_the_list_counts_them() {
+        let (_dir, mut db) = opened();
+        let ctx = egui::Context::default();
+        let mut want = 0.0;
+        let mut o = ctx.run_ui(input((700.0, 600.0), vec![]), |ui| {
+            want = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            db.table_list(ui, "d");
+        });
+        o.textures_delta.clear();
+        let names: Vec<String> = db
+            .tables
+            .iter()
+            .flatten()
+            .map(|t| match t.kind {
+                TableKind::View => format!("{} (view)", t.name),
+                _ => t.name.clone(),
+            })
+            .collect();
+        let step = crate::panels::lines::row_step(&o.shapes, [&names[0], &names[2]], [0, 2]);
+        assert!(
+            (step - want).abs() < 0.5,
+            "rows {step} apart, counted {want}"
+        );
+    }
+
     #[test]
     fn table_list_and_first_page_load_on_open() {
         let (_dir, db) = opened();

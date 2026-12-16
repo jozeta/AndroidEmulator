@@ -511,6 +511,43 @@ mod tests {
         }
     }
 
+    /// The rows are drawn as far apart as `show_rows` counts them, so the
+    /// list ends at the bottom when scrolled to the end.
+    #[test]
+    fn rows_are_drawn_as_tall_as_the_list_counts_them() {
+        let mut v = AppsView {
+            apps: (0..40)
+                .map(|i| app(&format!("com.example.a{i:02}")))
+                .collect(),
+            loaded: true,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let (busy, mut pick, mut out) = (Busy::default(), None, vec![]);
+        let mut want = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut o = ctx.run_ui(input, |ui| {
+            want = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            v.ui(ui, "d", DeviceKind::Research, &busy, &mut pick, &mut out);
+        });
+        o.textures_delta.clear();
+        let step = crate::panels::lines::row_step(
+            &o.shapes,
+            ["com.example.a00", "com.example.a05"],
+            [0, 5],
+        );
+        assert!(
+            (step - want).abs() < 0.5,
+            "rows {step} apart, counted {want}"
+        );
+    }
+
     #[test]
     fn apps_view_filters() {
         let mut v = fixture();

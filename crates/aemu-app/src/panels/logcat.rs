@@ -3,6 +3,7 @@
 //! save. The lines are kept by [`super::logbuffer`]; log text is untrusted and
 //! shown as single-line plain labels only.
 
+use super::lines::fixed_row;
 use super::listnav::ListNav;
 use super::logbuffer::{
     GroupKind, Hit, LogBuffer, MARKER_TAG, ROW_LIMIT, RowLook, SecretInfo, Shown,
@@ -15,7 +16,7 @@ use aemu_core::{
     Command, LogBufferKind, LogLevel, LogLine, SavedFilter, ToolCommand, UserError,
     format_threadtime,
 };
-use egui::{RichText, ScrollArea, Sense, Ui, vec2};
+use egui::{Align, Layout, RichText, ScrollArea, Sense, Ui, vec2};
 use std::collections::BTreeSet;
 
 /// Most lines drawn while wrapping (rows then differ in height).
@@ -511,7 +512,7 @@ impl LogcatView {
                 let Some(s) = shown.get(row) else {
                     continue;
                 };
-                let hit = fixed_row(ui, row_height, |ui| {
+                let hit = fixed_row(ui, row_height, Layout::left_to_right(Align::Min), |ui| {
                     draw_row(
                         ui,
                         buffer,
@@ -924,27 +925,6 @@ fn list_row_height(ui: &mut Ui) -> f32 {
             ui.fonts_mut(|f| f.row_height(&font))
         })
         .fold(BADGE_SIZE, f32::max)
-}
-
-/// Draws a row with `add`, taking exactly `height` (plus the spacing) of the
-/// list, however tall its contents: the scroll area counts on it. As wide as
-/// the contents, so the list still scrolls sideways.
-fn fixed_row<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
-    let mut row = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Min)),
-    );
-    let clip = ui.clip_rect();
-    row.set_clip_rect(clip.intersect(egui::Rect::from_x_y_ranges(clip.x_range(), rect.y_range())));
-    let inner = add(&mut row);
-    let width = row.min_rect().width().max(rect.width());
-    ui.allocate_rect(
-        egui::Rect::from_min_size(rect.min, vec2(width, height)),
-        Sense::hover(),
-    );
-    inner
 }
 
 /// The side of the level badge.
