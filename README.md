@@ -312,22 +312,44 @@ setting points at it, so apps that honour it send their HTTP and HTTPS traffic t
 Research device the app's certificate is installed as a system CA first, so HTTPS is decrypted; on a
 Play Store device most HTTPS shows as TLS-rejected rows until the certificate is installed (the
 tab's Certificate section comes in a later version). Each request becomes a row: time, device,
-app, method, host, path, status, type, protocol, request and response size and duration. Click a
-column title to sort by it (again: the other way). The list follows new rows while it is scrolled to
+app, method, host, path, status, kind, type, protocol, request and response size and duration. The
+**Kind** column says what kind of file the response is (HTML, Script, CSS, Image, Font, Media,
+JSON, XML, Text, Binary or Other), from its content type, or from the path's extension when the type
+is missing or `application/octet-stream`. **Columns** over the table (or a right-click on a column
+title) turns columns on and off, with **Reset columns** to show them all again; at least one stays
+on, the choice is the same for every device and is kept across restarts, and a narrow panel leaves
+out some of the columns that are on. Click a column title to sort by it (again: the other way). The list follows new rows while it is scrolled to
 the bottom; scroll up and it stays where you are until you scroll back down. Click a row to select
 it, Shift-click for a range, ⌘-click (Ctrl-click on Windows) to add or remove one; the arrow keys
 move the selection once a row was clicked, and Escape gives the keyboard back to the device. The
 **App (inferred)** column is a best guess: on a Research device the app reads the device's connection
 table as root and matches each connection to the app that opened it, so `unknown` is normal when it
 can't tell; on a Play Store device every row says `unknown` ("App names need root (Research
-devices)"). To see one app, pick it in the **All apps** list next to the filter (it lists the apps
-seen in the rows, each marked "(inferred)", and `unknown`; off on a Play Store device) or type
+devices)"). To see one app, pick it in the **App** list of the Filters panel (it lists the apps seen
+in the rows, each marked "(inferred)", and `unknown`; off on a Play Store device) or type
 `package:com.example.app`; picking **All apps** takes the token out again and keeps the rest of the
 filter. The **ⓘ** at the end of the filter field explains every filter on hover (or a click). The filter takes
-`host:`, `method:`, `status:404` or `status:4xx`, `device:`, `package:`, `type:`, `is:error`,
-`is:tls-rejected`, `-` to leave rows out, quotes for values with spaces, and bare words that match the
-URL; a token it can't use is named under the field in red and the rest still applies. **Errors** and
-**TLS rejected** add or remove their token, **×** clears the filter. The tab shows this device's
+`host:`, `path:`, `method:` (or a list, `method:get,post`; `method:other` is any method but GET, POST,
+PUT, PATCH, DELETE, HEAD, OPTIONS and CONNECT), `status:404`, `status:4xx` or `status:none` (no
+response), `kind:` (`html`, `script`, `css`, `image`, `font`, `media`, `json`, `xml`, `doc`,
+`binary`, `other`, or a list such as `kind:html,css`), `size:` (response) and `reqsize:` (request)
+with `>`, `>=`, `<`, `<=` or `=` and `b`, `k`/`kb` or `m`/`mb` (`size:>100k`), `duration:` in `ms` or
+`s` (`duration:>500`; a request still waiting never matches), `scheme:http` or `https`, `proto:h1`,
+`h2` or `quic`, `device:`, `package:`, `type:`, `is:error`, `is:tls-rejected`, `-` to leave rows out,
+quotes for values with spaces, and bare words that match the URL; a token it can't use is named under
+the field in red and the rest still applies. **Filters** under the field opens a panel that does the
+same with clicks: **Methods** checkboxes (unticking one adds `-method:<name>`), **Kind** chips (All,
+HTML, Scripts, CSS, Images, Fonts, Media, JSON, XML, Other), **Status** checkboxes (1xx to 5xx and No
+response, plus Errors only and TLS rejected), **Host** and **Path** search boxes, the **App** list, a
+**Device** list (with All devices ticked), **Response size** and **Request size** from and to (B, KB
+or MB), **Duration** from and to in ms, and **Protocol** and **Scheme** lists. Every control only adds,
+changes or removes its own tokens in the filter field and reads its state back from it, so typing
+and clicking always agree; tokens it can't show stay as typed. Its title counts the filter's tokens
+("Filters (3)"); whether it is open is remembered; **Reset filters** goes back to the filter a new
+tab starts with. CONNECT tunnels (the setup of every HTTPS connection) are hidden by default: a new
+tab starts with `-method:connect`, a line under the table says "N CONNECT tunnels hidden" with
+**Show**, and ticking or unticking **CONNECT** is remembered for new tabs. **Errors** and **TLS
+rejected** add or remove their token, **×** clears the filter. The tab shows this device's
 traffic; tick **All devices** for every device's. A TLS-rejected row is a connection whose app refused
 the proxy's certificate: it says "Client rejected the certificate (pinning or untrusted CA)", or on
 Android 17 with the certificate trusted as a system CA "Likely blocked by Certificate Transparency
@@ -347,7 +369,10 @@ response (switch with **Request** and **Response**); **Query** lists the URL's p
 Bodies are read 1 MiB at a time (**Load more** adds the next MiB). JSON and XML are indented (XML
 entities are never expanded), HTML is shown as text and never rendered, a form body lists its fields
 (a multipart one its parts' headers and sizes), and a binary body shows its type, size, SHA-256 and a
-4 KiB hex preview. A gzip or deflate body offers **Decode** (Brotli and zstd say "not decoded"). A
+4 KiB hex preview. HTML, XML and JSON bodies and the Raw view are coloured (tags, attribute names
+and values, comments, doctypes and entities; JSON keys, strings, numbers and literals; the request or
+status line and header names): colours only, the text is the same, and past 256 KiB it is plain. A
+gzip or deflate body offers **Decode** (Brotli and zstd say "not decoded"). A
 PNG or JPEG response shows **Show image**, which decodes it in the background, up to 16 MiB and
 4096 × 4096 pixels. Parts of headers and text bodies that look like secrets are highlighted; the
 hover names the kind, never the text. If the request goes away (cleared, or its saved session

@@ -30,7 +30,7 @@ mod tools;
 mod uidmap;
 mod view;
 
-pub use aemu_adb::{LINE_LIMIT, LogBufferKind, sanitize_line};
+pub use aemu_adb::{LINE_LIMIT, LogBufferKind, sanitize_line, sanitize_text};
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
 };

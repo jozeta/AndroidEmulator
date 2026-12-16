@@ -20,6 +20,7 @@ pub mod context;
 pub mod database;
 pub mod files;
 pub mod find;
+pub mod highlight;
 pub mod imagepreview;
 pub mod inspector;
 pub mod keys;

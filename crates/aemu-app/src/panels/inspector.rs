@@ -9,8 +9,11 @@
 //! never expanded; images are decoded only on a click, on a worker thread,
 //! within limits (see [`super::imagepreview`]). Secret-looking parts of
 //! headers and text bodies are highlighted with the Logcat helper, which
-//! names the rule only.
+//! names the rule only. HTML, XML and JSON bodies and the Raw view get
+//! syntax colours from [`super::highlight`] over the plain text (colours
+//! only).
 
+use super::highlight::{Lang, Span, by_line, line_job, spans};
 use super::imagepreview::PreviewJob;
 use super::lines::fixed_row;
 use super::logbuffer::{Hit, hits_of};
@@ -447,6 +450,49 @@ pub fn encoding_note(e: &Encoding) -> Option<String> {
     }
 }
 
+/// Plain lines with their secret hits.
+type Lines = Vec<(String, Vec<Hit>)>;
+
+/// The language a body view is coloured as (`None`: plain text).
+fn lang_of(view: &BodyView) -> Option<Lang> {
+    match view {
+        BodyView::Html(_) => Some(Lang::Html),
+        BodyView::Xml(_) => Some(Lang::Xml),
+        BodyView::Json(_) => Some(Lang::Json),
+        _ => None,
+    }
+}
+
+/// The syntax colours of a body view's text, per line (empty: none).
+fn colors_of(view: &BodyView) -> Vec<Vec<Span>> {
+    match (view, lang_of(view)) {
+        (BodyView::Html(t) | BodyView::Json(t) | BodyView::Xml(t), Some(lang)) => {
+            by_line(t, &spans(t, lang))
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The Raw view's lines (made plain, with their secret hits) and their
+/// colours: the head as an HTTP head, an empty line, then the body (if
+/// any) coloured as its kind.
+fn raw_lines(head: &str, body: Option<(&str, Option<Lang>)>) -> (Lines, Vec<Vec<Span>>) {
+    let head = plain_body(head);
+    let mut lines = lines_with_hits(&head);
+    let mut colors = by_line(&head, &spans(&head, Lang::HttpHead));
+    lines.push((String::new(), Vec::new()));
+    colors.push(Vec::new());
+    if let Some((text, lang)) = body {
+        let text = plain_body(text);
+        lines.extend(lines_with_hits(&text));
+        match lang {
+            Some(lang) => colors.extend(by_line(&text, &spans(&text, lang))),
+            None => colors.extend(text.split('\n').map(|_| Vec::new())),
+        }
+    }
+    (lines, colors)
+}
+
 /// The lines of a body text with their secret hits (worked out once).
 fn lines_with_hits(text: &str) -> Vec<(String, Vec<Hit>)> {
     text.split('\n')
@@ -466,6 +512,8 @@ struct LoadedBody {
     view: BodyView,
     /// The view's text as lines with their secret hits.
     lines: Vec<(String, Vec<Hit>)>,
+    /// The syntax colours of each line (empty: none).
+    colors: Vec<Vec<Span>>,
 }
 
 /// The image preview of the body shown.
@@ -659,6 +707,7 @@ impl Inspector {
             }
             _ => Vec::new(),
         };
+        let colors = colors_of(&view);
         if !matches!(view, BodyView::Image) {
             self.preview = Preview::None;
         }
@@ -670,6 +719,7 @@ impl Inspector {
             pager,
             view,
             lines,
+            colors,
         });
     }
 
@@ -814,7 +864,7 @@ impl Inspector {
                 if lines.is_empty() {
                     muted(ui, format!("No {side} headers"));
                 } else {
-                    text_lines(ui, ("inspector-headers", salt), &lines, height, &p);
+                    text_lines(ui, ("inspector-headers", salt), &lines, &[], height, &p);
                 }
                 if d.headers_truncated {
                     muted(ui, "Some headers weren't kept (too many or too large)");
@@ -826,7 +876,7 @@ impl Inspector {
                     muted(ui, "No query parameters");
                 } else {
                     let lines = pair_lines(&params, " = ");
-                    text_lines(ui, ("inspector-query", salt), &lines, height, &p);
+                    text_lines(ui, ("inspector-query", salt), &lines, &[], height, &p);
                 }
             }
             InspectTab::Cookies => {
@@ -850,7 +900,7 @@ impl Inspector {
                             (line, hits)
                         })
                         .collect();
-                    text_lines(ui, ("inspector-cookies", salt), &lines, height, &p);
+                    text_lines(ui, ("inspector-cookies", salt), &lines, &[], height, &p);
                 }
             }
             InspectTab::Body => self.body_tab(ui, salt, store, height, &p, out),
@@ -930,7 +980,7 @@ impl Inspector {
             ui.label(RichText::new("Form fields").strong());
             let lines = pair_lines(&fields, " = ");
             let h = (lines.len() as f32 * 20.0).min(height * 0.4);
-            text_lines(ui, ("inspector-form", salt), &lines, h, p);
+            text_lines(ui, ("inspector-form", salt), &lines, &[], h, p);
             ui.add_space(4.0);
         }
         let rest = ui.available_height().max(40.0);
@@ -940,7 +990,7 @@ impl Inspector {
                     muted(ui, "HTML is shown as text; it is never rendered.");
                 }
                 if let Some(b) = self.body.as_ref() {
-                    text_lines(ui, ("inspector-body", salt), &b.lines, rest, p);
+                    text_lines(ui, ("inspector-body", salt), &b.lines, &b.colors, rest, p);
                 }
             }
             BodyView::Encoded { encoding } => {
@@ -1079,27 +1129,24 @@ impl Inspector {
             text.push_str(": ");
             text.push_str(&String::from_utf8_lossy(&h.value));
         }
-        text.push('\n');
-        if let Some(b) = self.body.as_ref() {
+        let body = self.body.as_ref().map(|b| {
             let head = &b.bytes[..b.bytes.len().min(RAW_BODY)];
             match &b.view {
-                BodyView::Binary { .. } | BodyView::Image | BodyView::Encoded { .. } => {
-                    text.push_str(&format!(
-                        "\n[{} of binary body]",
-                        format_bytes(b.pager.total)
-                    ));
-                }
-                _ => {
-                    text.push('\n');
-                    text.push_str(&String::from_utf8_lossy(head));
+                BodyView::Binary { .. } | BodyView::Image | BodyView::Encoded { .. } => (
+                    format!("[{} of binary body]", format_bytes(b.pager.total)),
+                    None,
+                ),
+                view => {
+                    let mut body = String::from_utf8_lossy(head).into_owned();
                     if (b.bytes.len() as u64) < b.pager.total || b.bytes.len() > RAW_BODY {
-                        text.push_str("\n[…]");
+                        body.push_str("\n[…]");
                     }
+                    (body, lang_of(view))
                 }
             }
-        }
-        let lines = lines_with_hits(&plain_body(&text));
-        text_lines(ui, ("inspector-raw", salt), &lines, height, p);
+        });
+        let (lines, colors) = raw_lines(&text, body.as_ref().map(|(t, l)| (t.as_str(), *l)));
+        text_lines(ui, ("inspector-raw", salt), &lines, &colors, height, p);
     }
 }
 
@@ -1116,11 +1163,13 @@ fn pair_lines(pairs: &[(String, String)], sep: &str) -> Vec<(String, Vec<Hit>)> 
 }
 
 /// Plain lines in a scrolling list, monospace, the secret-looking parts
-/// highlighted (the hover names the rule, never the text).
+/// highlighted (the hover names the rule, never the text). `colors` are
+/// the lines' syntax colours, if any (only colours: the text is the same).
 fn text_lines(
     ui: &mut Ui,
     salt: (&str, &str),
     lines: &[(String, Vec<Hit>)],
+    colors: &[Vec<Span>],
     height: f32,
     p: &theme::Palette,
 ) {
@@ -1132,9 +1181,13 @@ fn text_lines(
         .max_height(height)
         .auto_shrink([false, true])
         .show_rows(ui, row, lines.len(), |ui, range| {
-            for (text, hits) in &lines[range] {
+            let first = range.start;
+            for (n, (text, hits)) in lines[range].iter().enumerate() {
                 fixed_row(ui, row, Layout::left_to_right(egui::Align::Center), |ui| {
-                    let job = message_job(text, hits, &font, color, p);
+                    let job = match colors.get(first + n) {
+                        Some(c) if !c.is_empty() => line_job(text, c, hits, &font, color, p),
+                        _ => message_job(text, hits, &font, color, p),
+                    };
                     let response = ui.add(Label::new(job).extend());
                     if !hits.is_empty() {
                         let mut labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
@@ -1175,7 +1228,7 @@ fn binary_facts(
         .split('\n')
         .map(|l| (l.to_string(), Vec::new()))
         .collect();
-    text_lines(ui, ("inspector-hex", salt), &lines, height, p);
+    text_lines(ui, ("inspector-hex", salt), &lines, &[], height, p);
 }
 
 /// The Overview tab: the flow's facts as label and value rows.
@@ -1401,6 +1454,64 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains('\u{7}'), "made plain");
+    }
+
+    #[test]
+    fn body_views_get_colours_by_kind() {
+        use super::super::highlight::Role;
+        let roles = |v: &BodyView| -> Vec<Role> {
+            colors_of(v)
+                .iter()
+                .flatten()
+                .map(|(_, r)| *r)
+                .filter(|r| *r != Role::Plain)
+                .collect()
+        };
+        let html = body_view(b"<p class=\"a\">x</p>", Some("text/html"));
+        assert!(roles(&html).contains(&Role::Tag));
+        assert!(roles(&html).contains(&Role::AttrName));
+        let json = body_view(b"{\"k\": 1}", Some("application/json"));
+        assert!(roles(&json).contains(&Role::Key));
+        assert!(roles(&json).contains(&Role::Number));
+        let xml = body_view(b"<a b=\"c\"/>", Some("application/xml"));
+        assert!(roles(&xml).contains(&Role::AttrValue));
+        let text = body_view(b"<p>not html</p>", Some("text/plain"));
+        assert!(colors_of(&text).is_empty(), "plain text stays plain");
+        // One entry per line of the view.
+        let BodyView::Json(t) = &json else {
+            panic!("{json:?}");
+        };
+        assert_eq!(colors_of(&json).len(), t.split('\n').count());
+    }
+
+    #[test]
+    fn raw_lines_colour_the_head_and_the_body_by_kind() {
+        use super::super::highlight::Role;
+        let head = "HTTP/1.1 200\nContent-Type: text/html";
+        let (lines, colors) = raw_lines(head, Some(("<b>hi</b>\n[…]", Some(Lang::Html))));
+        let text: Vec<&str> = lines.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            text,
+            [
+                "HTTP/1.1 200",
+                "Content-Type: text/html",
+                "",
+                "<b>hi</b>",
+                "[…]"
+            ]
+        );
+        assert_eq!(colors.len(), lines.len());
+        assert_eq!(colors[0], [(0..12, Role::StartLine)]);
+        assert_eq!(colors[1][0], (0..12, Role::HeaderName));
+        assert!(colors[3].iter().any(|(_, r)| *r == Role::Tag));
+        // No body: the head and an empty line; a binary body is plain.
+        let (lines, _) = raw_lines(head, None);
+        assert_eq!(lines.len(), 3);
+        let (_, colors) = raw_lines(head, Some(("[1 KB of binary body]", None)));
+        assert!(colors[3].iter().all(|(_, r)| *r == Role::Plain));
+        // Control characters are made plain first.
+        let (lines, _) = raw_lines("GET / HTTP/1.1\nX: a\u{1b}[31m", None);
+        assert!(!lines[1].0.contains('\u{1b}'));
     }
 
     #[test]
