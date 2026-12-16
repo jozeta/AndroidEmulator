@@ -24,6 +24,15 @@
 //!   CONNECT tunnel whose TLS was decrypted; the live proxy records only
 //!   its requests, so this finds such rows in opened sessions; see
 //!   [`is_decrypted_tunnel`]).
+//! - `is:edited` (a rule or the owner changed the request or response),
+//!   `is:sent` (the owner sent it from the Repeater or the Intruder).
+//! - Content keys: `body:x` (either body), `header:x` (any header line,
+//!   `name: value`), `req:x` and `res:x` (headers and body of one side):
+//!   substring, ignoring case, over at most 1 MiB of a body (gzip and
+//!   deflate decoded). A body that can't be read never matches, not even
+//!   negated. They need the body text, so they are decided by a
+//!   [`FlowFacts`] source or, for Intercept, on the paused message
+//!   ([`ContentQuery`]); without either, the row is hidden.
 //! - A leading `-` negates any token; values may be quoted:
 //!   `type:"text/html"`.
 //!
@@ -31,7 +40,7 @@
 //! applies. Plain substring tests only (no regular expressions).
 
 use crate::logquery::{MAX_QUERY_CHARS, QueryError, Token, tokenize};
-use aemu_proxy::{FlowState, FlowSummary, Protocol, Transport};
+use aemu_proxy::{FlowId, FlowState, FlowSummary, Header, Origin, Protocol, Transport};
 use std::cmp::Ordering;
 
 /// The methods the Filters panel names; `method:other` is any other.
@@ -288,6 +297,188 @@ enum Test {
     Error,
     TlsRejected,
     Tunnel,
+    Edited,
+    Sent,
+    /// Text in the body or headers; decided by [`ContentQuery`].
+    Content(ContentTest),
+}
+
+/// Which message a content key looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Both,
+    Req,
+    Res,
+}
+
+/// What a content key looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Body,
+    Header,
+    /// Headers and body (`req:`, `res:`).
+    Any,
+}
+
+/// One content key (`body:`, `header:`, `req:`, `res:`); `text` is lower
+/// case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContentTest {
+    scope: Scope,
+    part: Part,
+    text: String,
+}
+
+/// The most of a body that content keys read.
+pub const MAX_SEARCH_BYTES: usize = 1024 * 1024;
+
+/// A body as the content keys see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyText<'a> {
+    /// No body.
+    Empty,
+    Text(&'a str),
+    /// A body that can't be read (not collected whole, an encoding other
+    /// than gzip or deflate, or damaged): it never matches.
+    Unsearchable,
+}
+
+/// The messages of one flow, as the content keys read them.
+#[derive(Debug, Clone, Copy)]
+pub struct FlowContent<'a> {
+    pub req_headers: &'a [Header],
+    pub res_headers: &'a [Header],
+    pub req_body: BodyText<'a>,
+    pub res_body: BodyText<'a>,
+}
+
+/// A finding on a flow (filled in by the Findings task).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FindingTag(pub &'static str);
+
+/// What the table knows about a flow beyond its summary.
+pub trait FlowFacts {
+    /// Whether the flow's content passes the query's content conditions;
+    /// `None` when not known (yet).
+    fn content_match(&self, _id: FlowId) -> Option<bool> {
+        None
+    }
+    fn findings(&self, _id: FlowId) -> Option<&[FindingTag]> {
+        None
+    }
+}
+
+/// Knows nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoFacts;
+
+impl FlowFacts for NoFacts {}
+
+/// The content conditions of a [`FlowQuery`].
+#[derive(Debug, Clone)]
+pub struct ContentQuery {
+    conditions: Vec<(bool, ContentTest)>,
+}
+
+impl ContentQuery {
+    /// Whether the content passes every content condition. A condition
+    /// whose answer hangs on an unsearchable body fails, negated or not.
+    pub fn matches(&self, c: &FlowContent<'_>) -> bool {
+        self.conditions
+            .iter()
+            .all(|(negated, t)| t.eval(c).is_some_and(|found| found != *negated))
+    }
+
+    /// Which messages the conditions look at: `(request, response)`.
+    pub fn sides(&self) -> (bool, bool) {
+        self.conditions
+            .iter()
+            .fold((false, false), |(rq, rs), (_, t)| {
+                (rq || t.scope != Scope::Res, rs || t.scope != Scope::Req)
+            })
+    }
+}
+
+/// Whether any header line (`name: value` or `name:value`) holds `lower`.
+fn headers_hold(headers: &[Header], lower: &str) -> bool {
+    headers.iter().any(|h| {
+        let value = String::from_utf8_lossy(&h.value).to_lowercase();
+        let name = h.name.to_lowercase();
+        format!("{name}: {value}").contains(lower) || format!("{name}:{value}").contains(lower)
+    })
+}
+
+impl ContentTest {
+    /// `Some(found)`, or `None` when it is not known because a body it
+    /// needs can't be read (and nothing else found the text).
+    fn eval(&self, c: &FlowContent<'_>) -> Option<bool> {
+        let req = self.scope != Scope::Res;
+        let res = self.scope != Scope::Req;
+        let mut unknown = false;
+        if self.part != Part::Body
+            && ((req && headers_hold(c.req_headers, &self.text))
+                || (res && headers_hold(c.res_headers, &self.text)))
+        {
+            return Some(true);
+        }
+        if self.part != Part::Header {
+            let bodies = [(req, c.req_body), (res, c.res_body)];
+            for (looked_at, body) in bodies {
+                if !looked_at {
+                    continue;
+                }
+                match body {
+                    BodyText::Empty => {}
+                    BodyText::Text(t) if contains(t, &self.text) => return Some(true),
+                    BodyText::Text(_) => {}
+                    BodyText::Unsearchable => unknown = true,
+                }
+            }
+        }
+        (!unknown).then_some(false)
+    }
+}
+
+/// A body's text for the content keys: the first [`MAX_SEARCH_BYTES`] of
+/// it, decoded by `Content-Encoding` (gzip and deflate; none or identity
+/// is plain), lossily as UTF-8. `None` when it can't be read.
+pub(crate) fn body_text(headers: &[Header], bytes: &[u8]) -> Option<String> {
+    use std::io::Read;
+    let encoding = headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+        .map(|h| String::from_utf8_lossy(&h.value).trim().to_lowercase())
+        .unwrap_or_default();
+    let cap = MAX_SEARCH_BYTES as u64;
+    let mut out = Vec::new();
+    match encoding.as_str() {
+        "" | "identity" => {
+            let n = bytes.len().min(MAX_SEARCH_BYTES);
+            out.extend_from_slice(bytes.get(..n)?);
+        }
+        "gzip" | "x-gzip" => {
+            flate2::read::GzDecoder::new(bytes)
+                .take(cap)
+                .read_to_end(&mut out)
+                .ok()?;
+        }
+        "deflate" => {
+            // Most servers send zlib; some send the raw stream.
+            if flate2::read::ZlibDecoder::new(bytes)
+                .take(cap)
+                .read_to_end(&mut out)
+                .is_err()
+            {
+                out.clear();
+                flate2::read::DeflateDecoder::new(bytes)
+                    .take(cap)
+                    .read_to_end(&mut out)
+                    .ok()?;
+            }
+        }
+        _ => return None,
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// A comparison of `size:`, `reqsize:` and `duration:`.
@@ -320,14 +511,14 @@ enum Proto {
     Quic,
 }
 
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 18] = [
     "host", "path", "method", "status", "kind", "size", "reqsize", "duration", "scheme", "proto",
-    "device", "package", "type", "is",
+    "device", "package", "type", "is", "body", "header", "req", "res",
 ];
 /// The keys the filter knows (for its help).
-pub const FLOW_QUERY_KEYS: [&str; 14] = KEYS;
+pub const FLOW_QUERY_KEYS: [&str; 18] = KEYS;
 /// What `is:` takes.
-pub const FLOW_IS_VALUES: [&str; 3] = ["error", "tls-rejected", "tunnel"];
+pub const FLOW_IS_VALUES: [&str; 5] = ["error", "tls-rejected", "tunnel", "edited", "sent"];
 
 /// Whether `s` is a CONNECT tunnel whose TLS was decrypted: it ended
 /// normally and is not a raw (uninspected) tunnel. A rejected (`TlsRejected`), refused
@@ -390,8 +581,18 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                         .map(|v| format!("is:{v}"))
                         .collect::<Vec<_>>()
                         .join("  "),
-                    "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are rows of their own)",
+                    "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are rows of their own); changed by a rule or by hand; sent by you from the Repeater or the Intruder",
                 ),
+                "body" => (
+                    "body:\"access_token\"".into(),
+                    "text in either body (first 1 MiB, gzip and deflate decoded); a body that can't be read never matches",
+                ),
+                "header" => (
+                    "header:\"set-cookie: sid\"".into(),
+                    "text in a header line, as name: value, of either message",
+                ),
+                "req" => ("req:token".into(), "text in the request's headers or body"),
+                "res" => ("res:token".into(), "text in the response's headers or body"),
                 other => (format!("{other}:"), "a key"),
             };
             (example, what.to_string())
@@ -454,9 +655,40 @@ impl FlowQuery {
             .any(|c| matches!(c.test, Test::Package(_)))
     }
 
-    /// Whether `s` passes every condition.
+    /// Whether `s` passes every condition except the content ones, which
+    /// are left out.
+    pub fn matches_meta(&self, s: &FlowSummary) -> bool {
+        self.conditions
+            .iter()
+            .filter(|c| !matches!(c.test, Test::Content(_)))
+            .all(|c| c.test.holds(s) != c.negated)
+    }
+
+    /// The content conditions (`body:`, `header:`, `req:`, `res:`), when
+    /// there are any.
+    pub fn content(&self) -> Option<ContentQuery> {
+        let conditions: Vec<(bool, ContentTest)> = self
+            .conditions
+            .iter()
+            .filter_map(|c| match &c.test {
+                Test::Content(t) => Some((c.negated, t.clone())),
+                _ => None,
+            })
+            .collect();
+        (!conditions.is_empty()).then_some(ContentQuery { conditions })
+    }
+
+    /// Whether `s` passes every condition; the content ones are decided
+    /// by `facts`, and a row whose content is not known is hidden.
+    pub fn matches_with(&self, s: &FlowSummary, facts: &dyn FlowFacts) -> bool {
+        self.matches_meta(s)
+            && (self.content().is_none() || facts.content_match(s.id) == Some(true))
+    }
+
+    /// Whether `s` passes every condition, content ones counting as not
+    /// known (so a query with one hides every row).
     pub fn matches(&self, s: &FlowSummary) -> bool {
-        self.conditions.iter().all(|c| c.test.holds(s) != c.negated)
+        self.matches_with(s, &NoFacts)
     }
 }
 
@@ -496,6 +728,10 @@ impl Test {
             Test::Error => matches!(s.state, FlowState::Error(_)),
             Test::TlsRejected => s.state == FlowState::TlsRejected,
             Test::Tunnel => is_decrypted_tunnel(s),
+            Test::Edited => s.req_edit.is_edited() || s.res_edit.is_edited(),
+            Test::Sent => s.origin != Origin::Device,
+            // Decided on the content, never on the summary.
+            Test::Content(_) => false,
         }
     }
 }
@@ -623,6 +859,19 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
         "device" => Test::Device(lower),
         "package" => Test::Package(lower),
         "type" => Test::Type(lower),
+        "body" | "header" | "req" | "res" => Test::Content(ContentTest {
+            scope: match key {
+                "req" => Scope::Req,
+                "res" => Scope::Res,
+                _ => Scope::Both,
+            },
+            part: match key {
+                "body" => Part::Body,
+                "header" => Part::Header,
+                _ => Part::Any,
+            },
+            text: lower,
+        }),
         "method" => Test::Methods(
             list(
                 &lower,
@@ -670,6 +919,8 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
             "error" => Test::Error,
             "tls-rejected" => Test::TlsRejected,
             "tunnel" => Test::Tunnel,
+            "edited" => Test::Edited,
+            "sent" => Test::Sent,
             _ => return Err(format!("is: is one of {}", FLOW_IS_VALUES.join(", "))),
         },
         _ => return Err("unknown key".into()),
@@ -747,6 +998,12 @@ mod tests {
 
     #[test]
     fn help_names_every_key_and_is_value() {
+        for key in ["body", "header", "req", "res"] {
+            assert!(FLOW_QUERY_KEYS.contains(&key), "{key}");
+        }
+        for v in ["edited", "sent"] {
+            assert!(FLOW_IS_VALUES.contains(&v), "{v}");
+        }
         let help = flow_query_help();
         let text: String = help.iter().map(|(k, w)| format!("{k} {w}\n")).collect();
         for key in FLOW_QUERY_KEYS {
@@ -1254,5 +1511,188 @@ mod tests {
         assert!(flow_token("word").is_none(), "not keyed");
         assert!(flow_token("host:a host:b").is_none(), "one token only");
         assert!(flow_token("host:\"a").is_none());
+    }
+
+    fn hdr(name: &str, value: &str) -> aemu_proxy::Header {
+        aemu_proxy::Header {
+            name: name.into(),
+            value: value.as_bytes().to_vec(),
+        }
+    }
+
+    fn content<'a>(
+        req_headers: &'a [aemu_proxy::Header],
+        res_headers: &'a [aemu_proxy::Header],
+        req_body: BodyText<'a>,
+        res_body: BodyText<'a>,
+    ) -> FlowContent<'a> {
+        FlowContent {
+            req_headers,
+            res_headers,
+            req_body,
+            res_body,
+        }
+    }
+
+    fn cq(text: &str) -> ContentQuery {
+        q(text).content().expect("a content query")
+    }
+
+    #[test]
+    fn body_key_matches_either_body_ignoring_case() {
+        let c = cq("body:HELLO");
+        assert!(c.matches(&content(
+            &[],
+            &[],
+            BodyText::Text("say Hello"),
+            BodyText::Empty
+        )));
+        assert!(c.matches(&content(&[], &[], BodyText::Empty, BodyText::Text("hello"))));
+        assert!(!c.matches(&content(
+            &[],
+            &[],
+            BodyText::Text("bye"),
+            BodyText::Text("bye")
+        )));
+        assert!(!c.matches(&content(&[], &[], BodyText::Empty, BodyText::Empty)));
+    }
+
+    #[test]
+    fn header_key_matches_name_colon_value_lines() {
+        let req = [hdr("Authorization", "Bearer abc")];
+        let res = [hdr("Set-Cookie", "sid=1")];
+        let none = BodyText::Empty;
+        assert!(cq("header:authorization:bearer").matches(&content(&req, &res, none, none)));
+        assert!(cq("header:\"set-cookie: sid\"").matches(&content(&req, &res, none, none)));
+        assert!(!cq("header:bearer:authorization").matches(&content(&req, &res, none, none)));
+        assert!(!cq("header:abc").matches(&content(&[], &res, none, none)));
+    }
+
+    #[test]
+    fn req_and_res_keys_limit_the_side() {
+        let none = BodyText::Empty;
+        let rq = [hdr("X-Req", "alpha")];
+        let rs = [hdr("X-Res", "beta")];
+        let req_only = cq("req:alpha");
+        assert!(req_only.matches(&content(&rq, &rs, none, none)));
+        assert!(!req_only.matches(&content(&rs, &rq, none, none)));
+        assert!(req_only.matches(&content(&[], &[], BodyText::Text("ALPHA"), none)));
+        assert!(!req_only.matches(&content(&[], &[], none, BodyText::Text("alpha"))));
+        let res_only = cq("res:alpha");
+        assert!(res_only.matches(&content(&[], &[], none, BodyText::Text("alpha"))));
+        assert!(!res_only.matches(&content(&[], &[], BodyText::Text("alpha"), none)));
+        assert_eq!(req_only.sides(), (true, false));
+        assert_eq!(res_only.sides(), (false, true));
+        assert_eq!(cq("body:a").sides(), (true, true));
+        assert_eq!(cq("req:a res:b").sides(), (true, true));
+    }
+
+    #[test]
+    fn negated_body_on_an_unsearchable_body_never_matches() {
+        let c = cq("-body:secret");
+        let un = BodyText::Unsearchable;
+        assert!(!c.matches(&content(&[], &[], un, BodyText::Empty)));
+        assert!(!c.matches(&content(&[], &[], BodyText::Text("x"), un)));
+        assert!(c.matches(&content(&[], &[], BodyText::Text("x"), BodyText::Empty)));
+        assert!(!c.matches(&content(
+            &[],
+            &[],
+            BodyText::Text("secret"),
+            BodyText::Empty
+        )));
+    }
+
+    #[test]
+    fn positive_body_on_an_unsearchable_body_never_matches() {
+        let c = cq("body:secret");
+        let un = BodyText::Unsearchable;
+        assert!(!c.matches(&content(&[], &[], un, un)));
+        assert!(!c.matches(&content(&[], &[], un, BodyText::Text("nope"))));
+        assert!(c.matches(&content(&[], &[], un, BodyText::Text("a secret"))));
+    }
+
+    struct Known(Option<bool>);
+    impl FlowFacts for Known {
+        fn content_match(&self, _id: aemu_proxy::FlowId) -> Option<bool> {
+            self.0
+        }
+    }
+
+    #[test]
+    fn content_conditions_hide_rows_until_known() {
+        let r = row(1, "a", "GET", Some(200));
+        let query = q("host:a body:x");
+        assert!(!query.matches(&r), "unknown through matches");
+        assert!(!query.matches_with(&r, &NoFacts));
+        assert!(!query.matches_with(&r, &Known(None)));
+        assert!(!query.matches_with(&r, &Known(Some(false))));
+        assert!(query.matches_with(&r, &Known(Some(true))));
+        assert!(!query.matches_with(&row(1, "b", "GET", Some(200)), &Known(Some(true))));
+        assert!(
+            q("host:a").matches_with(&r, &NoFacts),
+            "no content, no facts needed"
+        );
+        assert!(NoFacts.findings(aemu_proxy::FlowId(1)).is_none());
+        let _ = FindingTag("x");
+    }
+
+    #[test]
+    fn matches_meta_ignores_content() {
+        let r = row(1, "a", "GET", Some(200));
+        assert!(q("host:a body:x").matches_meta(&r));
+        assert!(!q("host:b body:x").matches_meta(&r));
+        assert!(q("body:x").matches_meta(&r));
+        assert!(q("host:a").content().is_none());
+    }
+
+    #[test]
+    fn quoted_body_value_keeps_spaces() {
+        let c = cq("body:\"two words\"");
+        assert!(c.matches(&content(
+            &[],
+            &[],
+            BodyText::Text("one Two Words here"),
+            BodyText::Empty
+        )));
+        assert!(!c.matches(&content(
+            &[],
+            &[],
+            BodyText::Text("two  words"),
+            BodyText::Empty
+        )));
+        let t = flow_token("body:\"two words\"").expect("token");
+        assert_eq!(t.key, "body");
+        assert_eq!(t.value, "two words");
+    }
+
+    #[test]
+    fn empty_body_value_is_an_error() {
+        for key in ["body", "header", "req", "res"] {
+            assert_eq!(errs(&format!("{key}:")).len(), 1, "{key}");
+        }
+    }
+
+    #[test]
+    fn is_edited_and_is_sent() {
+        let mut r = row(1, "a", "GET", Some(200));
+        assert!(!q("is:edited").matches(&r) && !q("is:sent").matches(&r));
+        assert!(q("-is:edited").matches(&r) && q("-is:sent").matches(&r));
+        r.res_edit = aemu_proxy::EditMark {
+            rules: true,
+            hand: false,
+        };
+        assert!(q("is:edited").matches(&r));
+        r.res_edit = Default::default();
+        r.req_edit = aemu_proxy::EditMark {
+            rules: false,
+            hand: true,
+        };
+        assert!(q("is:edited").matches(&r));
+        for origin in [aemu_proxy::Origin::Repeater, aemu_proxy::Origin::Intruder] {
+            r.origin = origin;
+            assert!(q("is:sent").matches(&r));
+        }
+        r.origin = aemu_proxy::Origin::Device;
+        assert!(!q("is:sent").matches(&r));
     }
 }

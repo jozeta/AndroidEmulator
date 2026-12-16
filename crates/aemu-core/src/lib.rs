@@ -72,7 +72,8 @@ pub use chrome_fix::{CHROME_FIX_FOREIGN, CHROME_FIX_NEEDS_ROOT, CHROME_FIX_RESTA
 pub use commands::Command;
 pub use content::Content;
 pub use flowquery::{
-    COMMON_METHODS, FLOW_IS_VALUES, FLOW_QUERY_KEYS, FlowKind, FlowQuery, FlowToken, SortKey,
+    BodyText, COMMON_METHODS, ContentQuery, FLOW_IS_VALUES, FLOW_QUERY_KEYS, FindingTag,
+    FlowContent, FlowFacts, FlowKind, FlowQuery, FlowToken, MAX_SEARCH_BYTES, NoFacts, SortKey,
     flow_kind, flow_query_help, flow_token, request_kind, sort_flows,
 };
 pub use frames::FrameStore;

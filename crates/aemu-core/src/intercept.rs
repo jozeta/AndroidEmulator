@@ -14,11 +14,11 @@
 //! with the reason only, which names a line, never its text).
 
 use crate::Event;
-use crate::flowquery::{FlowKind, FlowQuery, request_kind};
+use crate::flowquery::{BodyText, FlowContent, FlowKind, FlowQuery, body_text, request_kind};
 use crate::settings::InterceptSettings;
 use crate::state::{SharedCore, not_running, uerr};
 use aemu_emulator::RunState;
-use aemu_proxy::{HeldId, InterceptConfig, PauseFacts, PauseWhen, Verdict};
+use aemu_proxy::{HeldId, InterceptConfig, PauseFacts, PauseWhen, Side, Verdict};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -137,11 +137,46 @@ impl Switches {
     }
 }
 
-/// The condition of a pause query: [`FlowQuery::matches`] on the item's
-/// summary (Task 7 adds the content part on the paused side).
+/// The condition of a pause query: [`FlowQuery::matches_meta`] on the
+/// item's summary, and the content part on the paused side only (the
+/// other message is taken as empty). A body that was not collected whole
+/// or can't be decoded never matches.
 pub(crate) fn pause_when(query: &FlowQuery) -> PauseWhen {
-    let query = query.clone();
-    Arc::new(move |facts: &PauseFacts<'_>| query.matches(facts.summary))
+    let meta = query.clone();
+    let content = query.content();
+    Arc::new(move |facts: &PauseFacts<'_>| {
+        if !meta.matches_meta(facts.summary) {
+            return false;
+        }
+        let Some(content) = &content else {
+            return true;
+        };
+        let text = match facts.body {
+            None => None,
+            Some([]) => Some(String::new()),
+            Some(bytes) => body_text(facts.headers, bytes),
+        };
+        let body = match &text {
+            None => BodyText::Unsearchable,
+            Some(t) if t.is_empty() => BodyText::Empty,
+            Some(t) => BodyText::Text(t),
+        };
+        let c = match facts.side {
+            Side::Request => FlowContent {
+                req_headers: facts.headers,
+                res_headers: &[],
+                req_body: body,
+                res_body: BodyText::Empty,
+            },
+            Side::Response => FlowContent {
+                req_headers: &[],
+                res_headers: facts.headers,
+                req_body: BodyText::Empty,
+                res_body: body,
+            },
+        };
+        content.matches(&c)
+    })
 }
 
 /// Whether a path names a static file (image, font, CSS, script, media)
@@ -169,7 +204,7 @@ pub(crate) fn config(s: &InterceptSettings) -> Result<InterceptConfig, String> {
         auto_forward: Duration::from_secs(u64::from(s.auto_forward_secs)),
         waits_for_package: query.names_package(),
         when: (!query.is_empty()).then(|| pause_when(&query)),
-        when_uses_body: false,
+        when_uses_body: query.content().is_some(),
     })
 }
 
@@ -499,6 +534,59 @@ mod tests {
             body: None,
         };
         cfg.when.as_ref().is_none_or(|w| w(&facts))
+    }
+
+    #[test]
+    fn pause_when_body_condition_checks_the_paused_side() {
+        fn gz(text: &str) -> Vec<u8> {
+            use std::io::Write;
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(text.as_bytes()).unwrap();
+            e.finish().unwrap()
+        }
+        let s = summary("a.test", "/x", None);
+        let facts = |side, headers, body| PauseFacts {
+            side,
+            summary: &s,
+            headers,
+            body,
+        };
+        let w = pause_when(&FlowQuery::parse("body:Token").0);
+        assert!(w(&facts(Side::Request, &[], Some(&b"a TOKEN here"[..]))));
+        assert!(!w(&facts(Side::Response, &[], Some(&b"nothing"[..]))));
+        // Not collected whole: never matches, even negated.
+        let neg = pause_when(&FlowQuery::parse("-body:token").0);
+        assert!(!w(&facts(Side::Request, &[], None)));
+        assert!(!neg(&facts(Side::Request, &[], None)));
+        assert!(neg(&facts(Side::Request, &[], Some(&b"clean"[..]))));
+        // gzip is decoded by its header.
+        let zipped = gz("hidden token");
+        let gzh = [aemu_proxy::Header {
+            name: "Content-Encoding".into(),
+            value: b"gzip".to_vec(),
+        }];
+        assert!(w(&facts(Side::Response, &gzh, Some(&zipped[..]))));
+        assert!(!w(&facts(Side::Response, &[], Some(&zipped[..]))));
+        // The other side is not looked at.
+        let req_only = pause_when(&FlowQuery::parse("req:token").0);
+        assert!(!req_only(&facts(Side::Response, &[], Some(&b"token"[..]))));
+        assert!(req_only(&facts(Side::Request, &[], Some(&b"token"[..]))));
+        // Metadata still applies.
+        let both = pause_when(&FlowQuery::parse("host:other body:token").0);
+        assert!(!both(&facts(Side::Request, &[], Some(&b"token"[..]))));
+        // config asks for the body only when the query has a content part.
+        let cfg = config(&InterceptSettings {
+            pause_when: "body:x".into(),
+            ..InterceptSettings::default()
+        })
+        .unwrap();
+        assert!(cfg.when_uses_body);
+        let cfg = config(&InterceptSettings {
+            pause_when: "host:x".into(),
+            ..InterceptSettings::default()
+        })
+        .unwrap();
+        assert!(!cfg.when_uses_body);
     }
 
     #[test]
