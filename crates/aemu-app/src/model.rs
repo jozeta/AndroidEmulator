@@ -421,6 +421,7 @@ mod tests {
             cores: None,
             storage_gb: None,
             screen_on: None,
+            chrome_fix: false,
         };
         assert_eq!(state_text(&d), "Running");
         d.screen_on = Some(true);

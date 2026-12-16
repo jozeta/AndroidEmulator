@@ -21,10 +21,22 @@ pub struct AvdMeta {
     /// itself after the device boots.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ca_installed: bool,
+    /// The Chrome graphics fix (Chrome's command line without Vulkan) as
+    /// the user set it; `None`: the default (see [`AvdMeta::chrome_fix_on`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chrome_fix: Option<bool>,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+impl AvdMeta {
+    /// Whether the Chrome graphics fix applies: on Research devices only
+    /// (it needs root), on unless the user turned it off.
+    pub fn chrome_fix_on(&self) -> bool {
+        self.kind == DeviceKind::Research && self.chrome_fix.unwrap_or(true)
+    }
 }
 
 impl AvdMeta {
@@ -87,8 +99,25 @@ mod tests {
             form_factor: FormFactor::Phone,
             last_used: Some("2026-12-14T10:00:00Z".into()),
             ca_installed: true,
+            chrome_fix: Some(false),
         };
         assert_eq!(AvdMeta::from_toml(&m.to_toml().unwrap()).unwrap(), m);
+    }
+
+    #[test]
+    fn the_chrome_fix_is_on_by_default_for_research_only() {
+        let mut m = AvdMeta::from_toml(
+            "kind = \"research\"\nprofile_id = \"pixel_9\"\nform_factor = \"phone\"\n",
+        )
+        .unwrap();
+        assert_eq!(m.chrome_fix, None);
+        assert!(m.chrome_fix_on());
+        assert!(!m.to_toml().unwrap().contains("chrome_fix"));
+        m.chrome_fix = Some(false);
+        assert!(!m.chrome_fix_on());
+        m.kind = DeviceKind::PlayStore;
+        m.chrome_fix = Some(true);
+        assert!(!m.chrome_fix_on(), "never on a Play Store device");
     }
 
     #[test]

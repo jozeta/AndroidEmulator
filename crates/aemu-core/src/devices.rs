@@ -65,6 +65,7 @@ pub(crate) fn summaries(avd_home: &Path, states: &LiveStates) -> Vec<DeviceSumma
                 abi: a.abi(),
                 resolution: a.resolution(),
                 last_used: a.meta.last_used.clone(),
+                chrome_fix: a.meta.chrome_fix_on(),
                 disk_bytes: dir_size(&a.dir),
                 ram_mb: config_number(&a, "hw.ramSize"),
                 cores: config_number(&a, "hw.cpu.ncore"),

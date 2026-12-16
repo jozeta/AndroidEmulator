@@ -365,6 +365,9 @@ impl Tools {
                 self.apps.stale = true;
                 self.set_notice(Message::info(format!("Installed {file_name}")));
             }
+            ToolUpdate::Note(text) => {
+                self.set_notice(Message::info(text));
+            }
             ToolUpdate::DatabaseCopy { remote, local } => {
                 self.files.database_copied(&remote, local);
             }
@@ -1554,6 +1557,14 @@ mod tests {
         assert_eq!(
             t.notice(0.0).map(|m| m.title.as_str()),
             Some("APK saved to /tmp/x.apk")
+        );
+        t.apply(ToolUpdate::Note(aemu_core::CHROME_FIX_RESTART.into()));
+        assert_eq!(
+            t.notice(0.0).map(|m| (m.kind, m.title.as_str())),
+            Some((
+                crate::widgets::MessageKind::Info,
+                aemu_core::CHROME_FIX_RESTART
+            ))
         );
     }
 

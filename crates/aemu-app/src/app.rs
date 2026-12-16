@@ -695,6 +695,7 @@ pub fn banner_for(update: &ToolUpdate) -> Option<Message> {
         ToolUpdate::Installed { file_name } => {
             Some(Message::info(format!("Installed {file_name}")))
         }
+        ToolUpdate::Note(text) => Some(Message::info(text.clone())),
         _ => None,
     }
 }
@@ -963,6 +964,11 @@ mod tests {
         assert_eq!(
             banner_for(&installed).map(|m| m.title),
             Some("Installed a.apk".to_string())
+        );
+        let note = ToolUpdate::Note(aemu_core::CHROME_FIX_RESTART.into());
+        assert_eq!(
+            banner_for(&note).map(|m| (m.kind, m.title)),
+            Some((MessageKind::Info, aemu_core::CHROME_FIX_RESTART.to_string()))
         );
         let err = || aemu_core::UserError {
             title: "Couldn't".into(),

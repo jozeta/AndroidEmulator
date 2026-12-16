@@ -3,8 +3,8 @@
 use crate::app::{Action, Dialog};
 use crate::first_run;
 use crate::model::{
-    Actions, action_availability, android_label, format_bytes, format_last_used, state_text,
-    valid_snapshot_name,
+    Actions, Availability, action_availability, android_label, format_bytes, format_last_used,
+    state_text, valid_snapshot_name,
 };
 use crate::theme;
 use crate::view_state::AccelState;
@@ -20,6 +20,18 @@ const NAME_LIMIT: usize = 60;
 
 /// The Library's and a stopped device window's "start with `-tcpdump`".
 pub const START_WITH_CAPTURE: &str = "Start with capture";
+/// The "⋯" menu's switch for Chrome's command line without Vulkan.
+const CHROME_FIX_LABEL: &str = "Chrome graphics fix (turn off Vulkan in Chrome)";
+const CHROME_FIX_HOVER: &str = "Chrome draws corrupted blocks with Vulkan on some emulators. \
+     Applied after every start; restart Chrome after a change.";
+
+/// Whether the Chrome graphics fix can be switched for `d` (it needs root).
+fn chrome_fix_availability(d: &DeviceSummary) -> Availability {
+    match d.kind {
+        DeviceKind::Research => Ok(()),
+        DeviceKind::PlayStore => Err(aemu_core::CHROME_FIX_NEEDS_ROOT),
+    }
+}
 
 /// Whether a device in `state` can be started with capture: only at launch
 /// (the emulator takes `-tcpdump` then and only then).
@@ -309,6 +321,19 @@ fn more_menu(ui: &mut Ui, d: &DeviceSummary, a: &Actions, actions: &mut Vec<Acti
     if menu_item(ui, "Open device settings", a.open_settings) {
         actions.push(Action::Send(Command::OpenAndroidSettings(d.id.clone())));
     }
+    let fix = chrome_fix_availability(d);
+    let mut on = d.chrome_fix;
+    let response = ui.add_enabled(fix.is_ok(), egui::Checkbox::new(&mut on, CHROME_FIX_LABEL));
+    if response.changed() {
+        actions.push(Action::Send(Command::SetChromeFix {
+            id: d.id.clone(),
+            on,
+        }));
+    }
+    match fix {
+        Ok(()) => response.on_hover_text(CHROME_FIX_HOVER),
+        Err(reason) => response.on_disabled_hover_text(reason),
+    };
     let edit = a.edit.and(match (d.ram_mb, d.cores, d.storage_gb) {
         (Some(_), Some(_), Some(_)) => Ok(()),
         _ => Err(EDIT_UNREADABLE),
@@ -366,6 +391,7 @@ mod tests {
             cores: None,
             storage_gb: None,
             screen_on: None,
+            chrome_fix: false,
         };
         let line = activity_line(&d, 0);
         assert!(line.contains("Disk use: 3"), "{line}");
@@ -390,6 +416,7 @@ mod tests {
             cores: None,
             storage_gb: None,
             screen_on: None,
+            chrome_fix: false,
         }
     }
 
@@ -448,5 +475,56 @@ mod tests {
         actions.extend(menu_pass(&ctx, &d, up).0);
         assert!(!sends_capture_start(&actions));
         assert!(start_with_capture_availability(&d.state).is_err());
+    }
+
+    /// Clicks the "⋯" menu entry drawn as `text` for `d`; its actions.
+    fn click_menu_text(d: &DeviceSummary, text: &str) -> Vec<Action> {
+        let ctx = egui::Context::default();
+        let find = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        let pass = |events: Vec<egui::Event>| {
+            let a = action_availability(&d.state);
+            let mut actions = vec![];
+            let input = crate::panels::table::testing::input((400.0, 400.0), events);
+            let mut output = ctx.run_ui(input, |ui| more_menu(ui, d, &a, &mut actions));
+            output.textures_delta.clear();
+            (actions, find(&output))
+        };
+        let at = pass(vec![]).1.expect("the entry is drawn").center();
+        let [down, up] = crate::panels::table::testing::click_at(at);
+        let mut actions = pass(down).0;
+        actions.extend(pass(up).0);
+        actions
+    }
+
+    #[test]
+    fn the_chrome_fix_entry_switches_it_and_is_off_for_play_store_devices() {
+        let d = DeviceSummary {
+            chrome_fix: true,
+            ..device(RunState::Running)
+        };
+        let actions = click_menu_text(&d, CHROME_FIX_LABEL);
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::Send(Command::SetChromeFix { id, on: false })] if id == "d"
+            ),
+            "{} actions",
+            actions.len()
+        );
+        let play = DeviceSummary {
+            kind: DeviceKind::PlayStore,
+            ..device(RunState::Stopped)
+        };
+        assert!(click_menu_text(&play, CHROME_FIX_LABEL).is_empty());
+        assert_eq!(
+            chrome_fix_availability(&play),
+            Err(aemu_core::CHROME_FIX_NEEDS_ROOT)
+        );
+        assert_eq!(chrome_fix_availability(&d), Ok(()));
     }
 }

@@ -41,6 +41,12 @@ pub enum Command {
         id: String,
         new_name: String,
     },
+    /// Turns the Chrome graphics fix on or off for a Research device (any
+    /// state; a running one is updated at once, others at their next boot).
+    SetChromeFix {
+        id: String,
+        on: bool,
+    },
     DeleteDevice(String),
     SaveSnapshot {
         id: String,
@@ -187,6 +193,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             storage_gb,
         } => devices::edit(core, &id, &display_name, ram_mb, cores, storage_gb)?,
         Command::CloneDevice { id, new_name } => devices::clone(core, &id, &new_name)?,
+        Command::SetChromeFix { id, on } => crate::chrome_fix::set(core, &id, on)?,
         Command::DeleteDevice(id) => devices::delete(core, &id)?,
         Command::SaveSnapshot { id, name } => {
             let client = core.client(&id)?;
@@ -215,6 +222,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
                 // ... and its own certificate store state and proxy setting.
                 crate::certs::on_device_up(&c, &id);
                 crate::proxy::on_device_up(&c, &id);
+                crate::chrome_fix::on_device_up(&c, &id);
                 Ok(())
             });
         }

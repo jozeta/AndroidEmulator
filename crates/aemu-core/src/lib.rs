@@ -11,6 +11,7 @@ mod backup_format;
 mod capture;
 mod capture_record;
 mod certs;
+mod chrome_fix;
 mod commands;
 mod components;
 mod content;
@@ -59,6 +60,7 @@ pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
 pub use capture::{CaptureCommand, CaptureFile, capture_path};
 pub use capture_record::PcapRecording;
 pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
+pub use chrome_fix::{CHROME_FIX_FOREIGN, CHROME_FIX_NEEDS_ROOT, CHROME_FIX_RESTART};
 pub use commands::Command;
 pub use content::Content;
 pub use flowquery::{
@@ -142,6 +144,9 @@ pub struct DeviceSummary {
     /// Whether the screen is on (`None` until known, and while the device
     /// isn't running). Power turns the screen off; the device keeps running.
     pub screen_on: Option<bool>,
+    /// The Chrome graphics fix is on (Research devices only; see
+    /// `Command::SetChromeFix`).
+    pub chrome_fix: bool,
 }
 
 /// What the components screen and the new-device wizard show.
@@ -490,6 +495,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         certs: Mutex::new(None),
         certs_tx,
         cert_ops: Mutex::default(),
+        chrome_fix: chrome_fix::ChromeFixState::default(),
         proxy,
         capture_job: Mutex::default(),
     });

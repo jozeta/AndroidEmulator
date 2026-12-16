@@ -893,6 +893,7 @@ mod tests {
             cores: None,
             storage_gb: None,
             screen_on: None,
+            chrome_fix: false,
         }
     }
 

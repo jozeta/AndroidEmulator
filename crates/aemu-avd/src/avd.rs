@@ -304,6 +304,7 @@ pub fn create_avd(avd_home: &Path, spec: &AvdSpec) -> Result<Avd, AvdError> {
         form_factor: spec.profile.form_factor,
         last_used: None,
         ca_installed: false,
+        chrome_fix: None,
     };
     let target = format!("android-{}", spec.api_level);
     let dir = avd_home.join(format!("{id}.avd"));
@@ -381,6 +382,7 @@ fn infer_meta(config: &IniFile) -> AvdMeta {
         form_factor,
         last_used: None,
         ca_installed: false,
+        chrome_fix: None,
     }
 }
 

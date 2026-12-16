@@ -435,6 +435,7 @@ async fn run_spawned(
     send_input_quiet(&core, &id, Input::SyncRotation);
     crate::certs::on_device_up(&core, &id);
     crate::proxy::on_device_up(&core, &id);
+    crate::chrome_fix::on_device_up(&core, &id);
     start_screen_poll(&core, &id, console_port, adb);
     loop {
         match or_ctl(&mut ctl, tokio::time::sleep(EXIT_POLL)).await {
@@ -660,6 +661,7 @@ pub(crate) async fn rediscover(core: &SharedCore) {
         // Also without gRPC: certificates and the proxy only need adb.
         crate::certs::on_device_up(core, &avd.id);
         crate::proxy::on_device_up(core, &avd.id);
+        crate::chrome_fix::on_device_up(core, &avd.id);
         if let Some(port) = info.console_port {
             start_screen_poll(core, &avd.id, port, None);
         }

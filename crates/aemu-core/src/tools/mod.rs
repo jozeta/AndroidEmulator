@@ -585,6 +585,9 @@ pub enum ToolUpdate {
     AdbHistory(crate::Content<Vec<String>>),
     /// The answer of `ShellHistory(Load)`, like `AdbHistory`.
     ShellHistory(crate::Content<Vec<String>>),
+    /// A note for the user about the device (shown like a saved file's,
+    /// not as an error), such as `CHROME_FIX_RESTART`.
+    Note(String),
     Saved {
         what: String,
         path: PathBuf,

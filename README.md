@@ -129,6 +129,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Upstream CA file (`[proxy]` `upstream_ca`) | none | Settings → Proxy. The path of a PEM file with extra CA certificates the proxy trusts for servers (for example your upstream proxy's own CA). At most 1 MiB; a file that can't be read or holds no PEM certificate can't be saved, and the reason is shown. |
 | Accept invalid upstream certificates (`[proxy]` `accept_invalid_upstream`) | `false` | Settings → Proxy. Accepts any server certificate. Switching it on asks first and shows a warning while on: anyone between this computer and a server could read and change the traffic. |
 | Block QUIC when the proxy goes on (`[proxy]` `block_quic`) | `true` | Settings → Proxy. Research devices only (it needs root): blocks UDP 443 while the proxy is on, so apps use HTTPS through the proxy instead of QUIC. Each device's Traffic tab can switch it too. |
+| Chrome graphics fix (`chrome_fix` in the device's `aemu.toml`) | on (Research devices) | The library's **⋯** menu → **Chrome graphics fix (turn off Vulkan in Chrome)**, per device, also while it runs. Writes Chrome's command line `_ --disable-features=Vulkan` after every boot; off removes it again if unchanged. Play Store devices: off, "Needs root (Research devices)". See Troubleshooting. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
@@ -932,6 +933,21 @@ Android versions.
 
 **Stop while recording.** Stopping a device (or quitting) while it records stops the recording and
 saves it first; if that isn't possible, the app says so.
+
+## Troubleshooting
+
+**Graphics glitches in Chrome (magenta squares, scrambled text).** On emulator 37 with Android 17
+(API 37) on Apple Silicon, Chrome's Vulkan renderer draws corrupted blocks. On a **Research** device
+the **Chrome graphics fix** (library → **⋯** → **Chrome graphics fix (turn off Vulkan in Chrome)**,
+on by default) gives Chrome the command line `_ --disable-features=Vulkan` after every boot, in
+`/data/local/chrome-command-line` and `/data/local/tmp/chrome-command-line` (Research images are
+debuggable, so Chrome reads them). Android's own drawing (`skiagl`) is not changed. Then restart
+Chrome: swipe it away in Recents and open it again (the app never stops Chrome itself; it says
+"Restart Chrome for the graphics fix to take effect." once). If Chrome already has a command line
+of yours there, the app leaves it and says "Chrome already has its own command line; the graphics
+fix was not applied": add `--disable-features=Vulkan` to your own line instead. Turning the fix off
+removes the files only while they still hold exactly the app's line. On a **Play Store** device the
+fix needs root and is off; use a Research device for Chrome there, or another browser.
 
 ## Known limits
 
