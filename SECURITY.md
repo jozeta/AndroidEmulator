@@ -303,6 +303,13 @@ with leaf certificates signed by the device's CA.
   connections keep the setting they were opened with until they close.
 - **The check host** `check.androidemulator.invalid` is answered by the proxy itself and never
   resolved or forwarded.
+- **Remove HSTS changes traffic.** While it is on for a device, the proxy deletes every
+  `Strict-Transport-Security` header from the responses that device gets, which weakens the
+  device's protection against downgrades on networks other than this one for the sites it visits
+  meanwhile. It is per device, off by default and never saved (it starts off every run), on only
+  while the device's proxy is on, and goes off with the proxy, the device's stop and its window's
+  close. While it is on the Traffic tab shows "Removing HSTS", and every response it changed is
+  marked as edited, with the server's original head kept.
 - **Logs** carry hosts and statuses only, never paths, headers or bodies; refusals are logged at
   debug level. hudsucker's own events and spans hold full URIs, so the app's log filter turns the
   `hudsucker` target off at every level.
@@ -341,6 +348,11 @@ Research devices only (Play Store devices have no root and are never changed thi
   fix off removes a file only when it holds exactly that line. Chrome is never stopped. These
   files survive a reboot (they are in `/data`), and are made to match the setting after every
   boot.
+- **Chrome's learned HSTS list**, only when the user asks (**Forget HSTS in Chrome…**, after a
+  confirmation): Chrome is force-stopped, then `TransportSecurity` and `TransportSecurity-journal`
+  in `/data/data/com.android.chrome/app_chrome/Default` are removed as root. The path is fixed; only
+  it and a random marker reach the script. When that folder or its parent is a link nothing is
+  removed, so root never follows a link Chrome's own user made there.
 
 ### Network path and captures
 

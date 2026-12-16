@@ -138,6 +138,13 @@ echo AEMU_NET_END"#
             "*\"'pm' 'list' 'packages' '-U'\"*",
             aemu_testkit::fixtures::PM_LIST_PACKAGES_U,
         ));
+        // Forget HSTS in Chrome: `... exec-out sh -c <script> sh <marker>
+        // <folder>` runs the app's own script here, with Chrome's folder
+        // moved under `<device>/chrome`.
+        rules.push(AdbRule::ok("*\"app_chrome/Default\"*", "").then(&format!(
+            "while [ $# -gt 0 ] && [ \"$1\" != -c ]; do shift; done; \
+                 s=$2; m=$4; f=$5; sh -c \"$s\" sh \"$m\" '{d}/chrome'\"$f\" || exit $?"
+        )));
         rules.extend(dev.rules());
         rules
     }
@@ -2216,5 +2223,214 @@ mod intercept {
         flow_seen(&r, "/not-paused");
         std::thread::sleep(Duration::from_millis(300));
         assert!(r.h.handle().intercept_held(&r.id).is_empty());
+    }
+}
+
+mod hsts {
+    use super::*;
+
+    const CHROME_DIR: &str = "/data/data/com.android.chrome/app_chrome/Default";
+
+    /// The next `RemoveHsts` state of the device: on, and the error.
+    fn state(r: &mut Rig) -> (bool, Option<UserError>) {
+        let id = r.id.clone();
+        match r.h.wait_for(
+            "a Remove HSTS state",
+            |e| matches!(e, Event::RemoveHsts { device, .. } if *device == id),
+        ) {
+            Event::RemoveHsts { on, error, .. } => (on, error),
+            _ => unreachable!(),
+        }
+    }
+
+    fn set(r: &mut Rig, on: bool) -> (bool, Option<UserError>) {
+        r.send(ProxyCommand::SetStripHsts {
+            device: r.id.clone(),
+            on,
+        });
+        state(r)
+    }
+
+    /// The outcome of the next `ForgetChromeHsts` of the device.
+    fn forget(r: &mut Rig) -> Result<String, UserError> {
+        r.send(ProxyCommand::ForgetChromeHsts {
+            device: r.id.clone(),
+        });
+        let id = r.id.clone();
+        match r.h.wait_for(
+            "a Chrome HSTS outcome",
+            |e| matches!(e, Event::ChromeHsts { device, .. } if *device == id),
+        ) {
+            Event::ChromeHsts { result, .. } => result,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Chrome's folder on the fake device (under the device folder).
+    fn chrome_dir(r: &Rig) -> PathBuf {
+        r.dev.dir.join(format!("chrome{CHROME_DIR}"))
+    }
+
+    #[test]
+    fn strip_hsts_is_off_at_start() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        assert!(!r.h.handle().removes_hsts(&r.id));
+        // On needs the proxy.
+        let (on, error) = set(&mut r, true);
+        assert!(!on);
+        assert!(error.is_some());
+        assert!(!r.h.handle().removes_hsts(&r.id));
+        r.enable();
+        assert!(!r.h.handle().removes_hsts(&r.id), "the proxy alone");
+        assert_eq!(set(&mut r, true), (true, None));
+        assert!(r.h.handle().removes_hsts(&r.id));
+        // Not saved: a new run starts with it off.
+        r.h.quit(true);
+        r.h.seen.clear();
+        r.seen_states = 0;
+        r.h.start(r.h.options(RUN_FOREVER));
+        r.h.send(Command::StartDevice {
+            id: r.id.clone(),
+            cold_boot: false,
+            snapshot: None,
+            capture: false,
+        });
+        let id = r.id.clone();
+        r.h.wait_state(&id, |s| *s == RunState::Running);
+        r.enable();
+        assert!(!r.h.handle().removes_hsts(&r.id));
+        assert!(
+            !r.h.seen
+                .iter()
+                .any(|e| matches!(e, Event::RemoveHsts { on: true, .. })),
+            "{:#?}",
+            r.h.seen
+        );
+    }
+
+    #[test]
+    fn strip_hsts_off_on_device_stop() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        r.enable();
+        assert_eq!(set(&mut r, true), (true, None));
+        r.h.send(Command::StopDevice(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+        assert!(!r.h.handle().removes_hsts(&r.id));
+    }
+
+    #[test]
+    fn strip_hsts_off_on_window_close_and_proxy_off() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        r.enable();
+        assert_eq!(set(&mut r, true), (true, None));
+        r.h.send(Command::CloseStream(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+        assert!(!r.h.handle().removes_hsts(&r.id));
+        r.enable();
+        assert_eq!(set(&mut r, true), (true, None));
+        r.send(ProxyCommand::Disable(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+        assert!(!r.h.handle().removes_hsts(&r.id));
+    }
+
+    #[test]
+    fn strip_hsts_survives_an_identity_change() {
+        let (mut r, _) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+        let b = new_identity(&r.h, "Client");
+        let port = r.enable();
+        assert_eq!(set(&mut r, true), (true, None));
+        r.h.send(Command::Certs(CertCommand::AssignDevice {
+            device: r.id.clone(),
+            identity: Some(b.id.clone()),
+        }));
+        let s = r.state_where(|s| s.port.is_some_and(|p| p != port) || s.error.is_some());
+        assert!(s.error.is_none(), "{s:?}");
+        assert!(r.h.handle().removes_hsts(&r.id));
+        assert!(
+            !r.h.seen
+                .iter()
+                .any(|e| matches!(e, Event::RemoveHsts { on: false, .. })),
+            "{:#?}",
+            r.h.seen
+        );
+    }
+
+    #[test]
+    fn forget_chrome_hsts_runs_force_stop_then_removes_as_root() {
+        let (mut r, _) = Rig::running(DeviceKind::Research, None, &[]);
+        let dir = chrome_dir(&r);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("TransportSecurity"), "{}").unwrap();
+        std::fs::write(dir.join("TransportSecurity-journal"), "").unwrap();
+        std::fs::write(dir.join("Cookies"), "keep").unwrap();
+        assert_eq!(
+            forget(&mut r),
+            Ok("Chrome forgot the sites it had learned are HTTPS-only.".into())
+        );
+        assert!(!dir.join("TransportSecurity").exists());
+        assert!(!dir.join("TransportSecurity-journal").exists());
+        assert!(dir.join("Cookies").exists());
+        let cmds = r.shell_cmds();
+        let stop = cmds
+            .iter()
+            .position(|c| c == "'am' 'force-stop' 'com.android.chrome'")
+            .unwrap_or_else(|| panic!("{cmds:#?}"));
+        let script = cmds
+            .iter()
+            .position(|c| c.contains("TransportSecurity"))
+            .unwrap_or_else(|| panic!("{cmds:#?}"));
+        assert!(stop < script, "{cmds:#?}");
+        // The script runs as adbd (root), not through `su`; the folder is
+        // the fixed path, the only other word the marker.
+        let line = &cmds[script];
+        assert!(line.starts_with("'sh' '-c' 'exec 2>/dev/null"), "{line}");
+        assert!(line.ends_with(&format!(" '{CHROME_DIR}'")), "{line}");
+        let words: Vec<&str> = line.rsplitn(4, ' ').collect();
+        assert_eq!(words[1].len(), 18, "{line}");
+        assert_eq!(words[2], "'sh'", "{line}");
+        // The adb lines: one quoted line after `shell` and `exec-out`.
+        let log = std::fs::read_to_string(&r.h.adb_log).unwrap();
+        assert!(
+            log.contains("\nshell\n'am' 'force-stop' 'com.android.chrome'\n"),
+            "{log}"
+        );
+        assert!(
+            log.contains("\nexec-out\n'sh' '-c' 'exec 2>/dev/null"),
+            "{log}"
+        );
+        assert!(log.contains(&format!("' '{CHROME_DIR}'\n")), "{log}");
+        // Nothing left to forget.
+        assert_eq!(
+            forget(&mut r),
+            Ok("Chrome had no HSTS list to forget.".into())
+        );
+    }
+
+    #[test]
+    fn forget_chrome_hsts_leaves_a_linked_folder_alone() {
+        let (mut r, _) = Rig::running(DeviceKind::Research, None, &[]);
+        let dir = chrome_dir(&r);
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        let elsewhere = r.h.tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("TransportSecurity"), "{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let e = forget(&mut r).unwrap_err();
+        assert!(e.title.contains("HSTS"), "{e:?}");
+        assert!(elsewhere.join("TransportSecurity").exists());
+    }
+
+    #[test]
+    fn forget_chrome_hsts_refused_on_play_store() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let e = forget(&mut r).unwrap_err();
+        assert_eq!(e.next_step, "Needs a Research device (root)");
+        let cmds = r.shell_cmds();
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.contains("force-stop") || c.contains("TransportSecurity")),
+            "{cmds:#?}"
+        );
     }
 }

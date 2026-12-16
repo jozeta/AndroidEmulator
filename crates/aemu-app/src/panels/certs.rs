@@ -1,8 +1,9 @@
 //! The Traffic tab's **Certificate** section: which identity the device
 //! uses, whether it trusts it, and the ways to make it: Install or Re-apply
 //! on a Research device, the guided user-CA install on a Play Store device,
-//! and Verify through the device's browser. Also the warning line over the
-//! traffic table while the proxy is on and the device doesn't trust it.
+//! and Verify through the device's browser; on Research devices also
+//! Forget HSTS in Chrome. Also the warning line over the traffic table while
+//! the proxy is on and the device doesn't trust it.
 //!
 //! Everything shown comes from core events (`DeviceCert`, `CertFailed`,
 //! `Identities`), cached here; nothing is read from disk or the keystore
@@ -10,8 +11,8 @@
 
 use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
-    CertCommand, CertCurrency, CertStatus, Command, DeviceKind, IdentityStatus, IdentityView,
-    TrustStore, sanitize_line,
+    CHROME_HSTS_NEEDS_ROOT, CertCommand, CertCurrency, CertStatus, Command, DeviceKind,
+    IdentityStatus, IdentityView, ProxyCommand, TrustStore, UserError, sanitize_line,
 };
 use egui::{Label, RichText, Ui};
 
@@ -70,6 +71,15 @@ const INSTALLING: &str = "Installing the certificate…";
 const VERIFYING: &str = "Opening the check page in the device's browser…";
 const GUIDING: &str = "Copying the certificate to the device and opening Settings…";
 const WITHDRAWING: &str = "Removing the certificate from the device…";
+/// Research devices: stop Chrome and remove the HSTS list it learned.
+pub const FORGET_HSTS_LABEL: &str = "Forget HSTS in Chrome…";
+/// The question before Forget HSTS in Chrome.
+pub const FORGET_HSTS_CONFIRM: &str = "Forget HSTS in Chrome? Chrome is stopped and forgets which sites told it to use HTTPS only. Sites built into Chrome's preload list stay HTTPS-only.";
+pub const FORGET_HSTS_YES: &str = "Forget HSTS";
+pub const FORGET_HSTS_BUSY: &str = "Wait for Chrome to forget its HSTS list";
+const FORGET_HSTS_HOVER: &str =
+    "Stop Chrome and remove the list of sites that told it to use HTTPS only";
+const FORGETTING: &str = "Stopping Chrome and removing its HSTS list…";
 /// Characters of a core text shown.
 const TEXT_CHARS: usize = 500;
 
@@ -216,6 +226,33 @@ pub fn verify_availability(running: bool, proxy_on: bool, busy: bool) -> Result<
     }
 }
 
+/// Whether Forget HSTS in Chrome can be used: Research devices (root)
+/// that run, one at a time.
+pub fn forget_hsts_availability(
+    kind: DeviceKind,
+    running: bool,
+    forgetting: bool,
+) -> Result<(), &'static str> {
+    if kind != DeviceKind::Research {
+        Err(CHROME_HSTS_NEEDS_ROOT)
+    } else if !running {
+        Err(CERT_NOT_RUNNING)
+    } else if forgetting {
+        Err(FORGET_HSTS_BUSY)
+    } else {
+        Ok(())
+    }
+}
+
+/// A core error as one plain line (title and next step).
+fn error_line(e: &UserError) -> String {
+    if e.next_step.is_empty() {
+        plain(&e.title)
+    } else {
+        plain(&format!("{} {}", e.title, e.next_step))
+    }
+}
+
 /// The section's state, from core events.
 #[derive(Debug, Default)]
 pub struct CertSection {
@@ -235,6 +272,12 @@ pub struct CertSection {
     warned: bool,
     /// Stop trusting was pressed: the question shows.
     confirm_stop: bool,
+    /// Forget HSTS in Chrome was pressed: the question shows.
+    confirm_forget: bool,
+    /// Forget HSTS in Chrome is under way.
+    forgetting: bool,
+    /// Its last outcome: worked, and the text (plain).
+    forgot: Option<(bool, String)>,
 }
 
 impl CertSection {
@@ -275,6 +318,64 @@ impl CertSection {
     /// The device stopped: nothing is under way any more.
     pub fn device_stopped(&mut self) {
         self.busy = None;
+        self.forgetting = false;
+        self.confirm_forget = false;
+    }
+
+    /// The core's answer to Forget HSTS in Chrome for this device.
+    pub fn chrome_hsts(&mut self, result: Result<String, UserError>) {
+        self.forgetting = false;
+        self.forgot = Some(match result {
+            Ok(text) => (true, plain(&text)),
+            Err(e) => (false, error_line(&e)),
+        });
+    }
+
+    /// Forget HSTS in Chrome, behind a question (off with the reason on a
+    /// Play Store device or a stopped one), and its outcome.
+    fn forget_hsts(&mut self, ui: &mut Ui, id: &str, d: DeviceFacts, out: &mut Vec<Command>) {
+        let available = forget_hsts_availability(d.kind, d.running, self.forgetting);
+        if available.is_err() {
+            self.confirm_forget = false;
+        }
+        if !self.confirm_forget {
+            if button(ui, FORGET_HSTS_LABEL, FORGET_HSTS_HOVER, available) {
+                self.confirm_forget = true;
+            }
+        } else {
+            let mut answer = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.add(Label::new(FORGET_HSTS_CONFIRM).wrap());
+                if ui.button(FORGET_HSTS_YES).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+            match answer {
+                Some(true) => {
+                    self.confirm_forget = false;
+                    self.forgetting = true;
+                    self.forgot = None;
+                    out.push(Command::Proxy(ProxyCommand::ForgetChromeHsts {
+                        device: id.to_string(),
+                    }));
+                }
+                Some(false) => self.confirm_forget = false,
+                None => {}
+            }
+        }
+        let p = crate::theme::palette_of(ui);
+        if self.forgetting {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, FORGETTING);
+            });
+        } else if let Some((ok, text)) = &self.forgot {
+            let color = if *ok { p.ok_text } else { p.bad_text };
+            ui.add(Label::new(RichText::new(text.as_str()).color(color)).wrap());
+        }
     }
 
     /// Stop trusting (Research devices), behind a question. A running
@@ -495,6 +596,7 @@ impl CertSection {
             self.stop_trusting(ui, id, d, out);
         }
         self.outcome(ui);
+        self.forget_hsts(ui, id, d, out);
         if d.kind == DeviceKind::PlayStore {
             if self.guide {
                 for (n, step) in PLAY_GUIDE_STEPS.iter().enumerate() {
@@ -949,6 +1051,90 @@ mod tests {
         // No status comes from a stopped device: the note shows at once.
         let texts = drawn(&mut s, stopped);
         assert!(texts.iter().any(|t| t == STOPPED_OFF_NOTE), "{texts:?}");
+    }
+
+    #[test]
+    fn forget_hsts_asks_first() {
+        let mut s = opened();
+        // The first click only asks.
+        assert!(click(&mut s, research(false), FORGET_HSTS_LABEL).is_empty());
+        let texts = drawn(&mut s, research(false));
+        assert!(texts.iter().any(|t| t == FORGET_HSTS_CONFIRM), "{texts:?}");
+        assert_eq!(
+            FORGET_HSTS_CONFIRM,
+            "Forget HSTS in Chrome? Chrome is stopped and forgets which sites told it to use HTTPS only. Sites built into Chrome's preload list stay HTTPS-only."
+        );
+        // Cancel: nothing sent, the question goes.
+        assert!(click(&mut s, research(false), "Cancel").is_empty());
+        assert!(!drawn(&mut s, research(false)).contains(&FORGET_HSTS_CONFIRM.to_owned()));
+        // Asked again and confirmed: the command, then the outcome.
+        click(&mut s, research(false), FORGET_HSTS_LABEL);
+        let out = click(&mut s, research(false), FORGET_HSTS_YES);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Proxy(ProxyCommand::ForgetChromeHsts { device })] if device == "d"
+            ),
+            "{out:?}"
+        );
+        // While it runs the button is off.
+        assert!(click(&mut s, research(false), FORGET_HSTS_LABEL).is_empty());
+        s.chrome_hsts(Ok(aemu_core::CHROME_HSTS_FORGOTTEN.to_owned()));
+        let texts = drawn(&mut s, research(false));
+        assert!(
+            texts.iter().any(|t| t == aemu_core::CHROME_HSTS_FORGOTTEN),
+            "{texts:?}"
+        );
+        // A failure shows as plain text.
+        click(&mut s, research(false), FORGET_HSTS_LABEL);
+        click(&mut s, research(false), FORGET_HSTS_YES);
+        s.chrome_hsts(Err(aemu_core::UserError {
+            title: "Couldn't forget HSTS in Chrome\u{7}".into(),
+            next_step: "Try again.".into(),
+            details: String::new(),
+        }));
+        let texts = drawn(&mut s, research(false));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("Couldn't forget HSTS in Chrome")
+                    && t.ends_with(" Try again.")
+                    && !t.contains('\u{7}')),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn forget_hsts_hidden_or_disabled_on_play_store() {
+        assert_eq!(
+            forget_hsts_availability(DeviceKind::PlayStore, true, false),
+            Err(aemu_core::CHROME_HSTS_NEEDS_ROOT)
+        );
+        assert_eq!(
+            forget_hsts_availability(DeviceKind::Research, false, false),
+            Err(CERT_NOT_RUNNING)
+        );
+        assert_eq!(
+            forget_hsts_availability(DeviceKind::Research, true, true),
+            Err(FORGET_HSTS_BUSY)
+        );
+        assert_eq!(
+            forget_hsts_availability(DeviceKind::Research, true, false),
+            Ok(())
+        );
+        // Play Store: off with the reason, and a click asks nothing.
+        let mut s = opened();
+        let texts = drawn(&mut s, play(true));
+        assert!(texts.iter().any(|t| t == FORGET_HSTS_LABEL), "{texts:?}");
+        assert!(click(&mut s, play(true), FORGET_HSTS_LABEL).is_empty());
+        assert!(!drawn(&mut s, play(true)).contains(&FORGET_HSTS_CONFIRM.to_owned()));
+        // A stopped Research device: off too.
+        let stopped = DeviceFacts {
+            running: false,
+            ..research(false)
+        };
+        assert!(click(&mut s, stopped, FORGET_HSTS_LABEL).is_empty());
+        assert!(!drawn(&mut s, stopped).contains(&FORGET_HSTS_CONFIRM.to_owned()));
     }
 
     #[test]

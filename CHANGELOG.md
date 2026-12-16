@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- Traffic: **Remove HSTS** next to Block QUIC (every device, only while the proxy is on) deletes the `Strict-Transport-Security` header from the device's responses, so sites can't newly mark themselves HTTPS-only; a held response already shows it gone. "Removing HSTS" shows while it is on; each response it changed is marked as edited, with "Remove HSTS" under the rules applied and the server's head kept. It is never saved: it starts off every run and goes off with the proxy, the device's stop and its window's close, and stays on through a listener restart. **Forget HSTS in Chrome…** in the Certificate section (Research devices, asks first) stops Chrome and removes the HSTS list it learned. Sites on Chrome's preload list stay HTTPS-only; with the proxy's certificate trusted, HSTS sites work through the proxy anyway.
 - Traffic: the **Certificate** and **Raw capture** sections sit in one footer card at the bottom of the tab, styled like the inspector above it, and are never cut off at any window height. Each is one row (chevron, title, and its status: the certificate's in its colour); clicking anywhere on a row opens it, one section at a time, upward inside the footer up to a capped height with its own scrolling, while the table and inspector keep a minimum height.
 
 ## 1.0.0 (2026-12-16), milestone M3a: traffic and certificates

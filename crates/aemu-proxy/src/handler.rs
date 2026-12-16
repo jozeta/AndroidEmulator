@@ -1,19 +1,21 @@
 //! The hudsucker handler: turns proxied exchanges into flows.
 //!
 //! Requests and responses are forwarded unchanged, unless the owner edited
-//! one at an Intercept breakpoint (or, from Task 10, an enabled rule changed
-//! it); then the flow stores the version sent on and keeps the original.
+//! one at an Intercept breakpoint, Remove HSTS took a response's
+//! `Strict-Transport-Security` headers out (or, from Task 10, an enabled rule
+//! changed it); then the flow stores the version sent on and keeps the
+//! original.
 //! Bodies are teed raw into the store as sent. Destinations on the host
 //! itself are refused, and an edit never changes where a request goes. An
 //! intercepted TLS connection that sends no request within the timer, or is
 //! closed by the client first, becomes a `TlsRejected` flow. Logs carry the
 //! host and status only, never headers, bodies or paths.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use http::header::{HeaderName, HeaderValue};
@@ -70,6 +72,8 @@ pub(crate) struct ListenerCtx {
     /// Set when this listener is about to stop (a restart moves the device
     /// to a new one): nothing it serves is held any more.
     pub draining: Arc<AtomicBool>,
+    /// The engine's Remove HSTS switches (see [`StripHsts`]).
+    pub strip_hsts: StripHsts,
     /// Our relay's socket (as hudsucker sees the client) → the connection.
     conns: Mutex<HashMap<SocketAddr, Conn>>,
     /// Intercepted TLS connections that haven't sent a request yet.
@@ -133,6 +137,13 @@ const DROPPED_RESPONSE: &str = "AndroidEmulator's proxy dropped this response in
 const CANCELLED_REQUEST_TEXT: &str = "The request was cancelled before a response";
 const CANCELLED_RESPONSE_TEXT: &str =
     "The device's connection closed before the response was sent on";
+/// The name a response changed by Remove HSTS shows under rules applied.
+pub const REMOVE_HSTS_RULE: &str = "Remove HSTS";
+
+/// The devices whose responses lose their `Strict-Transport-Security`
+/// headers (one set for the engine, so it outlives a listener restart).
+pub(crate) type StripHsts = Arc<RwLock<HashSet<String>>>;
+
 /// A held body that takes longer than this to arrive is held head-only.
 const HOLD_BODY_WAIT: Duration = Duration::from_secs(30);
 /// How long a `package:` condition waits for the connection's app.
@@ -182,11 +193,20 @@ impl ListenerCtx {
             intercept,
             tls_timeout_ms,
             draining: Arc::new(AtomicBool::new(false)),
+            strip_hsts: StripHsts::default(),
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
             dial_share: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Whether Remove HSTS is on for this listener's device now.
+    fn strips_hsts(&self) -> bool {
+        self.strip_hsts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&self.device)
     }
 
     /// The relay connected `relay` (its end of the inner socket) for `conn`.
@@ -1304,6 +1324,46 @@ impl FlowHandler {
         })
     }
 
+    /// The response without its `Strict-Transport-Security` headers when
+    /// Remove HSTS is on for the device; a response that had one is
+    /// recorded as changed by a rule, with the server's head kept.
+    fn without_hsts(&mut self, res: Response<Body>) -> Response<Body> {
+        if !res
+            .headers()
+            .contains_key(http::header::STRICT_TRANSPORT_SECURITY)
+            || !self.ctx.strips_hsts()
+        {
+            return res;
+        }
+        let (mut parts, body) = res.into_parts();
+        let original = Original {
+            head: self.original_response_head(&parts),
+            body: None,
+        };
+        parts
+            .headers
+            .remove(http::header::STRICT_TRANSPORT_SECURITY);
+        if let Some(cur) = self.current.as_ref() {
+            let sent = ResponseHead {
+                status: parts.status.as_u16(),
+                reason: reason_of(&parts),
+                headers: headers_of(&parts.headers),
+            };
+            let mark = EditMark {
+                rules: true,
+                hand: false,
+            };
+            self.ctx.store.edit_response(
+                cur.id,
+                &sent,
+                mark,
+                Some(original),
+                &[REMOVE_HSTS_RULE.to_string()],
+            );
+        }
+        Response::from_parts(parts, body)
+    }
+
     /// An accepted edit that can't be put on the wire after all (the hub
     /// checked it, so this is not expected): nothing is sent.
     fn unsendable_edit<T>(&mut self, what: &str) -> Passed<T> {
@@ -1587,6 +1647,9 @@ impl HttpHandler for FlowHandler {
         self.ctx
             .store
             .respond(id, res.status().as_u16(), headers_of(res.headers()));
+        // Rules first, then the breakpoint (Decision 1): a held response
+        // shows what would be sent.
+        let res = self.without_hsts(res);
         // `current` stays set while the response may be held, so a client
         // that goes away meanwhile still ends the flow (see `Drop`).
         let res = match self.intercept_response(res).await {

@@ -177,6 +177,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::StopDevice(id) => {
             // Held items are released before the device stops.
             crate::intercept::off(core, &id);
+            crate::hsts::off(core, &id);
             if crate::proxy::is_on(core, &id) {
                 // Off goes to the device before it stops (bounded).
                 let c = core.clone();

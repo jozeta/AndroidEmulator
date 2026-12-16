@@ -48,6 +48,10 @@ pub const PROXY_WAIT: &str = "Switching the proxy…";
 /// The QUIC switch while the proxy is off.
 pub const QUIC_PROXY_OFF: &str = "Turn the proxy on first";
 /// Export HAR… with no flow shown.
+/// The Remove HSTS switch, its hover text and the line while it is on.
+pub const REMOVE_HSTS_LABEL: &str = "Remove HSTS";
+pub const REMOVE_HSTS_HOVER: &str = "Deletes the Strict-Transport-Security header from responses, so sites can't newly mark themselves HTTPS-only in the device's apps. Responses it changed are marked as edited.";
+pub const REMOVING_HSTS: &str = "Removing HSTS";
 pub const NOTHING_TO_EXPORT: &str = "No flows to export";
 /// Save session… with nothing recorded.
 pub const NOTHING_TO_SAVE: &str = "No traffic to save";
@@ -314,6 +318,20 @@ pub fn quic_availability(
         Err(QUIC_NEEDS_ROOT)
     } else if pending {
         // Its answer would end the pending switch early.
+        Err(PROXY_WAIT)
+    } else if !proxy_on {
+        Err(QUIC_PROXY_OFF)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether the Remove HSTS switch can be used: only while the device's
+/// proxy is on (and no proxy switch is under way).
+pub fn hsts_availability(running: bool, proxy_on: bool, pending: bool) -> Availability {
+    if !running {
+        Err(NOT_RUNNING)
+    } else if pending {
         Err(PROXY_WAIT)
     } else if !proxy_on {
         Err(QUIC_PROXY_OFF)
@@ -648,6 +666,10 @@ pub struct TrafficView {
     pub system_trusted: bool,
     /// The Certificate section (and the warning over the table).
     pub cert: CertSection,
+    /// Remove HSTS is on for the device (as the core last said).
+    hsts_on: bool,
+    /// Why the last Remove HSTS switch failed, plain text.
+    hsts_error: Option<String>,
 }
 
 impl Default for TrafficView {
@@ -700,6 +722,8 @@ impl Default for TrafficView {
             api: 0,
             system_trusted: false,
             cert: CertSection::default(),
+            hsts_on: false,
+            hsts_error: None,
         }
     }
 }
@@ -1340,6 +1364,10 @@ impl TrafficView {
 
     /// The core answered a proxy switch (or the proxy changed).
     pub fn set_proxy(&mut self, status: ProxyStatus) {
+        if !status.on {
+            // Remove HSTS goes off with the proxy.
+            self.hsts_on = false;
+        }
         self.proxy = status;
         self.pending = false;
     }
@@ -1366,6 +1394,7 @@ impl TrafficView {
         self.proxy.on = false;
         self.proxy.port = None;
         self.proxy.quic_blocked = None;
+        self.hsts_on = false;
         self.nav.release();
         self.confirm_clear = false;
         self.cert.device_stopped();
@@ -1392,6 +1421,17 @@ impl TrafficView {
             Event::BodyDecoded { id, side } => self.inspector.decoded(*id, *side),
             Event::ProxyState { error: Some(e), .. } if e.title == DECODE_FAILED => {
                 self.inspector.decode_failed(error_line(e))
+            }
+            Event::RemoveHsts {
+                device: d,
+                on,
+                error,
+            } if d == device => {
+                self.hsts_on = *on;
+                self.hsts_error = error.as_ref().map(error_line);
+            }
+            Event::ChromeHsts { device: d, result } if d == device => {
+                self.cert.chrome_hsts(result.clone());
             }
             Event::Captures { .. }
             | Event::CaptureRecorder { .. }
@@ -2127,7 +2167,34 @@ impl TrafficView {
                     response.on_disabled_hover_text(reason);
                 }
             }
+            let available = hsts_availability(self.running, self.proxy.on, self.pending);
+            let mut on = self.hsts_on && self.proxy.on;
+            let response = ui.add_enabled(
+                available.is_ok(),
+                egui::Checkbox::new(&mut on, REMOVE_HSTS_LABEL),
+            );
+            match available {
+                Ok(()) => {
+                    if response.on_hover_text(REMOVE_HSTS_HOVER).changed() {
+                        self.hsts_error = None;
+                        out.push(Command::Proxy(ProxyCommand::SetStripHsts {
+                            device: id.to_string(),
+                            on,
+                        }));
+                    }
+                }
+                Err(reason) => {
+                    response.on_disabled_hover_text(reason);
+                }
+            }
         });
+        // An active feature shows a line of its own while on.
+        if self.hsts_on && self.proxy.on {
+            ui.label(RichText::new(REMOVING_HSTS).color(p.warn_text));
+        }
+        if let Some(e) = &self.hsts_error {
+            ui.add(Label::new(RichText::new(e.as_str()).color(p.bad_text)).wrap());
+        }
         muted(ui, app_names_note(kind));
         if let Some(state) = &self.isolation {
             muted(ui, isolation_line(state));
@@ -3224,6 +3291,66 @@ mod tests {
             out.as_slice(),
             [Command::Proxy(ProxyCommand::SetQuicBlock { device, on: false })] if device == "d"
         ));
+    }
+
+    #[test]
+    fn remove_hsts_checkbox_disabled_without_proxy() {
+        assert_eq!(hsts_availability(true, false, false), Err(QUIC_PROXY_OFF));
+        assert_eq!(hsts_availability(false, false, false), Err(NOT_RUNNING));
+        assert_eq!(hsts_availability(true, true, true), Err(PROXY_WAIT));
+        assert_eq!(hsts_availability(true, true, false), Ok(()));
+        assert_eq!(
+            REMOVE_HSTS_HOVER,
+            "Deletes the Strict-Transport-Security header from responses, so sites can't newly mark themselves HTTPS-only in the device's apps. Responses it changed are marked as edited."
+        );
+        // Proxy off: shown, but a click sends nothing.
+        let mut v = TrafficView {
+            running: true,
+            ..TrafficView::default()
+        };
+        assert!(
+            drawn(&mut v, DeviceKind::PlayStore)
+                .iter()
+                .any(|t| t == REMOVE_HSTS_LABEL)
+        );
+        assert!(click_text(&mut v, DeviceKind::PlayStore, REMOVE_HSTS_LABEL).is_empty());
+        // Proxy on: it switches, on Play Store devices too.
+        v.set_proxy(ProxyStatus {
+            on: true,
+            port: Some(1),
+            quic_blocked: None,
+            error: None,
+        });
+        let out = click_text(&mut v, DeviceKind::PlayStore, REMOVE_HSTS_LABEL);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Proxy(ProxyCommand::SetStripHsts { device, on: true })] if device == "d"
+            ),
+            "{out:?}"
+        );
+        // The core's answer: the active line shows while it is on.
+        assert!(!drawn(&mut v, DeviceKind::PlayStore).contains(&REMOVING_HSTS.to_owned()));
+        let state = |device: &str, on: bool| Event::RemoveHsts {
+            device: device.into(),
+            on,
+            error: None,
+        };
+        v.on_event("d", &state("other", true));
+        assert!(!drawn(&mut v, DeviceKind::PlayStore).contains(&REMOVING_HSTS.to_owned()));
+        v.on_event("d", &state("d", true));
+        assert!(drawn(&mut v, DeviceKind::PlayStore).contains(&REMOVING_HSTS.to_owned()));
+        let out = click_text(&mut v, DeviceKind::PlayStore, REMOVE_HSTS_LABEL);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Proxy(ProxyCommand::SetStripHsts { on: false, .. })]
+        ));
+        // The proxy going off (or the device stopping) ends it.
+        v.set_proxy(ProxyStatus::default());
+        assert!(!drawn(&mut v, DeviceKind::PlayStore).contains(&REMOVING_HSTS.to_owned()));
+        v.on_event("d", &state("d", true));
+        v.device_stopped();
+        assert!(!drawn(&mut v, DeviceKind::PlayStore).contains(&REMOVING_HSTS.to_owned()));
     }
 
     #[test]

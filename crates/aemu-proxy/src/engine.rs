@@ -36,6 +36,7 @@ use crate::ca::{LEAF_CACHE, LeafAuthority};
 use crate::check::Checks;
 use crate::dest::Policy;
 use crate::dial::Dialer;
+use crate::handler::StripHsts;
 use crate::handler::{FlowHandler, ListenerCtx};
 use crate::intercept::InterceptHub;
 use crate::store::FlowStore;
@@ -132,6 +133,27 @@ impl std::fmt::Debug for BoundPorts {
     }
 }
 
+/// Which devices have Remove HSTS on (see
+/// [`ProxyEngine::set_strip_hsts`]), read-only.
+#[derive(Clone)]
+pub struct HstsSwitches(StripHsts);
+
+impl HstsSwitches {
+    /// Whether Remove HSTS is on for `device` now.
+    pub fn contains(&self, device: &str) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(device)
+    }
+}
+
+impl std::fmt::Debug for HstsSwitches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HstsSwitches")
+    }
+}
+
 /// The MITM proxy for every device. Dropping it stops every listener.
 pub struct ProxyEngine {
     inner: Arc<EngineInner>,
@@ -147,6 +169,9 @@ struct EngineInner {
     accept_tx: mpsc::Sender<AcceptEvent>,
     next_conn: AtomicU64,
     tls_timeout_ms: Arc<AtomicU64>,
+    /// Devices with Remove HSTS on (shared with every listener, so the
+    /// option survives a listener restart).
+    strip_hsts: StripHsts,
     listeners: Mutex<HashMap<String, Running>>,
     /// Per device: see [`BlindSince`].
     blind: Mutex<HashMap<String, BlindSince>>,
@@ -254,6 +279,7 @@ impl ProxyEngine {
                 accept_tx,
                 next_conn: AtomicU64::new(1),
                 tls_timeout_ms: Arc::new(AtomicU64::new(millis(TLS_REJECT_TIMEOUT))),
+                strip_hsts: StripHsts::default(),
                 listeners: Mutex::new(HashMap::new()),
                 blind: Mutex::new(HashMap::new()),
                 active_total: Arc::new(AtomicUsize::new(0)),
@@ -357,7 +383,7 @@ impl ProxyEngine {
             .local_addr()
             .map_err(|e| ProxyError::Bind(e.to_string()))?;
         let inner = &self.inner;
-        let ctx = Arc::new(ListenerCtx::new(
+        let mut ctx = ListenerCtx::new(
             device.to_string(),
             Arc::clone(&inner.store),
             Arc::clone(&inner.policy),
@@ -365,7 +391,9 @@ impl ProxyEngine {
             Arc::clone(&inner.checks),
             Arc::clone(&inner.intercept),
             Arc::clone(&inner.tls_timeout_ms),
-        ));
+        );
+        ctx.strip_hsts = Arc::clone(&inner.strip_hsts);
+        let ctx = Arc::new(ctx);
         let token = CancellationToken::new();
         let proxy = Proxy::builder()
             .with_listener(internal)
@@ -453,6 +481,31 @@ impl ProxyEngine {
             .entry(device.to_string())
             .or_default()
             .clone()
+    }
+
+    /// Turns Remove HSTS on or off for `device`: while on, every
+    /// `Strict-Transport-Security` header is taken out of its responses
+    /// (rules first, so a held response shows it gone). Applies at once
+    /// and to any later listener of the device; off for every device at
+    /// the start.
+    /// `true` when this changed it.
+    pub fn set_strip_hsts(&self, device: &str, on: bool) -> bool {
+        let mut set = self
+            .inner
+            .strip_hsts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if on {
+            set.insert(device.to_string())
+        } else {
+            set.remove(device)
+        }
+    }
+
+    /// A read-only view of the devices with Remove HSTS on (it stays valid
+    /// after the engine is gone).
+    pub fn hsts_switches(&self) -> HstsSwitches {
+        HstsSwitches(Arc::clone(&self.inner.strip_hsts))
     }
 
     /// The Intercept hub shared by every listener of this engine.

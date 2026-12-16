@@ -134,6 +134,13 @@ async fn route(req: Request<Incoming>, hits: Arc<AtomicU64>) -> Result<Response<
     let path = req.uri().path().to_string();
     let res = match path.as_str() {
         "/hello" => full(200, "text/plain", "hello"),
+        "/hsts" => Response::builder()
+            .status(200)
+            .header("content-type", "text/plain")
+            .header("strict-transport-security", "max-age=31536000")
+            .header("Strict-Transport-Security", "max-age=1; includeSubDomains")
+            .body(Full::new(Bytes::from_static(b"secure")).boxed())
+            .unwrap(),
         "/big" => full(200, "text/plain", vec![b'x'; BIG_BODY]),
         "/trickle" => Response::builder()
             .status(200)

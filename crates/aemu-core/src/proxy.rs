@@ -99,6 +99,13 @@ pub enum ProxyCommand {
     LoadSession(PathBuf),
     /// Show the live store again; the loaded session's files go.
     CloseSession,
+    /// Turn Remove HSTS on or off for the device: its proxy deletes every
+    /// `Strict-Transport-Security` header from responses (on only while
+    /// the proxy is on; never saved). Answered with `Event::RemoveHsts`.
+    SetStripHsts { device: String, on: bool },
+    /// Stop Chrome and remove the HSTS list it learned (Research devices
+    /// only; root). Answered with `Event::ChromeHsts`.
+    ForgetChromeHsts { device: String },
 }
 
 /// How a HAR export treats credentials (headers such as `Authorization`
@@ -294,11 +301,25 @@ impl Proxy {
     }
 
     /// One proxy operation at a time per device.
-    fn op_lock(&self, device: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn op_lock(&self, device: &str) -> Arc<tokio::sync::Mutex<()>> {
         lock(&self.ops)
             .entry(device.to_owned())
             .or_default()
             .clone()
+    }
+
+    /// Turns Remove HSTS on or off for `device`; `true` when it changed.
+    pub(crate) fn set_strip_hsts(&self, device: &str, on: bool) -> bool {
+        self.engine.set_strip_hsts(device, on)
+    }
+
+    /// Whether Remove HSTS is on for `device`.
+    pub(crate) fn strips_hsts(&self, device: &str) -> bool {
+        self.engine.hsts_switches().contains(device)
+    }
+
+    pub(crate) fn hsts_switches(&self) -> aemu_proxy::HstsSwitches {
+        self.engine.hsts_switches()
     }
 
     pub(crate) fn register_check(&self, nonce: &str) -> tokio::sync::oneshot::Receiver<()> {
@@ -367,6 +388,18 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
             tokio::spawn(async move {
                 let r = set_quic_block(&c, &device, on).await;
                 emit_state(&c, &device, r.err());
+            });
+        }
+        ProxyCommand::SetStripHsts { device, on } => {
+            tokio::spawn(async move {
+                let r = crate::hsts::set(&c, &device, on).await;
+                crate::hsts::emit(&c, &device, r.err());
+            });
+        }
+        ProxyCommand::ForgetChromeHsts { device } => {
+            tokio::spawn(async move {
+                let result = crate::hsts::forget_chrome(&c, &device).await;
+                c.emit(Event::ChromeHsts { device, result });
             });
         }
         ProxyCommand::Clear => {
@@ -873,6 +906,9 @@ async fn disable(core: &SharedCore, device: &str, adb: bool) -> Result<(), UserE
     crate::intercept::off(core, device);
     let lock = core.proxy.op_lock(device);
     let _one = lock.lock().await;
+    // Remove HSTS goes off with the proxy (under the lock, so an `On`
+    // waiting for it finds the proxy off).
+    crate::hsts::off(core, device);
     let was = core.proxy.devices().get(device).cloned();
     let mut error = None;
     if adb && running(core, device) {
@@ -1155,6 +1191,7 @@ async fn set_quic_block(core: &SharedCore, device: &str, on: bool) -> Result<(),
 /// [`OFF_LIMIT`], then the listener is stopped regardless.
 pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
     crate::intercept::off(core, device);
+    crate::hsts::off(core, device);
     if !core.proxy.is_on(device) {
         return;
     }
@@ -1178,6 +1215,7 @@ pub(crate) fn is_on(core: &SharedCore, device: &str) -> bool {
 /// the background.
 pub(crate) fn window_closed(core: &SharedCore, device: &str) {
     crate::intercept::off(core, device);
+    crate::hsts::off(core, device);
     if core.proxy.is_on(device) {
         let (c, d) = (core.clone(), device.to_owned());
         tokio::spawn(async move { off_bounded(&c, &d).await });
@@ -1189,6 +1227,7 @@ pub(crate) fn window_closed(core: &SharedCore, device: &str) {
 pub(crate) fn device_gone(core: &SharedCore, device: &str) {
     // Released before the listener stops.
     crate::intercept::off(core, device);
+    crate::hsts::off(core, device);
     let (c, d) = (core.clone(), device.to_owned());
     tokio::spawn(async move {
         c.proxy.engine.stop_listener(&d).await;

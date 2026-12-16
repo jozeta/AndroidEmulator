@@ -39,12 +39,14 @@ pub use body::BodySink;
 pub use check::CHECK_HOST;
 pub use credentials::{CredentialMode, REDACTED, has_credentials, is_credential_header};
 pub use curl::{MAX_CURL_BODY, is_invisible_format, shell_quote, to_curl, to_curl_checked};
-pub use engine::{AcceptEvent, BlindSince, BoundPorts, ProxyEngine, ProxyError, Standby};
+pub use engine::{
+    AcceptEvent, BlindSince, BoundPorts, HstsSwitches, ProxyEngine, ProxyError, Standby,
+};
 pub use flow::{
     BodyForm, BodyInfo, EditMark, FlowDetail, FlowId, FlowState, FlowSummary, Header, HoldOutcome,
     NewFlow, Origin, Original, Protocol, Pull, Side, StoreLimits, Transport,
 };
-pub use handler::tls_rejected_label;
+pub use handler::{REMOVE_HSTS_RULE, tls_rejected_label};
 pub use har::{
     CredentialCheck, ExportError, MAX_HAR_BYTES, flow_credential_check, flow_has_credentials,
     flows_credential_check, flows_have_credentials, write_har, write_har_checked,

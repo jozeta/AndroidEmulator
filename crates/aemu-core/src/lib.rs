@@ -19,6 +19,7 @@ mod devices;
 mod flowquery;
 mod frames;
 mod history;
+mod hsts;
 mod intercept;
 mod logevents;
 mod logquery;
@@ -49,11 +50,12 @@ pub use aemu_proxy::{
     DecideError, EditError, EditMark, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary,
     HOP_BY_HOP, Header, HeldBody, HeldId, HeldKind, HeldView, HoldOutcome, MAX_AUTO_FORWARD,
     MAX_CURL_BODY, MAX_EDIT_BODY, MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_HELD, MAX_TARGET,
-    MIN_AUTO_FORWARD, NewFlow, Origin, Original, Protocol, RequestHead, ResponseHead, Side,
-    StoreLimits, Transport, editable_text, fix_framing, fix_request_framing, flow_credential_check,
-    flow_has_credentials, flows_credential_check, flows_have_credentials, has_credentials,
-    parse_request_head, parse_response_head, render_request_head, render_response_head,
-    shell_quote, tls_rejected_label, to_curl, to_curl_checked, validate_headers,
+    MIN_AUTO_FORWARD, NewFlow, Origin, Original, Protocol, REMOVE_HSTS_RULE, RequestHead,
+    ResponseHead, Side, StoreLimits, Transport, editable_text, fix_framing, fix_request_framing,
+    flow_credential_check, flow_has_credentials, flows_credential_check, flows_have_credentials,
+    has_credentials, parse_request_head, parse_response_head, render_request_head,
+    render_response_head, shell_quote, tls_rejected_label, to_curl, to_curl_checked,
+    validate_headers,
 };
 /// Session files, for the UI's tests (a read-only store); the app itself
 /// saves and loads them through `ProxyCommand`.
@@ -75,6 +77,7 @@ pub use flowquery::{
 };
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
+pub use hsts::{CHROME_HSTS_FORGOTTEN, CHROME_HSTS_NEEDS_ROOT, CHROME_HSTS_NONE};
 pub use intercept::InterceptCommand;
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{
@@ -325,6 +328,20 @@ pub enum Event {
     /// The Intercept settings after an `InterceptCommand::SetSettings` was
     /// saved.
     InterceptSettings(InterceptSettings),
+    /// Whether Remove HSTS is on for device `device` (after
+    /// `ProxyCommand::SetStripHsts`, and when it goes off with the proxy,
+    /// the window or a stop); `error` says why `On` was refused.
+    RemoveHsts {
+        device: String,
+        on: bool,
+        error: Option<UserError>,
+    },
+    /// The outcome of `ProxyCommand::ForgetChromeHsts` for device `device`:
+    /// a note for the user, or why it failed or was refused.
+    ChromeHsts {
+        device: String,
+        result: Result<String, UserError>,
+    },
     /// What the device's apps can reach on this computer through
     /// `10.0.2.2` (sent when a device comes up and when its proxy changes).
     HostIsolation {
@@ -440,6 +457,7 @@ pub struct CoreHandle {
     flows: proxy::Shown,
     proxy_ports: aemu_proxy::BoundPorts,
     intercept: Arc<aemu_proxy::InterceptHub>,
+    hsts: aemu_proxy::HstsSwitches,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -464,6 +482,11 @@ impl CoreHandle {
     /// heads and bodies are untrusted text.
     pub fn intercept_held(&self, device: &str) -> Vec<HeldView> {
         self.intercept.held(device)
+    }
+
+    /// Whether Remove HSTS is on for device `device` now.
+    pub fn removes_hsts(&self, device: &str) -> bool {
+        self.hsts.contains(device)
     }
 
     /// Waits for the core thread to end (after `QuitReady`, or after the
@@ -513,6 +536,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let flows = proxy.shown();
     let proxy_ports = proxy.bound_ports();
     let intercept = proxy.hub();
+    let hsts = proxy.hsts_switches();
     let core = Arc::new(Core {
         paths,
         host,
@@ -559,6 +583,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         flows,
         proxy_ports,
         intercept,
+        hsts,
         thread,
     }
 }

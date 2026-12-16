@@ -491,6 +491,27 @@ Then turn the proxy on and press **Verify**; "Trusted as a user CA by the browse
 accepts it. Most other apps ignore user CAs and will still refuse the proxy; use a Research device
 for them.
 
+**Sites that use HSTS.** A site that sends `Strict-Transport-Security` (HSTS) tells the browser to
+use only HTTPS for it and takes away the option to click past a certificate warning. That's all HSTS
+does here: once the device trusts the proxy's certificate (see the two how-tos above), HSTS sites
+work through the proxy like any other. Two tools cover the cases that remain:
+
+- **Remove HSTS** (a checkbox next to **Block QUIC** in the Traffic tab, on every device, only while
+  the proxy is on): the proxy deletes the `Strict-Transport-Security` header from every response to
+  this device, so sites can't newly mark themselves HTTPS-only in the device's apps. While it is on,
+  a coloured line says "Removing HSTS". Each response it changed is marked as edited, with "Remove
+  HSTS" under the rules applied and the server's original head kept. It starts off every time the
+  app starts, and goes off when the proxy goes off, the device stops or its window closes.
+- **Forget HSTS in Chrome…** (in the **Certificate** section, Research devices only, while the
+  device runs; it asks first): Chrome is stopped and the list of sites it learned are HTTPS-only is
+  removed (its `TransportSecurity` files, as root). It says "Chrome forgot the sites it had learned
+  are HTTPS-only." or "Chrome had no HSTS list to forget.". On a Play Store device it is off: "Needs
+  a Research device (root)".
+
+Sites on Chrome's built-in **preload list** (many large sites, and whole top-level domains such as
+`.dev` and `.app`) stay HTTPS-only whatever you do: neither tool can remove them. They still work
+through the proxy once the device trusts its certificate.
+
 **Manage certificates.** Open **Certificates** in the library footer (or Settings → **Manage
 certificates…**). The table lists each identity with its status (Active, Rotated, Revoked), dates
 and how many devices chose it; the default is marked "(default)". Type a name and press **New** to

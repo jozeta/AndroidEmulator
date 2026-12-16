@@ -471,6 +471,8 @@ impl ViewState {
                     Some(sanitize_line(&truncate(&message, 500), false));
             }
             Event::FlowsChanged
+            | Event::RemoveHsts { .. }
+            | Event::ChromeHsts { .. }
             | Event::SessionLoaded { .. }
             | Event::BodyDecoded { .. }
             | Event::Captures { .. }
@@ -1243,5 +1245,27 @@ mod tests {
             s.window_events.as_slice(),
             [WindowEvent::Traffic(Event::CaptureRecorder { device, .. })] if device == "d"
         ));
+    }
+
+    #[test]
+    fn hsts_answers_reach_the_traffic_tabs() {
+        let mut s = ViewState::new();
+        s.apply(Event::RemoveHsts {
+            device: "d".into(),
+            on: true,
+            error: None,
+        });
+        s.apply(Event::ChromeHsts {
+            device: "d".into(),
+            result: Ok(aemu_core::CHROME_HSTS_NONE.into()),
+        });
+        assert!(matches!(
+            s.window_events.as_slice(),
+            [
+                WindowEvent::Traffic(Event::RemoveHsts { on: true, .. }),
+                WindowEvent::Traffic(Event::ChromeHsts { .. }),
+            ]
+        ));
+        assert!(s.messages.is_empty());
     }
 }
