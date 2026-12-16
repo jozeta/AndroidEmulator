@@ -47,9 +47,60 @@ const VISIBLE_ROWS: usize = 8;
 /// The longest name the store takes (`aemu_certs::NAME_MAX_CHARS`; the
 /// core checks it again).
 const NAME_MAX_CHARS: usize = 40;
-/// The password fields (their egui state is dropped when the dialog closes).
+/// The password fields' ids are made from these and a number new for each
+/// opening of the dialog, so a new dialog never loads an old one's egui
+/// state (whose undo history holds what was typed).
 const PW1_ID: &str = "pkcs12-password-1";
 const PW2_ID: &str = "pkcs12-password-2";
+/// Where the ids of password fields drawn so far are listed (egui temp
+/// data), until [`sweep_password_state`] drops their state.
+const PW_REGISTRY: &str = "pkcs12-password-registry";
+/// The number of the next opening of the private key dialog.
+static NEXT_OPENING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The two password fields' ids of one opening.
+fn password_ids(opening: u64) -> [Id; 2] {
+    [Id::unique((PW1_ID, opening)), Id::unique((PW2_ID, opening))]
+}
+
+/// Drops the egui state of every password field drawn so far except the
+/// open dialog's (`live`). Its undo history holds what was typed; the state
+/// is dropped, not wiped. Runs at the end of every pass of the
+/// Certificates dialog and of every pass of the main window (also when the
+/// dialog went away by Escape or a click outside it), so every way out of
+/// the private key dialog is covered.
+pub fn sweep_password_state(ctx: &egui::Context, live: Option<&CertsSettings>) {
+    let keep: Vec<Id> = live
+        .and_then(CertsSettings::password_ids)
+        .map(Vec::from)
+        .unwrap_or_default();
+    ctx.data_mut(|d| {
+        let registry = Id::unique(PW_REGISTRY);
+        let drawn: Vec<Id> = d.get_temp(registry).unwrap_or_default();
+        if drawn.is_empty() {
+            return;
+        }
+        for id in drawn.iter().filter(|id| !keep.contains(id)) {
+            d.remove::<egui::text_edit::TextEditState>(*id);
+        }
+        let left: Vec<Id> = drawn.into_iter().filter(|id| keep.contains(id)).collect();
+        d.insert_temp(registry, left);
+    });
+}
+
+/// Lists the open dialog's field ids for [`sweep_password_state`].
+fn register_password_fields(ui: &Ui, ids: [Id; 2]) {
+    ui.data_mut(|d| {
+        let registry = Id::unique(PW_REGISTRY);
+        let mut drawn: Vec<Id> = d.get_temp(registry).unwrap_or_default();
+        for id in ids {
+            if !drawn.contains(&id) {
+                drawn.push(id);
+            }
+        }
+        d.insert_temp(registry, drawn);
+    });
+}
 
 /// Which keystore the app uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,7 +273,8 @@ enum Panel {
     None,
     Rename(String),
     Confirm(Confirm),
-    Pkcs12(Pkcs12Dialog),
+    /// The private key dialog and the number of its opening.
+    Pkcs12(Pkcs12Dialog, u64),
 }
 
 /// The dialog's state.
@@ -307,7 +359,7 @@ impl CertsSettings {
     /// Selects the identity `id` (closing any open confirmation).
     pub fn select(&mut self, id: &str) {
         if self.selected.as_deref() != Some(id) {
-            self.close_panel();
+            self.set_panel(Panel::None);
         }
         self.selected = Some(id.to_string());
     }
@@ -316,7 +368,15 @@ impl CertsSettings {
     #[cfg(test)]
     pub fn pkcs12_mut(&mut self) -> Option<&mut Pkcs12Dialog> {
         match &mut self.panel {
-            Panel::Pkcs12(d) => Some(d),
+            Panel::Pkcs12(d, _) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// The open private key dialog's field ids.
+    fn password_ids(&self) -> Option<[Id; 2]> {
+        match &self.panel {
+            Panel::Pkcs12(_, opening) => Some(password_ids(*opening)),
             _ => None,
         }
     }
@@ -326,12 +386,26 @@ impl CertsSettings {
         self.error = Some(why);
     }
 
-    /// Closes the panel under the buttons; a password dialog is wiped.
-    fn close_panel(&mut self) {
-        if let Panel::Pkcs12(d) = &mut self.panel {
+    /// The only way the panel under the buttons changes: a private key
+    /// dialog that is left is wiped first ([`Self::close_pkcs12`]); its
+    /// egui state goes at the end of the pass ([`sweep_password_state`]).
+    fn set_panel(&mut self, panel: Panel) {
+        self.close_pkcs12();
+        self.panel = panel;
+    }
+
+    /// Wipes and closes the private key dialog, if open.
+    fn close_pkcs12(&mut self) {
+        if let Panel::Pkcs12(d, _) = &mut self.panel {
             d.clear();
+            self.panel = Panel::None;
         }
-        self.panel = Panel::None;
+    }
+
+    /// Opens the private key dialog with fields never used before.
+    fn open_pkcs12(&mut self) {
+        let opening = NEXT_OPENING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.set_panel(Panel::Pkcs12(Pkcs12Dialog::default(), opening));
     }
 
     /// Sends `command`; notes from before it are no longer shown.
@@ -352,15 +426,6 @@ fn button(ui: &mut Ui, label: &str, available: Result<(), &'static str>) -> bool
             false
         }
     }
-}
-
-/// Drops the password fields' egui state (their undo history holds the
-/// text; it is dropped, not wiped).
-fn forget_password_fields(ui: &Ui) {
-    ui.data_mut(|d| {
-        d.remove::<egui::text_edit::TextEditState>(Id::unique(PW1_ID));
-        d.remove::<egui::text_edit::TextEditState>(Id::unique(PW2_ID));
-    });
 }
 
 /// Draws the dialog's contents; true when it should close.
@@ -394,7 +459,7 @@ pub fn show(
         && !data.identities.iter().any(|i| &i.id == id)
     {
         s.selected = None;
-        s.close_panel();
+        s.set_panel(Panel::None);
     }
     if data.identities.is_empty() {
         muted(ui, EMPTY);
@@ -444,9 +509,9 @@ pub fn show(
         }
     });
     if close {
-        s.close_panel();
-        forget_password_fields(ui);
+        s.set_panel(Panel::None);
     }
+    sweep_password_state(ui.ctx(), Some(s));
     close
 }
 
@@ -532,8 +597,7 @@ fn actions_row(
         if button(ui, "Rename…", any)
             && let Some(i) = selected
         {
-            s.close_panel();
-            s.panel = Panel::Rename(i.name.clone());
+            s.set_panel(Panel::Rename(i.name.clone()));
         }
         if button(ui, "Set as default", set_default)
             && let Some(i) = selected
@@ -546,8 +610,7 @@ fn actions_row(
             ("Remove…", remove, Confirm::Remove),
         ] {
             if button(ui, label, available) {
-                s.close_panel();
-                s.panel = Panel::Confirm(confirm);
+                s.set_panel(Panel::Confirm(confirm));
             }
         }
     });
@@ -568,8 +631,7 @@ fn actions_row(
             }
         }
         if button(ui, "Export private key…", active) {
-            s.close_panel();
-            s.panel = Panel::Pkcs12(Pkcs12Dialog::default());
+            s.open_pkcs12();
         }
     });
     // Why the buttons are off, also without hovering.
@@ -625,7 +687,7 @@ fn panel(
             match done {
                 Some(true) => {
                     let new = text.trim().to_string();
-                    s.panel = Panel::None;
+                    s.set_panel(Panel::None);
                     s.send(
                         CertCommand::Rename {
                             id: i.id.clone(),
@@ -635,7 +697,7 @@ fn panel(
                         actions,
                     );
                 }
-                Some(false) => s.panel = Panel::None,
+                Some(false) => s.set_panel(Panel::None),
                 None => {}
             }
         }
@@ -657,28 +719,30 @@ fn panel(
             });
             match done {
                 Some(true) => {
-                    s.panel = Panel::None;
+                    s.set_panel(Panel::None);
                     s.send(confirm.command(i.id.clone()), data.note, actions);
                 }
-                Some(false) => s.panel = Panel::None,
+                Some(false) => s.set_panel(Panel::None),
                 None => {}
             }
         }
-        Panel::Pkcs12(d) => {
+        Panel::Pkcs12(d, opening) => {
+            let [pw1_id, pw2_id] = password_ids(*opening);
+            register_password_fields(ui, [pw1_id, pw2_id]);
             let mut done: Option<bool> = None;
             frame(ui, &mut |ui| {
                 ui.label(RichText::new(format!("Export the private key of {name}")).strong());
                 ui.add(Label::new(RichText::new(PKCS12_WARNING).color(p.warn_text)).wrap());
                 ui.add(
                     TextEdit::singleline(&mut *d.pw1)
-                        .id(Id::unique(PW1_ID))
+                        .id(pw1_id)
                         .password(true)
                         .hint_text("Password (at least 12 characters)")
                         .desired_width(260.0),
                 );
                 ui.add(
                     TextEdit::singleline(&mut *d.pw2)
-                        .id(Id::unique(PW2_ID))
+                        .id(pw2_id)
                         .password(true)
                         .hint_text("The same password again")
                         .desired_width(260.0),
@@ -698,8 +762,7 @@ fn panel(
             match done {
                 Some(true) => {
                     if let Some(password) = d.submit() {
-                        s.panel = Panel::None;
-                        forget_password_fields(ui);
+                        s.set_panel(Panel::None);
                         s.error = None;
                         actions.push(Action::CertExport(CertExport::Pkcs12 {
                             id: i.id.clone(),
@@ -708,10 +771,7 @@ fn panel(
                         }));
                     }
                 }
-                Some(false) => {
-                    s.close_panel();
-                    forget_password_fields(ui);
-                }
+                Some(false) => s.set_panel(Panel::None),
                 None => {}
             }
         }
@@ -993,6 +1053,152 @@ mod tests {
         }
         click(&mut s, &data(&ids), "Cancel");
         assert!(s.pkcs12_mut().is_none());
+    }
+
+    /// Clicks `label` in a pass of `ctx` (which keeps its egui state).
+    fn click_in(ctx: &egui::Context, s: &mut CertsSettings, data: &CertsData, label: &str) {
+        let (_, texts) = pass(ctx, s, data, vec![]);
+        let at = texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+            .1
+            .center();
+        let [down, up] = testing::click_at(at);
+        let mut actions = pass(ctx, s, data, down).0;
+        actions.extend(pass(ctx, s, data, up).0);
+        for a in actions {
+            if let Action::CertExport(e) = a {
+                drop(e);
+            }
+        }
+    }
+
+    /// Opens the private key dialog for identity A, clicks its first
+    /// field and types `text` there (so egui's undo history holds it);
+    /// the fields' ids.
+    fn open_and_type(
+        ctx: &egui::Context,
+        s: &mut CertsSettings,
+        data: &CertsData,
+        text: &str,
+    ) -> [Id; 2] {
+        s.select(A);
+        click_in(ctx, s, data, "Export private key…");
+        let ids = s.password_ids().expect("dialog open");
+        click_in(ctx, s, data, "Password (at least 12 characters)");
+        pass(ctx, s, data, vec![egui::Event::Text(text.into())]);
+        pass(ctx, s, data, vec![]);
+        ids
+    }
+
+    /// The state of field `id` that egui keeps.
+    fn field_state(ctx: &egui::Context, id: Id) -> Option<egui::text_edit::TextEditState> {
+        egui::text_edit::TextEditState::load(ctx, id)
+    }
+
+    /// Cmd-Z (macOS) or Ctrl-Z.
+    fn undo(cmd: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if cmd {
+                egui::Modifiers::COMMAND
+            } else {
+                egui::Modifiers::CTRL
+            },
+        }
+    }
+
+    /// Opens the dialog again, presses Undo in its empty first field, and
+    /// checks that nothing of `old` comes back and `old_ids` left no state.
+    fn reopen_is_clean(
+        ctx: &egui::Context,
+        s: &mut CertsSettings,
+        data: &CertsData,
+        old_ids: [Id; 2],
+    ) {
+        for id in old_ids {
+            assert!(field_state(ctx, id).is_none(), "old field state kept");
+        }
+        s.select(A);
+        click_in(ctx, s, data, "Export private key…");
+        let ids = s.password_ids().expect("dialog open");
+        assert_ne!(ids, old_ids, "a new opening gets new fields");
+        click_in(ctx, s, data, "Password (at least 12 characters)");
+        pass(ctx, s, data, vec![undo(true)]);
+        pass(ctx, s, data, vec![undo(false)]);
+        pass(ctx, s, data, vec![]);
+        let d = s.pkcs12_mut().expect("dialog open");
+        assert!(
+            d.pw1.is_empty() && d.pw2.is_empty(),
+            "undo brought text back"
+        );
+        // Leave it closed for the next path.
+        s.set_panel(Panel::None);
+        pass(ctx, s, data, vec![]);
+    }
+
+    #[test]
+    fn pkcs12_fields_leave_no_state_on_any_way_out() {
+        const SECRET: &str = "correct horse battery";
+        let ids = list();
+        let data = data(&ids);
+        let ctx = egui::Context::default();
+        let mut s = CertsSettings::default();
+        // The undo history really holds the text while the dialog is open.
+        let typed = open_and_type(&ctx, &mut s, &data, SECRET);
+        assert_eq!(
+            s.pkcs12_mut().map(|d| d.pw1.as_str().to_owned()).as_deref(),
+            Some(SECRET)
+        );
+        assert!(field_state(&ctx, typed[0]).is_some());
+        // Undo works in these passes: it takes the typing back (so the
+        // checks after each way out would see a restored password).
+        pass(&ctx, &mut s, &data, vec![undo(true), undo(false)]);
+        pass(&ctx, &mut s, &data, vec![]);
+        assert_eq!(
+            s.pkcs12_mut().map(|d| d.pw1.is_empty()),
+            Some(true),
+            "undo works"
+        );
+        pass(&ctx, &mut s, &data, vec![egui::Event::Text(SECRET.into())]);
+        pass(&ctx, &mut s, &data, vec![]);
+        // Cancel.
+        click_in(&ctx, &mut s, &data, "Cancel");
+        reopen_is_clean(&ctx, &mut s, &data, typed);
+        // Export… with a good password.
+        let typed = open_and_type(&ctx, &mut s, &data, SECRET);
+        if let Some(d) = s.pkcs12_mut() {
+            *d.pw2 = SECRET.into();
+        }
+        click_in(&ctx, &mut s, &data, "Export…");
+        assert!(s.pkcs12_mut().is_none(), "exported");
+        reopen_is_clean(&ctx, &mut s, &data, typed);
+        // Close.
+        let typed = open_and_type(&ctx, &mut s, &data, SECRET);
+        click_in(&ctx, &mut s, &data, "Close");
+        reopen_is_clean(&ctx, &mut s, &data, typed);
+        // Another row selected.
+        let typed = open_and_type(&ctx, &mut s, &data, SECRET);
+        s.select(B);
+        pass(&ctx, &mut s, &data, vec![]);
+        reopen_is_clean(&ctx, &mut s, &data, typed);
+        // Another action's button.
+        let typed = open_and_type(&ctx, &mut s, &data, SECRET);
+        click_in(&ctx, &mut s, &data, "Rotate…");
+        reopen_is_clean(&ctx, &mut s, &data, typed);
+        // Escape or a click outside: the app drops the dialog, and its own
+        // pass sweeps with no dialog shown.
+        let typed = open_and_type(&ctx, &mut s, &data, SECRET);
+        drop(s);
+        let mut input = testing::input((900.0, 1000.0), vec![]);
+        input.time = Some(1000.0);
+        let _ = ctx.run_ui(input, |ui| sweep_password_state(ui.ctx(), None));
+        let mut s = CertsSettings::default();
+        reopen_is_clean(&ctx, &mut s, &data, typed);
     }
 
     #[test]

@@ -820,6 +820,13 @@ impl eframe::App for App {
         for action in actions {
             self.apply(&ctx, action);
         }
+        // A private key dialog that is gone (also by Escape or a click
+        // outside the Certificates dialog) leaves no password field state.
+        let certs = match &self.dialog {
+            Some(Dialog::Certificates(s)) => Some(&**s),
+            _ => None,
+        };
+        certs_settings::sweep_password_state(&ctx, certs);
         self.show_windows(&ctx);
     }
 }
