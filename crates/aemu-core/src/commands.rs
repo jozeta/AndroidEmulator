@@ -109,6 +109,9 @@ pub enum Command {
     },
     /// Run the hardware acceleration check again (answered with `Event::Accel`).
     CheckAccel,
+    /// A certificate identity or device trust command (see
+    /// [`crate::CertCommand`]); handled in arrival order.
+    Certs(crate::CertCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
     /// send `Event::QuitReady`.
     Quit,
@@ -187,6 +190,8 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
                 crate::tools::adbd_restarted(&c, &id);
                 // The snapshot brings its own sensor and Android settings.
                 supervisor::send_input_quiet(&c, &id, Input::SyncRotation);
+                // ... and its own certificate store state.
+                crate::certs::on_device_up(&c, &id);
                 Ok(())
             });
         }
@@ -271,6 +276,10 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             });
         }
         Command::Tool { id, cmd } => crate::tools::handle(core, id, cmd),
+        Command::Certs(cmd) => {
+            // The worker lives as long as the runtime.
+            let _ = core.certs_tx.send(cmd);
+        }
         // Handled by the command loop.
         Command::Quit => {}
     }

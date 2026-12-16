@@ -143,7 +143,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: AppPaths) -> App {
         theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        let core = aemu_core::start(paths, core_waker(ctx));
+        // The composition root: the only place the OS keystore is made.
+        let options = aemu_core::CoreOptions {
+            keystore: Some(std::sync::Arc::new(aemu_platform::OsKeyStore::new())),
+            ..aemu_core::CoreOptions::default()
+        };
+        let core = aemu_core::start_with(paths, core_waker(ctx), options);
         let mut app = App {
             core,
             state: ViewState::new(),

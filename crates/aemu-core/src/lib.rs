@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod backup_format;
+mod certs;
 mod commands;
 mod components;
 mod content;
@@ -28,6 +29,10 @@ pub use aemu_adb::{LINE_LIMIT, LogBufferKind, sanitize_line};
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
 };
+pub use aemu_certs::{
+    CertCurrency, CertStatus, ExportPassword, IdentityStatus, PKCS12_WARNING, PublicFormat,
+    TrustStore,
+};
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 pub use aemu_platform::{AccelStatus, AppPaths};
 pub use aemu_sdk::{
@@ -35,6 +40,7 @@ pub use aemu_sdk::{
     UserError,
 };
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
+pub use certs::{CertCommand, IdentityView, identity_for};
 pub use commands::Command;
 pub use content::Content;
 pub use frames::FrameStore;
@@ -70,7 +76,7 @@ pub mod sqlite {
     };
 }
 
-use aemu_platform::Host;
+use aemu_platform::{Host, KeyStore, RefusingKeyStore};
 use aemu_sdk::{ComponentManager, GoogleRepoSource};
 use state::{Core, Emitter, Knobs, uerr};
 use std::path::PathBuf;
@@ -189,6 +195,25 @@ pub enum Event {
         credit: Credit,
     },
     Error(UserError),
+    /// The certificate identities, after `CertCommand::List` and after
+    /// every change (also a failed one: the list is read again). Holds no
+    /// key material.
+    Identities(Vec<IdentityView>),
+    /// Whether device `device` trusts its certificate identity (after a
+    /// check, an install, the device coming up, or `Verify`). `identity` is
+    /// the identity the device uses; `detail` a note for the user.
+    DeviceCert {
+        device: String,
+        status: CertStatus,
+        currency: CertCurrency,
+        identity: Option<String>,
+        detail: Option<String>,
+    },
+    /// A certificate command failed (`device`: the device it was for).
+    CertFailed {
+        device: Option<String>,
+        error: UserError,
+    },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,
@@ -229,6 +254,11 @@ pub struct CoreOptions {
     /// Folder that gets an `AndroidEmulator` subfolder for exported APKs,
     /// app data and logs (default: the user's Downloads folder).
     pub exports_dir: Option<PathBuf>,
+    /// Where certificate identities keep their private keys. `None` (the
+    /// default) is a store that refuses every call ("No key store
+    /// configured"): only the app passes the OS keystore, tests pass a
+    /// `MemoryKeyStore`, so a test can never reach the real Keychain.
+    pub keystore: Option<Arc<dyn KeyStore>>,
 }
 
 /// See [`CoreOptions::pick_ports`]: `in_use` -> `(console, grpc)`.
@@ -250,6 +280,7 @@ impl Default for CoreOptions {
             pick_ports: None,
             screen_poll_interval: Duration::from_secs(2),
             exports_dir: None,
+            keystore: None,
         }
     }
 }
@@ -295,6 +326,10 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let host = Host::current();
     let (settings, warning) = Settings::load(&paths.settings_file);
     let knobs = Knobs::from_options(&mut opts);
+    let keys: Arc<dyn KeyStore> = opts
+        .keystore
+        .take()
+        .unwrap_or_else(|| Arc::new(RefusingKeyStore));
     let sources = opts
         .sources
         .take()
@@ -302,6 +337,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let manager =
         ComponentManager::new(paths.clone(), host, sources).with_channel_max(settings.channel);
     let (devices_tx, devices_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (certs_tx, certs_rx) = tokio::sync::mpsc::unbounded_channel();
     let core = Arc::new(Core {
         paths,
         host,
@@ -321,11 +357,15 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         devices_tx,
         busy: Mutex::default(),
         root_lock: tokio::sync::Mutex::new(()),
+        keys,
+        certs: Mutex::new(None),
+        certs_tx,
+        cert_ops: Mutex::default(),
     });
     let thread_core = core.clone();
     let thread = match std::thread::Builder::new()
         .name("aemu-core".into())
-        .spawn(move || run_thread(thread_core, cmd_rx, devices_rx, warning))
+        .spawn(move || run_thread(thread_core, cmd_rx, devices_rx, certs_rx, warning))
     {
         Ok(t) => Some(t),
         Err(e) => {
@@ -368,6 +408,7 @@ fn run_thread(
     core: Arc<Core>,
     commands: std::sync::mpsc::Receiver<Command>,
     devices_rx: tokio::sync::mpsc::UnboundedReceiver<state::DevMsg>,
+    certs_rx: tokio::sync::mpsc::UnboundedReceiver<CertCommand>,
     settings_warning: Option<String>,
 ) {
     let commands: SharedCommands = Arc::new(Mutex::new(commands));
@@ -396,7 +437,7 @@ fn run_thread(
     if let Err(e) = forwarder {
         return fail_and_answer_quit(&core, &commands, e.to_string());
     }
-    rt.block_on(run(core, rx, devices_rx, settings_warning));
+    rt.block_on(run(core, rx, devices_rx, certs_rx, settings_warning));
     // Don't hang on a stuck task at quit.
     rt.shutdown_timeout(Duration::from_secs(5));
 }
@@ -405,9 +446,11 @@ async fn run(
     core: Arc<Core>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Command>,
     devices_rx: tokio::sync::mpsc::UnboundedReceiver<state::DevMsg>,
+    certs_rx: tokio::sync::mpsc::UnboundedReceiver<CertCommand>,
     settings_warning: Option<String>,
 ) {
     tokio::spawn(state::devices_worker(core.clone(), devices_rx));
+    tokio::spawn(certs::worker(core.clone(), certs_rx));
     if let Err(e) = core.paths.ensure_dirs() {
         core.error(uerr(
             "Couldn't create the app's data folder",

@@ -286,7 +286,7 @@ fn file_cat_args<'a>(remote: &'a str, marker: &'a str) -> Vec<&'a str> {
 }
 
 /// 16 hex digits, different at every call (seeded by the OS per process).
-pub(super) fn fresh_marker() -> String {
+pub(crate) fn fresh_marker() -> String {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -297,7 +297,7 @@ pub(super) fn fresh_marker() -> String {
 
 /// The output without its trailing `marker`; `None` when it doesn't end with
 /// it (the device command failed and the output is its error text).
-pub(super) fn read_marked(mut out: Vec<u8>, marker: &str) -> Option<Vec<u8>> {
+pub(crate) fn read_marked(mut out: Vec<u8>, marker: &str) -> Option<Vec<u8>> {
     if !out.ends_with(marker.as_bytes()) {
         return None;
     }

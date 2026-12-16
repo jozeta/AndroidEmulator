@@ -18,6 +18,10 @@ pub struct SettingsDraft {
     pub panel_width: u16,
     pub saved_filters: Vec<SavedFilter>,
     pub remember_history: bool,
+    /// Not edited here (the core keeps its own anyway); carried so the
+    /// draft is the whole settings.
+    pub default_identity: Option<String>,
+    pub device_identities: std::collections::BTreeMap<String, String>,
 }
 
 impl SettingsDraft {
@@ -29,6 +33,8 @@ impl SettingsDraft {
             panel_width: s.panel_width,
             saved_filters: s.saved_filters.clone(),
             remember_history: s.remember_history,
+            default_identity: s.default_identity.clone(),
+            device_identities: s.device_identities.clone(),
         }
     }
 
@@ -40,6 +46,8 @@ impl SettingsDraft {
             panel_width: self.panel_width,
             saved_filters: self.saved_filters.clone(),
             remember_history: self.remember_history,
+            default_identity: self.default_identity.clone(),
+            device_identities: self.device_identities.clone(),
         }
     }
 }
@@ -313,10 +321,15 @@ mod tests {
             ..Settings::default()
         };
         s.add_saved_filter("Errors", "level:error").unwrap();
+        s.default_identity = Some("0123456789abcdef".into());
+        s.device_identities
+            .insert("Pixel_9".into(), "fedcba9876543210".into());
         let mut draft = SettingsDraft::from_settings(&s);
         draft.stop_devices_on_quit = false;
         let saved = draft.to_settings();
         assert_eq!(saved.saved_filters, s.saved_filters);
+        assert_eq!(saved.default_identity, s.default_identity);
+        assert_eq!(saved.device_identities, s.device_identities);
         assert_eq!(saved.panel_width, 700);
         assert!(!saved.stop_devices_on_quit);
     }

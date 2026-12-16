@@ -196,11 +196,13 @@ pub(crate) async fn update_settings(
     mut settings: crate::Settings,
 ) -> Result<(), UserError> {
     let _writing = core.settings_write.lock().await;
-    // Not part of the dialog: whatever was dragged or saved since it opened
-    // stays.
+    // Not part of the dialog: whatever was dragged, saved or chosen (the
+    // certificate identities) since it opened stays.
     let live = core.settings();
     settings.panel_width = live.panel_width;
-    settings.saved_filters = live.saved_filters;
+    settings.saved_filters = live.saved_filters.clone();
+    settings.default_identity = live.default_identity.clone();
+    settings.device_identities = live.device_identities.clone();
     settings.validate().map_err(|problem| {
         uerr(
             "These settings can't be used",

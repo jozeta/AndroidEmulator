@@ -1,0 +1,1048 @@
+//! Certificate identities and device trust: the identity store (keys in the
+//! configured keystore), the default and per-device identity choice in the
+//! settings, and the system CA on Research devices, checked and re-applied
+//! whenever a device comes up (start, attach, snapshot load).
+//!
+//! Commands are handled one after the other by [`worker`], in the order
+//! they arrive; every store call runs on a blocking thread (a keystore
+//! prompt must not hold up the runtime). Work on a device (check, install)
+//! runs in its own task, one at a time per device. No identity is ever
+//! created implicitly when a device comes up.
+//!
+//! Nothing here formats key material: identity views and device events
+//! carry ids, names, dates, fingerprints and statuses only.
+
+use crate::state::{SharedCore, uerr};
+use crate::{Event, Settings, devices};
+use aemu_adb::Adb;
+use aemu_avd::DeviceKind;
+use aemu_certs::{
+    CertCurrency, CertError, CertRef, CertStatus, CertStore, DeviceCert, DeviceCertState,
+    ExportPassword, Identity, IdentityId, IdentityStatus, InstallPlan, MountMode, PublicFormat,
+    TrustStore,
+};
+use aemu_emulator::RunState;
+use aemu_platform::KeyStoreError;
+use aemu_sdk::UserError;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A certificate identity or device trust command (`Command::Certs`).
+/// Identities are named by their id; devices by their AVD id.
+#[derive(Debug, Clone)]
+pub enum CertCommand {
+    /// Answered with `Event::Identities`.
+    List,
+    /// A new identity with this name. The first one (or one made while the
+    /// default is no longer active) becomes the default.
+    Create(String),
+    Rename {
+        id: String,
+        name: String,
+    },
+    /// The identity devices use unless they have their own (active only).
+    /// Running Research devices that follow the default are updated.
+    SetDefault(String),
+    /// Gives a device its own identity (`None`: back to the default). A
+    /// running Research device is updated at once.
+    AssignDevice {
+        device: String,
+        identity: Option<String>,
+    },
+    /// Replaces an active identity with a new one of the same name, which
+    /// takes its place as default and on devices; running Research devices
+    /// are updated.
+    Rotate(String),
+    /// Withdraws an identity (its key is deleted) and removes its
+    /// certificate from running Research devices.
+    Revoke(String),
+    /// Deletes a rotated or revoked identity.
+    Remove(String),
+    /// Writes the public certificate to `dest` (a new file).
+    ExportPublic {
+        id: String,
+        format: PublicFormat,
+        dest: PathBuf,
+    },
+    /// Writes key and certificate as password-protected PKCS#12 to `dest`
+    /// (a new file), after the UI showed `PKCS12_WARNING`.
+    ExportPkcs12 {
+        id: String,
+        password: ExportPassword,
+        dest: PathBuf,
+    },
+    /// Installs the device's certificate again (Research devices), making
+    /// a default identity first if there is none.
+    Install(String),
+    /// Checks a device's trust (answered with `Event::DeviceCert`).
+    Check(String),
+    /// Checks trust through the browser; needs the proxy (a later task).
+    Verify(String),
+    /// Play Store devices: copies the certificate into the device's
+    /// Download folder and opens the security settings, for the guided
+    /// user-CA install.
+    PlayGuide(String),
+}
+
+/// An identity as the UI lists it. Holds no key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityView {
+    pub id: String,
+    pub name: String,
+    /// Creation date, `yyyy-mm-dd` (UTC).
+    pub created: String,
+    /// The certificate's expiry date, `yyyy-mm-dd` (UTC).
+    pub expires: String,
+    /// SHA-256 of the certificate, 64 lower-hex digits.
+    pub fingerprint: String,
+    pub status: IdentityStatus,
+    /// It is the default identity.
+    pub is_default: bool,
+    /// The devices that chose it themselves (`AssignDevice`), not those
+    /// that follow the default.
+    pub devices: Vec<String>,
+}
+
+/// The identity device `device` uses: its own choice, else the default.
+pub fn identity_for<'a>(settings: &'a Settings, device: &str) -> Option<&'a str> {
+    settings
+        .device_identities
+        .get(device)
+        .or(settings.default_identity.as_ref())
+        .map(String::as_str)
+}
+
+/// Where certificates are pushed before the install script stages them.
+const PUSH_DIR: &str = "/data/local/tmp/aemu-ca";
+/// Where the guided Play Store install leaves the certificate.
+const DOWNLOAD_DIR: &str = "/sdcard/Download";
+/// Status of a Play Store device until Verify.
+const USE_VERIFY: &str = "Use Verify to check";
+/// The answer to Verify until the proxy can check (Task 9).
+const NEEDS_PROXY: &str = "Turn the proxy on to verify";
+/// Output caps of the device scripts, above what their parsers accept so
+/// the parser reports an overlong answer.
+const STATUS_CAP: usize = 512 * 1024 + 1024;
+const INJECT_CAP: usize = 8 * 1024 + 1024;
+const STATUS_TIMEOUT: Duration = Duration::from_secs(60);
+/// An install binds the store into every app process.
+const INJECT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Handles certificate commands in arrival order.
+pub(crate) async fn worker(
+    core: SharedCore,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<CertCommand>,
+) {
+    while let Some(cmd) = rx.recv().await {
+        handle(&core, cmd).await;
+    }
+}
+
+async fn handle(core: &SharedCore, cmd: CertCommand) {
+    match cmd {
+        CertCommand::List => emit_identities(core).await,
+        CertCommand::Create(name) => {
+            report(core, None, create(core, name).await);
+            emit_identities(core).await;
+        }
+        CertCommand::Rename { id, name } => {
+            let r = with_id(&id).map(|id| store(core, move |s| s.rename(&id, &name)));
+            let r = match r {
+                Ok(fut) => fut
+                    .await
+                    .map_err(|e| cert_error("Couldn't rename the identity", &e)),
+                Err(e) => Err(e),
+            };
+            report(core, None, r);
+            emit_identities(core).await;
+        }
+        CertCommand::SetDefault(id) => {
+            let r = set_default(core, id).await;
+            let changed = r.is_ok();
+            report(core, None, r);
+            emit_identities(core).await;
+            if changed {
+                update_running(core, false);
+            }
+        }
+        CertCommand::AssignDevice { device, identity } => {
+            let r = assign_device(core, &device, identity).await;
+            let changed = r.is_ok();
+            report(core, Some(&device), r);
+            emit_identities(core).await;
+            if changed && core.state_of(&device) == RunState::Running {
+                spawn_device(core, &device, Apply::IfNeeded);
+            }
+        }
+        CertCommand::Rotate(id) => {
+            let r = rotate(core, id).await;
+            report(core, None, r);
+            emit_identities(core).await;
+            update_running(core, false);
+        }
+        CertCommand::Revoke(id) => {
+            let r = match with_id(&id) {
+                Ok(id) => store(core, move |s| s.revoke(&id))
+                    .await
+                    .map_err(|e| cert_error("Couldn't revoke the identity", &e)),
+                Err(e) => Err(e),
+            };
+            report(core, None, r);
+            emit_identities(core).await;
+            // Also after a failure: whatever the store says now is applied.
+            update_running(core, true);
+        }
+        CertCommand::Remove(id) => {
+            let r = remove(core, id).await;
+            report(core, None, r);
+            emit_identities(core).await;
+        }
+        CertCommand::ExportPublic { id, format, dest } => {
+            let r = export(core, &id, dest, "Certificate", move |s, id, dest| {
+                aemu_certs::export_public(s, id, format, dest)
+            })
+            .await;
+            report(core, None, r);
+        }
+        CertCommand::ExportPkcs12 { id, password, dest } => {
+            let r = export(
+                core,
+                &id,
+                dest,
+                "Certificate and private key",
+                move |s, id, dest| aemu_certs::export_pkcs12(s, id, &password, dest),
+            )
+            .await;
+            report(core, None, r);
+        }
+        CertCommand::Install(device) => {
+            let r = ensure_identity(core, &device).await;
+            report(core, Some(&device), r.map(|_| ()));
+            spawn_device(core, &device, Apply::Always);
+        }
+        CertCommand::Check(device) => spawn_device(core, &device, Apply::CheckOnly),
+        CertCommand::Verify(device) => {
+            let identity = identity_for(&core.settings(), &device).map(str::to_owned);
+            emit_status(
+                core,
+                &device,
+                (
+                    CertStatus::Unknown(NEEDS_PROXY.into()),
+                    CertCurrency::Current,
+                ),
+                identity,
+                None,
+            );
+        }
+        CertCommand::PlayGuide(device) => {
+            let c = core.clone();
+            tokio::spawn(async move {
+                if let Err(e) = play_guide(&c, &device).await {
+                    failed(&c, Some(&device), e);
+                }
+            });
+        }
+    }
+}
+
+/// Sends `r`'s error, if any, as `Event::CertFailed`.
+fn report(core: &SharedCore, device: Option<&str>, r: Result<(), UserError>) {
+    if let Err(e) = r {
+        failed(core, device, e);
+    }
+}
+
+fn failed(core: &SharedCore, device: Option<&str>, error: UserError) {
+    tracing::warn!(device, title = %error.title, details = %error.details, "certificate error");
+    core.emit(Event::CertFailed {
+        device: device.map(str::to_owned),
+        error,
+    });
+}
+
+/// Runs `f` on the identity store on a blocking thread, opening the store
+/// first if needed. After a failure the store is read again from disk, so
+/// what is listed next is what was saved.
+async fn store<T: Send + 'static>(
+    core: &SharedCore,
+    f: impl FnOnce(&mut CertStore) -> Result<T, CertError> + Send + 'static,
+) -> Result<T, CertError> {
+    let c = core.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut guard = c.certs.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(CertStore::open(&c.paths.certs, c.keys.clone())?);
+        }
+        let Some(s) = guard.as_mut() else {
+            return Err(CertError::Io("The certificate store isn't open".into()));
+        };
+        let result = f(s);
+        if result.is_err() {
+            *guard = CertStore::open(&c.paths.certs, c.keys.clone()).ok();
+        }
+        result
+    })
+    .await
+    .map_err(|e| CertError::Io(e.to_string()))?
+}
+
+/// A user-facing error for a failed certificate action.
+fn cert_error(title: &str, e: &CertError) -> UserError {
+    let next = match e {
+        CertError::Keystore(KeyStoreError::Denied) => {
+            "Allow access to the key store when asked, then try again."
+        }
+        CertError::Keystore(_) => "Check that the key store is available, then try again.",
+        CertError::KeyMissing => "Rotate or revoke this identity.",
+        CertError::NotActive => "Choose an active identity.",
+        CertError::Expired => "Rotate it to make a new one.",
+        CertError::NotFound => "The list has been refreshed; choose an identity from it.",
+        CertError::StillActive => "Rotate or revoke it first.",
+        CertError::InvalidName(_) => "Choose another name.",
+        CertError::Io(_) => "Check that the app's data folder is writable.",
+        CertError::Parse(_) => "See Details for the cause.",
+    };
+    uerr(title, next, e.to_string())
+}
+
+fn with_id(id: &str) -> Result<IdentityId, UserError> {
+    IdentityId::parse(id).ok_or_else(|| cert_error("Unknown identity", &CertError::NotFound))
+}
+
+/// The identities as the UI lists them.
+fn views(list: &[Identity], settings: &Settings) -> Vec<IdentityView> {
+    list.iter()
+        .map(|i| {
+            let id = i.id.as_str();
+            IdentityView {
+                id: id.to_owned(),
+                name: i.name.clone(),
+                created: i.created.date().to_string(),
+                expires: i.expires.date().to_string(),
+                fingerprint: i.fingerprint_sha256.clone(),
+                status: i.status,
+                is_default: settings.default_identity.as_deref() == Some(id),
+                devices: settings
+                    .device_identities
+                    .iter()
+                    .filter(|(_, v)| v.as_str() == id)
+                    .map(|(d, _)| d.clone())
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+async fn list(core: &SharedCore) -> Result<Vec<Identity>, CertError> {
+    store(core, |s| Ok(s.list().to_vec())).await
+}
+
+async fn emit_identities(core: &SharedCore) {
+    match list(core).await {
+        Ok(list) => core.emit(Event::Identities(views(&list, &core.settings()))),
+        Err(e) => failed(
+            core,
+            None,
+            cert_error("Couldn't read the certificate identities", &e),
+        ),
+    }
+}
+
+/// Whether `id` names an active identity in `list`.
+fn is_active(list: &[Identity], id: &str) -> bool {
+    list.iter()
+        .any(|i| i.id.as_str() == id && i.status == IdentityStatus::Active)
+}
+
+/// Changes the identity choices in the settings in use and on disk. Saved
+/// first, applied after, under the settings write lock (so a settings save
+/// that starts later sees them).
+async fn change_settings(
+    core: &SharedCore,
+    change: impl FnOnce(&mut Settings),
+) -> Result<(), UserError> {
+    let _writing = core.settings_write.lock().await;
+    let before = core.settings();
+    let mut next = before.clone();
+    change(&mut next);
+    if next == before {
+        return Ok(());
+    }
+    let (path, to_save) = (core.paths.settings_file.clone(), next.clone());
+    tokio::task::spawn_blocking(move || to_save.save(&path))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()))
+        .map_err(|details| {
+            uerr(
+                "Couldn't save the certificate choice",
+                "Check that the app's data folder is writable.",
+                details,
+            )
+        })?;
+    *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    Ok(())
+}
+
+/// Makes `id` the default when there is no active default.
+async fn default_if_none(core: &SharedCore, id: &str, list: &[Identity]) -> Result<(), UserError> {
+    let current = core.settings().default_identity;
+    if current.as_deref().is_some_and(|d| is_active(list, d)) {
+        return Ok(());
+    }
+    let id = id.to_owned();
+    change_settings(core, move |s| s.default_identity = Some(id)).await
+}
+
+async fn create(core: &SharedCore, name: String) -> Result<(), UserError> {
+    let (id, list) = store(core, move |s| {
+        let id = s.create(&name)?;
+        Ok((id, s.list().to_vec()))
+    })
+    .await
+    .map_err(|e| cert_error("Couldn't create the identity", &e))?;
+    default_if_none(core, id.as_str(), &list).await
+}
+
+async fn set_default(core: &SharedCore, id: String) -> Result<(), UserError> {
+    let list = list(core)
+        .await
+        .map_err(|e| cert_error("Couldn't change the default identity", &e))?;
+    if !is_active(&list, &id) {
+        return Err(cert_error(
+            "Couldn't change the default identity",
+            &CertError::NotActive,
+        ));
+    }
+    change_settings(core, move |s| s.default_identity = Some(id)).await
+}
+
+async fn assign_device(
+    core: &SharedCore,
+    device: &str,
+    identity: Option<String>,
+) -> Result<(), UserError> {
+    let title = "Couldn't change the device's identity";
+    if !crate::settings::valid_device_id(device) {
+        return Err(uerr(title, "Choose a device from the list.", ""));
+    }
+    devices::find_avd(core, device)?;
+    if let Some(id) = &identity {
+        let list = list(core).await.map_err(|e| cert_error(title, &e))?;
+        if !is_active(&list, id) {
+            return Err(cert_error(title, &CertError::NotActive));
+        }
+    }
+    let key = device.to_owned();
+    change_settings(core, move |s| match identity {
+        Some(id) => {
+            s.device_identities.insert(key, id);
+        }
+        None => {
+            s.device_identities.remove(&key);
+        }
+    })
+    .await
+}
+
+async fn rotate(core: &SharedCore, id: String) -> Result<(), UserError> {
+    let title = "Couldn't rotate the identity";
+    let old = with_id(&id)?;
+    let (new, cleanup) = store(core, move |s| {
+        let name = s
+            .list()
+            .iter()
+            .find(|i| i.id == old)
+            .map(|i| i.name.clone())
+            .ok_or(CertError::NotFound)?;
+        match s.rotate(&old) {
+            Ok(new) => Ok((new, None)),
+            Err(e) => {
+                // The rotation may be saved with only the old key's delete
+                // failed: then the new identity exists and takes over.
+                let rotated = s
+                    .list()
+                    .iter()
+                    .any(|i| i.id == old && i.status == IdentityStatus::Rotated);
+                let new = s
+                    .list()
+                    .iter()
+                    .find(|i| i.status == IdentityStatus::Active && i.name == name && i.id != old)
+                    .map(|i| i.id.clone());
+                match new {
+                    Some(new) if rotated => Ok((new, Some(e))),
+                    _ => Err(e),
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| cert_error(title, &e))?;
+    let (old, new) = (id, new.as_str().to_owned());
+    change_settings(core, move |s| {
+        if s.default_identity.as_deref() == Some(old.as_str()) {
+            s.default_identity = Some(new.clone());
+        }
+        for v in s.device_identities.values_mut() {
+            if *v == old {
+                v.clone_from(&new);
+            }
+        }
+    })
+    .await?;
+    match cleanup {
+        None => Ok(()),
+        Some(e) => Err(uerr(
+            "The old identity's key couldn't be deleted",
+            "It can't sign any more. Remove the rotated identity to delete its key.",
+            e.to_string(),
+        )),
+    }
+}
+
+async fn remove(core: &SharedCore, id: String) -> Result<(), UserError> {
+    let parsed = with_id(&id)?;
+    store(core, move |s| s.remove(&parsed))
+        .await
+        .map_err(|e| cert_error("Couldn't remove the identity", &e))?;
+    change_settings(core, move |s| {
+        if s.default_identity.as_deref() == Some(id.as_str()) {
+            s.default_identity = None;
+        }
+        s.device_identities.retain(|_, v| *v != id);
+    })
+    .await
+}
+
+async fn export(
+    core: &SharedCore,
+    id: &str,
+    dest: PathBuf,
+    what: &str,
+    write: impl FnOnce(&CertStore, &IdentityId, &std::path::Path) -> Result<(), CertError>
+    + Send
+    + 'static,
+) -> Result<(), UserError> {
+    let parsed = with_id(id)?;
+    let to = dest.clone();
+    store(core, move |s| write(s, &parsed, &to))
+        .await
+        .map_err(|e| cert_error("Couldn't export the certificate", &e))?;
+    core.emit(Event::Saved {
+        what: what.to_owned(),
+        path: dest,
+    });
+    Ok(())
+}
+
+/// The device's identity; when it has none, the store's first active one
+/// (created as "Default" when there is none) becomes the default. For
+/// explicit user actions only.
+async fn ensure_identity(core: &SharedCore, device: &str) -> Result<String, UserError> {
+    if let Some(id) = identity_for(&core.settings(), device) {
+        return Ok(id.to_owned());
+    }
+    let (id, list) = store(core, |s| {
+        let id = s.ensure_default()?;
+        Ok((id, s.list().to_vec()))
+    })
+    .await
+    .map_err(|e| cert_error("Couldn't create the default identity", &e))?;
+    default_if_none(core, id.as_str(), &list).await?;
+    Ok(id.as_str().to_owned())
+}
+
+/// What a device task does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Apply {
+    /// Only check and report.
+    CheckOnly,
+    /// Install when the device doesn't trust its identity's certificate as
+    /// a system CA, or still holds certificates of ours it shouldn't.
+    IfNeeded,
+    /// Install in any case (a manual re-apply).
+    Always,
+}
+
+/// A device came up (started, attached, or a snapshot was loaded): when it
+/// has an identity, a Research device is checked after boot and its
+/// certificate installed if needed; a Play Store device is reported as
+/// unknown until Verify. Runs in the background.
+pub(crate) fn on_device_up(core: &SharedCore, id: &str) {
+    if identity_for(&core.settings(), id).is_none() {
+        return;
+    }
+    let (core, id) = (core.clone(), id.to_owned());
+    tokio::spawn(async move {
+        if let Err(e) = device_up(&core, &id).await
+            // A device that stopped meanwhile needs no message.
+            && core.state_of(&id) == RunState::Running
+        {
+            failed(&core, Some(&id), e);
+        }
+    });
+}
+
+async fn device_up(core: &SharedCore, id: &str) -> Result<(), UserError> {
+    if devices::find_avd(core, id)?.meta.kind == DeviceKind::Research {
+        let (adb, serial, _) = crate::tools::plain_target(core, id).await?;
+        adb.wait_boot_completed(&serial, core.knobs.boot_timeout)
+            .await
+            .map_err(|e| {
+                uerr(
+                    format!("Couldn't check the certificate on {}", core.name_of(id)),
+                    "Android didn't finish starting. Use Install when it has.",
+                    e.to_string(),
+                )
+            })?;
+    }
+    device_task(core, id, Apply::IfNeeded).await
+}
+
+/// Runs a device task in the background, reporting its error.
+fn spawn_device(core: &SharedCore, id: &str, apply: Apply) {
+    let (core, id) = (core.clone(), id.to_owned());
+    tokio::spawn(async move {
+        if let Err(e) = device_task(&core, &id, apply).await {
+            failed(&core, Some(&id), e);
+        }
+    });
+}
+
+/// Updates the running devices after an identity change: Research devices
+/// with an identity (`all`: every Research device, so a revoked
+/// certificate goes from devices that no longer use it too).
+fn update_running(core: &SharedCore, all: bool) {
+    let settings = core.settings();
+    let running: Vec<String> = core
+        .live()
+        .iter()
+        .filter(|(_, l)| l.state == RunState::Running)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in running {
+        if all || identity_for(&settings, &id).is_some() {
+            let core = core.clone();
+            tokio::spawn(async move {
+                let research = devices::find_avd(&core, &id)
+                    .is_ok_and(|a| a.meta.kind == DeviceKind::Research);
+                if research && let Err(e) = device_task(&core, &id, Apply::IfNeeded).await {
+                    failed(&core, Some(&id), e);
+                }
+            });
+        }
+    }
+}
+
+/// One certificate check or install at a time per device.
+fn device_lock(core: &SharedCore, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    core.cert_ops
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(id.to_owned())
+        .or_default()
+        .clone()
+}
+
+/// An identity's certificate, checked for a device.
+struct Known {
+    id: IdentityId,
+    status: IdentityStatus,
+    cert: DeviceCert,
+}
+
+/// Every identity's certificate (one whose file can't be read is left out
+/// and logged).
+fn known_certs(s: &CertStore) -> Vec<Known> {
+    s.list()
+        .iter()
+        .filter_map(|i| {
+            let cert = s
+                .cert_pem(&i.id)
+                .and_then(|pem| aemu_certs::device_cert(pem.as_bytes()));
+            match cert {
+                Ok(cert) => Some(Known {
+                    id: i.id.clone(),
+                    status: i.status,
+                    cert,
+                }),
+                Err(e) => {
+                    tracing::warn!(identity = %i.id, "certificate unusable: {e}");
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// Checks a device's trust and, as `apply` says, installs its identity's
+/// certificate (removing ours that it shouldn't hold), then reports it.
+async fn device_task(core: &SharedCore, id: &str, apply: Apply) -> Result<(), UserError> {
+    let lock = device_lock(core, id);
+    let _one = lock.lock().await;
+    let avd = devices::find_avd(core, id)?;
+    let identity = identity_for(&core.settings(), id).map(str::to_owned);
+    if avd.meta.kind == DeviceKind::PlayStore {
+        if apply == Apply::Always {
+            return Err(uerr(
+                "Play Store devices can't get a system certificate",
+                "Use the guided install, or a Research device.",
+                crate::NO_ROOT,
+            ));
+        }
+        emit_status(
+            core,
+            id,
+            (
+                CertStatus::Unknown(USE_VERIFY.into()),
+                CertCurrency::Current,
+            ),
+            identity,
+            None,
+        );
+        return Ok(());
+    }
+    let title = format!("Couldn't check the certificate on {}", core.name_of(id));
+    let t = crate::tools::target(core, id).await?;
+    t.require_root()?;
+    let known = store(core, |s| Ok(known_certs(s)))
+        .await
+        .map_err(|e| cert_error(&title, &e))?;
+    let mine = identity.as_deref().and_then(|i| {
+        known
+            .iter()
+            .find(|k| k.id.as_str() == i && k.status == IdentityStatus::Active)
+    });
+    let mut detail = match (&identity, mine) {
+        (None, _) => Some("No certificate identity is chosen for this device".to_owned()),
+        (Some(i), None) => Some(match known.iter().find(|k| k.id.as_str() == i) {
+            Some(k) if k.status == IdentityStatus::Revoked => {
+                "This device's identity is revoked; choose another".to_owned()
+            }
+            Some(_) => "This device's identity was rotated; choose another".to_owned(),
+            None => "This device's identity no longer exists; choose another".to_owned(),
+        }),
+        _ => None,
+    };
+    let names: Vec<String> = known
+        .iter()
+        .map(|k| format!("{}.0", k.cert.subject_hash))
+        .collect();
+    let state = run_status(&t.adb, &t.serial, &names, &title).await?;
+    let (mut result, wanted) = evaluate(&state, &known, mine);
+    let extra = state
+        .ours
+        .iter()
+        .any(|n| !wanted.iter().any(|w| &w.file_name == n));
+    let install = match apply {
+        Apply::CheckOnly => false,
+        Apply::IfNeeded => {
+            extra
+                || (mine.is_some()
+                    && result
+                        != (
+                            CertStatus::Trusted(TrustStore::System),
+                            CertCurrency::Current,
+                        ))
+        }
+        Apply::Always => mine.is_some() || extra,
+    };
+    if install {
+        let (mount, note) = MountMode::for_api_level(&avd.api_level());
+        if let Some(note) = note {
+            detail = Some(note.to_owned());
+        }
+        let push = mine.map(|k| k.cert.bytes.as_slice());
+        inject(core, id, &t.adb, &t.serial, mount, push, wanted).await?;
+        let state = run_status(&t.adb, &t.serial, &names, &title).await?;
+        result = evaluate(&state, &known, mine).0;
+    }
+    emit_status(core, id, result, identity, detail);
+    Ok(())
+}
+
+/// The device's trust and the certificates it should hold.
+fn evaluate(
+    state: &DeviceCertState,
+    known: &[Known],
+    mine: Option<&Known>,
+) -> ((CertStatus, CertCurrency), Vec<CertRef>) {
+    let as_ref = |k: &Known| {
+        k.cert
+            .as_ref_named(aemu_certs::cert_file_name(&k.cert.subject_hash, state))
+    };
+    let refs: Vec<(CertRef, IdentityStatus)> =
+        known.iter().map(|k| (as_ref(k), k.status)).collect();
+    let wanted: Vec<CertRef> = mine.map(as_ref).into_iter().collect();
+    // Without an identity of its own, nothing is "current".
+    let none = CertRef {
+        file_name: String::new(),
+        sha256: String::new(),
+    };
+    let active = wanted.first().unwrap_or(&none);
+    (aemu_certs::evaluate(state, active, &refs), wanted)
+}
+
+/// Runs `status.sh` (root) and parses its answer.
+async fn run_status(
+    adb: &Adb,
+    serial: &str,
+    names: &[String],
+    title: &str,
+) -> Result<DeviceCertState, UserError> {
+    let out = run_script(
+        adb,
+        serial,
+        aemu_certs::status_args(names, &crate::tools::fresh_marker()),
+        STATUS_CAP,
+        STATUS_TIMEOUT,
+    )
+    .await
+    .map_err(|details| uerr(title, "Restart the device and try again.", details))?;
+    aemu_certs::parse_status(&out).map_err(|e| cert_error(title, &e))
+}
+
+/// Runs a device script given as `sh -c` arguments ending in a marker
+/// (`args[5]` for the install script, `args[4]` for the status script: the
+/// marker is the first argument after the `sh` placeholder, or the second
+/// after a mode). Returns its output without the marker.
+async fn run_script(
+    adb: &Adb,
+    serial: &str,
+    args: Vec<String>,
+    cap: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let marker = script_marker(&args).ok_or("no marker in the script arguments")?;
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    // `exec-out` has no exit status: a failed install still prints its
+    // steps and the marker, which say what happened.
+    let out = adb
+        .exec_out_bytes(serial, &argv, cap, timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    if out.truncated {
+        return Err("the device printed too much".into());
+    }
+    crate::tools::read_marked(out.bytes, &marker).ok_or_else(|| {
+        "the device didn't run the script (no root, or the shell refused it)".to_owned()
+    })
+}
+
+/// The marker of a script's arguments: the argument after the `sh`
+/// placeholder (status) or after the mode that follows it (install).
+fn script_marker(args: &[String]) -> Option<String> {
+    let after = args.get(4)?;
+    let marker = if matches!(after.as_str(), "classic" | "bind" | "rbind") {
+        args.get(5)?
+    } else {
+        after
+    };
+    Some(marker.clone())
+}
+
+/// Pushes `push` (the bytes of the first `wanted` certificate, when the
+/// device should hold one) and runs the install script. A failed step is the error, in words.
+async fn inject(
+    core: &SharedCore,
+    id: &str,
+    adb: &Adb,
+    serial: &str,
+    mount: MountMode,
+    push: Option<&[u8]>,
+    wanted: Vec<CertRef>,
+) -> Result<(), UserError> {
+    let title = format!("Couldn't install the certificate on {}", core.name_of(id));
+    let again = "Restart the device and try again.";
+    if let Some(bytes) = push
+        && let Some(cert) = wanted.first()
+    {
+        adb.shell(serial, &["mkdir", "-p", PUSH_DIR])
+            .await
+            .map_err(|e| uerr(&title, again, e.to_string()))?;
+        adb.push_bytes(serial, &cert.file_name, bytes, PUSH_DIR)
+            .await
+            .map_err(|e| uerr(&title, again, e.to_string()))?;
+    }
+    let plan = InstallPlan { mount, wanted };
+    let args = aemu_certs::inject_args(&plan, &crate::tools::fresh_marker());
+    let out = run_script(adb, serial, args, INJECT_CAP, INJECT_TIMEOUT)
+        .await
+        .map_err(|details| uerr(&title, again, details))?;
+    let report = aemu_certs::parse_inject_output(&out).map_err(|e| cert_error(&title, &e))?;
+    match report.failed {
+        None => Ok(()),
+        Some(step) => {
+            let mut details = step_text(&step);
+            if report.rollback_failed {
+                details.push_str(
+                    ". The device's certificate store may be incomplete until it restarts.",
+                );
+            }
+            Err(uerr(&title, again, details))
+        }
+    }
+}
+
+/// What failed, in words, for an install step the script names.
+fn step_text(step: &str) -> String {
+    let text = match step {
+        "check arguments" => "The install script refused its arguments",
+        "check root" => "The install script didn't run as root",
+        "prepare staging" => "Couldn't prepare the private staging folder",
+        "stage certificates" => "Couldn't stage the pushed certificate",
+        "check staged hashes" => "The pushed certificate changed before it was staged",
+        "remove pushed copies" => "Couldn't remove the pushed copy",
+        "check nsenter" => "The device has no nsenter",
+        "check conscrypt" => "The device has no Conscrypt certificate folder",
+        "read label" => "Couldn't read the certificate folder's label",
+        "unmount stale copy" => "Couldn't unmount an old certificate folder",
+        "copy system certificates" => "Couldn't copy the system certificates",
+        "mount tmpfs" => "Couldn't mount the certificate folder",
+        "restore system certificates" => "Couldn't restore the system certificates",
+        "check tmpfs" => "The certificate folder wasn't mounted",
+        "check free names" => "A system certificate already uses the certificate's file name",
+        "update list" | "write list" => "Couldn't write the list of installed certificates",
+        "remove old certificates" => "Couldn't remove an old certificate",
+        "copy certificates" => "Couldn't copy the certificate",
+        "check copied hashes" => "The copied certificate didn't match",
+        "set labels" => "Couldn't set the certificates' security labels",
+        "bind shell" => "Couldn't bind the certificate folder for the shell",
+        "find zygote" => "Couldn't find zygote",
+        "bind apps" => "Couldn't bind the certificate folder into running apps",
+        other => {
+            return match other.strip_prefix("bind ") {
+                Some(process) => format!("Couldn't bind the certificate folder into {process}"),
+                None => format!("The install step \"{other}\" failed"),
+            };
+        }
+    };
+    text.to_owned()
+}
+
+fn emit_status(
+    core: &SharedCore,
+    device: &str,
+    (status, currency): (CertStatus, CertCurrency),
+    identity: Option<String>,
+    detail: Option<String>,
+) {
+    core.emit(Event::DeviceCert {
+        device: device.to_owned(),
+        status,
+        currency,
+        identity,
+        detail,
+    });
+}
+
+/// The guided user-CA install: the certificate into the device's Download
+/// folder, then the security settings opened.
+async fn play_guide(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let title = "Couldn't prepare the certificate install";
+    let identity = ensure_identity(core, device).await?;
+    let parsed = with_id(&identity)?;
+    let (name, pem) = store(core, move |s| {
+        let name = s
+            .list()
+            .iter()
+            .find(|i| i.id == parsed)
+            .map(|i| i.name.clone())
+            .ok_or(CertError::NotFound)?;
+        Ok((name, s.cert_pem(&parsed)?))
+    })
+    .await
+    .map_err(|e| cert_error(title, &e))?;
+    let file = guide_file_name(&name);
+    let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
+    let again = "Wait until the device has fully started, then try again.";
+    adb.push_bytes(&serial, &file, pem.as_bytes(), DOWNLOAD_DIR)
+        .await
+        .map_err(|e| uerr(title, again, e.to_string()))?;
+    adb.shell(
+        &serial,
+        &["am", "start", "-a", "android.settings.SECURITY_SETTINGS"],
+    )
+    .await
+    .map_err(|e| uerr(title, again, e.to_string()))?;
+    emit_status(
+        core,
+        device,
+        (
+            CertStatus::Unknown(USE_VERIFY.into()),
+            CertCurrency::Current,
+        ),
+        Some(identity),
+        Some(format!("The certificate is in Download as {file}")),
+    );
+    Ok(())
+}
+
+/// `AndroidEmulator-CA-<name>.crt` with every character of the name other
+/// than ASCII letters, digits, `-` and `_` made a `-`.
+fn guide_file_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .take(aemu_certs::NAME_MAX_CHARS)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("AndroidEmulator-CA-{safe}.crt")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_choice_overrides_the_default() {
+        let mut s = Settings::default();
+        assert_eq!(identity_for(&s, "dev"), None);
+        s.default_identity = Some("aaaaaaaaaaaaaaaa".into());
+        assert_eq!(identity_for(&s, "dev"), Some("aaaaaaaaaaaaaaaa"));
+        s.device_identities
+            .insert("dev".into(), "bbbbbbbbbbbbbbbb".into());
+        assert_eq!(identity_for(&s, "dev"), Some("bbbbbbbbbbbbbbbb"));
+        assert_eq!(identity_for(&s, "other"), Some("aaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn every_failed_step_has_words() {
+        assert_eq!(
+            step_text("bind zygote64"),
+            "Couldn't bind the certificate folder into zygote64"
+        );
+        for line in aemu_testkit::fixtures::INJECT_OUT_API36_OK.lines() {
+            if let Some(step) = line.strip_prefix("ok ") {
+                assert!(!step_text(step).contains("install step"), "{step}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_marker_is_found_in_both_scripts() {
+        let plan = InstallPlan {
+            mount: MountMode::ApexRbind,
+            wanted: vec![],
+        };
+        let args = aemu_certs::inject_args(&plan, "0123456789abcdef");
+        assert_eq!(script_marker(&args).as_deref(), Some("0123456789abcdef"));
+        let args = aemu_certs::status_args(&["92fe6ff2.0".into()], "fedcba9876543210");
+        assert_eq!(script_marker(&args).as_deref(), Some("fedcba9876543210"));
+    }
+
+    #[test]
+    fn guide_file_names_are_plain() {
+        assert_eq!(
+            guide_file_name("Client A/B ü"),
+            "AndroidEmulator-CA-Client-A-B--.crt"
+        );
+        assert!(aemu_adb::valid_entry_name(&guide_file_name("Lab")));
+    }
+}

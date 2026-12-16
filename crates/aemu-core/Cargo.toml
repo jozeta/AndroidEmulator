@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 aemu-adb = { path = "../aemu-adb" }
 aemu-avd = { path = "../aemu-avd" }
+aemu-certs = { path = "../aemu-certs" }
 aemu-emulator = { path = "../aemu-emulator" }
 aemu-platform = { path = "../aemu-platform" }
 aemu-sdk = { path = "../aemu-sdk" }

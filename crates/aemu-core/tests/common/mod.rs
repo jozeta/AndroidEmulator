@@ -25,6 +25,8 @@ pub struct Harness {
     pub adb_port: u16,
     pub handle: Option<CoreHandle>,
     pub seen: Vec<Event>,
+    /// The key store every core of this harness gets (never the OS one).
+    pub keys: std::sync::Arc<aemu_platform::MemoryKeyStore>,
 }
 
 fn free_port() -> Option<u16> {
@@ -70,6 +72,7 @@ impl Harness {
             adb_port,
             handle: None,
             seen: vec![],
+            keys: std::sync::Arc::new(aemu_platform::MemoryKeyStore::new()),
         }
     }
 
@@ -100,6 +103,7 @@ impl Harness {
             pick_ports: Some(Box::new(os_ports)),
             screen_poll_interval: Duration::from_millis(50),
             exports_dir: Some(self.exports()),
+            keystore: Some(self.keys.clone()),
         }
     }
 
@@ -199,7 +203,8 @@ impl Harness {
     /// rules a Research device needs to become root. Call before `start`.
     pub fn with_adb(&self, rules: &[AdbRule]) {
         let mut all = vec![
-            AdbRule::ok("*\" root\"*", "restarting adbd as root\n"),
+            // `adb ... root` ends with it (a device script may contain " root").
+            AdbRule::ok("*\" root\"", "restarting adbd as root\n"),
             AdbRule::ok("*\"'id' '-u'\"*", "0\n"),
         ];
         all.extend(rules.iter().cloned());
@@ -374,6 +379,12 @@ impl Attached {
 
     /// Attaches with the emulator's rotation sensor at `z` degrees.
     pub fn with_sensor(rules: &[AdbRule], z: f32) -> Attached {
+        Attached::prepared(rules, z, |_, _| {})
+    }
+
+    /// [`Attached::with_sensor`] that runs `prepare(harness, device id)`
+    /// before the core starts (to write settings or certificates).
+    pub fn prepared(rules: &[AdbRule], z: f32, prepare: impl FnOnce(&Harness, &str)) -> Attached {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (port, fake, _task) = rt.block_on(fake_grpc::start(TOKEN));
         *fake.rotation_z.lock().unwrap() = z;
@@ -392,6 +403,7 @@ impl Attached {
             &id,
             &format!("port.serial=5554\ngrpc.port={port}\ngrpc.token={TOKEN}\n"),
         );
+        prepare(&h, &id);
         let mut opts = h.options(RUN_FOREVER);
         opts.skip_grpc = false;
         h.start(opts);

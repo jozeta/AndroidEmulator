@@ -25,7 +25,9 @@ pub(crate) use dbcopy::{DbCopy, STALE_DB_AGE, copies_dir, sweep_stale_copies};
 mod files;
 mod flow;
 pub use files::MAX_SAVED_TEXT_BYTES;
-pub(crate) use files::{STALE_PULL_AGE, create_private_dir, make_private, sweep_stale_pulls};
+pub(crate) use files::{
+    STALE_PULL_AGE, create_private_dir, fresh_marker, make_private, read_marked, sweep_stale_pulls,
+};
 pub use flow::Credit;
 mod logcat;
 mod processes;

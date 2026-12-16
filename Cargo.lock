@@ -210,6 +210,7 @@ version = "0.3.0"
 dependencies = [
  "aemu-adb",
  "aemu-avd",
+ "aemu-certs",
  "aemu-emulator",
  "aemu-platform",
  "aemu-sdk",

@@ -303,6 +303,9 @@ impl ViewState {
                 }
                 self.push_error(e);
             }
+            // Shown by the certificate settings (a later task).
+            Event::Identities(_) | Event::DeviceCert { .. } => {}
+            Event::CertFailed { error, .. } => self.push_error(error),
             Event::Accel(status) => self.accel = AccelState::Known(status),
             Event::QuitReady => {
                 self.quit.core_ready();

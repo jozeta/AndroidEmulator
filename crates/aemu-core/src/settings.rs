@@ -3,6 +3,7 @@
 use crate::logquery::MAX_QUERY_CHARS;
 use aemu_sdk::{Channel, UserError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -23,6 +24,11 @@ pub const MAX_PANEL_WIDTH: u16 = 1000;
 pub const MAX_SAVED_FILTERS: usize = 50;
 /// The longest saved filter name, in characters.
 const MAX_FILTER_NAME_CHARS: usize = 40;
+
+/// The most per-device identity choices kept.
+const MAX_DEVICE_IDENTITIES: usize = 1000;
+/// The longest device id kept in `device_identities`.
+const MAX_DEVICE_ID_CHARS: usize = 128;
 
 /// A named log query the user saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +63,14 @@ pub struct Settings {
     /// (default off: they live in memory only). Lines that look like secrets
     /// are never written.
     pub remember_history: bool,
+    /// The certificate identity devices use unless they have their own
+    /// (default none; an identity id). Changed only through
+    /// `CertCommand::SetDefault` (and kept from the live settings by
+    /// `UpdateSettings`).
+    pub default_identity: Option<String>,
+    /// Per-device identity choices: AVD id to identity id (default none).
+    /// Changed only through `CertCommand::AssignDevice`.
+    pub device_identities: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -68,6 +82,8 @@ impl Default for Settings {
             panel_width: DEFAULT_PANEL_WIDTH,
             saved_filters: vec![],
             remember_history: false,
+            default_identity: None,
+            device_identities: BTreeMap::new(),
         }
     }
 }
@@ -82,6 +98,8 @@ struct SettingsFile {
     panel_width: Option<u16>,
     saved_filters: Option<Vec<SavedFilter>>,
     remember_history: Option<bool>,
+    default_identity: Option<String>,
+    device_identities: Option<BTreeMap<String, String>>,
 }
 
 fn channel_name(c: Channel) -> &'static str {
@@ -234,7 +252,26 @@ impl Settings {
                 .map_or(defaults.panel_width, clamp_panel_width),
             saved_filters: vec![],
             remember_history: file.remember_history.unwrap_or(defaults.remember_history),
+            default_identity: None,
+            device_identities: BTreeMap::new(),
         };
+        // A damaged or hand-edited identity choice is dropped, not a broken
+        // file: the device then uses the default (or none).
+        match file.default_identity {
+            Some(id) if valid_identity_id(&id) => settings.default_identity = Some(id),
+            Some(_) => warnings.push("ignored an invalid default identity".into()),
+            None => {}
+        }
+        for (device, id) in file.device_identities.unwrap_or_default() {
+            if valid_device_id(&device)
+                && valid_identity_id(&id)
+                && settings.device_identities.len() < MAX_DEVICE_IDENTITIES
+            {
+                settings.device_identities.insert(device, id);
+            } else {
+                warnings.push("ignored an invalid device identity".into());
+            }
+        }
         for f in file.saved_filters.unwrap_or_default() {
             // A hand-edited or damaged entry is dropped, not a broken file.
             if settings.add_saved_filter(&f.name, &f.query).is_err() {
@@ -255,6 +292,8 @@ impl Settings {
             panel_width: Some(clamp_panel_width(self.panel_width)),
             saved_filters: Some(self.saved_filters.clone()),
             remember_history: Some(self.remember_history),
+            default_identity: self.default_identity.clone(),
+            device_identities: Some(self.device_identities.clone()),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
@@ -278,6 +317,16 @@ impl Settings {
                 let _ = std::fs::remove_file(&tmp);
             })
     }
+}
+
+/// An identity id as the certificate store makes them (16 lower-hex digits).
+fn valid_identity_id(id: &str) -> bool {
+    aemu_certs::IdentityId::parse(id).is_some()
+}
+
+/// A device id worth keeping: 1 to 128 characters, no control characters.
+pub(crate) fn valid_device_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().count() <= MAX_DEVICE_ID_CHARS && !id.chars().any(char::is_control)
 }
 
 /// Creates `path`, which must not exist yet (a link or a file planted under
@@ -443,6 +492,39 @@ mod tests {
         assert!(s.remove_saved_filter("errors"));
         assert_eq!(s.saved_filters.len(), 1);
         assert_eq!(s.saved_filters[0].name, "Crashes");
+    }
+
+    #[test]
+    fn settings_roundtrip_default_and_device_identities() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.default_identity, None);
+        assert!(defaults.device_identities.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut s = Settings {
+            default_identity: Some("0123456789abcdef".into()),
+            ..Settings::default()
+        };
+        s.device_identities
+            .insert("Pixel_9_API_36".into(), "fedcba9876543210".into());
+        s.save(&path).unwrap();
+        let (back, warning) = Settings::load(&path);
+        assert_eq!(warning, None);
+        assert_eq!(back, s);
+
+        // Damaged entries are dropped with a warning; the rest loads.
+        std::fs::write(
+            &path,
+            "default_identity = \"not-an-id\"\n[device_identities]\nok = \"fedcba9876543210\"\nbad = \"x\"\n",
+        )
+        .unwrap();
+        let (back, warning) = Settings::load(&path);
+        assert_eq!(back.default_identity, None);
+        assert_eq!(
+            back.device_identities.into_iter().collect::<Vec<_>>(),
+            vec![("ok".to_owned(), "fedcba9876543210".to_owned())]
+        );
+        assert!(warning.is_some());
     }
 
     #[cfg(unix)]

@@ -408,6 +408,16 @@ pub(crate) struct Core {
     pub busy: Mutex<std::collections::HashSet<String>>,
     /// Serialises `adb root` so concurrent tool commands ask only once.
     pub root_lock: tokio::sync::Mutex<()>,
+    /// Where certificate identities keep their private keys.
+    pub keys: Arc<dyn aemu_platform::KeyStore>,
+    /// The certificate identities, opened on first use. Locked only on
+    /// blocking threads (its calls may wait for a keystore prompt).
+    pub certs: Mutex<Option<aemu_certs::CertStore>>,
+    /// Certificate commands, handled one after the other in arrival order
+    /// (see `certs::worker`).
+    pub certs_tx: UnboundedSender<crate::CertCommand>,
+    /// One certificate check or install at a time per device.
+    pub cert_ops: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Core {
