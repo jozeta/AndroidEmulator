@@ -266,7 +266,7 @@ pub fn read(query: &str) -> Filters {
 }
 
 /// `key:value`, the value quoted when it holds spaces (quotes taken out).
-fn token(negated: bool, key: &str, value: &str) -> String {
+pub fn token(negated: bool, key: &str, value: &str) -> String {
     let value = value.replace('"', "");
     let neg = if negated { "-" } else { "" };
     if value.chars().any(char::is_whitespace) {

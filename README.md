@@ -438,6 +438,35 @@ message), **Open session…** shows a saved one read-only under the banner "Save
 read-only" while live traffic keeps recording, and **Close session** goes back to it. What an
 export, copy or save did, or why it failed, shows right under these buttons.
 
+**Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
+**Flows** (the table) and **Intercept** (with the number waiting, such as "Intercept · 3"). In the
+Intercept view switch **Intercept** on (the device must be running, and only traffic through the
+proxy can be paused): matching requests then wait in the queue instead of going on, each row saying
+what it is, the app and when it goes on by itself ("→ GET host/path · app · forwards in 1:32", a
+response "← 200 host/path · forwards in 1:32"). The oldest opens in the editor: its head (start
+line and headers) and, for a text body, the body, as plain text you can change. **Forward**
+(⌘/Ctrl+Enter) sends it on, with your changes if you made any; **Drop** doesn't send it (the device
+gets a 502, no question asked); **Forward all** sends everything waiting on unchanged. If an edit
+can't be sent the reason shows under the editor and the item stays held. Changing the Host header
+doesn't change where the request goes ("Host follows the destination; to send elsewhere, use the
+Repeater."). A binary body says "Binary body, N bytes, kept" and one over 1 MiB "Body larger than
+1 MiB: forwarded unchanged; only the head can be edited": only the head can be changed then. An
+item that leaves by itself (its time ran out, or its app closed the connection) says "The item you
+were editing isn't held any more". While Intercept is on, the Flows view shows "Intercept is on · 3
+waiting · Show". In the Flows table, right-click a row for **Pause requests like this**: the
+condition becomes its host and path (such as `host:api.example.com path:/v1/login`), **Requests**
+is ticked, Intercept goes on and its view opens. Intercept is never saved on: it starts off every
+run and goes off (sending what waits on unchanged) with the proxy, the device's stop or its
+window's close. Its settings, kept in the settings file:
+
+| Setting | Default | What it does |
+|---|---|---|
+| Pause only when… | empty: every request | A traffic filter (the Flows filter's language, see **ⓘ**; at most 500 characters), applied when you leave the field; a bad token is named under it |
+| Requests | on | Pause requests |
+| Responses | off | Pause responses |
+| Skip images, fonts, CSS, scripts and media | on | Never pause those, told by the path's extension |
+| Forward automatically after [2] min | 2 minutes | How long an item waits at most (1 to 4 minutes) before it goes on unchanged |
+
 **Send traffic to Burp, mitmproxy or HTTP Toolkit.** Open **Settings** in the library footer and, under
 **Proxy**, choose the tool as the upstream proxy (Burp Suite and mitmproxy listen on
 `127.0.0.1:8080`, HTTP Toolkit on `127.0.0.1:8000`; change the host and port for another setup, which

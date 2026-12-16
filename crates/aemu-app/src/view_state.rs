@@ -355,10 +355,19 @@ impl ViewState {
                     settings.intercept = intercept;
                 }
             }
-            // The Intercept view (next) shows these; nothing to keep yet.
+            // For the Traffic tabs' Intercept view; several changes of one
+            // device in a batch need one pull.
             Event::InterceptState { .. }
             | Event::InterceptChanged { .. }
-            | Event::InterceptRefused { .. } => {}
+            | Event::InterceptRefused { .. } => {
+                let again = matches!(&event, Event::InterceptChanged { device } if self
+                    .window_events
+                    .iter()
+                    .any(|w| matches!(w, WindowEvent::Traffic(Event::InterceptChanged { device: d }) if d == device)));
+                if !again {
+                    self.window_events.push(WindowEvent::Traffic(event));
+                }
+            }
             Event::ComponentProgress(ev) => self.on_component_event(ev),
             Event::InstallRejected { path, error } => {
                 self.finished_installs.push((path, false));
@@ -1245,6 +1254,41 @@ mod tests {
             s.window_events.as_slice(),
             [WindowEvent::Traffic(Event::CaptureRecorder { device, .. })] if device == "d"
         ));
+    }
+
+    #[test]
+    fn intercept_events_reach_the_traffic_tabs() {
+        let mut s = ViewState::new();
+        let changed = |device: &str| Event::InterceptChanged {
+            device: device.into(),
+        };
+        s.apply(Event::InterceptState {
+            device: "d".into(),
+            on: true,
+            error: None,
+        });
+        s.apply(changed("d"));
+        s.apply(changed("d"));
+        s.apply(changed("e"));
+        s.apply(Event::InterceptRefused {
+            device: "d".into(),
+            id: aemu_core::HeldId(1),
+            reason: "It isn't held any more".into(),
+        });
+        assert!(
+            matches!(
+                s.window_events.as_slice(),
+                [
+                    WindowEvent::Traffic(Event::InterceptState { on: true, .. }),
+                    WindowEvent::Traffic(Event::InterceptChanged { device: a }),
+                    WindowEvent::Traffic(Event::InterceptChanged { device: b }),
+                    WindowEvent::Traffic(Event::InterceptRefused { .. }),
+                ] if a == "d" && b == "e"
+            ),
+            "{:?}",
+            s.window_events
+        );
+        assert!(s.messages.is_empty());
     }
 
     #[test]

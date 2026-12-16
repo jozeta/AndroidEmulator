@@ -11,6 +11,7 @@ use super::certs::{CertSection, DeviceFacts};
 use super::inspector::{
     CRED_FOUND, CRED_UNCHECKED, CredAction, CredChoice, CredDialog, GONE, Inspector, QUIC_LABEL,
 };
+use super::intercept::InterceptView;
 use super::listnav::ListNav;
 use super::table::{self, Col, Spec, mono};
 use super::traffic_filters::{self as filt, End, Unit};
@@ -21,16 +22,17 @@ use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
     BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
     DeviceKind, Event, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary,
-    HAR_EXPORT_FAILED, HarCredentials, HostIsolation, MAX_CURL_BODY, MAX_QUERY_CHARS, ProxyCommand,
-    QUIC_NEEDS_ROOT, QueryError, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED,
-    SESSION_SAVE_FAILED, Side, SortKey, TrafficPrefs, Transport, UserError, flow_kind,
-    flows_credential_check, has_secret, sanitize_line, sort_flows, tls_rejected_label,
-    to_curl_checked,
+    HAR_EXPORT_FAILED, HarCredentials, HeldView, HostIsolation, InterceptCommand,
+    InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, ProxyCommand, QUIC_NEEDS_ROOT, QueryError,
+    SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, Side,
+    SortKey, TrafficPrefs, Transport, UserError, flow_kind, flows_credential_check, has_secret,
+    sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::Instant;
 
 /// Under the switches on a Play Store device (the App column is always
 /// `unknown` there).
@@ -192,7 +194,7 @@ fn is_action_error(e: &UserError) -> bool {
 }
 
 /// An error as one plain line: title, details, next step.
-fn error_line(e: &UserError) -> String {
+pub(super) fn error_line(e: &UserError) -> String {
     let mut text = e.title.clone();
     if !e.details.is_empty() {
         text.push_str(": ");
@@ -538,6 +540,74 @@ fn columns_menu(ui: &mut Ui, on: &[usize]) -> Option<ColAction> {
     action
 }
 
+/// The views of the Traffic tab (the strip at its top). Only those in
+/// [`TrafficMode::SHOWN`] are offered; the others come with their tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)] // Repeater and the rest come with their tasks.
+pub enum TrafficMode {
+    #[default]
+    Flows,
+    Intercept,
+    Repeater,
+    Findings,
+    Map,
+    Timeline,
+    Compare,
+}
+
+impl TrafficMode {
+    /// The views the strip offers.
+    pub const SHOWN: [TrafficMode; 2] = [TrafficMode::Flows, TrafficMode::Intercept];
+
+    /// The strip's label.
+    pub fn label(self) -> &'static str {
+        match self {
+            TrafficMode::Flows => "Flows",
+            TrafficMode::Intercept => "Intercept",
+            TrafficMode::Repeater => "Repeater",
+            TrafficMode::Findings => "Findings",
+            TrafficMode::Map => "Map",
+            TrafficMode::Timeline => "Timeline",
+            TrafficMode::Compare => "Compare",
+        }
+    }
+
+    /// What the view shows (the strip's hover).
+    fn hover(self) -> &'static str {
+        match self {
+            TrafficMode::Flows => "The recorded requests and responses",
+            TrafficMode::Intercept => "Paused requests, to edit, forward or drop",
+            _ => "",
+        }
+    }
+}
+
+/// The pause condition "Pause requests like this" sets for `s`: its host
+/// and its path (without the query).
+pub fn like_this_query(s: &FlowSummary) -> String {
+    // Control characters would make the condition unusable; the whole
+    // condition stays within the query limit (the path is a substring
+    // test, so a cut one still matches).
+    let plain = |t: &str, max: usize| -> String {
+        t.chars().filter(|c| !c.is_control()).take(max).collect()
+    };
+    let mut q = filt::token(false, "host", &plain(&s.host, MAX_QUERY_CHARS - 7));
+    let path = s.path.split(['?', '#']).next().unwrap_or_default();
+    if !path.is_empty() && path != "/" {
+        // " path:" and two quotes.
+        let room = MAX_QUERY_CHARS.saturating_sub(q.chars().count() + 8);
+        let path = plain(path, room);
+        if !path.is_empty() {
+            q.push(' ');
+            q.push_str(&filt::token(false, "path", &path));
+        }
+    }
+    q
+}
+
+/// How often held items are pulled for their countdown.
+const HELD_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The table's columns this pass: those that are on (`cols`), their
 /// indices into [`columns`] (`map`), what fits, and the sorted one.
 struct TableView<'a> {
@@ -571,6 +641,7 @@ enum RowAction {
     CopyUrl,
     CopyCurl,
     ExportHar,
+    PauseLike,
 }
 
 #[derive(Debug)]
@@ -670,6 +741,13 @@ pub struct TrafficView {
     hsts_on: bool,
     /// Why the last Remove HSTS switch failed, plain text.
     hsts_error: Option<String>,
+    /// The view shown (the strip at the top).
+    mode: TrafficMode,
+    /// The Intercept view.
+    pub intercept: InterceptView,
+    /// The device's held items as last pulled, and when.
+    held: Vec<HeldView>,
+    held_at: Option<Instant>,
 }
 
 impl Default for TrafficView {
@@ -724,11 +802,70 @@ impl Default for TrafficView {
             cert: CertSection::default(),
             hsts_on: false,
             hsts_error: None,
+            mode: TrafficMode::Flows,
+            intercept: InterceptView::default(),
+            held: Vec::new(),
+            held_at: None,
         }
     }
 }
 
 impl TrafficView {
+    /// The view shown.
+    #[cfg(test)]
+    pub fn mode(&self) -> TrafficMode {
+        self.mode
+    }
+
+    /// Shows view `m`.
+    pub fn set_mode(&mut self, m: TrafficMode) {
+        self.mode = m;
+    }
+
+    /// Whether the held items should be pulled now (after an
+    /// `InterceptChanged`, and once a second while some wait, for their
+    /// countdown).
+    pub fn take_held_due(&mut self, now: Instant) -> bool {
+        let changed = self.intercept.take_stale();
+        let tick = !self.held.is_empty()
+            && self
+                .held_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= HELD_TICK);
+        changed || tick
+    }
+
+    /// Whether held items wait (the countdown needs a pull a second).
+    pub fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// The device's held items, pulled at `now`.
+    pub fn set_held(&mut self, held: Vec<HeldView>, now: Instant) {
+        self.intercept.held_changed(&held);
+        self.held = held;
+        self.held_at = Some(now);
+    }
+
+    /// The Intercept settings from the live settings.
+    pub fn set_intercept_settings(&mut self, s: &InterceptSettings) {
+        self.intercept.set_settings(s);
+    }
+
+    /// "Pause requests like this" on row `s`: the pause condition becomes
+    /// its host and path, requests are paused, Intercept goes on and its
+    /// view shows.
+    pub fn pause_like_this(&mut self, id: &str, s: &FlowSummary, out: &mut Vec<Command>) {
+        let mut settings = self.intercept.settings();
+        settings.pause_when = like_this_query(s);
+        settings.requests = true;
+        self.intercept.set_settings(&settings);
+        out.push(Command::Intercept(InterceptCommand::SetSettings(settings)));
+        if !self.intercept.on && self.running {
+            out.push(Command::Intercept(InterceptCommand::On(id.to_string())));
+        }
+        self.set_mode(TrafficMode::Intercept);
+    }
+
     /// Forgets every row (another store, or the store was cleared).
     fn reset_rows(&mut self) {
         self.rows.clear();
@@ -1398,6 +1535,8 @@ impl TrafficView {
         self.nav.release();
         self.confirm_clear = false;
         self.cert.device_stopped();
+        self.intercept.device_stopped();
+        self.held.clear();
     }
 
     /// What the Certificate section needs to know about the device.
@@ -1433,6 +1572,10 @@ impl TrafficView {
             Event::ChromeHsts { device: d, result } if d == device => {
                 self.cert.chrome_hsts(result.clone());
             }
+            Event::InterceptState { .. }
+            | Event::InterceptChanged { .. }
+            | Event::InterceptRefused { .. }
+            | Event::InterceptSettings(_) => self.intercept.on_event(device, event),
             Event::Captures { .. }
             | Event::CaptureRecorder { .. }
             | Event::CaptureSummary { .. }
@@ -1798,7 +1941,16 @@ impl TrafficView {
         };
         if !read_only {
             self.session = None;
-        } else {
+        }
+        self.strip(ui);
+        if self.mode == TrafficMode::Intercept {
+            self.switches(ui, id, kind, out);
+            self.intercept.running = self.running;
+            self.intercept.proxy_on = self.proxy.on;
+            self.intercept.ui(ui, id, &self.held, out);
+            return;
+        }
+        if read_only {
             self.session_banner(ui, out);
         }
         self.switches(ui, id, kind, out);
@@ -1964,6 +2116,34 @@ impl TrafficView {
         if let Some(p) = self.pick.take() {
             *pick = Some(p);
         }
+    }
+
+    /// The view strip at the top: Flows · Intercept (with what waits).
+    fn strip(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            for m in TrafficMode::SHOWN {
+                let label = match (m, self.intercept.waiting()) {
+                    (TrafficMode::Intercept, n) if n > 0 => format!("{} · {n}", m.label()),
+                    _ => m.label().to_string(),
+                };
+                if ui
+                    .add(Button::selectable(self.mode == m, label))
+                    .on_hover_text(m.hover())
+                    .clicked()
+                {
+                    self.set_mode(m);
+                }
+            }
+        });
+        let p = crate::theme::palette_of(ui);
+        let (line, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().hline(
+            line.x_range(),
+            line.center().y,
+            egui::Stroke::new(1.0, p.border),
+        );
+        ui.add_space(2.0);
     }
 
     /// The banner over a saved session: its name, read-only, and the way
@@ -2192,6 +2372,20 @@ impl TrafficView {
         if self.hsts_on && self.proxy.on {
             ui.label(RichText::new(REMOVING_HSTS).color(p.warn_text));
         }
+        if self.intercept.on && self.mode == TrafficMode::Flows {
+            ui.horizontal(|ui| {
+                let line = format!("Intercept is on · {} waiting", self.intercept.waiting());
+                ui.label(RichText::new(line).color(p.warn_text));
+                ui.label(RichText::new("·").color(p.warn_text));
+                if ui
+                    .link("Show")
+                    .on_hover_text("Show the Intercept view")
+                    .clicked()
+                {
+                    self.set_mode(TrafficMode::Intercept);
+                }
+            });
+        }
         if let Some(e) = &self.hsts_error {
             ui.add(Label::new(RichText::new(e.as_str()).color(p.bad_text)).wrap());
         }
@@ -2344,6 +2538,7 @@ impl TrafficView {
                 (RowAction::CopyUrl, "Copy URL"),
                 (RowAction::CopyCurl, "Copy as cURL (bash/zsh)"),
                 (RowAction::ExportHar, "Export selected as HAR…"),
+                (RowAction::PauseLike, "Pause requests like this"),
             ] {
                 if ui.button(label).clicked() {
                     picked = Some((action, row));
@@ -2398,17 +2593,21 @@ impl TrafficView {
         if let Some((action, row)) = picked
             && let Some(&i) = shown.get(row)
         {
-            let id = self.rows[i].id;
+            let flow = self.rows[i].id;
             match action {
-                RowAction::CopyUrl => self.copy_url(id),
-                RowAction::CopyCurl => self.copy_curl(id),
+                RowAction::CopyUrl => self.copy_url(flow),
+                RowAction::CopyCurl => self.copy_curl(flow),
                 RowAction::ExportHar => {
                     // The selection when the row is in it, else the row.
-                    if self.selected.contains(&id) {
+                    if self.selected.contains(&flow) {
                         self.export_selected(Some(ui.ctx().clone()));
                     } else {
-                        self.export_har(vec![id], Some(ui.ctx().clone()));
+                        self.export_har(vec![flow], Some(ui.ctx().clone()));
                     }
+                }
+                RowAction::PauseLike => {
+                    let row = self.rows[i].clone();
+                    self.pause_like_this(id, &row, out);
                 }
             }
         }
@@ -3805,5 +4004,129 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Device"), "{texts:?}");
         click_text(&mut v, DeviceKind::Research, "Reset filters");
         assert_eq!(v.query_text, "", "the default is empty");
+    }
+
+    fn three_held() -> Vec<HeldView> {
+        (1..=3)
+            .map(crate::panels::intercept::testing::request)
+            .collect()
+    }
+
+    #[test]
+    fn strip_shows_waiting_count() {
+        let mut v = TrafficView::default();
+        let shown = drawn(&mut v, DeviceKind::Research);
+        assert!(shown.contains(&"Flows".to_owned()), "{shown:?}");
+        assert!(shown.contains(&"Intercept".to_owned()), "{shown:?}");
+        v.set_held(three_held(), Instant::now());
+        let shown = drawn(&mut v, DeviceKind::Research);
+        assert!(shown.contains(&"Intercept · 3".to_owned()), "{shown:?}");
+        // The strip switches the view.
+        click_text(&mut v, DeviceKind::Research, "Intercept · 3");
+        assert_eq!(v.mode(), TrafficMode::Intercept);
+        click_text(&mut v, DeviceKind::Research, "Flows");
+        assert_eq!(v.mode(), TrafficMode::Flows);
+        // Only Flows and Intercept are offered.
+        assert_eq!(
+            TrafficMode::SHOWN,
+            [TrafficMode::Flows, TrafficMode::Intercept]
+        );
+    }
+
+    #[test]
+    fn intercept_line_shows_in_flows_while_on() {
+        let mut v = TrafficView {
+            running: true,
+            ..TrafficView::default()
+        };
+        v.set_held(three_held(), Instant::now());
+        let line = "Intercept is on · 3 waiting".to_owned();
+        assert!(!drawn(&mut v, DeviceKind::Research).contains(&line));
+        let state = |device: &str, on: bool| Event::InterceptState {
+            device: device.into(),
+            on,
+            error: None,
+        };
+        v.on_event("d", &state("other", true));
+        assert!(!drawn(&mut v, DeviceKind::Research).contains(&line));
+        v.on_event("d", &state("d", true));
+        let shown = drawn(&mut v, DeviceKind::Research);
+        assert!(shown.contains(&line), "{shown:?}");
+        click_text(&mut v, DeviceKind::Research, "Show");
+        assert_eq!(v.mode(), TrafficMode::Intercept);
+        // Not in the Intercept view itself, and gone when it goes off.
+        assert!(!drawn(&mut v, DeviceKind::Research).contains(&line));
+        v.set_mode(TrafficMode::Flows);
+        v.on_event("d", &state("d", false));
+        assert!(!drawn(&mut v, DeviceKind::Research).contains(&line));
+        // A stop ends it too.
+        v.on_event("d", &state("d", true));
+        v.device_stopped();
+        assert!(!drawn(&mut v, DeviceKind::Research).contains(&line));
+        // An InterceptChanged asks for a pull; held items ask once a second.
+        let now = Instant::now();
+        v.on_event("d", &Event::InterceptChanged { device: "d".into() });
+        assert!(v.take_held_due(now));
+        v.set_held(three_held(), now);
+        assert!(!v.take_held_due(now));
+        assert!(v.take_held_due(now + std::time::Duration::from_secs(1)));
+        v.set_held(vec![], now);
+        assert!(!v.take_held_due(now + std::time::Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn pause_like_this_adds_host_and_path_tokens() {
+        let row = crate::panels::intercept::testing::request(1).summary;
+        assert_eq!(like_this_query(&row), "host:api.test path:/v1/items");
+        let mut root = row.clone();
+        root.path = "/".into();
+        assert_eq!(like_this_query(&root), "host:api.test");
+        let mut spaced = row.clone();
+        spaced.path = "/a b?q".into();
+        assert_eq!(like_this_query(&spaced), "host:api.test path:\"/a b\"");
+        let mut long = row.clone();
+        long.path = format!("/{}", "x".repeat(2000));
+        assert!(like_this_query(&long).chars().count() <= MAX_QUERY_CHARS);
+        // The settings change (other choices kept), Intercept goes on and
+        // its view shows.
+        let mut v = TrafficView {
+            running: true,
+            ..TrafficView::default()
+        };
+        v.set_intercept_settings(&InterceptSettings {
+            requests: false,
+            auto_forward_secs: 180,
+            ..InterceptSettings::default()
+        });
+        let mut out = vec![];
+        v.pause_like_this("d", &row, &mut out);
+        match out.as_slice() {
+            [
+                Command::Intercept(InterceptCommand::SetSettings(s)),
+                Command::Intercept(InterceptCommand::On(device)),
+            ] => {
+                assert_eq!(s.pause_when, "host:api.test path:/v1/items");
+                assert!(s.requests);
+                assert_eq!(s.auto_forward_secs, 180);
+                assert_eq!(device, "d");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(v.mode(), TrafficMode::Intercept);
+        // Already on: only the condition changes.
+        v.on_event(
+            "d",
+            &Event::InterceptState {
+                device: "d".into(),
+                on: true,
+                error: None,
+            },
+        );
+        let mut out = vec![];
+        v.pause_like_this("d", &row, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Intercept(InterceptCommand::SetSettings(_))]
+        ));
     }
 }

@@ -289,6 +289,7 @@ impl App {
             for window in self.windows.values() {
                 window.set_saved_filters(&settings.saved_filters);
                 window.set_traffic_prefs(&settings.traffic);
+                window.set_intercept_settings(&settings.intercept);
             }
         }
         if std::mem::take(&mut self.state.want_identities) {
@@ -314,6 +315,20 @@ impl App {
         );
         for viewport in repaint {
             ctx.request_repaint_of(viewport);
+        }
+        // Held Intercept items: pulled after a change (the events above),
+        // and once a second while some wait, for their countdown.
+        let now = std::time::Instant::now();
+        let mut ticking = false;
+        for (id, window) in &self.windows {
+            if window.held_due(now) {
+                window.set_held(self.core.intercept_held(id), now);
+                ctx.request_repaint_of(window.viewport());
+            }
+            ticking |= window.has_held();
+        }
+        if ticking {
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
         for message in orphans.iter().filter_map(banner_for) {
             self.state.push_message(message);

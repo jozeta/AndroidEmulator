@@ -806,6 +806,27 @@ impl DeviceWindow {
         lock(&self.state).tools.traffic.on_event(id, event);
     }
 
+    /// The Intercept settings from the live settings.
+    pub fn set_intercept_settings(&self, s: &aemu_core::InterceptSettings) {
+        lock(&self.state).tools.traffic.set_intercept_settings(s);
+    }
+
+    /// Whether the device's held Intercept items should be pulled now
+    /// (after a change, and once a second while some wait).
+    pub fn held_due(&self, now: std::time::Instant) -> bool {
+        lock(&self.state).tools.traffic.take_held_due(now)
+    }
+
+    /// Whether held Intercept items wait (their countdown ticks).
+    pub fn has_held(&self) -> bool {
+        lock(&self.state).tools.traffic.has_held()
+    }
+
+    /// The device's held Intercept items, pulled at `now`.
+    pub fn set_held(&self, held: Vec<aemu_core::HeldView>, now: std::time::Instant) {
+        lock(&self.state).tools.traffic.set_held(held, now);
+    }
+
     /// The flows to show (and their store's epoch) and what the core said
     /// about this device's proxy; takes a waiting proxy notice. True if the
     /// window must redraw.
