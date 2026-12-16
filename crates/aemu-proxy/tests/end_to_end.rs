@@ -10,92 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aemu_proxy::{
-    AcceptEvent, BodyForm, CHECK_HOST, FlowDetail, FlowState, FlowStore, Protocol, ProxyEngine,
-    Side, StoreLimits, UpstreamConfig, tls_rejected_label,
+    BodyForm, CHECK_HOST, FlowState, Protocol, Side, StoreLimits, UpstreamConfig,
+    tls_rejected_label,
 };
-use support::{TestCa, eventually};
-use tokio::sync::mpsc::Receiver;
-
-const DEVICE: &str = "Pixel_Research";
-
-struct Rig {
-    engine: ProxyEngine,
-    accepts: Receiver<AcceptEvent>,
-    store: Arc<FlowStore>,
-    proxy_ca: TestCa,
-    server_ca: TestCa,
-    port: u16,
-    _dir: tempfile::TempDir,
-}
-
-fn trusted_upstream(server_ca: &TestCa) -> UpstreamConfig {
-    UpstreamConfig {
-        proxy: None,
-        extra_roots_pem: Some(server_ca.pem.as_bytes().to_vec()),
-        accept_invalid: false,
-    }
-}
-
-async fn rig_with(limits: StoreLimits, upstream: Option<UpstreamConfig>) -> Rig {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(FlowStore::new(dir.path().join("flows"), limits));
-    let server_ca = TestCa::new("Test upstream CA");
-    let proxy_ca = TestCa::new("Test proxy CA");
-    let cfg = upstream.unwrap_or_else(|| trusted_upstream(&server_ca));
-    let (engine, accepts) = ProxyEngine::new(Arc::clone(&store), cfg);
-    engine.set_os_trust(false);
-    engine.set_allow_loopback(true);
-    let port = engine
-        .start_listener(DEVICE, proxy_ca.issuer(), proxy_ca.expires)
-        .await
-        .unwrap();
-    Rig {
-        engine,
-        accepts,
-        store,
-        proxy_ca,
-        server_ca,
-        port,
-        _dir: dir,
-    }
-}
-
-async fn rig() -> Rig {
-    rig_with(StoreLimits::default(), None).await
-}
-
-impl Rig {
-    fn client(&self) -> reqwest::Client {
-        self.client_builder().build().unwrap()
-    }
-
-    fn client_builder(&self) -> reqwest::ClientBuilder {
-        reqwest::Client::builder()
-            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", self.port)).unwrap())
-            .tls_certs_only([self.proxy_ca.reqwest_cert()])
-            .timeout(Duration::from_secs(30))
-    }
-
-    /// The only flow, once it has finished.
-    async fn finished_flow(&self) -> FlowDetail {
-        self.finished_flows(1).await.remove(0)
-    }
-
-    async fn finished_flows(&self, n: usize) -> Vec<FlowDetail> {
-        let store = Arc::clone(&self.store);
-        eventually(20, move || {
-            let pull = store.summaries_since(0, 100);
-            let done: Vec<_> = pull
-                .rows
-                .iter()
-                .filter(|r| r.state != FlowState::Pending)
-                .map(|r| store.detail(r.id).unwrap())
-                .collect();
-            (done.len() >= n).then_some(done)
-        })
-        .await
-    }
-}
+use support::{DEVICE, Rig, TestCa, eventually, rig, rig_with, trusted_upstream};
 
 #[tokio::test]
 async fn listener_binds_loopback_only() {

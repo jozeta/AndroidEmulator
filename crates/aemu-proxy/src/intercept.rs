@@ -267,7 +267,7 @@ impl InterceptHub {
     }
 
     /// Lowers the shortest deadline (tests only; capped at the longest).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-knobs"))]
     pub(crate) fn set_auto_forward_floor(&self, floor: Duration) {
         self.floor_ms.store(millis(floor), Ordering::Relaxed);
     }
@@ -324,10 +324,6 @@ impl InterceptHub {
     }
 
     /// The device's settings, when interception is on for it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the proxy path uses it from Task 4")
-    )]
     pub(crate) fn config(&self, device: &str) -> Option<InterceptConfig> {
         self.lock().get(device).and_then(|q| q.cfg.clone())
     }
@@ -458,31 +454,32 @@ impl InterceptHub {
         self.version.subscribe()
     }
 
-    /// Holds `item` until a verdict, the device's auto-forward deadline, or
-    /// interception being turned off. Returns at once with `Forward` and
-    /// `Released` when interception is off for the device or its queue is
-    /// full (counted in [`passed_unpaused`](Self::passed_unpaused)).
-    /// Dropping the future takes the item out of the queue.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the proxy path uses it from Task 4")
-    )]
+    /// [`try_hold`](Self::try_hold), with an item that wasn't paused
+    /// counted as `Forward` and `Released`.
+    #[cfg(test)]
     pub(crate) async fn hold(&self, device: &str, item: Pending) -> Reply {
+        self.try_hold(device, item)
+            .await
+            .unwrap_or((Verdict::Forward, HoldOutcome::Released))
+    }
+
+    /// Holds `item` until a verdict, the device's auto-forward deadline, or
+    /// interception being turned off. `None` at once when it isn't paused:
+    /// interception is off for the device, or its queue is full (counted in
+    /// [`passed_unpaused`](Self::passed_unpaused)); the item then has no
+    /// hold outcome. Dropping the future takes the item out of the queue.
+    pub(crate) async fn try_hold(&self, device: &str, item: Pending) -> Option<Reply> {
         let (tx, mut rx) = oneshot::channel();
         let id = HeldId(self.next_id.fetch_add(1, Ordering::Relaxed));
         let deadline = {
             let mut devices = self.lock();
-            let Some(q) = devices.get_mut(device) else {
-                return (Verdict::Forward, HoldOutcome::Released);
-            };
-            let Some(cfg) = &q.cfg else {
-                return (Verdict::Forward, HoldOutcome::Released);
-            };
+            let q = devices.get_mut(device)?;
+            let cfg = q.cfg.as_ref()?;
             if q.items.len() >= MAX_HELD {
                 q.passed = q.passed.saturating_add(1);
                 drop(devices);
                 self.bump();
-                return (Verdict::Forward, HoldOutcome::Released);
+                return None;
             }
             let since = Instant::now();
             let deadline = since + self.clamp_auto_forward(cfg.auto_forward);
@@ -502,7 +499,7 @@ impl InterceptHub {
             device,
             id,
         };
-        match timeout_at(deadline, &mut rx).await {
+        Some(match timeout_at(deadline, &mut rx).await {
             Ok(Ok(reply)) => reply,
             // The sender went without a verdict: only if the hub dropped
             // the entry, which it doesn't; send it on.
@@ -518,7 +515,7 @@ impl InterceptHub {
                         .unwrap_or((Verdict::Forward, HoldOutcome::Released))
                 }
             }
-        }
+        })
     }
 }
 
@@ -802,6 +799,31 @@ mod tests {
         for t in tasks {
             assert!(is_forward(&t.await.unwrap().0));
         }
+    }
+
+    #[tokio::test]
+    async fn try_hold_says_when_it_did_not_pause() {
+        let hub = Arc::new(InterceptHub::new());
+        assert!(hub.try_hold("d", pending(1, "d")).await.is_none(), "off");
+        hub.set_config("d", Some(config(DEFAULT_AUTO_FORWARD)));
+        let mut tasks = Vec::new();
+        for n in 0..MAX_HELD as u64 {
+            tasks.push(spawn_hold(&hub, "d", n));
+        }
+        until_held(&hub, "d", MAX_HELD).await;
+        assert!(hub.try_hold("d", pending(99, "d")).await.is_none(), "full");
+        hub.forward_all("d");
+        for t in tasks {
+            assert_eq!(t.await.unwrap().1, HoldOutcome::Forwarded);
+        }
+        // Released when interception goes off while held: that is an outcome.
+        let h = Arc::clone(&hub);
+        let task = tokio::spawn(async move { h.try_hold("d", pending(1, "d")).await });
+        until_held(&hub, "d", 1).await;
+        hub.set_config("d", None);
+        let (v, outcome) = task.await.unwrap().expect("it was paused");
+        assert!(is_forward(&v));
+        assert_eq!(outcome, HoldOutcome::Released);
     }
 
     #[tokio::test]

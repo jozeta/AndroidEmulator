@@ -361,6 +361,7 @@ impl ProxyEngine {
             Arc::clone(&inner.policy),
             Arc::clone(&inner.dialer),
             Arc::clone(&inner.checks),
+            Arc::clone(&inner.intercept),
             Arc::clone(&inner.tls_timeout_ms),
         ));
         let token = CancellationToken::new();
@@ -485,6 +486,14 @@ impl ProxyEngine {
         self.inner
             .tls_timeout_ms
             .store(millis(timeout), Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "test-knobs"))]
+    /// Test knob: lowers the shortest Intercept auto-forward deadline
+    /// (default [`MIN_AUTO_FORWARD`](crate::MIN_AUTO_FORWARD)).
+    #[doc(hidden)]
+    pub fn set_auto_forward_floor(&self, floor: Duration) {
+        self.inner.intercept.set_auto_forward_floor(floor);
     }
 
     #[cfg(any(test, feature = "test-knobs"))]

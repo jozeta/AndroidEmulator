@@ -107,7 +107,7 @@ impl fmt::Display for EditError {
                 "The head ends at the first blank line; text after it isn't part of the head (edit the body separately)",
             ),
             EditError::AbsoluteTarget => f.write_str(
-                "Line 1: the target must be a path like /index.html (or *); the destination can't be changed here",
+                "Line 1: the target must be a path like /index.html (or *). The server can't be changed here; use the Repeater",
             ),
             EditError::HeaderName { line } => write!(
                 f,

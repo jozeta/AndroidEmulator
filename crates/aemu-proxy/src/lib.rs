@@ -5,8 +5,11 @@
 //! it within fixed caps (flows, memory, disk per body, headers, URL length),
 //! spills large bodies to owner-only files written off the async path, and
 //! never puts header values or body bytes into `Debug` output or logs. The
-//! engine forwards bodies unchanged (a compressed body stays compressed) and
-//! stores the raw bytes; it logs hosts and statuses only. Recorded flows go
+//! engine forwards bodies unchanged (a compressed body stays compressed)
+//! unless the owner edited one at an Intercept breakpoint or an enabled rule
+//! changed it; then the flow stores the version sent on (the wire version)
+//! and keeps the original. It stores the raw bytes and logs hosts and
+//! statuses only. Recorded flows go
 //! out as HAR or a cURL command, with credentials masked on request, and
 //! are saved and loaded as session files (a loaded file is hostile input:
 //! read by exact entry names, capped, into a read-only store).
@@ -15,10 +18,6 @@
 mod body;
 mod ca;
 mod check;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the proxy path uses it from Task 4")
-)]
 mod collect;
 mod credentials;
 mod curl;

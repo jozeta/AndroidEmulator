@@ -24,6 +24,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+use aemu_proxy::{
+    AcceptEvent, FlowDetail, FlowState, FlowStore, ProxyEngine, StoreLimits, UpstreamConfig,
+};
+use tokio::sync::mpsc::Receiver;
+
+/// The device every rig's listener is for.
+pub const DEVICE: &str = "Pixel_Research";
+
 /// A test CA: its PEM (for a client's roots) and an issuer for signing.
 pub struct TestCa {
     pub pem: String,
@@ -130,6 +138,7 @@ async fn route(req: Request<Incoming>, hits: Arc<AtomicU64>) -> Result<Response<
             let body = req.into_body().collect().await.unwrap().to_bytes();
             full(200, "text/plain", sha256_hex(&body))
         }
+        p if p.starts_with("/echo-all") => echo_all(req).await,
         "/bomb" => Response::builder()
             .status(200)
             .header("content-type", "application/octet-stream")
@@ -148,6 +157,26 @@ async fn route(req: Request<Incoming>, hits: Arc<AtomicU64>) -> Result<Response<
         _ => full(404, "text/plain", "not found"),
     };
     Ok(res)
+}
+
+/// The request as the server got it, as text: the request line (method and
+/// target), every header as `name: value`, a blank line, then the body.
+async fn echo_all(req: Request<Incoming>) -> Response<Out> {
+    let mut text = format!(
+        "{} {}\n",
+        req.method(),
+        req.uri().path_and_query().map_or("/", |p| p.as_str())
+    );
+    for (name, value) in req.headers() {
+        text.push_str(&format!(
+            "{name}: {}\n",
+            String::from_utf8_lossy(value.as_bytes())
+        ));
+    }
+    text.push('\n');
+    let body = req.into_body().collect().await.unwrap().to_bytes();
+    text.push_str(&String::from_utf8_lossy(&body));
+    full(200, "text/plain", text)
 }
 
 /// `left` copies of `chunk` as body frames.
@@ -408,4 +437,86 @@ pub fn non_loopback_addr(port: u16) -> Option<SocketAddr> {
     sock.connect("192.0.2.1:9").ok()?;
     let ip = sock.local_addr().ok()?.ip();
     (!ip.is_loopback() && !ip.is_unspecified()).then(|| SocketAddr::new(ip, port))
+}
+
+/// A proxy engine with one listener for [`DEVICE`], its store, and the CAs:
+/// the proxy's (the client trusts it) and the test servers' (the engine
+/// trusts it).
+pub struct Rig {
+    pub engine: ProxyEngine,
+    pub accepts: Receiver<AcceptEvent>,
+    pub store: Arc<FlowStore>,
+    pub proxy_ca: TestCa,
+    pub server_ca: TestCa,
+    pub port: u16,
+    _dir: tempfile::TempDir,
+}
+
+pub fn trusted_upstream(server_ca: &TestCa) -> UpstreamConfig {
+    UpstreamConfig {
+        proxy: None,
+        extra_roots_pem: Some(server_ca.pem.as_bytes().to_vec()),
+        accept_invalid: false,
+    }
+}
+
+pub async fn rig_with(limits: StoreLimits, upstream: Option<UpstreamConfig>) -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FlowStore::new(dir.path().join("flows"), limits));
+    let server_ca = TestCa::new("Test upstream CA");
+    let proxy_ca = TestCa::new("Test proxy CA");
+    let cfg = upstream.unwrap_or_else(|| trusted_upstream(&server_ca));
+    let (engine, accepts) = ProxyEngine::new(Arc::clone(&store), cfg);
+    engine.set_os_trust(false);
+    engine.set_allow_loopback(true);
+    let port = engine
+        .start_listener(DEVICE, proxy_ca.issuer(), proxy_ca.expires)
+        .await
+        .unwrap();
+    Rig {
+        engine,
+        accepts,
+        store,
+        proxy_ca,
+        server_ca,
+        port,
+        _dir: dir,
+    }
+}
+
+pub async fn rig() -> Rig {
+    rig_with(StoreLimits::default(), None).await
+}
+
+impl Rig {
+    pub fn client(&self) -> reqwest::Client {
+        self.client_builder().build().unwrap()
+    }
+
+    pub fn client_builder(&self) -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", self.port)).unwrap())
+            .tls_certs_only([self.proxy_ca.reqwest_cert()])
+            .timeout(Duration::from_secs(30))
+    }
+
+    /// The only flow, once it has finished.
+    pub async fn finished_flow(&self) -> FlowDetail {
+        self.finished_flows(1).await.remove(0)
+    }
+
+    pub async fn finished_flows(&self, n: usize) -> Vec<FlowDetail> {
+        let store = Arc::clone(&self.store);
+        eventually(20, move || {
+            let pull = store.summaries_since(0, 100);
+            let done: Vec<_> = pull
+                .rows
+                .iter()
+                .filter(|r| r.state != FlowState::Pending)
+                .map(|r| store.detail(r.id).unwrap())
+                .collect();
+            (done.len() >= n).then_some(done)
+        })
+        .await
+    }
 }

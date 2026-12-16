@@ -1,7 +1,10 @@
 //! The hudsucker handler: turns proxied exchanges into flows.
 //!
-//! Requests and responses are forwarded unchanged; their bodies are teed
-//! raw into the store. Destinations on the host itself are refused. An
+//! Requests and responses are forwarded unchanged, unless the owner edited
+//! one at an Intercept breakpoint (or, from Task 10, an enabled rule changed
+//! it); then the flow stores the version sent on and keeps the original.
+//! Bodies are teed raw into the store as sent. Destinations on the host
+//! itself are refused, and an edit never changes where a request goes. An
 //! intercepted TLS connection that sends no request within the timer, or is
 //! closed by the client first, becomes a `TlsRejected` flow. Logs carry the
 //! host and status only, never headers, bodies or paths.
@@ -13,16 +16,30 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use http::{Method, StatusCode, Version};
+use http::header::{HeaderName, HeaderValue};
+use http::{HeaderMap, Method, StatusCode, Version};
+use hudsucker::hyper::body::Bytes;
 use hudsucker::hyper::{Request, Response};
 use hudsucker::{Body, HttpContext, HttpHandler, RequestOrResponse};
 use rustls::server::ClientHello;
 use time::OffsetDateTime;
 
 use crate::check::{self, Checks, is_check_host};
+use crate::collect::{Collected, collect_capped, resume};
 use crate::dest::{Policy, Refusal, ResolveError};
 use crate::dial::{CANCELLED_TEXT, Dial, DialState, Dialer, OpenError};
-use crate::flow::{FlowId, FlowState, Header, NewFlow, Origin, Protocol, Side, Transport};
+use crate::flow::{
+    EditMark, FlowId, FlowState, FlowSummary, Header, NewFlow, Origin, Original, Protocol, Side,
+    Transport, path_without_query,
+};
+use crate::intercept::{
+    HeldBody, HeldKind, InterceptConfig, InterceptHub, PauseFacts, Pending, Verdict,
+};
+use crate::raw::{
+    HOP_BY_HOP, MAX_EDIT_BODY, RequestHead, ResponseHead, editable_text, fix_framing,
+    fix_request_framing, parse_request_head, parse_response_head, render_request_head,
+    render_response_head,
+};
 use crate::store::FlowStore;
 use crate::tee::{End, tee_body, tee_body_then};
 use crate::upstream::{ServerBusy, is_response_timeout};
@@ -45,6 +62,8 @@ pub(crate) struct ListenerCtx {
     pub policy: Arc<Policy>,
     dialer: Arc<Dialer>,
     pub checks: Arc<Checks>,
+    /// Held requests and responses (shared by every listener).
+    pub intercept: Arc<InterceptHub>,
     /// Milliseconds an intercepted TLS connection may stay without a
     /// request (shared with the engine, so a change applies at once).
     pub tls_timeout_ms: Arc<AtomicU64>,
@@ -104,6 +123,15 @@ const GONE_TEXT: &str = "The connection closed before the tunnel opened";
 const NO_DATA_TEXT: &str = "Tunnel closed without data";
 /// The error of a request whose server stayed silent too long.
 pub(crate) const RESPONSE_TIMEOUT_TEXT: &str = "The server didn't answer within 3 minutes";
+/// The error of a flow dropped at a breakpoint, and what the device gets.
+const DROPPED_TEXT: &str = "Dropped in Intercept";
+const DROPPED_REQUEST: &str = "AndroidEmulator's proxy dropped this request in Intercept.\n";
+const DROPPED_RESPONSE: &str = "AndroidEmulator's proxy dropped this response in Intercept.\n";
+const CANCELLED_REQUEST_TEXT: &str = "The request was cancelled before a response";
+/// A held body that takes longer than this to arrive is held head-only.
+const HOLD_BODY_WAIT: Duration = Duration::from_secs(30);
+/// How long a `package:` condition waits for the connection's app.
+const PACKAGE_WAIT: Duration = Duration::from_millis(2500);
 
 #[derive(Debug)]
 struct PendingTls {
@@ -137,6 +165,7 @@ impl ListenerCtx {
         policy: Arc<Policy>,
         dialer: Arc<Dialer>,
         checks: Arc<Checks>,
+        intercept: Arc<InterceptHub>,
         tls_timeout_ms: Arc<AtomicU64>,
     ) -> ListenerCtx {
         ListenerCtx {
@@ -145,6 +174,7 @@ impl ListenerCtx {
             policy,
             dialer,
             checks,
+            intercept,
             tls_timeout_ms,
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -497,8 +527,77 @@ fn error_text(err: &(dyn StdError + 'static)) -> String {
 /// flow but keeps the tunnel it is in.
 pub(crate) struct FlowHandler {
     ctx: Arc<ListenerCtx>,
-    current: Option<(FlowId, String)>,
+    current: Option<Current>,
     tunnel: Option<TunnelRef>,
+}
+
+/// The flow a handler is carrying, until its response is on its way.
+struct Current {
+    id: FlowId,
+    conn: u64,
+    host: String,
+    /// The flow as a pause condition sees it (built like its `NewFlow`,
+    /// kept up to date with edits).
+    summary: FlowSummary,
+    /// A `package:` condition already waited for the connection's app.
+    package_waited: bool,
+}
+
+/// A body read for a hold: whole (at most `MAX_EDIT_BODY`), or what came
+/// before the cap or the wait ran out and the rest of the stream.
+enum HeldRead {
+    Whole(Bytes),
+    Partial { prefix: Bytes, rest: Body },
+}
+
+impl HeldRead {
+    /// Reads up to `MAX_EDIT_BODY` for at most [`HOLD_BODY_WAIT`]; `Err`
+    /// when the body failed.
+    async fn of(body: Body) -> Result<HeldRead, String> {
+        match collect_capped(body, MAX_EDIT_BODY, HOLD_BODY_WAIT).await {
+            Collected::Whole(b) => Ok(HeldRead::Whole(b)),
+            Collected::Over { prefix, rest } | Collected::Slow { prefix, rest } => {
+                Ok(HeldRead::Partial { prefix, rest })
+            }
+            Collected::Failed(e) => Err(e),
+        }
+    }
+
+    fn whole(&self) -> Option<&Bytes> {
+        match self {
+            HeldRead::Whole(b) => Some(b),
+            HeldRead::Partial { .. } => None,
+        }
+    }
+
+    /// The body as the owner sees it.
+    fn view(&self) -> HeldBody {
+        match self {
+            HeldRead::Whole(b) if b.is_empty() => HeldBody::Empty,
+            HeldRead::Whole(b) => match editable_text(b) {
+                Some(text) => HeldBody::Text(text.to_string()),
+                None => HeldBody::Binary {
+                    len: u64::try_from(b.len()).unwrap_or(u64::MAX),
+                },
+            },
+            HeldRead::Partial { .. } => HeldBody::TooLarge,
+        }
+    }
+
+    /// The body unchanged, every byte and trailer.
+    fn into_body(self) -> Body {
+        match self {
+            HeldRead::Whole(b) => Body::from(b),
+            HeldRead::Partial { prefix, rest } => resume(prefix, rest),
+        }
+    }
+}
+
+/// Whether a hold ended with the message going on, or with an answer the
+/// proxy gives the device itself.
+enum Passed<T> {
+    On(T),
+    Answer(Response<Body>),
 }
 
 /// `true` when hyper-tungstenite would accept the upgrade (so hudsucker
@@ -751,6 +850,480 @@ fn end_state(end: End) -> FlowState {
     }
 }
 
+/// One Intercept step per side (Decision 1): the body is read up to the
+/// edit cap, then (from Task 10) the enabled rules run on it, then the
+/// breakpoint may hold it; what comes out is forwarded.
+impl FlowHandler {
+    /// The device's settings when `side` may be held for the current flow:
+    /// interception on for that side and the path not a skipped static one.
+    fn intercepting(&self, side: Side) -> Option<InterceptConfig> {
+        let cur = self.current.as_ref()?;
+        let cfg = self.ctx.intercept.config(&self.ctx.device)?;
+        let on = match side {
+            Side::Request => cfg.requests,
+            Side::Response => cfg.responses,
+        };
+        let path = path_without_query(&cur.summary.path);
+        (on && !(cfg.skip_static)(path)).then_some(cfg)
+    }
+
+    /// The connection's app for a pause condition: waited for (once per
+    /// flow, at most [`PACKAGE_WAIT`]) when the condition names `package:`.
+    async fn package(&mut self, cfg: &InterceptConfig) -> Option<String> {
+        let ctx = Arc::clone(&self.ctx);
+        let cur = self.current.as_mut()?;
+        if cfg.waits_for_package && !cur.package_waited {
+            cur.package_waited = true;
+            ctx.store
+                .wait_conn_package(&ctx.device, cur.conn, PACKAGE_WAIT)
+                .await
+        } else {
+            ctx.store.conn_package(&ctx.device, cur.conn)
+        }
+    }
+
+    /// Ends the current flow with `text` (the proxy answers the device).
+    fn end_current(&mut self, text: &str) {
+        if let Some(cur) = self.current.take() {
+            self.ctx
+                .store
+                .finish(cur.id, FlowState::Error(text.to_string()));
+        }
+    }
+
+    async fn intercept_request(&mut self, req: Request<Body>) -> Passed<Request<Body>> {
+        let Some(cfg) = self.intercepting(Side::Request) else {
+            return Passed::On(req);
+        };
+        let (parts, body) = req.into_parts();
+        let read = match HeldRead::of(body).await {
+            Ok(read) => read,
+            Err(e) => {
+                self.end_current(&format!("The request body could not be read ({e})"));
+                return Passed::Answer(check::plain(
+                    StatusCode::BAD_REQUEST,
+                    "AndroidEmulator's proxy could not read the request body.\n",
+                ));
+            }
+        };
+        // Task 10: the enabled rules run here, on the head and `read`.
+        let package = self.package(&cfg).await;
+        let Some(cur) = &self.current else {
+            return Passed::On(Request::from_parts(parts, read.into_body()));
+        };
+        let mut summary = cur.summary.clone();
+        summary.package = package;
+        if let Some(b) = read.whole() {
+            summary.req_size = u64::try_from(b.len()).unwrap_or(u64::MAX);
+        }
+        let headers = headers_of(&parts.headers);
+        let facts = PauseFacts {
+            side: Side::Request,
+            summary: &summary,
+            headers: &headers,
+            body: read.whole().map(|b| &b[..]),
+        };
+        if cfg.when.as_ref().is_some_and(|when| !when(&facts)) {
+            return Passed::On(Request::from_parts(parts, read.into_body()));
+        }
+        let id = cur.id;
+        let head = request_text(
+            parts.method.as_str(),
+            &cur.summary.path,
+            &headers,
+            parts.uri.authority().map(|a| a.as_str()),
+        );
+        let item = Pending {
+            kind: HeldKind::Request,
+            flow: id,
+            summary,
+            head,
+            body: read.view(),
+        };
+        let Some((verdict, outcome)) = self.ctx.intercept.try_hold(&self.ctx.device, item).await
+        else {
+            return Passed::On(Request::from_parts(parts, read.into_body()));
+        };
+        self.ctx.store.set_hold(id, Side::Request, outcome);
+        match verdict {
+            Verdict::Forward => Passed::On(Request::from_parts(parts, read.into_body())),
+            Verdict::Drop => {
+                self.end_current(DROPPED_TEXT);
+                Passed::Answer(check::plain(StatusCode::BAD_GATEWAY, DROPPED_REQUEST))
+            }
+            Verdict::Edited { head, body } => self.edited_request(parts, read, &head, body),
+        }
+    }
+
+    /// The request as edited: method, target, headers and body from the
+    /// owner; the scheme and authority (where it goes) stay.
+    fn edited_request(
+        &mut self,
+        mut parts: http::request::Parts,
+        read: HeldRead,
+        head: &str,
+        body: Option<String>,
+    ) -> Passed<Request<Body>> {
+        // Checked by the hub already; a failure here sends nothing.
+        let edit = parse_request_head(head).ok();
+        let method = edit
+            .as_ref()
+            .and_then(|e| Method::from_bytes(e.method.as_bytes()).ok());
+        let uri = edit
+            .as_ref()
+            .and_then(|e| with_target(&parts.uri, &e.target));
+        let (Some(edit), Some(method), Some(uri)) = (edit, method, uri) else {
+            return self.unsendable_edit("request");
+        };
+        let mut headers = without_hop_by_hop(edit.headers);
+        // hudsucker sets `Host` from the destination; the edit can't move it.
+        headers.retain(|h| !h.name.eq_ignore_ascii_case("host"));
+        let original = Original {
+            head: self.original_request_head(parts.uri.authority().map(|a| a.as_str())),
+            body: read.whole().map(|b| b.to_vec()),
+        };
+        let body = match (body, read) {
+            (Some(text), _) => {
+                fix_request_framing(&edit.method, &mut headers, text.len());
+                Body::from(text)
+            }
+            (None, HeldRead::Whole(b)) => {
+                fix_request_framing(&edit.method, &mut headers, b.len());
+                Body::from(b)
+            }
+            (None, read @ HeldRead::Partial { .. }) => {
+                keep_framing(&parts.headers, &mut headers);
+                read.into_body()
+            }
+        };
+        let Some(map) = header_map(&headers) else {
+            return self.unsendable_edit("request");
+        };
+        let mut sent = headers;
+        if let Some(host) = sent_host(&uri) {
+            sent.insert(
+                0,
+                Header {
+                    name: "host".into(),
+                    value: host.into_bytes(),
+                },
+            );
+        }
+        let sent = RequestHead {
+            method: edit.method,
+            target: edit.target,
+            headers: sent,
+        };
+        if let Some(cur) = self.current.as_mut() {
+            cur.summary.method.clone_from(&sent.method);
+            cur.summary.path.clone_from(&sent.target);
+            let mark = EditMark {
+                rules: false,
+                hand: true,
+            };
+            self.ctx
+                .store
+                .edit_request(cur.id, &sent, mark, Some(original), &[]);
+        }
+        parts.method = method;
+        parts.uri = uri;
+        parts.headers = map;
+        Passed::On(Request::from_parts(parts, body))
+    }
+
+    /// The request head as the device sent it, from the stored (capped)
+    /// headers.
+    fn original_request_head(&self, authority: Option<&str>) -> String {
+        let Some(d) = self
+            .current
+            .as_ref()
+            .and_then(|cur| self.ctx.store.detail(cur.id))
+        else {
+            return String::new();
+        };
+        request_text(
+            &d.summary.method,
+            &d.summary.path,
+            &d.req_headers,
+            authority,
+        )
+    }
+
+    async fn intercept_response(&mut self, res: Response<Body>) -> Passed<Response<Body>> {
+        let Some(cfg) = self.intercepting(Side::Response) else {
+            return Passed::On(res);
+        };
+        let (parts, body) = res.into_parts();
+        let read = match HeldRead::of(body).await {
+            Ok(read) => read,
+            Err(e) => {
+                self.end_current(&format!("The response body could not be read ({e})"));
+                return Passed::Answer(check::plain(
+                    StatusCode::BAD_GATEWAY,
+                    "AndroidEmulator's proxy could not read the server's response.\n",
+                ));
+            }
+        };
+        // Task 10: the enabled rules run here, on the head and `read`.
+        let package = self.package(&cfg).await;
+        let Some(cur) = &self.current else {
+            return Passed::On(Response::from_parts(parts, read.into_body()));
+        };
+        let headers = headers_of(&parts.headers);
+        let mut summary = cur.summary.clone();
+        summary.package = package;
+        summary.status = Some(parts.status.as_u16());
+        summary.content_type = headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+            .map(|h| String::from_utf8_lossy(&h.value).into_owned());
+        if let Some(b) = read.whole() {
+            summary.res_size = u64::try_from(b.len()).unwrap_or(u64::MAX);
+        }
+        let facts = PauseFacts {
+            side: Side::Response,
+            summary: &summary,
+            headers: &headers,
+            body: read.whole().map(|b| &b[..]),
+        };
+        if cfg.when.as_ref().is_some_and(|when| !when(&facts)) {
+            return Passed::On(Response::from_parts(parts, read.into_body()));
+        }
+        let id = cur.id;
+        let original_head = render_response_head(&ResponseHead {
+            status: parts.status.as_u16(),
+            reason: reason_of(&parts),
+            headers,
+        });
+        let item = Pending {
+            kind: HeldKind::Response,
+            flow: id,
+            summary,
+            head: original_head.clone(),
+            body: read.view(),
+        };
+        let Some((verdict, outcome)) = self.ctx.intercept.try_hold(&self.ctx.device, item).await
+        else {
+            return Passed::On(Response::from_parts(parts, read.into_body()));
+        };
+        self.ctx.store.set_hold(id, Side::Response, outcome);
+        match verdict {
+            Verdict::Forward => Passed::On(Response::from_parts(parts, read.into_body())),
+            Verdict::Drop => {
+                self.end_current(DROPPED_TEXT);
+                Passed::Answer(check::plain(StatusCode::BAD_GATEWAY, DROPPED_RESPONSE))
+            }
+            Verdict::Edited { head, body } => self.edited_response(parts, read, &head, body),
+        }
+    }
+
+    /// The response as edited: status, reason, headers and body.
+    fn edited_response(
+        &mut self,
+        mut parts: http::response::Parts,
+        read: HeldRead,
+        head: &str,
+        body: Option<String>,
+    ) -> Passed<Response<Body>> {
+        let edit = parse_response_head(head).ok();
+        let status = edit
+            .as_ref()
+            .and_then(|e| StatusCode::from_u16(e.status).ok());
+        let (Some(edit), Some(status)) = (edit, status) else {
+            return self.unsendable_edit("response");
+        };
+        let mut headers = without_hop_by_hop(edit.headers);
+        let original = Original {
+            head: self.original_response_head(&parts),
+            body: read.whole().map(|b| b.to_vec()),
+        };
+        let body = match body {
+            Some(text) => {
+                fix_framing(&mut headers, text.len());
+                Body::from(text)
+            }
+            // The body is unchanged, and so is its framing (a response to
+            // HEAD keeps its Content-Length).
+            None => {
+                keep_framing(&parts.headers, &mut headers);
+                read.into_body()
+            }
+        };
+        let Some(map) = header_map(&headers) else {
+            return self.unsendable_edit("response");
+        };
+        parts.extensions.remove::<hyper::ext::ReasonPhrase>();
+        let canonical = status.canonical_reason().unwrap_or("");
+        if !edit.reason.is_empty()
+            && edit.reason != canonical
+            && let Ok(reason) = hyper::ext::ReasonPhrase::try_from(edit.reason.as_bytes())
+        {
+            parts.extensions.insert(reason);
+        }
+        let sent = ResponseHead {
+            status: edit.status,
+            reason: edit.reason,
+            headers,
+        };
+        if let Some(cur) = self.current.as_ref() {
+            let mark = EditMark {
+                rules: false,
+                hand: true,
+            };
+            self.ctx
+                .store
+                .edit_response(cur.id, &sent, mark, Some(original), &[]);
+        }
+        parts.status = status;
+        parts.headers = map;
+        Passed::On(Response::from_parts(parts, body))
+    }
+
+    /// The response head as the server sent it, from the stored (capped)
+    /// headers.
+    fn original_response_head(&self, parts: &http::response::Parts) -> String {
+        let headers = self
+            .current
+            .as_ref()
+            .and_then(|cur| self.ctx.store.detail(cur.id))
+            .map(|d| d.res_headers)
+            .unwrap_or_default();
+        render_response_head(&ResponseHead {
+            status: parts.status.as_u16(),
+            reason: reason_of(parts),
+            headers,
+        })
+    }
+
+    /// An accepted edit that can't be put on the wire after all (the hub
+    /// checked it, so this is not expected): nothing is sent.
+    fn unsendable_edit<T>(&mut self, what: &str) -> Passed<T> {
+        tracing::warn!("an Intercept edit could not be sent");
+        self.end_current(&format!("The edited {what} could not be sent"));
+        Passed::Answer(check::plain(
+            StatusCode::BAD_GATEWAY,
+            "AndroidEmulator's proxy could not send the edited message.\n",
+        ))
+    }
+}
+
+/// What a pause condition sees of a request: its `NewFlow` with no
+/// response yet.
+fn pause_summary(id: FlowId, new: NewFlow) -> FlowSummary {
+    FlowSummary {
+        id,
+        seq: 0,
+        conn: new.conn,
+        started: new.started,
+        device: new.device,
+        package: None,
+        method: new.method,
+        scheme: new.scheme,
+        host: new.host,
+        path: new.path,
+        status: None,
+        content_type: None,
+        req_size: 0,
+        res_size: 0,
+        duration_ms: None,
+        state: FlowState::Pending,
+        transport: new.transport,
+        protocol: new.protocol,
+        origin: new.origin,
+        req_edit: EditMark::default(),
+        res_edit: EditMark::default(),
+    }
+}
+
+/// A request head as editable text; without a `Host` header (h2) the
+/// authority is shown as one.
+fn request_text(method: &str, path: &str, headers: &[Header], authority: Option<&str>) -> String {
+    let mut headers = headers.to_vec();
+    if let Some(authority) = authority
+        && !headers.iter().any(|h| h.name.eq_ignore_ascii_case("host"))
+    {
+        headers.insert(
+            0,
+            Header {
+                name: "host".into(),
+                value: authority.as_bytes().to_vec(),
+            },
+        );
+    }
+    render_request_head(&RequestHead {
+        method: method.to_string(),
+        target: path.to_string(),
+        headers,
+    })
+}
+
+/// The reason phrase a response came with (the canonical one unless the
+/// server sent its own).
+fn reason_of(parts: &http::response::Parts) -> String {
+    match parts.extensions.get::<hyper::ext::ReasonPhrase>() {
+        Some(r) => String::from_utf8_lossy(r.as_bytes()).into_owned(),
+        None => parts.status.canonical_reason().unwrap_or("").to_string(),
+    }
+}
+
+fn without_hop_by_hop(headers: Vec<Header>) -> Vec<Header> {
+    headers
+        .into_iter()
+        .filter(|h| !HOP_BY_HOP.iter().any(|n| h.name.eq_ignore_ascii_case(n)))
+        .collect()
+}
+
+/// An unchanged body keeps its framing: the edit's `Content-Length` and
+/// `Transfer-Encoding` are replaced by the original `Content-Length` (if
+/// any; without one the body is sent chunked).
+fn keep_framing(original: &HeaderMap, headers: &mut Vec<Header>) {
+    headers.retain(|h| {
+        !(h.name.eq_ignore_ascii_case("content-length")
+            || h.name.eq_ignore_ascii_case("transfer-encoding"))
+    });
+    for value in original.get_all(http::header::CONTENT_LENGTH) {
+        headers.push(Header {
+            name: "content-length".into(),
+            value: value.as_bytes().to_vec(),
+        });
+    }
+}
+
+/// Headers checked by the edit parser, as a map (`None` if one isn't
+/// valid after all).
+fn header_map(headers: &[Header]) -> Option<HeaderMap> {
+    let mut map = HeaderMap::with_capacity(headers.len());
+    for h in headers {
+        let name = HeaderName::from_bytes(h.name.as_bytes()).ok()?;
+        let value = HeaderValue::from_bytes(&h.value).ok()?;
+        map.append(name, value);
+    }
+    Some(map)
+}
+
+/// `uri` with its path and query replaced by an edited origin-form
+/// `target` (scheme and authority kept).
+fn with_target(uri: &http::Uri, target: &str) -> Option<http::Uri> {
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(target.parse().ok()?);
+    http::Uri::from_parts(parts).ok()
+}
+
+/// The `Host` the client sends for `uri` (as hyper-util sets it: the port
+/// only when it isn't the scheme's default).
+fn sent_host(uri: &http::Uri) -> Option<String> {
+    let host = uri.host()?;
+    let default = if uri.scheme_str() == Some("https") {
+        443
+    } else {
+        80
+    };
+    Some(match uri.port_u16() {
+        Some(port) if port != default => format!("{host}:{port}"),
+        _ => host.to_string(),
+    })
+}
+
 impl Clone for FlowHandler {
     fn clone(&self) -> Self {
         FlowHandler {
@@ -763,12 +1336,13 @@ impl Clone for FlowHandler {
 
 impl Drop for FlowHandler {
     fn drop(&mut self) {
-        // The request was dropped before a response (the client went away).
-        if let Some((id, _)) = self.current.take() {
-            self.ctx.store.finish(
-                id,
-                FlowState::Error("The request was cancelled before a response".into()),
-            );
+        // The request was dropped before a response (the client went away),
+        // possibly while held: the hold's future went with it, and so did
+        // its item in the Intercept queue.
+        if let Some(cur) = self.current.take() {
+            self.ctx
+                .store
+                .finish(cur.id, FlowState::Error(CANCELLED_REQUEST_TEXT.into()));
         }
     }
 }
@@ -825,11 +1399,20 @@ impl HttpHandler for FlowHandler {
         if is_upgrade(&req) {
             return self.on_upgrade(hctx.client_addr, conn, &target, req).await;
         }
-        let id = self.ctx.store.begin(
-            target.new_flow(&self.ctx, conn, &method),
-            headers_of(req.headers()),
-        );
-        self.current = Some((id, target.host));
+        // Begun before any hold, so the table shows it as pending.
+        let new = target.new_flow(&self.ctx, conn, &method);
+        let id = self.ctx.store.begin(new.clone(), headers_of(req.headers()));
+        self.current = Some(Current {
+            id,
+            conn,
+            host: target.host.clone(),
+            summary: pause_summary(id, new),
+            package_waited: false,
+        });
+        let req = match self.intercept_request(req).await {
+            Passed::On(req) => req,
+            Passed::Answer(res) => return res.into(),
+        };
         let sink = self.ctx.store.body_sink(id, Side::Request);
         req.map(|b| tee_body(b, sink)).into()
     }
@@ -839,13 +1422,21 @@ impl HttpHandler for FlowHandler {
         _hctx: &HttpContext,
         res: Response<Body>,
     ) -> Response<Body> {
-        let Some((id, host)) = self.current.take() else {
+        let Some(cur) = &self.current else {
             return res;
         };
-        tracing::debug!(host = %host, status = res.status().as_u16(), "response");
+        let id = cur.id;
+        tracing::debug!(host = %cur.host, status = res.status().as_u16(), "response");
         self.ctx
             .store
             .respond(id, res.status().as_u16(), headers_of(res.headers()));
+        // `current` stays set while the response may be held, so a client
+        // that goes away meanwhile still ends the flow (see `Drop`).
+        let res = match self.intercept_response(res).await {
+            Passed::On(res) => res,
+            Passed::Answer(res) => return res,
+        };
+        self.current = None;
         let sink = self.ctx.store.body_sink(id, Side::Response);
         let store = Arc::clone(&self.ctx.store);
         res.map(|b| {
@@ -877,9 +1468,9 @@ impl HttpHandler for FlowHandler {
                 "AndroidEmulator's proxy could not reach the server.\n",
             ),
         };
-        if let Some((id, host)) = self.current.take() {
-            tracing::info!(host = %host, status = status.as_u16(), "the proxy could not reach a server");
-            self.ctx.store.finish(id, FlowState::Error(text));
+        if let Some(cur) = self.current.take() {
+            tracing::info!(host = %cur.host, status = status.as_u16(), "the proxy could not reach a server");
+            self.ctx.store.finish(cur.id, FlowState::Error(text));
         }
         check::plain(status, body)
     }
@@ -968,6 +1559,45 @@ mod tests {
         );
         let none = Request::builder().uri("/x").body(()).unwrap();
         assert!(Target::of(&none).is_none());
+    }
+
+    #[test]
+    fn an_edited_target_keeps_the_destination() {
+        let uri: http::Uri = "https://example.com:8443/a?b=1".parse().unwrap();
+        let edited = with_target(&uri, "/x/y?z=2").unwrap();
+        assert_eq!(edited.to_string(), "https://example.com:8443/x/y?z=2");
+        assert_eq!(sent_host(&edited).as_deref(), Some("example.com:8443"));
+        let uri: http::Uri = "https://example.com:443/".parse().unwrap();
+        assert_eq!(sent_host(&uri).as_deref(), Some("example.com"));
+        let uri: http::Uri = "http://[::1]:80/".parse().unwrap();
+        assert_eq!(sent_host(&uri).as_deref(), Some("[::1]"));
+    }
+
+    #[test]
+    fn an_unchanged_body_keeps_its_original_framing() {
+        let h = |name: &str, value: &str| Header {
+            name: name.into(),
+            value: value.as_bytes().to_vec(),
+        };
+        let mut original = HeaderMap::new();
+        original.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("42"));
+        let mut edited = vec![
+            h("X-A", "1"),
+            h("Content-Length", "3"),
+            h("Transfer-Encoding", "chunked"),
+        ];
+        keep_framing(&original, &mut edited);
+        assert_eq!(edited, vec![h("X-A", "1"), h("content-length", "42")]);
+        // Without one, none is added (the body goes chunked).
+        let mut edited = vec![h("Content-Length", "3")];
+        keep_framing(&HeaderMap::new(), &mut edited);
+        assert!(edited.is_empty());
+        let hop: Vec<Header> = without_hop_by_hop(vec![
+            h("Connection", "close"),
+            h("TE", "trailers"),
+            h("X-B", "2"),
+        ]);
+        assert_eq!(hop, vec![h("X-B", "2")]);
     }
 
     #[test]
