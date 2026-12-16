@@ -2,17 +2,23 @@
 //! a read-only store.
 //!
 //! A session file (`.aemutraffic`) is a zip (deflate) with
-//! `manifest.json` (`{"format":"aemu-traffic","version":1,"app":…,
-//! "created":…}`), `flows.jsonl` (one [`FlowRecord`] per line, no bodies)
-//! and `bodies/<flow id>-req` / `bodies/<flow id>-res` (the stored raw
-//! bytes). It holds only what the flows carried: no key, no certificate,
-//! no setting.
+//! `manifest.json` (`{"format":"aemu-traffic","version":2,"app":…,
+//! "created":…}`), `flows.jsonl` (one [`FlowRecord`] per line, no bodies),
+//! `bodies/<flow id>-req` / `bodies/<flow id>-res` (the stored raw bytes)
+//! and, for an edited side whose original body was kept,
+//! `bodies/<flow id>-req-orig` / `bodies/<flow id>-res-orig` (at most
+//! 1 MiB each). It holds only what the flows carried: no key, no
+//! certificate, no setting. Version 2 added origins, edit marks, originals,
+//! rule names, hold outcomes and trailers to the records; a version 1 file
+//! loads with their defaults.
 //!
 //! A loaded file is hostile input (someone may have sent it). Entries are
 //! read only by those exact names, never by a name the file gives, and
 //! never extracted to a path; every read is capped with `take(cap + 1)`
 //! (the declared sizes can lie): the central directory, the entry count,
-//! each entry, each JSON line and the total. A file over a cap is refused;
+//! each entry (an original body at 1 MiB), each JSON line and the total.
+//! Original bodies count against the store's metadata budget as they are
+//! read; one that doesn't fit is left out and counted. A file over a cap is refused;
 //! a line or record that doesn't fit is skipped and counted, and so are a
 //! body that the store's budgets can't keep and an entry name that isn't
 //! one of ours. The store obeys the live store's budgets.
@@ -25,22 +31,26 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::flow::{
-    BodyInfo, FlowDetail, FlowId, FlowState, Header, Protocol, Side, StoreLimits, Transport,
-    path_without_query,
+    BodyInfo, EditMark, FlowDetail, FlowId, FlowState, Header, HoldOutcome, Origin, Original,
+    Protocol, Side, StoreLimits, Transport, path_without_query,
 };
+use crate::raw::MAX_EDIT_BODY;
 use crate::store::FlowStore;
 
 /// The `format` a session's manifest names.
 pub const SESSION_FORMAT: &str = "aemu-traffic";
 /// The newest session format this app reads and the one it writes.
-pub const SESSION_VERSION: u32 = 1;
+pub const SESSION_VERSION: u32 = 2;
 
 const MANIFEST: &str = "manifest.json";
 const FLOWS: &str = "flows.jsonl";
 
 /// One flow in a session file: its row, both header lists and both body
-/// facts. Everything in it is untrusted when loaded. `Debug` hides header
-/// values, the query and error text.
+/// facts, and (version 2) its origin, edits, originals' heads, holds and
+/// trailers (absent in a version 1 file: the defaults). An original's body
+/// is its own entry, not part of the record. Everything in it is untrusted
+/// when loaded. `Debug` hides header values, the query, error text and the
+/// originals' content.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FlowRecord {
     /// The flow's id in the file (bodies are named by it).
@@ -68,6 +78,24 @@ pub struct FlowRecord {
     pub headers_truncated: bool,
     pub req_body: BodyInfo,
     pub res_body: BodyInfo,
+    #[serde(default)]
+    pub origin: Origin,
+    #[serde(default)]
+    pub req_edit: EditMark,
+    #[serde(default)]
+    pub res_edit: EditMark,
+    #[serde(default)]
+    pub req_original: Option<Original>,
+    #[serde(default)]
+    pub res_original: Option<Original>,
+    #[serde(default)]
+    pub rules_applied: Vec<String>,
+    #[serde(default)]
+    pub req_hold: Option<HoldOutcome>,
+    #[serde(default)]
+    pub res_hold: Option<HoldOutcome>,
+    #[serde(default)]
+    pub trailers: Vec<Header>,
 }
 
 impl FlowRecord {
@@ -96,6 +124,22 @@ impl FlowRecord {
             headers_truncated: d.headers_truncated,
             req_body: d.req_body,
             res_body: d.res_body,
+            origin: s.origin,
+            req_edit: s.req_edit,
+            res_edit: s.res_edit,
+            req_original: d.req_original,
+            res_original: d.res_original,
+            rules_applied: d.rules_applied,
+            req_hold: d.req_hold,
+            res_hold: d.res_hold,
+            trailers: d.trailers,
+        }
+    }
+
+    fn original_mut(&mut self, side: Side) -> &mut Option<Original> {
+        match side {
+            Side::Request => &mut self.req_original,
+            Side::Response => &mut self.res_original,
         }
     }
 }
@@ -125,6 +169,15 @@ impl fmt::Debug for FlowRecord {
             .field("headers_truncated", &self.headers_truncated)
             .field("req_body", &self.req_body)
             .field("res_body", &self.res_body)
+            .field("origin", &self.origin)
+            .field("req_edit", &self.req_edit)
+            .field("res_edit", &self.res_edit)
+            .field("req_original", &self.req_original)
+            .field("res_original", &self.res_original)
+            .field("rules_applied", &self.rules_applied)
+            .field("req_hold", &self.req_hold)
+            .field("res_hold", &self.res_hold)
+            .field("trailers", &self.trailers)
             .finish()
     }
 }
@@ -168,6 +221,8 @@ pub(crate) struct Caps {
     pub line: usize,
     /// One body entry.
     pub body: u64,
+    /// One original body entry.
+    pub original: u64,
     /// Uncompressed bytes of all entries together.
     pub total: u64,
     /// The session file itself.
@@ -187,6 +242,7 @@ impl Default for Caps {
             flows: 256 * 1024 * 1024,
             line: 1024 * 1024,
             body: 64 * 1024 * 1024,
+            original: MAX_EDIT_BODY as u64,
             total: 4 * 1024 * 1024 * 1024,
             // The total, the central directory's budget and some slack.
             file: 4 * 1024 * 1024 * 1024 + 32 * 1024 * 1024 + FILE_SLACK,
@@ -250,6 +306,10 @@ fn body_name(file_id: u64, side: Side) -> String {
     format!("bodies/{file_id}-{}", side_name(side))
 }
 
+fn original_name(file_id: u64, side: Side) -> String {
+    format!("bodies/{file_id}-{}-orig", side_name(side))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     format: String,
@@ -304,6 +364,7 @@ fn write_session(
     // The list first (each flow's facts as they are now), then the bodies.
     let mut flows = Budget { left: caps.flows };
     let mut bodies = Vec::new();
+    let mut originals = Vec::new();
     zip.start_file(FLOWS, options).map_err(zip_write_error)?;
     for &id in ids {
         let Some(detail) = store.detail(id) else {
@@ -315,6 +376,14 @@ fn write_session(
         ] {
             if info.len > 0 {
                 bodies.push((id, side, info.len));
+            }
+        }
+        for (side, original) in [
+            (Side::Request, &detail.req_original),
+            (Side::Response, &detail.res_original),
+        ] {
+            if original.as_ref().is_some_and(|o| o.body.is_some()) {
+                originals.push((id, side));
             }
         }
         let mut line = serde_json::to_vec(&FlowRecord::from_detail(detail))
@@ -348,6 +417,17 @@ fn write_session(
             zip.write_all(&page).map_err(io_error)?;
             offset += page.len() as u64;
         }
+    }
+    for (id, side) in originals {
+        // A flow dropped meanwhile (the live store) has none any more; its
+        // record then loads with the head only.
+        let Some(body) = store.original_body(id, side) else {
+            continue;
+        };
+        total.spend(body.len() as u64, "the whole file")?;
+        zip.start_file(original_name(id.0, side), options)
+            .map_err(zip_write_error)?;
+        zip.write_all(&body).map_err(io_error)?;
     }
     let out = zip.finish().map_err(zip_write_error)?;
     let file = out.into_inner().map_err(|e| io_error(e.into_error()))?;
@@ -626,7 +706,7 @@ fn load_from<R: Read + Seek>(
             inner: entry.take(cap + 1),
             n: 0,
         };
-        let (records, bad) =
+        let (records, bad, meta) =
             read_records(&mut io::BufReader::new(&mut counted), caps.line, &limits)
                 .map_err(corrupt)?;
         if counted.n > cap {
@@ -634,8 +714,44 @@ fn load_from<R: Read + Seek>(
         }
         reads.spend(counted.n);
         skipped += bad;
-        records
+        (records, meta)
     };
+    let (mut records, mut meta) = records;
+
+    // Original bodies, for records that name an original, within the
+    // metadata budget the records started.
+    for record in &mut records {
+        let file_id = record.id.0;
+        for side in [Side::Request, Side::Response] {
+            let Some(original) = record.original_mut(side).as_mut() else {
+                continue;
+            };
+            let Some(index) = archive.index_for_name(&original_name(file_id, side)) else {
+                continue;
+            };
+            let (cap, what) = reads.cap(caps.original, "an original body");
+            let entry = archive.by_index(index).map_err(corrupt)?;
+            if entry.size() > cap {
+                return Err(SessionError::TooLarge(what));
+            }
+            let mut bytes = Vec::new();
+            entry
+                .take(cap + 1)
+                .read_to_end(&mut bytes)
+                .map_err(corrupt)?;
+            if bytes.len() as u64 > cap {
+                return Err(SessionError::TooLarge(what));
+            }
+            reads.spend(bytes.len() as u64);
+            if meta.saturating_add(bytes.len()) > limits.max_meta {
+                skipped += 1;
+                continue;
+            }
+            meta += bytes.len();
+            bytes.shrink_to_fit();
+            original.body = Some(bytes);
+        }
+    }
 
     let body_cap = caps.body;
     let mut bodies =
@@ -678,8 +794,9 @@ fn foreign_entries<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> usize {
         .count()
 }
 
-/// `manifest.json`, `flows.jsonl` or `bodies/<id>-req|res`, exactly as we
-/// write them (an id without leading zeros).
+/// `manifest.json`, `flows.jsonl`, `bodies/<id>-req|res` or
+/// `bodies/<id>-req|res-orig`, exactly as we write them (an id without
+/// leading zeros).
 fn is_our_name(name: &[u8]) -> bool {
     if name == MANIFEST.as_bytes() || name == FLOWS.as_bytes() {
         return true;
@@ -693,24 +810,34 @@ fn is_our_name(name: &[u8]) -> bool {
     let Some((id, side)) = rest.split_once('-') else {
         return false;
     };
-    let side = match side {
-        "req" => Side::Request,
-        "res" => Side::Response,
+    let (side, original) = match side {
+        "req" => (Side::Request, false),
+        "res" => (Side::Response, false),
+        "req-orig" => (Side::Request, true),
+        "res-orig" => (Side::Response, true),
         _ => return false,
     };
-    id.parse::<u64>()
-        .is_ok_and(|id| body_name(id, side).as_bytes() == name)
+    id.parse::<u64>().is_ok_and(|id| {
+        let ours = if original {
+            original_name(id, side)
+        } else {
+            body_name(id, side)
+        };
+        ours.as_bytes() == name
+    })
 }
 
-/// The records of `flows.jsonl`, and how many lines were left out: too
-/// long, not a record, or beyond what the store can hold (`max_flows`, and
-/// about `max_meta` of memory, so a hostile list can't fill memory before
-/// the store's own checks). Blank lines are passed over.
+/// The records of `flows.jsonl`, how many lines were left out (too long,
+/// not a record, or beyond what the store can hold: `max_flows`, and about
+/// `max_meta` of memory, so a hostile list can't fill memory before the
+/// store's own checks) and the memory the records take. Blank lines are
+/// passed over. A record's originals come without bodies (those are
+/// entries of their own).
 fn read_records(
     reader: &mut impl BufRead,
     max_line: usize,
     limits: &StoreLimits,
-) -> io::Result<(Vec<FlowRecord>, usize)> {
+) -> io::Result<(Vec<FlowRecord>, usize, usize)> {
     let mut records = Vec::new();
     let mut skipped = 0;
     let mut meta = 0usize;
@@ -735,7 +862,7 @@ fn read_records(
         meta += size;
         records.push(record);
     }
-    Ok((records, skipped))
+    Ok((records, skipped, meta))
 }
 
 /// Reads one line (without its `\n`) into `buf`, keeping at most `max`
@@ -781,7 +908,10 @@ fn read_line_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::{BodyForm, NewFlow};
+    use crate::flow::{BodyForm, EditMark, HoldOutcome, NewFlow, Origin, Original};
+    use crate::raw::{
+        MAX_EDIT_BODY, RequestHead, ResponseHead, render_request_head, render_response_head,
+    };
     use std::time::Duration;
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -797,6 +927,7 @@ mod tests {
             path: path.into(),
             protocol: Some(Protocol::Http2),
             transport: Transport::Tcp,
+            origin: Origin::Device,
         }
     }
 
@@ -845,8 +976,71 @@ mod tests {
         (store, vec![a, b, c])
     }
 
+    /// The sample flows plus an edited, held Repeater flow with trailers.
+    fn sample_store_v2(dir: &Path) -> (FlowStore, Vec<FlowId>) {
+        let (store, mut ids) = sample_store(dir);
+        let sent = vec![header("authorization", b"Bearer device")]; // secret-scan:allow
+        let mut new = new_flow("POST", "/grpc.Service/Call");
+        new.origin = Origin::Repeater;
+        let d = store.begin(new, sent.clone());
+        store.edit_request(
+            d,
+            &RequestHead {
+                method: "POST".into(),
+                target: "/grpc.Service/Edited".into(),
+                headers: vec![header("content-type", b"application/grpc")],
+            },
+            EditMark {
+                rules: true,
+                hand: true,
+            },
+            Some(Original {
+                head: render_request_head(&RequestHead {
+                    method: "POST".into(),
+                    target: "/grpc.Service/Call".into(),
+                    headers: sent,
+                }),
+                body: Some(vec![0, 1, 2, 0xff]),
+            }),
+            &["strip-auth".into(), "rename".into()],
+        );
+        store.set_hold(d, Side::Request, HoldOutcome::Edited);
+        let mut sink = store.body_sink(d, Side::Request);
+        sink.write(b"edited body");
+        sink.close();
+        let got = vec![header("content-type", b"application/grpc")];
+        store.respond(d, 200, got.clone());
+        store.edit_response(
+            d,
+            &ResponseHead {
+                status: 500,
+                reason: "Boom".into(),
+                headers: got.clone(),
+            },
+            EditMark {
+                rules: false,
+                hand: true,
+            },
+            Some(Original {
+                head: render_response_head(&ResponseHead {
+                    status: 200,
+                    reason: "OK".into(),
+                    headers: got,
+                }),
+                body: None,
+            }),
+            &[],
+        );
+        store.set_hold(d, Side::Response, HoldOutcome::AutoForwarded);
+        store.set_trailers(d, vec![header("grpc-status", b"0")]);
+        store.finish(d, FlowState::Complete);
+        store.sync();
+        ids.push(d);
+        (store, ids)
+    }
+
     fn saved(dir: &Path) -> (PathBuf, FlowStore, Vec<FlowId>) {
-        let (store, ids) = sample_store(dir);
+        let (store, ids) = sample_store_v2(dir);
         let dest = dir.join("one.aemutraffic");
         save_session(&store, &ids, &dest, "0.3.0").unwrap();
         (dest, store, ids)
@@ -887,6 +1081,15 @@ mod tests {
                 len: 5,
                 ..BodyInfo::default()
             },
+            origin: Origin::Device,
+            req_edit: EditMark::default(),
+            res_edit: EditMark::default(),
+            req_original: None,
+            res_original: None,
+            rules_applied: vec![],
+            req_hold: None,
+            res_hold: None,
+            trailers: vec![],
         }
     }
 
@@ -1040,14 +1243,14 @@ mod tests {
         assert_eq!(
             report,
             LoadReport {
-                flows: 3,
+                flows: 4,
                 skipped: 0
             }
         );
         assert!(loaded.read_only());
         assert_ne!(loaded.version().0, live.version().0, "a new epoch");
         let (old, new) = (rows(&live), rows(&loaded));
-        assert_eq!(new.len(), 3);
+        assert_eq!(new.len(), 4);
         for (o, n) in old.iter().zip(&new) {
             assert_eq!(o.started, n.started);
             assert_eq!(o.device, n.device);
@@ -1113,13 +1316,6 @@ mod tests {
     fn newer_version_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let flows = line(&record(1));
-        let m = manifest(2);
-        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
-        let path = write_file(tmp.path(), "new.aemutraffic", &zip);
-        assert!(matches!(
-            load(&path, tmp.path()),
-            Err(SessionError::NewerVersion(2))
-        ));
         let m = "{\"format\":\"aemu-traffic\",\"version\":99}";
         let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
         let path = write_file(tmp.path(), "v99.aemutraffic", &zip);
@@ -1429,7 +1625,7 @@ mod tests {
     fn loaded_session_keeps_the_store_budgets() {
         let tmp = tempfile::tempdir().unwrap();
         let (dest, _live, _) = saved(tmp.path());
-        // Two flows at most: the third is skipped.
+        // Two flows at most: the third and fourth are skipped.
         let limits = StoreLimits {
             max_flows: 2,
             ..StoreLimits::default()
@@ -1440,7 +1636,7 @@ mod tests {
             report,
             LoadReport {
                 flows: 2,
-                skipped: 1
+                skipped: 2
             }
         );
         assert!(store.shutdown(WAIT));
@@ -1454,7 +1650,7 @@ mod tests {
         assert_eq!(
             report,
             LoadReport {
-                flows: 3,
+                flows: 4,
                 skipped: 1
             }
         );
@@ -1496,7 +1692,7 @@ mod tests {
             zip.by_name(FLOWS).unwrap().read_to_end(&mut s).unwrap();
             s
         };
-        let m = manifest(1);
+        let m = manifest(2);
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let path = tmp.path().join("fuzz.aemutraffic");
         let (mut loaded, mut inner_loaded) = (0, 0);
@@ -1521,8 +1717,20 @@ mod tests {
                     "bodies/2-req",
                     "bodies/3-res",
                     "bodies/1-req",
-                ][rng.below(4)];
-                raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, &l), e(name, &body)])
+                    "bodies/4-req-orig",
+                    "bodies/4-res-orig",
+                    "bodies/1-req-orig",
+                    "bodies/4-req-origx",
+                ][rng.below(8)];
+                let orig = (0..rng.below(64))
+                    .map(|_| rng.next() as u8)
+                    .collect::<Vec<_>>();
+                raw_zip(&[
+                    e(MANIFEST, m.as_bytes()),
+                    e(FLOWS, &l),
+                    e(name, &body),
+                    e("bodies/4-res-orig", &orig),
+                ])
             } else if i % 3 == 0 {
                 let len = rng.below(4096);
                 let mut b: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
@@ -1671,7 +1879,7 @@ mod tests {
         }
         // Under the caps it still loads.
         let (store, report) = load(&dest, tmp.path()).unwrap();
-        assert_eq!(report.flows, 3);
+        assert_eq!(report.flows, 4);
         assert!(store.shutdown(WAIT));
     }
 
@@ -1780,5 +1988,286 @@ mod tests {
         for secret in ["QUERYSECRET", "HEADERSECRET", "ERRSECRET"] {
             assert!(!text.contains(secret), "{text}");
         }
+    }
+
+    /// The names of a saved file's entries.
+    fn entry_names(path: &Path) -> Vec<String> {
+        let zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        zip.file_names()
+            .filter_map(Result::ok)
+            .map(|n| n.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn v2_roundtrips_edits_originals_and_trailers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dest, live, ids) = saved(tmp.path());
+        let names = entry_names(&dest);
+        let edited = ids[3].0;
+        assert!(
+            names.contains(&format!("bodies/{edited}-req-orig")),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&format!("bodies/{edited}-res-orig")),
+            "no body was kept: {names:?}"
+        );
+        let manifest: serde_json::Value = {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+            let mut text = String::new();
+            zip.by_name(MANIFEST)
+                .unwrap()
+                .read_to_string(&mut text)
+                .unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        assert_eq!(manifest["version"], 2);
+        assert_eq!(SESSION_VERSION, 2);
+
+        let (loaded, report) = load(&dest, tmp.path()).unwrap();
+        assert_eq!(report.skipped, 0);
+        let new = rows(&loaded);
+        let (old, new) = (
+            live.detail(ids[3]).unwrap(),
+            loaded.detail(new[3].id).unwrap(),
+        );
+        assert_eq!(new.summary.origin, Origin::Repeater);
+        assert_eq!(new.summary.req_edit, old.summary.req_edit);
+        assert_eq!(new.summary.res_edit, old.summary.res_edit);
+        assert!(new.summary.req_edit.rules && new.summary.req_edit.hand);
+        assert_eq!(new.summary.path, "/grpc.Service/Edited");
+        assert_eq!(new.summary.status, Some(500));
+        assert_eq!(new.req_original, old.req_original);
+        assert_eq!(
+            new.req_original.as_ref().and_then(|o| o.body.clone()),
+            Some(vec![0, 1, 2, 0xff])
+        );
+        assert_eq!(new.res_original, old.res_original);
+        assert!(new.res_original.as_ref().is_some_and(|o| o.body.is_none()));
+        assert_eq!(new.rules_applied, vec!["strip-auth", "rename"]);
+        assert_eq!(new.req_hold, Some(HoldOutcome::Edited));
+        assert_eq!(new.res_hold, Some(HoldOutcome::AutoForwarded));
+        assert_eq!(new.trailers, vec![header("grpc-status", b"0")]);
+        assert_eq!(
+            body_of(&loaded, new.summary.id, Side::Request),
+            b"edited body"
+        );
+        // Unedited flows load with the defaults.
+        let plain = loaded.detail(rows(&loaded)[0].id).unwrap();
+        assert_eq!(plain.summary.origin, Origin::Device);
+        assert!(!plain.summary.req_edit.is_edited() && plain.req_original.is_none());
+        assert!(loaded.shutdown(WAIT));
+    }
+
+    #[test]
+    fn v1_file_still_loads_with_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A line exactly as the 1.0.0 code wrote it: none of the new fields.
+        let mut value = serde_json::to_value(record(1)).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        for key in [
+            "origin",
+            "req_edit",
+            "res_edit",
+            "req_original",
+            "res_original",
+            "rules_applied",
+            "req_hold",
+            "res_hold",
+            "trailers",
+        ] {
+            assert!(obj.remove(key).is_some(), "{key}");
+        }
+        let flows = serde_json::to_string(&value).unwrap();
+        let m = manifest(1);
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("bodies/1-res", b"hello"),
+        ]);
+        let path = write_file(tmp.path(), "v1.aemutraffic", &zip);
+        let (store, report) = load(&path, tmp.path()).unwrap();
+        assert_eq!(
+            report,
+            LoadReport {
+                flows: 1,
+                skipped: 0
+            }
+        );
+        let d = store.detail(store.ids()[0]).unwrap();
+        assert_eq!(d.summary.origin, Origin::Device);
+        assert_eq!(d.summary.req_edit, EditMark::default());
+        assert_eq!(d.summary.res_edit, EditMark::default());
+        assert!(d.req_original.is_none() && d.res_original.is_none());
+        assert!(d.rules_applied.is_empty() && d.trailers.is_empty());
+        assert!(d.req_hold.is_none() && d.res_hold.is_none());
+        assert_eq!(body_of(&store, d.summary.id, Side::Response), b"hello");
+        assert!(store.shutdown(WAIT));
+    }
+
+    #[test]
+    fn version_3_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flows = line(&record(1));
+        let m = manifest(3);
+        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
+        let path = write_file(tmp.path(), "v3.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::NewerVersion(3))
+        ));
+        assert!(!tmp.path().join("spill").exists(), "no store was made");
+    }
+
+    fn edited_record(id: u64) -> FlowRecord {
+        let mut r = record(id);
+        r.req_edit = EditMark {
+            rules: false,
+            hand: true,
+        };
+        r.req_original = Some(Original {
+            head: "GET / HTTP/1.1\r\n\r\n".into(),
+            body: None,
+        });
+        r
+    }
+
+    #[test]
+    fn original_body_entry_over_cap_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(2);
+        let flows = line(&edited_record(1));
+        // Honest size, one byte over the 1 MiB cap.
+        let big = vec![b'o'; MAX_EDIT_BODY + 1];
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("bodies/1-req-orig", &big),
+        ]);
+        let path = write_file(tmp.path(), "a.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::TooLarge(_))
+        ));
+        // A declared size that lies small: reading stops at the cap.
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            Entry {
+                name: "bodies/1-req-orig",
+                data: &big,
+                declared: Some(4),
+            },
+        ]);
+        let path = write_file(tmp.path(), "b.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::TooLarge(_) | SessionError::Corrupt(_))
+        ));
+        // One that declares 10 GiB.
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            Entry {
+                name: "bodies/1-req-orig",
+                data: b"x",
+                declared: Some(10 * 1024 * 1024 * 1024),
+            },
+        ]);
+        let path = write_file(tmp.path(), "c.aemutraffic", &zip);
+        assert!(matches!(
+            load(&path, tmp.path()),
+            Err(SessionError::TooLarge(_))
+        ));
+        // At the cap it loads.
+        let fits = vec![b'o'; MAX_EDIT_BODY];
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("bodies/1-req-orig", &fits),
+        ]);
+        let path = write_file(tmp.path(), "d.aemutraffic", &zip);
+        let (store, report) = load_session(&path, tmp.path().join("s-ok")).unwrap();
+        assert_eq!(report.skipped, 0);
+        let d = store.detail(store.ids()[0]).unwrap();
+        assert_eq!(
+            d.req_original.and_then(|o| o.body).map(|b| b.len()),
+            Some(MAX_EDIT_BODY)
+        );
+        assert!(store.shutdown(WAIT));
+        // The total cap counts original bodies too.
+        let caps = Caps {
+            total: 4096,
+            ..Caps::default()
+        };
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("bodies/1-req-orig", &[b'o'; 8192]),
+        ]);
+        let path = write_file(tmp.path(), "e.aemutraffic", &zip);
+        assert!(matches!(
+            load_capped(&path, tmp.path().join("s-e"), &caps, StoreLimits::default()),
+            Err(SessionError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn loaded_originals_and_trailers_keep_the_budgets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(2);
+        // Records over the new caps are skipped and counted.
+        let mut many_trailers = record(2);
+        many_trailers.trailers = (0..65).map(|i| header(&format!("t{i}"), b"v")).collect();
+        let mut many_rules = record(3);
+        many_rules.rules_applied = (0..17).map(|i| format!("r{i}")).collect();
+        let mut long_head = edited_record(4);
+        long_head.req_original = Some(Original {
+            head: "h".repeat(200 * 1024),
+            body: None,
+        });
+        let flows = [
+            line(&edited_record(1)),
+            line(&many_trailers),
+            line(&many_rules),
+            line(&long_head),
+            line(&edited_record(5)),
+            line(&edited_record(6)),
+        ]
+        .join("\n");
+        let body = vec![b'o'; 600 * 1024];
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("bodies/1-req-orig", &body),
+            e("bodies/5-req-orig", &body),
+            e("bodies/6-req-orig", &body),
+            // No original in the record: the entry is ignored.
+            e("bodies/2-req-orig", b"stray"),
+        ]);
+        let path = write_file(tmp.path(), "a.aemutraffic", &zip);
+        // 1.5 MiB of metadata: the records (the 200 KiB head counts while
+        // reading) and two of the three 600 KiB original bodies fit.
+        let limits = StoreLimits {
+            max_meta: 1536 * 1024,
+            ..StoreLimits::default()
+        };
+        let (store, report) =
+            load_capped(&path, tmp.path().join("s"), &Caps::default(), limits).unwrap();
+        assert_eq!(report.flows, 3, "{report:?}");
+        assert!(report.skipped >= 4, "{report:?}");
+        let kept: Vec<_> = store
+            .ids()
+            .into_iter()
+            .map(|id| store.detail(id).unwrap())
+            .collect();
+        let with_body = kept
+            .iter()
+            .filter(|d| d.req_original.as_ref().is_some_and(|o| o.body.is_some()))
+            .count();
+        assert_eq!(with_body, 2);
+        assert!(kept.iter().all(|d| d.req_original.is_some()), "heads stay");
+        assert!(store.shutdown(WAIT));
     }
 }

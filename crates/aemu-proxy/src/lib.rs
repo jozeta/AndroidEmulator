@@ -36,8 +36,8 @@ pub use credentials::{CredentialMode, REDACTED, has_credentials, is_credential_h
 pub use curl::{MAX_CURL_BODY, is_invisible_format, shell_quote, to_curl, to_curl_checked};
 pub use engine::{AcceptEvent, BlindSince, BoundPorts, ProxyEngine, ProxyError, Standby};
 pub use flow::{
-    BodyForm, BodyInfo, FlowDetail, FlowId, FlowState, FlowSummary, Header, NewFlow, Protocol,
-    Pull, Side, StoreLimits, Transport,
+    BodyForm, BodyInfo, EditMark, FlowDetail, FlowId, FlowState, FlowSummary, Header, HoldOutcome,
+    NewFlow, Origin, Original, Protocol, Pull, Side, StoreLimits, Transport,
 };
 pub use handler::tls_rejected_label;
 pub use har::{

@@ -326,7 +326,7 @@ impl Redactor<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::flow::{BodyInfo, FlowId, FlowState, Protocol, Transport};
+    use crate::flow::{BodyInfo, EditMark, FlowId, FlowState, Origin, Protocol, Transport};
     use time::OffsetDateTime;
 
     pub(crate) fn detail(path: &str, req: &[(&str, &str)], res: &[(&str, &str)]) -> FlowDetail {
@@ -358,12 +358,21 @@ pub(crate) mod tests {
                 state: FlowState::Complete,
                 transport: Transport::Tcp,
                 protocol: Some(Protocol::Http1),
+                origin: Origin::Device,
+                req_edit: EditMark::default(),
+                res_edit: EditMark::default(),
             },
             req_headers: hs(req),
             res_headers: hs(res),
             headers_truncated: false,
             req_body: BodyInfo::default(),
             res_body: BodyInfo::default(),
+            req_original: None,
+            res_original: None,
+            rules_applied: vec![],
+            req_hold: None,
+            res_hold: None,
+            trailers: vec![],
         }
     }
 

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use aws_lc_rs::digest;
 
-use crate::flow::{BodyInfo, FlowId, Side};
-use crate::store::Inner;
+use crate::flow::{BodyInfo, FlowId, Header, Side};
+use crate::store::{Inner, MAX_TRAILERS};
 
 /// One side's stored body: in memory while small, else in a spill file.
 #[derive(Default)]
@@ -73,6 +73,23 @@ impl BodySink {
         if stored > 0 {
             self.hasher.update(&chunk[..stored]);
         }
+    }
+
+    /// Records the body's trailers on the flow (in order, at most 64 and
+    /// 8 KiB; the rest is left out).
+    pub fn trailers(&self, trailers: &http::HeaderMap) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let list = trailers
+            .iter()
+            .take(MAX_TRAILERS + 1)
+            .map(|(name, value)| Header {
+                name: name.as_str().to_string(),
+                value: value.as_bytes().to_vec(),
+            })
+            .collect();
+        inner.set_trailers(self.id, list);
     }
 
     /// Ends the body: its hash is recorded and its spill file closed.

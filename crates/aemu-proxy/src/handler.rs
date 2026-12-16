@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 use crate::check::{self, Checks, is_check_host};
 use crate::dest::{Policy, Refusal, ResolveError};
 use crate::dial::{CANCELLED_TEXT, Dial, DialState, Dialer, OpenError};
-use crate::flow::{FlowId, FlowState, Header, NewFlow, Protocol, Side, Transport};
+use crate::flow::{FlowId, FlowState, Header, NewFlow, Origin, Protocol, Side, Transport};
 use crate::store::FlowStore;
 use crate::tee::{End, tee_body, tee_body_then};
 use crate::upstream::{ServerBusy, is_response_timeout};
@@ -277,6 +277,7 @@ impl ListenerCtx {
                 path: String::new(),
                 protocol: None,
                 transport: Transport::Tcp,
+                origin: Origin::Device,
             },
             Vec::new(),
         );
@@ -327,6 +328,7 @@ impl ListenerCtx {
                 path: String::new(),
                 protocol: None,
                 transport: Transport::Tcp,
+                origin: Origin::Device,
             },
             Vec::new(),
         );
@@ -395,6 +397,7 @@ impl Target {
             path: self.path.clone(),
             protocol: self.protocol,
             transport: Transport::Tcp,
+            origin: Origin::Device,
         }
     }
 }

@@ -2422,6 +2422,7 @@ mod tests {
                 path: "/x".into(),
                 protocol: Some(Protocol::Http1),
                 transport: Transport::Tcp,
+                origin: aemu_core::Origin::Device,
             },
             vec![],
         )
@@ -3069,6 +3070,7 @@ mod tests {
                     path: "/".into(),
                     protocol: None,
                     transport: Transport::Tcp,
+                    origin: aemu_core::Origin::Device,
                 },
                 vec![],
             );
@@ -3199,6 +3201,7 @@ mod tests {
                 path: String::new(),
                 protocol: None,
                 transport: Transport::Tcp,
+                origin: aemu_core::Origin::Device,
             },
             vec![],
         );

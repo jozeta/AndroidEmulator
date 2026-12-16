@@ -101,6 +101,90 @@ impl fmt::Debug for Header {
     }
 }
 
+/// Who sent a flow's request: the device, or the owner from the Repeater or
+/// the Intruder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    #[default]
+    Device,
+    Repeater,
+    Intruder,
+}
+
+impl Origin {
+    /// The name used in exports (`_origin` in HAR).
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::Device => "device",
+            Origin::Repeater => "repeater",
+            Origin::Intruder => "intruder",
+        }
+    }
+}
+
+/// How one side of a flow was changed before it went on: by match-and-
+/// replace rules, by hand (a held message edited), or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EditMark {
+    pub rules: bool,
+    pub hand: bool,
+}
+
+impl EditMark {
+    pub fn is_edited(self) -> bool {
+        self.rules || self.hand
+    }
+
+    /// Both marks together (a later edit adds to an earlier one).
+    pub(crate) fn union(self, other: EditMark) -> EditMark {
+        EditMark {
+            rules: self.rules || other.rules,
+            hand: self.hand || other.hand,
+        }
+    }
+}
+
+/// One side of a flow as the device (request) or the server (response)
+/// sent it, before any edit: the head as text (rendered with
+/// `render_request_head` / `render_response_head`) and the body, `None`
+/// when it wasn't kept (too large, or not read). Untrusted. `Debug` shows
+/// lengths only. In a session file the head is in the flow list and the
+/// body is its own entry, so `body` is not serialized.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Original {
+    pub head: String,
+    #[serde(skip)]
+    pub body: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for Original {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Original");
+        s.field("head", &format_args!("<{} bytes>", self.head.len()));
+        match &self.body {
+            Some(body) => s.field("body", &format_args!("<{} bytes>", body.len())),
+            None => s.field("body", &format_args!("<not kept>")),
+        };
+        s.finish()
+    }
+}
+
+/// What happened to a message held at a breakpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HoldOutcome {
+    /// Sent on unchanged by the owner.
+    Forwarded,
+    /// Sent on after an edit.
+    Edited,
+    /// Not sent on.
+    Dropped,
+    /// Sent on unchanged when the hold timed out.
+    AutoForwarded,
+    /// Sent on unchanged when interception was turned off or the queue let go.
+    Released,
+}
+
 /// What the proxy knows when a request starts; the store assigns id and seq.
 #[derive(Clone)]
 pub struct NewFlow {
@@ -113,6 +197,7 @@ pub struct NewFlow {
     pub path: String,
     pub protocol: Option<Protocol>,
     pub transport: Transport,
+    pub origin: Origin,
 }
 
 impl fmt::Debug for NewFlow {
@@ -127,6 +212,7 @@ impl fmt::Debug for NewFlow {
             .field("path", &path_without_query(&self.path))
             .field("protocol", &self.protocol)
             .field("transport", &self.transport)
+            .field("origin", &self.origin)
             .finish()
     }
 }
@@ -156,6 +242,11 @@ pub struct FlowSummary {
     pub state: FlowState,
     pub transport: Transport,
     pub protocol: Option<Protocol>,
+    pub origin: Origin,
+    /// Whether the request or the response was changed before it went on
+    /// (the flow then shows what was sent; the original is in the detail).
+    pub req_edit: EditMark,
+    pub res_edit: EditMark,
 }
 
 impl FlowSummary {
@@ -197,6 +288,9 @@ impl fmt::Debug for FlowSummary {
             .field("state", &self.state)
             .field("transport", &self.transport)
             .field("protocol", &self.protocol)
+            .field("origin", &self.origin)
+            .field("req_edit", &self.req_edit)
+            .field("res_edit", &self.res_edit)
             .finish()
     }
 }
@@ -214,8 +308,12 @@ pub struct BodyInfo {
     pub decoded: Option<(u64, bool /* truncated */)>,
 }
 
-/// `Debug` shows the summary's safe form, header names and lengths, and
-/// the body facts (no bytes).
+/// `Debug` shows the summary's safe form, header names and lengths, the
+/// body facts and the originals' lengths (no bytes).
+///
+/// The headers and bodies are what went on the wire (after any edit); an
+/// edited side keeps what the device or server sent first in
+/// `req_original` / `res_original`.
 #[derive(Debug, Clone)]
 pub struct FlowDetail {
     pub summary: FlowSummary,
@@ -224,6 +322,15 @@ pub struct FlowDetail {
     pub headers_truncated: bool,
     pub req_body: BodyInfo,
     pub res_body: BodyInfo,
+    pub req_original: Option<Original>,
+    pub res_original: Option<Original>,
+    /// The names of the rules that changed this flow (at most 16).
+    pub rules_applied: Vec<String>,
+    /// What happened to the request or response held at a breakpoint.
+    pub req_hold: Option<HoldOutcome>,
+    pub res_hold: Option<HoldOutcome>,
+    /// The response's trailers (at most 64 and 8 KiB).
+    pub trailers: Vec<Header>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -351,6 +458,9 @@ mod tests {
             state: FlowState::Error("upstream said ERRSECRET".into()),
             transport: Transport::Tcp,
             protocol: Some(Protocol::Http2),
+            origin: Origin::Device,
+            req_edit: EditMark::default(),
+            res_edit: EditMark::default(),
         }
     }
 
@@ -367,6 +477,7 @@ mod tests {
             path: s.path.clone(),
             protocol: None,
             transport: Transport::Tcp,
+            origin: Origin::Repeater,
         };
         let detail = FlowDetail {
             summary: s.clone(),
@@ -375,6 +486,15 @@ mod tests {
             headers_truncated: false,
             req_body: BodyInfo::default(),
             res_body: BodyInfo::default(),
+            req_original: Some(Original {
+                head: "GET /login?token=QUERYSECRET HTTP/1.1\r\n\r\n".into(),
+                body: None,
+            }),
+            res_original: None,
+            rules_applied: vec![],
+            req_hold: Some(HoldOutcome::Edited),
+            res_hold: None,
+            trailers: vec![],
         };
         for text in [
             format!("{s:?}"),
@@ -387,5 +507,52 @@ mod tests {
         }
         assert!(format!("{s:?}").contains("/login"));
         assert!(format!("{:?}", s.state).contains("23 bytes"));
+    }
+
+    #[test]
+    fn original_debug_shows_lengths_only() {
+        let o = Original {
+            head: "POST /a?key=HEADSECRET HTTP/1.1\r\nAuthorization: Bearer HDRSECRET\r\n\r\n"
+                .into(), // secret-scan:allow
+            body: Some(b"password=BODYSECRET".to_vec()),
+        };
+        let text = format!("{o:?}");
+        for secret in ["HEADSECRET", "HDRSECRET", "BODYSECRET", "POST", "/a"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(text.contains(&format!("{} bytes", o.head.len())), "{text}");
+        assert!(text.contains("19 bytes"), "{text}");
+        let none = Original {
+            head: String::new(),
+            body: None,
+        };
+        assert!(format!("{none:?}").contains("not kept"), "{none:?}");
+    }
+
+    #[test]
+    fn edit_marks_and_origins() {
+        assert!(!EditMark::default().is_edited());
+        assert!(
+            EditMark {
+                rules: true,
+                hand: false
+            }
+            .is_edited()
+        );
+        assert!(
+            EditMark {
+                rules: false,
+                hand: true
+            }
+            .is_edited()
+        );
+        assert_eq!(Origin::default(), Origin::Device);
+        assert_eq!(Origin::Device.label(), "device");
+        assert_eq!(Origin::Repeater.label(), "repeater");
+        assert_eq!(Origin::Intruder.label(), "intruder");
+        assert_eq!(
+            serde_json::to_string(&Origin::Repeater).unwrap(),
+            "\"repeater\""
+        );
     }
 }

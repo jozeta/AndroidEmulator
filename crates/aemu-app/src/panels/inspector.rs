@@ -1843,6 +1843,7 @@ mod tests {
                 path: "/x?q=1".into(),
                 protocol: Some(Protocol::Http1),
                 transport: Transport::Tcp,
+                origin: aemu_core::Origin::Device,
             },
             headers,
         )
@@ -2070,6 +2071,7 @@ mod tests {
                 path: "/a\u{1b}b".into(),
                 protocol: None,
                 transport: Transport::Tcp,
+                origin: aemu_core::Origin::Device,
             },
             vec![],
         );

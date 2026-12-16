@@ -769,6 +769,9 @@ mod tests {
             state: FlowState::Complete,
             transport: Transport::Tcp,
             protocol: Some(Protocol::Http1),
+            origin: aemu_proxy::Origin::Device,
+            req_edit: aemu_proxy::EditMark::default(),
+            res_edit: aemu_proxy::EditMark::default(),
         }
     }
 

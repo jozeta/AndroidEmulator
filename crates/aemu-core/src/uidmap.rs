@@ -1157,6 +1157,7 @@ mod tests {
                     path: "/".into(),
                     protocol: Some(Protocol::Http1),
                     transport: Transport::Tcp,
+                    origin: aemu_proxy::Origin::Device,
                 },
                 vec![],
             )

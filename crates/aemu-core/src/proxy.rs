@@ -1969,6 +1969,7 @@ mod tests {
                 path: "/".into(),
                 protocol: Some(Protocol::Http1),
                 transport: Transport::Tcp,
+                origin: aemu_proxy::Origin::Device,
             },
             vec![],
         );
@@ -2144,6 +2145,7 @@ mod tests {
                 path: "/login".into(),
                 protocol: Some(Protocol::Http1),
                 transport: Transport::Tcp,
+                origin: aemu_proxy::Origin::Device,
             },
             vec![],
         );

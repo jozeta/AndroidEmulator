@@ -204,6 +204,7 @@ mod tests {
                 path: "/a.png".into(),
                 protocol: None,
                 transport: aemu_core::Transport::Tcp,
+                origin: aemu_core::Origin::Device,
             },
             vec![],
         );

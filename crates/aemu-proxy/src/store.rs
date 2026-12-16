@@ -1,7 +1,8 @@
 //! The bounded flow store.
 //!
 //! At most `max_flows` flows, and at most `max_meta` bytes of everything but
-//! bodies (texts, headers, per-flow overhead, counted by capacity): beyond
+//! bodies (texts, headers, originals kept by an edit with their bodies of
+//! up to 1 MiB, trailers, per-flow overhead, counted by capacity): beyond
 //! either the oldest flows are dropped and counted. Bodies stay in memory up
 //! to `mem_body` each and `mem_total` together; larger ones go to spill
 //! files (see `spill`) up to `max_body` each, `max_spill_total` together and
@@ -24,9 +25,10 @@ use time::OffsetDateTime;
 
 use crate::body::{BodySink, BodyState};
 use crate::flow::{
-    BodyForm, BodyInfo, FlowDetail, FlowId, FlowState, FlowSummary, Header, NewFlow, Pull, Side,
-    StoreLimits,
+    BodyForm, BodyInfo, EditMark, FlowDetail, FlowId, FlowState, FlowSummary, Header, HoldOutcome,
+    NewFlow, Original, Pull, Side, StoreLimits,
 };
+use crate::raw::{MAX_EDIT_BODY, RequestHead, ResponseHead};
 use crate::session::{FlowRecord, SessionError};
 use crate::spill::{CHECK_EVERY, Spill, SpillConfig, SpillKey};
 
@@ -37,6 +39,15 @@ const MAX_DEVICE: usize = 256;
 const MAX_PACKAGE: usize = 256;
 const MAX_HEADER_TEXT: usize = 256;
 const MAX_ERROR: usize = 1024;
+/// An original head (what the device or server sent before an edit): the
+/// stored header bytes, the longest URL and the line overhead fit in it.
+pub(crate) const MAX_ORIGINAL_HEAD: usize = 96 * 1024;
+/// Rule names kept per flow, and the longest name.
+pub(crate) const MAX_RULES: usize = 16;
+pub(crate) const MAX_RULE_NAME: usize = 128;
+/// Response trailers kept per flow: count and bytes (names plus values).
+pub(crate) const MAX_TRAILERS: usize = 64;
+pub(crate) const MAX_TRAILER_BYTES: usize = 8 * 1024;
 /// Rows one pull returns at most.
 const MAX_PULL: usize = 2000;
 /// Fixed memory counted per flow and per remembered connection package
@@ -71,6 +82,12 @@ struct Flow {
     headers_truncated: bool,
     req: BodyState,
     res: BodyState,
+    req_original: Option<Original>,
+    res_original: Option<Original>,
+    rules_applied: Vec<String>,
+    req_hold: Option<HoldOutcome>,
+    res_hold: Option<HoldOutcome>,
+    trailers: Vec<Header>,
     /// What this flow counts in `State::meta_used`.
     meta: usize,
 }
@@ -113,6 +130,36 @@ impl Flow {
             + text(&self.req.sha256)
             + text(&self.res.encoding)
             + text(&self.res.sha256)
+            + original_meta(self.req_original.as_ref())
+            + original_meta(self.res_original.as_ref())
+            + self.rules_applied.capacity() * std::mem::size_of::<String>()
+            + self
+                .rules_applied
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
+            + headers_meta(&self.trailers)
+    }
+
+    fn original_mut(&mut self, side: Side) -> &mut Option<Original> {
+        match side {
+            Side::Request => &mut self.req_original,
+            Side::Response => &mut self.res_original,
+        }
+    }
+
+    /// Adds rule names (cut, without repeats) up to `MAX_RULES`.
+    fn add_rules(&mut self, rules: &[String]) {
+        for name in rules {
+            if self.rules_applied.len() >= MAX_RULES {
+                break;
+            }
+            let name = cut(name.clone(), MAX_RULE_NAME);
+            if !self.rules_applied.contains(&name) {
+                self.rules_applied.push(name);
+            }
+        }
+        self.rules_applied.shrink_to_fit();
     }
 
     /// Spill disk this flow holds (raw files and decoded copies).
@@ -121,6 +168,27 @@ impl Flow {
             .iter()
             .map(|b| (if b.spilled { b.len } else { 0 }) + b.decoded.map_or(0, |d| d.0))
             .sum()
+    }
+}
+
+/// Memory an original holds, by capacity.
+fn original_meta(original: Option<&Original>) -> usize {
+    original.map_or(0, |o| {
+        std::mem::size_of::<Original>()
+            + o.head.capacity()
+            + o.body.as_ref().map_or(0, Vec::capacity)
+    })
+}
+
+/// An original within the caps, without spare capacity: the head cut to
+/// `MAX_ORIGINAL_HEAD`, a body over `MAX_EDIT_BODY` not kept.
+fn kept_original(o: Original) -> Original {
+    Original {
+        head: cut(o.head, MAX_ORIGINAL_HEAD),
+        body: o.body.filter(|b| b.len() <= MAX_EDIT_BODY).map(|mut b| {
+            b.shrink_to_fit();
+            b
+        }),
     }
 }
 
@@ -184,6 +252,8 @@ pub(crate) struct Inner {
     read_only: bool,
     state: RwLock<State>,
     spill: Spill,
+    /// Woken whenever a connection's package is set.
+    conn_set: tokio::sync::Notify,
 }
 
 /// How a chunk would be stored.
@@ -287,8 +357,9 @@ impl Inner {
     }
 
     /// Keeps the metadata budget after flow `id` grew: drops older flows
-    /// when that makes room, else cuts that flow's headers (older flows are
-    /// never dropped in vain).
+    /// when that makes room, else lets go of that flow's original bodies,
+    /// then its trailers, then cuts its headers (older flows are never
+    /// dropped in vain).
     fn fit_meta(&self, st: &mut State, id: u64) {
         let max = self.limits.max_meta;
         if st.meta_used <= max {
@@ -303,19 +374,30 @@ impl Inner {
             let Some(flow) = st.flows.get_mut(&id) else {
                 return;
             };
-            let popped = if flow.res_headers.pop().is_some() {
+            // One step at a time: an original body (request first), the
+            // trailers, then one header. `any` stops after the first body
+            // it lets go of.
+            let let_go_of_body = |flow: &mut Flow| {
+                [Side::Request, Side::Response].into_iter().any(|side| {
+                    flow.original_mut(side)
+                        .as_mut()
+                        .and_then(|o| o.body.take())
+                        .is_some()
+                })
+            };
+            if let_go_of_body(flow) {
+                // Measured again below.
+            } else if !flow.trailers.is_empty() {
+                flow.trailers = Vec::new();
+            } else if flow.res_headers.pop().is_some() {
                 flow.res_headers.shrink_to_fit();
-                true
+                flow.headers_truncated = true;
             } else if flow.req_headers.pop().is_some() {
                 flow.req_headers.shrink_to_fit();
-                true
+                flow.headers_truncated = true;
             } else {
-                false
-            };
-            if !popped {
                 return;
             }
-            flow.headers_truncated = true;
             st.remeasure(id);
         }
     }
@@ -452,6 +534,21 @@ impl Inner {
         stored
     }
 
+    /// Keeps a response's trailers (in order, up to `MAX_TRAILERS` and
+    /// `MAX_TRAILER_BYTES`), replacing earlier ones.
+    pub(crate) fn set_trailers(&self, id: FlowId, trailers: Vec<Header>) {
+        let (trailers, _) = cap_list(trailers, MAX_TRAILERS, MAX_TRAILER_BYTES);
+        let mut guard = self.write();
+        let st = &mut *guard;
+        let Some(flow) = st.flows.get_mut(&id.0) else {
+            return;
+        };
+        flow.trailers = trailers;
+        st.remeasure(id.0);
+        st.touch(id.0);
+        self.fit_meta(st, id.0);
+    }
+
     /// Records the finished body's hash and closes its spill file.
     pub(crate) fn sink_close(&self, id: FlowId, side: Side, sha256: String) {
         let mut guard = self.write();
@@ -559,6 +656,7 @@ impl FlowStore {
                     conn_order: VecDeque::new(),
                 }),
                 spill: Spill::start(spill_dir, cfg),
+                conn_set: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -612,12 +710,21 @@ impl FlowStore {
                 state: FlowState::Pending,
                 transport: new.transport,
                 protocol: new.protocol,
+                origin: new.origin,
+                req_edit: EditMark::default(),
+                res_edit: EditMark::default(),
             },
             req_headers,
             res_headers: Vec::new(),
             headers_truncated,
             req,
             res: BodyState::default(),
+            req_original: None,
+            res_original: None,
+            rules_applied: Vec::new(),
+            req_hold: None,
+            res_hold: None,
+            trailers: Vec::new(),
             meta: 0,
         };
         flow.meta = flow.measure();
@@ -753,6 +860,164 @@ impl FlowStore {
             }
             pop_conn(st);
         }
+        drop(guard);
+        self.inner.conn_set.notify_waiters();
+    }
+
+    /// The package known for one connection of a device, if any.
+    pub fn conn_package(&self, device: &str, conn: u64) -> Option<String> {
+        let device = cut(device.to_string(), MAX_DEVICE);
+        self.inner
+            .read()
+            .conn_packages
+            .get(&(device, conn))
+            .cloned()
+    }
+
+    /// The package of one connection, waiting up to `wait` for it to be
+    /// set (`set_package_for_conn`); `None` when it wasn't in time. A
+    /// read-only store never learns one, so it doesn't wait.
+    pub async fn wait_conn_package(
+        &self,
+        device: &str,
+        conn: u64,
+        wait: std::time::Duration,
+    ) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            // Registered before the check, so a set in between still wakes it.
+            let notified = self.inner.conn_set.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(pkg) = self.conn_package(device, conn) {
+                return Some(pkg);
+            }
+            if self.inner.read_only || tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.conn_package(device, conn);
+            }
+        }
+    }
+
+    /// Replaces a request's method, path and headers with what was sent
+    /// after an edit (host and scheme stay: the destination can't be
+    /// edited), adds `mark` to its edit marks and `rules` to the rule names,
+    /// and keeps `original` unless an earlier edit already kept one (the
+    /// first is what the device sent). The original counts against the
+    /// metadata budget like headers do. A read-only store ignores it.
+    pub fn edit_request(
+        &self,
+        id: FlowId,
+        head: &RequestHead,
+        mark: EditMark,
+        original: Option<Original>,
+        rules: &[String],
+    ) {
+        if self.inner.read_only {
+            return;
+        }
+        let limits = &self.inner.limits;
+        let (headers, truncated) = cap_headers(head.headers.clone(), limits);
+        let encoding = header_text(&headers, "content-encoding");
+        let method = cut(head.method.clone(), MAX_METHOD);
+        let original = original.map(kept_original);
+        let mut guard = self.inner.write();
+        let st = &mut *guard;
+        let Some(flow) = st.flows.get_mut(&id.0) else {
+            return;
+        };
+        let s = &mut flow.summary;
+        let room = limits
+            .max_url
+            .saturating_sub(s.scheme.len() + 3 + s.host.len());
+        s.path = cut(head.target.clone(), room);
+        s.method = method;
+        s.req_edit = s.req_edit.union(mark);
+        flow.req_headers = headers;
+        flow.headers_truncated |= truncated;
+        flow.req.encoding = encoding;
+        if flow.req_original.is_none() {
+            flow.req_original = original;
+        }
+        flow.add_rules(rules);
+        st.remeasure(id.0);
+        st.touch(id.0);
+        self.inner.fit_meta(st, id.0);
+    }
+
+    /// Replaces a response's status and headers with what was sent after
+    /// an edit; marks, rules and the original as in `edit_request`.
+    pub fn edit_response(
+        &self,
+        id: FlowId,
+        head: &ResponseHead,
+        mark: EditMark,
+        original: Option<Original>,
+        rules: &[String],
+    ) {
+        if self.inner.read_only {
+            return;
+        }
+        let (headers, truncated) = cap_headers(head.headers.clone(), &self.inner.limits);
+        let content_type = header_text(&headers, "content-type");
+        let encoding = header_text(&headers, "content-encoding");
+        let original = original.map(kept_original);
+        let mut guard = self.inner.write();
+        let st = &mut *guard;
+        let Some(flow) = st.flows.get_mut(&id.0) else {
+            return;
+        };
+        let s = &mut flow.summary;
+        s.status = Some(head.status);
+        s.content_type = content_type;
+        s.res_edit = s.res_edit.union(mark);
+        flow.res_headers = headers;
+        flow.headers_truncated |= truncated;
+        flow.res.encoding = encoding;
+        if flow.res_original.is_none() {
+            flow.res_original = original;
+        }
+        flow.add_rules(rules);
+        st.remeasure(id.0);
+        st.touch(id.0);
+        self.inner.fit_meta(st, id.0);
+    }
+
+    /// A copy of one side's kept original body (for a session save).
+    pub(crate) fn original_body(&self, id: FlowId, side: Side) -> Option<Vec<u8>> {
+        let st = self.inner.read();
+        let flow = st.flows.get(&id.0)?;
+        let original = match side {
+            Side::Request => flow.req_original.as_ref(),
+            Side::Response => flow.res_original.as_ref(),
+        };
+        original?.body.clone()
+    }
+
+    /// Records what happened to one side held at a breakpoint.
+    pub fn set_hold(&self, id: FlowId, side: Side, outcome: HoldOutcome) {
+        if self.inner.read_only {
+            return;
+        }
+        let mut guard = self.inner.write();
+        let st = &mut *guard;
+        let Some(flow) = st.flows.get_mut(&id.0) else {
+            return;
+        };
+        match side {
+            Side::Request => flow.req_hold = Some(outcome),
+            Side::Response => flow.res_hold = Some(outcome),
+        }
+        st.touch(id.0);
+    }
+
+    /// Records a response's trailers (in order, at most 64 and 8 KiB;
+    /// beyond either the rest is left out). They count against the
+    /// metadata budget.
+    pub fn set_trailers(&self, id: FlowId, trailers: Vec<Header>) {
+        if self.inner.read_only {
+            return;
+        }
+        self.inner.set_trailers(id, trailers);
     }
 
     /// The rows changed after `seq`, at most `max` (and at most 2000),
@@ -790,6 +1055,12 @@ impl FlowStore {
             headers_truncated: flow.headers_truncated,
             req_body: self.inner.body_info(id.0, &flow.req, Side::Request),
             res_body: self.inner.body_info(id.0, &flow.res, Side::Response),
+            req_original: flow.req_original.clone(),
+            res_original: flow.res_original.clone(),
+            rules_applied: flow.rules_applied.clone(),
+            req_hold: flow.req_hold,
+            res_hold: flow.res_hold,
+            trailers: flow.trailers.clone(),
         })
     }
 
@@ -1104,7 +1375,25 @@ fn record_fits(r: &FlowRecord, limits: &StoreLimits) -> bool {
         .saturating_add(3)
         .saturating_add(r.host.len())
         .saturating_add(r.path.len());
-    r.scheme.len() <= MAX_SCHEME
+    let original_fits = |o: &Option<Original>| {
+        o.as_ref().is_none_or(|o| {
+            o.head.len() <= MAX_ORIGINAL_HEAD
+                && o.body.as_ref().is_none_or(|b| b.len() <= MAX_EDIT_BODY)
+        })
+    };
+    let trailers_fit = r.trailers.len() <= MAX_TRAILERS
+        && r.trailers
+            .iter()
+            .map(|h| h.name.len().saturating_add(h.value.len()))
+            .fold(0usize, usize::saturating_add)
+            <= MAX_TRAILER_BYTES;
+    let rules_fit = r.rules_applied.len() <= MAX_RULES
+        && r.rules_applied.iter().all(|n| n.len() <= MAX_RULE_NAME);
+    original_fits(&r.req_original)
+        && original_fits(&r.res_original)
+        && trailers_fit
+        && rules_fit
+        && r.scheme.len() <= MAX_SCHEME
         && r.method.len() <= MAX_METHOD
         && r.device.len() <= MAX_DEVICE
         && short(&r.package, MAX_PACKAGE)
@@ -1118,7 +1407,8 @@ fn record_fits(r: &FlowRecord, limits: &StoreLimits) -> bool {
 }
 
 /// About the memory a loaded record will take in the store (to stop
-/// collecting records once `max_meta` is reached).
+/// collecting records once `max_meta` is reached); original bodies count
+/// once they are in the record.
 pub(crate) fn record_meta(r: &FlowRecord) -> usize {
     let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
     let error = match &r.state {
@@ -1145,6 +1435,19 @@ pub(crate) fn record_meta(r: &FlowRecord) -> usize {
         + text(&r.req_body.encoding)
         + text(&r.res_body.encoding)
         + 2 * SHA_HEX
+        + original_len(r.req_original.as_ref())
+        + original_len(r.res_original.as_ref())
+        + r.rules_applied.len() * std::mem::size_of::<String>()
+        + r.rules_applied.iter().map(String::len).sum::<usize>()
+        + headers(&r.trailers)
+}
+
+/// [`original_meta`] by length (a loaded original is stored without spare
+/// capacity).
+fn original_len(original: Option<&Original>) -> usize {
+    original.map_or(0, |o| {
+        std::mem::size_of::<Original>() + o.head.len() + o.body.as_ref().map_or(0, Vec::len)
+    })
 }
 
 /// A loaded record as a stored flow (bodies empty until imported), without
@@ -1187,7 +1490,25 @@ fn flow_from_record(r: FlowRecord, id: u64) -> Flow {
             state,
             transport: r.transport,
             protocol: r.protocol,
+            origin: r.origin,
+            req_edit: r.req_edit,
+            res_edit: r.res_edit,
         },
+        req_original: r.req_original.map(kept_original),
+        res_original: r.res_original.map(kept_original),
+        rules_applied: {
+            let mut names: Vec<String> = r
+                .rules_applied
+                .into_iter()
+                .take(MAX_RULES)
+                .map(|n| cut(n, MAX_RULE_NAME))
+                .collect();
+            names.shrink_to_fit();
+            names
+        },
+        req_hold: r.req_hold,
+        res_hold: r.res_hold,
+        trailers: tight(r.trailers),
         req_headers: tight(r.req_headers),
         res_headers: tight(r.res_headers),
         headers_truncated: r.headers_truncated,
@@ -1389,12 +1710,17 @@ fn pop_conn(st: &mut State) {
 /// plus values) would be passed; says whether any were left out. What is
 /// kept holds no spare capacity.
 fn cap_headers(headers: Vec<Header>, limits: &StoreLimits) -> (Vec<Header>, bool) {
-    let mut kept = Vec::with_capacity(headers.len().min(limits.max_headers));
+    cap_list(headers, limits.max_headers, limits.max_header_bytes)
+}
+
+/// [`cap_headers`] with the caps given.
+fn cap_list(headers: Vec<Header>, max_count: usize, max_bytes: usize) -> (Vec<Header>, bool) {
+    let mut kept = Vec::with_capacity(headers.len().min(max_count));
     let mut bytes = 0usize;
     let total = headers.len();
     for mut header in headers {
         let size = header.name.len() + header.value.len();
-        if kept.len() >= limits.max_headers || bytes + size > limits.max_header_bytes {
+        if kept.len() >= max_count || bytes + size > max_bytes {
             break;
         }
         bytes += size;
@@ -1486,7 +1812,8 @@ fn copy_capped(file: &mut std::fs::File, reader: impl Read, max: u64) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::{Protocol, Transport};
+    use crate::flow::{EditMark, HoldOutcome, Origin, Original, Protocol, Transport};
+    use crate::raw::{MAX_EDIT_BODY, ResponseHead, render_request_head, render_response_head};
     use std::path::Path;
     use std::time::{Duration, Instant};
     use time::OffsetDateTime;
@@ -1504,6 +1831,7 @@ mod tests {
             path: "/".into(),
             protocol: Some(Protocol::Http1),
             transport: Transport::Tcp,
+            origin: Origin::Device,
         }
     }
 
@@ -2633,5 +2961,304 @@ mod tests {
         assert!(!dir.exists());
         // A second shutdown has nothing left to wait for.
         assert!(store.shutdown(Duration::from_secs(1)));
+    }
+
+    fn edited_head(method: &str, target: &str, headers: Vec<Header>) -> RequestHead {
+        RequestHead {
+            method: method.into(),
+            target: target.into(),
+            headers,
+        }
+    }
+
+    fn original(head: &str, body: Option<&[u8]>) -> Original {
+        Original {
+            head: head.into(),
+            body: body.map(<[u8]>::to_vec),
+        }
+    }
+
+    #[test]
+    fn edit_request_keeps_the_original_and_marks_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        let sent = vec![header("accept", "*/*")];
+        let id = store.begin(new_flow(1), sent.clone());
+        let first = original(
+            &render_request_head(&edited_head("GET", "/", sent)),
+            Some(b"device body"),
+        );
+        let before = store.detail(id).unwrap().summary.seq;
+        let edited = vec![header("x-new", "1"), header("content-encoding", "gzip")];
+        store.edit_request(
+            id,
+            &edited_head("POST", "/edited?x=1", edited.clone()),
+            EditMark {
+                rules: false,
+                hand: true,
+            },
+            Some(first.clone()),
+            &[],
+        );
+        let d = store.detail(id).unwrap();
+        assert!(d.summary.seq > before, "the row changed");
+        assert_eq!(d.summary.method, "POST");
+        assert_eq!(d.summary.path, "/edited?x=1");
+        assert_eq!(d.summary.host, "example.com", "the host stays");
+        assert_eq!(d.summary.scheme, "https", "the scheme stays");
+        assert_eq!(d.req_headers, edited);
+        assert_eq!(d.req_body.encoding.as_deref(), Some("gzip"));
+        assert_eq!(d.req_original, Some(first.clone()));
+        assert!(d.summary.req_edit.hand && !d.summary.req_edit.rules);
+        assert!(d.summary.req_edit.is_edited());
+        assert!(!d.summary.res_edit.is_edited());
+        assert!(d.rules_applied.is_empty());
+
+        // A second edit keeps what the device sent; the marks add up.
+        store.edit_request(
+            id,
+            &edited_head("PUT", "/again", vec![]),
+            EditMark {
+                rules: true,
+                hand: false,
+            },
+            Some(original("PUT /other HTTP/1.1\r\n\r\n", None)),
+            &["strip-auth".to_string()],
+        );
+        let d = store.detail(id).unwrap();
+        assert_eq!(d.summary.method, "PUT");
+        assert_eq!(d.req_original, Some(first));
+        assert_eq!(
+            d.summary.req_edit,
+            EditMark {
+                rules: true,
+                hand: true
+            }
+        );
+        assert_eq!(d.rules_applied, vec!["strip-auth".to_string()]);
+    }
+
+    #[test]
+    fn edit_response_replaces_status_and_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        let id = store.begin(new_flow(1), vec![]);
+        let got = vec![header("content-type", "text/html")];
+        store.respond(id, 200, got.clone());
+        let first = original(
+            &render_response_head(&ResponseHead {
+                status: 200,
+                reason: "OK".into(),
+                headers: got,
+            }),
+            None,
+        );
+        let edited = vec![
+            header("content-type", "application/json"),
+            header("content-encoding", "br"),
+        ];
+        store.edit_response(
+            id,
+            &ResponseHead {
+                status: 404,
+                reason: "Not Found".into(),
+                headers: edited.clone(),
+            },
+            EditMark {
+                rules: true,
+                hand: false,
+            },
+            Some(first.clone()),
+            &["not-found".to_string()],
+        );
+        let d = store.detail(id).unwrap();
+        assert_eq!(d.summary.status, Some(404));
+        assert_eq!(d.summary.content_type.as_deref(), Some("application/json"));
+        assert_eq!(d.res_body.encoding.as_deref(), Some("br"));
+        assert_eq!(d.res_headers, edited);
+        assert_eq!(d.res_original, Some(first));
+        assert!(d.req_original.is_none());
+        assert!(d.summary.res_edit.rules && !d.summary.res_edit.hand);
+        assert!(!d.summary.req_edit.is_edited());
+        assert_eq!(d.rules_applied, vec!["not-found".to_string()]);
+
+        // Holds and trailers are recorded too; rule names are capped at 16.
+        store.set_hold(id, Side::Request, HoldOutcome::Forwarded);
+        store.set_hold(id, Side::Response, HoldOutcome::Dropped);
+        store.set_trailers(id, vec![header("grpc-status", "0")]);
+        let names: Vec<String> = (0..40).map(|i| format!("rule-{i}")).collect();
+        store.edit_response(
+            id,
+            &ResponseHead {
+                status: 404,
+                reason: String::new(),
+                headers: vec![],
+            },
+            EditMark::default(),
+            None,
+            &names,
+        );
+        let d = store.detail(id).unwrap();
+        assert_eq!(d.req_hold, Some(HoldOutcome::Forwarded));
+        assert_eq!(d.res_hold, Some(HoldOutcome::Dropped));
+        assert_eq!(d.trailers, vec![header("grpc-status", "0")]);
+        assert_eq!(d.rules_applied.len(), 16);
+        let many: Vec<Header> = (0..100).map(|i| header(&format!("t{i}"), "v")).collect();
+        store.set_trailers(id, many);
+        assert_eq!(store.detail(id).unwrap().trailers.len(), 64);
+        store.set_trailers(id, vec![header("big", &"x".repeat(9 * 1024))]);
+        assert!(store.detail(id).unwrap().trailers.is_empty(), "over 8 KiB");
+    }
+
+    #[test]
+    fn originals_count_against_the_metadata_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let max = 8 * 1024 * 1024;
+        let limits = StoreLimits {
+            max_meta: max,
+            ..StoreLimits::default()
+        };
+        let store = FlowStore::new(spill_dir(&tmp), limits);
+        let body = vec![b'o'; MAX_EDIT_BODY];
+        let mut ids = vec![];
+        for conn in 0..32 {
+            let id = store.begin(new_flow(conn), vec![]);
+            store.edit_request(
+                id,
+                &edited_head("POST", "/", vec![]),
+                EditMark {
+                    rules: false,
+                    hand: true,
+                },
+                Some(original("GET / HTTP/1.1\r\n\r\n", Some(&body))),
+                &[],
+            );
+            assert!(store.meta_used() <= max, "{}", store.meta_used());
+            ids.push(id);
+        }
+        assert!(store.dropped() >= 24, "{}", store.dropped());
+        assert!(store.detail(ids[0]).is_none());
+        let last = store.detail(ids[31]).unwrap();
+        assert_eq!(
+            last.req_original.and_then(|o| o.body).map(|b| b.len()),
+            Some(MAX_EDIT_BODY)
+        );
+        // Trailers count as well.
+        let before = store.meta_used();
+        store.set_trailers(ids[31], vec![header("grpc-message", &"m".repeat(4000))]);
+        assert!(store.meta_used() >= before + 4000);
+        // One original larger than the whole budget is not kept whole.
+        let tiny = FlowStore::new(
+            tmp.path().join("tiny"),
+            StoreLimits {
+                max_meta: 64 * 1024,
+                ..StoreLimits::default()
+            },
+        );
+        let id = tiny.begin(new_flow(1), vec![]);
+        tiny.edit_request(
+            id,
+            &edited_head("POST", "/", vec![]),
+            EditMark::default(),
+            Some(original("GET / HTTP/1.1\r\n\r\n", Some(&body))),
+            &[],
+        );
+        assert!(tiny.meta_used() <= 64 * 1024, "{}", tiny.meta_used());
+        let kept = tiny.detail(id).unwrap().req_original.unwrap();
+        assert!(kept.body.is_none(), "the body was let go, the head stays");
+    }
+
+    #[tokio::test]
+    async fn wait_conn_package_returns_when_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FlowStore::new(spill_dir(&tmp), StoreLimits::default()));
+        assert_eq!(store.conn_package(DEVICE, 4), None);
+        let setter = Arc::clone(&store);
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            setter.set_package_for_conn(DEVICE, 3, "com.other".into());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            setter.set_package_for_conn(DEVICE, 4, "com.example".into());
+        });
+        let started = Instant::now();
+        let got = store
+            .wait_conn_package(DEVICE, 4, Duration::from_secs(10))
+            .await;
+        assert_eq!(got.as_deref(), Some("com.example"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        task.await.unwrap();
+        assert_eq!(
+            store.conn_package(DEVICE, 4).as_deref(),
+            Some("com.example")
+        );
+        // Already known: no wait.
+        let got = store.wait_conn_package(DEVICE, 4, Duration::ZERO).await;
+        assert_eq!(got.as_deref(), Some("com.example"));
+    }
+
+    #[tokio::test]
+    async fn wait_conn_package_times_out_to_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        store.set_package_for_conn("another-device", 4, "com.example".into());
+        let started = Instant::now();
+        let got = store
+            .wait_conn_package(DEVICE, 4, Duration::from_millis(100))
+            .await;
+        assert_eq!(got, None);
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn read_only_store_ignores_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        let id = live.begin(new_flow(1), vec![header("accept", "*/*")]);
+        live.respond(id, 200, vec![]);
+        let record = FlowRecord::from_detail(live.detail(id).unwrap());
+        let (store, skipped) = FlowStore::import_read_only(
+            vec![record],
+            &mut |_, _, _| Ok(false),
+            tmp.path().join("loaded"),
+            StoreLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(skipped, 0);
+        let id = store.ids()[0];
+        let version = store.version();
+        let before = format!("{:?}", store.detail(id).unwrap());
+        store.edit_request(
+            id,
+            &edited_head("POST", "/x", vec![]),
+            EditMark {
+                rules: true,
+                hand: true,
+            },
+            Some(original("GET / HTTP/1.1\r\n\r\n", Some(b"b"))),
+            &["r".to_string()],
+        );
+        store.edit_response(
+            id,
+            &ResponseHead {
+                status: 500,
+                reason: String::new(),
+                headers: vec![],
+            },
+            EditMark {
+                rules: true,
+                hand: true,
+            },
+            None,
+            &[],
+        );
+        store.set_hold(id, Side::Request, HoldOutcome::Dropped);
+        store.set_trailers(id, vec![header("grpc-status", "0")]);
+        let d = store.detail(id).unwrap();
+        assert_eq!(format!("{d:?}"), before);
+        assert_eq!(d.summary.method, "GET");
+        assert!(d.req_original.is_none() && d.req_hold.is_none() && d.trailers.is_empty());
+        assert_eq!(store.version(), version);
+        assert!(store.shutdown(Duration::from_secs(5)));
     }
 }

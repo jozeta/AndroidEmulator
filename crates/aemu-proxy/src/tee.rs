@@ -20,8 +20,8 @@ pub(crate) enum End {
 type OnEnd = Box<dyn FnOnce(End) + Send + Sync>;
 
 /// `body` with every frame passed on unchanged (data, trailers, sizes) and
-/// each data frame copied into `sink`, which is closed when the body ends
-/// or is dropped. Nothing is decoded: a compressed body stays compressed.
+/// each data frame copied into `sink` (a trailers frame is recorded on the
+/// flow), which is closed when the body ends or is dropped. Nothing is decoded: a compressed body stays compressed.
 pub fn tee_body(body: Body, sink: BodySink) -> Body {
     tee_body_then(body, sink, |_| {})
 }
@@ -60,6 +60,17 @@ impl Tee {
         }
     }
 
+    fn trailers(&self, trailers: &http::HeaderMap) {
+        if let Some(sink) = self
+            .sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            sink.trailers(trailers);
+        }
+    }
+
     fn end(&self, end: End) {
         // Close the sink first, so the hash is in before `on_end` runs.
         if let Some(sink) = self
@@ -94,6 +105,8 @@ impl HttpBody for Tee {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     this.write(data);
+                } else if let Some(trailers) = frame.trailers_ref() {
+                    this.trailers(trailers);
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -160,6 +173,7 @@ mod tests {
                 path: "/".into(),
                 protocol: None,
                 transport: Transport::Tcp,
+                origin: crate::flow::Origin::Device,
             },
             Vec::new(),
         )
@@ -216,5 +230,54 @@ mod tests {
         drop(body);
         assert!(matches!(rx.recv().unwrap(), End::Error(_)));
         assert_eq!(store.detail(id).unwrap().res_body.len, 4);
+    }
+
+    /// The given frames, in order.
+    struct Frames(std::collections::VecDeque<Frame<Bytes>>);
+
+    impl HttpBody for Frames {
+        type Data = Bytes;
+        type Error = hudsucker::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            Poll::Ready(self.0.pop_front().map(Ok))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+
+    #[tokio::test]
+    async fn trailers_are_recorded() {
+        let (_dir, store) = store();
+        let id = flow(&store);
+        let sink = store.body_sink(id, Side::Response);
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+        let frames = Frames(
+            [
+                Frame::data(Bytes::from_static(b"\0\0\0\0\x01x")),
+                Frame::trailers(trailers.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let body = tee_body(Body::from(BoxBody::new(frames)), sink);
+        let collected = body.collect().await.unwrap();
+        assert_eq!(collected.trailers(), Some(&trailers), "passed on unchanged");
+        assert_eq!(&collected.to_bytes()[..], b"\0\0\0\0\x01x");
+        let detail = store.detail(id).unwrap();
+        assert_eq!(detail.res_body.len, 6);
+        assert_eq!(
+            detail.trailers,
+            vec![crate::flow::Header {
+                name: "grpc-status".into(),
+                value: b"0".to_vec(),
+            }]
+        );
     }
 }

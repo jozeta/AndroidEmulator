@@ -6,7 +6,10 @@
 //! written as text, any other as base64 with `"encoding": "base64"`; a body
 //! cut when it was recorded says `"_truncated": true`. Custom fields:
 //! `_device`, `_package` (an inferred label, `unknown` when not known),
-//! `_state`, `_headersTruncated`. The whole file is capped at 4 GiB.
+//! `_state`, `_origin` (`device`, `repeater` or `intruder`), `_edited`
+//! (`true` when either side was changed before it went on; the entry is
+//! what went on the wire, never the original), `_headersTruncated`. The
+//! whole file is capped at 4 GiB.
 
 use std::io::{self, Write};
 
@@ -325,6 +328,11 @@ fn write_entry(
     e.field("_device", &json!(s.device))?;
     e.field("_package", &json!(s.package_label()))?;
     e.field("_state", &json!(state_label(&s.state)))?;
+    e.field("_origin", &json!(s.origin.label()))?;
+    e.field(
+        "_edited",
+        &json!(s.req_edit.is_edited() || s.res_edit.is_edited()),
+    )?;
     if d.headers_truncated {
         e.field("_headersTruncated", &json!(true))?;
     }
@@ -659,7 +667,8 @@ fn write_base64(src: &Source<'_>, w: &mut dyn Write) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flow::{NewFlow, StoreLimits, Transport};
+    use crate::flow::{EditMark, NewFlow, Origin, Original, StoreLimits, Transport};
+    use crate::raw::{RequestHead, render_request_head};
     use time::OffsetDateTime;
 
     fn store(tmp: &tempfile::TempDir, limits: StoreLimits) -> FlowStore {
@@ -679,6 +688,16 @@ mod tests {
         protocol: Option<Protocol>,
         req: Vec<Header>,
     ) -> FlowId {
+        begin_from(store, path, protocol, req, Origin::Device)
+    }
+
+    fn begin_from(
+        store: &FlowStore,
+        path: &str,
+        protocol: Option<Protocol>,
+        req: Vec<Header>,
+        origin: Origin,
+    ) -> FlowId {
         store.begin(
             NewFlow {
                 started: OffsetDateTime::UNIX_EPOCH,
@@ -690,6 +709,7 @@ mod tests {
                 path: path.into(),
                 protocol,
                 transport: Transport::Tcp,
+                origin,
             },
             req,
         )
@@ -1176,5 +1196,99 @@ mod tests {
             flow_credential_check(&s, secret, &test_secret),
             check(&[secret])
         );
+    }
+
+    #[test]
+    fn edited_flow_exports_the_wire_version_with_edited_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let sent = vec![h("X-Device", "original")];
+        let a = begin(&s, "/v1/device", Some(Protocol::Http1), sent.clone());
+        let original = Original {
+            head: render_request_head(&RequestHead {
+                method: "POST".into(),
+                target: "/v1/device".into(),
+                headers: sent,
+            }),
+            body: Some(b"device body".to_vec()),
+        };
+        s.edit_request(
+            a,
+            &RequestHead {
+                method: "PUT".into(),
+                target: "/v1/edited?x=1".into(),
+                headers: vec![h("X-Wire", "edited")],
+            },
+            EditMark {
+                rules: false,
+                hand: true,
+            },
+            Some(original),
+            &[],
+        );
+        body(&s, a, Side::Request, b"wire body");
+        s.respond(a, 200, vec![]);
+        s.finish(a, FlowState::Complete);
+        let b = begin(&s, "/plain", Some(Protocol::Http1), vec![]);
+        s.finish(b, FlowState::Complete);
+        let (v, text) = har(&s, &[a, b], CredentialMode::Keep);
+        let entries = v["log"]["entries"].as_array().unwrap();
+        let e = &entries[0];
+        assert_eq!(e["request"]["method"], "PUT");
+        assert_eq!(e["request"]["url"], "https://api.example.com/v1/edited?x=1");
+        let names: Vec<&str> = e["request"]["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["X-Wire"]);
+        assert_eq!(e["request"]["postData"]["text"], "wire body");
+        assert_eq!(e["_edited"], true);
+        assert_eq!(e["_origin"], "device");
+        assert!(
+            !text.contains("device body"),
+            "the original is not exported"
+        );
+        assert!(!text.contains("X-Device"));
+        assert_eq!(entries[1]["_edited"], false);
+        assert_eq!(entries[1]["_origin"], "device");
+        // A response-side edit counts as edited too.
+        s.edit_response(
+            b,
+            &crate::raw::ResponseHead {
+                status: 418,
+                reason: String::new(),
+                headers: vec![],
+            },
+            EditMark {
+                rules: true,
+                hand: false,
+            },
+            None,
+            &["teapot".into()],
+        );
+        let (v, _) = har(&s, &[b], CredentialMode::Keep);
+        assert_eq!(v["log"]["entries"][0]["_edited"], true);
+        assert_eq!(v["log"]["entries"][0]["response"]["status"], 418);
+    }
+
+    #[test]
+    fn repeater_flow_has_origin_repeater() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let a = begin_from(
+            &s,
+            "/again",
+            Some(Protocol::Http1),
+            vec![],
+            Origin::Repeater,
+        );
+        let b = begin_from(&s, "/fuzz", Some(Protocol::Http1), vec![], Origin::Intruder);
+        let (v, _) = har(&s, &[a, b], CredentialMode::Keep);
+        let entries = v["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["_origin"], "repeater");
+        assert_eq!(entries[0]["_edited"], false);
+        assert_eq!(entries[1]["_origin"], "intruder");
     }
 }
