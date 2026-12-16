@@ -2544,4 +2544,102 @@ mod unix {
         assert!(listed(&mut h, &id).is_empty());
         h.quit(true);
     }
+
+    /// The device's AVD folder; a console that takes only bare file names
+    /// writes under its `console_out/`.
+    fn avd_dir(h: &Harness, id: &str) -> std::path::PathBuf {
+        h.paths.avd_home.join(format!("{id}.avd"))
+    }
+
+    /// The arguments of the console's `<prefix>` lines, in order.
+    fn console_args(
+        console: &aemu_testkit::fake_console::FakeConsole,
+        prefix: &str,
+    ) -> Vec<String> {
+        console
+            .commands()
+            .into_iter()
+            .filter_map(|c| c.strip_prefix(prefix).map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn record_falls_back_to_a_bare_name_in_console_out() {
+        let (mut h, id, console, _rt) = console_device();
+        console.bare_names_in(avd_dir(&h, &id));
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        wait_recorder(&mut h, &id, "the recording", Option::is_some);
+        // The path first; after the refusal a bare, random name.
+        let starts = console_args(&console, "network capture start ");
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert!(starts[0].starts_with('/'), "{starts:?}");
+        let bare = starts[1].clone();
+        assert!(
+            bare.starts_with("aemu-") && bare.ends_with(".pcap") && !bare.contains('/'),
+            "{bare}"
+        );
+        let out = avd_dir(&h, &id).join("console_out");
+        assert_eq!(mode(&out), 0o700, "console_out is made private first");
+        let written = out.join(&bare);
+        assert!(written.exists());
+        // Its size is reported from there.
+        h.send(Command::Capture(CaptureCommand::List(id.clone())));
+        wait_recorder(&mut h, &id, "the size", |r| {
+            r.as_ref().is_some_and(|r| r.size >= 24)
+        });
+        h.send(Command::Capture(CaptureCommand::StopRecording(id.clone())));
+        let want = id.clone();
+        let e = h.wait_for("the list after the stop", |e| {
+            matches!(e, Event::Captures { device, files } if *device == want && files.len() == 1)
+        });
+        let Event::Captures { files, .. } = e else {
+            unreachable!()
+        };
+        let f = &files[0];
+        let name = f.path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("{id}-")), "{name}");
+        // The emulator made it with its own mode; the saved file is 0600.
+        assert_eq!(mode(&f.path), 0o600);
+        assert_eq!(std::fs::read(&f.path).unwrap(), fake_pcap());
+        assert!(!written.exists(), "moved out of console_out");
+        h.quit(true);
+    }
+
+    #[test]
+    fn screen_recording_falls_back_to_a_bare_name_in_console_out() {
+        let (mut h, id, console, _rt) = console_device();
+        console.bare_names_in(avd_dir(&h, &id));
+        h.send(Command::StartRecording(id.clone()));
+        let want = id.clone();
+        h.wait_for(
+            "the recording",
+            |e| matches!(e, Event::Devices(l) if l.iter().any(|d| d.id == want && d.recording)),
+        );
+        let starts = console_args(&console, "screenrecord start ");
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert!(starts[0].starts_with('/'), "{starts:?}");
+        let bare = starts[1].clone();
+        assert!(
+            bare.starts_with("aemu-") && bare.ends_with(".webm") && !bare.contains('/'),
+            "{bare}"
+        );
+        let written = avd_dir(&h, &id).join("console_out").join(&bare);
+        h.send(Command::StopRecording(id.clone()));
+        let saved = h.wait_for(
+            "the saved recording",
+            |e| matches!(e, Event::Saved { what, .. } if what == "Recording"),
+        );
+        let Event::Saved { path, .. } = saved else {
+            unreachable!()
+        };
+        assert_eq!(path.parent().unwrap(), h.pictures().join("AndroidEmulator"));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("{id}-")), "{name}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            aemu_testkit::fake_console::FAKE_WEBM
+        );
+        assert!(!written.exists(), "moved out of console_out");
+        h.quit(true);
+    }
 }

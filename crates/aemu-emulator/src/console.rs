@@ -75,6 +75,17 @@ fn console_path(path: &Path) -> Result<&str, EmuError> {
     Ok(p)
 }
 
+/// The fixed part of emulator 37.x's refusal of a path where it wants a
+/// bare file name (`KO: <file> must be a bare filename …`).
+const BARE_FILENAME_REFUSAL: &str =
+    "must be a bare filename (written under the AVD content directory)";
+
+/// Whether the console refused a start because this emulator takes only a
+/// bare file name, which it writes under `<avd>.avd/console_out/`.
+pub fn bare_name_required(e: &EmuError) -> bool {
+    matches!(e, EmuError::Console(msg) if msg.contains(BARE_FILENAME_REFUSAL))
+}
+
 /// Parses the text received so far. Returns `None` while the response is not
 /// complete (no terminating `OK` / `KO` line yet). `Some(Ok(body))` carries the
 /// lines before `OK`; `Some(Err(Console(msg)))` carries the text after `KO: `.
@@ -338,6 +349,32 @@ mod tests {
             let r = ConsoleCommand::NetworkCaptureStart(PathBuf::from(bad)).render();
             assert!(matches!(r, Err(EmuError::InvalidArgument(_))), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_bare_file_name_refusal_is_recognised() {
+        // Emulator 37.x, from its binary.
+        let ko = parse_response(
+            "KO: /tmp/aemu-pcap-x/d.pcap must be a bare filename (written under the AVD \
+             content directory); path separators and '..' are not allowed\r\n",
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(bare_name_required(&ko), "{ko:?}");
+        for other in [
+            EmuError::Console("could not start capture: Permission denied".into()),
+            EmuError::Console("bare filename".into()),
+            EmuError::Deadline,
+        ] {
+            assert!(!bare_name_required(&other), "{other:?}");
+        }
+        // A bare name renders as it is.
+        assert_eq!(
+            ConsoleCommand::NetworkCaptureStart(PathBuf::from("aemu-0123abcd.pcap"))
+                .render()
+                .unwrap(),
+            "network capture start aemu-0123abcd.pcap"
+        );
     }
 
     #[test]

@@ -9,15 +9,19 @@
 //! when the recording stops (by the user, with the device, or because the
 //! emulator died) the file is moved into `AppPaths::captures` under a newly
 //! reserved, owner-only `<avd>-<yyyymmdd-hhmmss>.pcap` and listed.
+//! Emulator 37.x refuses a path ("must be a bare filename"): the start is
+//! then retried with a random bare name, which the emulator writes under the
+//! AVD's `console_out/` (made 0700 first), and the file is moved from there
+//! (`media::start_console_file`).
 //!
 //! One capture per device: the console's start would silently end a boot
 //! capture, so Record is refused while one runs (or may run).
 
 use crate::Event;
 use crate::capture::{InUse, create_capture_file, emit_list, file_name_for, list_files};
-use crate::media::{console, staging_dir};
+use crate::media::{console, staging_dir, start_console_file};
 use crate::state::{SharedCore, not_running, uerr};
-use aemu_emulator::RunState;
+use aemu_emulator::{ConsoleCommand, RunState};
 use aemu_sdk::UserError;
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
@@ -168,7 +172,9 @@ async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
         }
     }
     let result = match console(core, id, port).await {
-        Ok(mut c) => c.start_capture(&file).await.map_err(|e| e.to_string()),
+        Ok(mut c) => {
+            start_console_file(core, id, &mut c, &file, ConsoleCommand::NetworkCaptureStart).await
+        }
         Err(e) => Err(format!("{}: {}", e.title, e.details)),
     };
     let mut live = core.live();
@@ -176,7 +182,12 @@ async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
         .get_mut(id)
         .filter(|l| l.pcap.as_ref().is_some_and(|p| p.file == file));
     match (result, mine) {
-        (Ok(()), Some(l)) => {
+        (Ok(written), Some(l)) => {
+            // Where the emulator writes: the staging file, or a bare name
+            // in the AVD's console_out/.
+            if let Some(p) = l.pcap.as_mut() {
+                p.file = written;
+            }
             // The console's start ends any capture that ran, so what this
             // device captures is known from here on.
             l.capture_known = true;
@@ -184,7 +195,7 @@ async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
             Ok(())
         }
         // The device stopped meanwhile; its stop saved what there is.
-        (Ok(()), None) => Ok(()),
+        (Ok(_), None) => Ok(()),
         (Err(details), mine) => {
             // Removes the staging folder (after the lock is let go).
             let taken = mine.and_then(|l| l.pcap.take());

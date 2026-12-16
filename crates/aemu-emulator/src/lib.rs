@@ -32,7 +32,7 @@ pub mod pb {
     pub use android::emulation::control::*;
 }
 
-pub use console::{ConsoleClient, ConsoleCommand, console_token_path};
+pub use console::{ConsoleClient, ConsoleCommand, bare_name_required, console_token_path};
 pub use grpc::{EmulatorClient, Frame, MAX_CLIPBOARD_GET, MAX_CLIPBOARD_SET};
 pub use input::{KeyPress, Orientation, map_view_to_device};
 pub use secret::Secret;

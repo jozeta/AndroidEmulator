@@ -73,13 +73,16 @@ pub(crate) fn next_epoch() -> u64 {
     NEXT_EPOCH.fetch_add(1, Ordering::Relaxed)
 }
 
-/// A screen recording in progress: the console writes to `file` inside the
-/// private staging folder `dir` (removed when this is dropped); the file is
-/// moved into the Pictures folder when the recording stops.
+/// A screen recording in progress: the console writes to `file`, inside the
+/// private staging folder `dir` (removed when this is dropped) or, for an
+/// emulator that takes only bare file names, in the AVD's `console_out/`;
+/// the file is moved into the Pictures folder as `name` when it stops.
 pub(crate) struct Recording {
     /// Held only so the folder lives as long as the recording.
     pub _dir: tempfile::TempDir,
     pub file: PathBuf,
+    /// The saved file's name without extension (`<id>-<time>`).
+    pub name: String,
 }
 
 /// Runtime state of a device that has (or had) an emulator process.

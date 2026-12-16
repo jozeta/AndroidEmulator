@@ -25,6 +25,10 @@ pub const FAKE_PCAP_RECORD: [u8; 30] = [
     1, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
+/// What emulator 37.x answers a start with a path (after `KO: <file> `).
+pub const BARE_FILENAME_KO: &str = "must be a bare filename (written under the AVD content \
+directory); path separators and '..' are not allowed";
+
 const BANNER: &[u8] = b"Android Console: Authentication required\r\n\
 Android Console: type 'auth <auth_token>' to authenticate\r\n\
 \r\n\
@@ -37,6 +41,11 @@ pub struct FakeConsole {
     capture: Arc<Mutex<Option<PathBuf>>>,
     /// When set, `network capture start` fails and writes nothing.
     pub fail_capture_start: Arc<AtomicBool>,
+    /// When set, `screenrecord start` and `network capture start` take only
+    /// a bare file name, written under `<content dir>/console_out/` (see
+    /// [`FakeConsole::bare_names_in`]), like emulator 37.x; a path gets
+    /// [`BARE_FILENAME_KO`].
+    bare_dir: Arc<Mutex<Option<PathBuf>>>,
     /// When set, `screenrecord stop` fails and nothing is written.
     pub fail_stop: Arc<AtomicBool>,
     /// Milliseconds `screenrecord stop` waits before it is handled, so tests
@@ -62,30 +71,60 @@ impl FakeConsole {
         self.capture.lock().ok().and_then(|c| c.clone())
     }
 
+    /// From now on, starts take only a bare file name, written under
+    /// `<content_dir>/console_out/`.
+    pub fn bare_names_in(&self, content_dir: PathBuf) {
+        if let Ok(mut d) = self.bare_dir.lock() {
+            *d = Some(content_dir);
+        }
+    }
+
+    /// Where a start writes `arg`, or the console's refusal.
+    fn target(&self, arg: &str) -> Result<PathBuf, Vec<u8>> {
+        let Some(dir) = self.bare_dir.lock().ok().and_then(|d| d.clone()) else {
+            return Ok(PathBuf::from(arg));
+        };
+        if arg.contains('/') || arg.contains('\\') || arg.contains("..") {
+            return Err(format!("KO: {arg} {BARE_FILENAME_KO}\r\n").into_bytes());
+        }
+        let out = dir.join("console_out");
+        let _ = std::fs::create_dir_all(&out);
+        Ok(out.join(arg))
+    }
+
     /// How many `auth ...` lines were received, right or wrong.
     pub fn auth_attempts(&self) -> usize {
         self.auths.load(Ordering::SeqCst)
     }
 
-    fn reply(&self, line: &str) -> &'static [u8] {
+    fn reply(&self, line: &str) -> Vec<u8> {
         if let Ok(mut l) = self.log.lock() {
             l.push(line.to_string());
         }
-        if let Some(path) = line.strip_prefix("screenrecord start ") {
+        self.answer(line)
+            .map(|()| b"OK\r\n".to_vec())
+            .unwrap_or_else(|ko| ko)
+    }
+
+    fn answer(&self, line: &str) -> Result<(), Vec<u8>> {
+        let ko = |text: &str| Err(text.as_bytes().to_vec());
+        if let Some(arg) = line.strip_prefix("screenrecord start ") {
+            let path = self.target(arg)?;
             if let Ok(mut r) = self.recording.lock() {
-                *r = Some(PathBuf::from(path));
+                *r = Some(path);
             }
-        } else if let Some(path) = line.strip_prefix("network capture start ") {
+        } else if let Some(arg) = line.strip_prefix("network capture start ") {
             if self.fail_capture_start.load(Ordering::SeqCst) {
-                return b"KO: could not start capture: Permission denied\r\n";
+                return ko("KO: could not start capture: Permission denied\r\n");
             }
+            let path = self.target(arg)?;
             // Like the emulator: the file is opened for writing (truncated),
             // a capture in progress is ended first.
-            if std::fs::write(path, FAKE_PCAP_HEADER).is_err() {
-                return b"KO: could not start capture: No such file or directory\r\n";
+            if std::fs::write(&path, FAKE_PCAP_HEADER).is_err() {
+                return ko("KO: could not start capture: No such file or directory\r\n");
             }
             if let Ok(mut c) = self.capture.lock() {
-                *c = Some(PathBuf::from(path));
+                *c = Some(path);
             }
         } else if line == "network capture stop" {
             // No error when nothing runs, like the emulator.
@@ -97,15 +136,15 @@ impl FakeConsole {
             }
         } else if line == "screenrecord stop" {
             if self.fail_stop.load(Ordering::SeqCst) {
-                return b"KO: recording failed\r\n";
+                return ko("KO: recording failed\r\n");
             }
             let path = self.recording.lock().ok().and_then(|mut r| r.take());
             match path {
                 Some(p) if std::fs::write(&p, FAKE_WEBM).is_ok() => {}
-                _ => return b"KO: not recording\r\n",
+                _ => return ko("KO: not recording\r\n"),
             }
         }
-        b"OK\r\n"
+        Ok(())
     }
 }
 
@@ -155,7 +194,7 @@ pub async fn start(token: &str) -> (u16, FakeConsole, tokio::task::JoinHandle<()
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     }
                     let reply = fake.reply(line.trim_end());
-                    if w.write_all(reply).await.is_err() {
+                    if w.write_all(&reply).await.is_err() {
                         return;
                     }
                 }

@@ -3,7 +3,7 @@
 
 use crate::Event;
 use crate::state::{Recording, SharedCore, not_running, uerr};
-use aemu_emulator::{ConsoleClient, RunState, scan_running};
+use aemu_emulator::{ConsoleClient, ConsoleCommand, RunState, bare_name_required, scan_running};
 use aemu_sdk::UserError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -181,6 +181,50 @@ pub(crate) fn staging_dir(prefix: &str) -> Result<tempfile::TempDir, UserError> 
     Ok(dir)
 }
 
+/// Asks the console to write to `staging` (`make` builds the start
+/// command). If this emulator takes only a bare file name (37.x), asks
+/// again with a fresh random one, which it writes under the AVD's
+/// `console_out/` (made owner-only first). Returns the file it writes.
+pub(crate) async fn start_console_file(
+    core: &SharedCore,
+    id: &str,
+    c: &mut ConsoleClient,
+    staging: &Path,
+    make: fn(PathBuf) -> ConsoleCommand,
+) -> Result<PathBuf, String> {
+    let e = match c.command(&make(staging.to_path_buf())).await {
+        Ok(_) => return Ok(staging.to_path_buf()),
+        Err(e) if bare_name_required(&e) => e,
+        Err(e) => return Err(e.to_string()),
+    };
+    tracing::info!("the console of {id} takes only bare file names: {e}");
+    let avd = crate::devices::find_avd(core, id).map_err(|e| e.details)?;
+    let dir = avd.dir.join("console_out");
+    aemu_platform::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+    let ext = staging
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin");
+    let name = bare_name(ext);
+    c.command(&make(PathBuf::from(&name)))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(dir.join(name))
+}
+
+/// `aemu-<16 hex digits>.<ext>`: a bare file name no earlier file has.
+fn bare_name(ext: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    h.write_u128(nanos);
+    h.write_u32(std::process::id());
+    format!("aemu-{:016x}.{ext}", h.finish())
+}
+
 /// Ok only while a live emulator of device `id` still owns console `port`
 /// (checked against the discovery files, which drops dead processes), so the
 /// console token is never sent to whatever else took the port.
@@ -240,17 +284,24 @@ pub(crate) async fn start_recording(core: SharedCore, id: String) -> Result<(), 
         ));
     }
     let dir = staging_dir("aemu-rec-")?;
-    let file = free_path(dir.path(), &format!("{id}-{}", timestamp()), "webm");
+    let name = format!("{id}-{}", timestamp());
+    let staging = free_path(dir.path(), &name, "webm");
     let mut c = console(&core, &id, port).await?;
-    c.start_recording(&file).await.map_err(|e| {
-        uerr(
-            "Couldn't start recording",
-            "Try again in a moment.",
-            e.to_string(),
-        )
-    })?;
+    let file = start_console_file(
+        &core,
+        &id,
+        &mut c,
+        &staging,
+        ConsoleCommand::ScreenRecordStart,
+    )
+    .await
+    .map_err(|e| uerr("Couldn't start recording", "Try again in a moment.", e))?;
     if let Some(l) = core.live().get_mut(&id) {
-        l.recording = Some(Recording { _dir: dir, file });
+        l.recording = Some(Recording {
+            _dir: dir,
+            file,
+            name,
+        });
     }
     core.emit_devices();
     Ok(())
@@ -307,11 +358,11 @@ fn has_recording(core: &SharedCore, id: &str) -> bool {
 async fn finish_recording(core: &SharedCore, id: &str, port: u16) -> Result<(), UserError> {
     // A recording that is already gone was saved by another path (a stop
     // that raced with a device stop): nothing left to do.
-    let Some(staging) = core
-        .live()
-        .get(id)
-        .and_then(|l| l.recording.as_ref().map(|r| r.file.clone()))
-    else {
+    let Some((staging, name)) = core.live().get(id).and_then(|l| {
+        l.recording
+            .as_ref()
+            .map(|r| (r.file.clone(), r.name.clone()))
+    }) else {
         return Ok(());
     };
     let mut c = console(core, id, port).await?;
@@ -333,10 +384,6 @@ async fn finish_recording(core: &SharedCore, id: &str, port: u16) -> Result<(), 
     core.emit_devices();
     wait_for_file(&staging).await?;
     let dir = output_dir(core)?;
-    let name = staging
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| id.to_string());
     let target = tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&dir)?;
         let target = free_path(&dir, &name, "webm");
