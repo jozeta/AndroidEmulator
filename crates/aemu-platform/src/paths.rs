@@ -86,9 +86,18 @@ impl AppPaths {
 }
 
 /// Creates `dir` (and its parents) when missing and makes it owner-only
-/// (0700) on Unix, also when it already existed with wider permissions.
+/// (0700) on Unix, also when it already existed with wider permissions. A
+/// link (or anything but a folder) under the name is an error, so the
+/// permissions of a folder elsewhere are never changed.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a plain folder",
+            dir.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -162,5 +171,24 @@ mod tests {
             let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{d:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_refuses_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = tmp.path().join("certs");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        // A plain file under the name is refused too.
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(ensure_private_dir(&file).is_err());
     }
 }

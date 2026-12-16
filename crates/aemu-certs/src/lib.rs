@@ -33,6 +33,9 @@ pub enum CertError {
     /// The identity is rotated or revoked and can no longer sign.
     #[error("This identity is rotated or revoked and can't sign")]
     NotActive,
+    /// The identity's certificate has expired; rotate it.
+    #[error("This identity has expired; rotate it to make a new one")]
+    Expired,
     /// No identity has this id.
     #[error("There is no such identity")]
     NotFound,

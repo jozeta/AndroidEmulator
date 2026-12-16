@@ -126,14 +126,34 @@ impl fmt::Display for CaKey {
 /// Checks a name the user typed (already trimmed): 1 to
 /// [`NAME_MAX_CHARS`] characters, no control or invisible characters (the
 /// same set `aemu_adb` drops from device text), no whitespace other than a
-/// plain space, and no `/` or `\` (the name becomes part of a file name on
-/// the device). Uniqueness is the store's check.
+/// plain space, no `/` or `\`, and not `.` or `..` (the name becomes part of
+/// a file name on the device). Uniqueness is the store's check.
 pub fn check_name(name: &str) -> Result<(), CertError> {
+    if name.chars().count() > NAME_MAX_CHARS {
+        return Err(CertError::InvalidName("Use at most 40 characters"));
+    }
+    check_name_chars(name)
+}
+
+/// The longest name accepted from `identities.toml` (rotated names add a
+/// suffix to a name of up to [`NAME_MAX_CHARS`]).
+pub(crate) const STORED_NAME_MAX_CHARS: usize = 128;
+
+/// Checks a name read back from `identities.toml`: the rules of
+/// [`check_name`], with room for the rotation suffix.
+pub(crate) fn check_stored_name(name: &str) -> Result<(), CertError> {
+    if name.chars().count() > STORED_NAME_MAX_CHARS {
+        return Err(CertError::InvalidName("The name is too long"));
+    }
+    check_name_chars(name)
+}
+
+fn check_name_chars(name: &str) -> Result<(), CertError> {
     if name.is_empty() {
         return Err(CertError::InvalidName("Enter a name"));
     }
-    if name.chars().count() > NAME_MAX_CHARS {
-        return Err(CertError::InvalidName("Use at most 40 characters"));
+    if name == "." || name == ".." {
+        return Err(CertError::InvalidName("Names can't be . or .."));
     }
     if name.chars().any(|c| {
         c.is_control() || aemu_adb::is_invisible_format(c) || (c.is_whitespace() && c != ' ')

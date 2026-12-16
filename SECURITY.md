@@ -30,8 +30,14 @@ A CA private key (ECDSA P-256, PKCS#8) exists only in the OS keystore, under the
 `io.github.jozeta.androidemulator` and the account `ca-<identity id>` (16 hex digits from the
 OS's cryptographic random generator). It is never written to the data folder: the `certs` folder
 (0700) holds only the public certificates (`<id>.pem`, 0600) and `identities.toml` (0600: names,
-dates, fingerprints, status). Key bytes in the app are wiped when dropped and print as
-`[private key]` in debug output; errors never carry them.
+dates, fingerprints, status). On Windows there is no 0600/0700 equivalent: these files and
+folders inherit the ACL of the user profile (only the user, SYSTEM and administrators). The
+`certs`, `captures` and `tmp` folders are refused when a link or a file stands under their name.
+Names read back from `identities.toml` are checked again (visible characters only, at most 128).
+Key bytes in the app are wiped when dropped and print as `[private key]` in debug output; errors
+never carry them, and a failed clean-up logs only the keystore account name. An expired identity
+can't sign. A name longer than 34 characters is shortened with `…` in the certificate's common
+name (kept within 64 characters); the full name stays in the list.
 
 - **New keys are add-only.** A new key is stored with a create-only call: on macOS `SecItemAdd`
   (an existing item under the name is `errSecDuplicateItem` and refused, never updated); on

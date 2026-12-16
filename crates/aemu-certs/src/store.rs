@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use crate::CertError;
-use crate::identity::{CaKey, Identity, IdentityId, IdentityStatus, check_name};
+use crate::identity::{CaKey, Identity, IdentityId, IdentityStatus, check_name, check_stored_name};
 
 /// The metadata file in the certs folder.
 pub const IDENTITIES_FILE: &str = "identities.toml";
@@ -206,11 +206,18 @@ impl CertStore {
     /// An issuer that signs with the identity's key. Refused unless the
     /// identity is active; a key missing from the keystore is
     /// [`CertError::KeyMissing`]; a key that isn't the certificate's is
-    /// `Parse("key does not match certificate")`.
+    /// `Parse("key does not match certificate")`; an expired one (by its
+    /// recorded date or its certificate's `notAfter`) is
+    /// [`CertError::Expired`].
     pub fn issuer(&self, id: &IdentityId) -> Result<rcgen::Issuer<'static, KeyPair>, CertError> {
         let index = self.index(id)?;
-        if self.identities[index].status != IdentityStatus::Active {
+        let identity = &self.identities[index];
+        if identity.status != IdentityStatus::Active {
             return Err(CertError::NotActive);
+        }
+        let now = OffsetDateTime::now_utc();
+        if identity.expires <= now {
+            return Err(CertError::Expired);
         }
         let der = self.cert_der(id)?;
         let key = self.load_key(id)?;
@@ -218,6 +225,9 @@ impl CertStore {
             .map_err(|_| CertError::Parse("The stored key can't be read".into()))?;
         let (_, cert) = x509_parser::parse_x509_certificate(&der)
             .map_err(|_| CertError::Parse("The stored certificate can't be read".into()))?;
+        if cert.validity().not_after.to_datetime() <= now {
+            return Err(CertError::Expired);
+        }
         if pair.subject_public_key_info() != cert.tbs_certificate.subject_pki.raw {
             return Err(CertError::Parse("key does not match certificate".into()));
         }
@@ -284,8 +294,15 @@ impl CertStore {
         let stored =
             write_private_atomic(&pem_path, ca.pem.as_bytes()).and_then(|()| self.commit(next));
         if let Err(e) = stored {
-            let _ = std::fs::remove_file(&pem_path);
-            let _ = self.keys.delete(&id.account());
+            if let Err(cleanup) = std::fs::remove_file(&pem_path)
+                && cleanup.kind() != io::ErrorKind::NotFound
+            {
+                tracing::warn!(path = %pem_path.display(), error = %cleanup, "could not remove the certificate of a failed identity");
+            }
+            if let Err(cleanup) = self.keys.delete(&id.account()) {
+                // The account name only; key bytes are never logged.
+                tracing::warn!(account = %id.account(), error = %cleanup, "could not delete the key of a failed identity");
+            }
             return Err(e);
         }
         Ok(id)
@@ -344,7 +361,7 @@ fn generate(name: String) -> Result<NewCa, CertError> {
     let mut subject = DistinguishedName::new();
     subject.push(
         DnType::CommonName,
-        format!("AndroidEmulator CA ({name}) {}", id.short()),
+        format!("AndroidEmulator CA ({}) {}", cn_name(&name), id.short()),
     );
     subject.push(DnType::OrganizationName, SUBJECT_ORG);
     params.distinguished_name = subject;
@@ -366,6 +383,23 @@ fn generate(name: String) -> Result<NewCa, CertError> {
         pem: cert.pem(),
         key,
     })
+}
+
+/// The longest name part of a CN, in characters: with the fixed
+/// `AndroidEmulator CA (`, `) ` and the 8-digit id it keeps the CN within
+/// X.520's 64 characters.
+const CN_NAME_MAX_CHARS: usize = 34;
+
+/// The name as it goes into the CN: whole when it fits, otherwise its first
+/// 33 characters and `…`. The store keeps the full name.
+fn cn_name(name: &str) -> String {
+    if name.chars().count() <= CN_NAME_MAX_CHARS {
+        name.to_owned()
+    } else {
+        let mut part: String = name.chars().take(CN_NAME_MAX_CHARS - 1).collect();
+        part.push('…');
+        part
+    }
 }
 
 /// 16 random bytes, positive and without a leading zero byte (a DER INTEGER
@@ -406,6 +440,12 @@ fn parse_identities(path: &Path, bytes: &[u8]) -> Result<Vec<Identity>, CertErro
     }
     let mut seen = std::collections::HashSet::new();
     for identity in &file.identities {
+        if let Err(e) = check_stored_name(&identity.name) {
+            return Err(bad(format!(
+                "identity {} has a name that is not allowed ({e})",
+                identity.id
+            )));
+        }
         if !seen.insert(&identity.id) {
             return Err(bad(format!("identity {} is listed twice", identity.id)));
         }
@@ -705,6 +745,7 @@ mod tests {
             CertError::Keystore(KeyStoreError::AlreadyExists),
             CertError::KeyMissing,
             CertError::NotActive,
+            CertError::Expired,
             CertError::NotFound,
             CertError::StillActive,
             CertError::InvalidName("Enter a name"),
@@ -1027,11 +1068,85 @@ mod tests {
         let der = f.store.cert_der(&id).unwrap();
         let cert = parsed(&der);
         let cn = cert.subject().iter_common_name().next().unwrap();
-        assert_eq!(
-            cn.as_str().unwrap(),
-            format!("AndroidEmulator CA ({name}) {}", id.short())
-        );
+        let cn = cn.as_str().unwrap();
+        assert!(cn.chars().count() <= 64, "{cn}");
+        assert!(cn.ends_with(&format!(") {}", id.short())), "{cn}");
+        let part: String = name.chars().take(33).collect();
+        assert_eq!(cn, format!("AndroidEmulator CA ({part}…) {}", id.short()));
+        // The store keeps the full name.
+        assert_eq!(f.identity(&id).name, name);
         assert!(f.store.issuer(&id).is_ok());
         assert_eq!(subject_hash_old(&der).unwrap().len(), 8);
+        // A name of 34 characters fits whole.
+        let name34 = "x".repeat(34);
+        let id34 = f.store.create(&name34).unwrap();
+        let der34 = f.store.cert_der(&id34).unwrap();
+        let cert34 = parsed(&der34);
+        let cn34 = cert34.subject().iter_common_name().next().unwrap();
+        let cn34 = cn34.as_str().unwrap();
+        assert_eq!(
+            cn34,
+            format!("AndroidEmulator CA ({name34}) {}", id34.short())
+        );
+        assert_eq!(cn34.chars().count(), 64);
+    }
+
+    #[test]
+    fn bad_names_in_the_file_are_refused_on_load() {
+        let mut f = fixture();
+        f.store.create("Work").unwrap();
+        let path = f.dir.join(IDENTITIES_FILE);
+        let good = std::fs::read_to_string(&path).unwrap();
+        let long = "a".repeat(200);
+        for bad in ["bell\\u0007", "a\\u202eb", "a/b", "..", "", long.as_str()] {
+            let text = good.replace("name = \"Work\"", &format!("name = \"{bad}\""));
+            assert_ne!(text, good);
+            std::fs::write(&path, &text).unwrap();
+            match CertStore::open(&f.dir, f.keys.clone()) {
+                Err(CertError::Parse(message)) => {
+                    assert!(message.contains(IDENTITIES_FILE), "{message}")
+                }
+                Err(other) => panic!("{bad:?}: {other:?}"),
+                Ok(_) => panic!("{bad:?} opened"),
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        // Rotated names longer than 40 characters (up to 128) still load.
+        let rotated = "r".repeat(128);
+        std::fs::write(
+            &path,
+            good.replace("name = \"Work\"", &format!("name = \"{rotated}\"")),
+        )
+        .unwrap();
+        assert_eq!(f.reopen().list()[0].name, rotated);
+    }
+
+    #[test]
+    fn expired_identity_refuses_to_sign() {
+        let mut f = fixture();
+        let id = f.store.create("Work").unwrap();
+        let path = f.dir.join(IDENTITIES_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let expires = f.identity(&id).expires;
+        let shown = expires
+            .format(&::time::format_description::well_known::Rfc3339)
+            .unwrap();
+        assert!(text.contains(&shown), "{text}");
+        std::fs::write(&path, text.replace(&shown, "2020-01-01T00:00:00Z")).unwrap();
+        let reopened = f.reopen();
+        assert_eq!(reopened.issuer(&id).unwrap_err(), CertError::Expired);
+        assert!(!CertError::Expired.to_string().is_empty());
+    }
+
+    #[test]
+    fn dot_names_are_refused() {
+        let mut f = fixture();
+        for name in [".", ".."] {
+            assert!(matches!(
+                f.store.create(name),
+                Err(CertError::InvalidName(_))
+            ));
+        }
+        f.store.create("..a").unwrap();
     }
 }
