@@ -117,6 +117,9 @@ pub struct FlowSummary {
     pub conn: u64,
     pub started: OffsetDateTime,
     pub device: String,
+    /// The app that opened the connection. Always inferred (matched by time
+    /// on a Research device, a best-effort label, never certain): shown as
+    /// such. `unknown` when it couldn't be told; `None` until decided.
     pub package: Option<String>,
     pub method: String,
     pub scheme: String,

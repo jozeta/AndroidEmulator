@@ -374,6 +374,7 @@ async fn one_accept_event_per_connection() {
         .unwrap();
     assert_eq!(event.device, DEVICE);
     assert!(event.client.ip().is_loopback());
+    assert_eq!(event.port, rig.port, "the accepting listener's port");
     assert!(rig.accepts.try_recv().is_err(), "one event per connection");
     assert!(flows.iter().all(|f| f.summary.conn == event.conn));
 }

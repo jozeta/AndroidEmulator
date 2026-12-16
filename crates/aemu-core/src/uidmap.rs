@@ -1,29 +1,40 @@
-//! Which app opened a proxied connection, on a Research device (root).
+//! Which app opened a proxied connection, on a Research device (root). The
+//! answer is inferred, never certain: every package it sets is a best-effort
+//! label.
 //!
 //! The proxy only sees the emulator's side of a connection (slirp makes a
 //! new one to the host's loopback), so the device's own socket is found by
-//! time: when the proxy accepts a connection, the device's TCP tables are
-//! read (as root, at most [`READS_PER_SECOND`] times a second per device)
-//! and the sockets to its listener (`10.0.2.2:<port>`, also IPv4-mapped
-//! and the IPv6 host alias `fec0::2`) are noted with when they were first
-//! seen. An accept gets the uid of the oldest socket not given out yet that
-//! was first seen within [`WINDOW`] of it, and only when every such socket
-//! has the same uid; otherwise it is `unknown` (never a guess between two
-//! apps). The uid names a package from `pm list packages -U`, cached per
-//! device and read again on a miss at most every [`TABLE_EVERY`].
+//! time. When the proxy accepts a connection on a listener port, the
+//! device's TCP tables are read (as root, at most [`READS_PER_SECOND`] times
+//! a second per device). The sockets to that port on the host alias
+//! (`10.0.2.2`, also IPv4-mapped, and `fec0::2`) are noted with the time the
+//! read completed. An accept is decided once [`WINDOW`] has passed after it,
+//! so every accept near it is known. The window of an accept is everything
+//! on its port within [`WINDOW`] of it. In that window, pairing is one-to-one:
+//! - A socket seen without an owner (`TIME_WAIT`, `CLOSE`) blocks it,
+//!   because that connection's app is unknown.
+//! - More accepts than sockets block it, because a connection closed before
+//!   the read could otherwise take another app's socket.
+//! - Sockets not given out yet that belong to more than one uid block it.
 //!
-//! Play Store devices (no root) never read anything: their connections are
-//! `unknown`. Package names are device output: stored as plain text, cut
-//! by the store.
+//! Otherwise the accept gets the uid of the oldest socket not given out yet.
+//! Anything blocked is `unknown`; it is never a guess between apps. The uid
+//! names a package from `pm list packages -U`, cached per device and read
+//! again on a miss at most every [`TABLE_EVERY`].
+//!
+//! Play Store devices (no root) are never read: their connections are
+//! `unknown` at once. Package names are device output: stored as plain text,
+//! cut by the store.
 
 use aemu_adb::GuestSocket;
 use aemu_proxy::{AcceptEvent, FlowStore};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-/// How far apart an accept and the first sight of its device socket may be.
+/// How far apart an accept and the first sight of its device socket may be;
+/// also how long an accept waits before it is decided.
 pub const WINDOW: Duration = Duration::from_secs(2);
 /// Reads of the device's TCP tables per device and second, at most.
 pub const READS_PER_SECOND: usize = 4;
@@ -31,8 +42,10 @@ pub const READS_PER_SECOND: usize = 4;
 pub const TABLE_EVERY: Duration = Duration::from_secs(5);
 /// The label of a connection whose app isn't known.
 pub const UNKNOWN: &str = "unknown";
-/// The most device sockets to the listener remembered.
+/// The most device sockets, and the most accepts, remembered.
 const MAX_SEEN: usize = 10_000;
+/// The most accepts waiting to be decided (more are `unknown` at once).
+const MAX_PENDING: usize = 4096;
 
 /// The app of one accepted connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,10 +54,11 @@ pub enum Assignment {
     Unknown,
 }
 
-/// A device socket to the listener, as first seen.
+/// A device socket to a listener port, as first seen.
 #[derive(Debug, Clone)]
 struct Seen {
-    socket: GuestSocket,
+    /// `None`: first seen without an owner (time-wait, close).
+    owner: Option<u32>,
     first: Instant,
     used: bool,
 }
@@ -53,7 +67,10 @@ struct Seen {
 #[derive(Debug, Clone)]
 pub struct UidCorrelator {
     ports: Vec<u16>,
-    seen: Vec<Seen>,
+    /// By local port and peer (a socket keeps its key through its states).
+    seen: HashMap<(u16, SocketAddr), Seen>,
+    /// Recent accepts: port and time.
+    accepts: VecDeque<(u16, Instant)>,
 }
 
 /// The host's loopback as the guest sees it (slirp's IPv4 and IPv6 alias).
@@ -64,22 +81,25 @@ fn is_host(ip: IpAddr) -> bool {
     }
 }
 
-/// Kernel TCP states without the owner's uid (or not a connection):
-/// `TIME_WAIT`, `CLOSE`, `LISTEN`.
+/// Kernel TCP states without the owner's uid: `TIME_WAIT`, `CLOSE`.
 fn has_owner(state: u8) -> bool {
-    !matches!(state, 0x06 | 0x07 | 0x0A)
+    !matches!(state, 0x06 | 0x07)
 }
 
-/// `a` and `b` at most [`WINDOW`] apart.
-fn near(a: Instant, b: Instant) -> bool {
-    a.max(b).duration_since(a.min(b)) <= WINDOW
+/// `LISTEN` is not a connection.
+const LISTEN: u8 = 0x0A;
+
+/// `a` and `b` at most `span` apart.
+fn within(a: Instant, b: Instant, span: Duration) -> bool {
+    a.max(b).duration_since(a.min(b)) <= span
 }
 
 impl UidCorrelator {
     pub fn new(listener_port: u16) -> Self {
         UidCorrelator {
             ports: vec![listener_port],
-            seen: Vec::new(),
+            seen: HashMap::new(),
+            accepts: VecDeque::new(),
         }
     }
 
@@ -92,50 +112,76 @@ impl UidCorrelator {
         self.ports = ports.to_vec();
         let ports = &self.ports;
         self.seen
-            .retain(|s| ports.contains(&s.socket.remote.port()));
+            .retain(|(_, remote), _| ports.contains(&remote.port()));
     }
 
-    fn to_listener(&self, s: &GuestSocket) -> bool {
-        has_owner(s.state) && is_host(s.remote.ip()) && self.ports.contains(&s.remote.port())
-    }
-
-    /// One reading of the device's sockets at `now`: new sockets to the
-    /// listener are noted, ones that are gone are forgotten.
+    /// One reading of the device's sockets, completed at `now`: new sockets
+    /// to a listener port are noted; ones that are gone are forgotten once
+    /// no accept can count them any more (two windows after first seen).
     pub fn observe(&mut self, sockets: &[GuestSocket], now: Instant) {
-        let current: Vec<GuestSocket> = sockets
-            .iter()
-            .filter(|s| self.to_listener(s))
-            .copied()
-            .collect();
-        self.seen.retain(|s| current.contains(&s.socket));
-        for s in current {
-            if self.seen.len() >= MAX_SEEN {
-                break;
+        let mut present = HashSet::new();
+        for s in sockets {
+            if s.state == LISTEN
+                || !is_host(s.remote.ip())
+                || !self.ports.contains(&s.remote.port())
+            {
+                continue;
             }
-            if !self.seen.iter().any(|x| x.socket == s) {
-                self.seen.push(Seen {
-                    socket: s,
-                    first: now,
-                    used: false,
-                });
+            let key = (s.local_port, s.remote);
+            present.insert(key);
+            if !self.seen.contains_key(&key) && self.seen.len() < MAX_SEEN {
+                // A socket keeps what it was first seen as (an owned one
+                // that goes to time-wait is still that known connection).
+                self.seen.insert(
+                    key,
+                    Seen {
+                        owner: has_owner(s.state).then_some(s.uid),
+                        first: now,
+                        used: false,
+                    },
+                );
             }
         }
+        self.seen
+            .retain(|k, s| present.contains(k) || within(s.first, now, 2 * WINDOW));
     }
 
-    /// The uid of the connection accepted at `accepted_at`: the oldest
-    /// socket not given out yet and first seen within [`WINDOW`] of it,
-    /// when every such socket has the same uid.
-    pub fn assign(&mut self, accepted_at: Instant) -> Assignment {
-        let mut candidates = self
+    /// Notes a connection accepted on `port` at `at`.
+    pub fn accept(&mut self, port: u16, at: Instant) {
+        self.accepts.retain(|&(_, t)| within(t, at, 2 * WINDOW));
+        if self.accepts.len() >= MAX_SEEN {
+            self.accepts.pop_front();
+        }
+        self.accepts.push_back((port, at));
+    }
+
+    /// The uid of the connection accepted on `port` at `at` (noted with
+    /// [`accept`](Self::accept)), by the module's rules.
+    pub fn decide(&mut self, port: u16, at: Instant) -> Assignment {
+        let accepts = self
+            .accepts
+            .iter()
+            .filter(|&&(p, t)| p == port && within(t, at, WINDOW))
+            .count()
+            .max(1);
+        let window: Vec<&mut Seen> = self
             .seen
             .iter_mut()
-            .filter(|s| !s.used && near(s.first, accepted_at));
-        let Some(mut oldest) = candidates.next() else {
+            .filter(|((_, remote), s)| remote.port() == port && within(s.first, at, WINDOW))
+            .map(|(_, s)| s)
+            .collect();
+        // A connection whose app is unknown, or more accepts than sockets:
+        // any pairing could be someone else's.
+        if window.iter().any(|s| s.owner.is_none()) || accepts > window.len() {
+            return Assignment::Unknown;
+        }
+        let mut free = window.into_iter().filter(|s| !s.used);
+        let Some(mut oldest) = free.next() else {
             return Assignment::Unknown;
         };
-        let uid = oldest.socket.uid;
-        for s in candidates {
-            if s.socket.uid != uid {
+        let uid = oldest.owner;
+        for s in free {
+            if s.owner != uid {
                 return Assignment::Unknown;
             }
             if s.first < oldest.first {
@@ -143,7 +189,14 @@ impl UidCorrelator {
             }
         }
         oldest.used = true;
-        Assignment::Uid(uid)
+        uid.map_or(Assignment::Unknown, Assignment::Uid)
+    }
+
+    /// Notes and decides at once an accept on the first listener port.
+    pub fn assign(&mut self, accepted_at: Instant) -> Assignment {
+        let port = self.ports.first().copied().unwrap_or(0);
+        self.accept(port, accepted_at);
+        self.decide(port, accepted_at)
     }
 }
 
@@ -195,10 +248,20 @@ pub(crate) trait Guest {
     fn research(&self) -> bool;
     /// The device's listener ports now.
     fn ports(&self) -> Vec<u16>;
+    /// The time now (a read is stamped with it once it completed).
+    fn now(&self) -> Instant;
     /// The device's sockets and its run (a new run forgets what was seen).
     fn sockets(&mut self) -> impl Future<Output = Result<(u64, Vec<GuestSocket>), String>> + Send;
     /// The device's packages with their uids.
     fn packages(&mut self) -> impl Future<Output = Result<Vec<(String, u32)>, String>> + Send;
+}
+
+/// An accept waiting to be decided.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    conn: u64,
+    port: u16,
+    at: Instant,
 }
 
 /// The mapping state of one device.
@@ -209,6 +272,7 @@ pub(crate) struct DeviceMapper {
     run: Option<u64>,
     table: Vec<(String, u32)>,
     table_at: Option<Instant>,
+    pending: Vec<Pending>,
 }
 
 impl DeviceMapper {
@@ -219,37 +283,102 @@ impl DeviceMapper {
             run: None,
             table: Vec::new(),
             table_at: None,
+            pending: Vec::new(),
         }
     }
 
-    /// One read of the device's sockets, if the gate allows it now (else
-    /// what was seen before is used). The listener's ports are taken after
-    /// the read (which may wait for a move of the listener to finish).
-    async fn refresh_sockets(&mut self, guest: &mut impl Guest, now: Instant) {
-        let read = if self.gate.take(now) {
-            match guest.sockets().await {
-                Ok(read) => Some(read),
-                Err(why) => {
-                    tracing::debug!("device sockets not read: {why}");
-                    None
-                }
+    /// When the next read may happen (`None`: now).
+    pub(crate) fn next_read(&self, now: Instant) -> Option<Instant> {
+        self.gate.next_at(now)
+    }
+
+    /// When the oldest waiting accept is due to be decided.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.pending.iter().map(|p| p.at + WINDOW).min()
+    }
+
+    /// Takes new accepts: on a Play Store device they are `unknown` at once
+    /// (returned); on a Research device they wait to be decided and the
+    /// device is read (when the gate allows).
+    pub(crate) async fn accept(
+        &mut self,
+        guest: &mut impl Guest,
+        events: &[AcceptEvent],
+        now: Instant,
+    ) -> Vec<(u64, String)> {
+        let unknown = |e: &AcceptEvent| (e.conn, UNKNOWN.to_owned());
+        if !guest.research() {
+            return events.iter().map(unknown).collect();
+        }
+        let mut out = Vec::new();
+        for e in events {
+            if self.pending.len() >= MAX_PENDING {
+                out.push(unknown(e));
+                continue;
             }
-        } else {
-            None
+            self.corr.accept(e.port, e.at);
+            self.pending.push(Pending {
+                conn: e.conn,
+                port: e.port,
+                at: e.at,
+            });
+        }
+        if !events.is_empty() {
+            self.refresh_sockets(guest, now).await;
+        }
+        out
+    }
+
+    /// One read of the device's sockets, if the gate allows it at `now`,
+    /// stamped with the time it completed (it may wait for the device's
+    /// operation lock). The listener's ports are taken after the read.
+    async fn refresh_sockets(&mut self, guest: &mut impl Guest, now: Instant) {
+        if !self.gate.take(now) {
+            return;
+        }
+        let read = match guest.sockets().await {
+            Ok(read) => read,
+            Err(why) => {
+                tracing::debug!("device sockets not read: {why}");
+                return;
+            }
         };
-        if let Some((run, _)) = &read
-            && self.run != Some(*run)
-        {
-            // Another run of the device: nothing seen holds.
-            self.run = Some(*run);
+        let done = guest.now();
+        let (run, sockets) = read;
+        if self.run != Some(run) {
+            // Another run of the device: nothing seen holds; the waiting
+            // accepts are noted again.
+            self.run = Some(run);
             self.corr = UidCorrelator::new(0);
+            for p in &self.pending {
+                self.corr.accept(p.port, p.at);
+            }
             self.table.clear();
             self.table_at = None;
         }
         self.corr.set_ports(&guest.ports());
-        if let Some((_, sockets)) = read {
-            self.corr.observe(&sockets, now);
+        self.corr.observe(&sockets, done);
+    }
+
+    /// Decides the accepts whose window has passed at `now`, oldest first.
+    pub(crate) async fn settle(
+        &mut self,
+        guest: &mut impl Guest,
+        now: Instant,
+    ) -> Vec<(u64, String)> {
+        let (mut due, rest): (Vec<Pending>, Vec<Pending>) =
+            self.pending.iter().partition(|p| p.at + WINDOW <= now);
+        self.pending = rest;
+        due.sort_by_key(|p| p.at);
+        let mut out = Vec::with_capacity(due.len());
+        for p in due {
+            let pkg = match self.corr.decide(p.port, p.at) {
+                Assignment::Uid(uid) => self.package(guest, uid, now).await,
+                Assignment::Unknown => UNKNOWN.to_owned(),
+            };
+            out.push((p.conn, pkg));
         }
+        out
     }
 
     /// The package of `uid`, reading the table again on a miss (at most
@@ -268,42 +397,10 @@ impl DeviceMapper {
         }
         package_for(uid, &self.table)
     }
-
-    /// When the next read may happen (`None`: now).
-    pub(crate) fn next_read(&self, now: Instant) -> Option<Instant> {
-        self.gate.next_at(now)
-    }
-
-    /// The package of each accepted connection (`unknown` when it can't be
-    /// told), oldest accept first.
-    pub(crate) async fn label(
-        &mut self,
-        guest: &mut impl Guest,
-        events: &[AcceptEvent],
-        now: Instant,
-    ) -> Vec<(u64, String)> {
-        let mut events: Vec<&AcceptEvent> = events.iter().collect();
-        events.sort_by_key(|e| e.at);
-        if !guest.research() {
-            return events
-                .iter()
-                .map(|e| (e.conn, UNKNOWN.to_owned()))
-                .collect();
-        }
-        self.refresh_sockets(guest, now).await;
-        let mut out = Vec::with_capacity(events.len());
-        for e in events {
-            let pkg = match self.corr.assign(e.at) {
-                Assignment::Uid(uid) => self.package(guest, uid, now).await,
-                Assignment::Unknown => UNKNOWN.to_owned(),
-            };
-            out.push((e.conn, pkg));
-        }
-        out
-    }
 }
 
-/// Labels `events` and names each connection's app in `store`.
+/// Takes `events` (may be none), decides what is due at `now` and names
+/// each decided connection's app in `store`.
 pub(crate) async fn map_accepts(
     mapper: &mut DeviceMapper,
     guest: &mut impl Guest,
@@ -312,7 +409,9 @@ pub(crate) async fn map_accepts(
     events: &[AcceptEvent],
     now: Instant,
 ) {
-    for (conn, pkg) in mapper.label(guest, events, now).await {
+    let mut labels = mapper.accept(guest, events, now).await;
+    labels.extend(mapper.settle(guest, now).await);
+    for (conn, pkg) in labels {
         store.set_package_for_conn(device, conn, pkg);
     }
 }
@@ -321,7 +420,6 @@ pub(crate) async fn map_accepts(
 mod tests {
     use super::*;
     use aemu_proxy::{NewFlow, Protocol, StoreLimits, Transport};
-    use std::net::SocketAddr;
 
     const PORT: u16 = 41138;
 
@@ -338,6 +436,13 @@ mod tests {
         sock(local_port, &format!("10.0.2.2:{PORT}"), uid)
     }
 
+    fn time_wait(local_port: u16) -> GuestSocket {
+        GuestSocket {
+            state: 6,
+            ..to_proxy(local_port, 0)
+        }
+    }
+
     fn ms(t: Instant, n: u64) -> Instant {
         t + Duration::from_millis(n)
     }
@@ -348,24 +453,23 @@ mod tests {
         let mut c = UidCorrelator::new(PORT);
         let mut other_port = to_proxy(50001, 10191);
         other_port.remote.set_port(PORT + 1);
-        let mut time_wait = to_proxy(50002, 0);
-        time_wait.state = 6;
         let mut listen = to_proxy(50003, 10193);
-        listen.state = 0x0A;
+        listen.state = LISTEN;
         c.observe(
             &[
                 other_port,
                 sock(50004, &format!("10.0.2.3:{PORT}"), 10194),
                 sock(50005, &format!("8.8.8.8:{PORT}"), 10195),
-                time_wait,
                 listen,
             ],
             t,
         );
         assert_eq!(c.assign(t), Assignment::Unknown);
         // The listener through IPv4 and through the IPv6 host alias.
+        let mut c = UidCorrelator::new(PORT);
         c.observe(&[to_proxy(50010, 10190)], t);
         assert_eq!(c.assign(t), Assignment::Uid(10190));
+        let mut c = UidCorrelator::new(PORT);
         c.observe(&[sock(50011, &format!("[fec0::2]:{PORT}"), 10196)], t);
         assert_eq!(c.assign(t), Assignment::Uid(10196));
     }
@@ -382,7 +486,7 @@ mod tests {
         // Both are the same app: the oldest goes first.
         assert_eq!(c.assign(ms(t, 600)), Assignment::Uid(10190));
         assert_eq!(c.assign(ms(t, 700)), Assignment::Uid(10190));
-        // None left.
+        // A third accept: more accepts than sockets.
         assert_eq!(c.assign(ms(t, 800)), Assignment::Unknown);
         // Seen 1.9 s before the accept: still within the window.
         let mut c = UidCorrelator::new(PORT);
@@ -402,9 +506,9 @@ mod tests {
         assert_eq!(c.assign(t), Assignment::Unknown);
         // Nothing was given out on a guess.
         assert_eq!(c.assign(t), Assignment::Unknown);
-        // Once the other app's socket is gone, the one left is clear.
+        // A socket that went away still counts within the window.
         c.observe(&[to_proxy(50000, 10190)], ms(t, 100));
-        assert_eq!(c.assign(ms(t, 100)), Assignment::Uid(10190));
+        assert_eq!(c.assign(ms(t, 100)), Assignment::Unknown);
     }
 
     #[test]
@@ -421,44 +525,66 @@ mod tests {
         c.observe(&[to_proxy(50001, 10191)], t);
         c.observe(&[to_proxy(50001, 10191)], ms(t, 3000));
         assert_eq!(c.assign(ms(t, 3000)), Assignment::Unknown);
-        // A socket that closed is forgotten, and a new one on the same
-        // local port is new.
+        // A socket that closed is forgotten once no accept can count it,
+        // and a new one on the same local port is new.
         let mut c = UidCorrelator::new(PORT);
         c.observe(&[to_proxy(50002, 10192)], t);
-        c.observe(&[], ms(t, 2500));
+        c.observe(&[], ms(t, 4500));
         c.observe(&[to_proxy(50002, 10192)], ms(t, 5000));
         assert_eq!(c.assign(ms(t, 5000)), Assignment::Uid(10192));
     }
 
     #[test]
-    fn a_moved_listener_follows_the_new_port() {
+    fn a_moved_listener_matches_the_exact_port() {
         let t = Instant::now();
         let new = PORT + 7;
         let mut c = UidCorrelator::new(PORT);
-        // While it moves, both ports count.
+        // While it moves, both ports are read, each matched on its own.
         c.set_ports(&[PORT, new]);
         c.observe(
             &[
-                to_proxy(50000, 10190),
-                sock(50001, &format!("10.0.2.2:{new}"), 10190),
+                to_proxy(50000, 10191),
+                sock(50001, &format!("10.0.2.2:{new}"), 10192),
             ],
             t,
         );
-        assert_eq!(c.assign(t), Assignment::Uid(10190));
-        // After the move the old port's sockets are forgotten: an accept
-        // on the new port never gets an old-port socket's app.
+        c.accept(new, t);
+        assert_eq!(c.decide(new, t), Assignment::Uid(10192));
+        c.accept(PORT, t);
+        assert_eq!(c.decide(PORT, t), Assignment::Uid(10191));
+        // After the move the old port's sockets are forgotten.
         let mut c = UidCorrelator::new(PORT);
         c.observe(&[to_proxy(50002, 10191)], t);
         c.set_ports(&[new]);
+        c.accept(PORT, t);
+        assert_eq!(c.decide(PORT, t), Assignment::Unknown);
+    }
+
+    #[test]
+    fn a_closed_hostile_socket_launders_nothing() {
+        // The hostile app's connection was accepted, then closed before the
+        // read; a victim app connects in the same window.
+        let t = Instant::now();
+        let mut c = UidCorrelator::new(PORT);
+        c.accept(PORT, t);
+        c.accept(PORT, ms(t, 300));
+        c.observe(&[to_proxy(50000, 10190)], ms(t, 400));
+        assert_eq!(c.decide(PORT, t), Assignment::Unknown);
+        assert_eq!(c.decide(PORT, ms(t, 300)), Assignment::Unknown);
+    }
+
+    #[test]
+    fn a_time_wait_socket_blocks_assignment() {
+        let t = Instant::now();
+        let mut c = UidCorrelator::new(PORT);
+        c.observe(&[time_wait(50000), to_proxy(50001, 10190)], t);
         assert_eq!(c.assign(t), Assignment::Unknown);
-        c.observe(
-            &[
-                to_proxy(50002, 10191),
-                sock(50003, &format!("10.0.2.2:{new}"), 10192),
-            ],
-            ms(t, 100),
-        );
-        assert_eq!(c.assign(ms(t, 100)), Assignment::Uid(10192));
+        // One that was seen with its owner first is that known connection.
+        let mut c = UidCorrelator::new(PORT);
+        c.observe(&[to_proxy(50002, 10190)], t);
+        assert_eq!(c.assign(t), Assignment::Uid(10190));
+        c.observe(&[time_wait(50002), to_proxy(50003, 10190)], ms(t, 500));
+        assert_eq!(c.assign(ms(t, 500)), Assignment::Uid(10190));
     }
 
     #[test]
@@ -472,7 +598,8 @@ mod tests {
         assert_eq!(package_for(0, &[]), "unknown");
     }
 
-    /// A fake device: its sockets and packages, and what was read.
+    /// A fake device: its sockets and packages, and what was read. Its
+    /// clock moves by `read_takes` with each socket read.
     struct FakeGuest {
         research: bool,
         ports: Vec<u16>,
@@ -481,10 +608,12 @@ mod tests {
         table: Vec<(String, u32)>,
         socket_reads: usize,
         table_reads: usize,
+        clock: Instant,
+        read_takes: Duration,
     }
 
     impl FakeGuest {
-        fn research(sockets: Vec<GuestSocket>) -> Self {
+        fn research(sockets: Vec<GuestSocket>, clock: Instant) -> Self {
             FakeGuest {
                 research: true,
                 ports: vec![PORT],
@@ -493,6 +622,8 @@ mod tests {
                 table: vec![("com.example.notes".into(), 10190)],
                 socket_reads: 0,
                 table_reads: 0,
+                clock,
+                read_takes: Duration::ZERO,
             }
         }
     }
@@ -504,9 +635,13 @@ mod tests {
         fn ports(&self) -> Vec<u16> {
             self.ports.clone()
         }
+        fn now(&self) -> Instant {
+            self.clock
+        }
         async fn sockets(&mut self) -> Result<(u64, Vec<GuestSocket>), String> {
             assert!(self.research, "a Play Store device is never read");
             self.socket_reads += 1;
+            self.clock += self.read_takes;
             Ok((self.run, self.sockets.clone()))
         }
         async fn packages(&mut self) -> Result<Vec<(String, u32)>, String> {
@@ -521,8 +656,73 @@ mod tests {
             device: "Phone".into(),
             conn,
             client: SocketAddr::from(([127, 0, 0, 1], 50000)),
+            port: PORT,
             at,
         }
+    }
+
+    /// Takes `events` at `at`, then decides them once their window passed.
+    fn run(
+        rt: &tokio::runtime::Runtime,
+        m: &mut DeviceMapper,
+        g: &mut FakeGuest,
+        events: &[AcceptEvent],
+        at: Instant,
+    ) -> Vec<(u64, String)> {
+        g.clock = g.clock.max(at);
+        let mut out = rt.block_on(m.accept(g, events, at));
+        out.extend(rt.block_on(m.settle(g, at + WINDOW)));
+        out
+    }
+
+    #[test]
+    fn the_single_app_case_still_assigns() {
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        let mut m = DeviceMapper::new();
+        // Not decided before its window has passed.
+        assert!(rt.block_on(m.accept(&mut g, &[accept(1, t)], t)).is_empty());
+        assert_eq!(m.next_deadline(), Some(t + WINDOW));
+        assert!(rt.block_on(m.settle(&mut g, ms(t, 1999))).is_empty());
+        assert_eq!(
+            rt.block_on(m.settle(&mut g, t + WINDOW)),
+            [(1, "com.example.notes".to_owned())]
+        );
+        assert_eq!(m.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_hostile_accept_alone_in_its_batch_launders_nothing() {
+        // The hostile accept comes alone; the read already shows the
+        // victim's socket, whose accept comes in the next batch.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        let mut m = DeviceMapper::new();
+        assert!(rt.block_on(m.accept(&mut g, &[accept(1, t)], t)).is_empty());
+        let later = ms(t, 300);
+        g.clock = later;
+        assert!(
+            rt.block_on(m.accept(&mut g, &[accept(2, later)], later))
+                .is_empty()
+        );
+        let mut out = rt.block_on(m.settle(&mut g, ms(t, 2300)));
+        out.sort();
+        assert_eq!(out, [(1, "unknown".into()), (2, "unknown".into())]);
+    }
+
+    #[test]
+    fn a_read_after_a_long_wait_is_stamped_when_it_completed() {
+        // The read waits 5 s for the device's operation lock; meanwhile the
+        // accepted connection closed and a later app connected.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        g.read_takes = Duration::from_secs(5);
+        let mut m = DeviceMapper::new();
+        let out = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
+        assert_eq!(out, [(1, "unknown".into())]);
     }
 
     #[test]
@@ -535,63 +735,64 @@ mod tests {
         assert_eq!(gate.next_at(ms(t, 1000)), None);
         assert!(gate.take(ms(t, 1000)));
 
-        // Through the mapper: 20 accepts in a second, 4 reads; each accept
-        // still gets its app from what was read.
+        // Through the mapper: 20 accepts in a second, 4 reads.
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut guest = FakeGuest::research(vec![to_proxy(50000, 10190)]);
-        let mut mapper = DeviceMapper::new();
-        let mut labels = vec![];
+        let mut g = FakeGuest::research(vec![], t);
+        let mut m = DeviceMapper::new();
         for n in 0..20u64 {
             let now = ms(t, n * 50);
-            guest.sockets.push(to_proxy(50001 + n as u16, 10190));
-            labels.extend(rt.block_on(mapper.label(&mut guest, &[accept(n, now)], now)));
+            g.clock = now;
+            g.sockets.push(to_proxy(50000 + n as u16, 10190));
+            rt.block_on(m.accept(&mut g, &[accept(n, now)], now));
         }
-        assert_eq!(guest.socket_reads, 4);
-        assert_eq!(guest.table_reads, 1, "the table is cached");
-        assert!(labels.iter().take(4).all(|(_, p)| p == "com.example.notes"));
-        assert_eq!(mapper.next_read(ms(t, 999)), Some(ms(t, 1000)));
+        assert_eq!(g.socket_reads, 4);
+        assert_eq!(m.next_read(ms(t, 999)), Some(ms(t, 1000)));
     }
 
     #[test]
     fn play_store_never_reads_and_says_unknown() {
         let t = Instant::now();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut guest = FakeGuest::research(vec![to_proxy(50000, 10190)]);
-        guest.research = false;
-        let mut mapper = DeviceMapper::new();
-        let labels = rt.block_on(mapper.label(&mut guest, &[accept(1, t), accept(2, t)], t));
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        g.research = false;
+        let mut m = DeviceMapper::new();
+        let labels = rt.block_on(m.accept(&mut g, &[accept(1, t), accept(2, t)], t));
         assert_eq!(labels, [(1, "unknown".into()), (2, "unknown".into())]);
-        assert_eq!((guest.socket_reads, guest.table_reads), (0, 0));
-        // Never held back by the gate either.
-        assert_eq!(mapper.next_read(t), None);
+        assert_eq!((g.socket_reads, g.table_reads), (0, 0));
+        // Nothing waits, and the gate never holds it back.
+        assert_eq!(m.next_deadline(), None);
+        assert_eq!(m.next_read(t), None);
     }
 
     #[test]
     fn a_new_run_or_a_miss_reads_the_table_again() {
         let t = Instant::now();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut guest = FakeGuest::research(vec![to_proxy(50000, 10300)]);
-        let mut mapper = DeviceMapper::new();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10300)], t);
+        let mut m = DeviceMapper::new();
         // A miss reads the table (once for the first lookup).
-        let l = rt.block_on(mapper.label(&mut guest, &[accept(1, t)], t));
+        let l = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
         assert_eq!(l, [(1, "unknown".into())]);
-        assert_eq!(guest.table_reads, 1);
+        assert_eq!(g.table_reads, 1);
         // Another miss within 5 s: not read again.
-        guest.sockets = vec![to_proxy(50001, 10300)];
-        let now = ms(t, 1000);
-        rt.block_on(mapper.label(&mut guest, &[accept(2, now)], now));
-        assert_eq!(guest.table_reads, 1);
+        g.sockets = vec![to_proxy(50001, 10300)];
+        run(&rt, &mut m, &mut g, &[accept(2, ms(t, 3000))], ms(t, 3000));
+        assert_eq!(g.table_reads, 1);
         // After 5 s it is, and the new app is found.
-        guest.table.push(("com.example.new".into(), 10300));
-        guest.sockets = vec![to_proxy(50002, 10300)];
-        let now = ms(t, 6000);
-        let l = rt.block_on(mapper.label(&mut guest, &[accept(3, now)], now));
+        g.table.push(("com.example.new".into(), 10300));
+        g.sockets = vec![to_proxy(50002, 10300)];
+        let l = run(&rt, &mut m, &mut g, &[accept(3, ms(t, 8000))], ms(t, 8000));
         assert_eq!(l, [(3, "com.example.new".into())]);
-        assert_eq!(guest.table_reads, 2);
+        assert_eq!(g.table_reads, 2);
         // A new run of the device forgets the sockets it saw.
-        guest.run = 2;
-        let now = ms(t, 6100);
-        let l = rt.block_on(mapper.label(&mut guest, &[accept(4, now)], now));
+        g.run = 2;
+        let l = run(
+            &rt,
+            &mut m,
+            &mut g,
+            &[accept(4, ms(t, 11_000))],
+            ms(t, 11_000),
+        );
         assert_eq!(
             l,
             [(4, "com.example.new".into())],
@@ -622,17 +823,26 @@ mod tests {
         };
         let (a, b, other) = (flow(7), flow(7), flow(8));
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut guest = FakeGuest::research(vec![to_proxy(50000, 10190)]);
-        let mut mapper = DeviceMapper::new();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        let mut m = DeviceMapper::new();
+        let pkg = |id| store.detail(id).unwrap().summary.package;
         rt.block_on(map_accepts(
-            &mut mapper,
-            &mut guest,
+            &mut m,
+            &mut g,
             &store,
             "Phone",
             &[accept(7, t)],
             t,
         ));
-        let pkg = |id| store.detail(id).unwrap().summary.package;
+        assert_eq!(pkg(a), None, "decided once its window passed");
+        rt.block_on(map_accepts(
+            &mut m,
+            &mut g,
+            &store,
+            "Phone",
+            &[],
+            t + WINDOW,
+        ));
         assert_eq!(pkg(a).as_deref(), Some("com.example.notes"));
         assert_eq!(pkg(b).as_deref(), Some("com.example.notes"));
         assert_eq!(pkg(other), None);

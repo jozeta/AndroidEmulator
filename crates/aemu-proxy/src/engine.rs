@@ -78,6 +78,8 @@ pub struct AcceptEvent {
     pub device: String,
     pub conn: u64,
     pub client: SocketAddr,
+    /// The listener's port that accepted it (where the device connected).
+    pub port: u16,
     pub at: Instant,
 }
 
@@ -357,6 +359,7 @@ impl ProxyEngine {
             }
         });
         let accept = tokio::spawn(accept_loop(AcceptLoop {
+            port: addr.port(),
             public,
             inner_addr,
             device: device.to_string(),
@@ -581,6 +584,8 @@ fn client_builder() -> hyper_util::client::legacy::Builder {
 
 struct AcceptLoop {
     public: TcpListener,
+    /// `public`'s port.
+    port: u16,
     inner_addr: SocketAddr,
     device: String,
     ctx: Arc<ListenerCtx>,
@@ -620,6 +625,7 @@ async fn accept_loop(l: AcceptLoop) {
             device: l.device.clone(),
             conn,
             client: peer,
+            port: l.port,
             at: Instant::now(),
         });
         active.fetch_add(1, Ordering::SeqCst);

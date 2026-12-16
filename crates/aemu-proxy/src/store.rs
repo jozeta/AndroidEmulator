@@ -662,7 +662,8 @@ impl FlowStore {
         self.inner.fit_meta(st, id.0);
     }
 
-    /// Names the app behind one connection of a device: set on the flows
+    /// Names the app behind one connection of a device (an inferred label,
+    /// see `FlowSummary::package`): set on the flows
     /// already seen on it and remembered for later ones.
     pub fn set_package_for_conn(&self, device: &str, conn: u64, pkg: String) {
         let pkg = cut(pkg, MAX_PACKAGE);

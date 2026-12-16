@@ -1272,7 +1272,8 @@ pub(crate) async fn accept_worker(core: SharedCore) {
 }
 
 /// Maps one device's accepts in batches: one read of the device (when the
-/// gate allows) for everything waiting.
+/// gate allows) for everything waiting; each accept is decided once its
+/// window has passed.
 async fn map_device(
     core: std::sync::Weak<crate::state::Core>,
     device: String,
@@ -1282,15 +1283,24 @@ async fn map_device(
     // A device's kind never changes; it is looked up (a scan of the AVDs)
     // until found.
     let mut research = None;
-    while let Some(first) = rx.recv().await {
-        if let Some(at) = mapper.next_read(std::time::Instant::now()) {
-            tokio::time::sleep_until(at.into()).await;
-        }
-        let mut batch = vec![first];
-        while batch.len() < ACCEPTS_PER_DEVICE
-            && let Ok(e) = rx.try_recv()
-        {
-            batch.push(e);
+    loop {
+        let due = mapper.next_deadline();
+        let mut batch = Vec::new();
+        tokio::select! {
+            first = rx.recv() => {
+                let Some(first) = first else { return };
+                if let Some(at) = mapper.next_read(std::time::Instant::now()) {
+                    tokio::time::sleep_until(at.into()).await;
+                }
+                batch.push(first);
+                while batch.len() < ACCEPTS_PER_DEVICE
+                    && let Ok(e) = rx.try_recv()
+                {
+                    batch.push(e);
+                }
+            }
+            () = tokio::time::sleep_until(due.unwrap_or_else(std::time::Instant::now).into()),
+                if due.is_some() => {}
         }
         let Some(core) = core.upgrade() else { return };
         if research.is_none() {
@@ -1319,6 +1329,10 @@ struct DeviceGuest<'a> {
 impl crate::uidmap::Guest for DeviceGuest<'_> {
     fn research(&self) -> bool {
         self.research
+    }
+
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
     }
 
     fn ports(&self) -> Vec<u16> {
