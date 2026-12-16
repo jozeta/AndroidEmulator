@@ -5,14 +5,19 @@
 //! file names.
 //!
 //! A private key never leaves this crate except as an `rcgen::Issuer` for the
-//! proxy (and, later, the warned PKCS#12 export): it is not written to a file,
-//! not part of any `Debug` output or error text.
+//! proxy and in the warned, password-encrypted PKCS#12 export (`export`): it
+//! is not written to a file in the clear, not part of any `Debug` output or
+//! error text.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod export;
 mod hash;
 mod identity;
 mod store;
 
+pub use export::{
+    ExportPassword, PASSWORD_MIN_CHARS, PKCS12_WARNING, PublicFormat, export_pkcs12, export_public,
+};
 pub use hash::subject_hash_old;
 pub use identity::{CaKey, Identity, IdentityId, IdentityStatus, NAME_MAX_CHARS, check_name};
 pub use store::{CertStore, IDENTITIES_FILE};

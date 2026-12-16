@@ -73,6 +73,10 @@ aws-lc-rs = "1"
 # Reads stored certificates back in aemu-certs (subject, public key); arrives
 # with rcgen.
 x509-parser = "0.18"
+# Encrypted PKCS#12 export of a CA key (aemu-certs). Without the default
+# `pbes1` feature: no legacy RC2/3DES; files are written with PBES2
+# (PBKDF2-HMAC-SHA256, AES-256-CBC) and an HMAC-SHA-256 MAC.
+p12-keystore = { version = "0.4", default-features = false }
 # dev
 wiremock = "0.6"
 tempfile = "3"

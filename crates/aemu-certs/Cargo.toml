@@ -11,6 +11,7 @@ aemu-platform = { path = "../aemu-platform" }
 aws-lc-rs = { workspace = true }
 hex = { workspace = true }
 md-5 = { workspace = true }
+p12-keystore = { workspace = true }
 rcgen = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
@@ -18,6 +19,7 @@ time = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 x509-parser = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
