@@ -83,7 +83,7 @@ pub const MAX_ABANDONED: usize = 2;
 /// behind it).
 pub const ABANDONED_MESSAGE: &str = "The query didn't stop in time. It keeps running in the background until its current step finishes or you quit the app.";
 const STOPPED_MESSAGE: &str = "This database stopped responding. Close it and open it again.";
-const TOO_MANY_MESSAGE: &str = "Two databases are still busy with queries that didn't stop. Restart the app to open another one.";
+const TOO_MANY_MESSAGE: &str = "Wait a moment or restart the app.";
 /// Stack of the worker thread: SQLite's parser and deep schemas recurse.
 const STACK_SIZE: usize = 8 << 20;
 

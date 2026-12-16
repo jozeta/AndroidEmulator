@@ -224,6 +224,10 @@ pub struct FilesView {
     shown: String,
     /// The path field's text.
     edit: String,
+    /// The exact path `edit` was made from (`edit` shows its plain form).
+    edit_raw: String,
+    /// Why the path field's text was not taken (until the next folder opens).
+    path_refused: Option<&'static str>,
     /// The first folder has been asked for.
     started: bool,
     /// The folder on show is to be asked for again at the next pass.
@@ -277,8 +281,27 @@ impl FilesView {
         }
     }
 
+    /// The path to open when Enter is pressed in the field. The field shows
+    /// the plain form of the path; unchanged, it opens the exact path, and a
+    /// changed one is only taken when the exact path shows as it is.
+    fn submitted_path(&self) -> Result<String, &'static str> {
+        if self.edit == aemu_core::sanitize_line(&self.edit_raw, false) {
+            Ok(self.edit_raw.clone())
+        } else {
+            editable_path(&self.edit_raw).map(|_| self.edit.clone())
+        }
+    }
+
+    /// Puts `path` in the path field: its plain form is shown, the exact one
+    /// kept.
+    fn set_edit(&mut self, path: &str) {
+        self.edit = aemu_core::sanitize_line(path, false);
+        self.edit_raw = path.to_owned();
+    }
+
     fn ask(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
-        self.edit.clone_from(&path);
+        self.set_edit(&path);
+        self.path_refused = None;
         self.path.clone_from(&path);
         self.loading = true;
         self.started = true;
@@ -392,7 +415,8 @@ impl FilesView {
         self.how = Move::New;
         if self.listing.is_some() {
             self.path.clone_from(&self.shown);
-            self.edit.clone_from(&self.shown);
+            let shown = self.shown.clone();
+            self.set_edit(&shown);
         }
         true
     }
@@ -694,6 +718,7 @@ impl FilesView {
                 }
             }
         });
+        let mut refused = None;
         ui.horizontal(|ui| {
             let field = ui.add(
                 TextEdit::singleline(&mut self.edit)
@@ -706,7 +731,10 @@ impl FilesView {
                 && ui.input(|i| i.key_pressed(Key::Enter))
                 && !self.edit.is_empty()
             {
-                target = Some(self.edit.clone());
+                match self.submitted_path() {
+                    Ok(path) => target = Some(path),
+                    Err(reason) => refused = Some(reason),
+                }
             }
             let pushing = busy.is(aemu_core::PUSH_KEY);
             let push = ui.add_enabled(
@@ -724,6 +752,12 @@ impl FilesView {
                 ui.spinner();
             }
         });
+        if refused.is_some() {
+            self.path_refused = refused;
+        }
+        if let Some(reason) = self.path_refused {
+            muted(ui, reason);
+        }
         if device == DeviceKind::PlayStore {
             muted(ui, PLAY_STORE_NOTE);
         }
@@ -1238,13 +1272,32 @@ fn delete_prompt(name: &str, kind: FileKind, via: Option<&str>) -> String {
     text
 }
 
-/// A name from the device is a single path part; anything else is refused
-/// rather than joined into a path.
-/// Whether the device's raw `name` can be joined onto the folder on show to
-/// reach the file: not a path, and not a name `ls -b` escaped (it writes `\n`
-/// and `\033`), which no longer matches the real name.
+/// Whether the device's raw `name` of an existing item can be joined onto the
+/// folder on show to reach it: one path part by the rules `aemu-adb` applies
+/// to an existing name (1 to 255 bytes, no `/`, no control character; invisible
+/// characters such as ZWNJ and ZWJ are real parts of names), and not a name
+/// `ls -b` escaped (it writes `\n` and `\033`), which no longer matches.
 fn is_plain_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\'])
+        && !name.contains(char::is_control)
+}
+
+/// Why a path that holds characters that don't show can't be edited by hand.
+const UNEDITABLE_PATH: &str =
+    "This path has characters that don't show; pick it from the list instead";
+
+/// The path as the field may be edited: unchanged when drawing it plain
+/// changes nothing, else refused (the typed text would not be the path).
+pub fn editable_path(raw: &str) -> Result<String, &'static str> {
+    if aemu_core::sanitize_line(raw, false) == raw {
+        Ok(raw.to_owned())
+    } else {
+        Err(UNEDITABLE_PATH)
+    }
 }
 
 fn size_text(entry: &FileEntry) -> String {
@@ -1278,8 +1331,7 @@ const UNUSABLE_NAME: &str =
 
 /// Why Copy path is off: the path holds characters that don't show, so the
 /// copy wouldn't be what the screen says.
-const UNUSABLE_PATH: &str =
-    "This path holds characters that don't show (invisible or right-to-left), so it isn't copied";
+const UNUSABLE_PATH: &str = "This path holds characters that don't show (invisible or direction-control), so it isn't copied";
 
 /// Whether Open and Pull may build a device path from the entry's name: the
 /// name must be one plain path part and certain (see `FileEntry::exact`).
@@ -1629,6 +1681,49 @@ mod tests {
         assert!(!is_plain_name(""));
         // Names that arrived escaped or made plain no longer match the real one.
         assert!(!is_plain_name("x\\n-rwxr"));
+    }
+
+    #[test]
+    fn plain_name_matches_adb_rules_for_existing_names() {
+        // ZWNJ and ZWJ are part of real Persian and emoji names.
+        assert!(is_plain_name(
+            "\u{646}\u{627}\u{645}\u{647}\u{200c}\u{647}\u{627}.txt"
+        ));
+        assert!(is_plain_name("\u{1f469}\u{200d}\u{1f4bb}.txt"));
+        assert!(!is_plain_name("a\u{0}b"));
+        assert!(!is_plain_name("a\x1bb"));
+        assert!(!is_plain_name("a\nb"));
+        assert!(is_plain_name(&"a".repeat(255)));
+        assert!(!is_plain_name(&"a".repeat(256)));
+    }
+
+    #[test]
+    fn path_field_shows_the_sanitized_form() {
+        let mut v = FilesView::default();
+        v.ask("d", "/sdcard/a\u{202e}b\u{200b}c".into(), &mut vec![]);
+        assert_eq!(v.edit, "/sdcard/abc");
+        assert_eq!(
+            v.path, "/sdcard/a\u{202e}b\u{200b}c",
+            "the path stays exact"
+        );
+    }
+
+    #[test]
+    fn editing_a_differing_sanitized_path_is_refused() {
+        assert_eq!(editable_path("/sdcard/ab").as_deref(), Ok("/sdcard/ab"));
+        let why = editable_path("/sdcard/a\u{200b}b").unwrap_err();
+        assert_eq!(why, UNEDITABLE_PATH);
+        // Entering the field unchanged goes to the exact path; a changed
+        // field over a path that doesn't show is refused.
+        let mut v = FilesView::default();
+        v.ask("d", "/sdcard/a\u{200b}b".into(), &mut vec![]);
+        assert_eq!(v.submitted_path().as_deref(), Ok("/sdcard/a\u{200b}b"));
+        v.edit.push('x');
+        assert_eq!(v.submitted_path(), Err(UNEDITABLE_PATH));
+        let mut w = FilesView::default();
+        w.ask("d", "/sdcard".into(), &mut vec![]);
+        w.edit = "/sdcard/x".into();
+        assert_eq!(w.submitted_path().as_deref(), Ok("/sdcard/x"));
     }
 
     #[test]

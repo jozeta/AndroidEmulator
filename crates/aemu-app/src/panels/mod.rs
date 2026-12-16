@@ -551,8 +551,6 @@ impl Tools {
         }));
     }
 
-    /// Shows `message` for the open tab. A result never replaces an error
-    /// nobody has dismissed yet.
     /// Shows `message`, unless it is information and an error shows (the
     /// error stays until dismissed). Returns whether it was shown.
     fn set_notice(&mut self, message: Message) -> bool {

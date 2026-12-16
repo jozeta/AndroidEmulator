@@ -316,13 +316,9 @@ impl Live {
     pub(crate) fn disconnect(&mut self) -> Vec<crate::tools::DbCopy> {
         self.stop_tools();
         let copies = std::mem::take(&mut self.db_copies);
-        for (_, t) in self.transfers.drain() {
-            // Blocking work (an extraction) sees the flag and stops too.
-            t.cancel.cancel();
-            if let Some(task) = t.task {
-                task.abort();
-            }
-        }
+        // Transfers that clean up after themselves (an extraction removing
+        // its folder) are told to stop and left to finish; the rest abort.
+        self.stop_transfers();
         self.ctl = None;
         self.client = None;
         self.input = None;
@@ -728,6 +724,35 @@ mod tests {
         drop(rx);
         e.emit(Event::FrameReady("d".into()));
         assert_eq!(woken.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_transfers_gracefully() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut live = Live::new(RunState::Running, "Phone".into(), tx);
+        let cancel = Arc::new(crate::tools::Cancel::default());
+        let seen = cancel.clone();
+        let task = tokio::spawn(async move {
+            // A transfer that cleans up after itself (an untar removing its
+            // residue folder) and reports that it did.
+            seen.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            "cleaned up"
+        });
+        live.transfers.insert(
+            1,
+            TransferHandle {
+                task: Some(task.abort_handle()),
+                key: "pull".into(),
+                cancel: cancel.clone(),
+                graceful: true,
+            },
+        );
+        let copies = live.disconnect();
+        drop(copies);
+        assert!(cancel.is_cancelled());
+        assert!(live.transfers.is_empty());
+        assert_eq!(task.await.expect("not aborted"), "cleaned up");
     }
 
     #[test]

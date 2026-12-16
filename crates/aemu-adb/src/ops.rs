@@ -315,6 +315,19 @@ pub fn valid_entry_name(n: &str) -> bool {
             .any(|c| c.is_control() || crate::plain::is_invisible_format(c))
 }
 
+/// Whether `n` is safe as the name of something that already exists on the
+/// device: the same rules as [`valid_entry_name`] except the invisible
+/// characters (a Persian or emoji name holds U+200C or U+200D, and such a file
+/// must stay deletable and renamable).
+fn safe_existing_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 255
+        && n != "."
+        && n != ".."
+        && !n.contains('/')
+        && !n.contains(char::is_control)
+}
+
 /// `path` as the plain form the device is given (no empty parts), after the
 /// checks every file change needs: a valid remote path that is not protected.
 fn checked_target(path: &str) -> Result<String, AdbError> {
@@ -845,7 +858,13 @@ impl Adb {
             }
         };
         let (dir, name) = split_path(&path);
-        let names_ok = valid_entry_name(name) && (kind != "rename" || valid_entry_name(&new));
+        // The existing name only needs to be safe; a new name (the rename
+        // target, a new folder) must also be free of invisible characters.
+        let names_ok = if kind == "mkdir" {
+            valid_entry_name(name)
+        } else {
+            safe_existing_name(name) && (kind != "rename" || valid_entry_name(&new))
+        };
         if !names_ok {
             return Err(AdbError::InvalidName);
         }
@@ -2638,17 +2657,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_leaf_of_a_delete_is_checked_like_a_new_name() {
+    async fn the_leaf_of_a_delete_keeps_the_safe_path_checks() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (adb, log) = adb_with(tmp.path(), &[]);
-        for leaf in ["a\u{202e}b", "a\u{200b}", "x\u{890}y", "x\u{891}y"] {
+        let long = "a".repeat(256);
+        for leaf in ["a\u{0}b", "a\x07b", "a\x1bb", long.as_str()] {
             let err = adb
                 .fs_op(S, &[], FsOp::Delete(format!("/sdcard/{leaf}")))
                 .await
                 .expect_err(leaf);
-            assert!(matches!(err, AdbError::InvalidName), "{leaf:?}: {err:?}");
+            assert!(
+                matches!(err, AdbError::InvalidName | AdbError::InvalidPath),
+                "{leaf:?}: {err:?}"
+            );
         }
         assert!(argv(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_and_rename_accept_existing_names_with_zwj_and_zwnj() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _log) = adb_with(tmp.path(), &[]);
+        for name in [
+            "\u{646}\u{627}\u{645}\u{647}\u{200c}\u{647}\u{627}.txt",
+            "\u{1f469}\u{200d}\u{1f4bb}.txt",
+        ] {
+            adb.fs_op(S, &[], FsOp::Delete(format!("/sdcard/{name}")))
+                .await
+                .expect("delete");
+            adb.fs_op(
+                S,
+                &[],
+                FsOp::Rename {
+                    from: format!("/sdcard/{name}"),
+                    to: "/sdcard/plain.txt".into(),
+                },
+            )
+            .await
+            .expect("rename from");
+        }
+        for to in ["x\u{202e}y", "x\u{200d}y", "x\u{200b}y"] {
+            let err = adb
+                .fs_op(
+                    S,
+                    &[],
+                    FsOp::Rename {
+                        from: "/sdcard/a".into(),
+                        to: format!("/sdcard/{to}"),
+                    },
+                )
+                .await
+                .expect_err("new name is strict");
+            assert!(matches!(err, AdbError::InvalidName), "{to:?}: {err:?}");
+        }
+        let err = adb
+            .fs_op(S, &[], FsOp::Mkdir("/sdcard/a\u{202e}b".into()))
+            .await
+            .expect_err("mkdir name is strict");
+        assert!(matches!(err, AdbError::InvalidName), "{err:?}");
     }
 
     fn resolves(parent: &str, to: &str) -> AdbRule {

@@ -61,13 +61,57 @@ impl DbCopy {
 
 impl Drop for DbCopy {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.dir)
+        if let Err(e) = remove_copy_dir(&self.dir)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             // The sweep at the next start gets it.
             tracing::warn!(error = %e, "could not remove a database copy");
         }
     }
+}
+
+/// How often and how long a folder removal is tried again when the system
+/// says a file is still in use (Windows holds a file SQLite just closed for
+/// a moment, or while a virus scanner reads it).
+const REMOVE_TRIES: u32 = 5;
+const REMOVE_PAUSE: Duration = Duration::from_millis(100);
+
+/// Whether `e` is the system saying the item is in use (Windows sharing and
+/// lock violations, or a denied access that clears when the other side lets
+/// go).
+fn is_in_use(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+/// Removes `dir` with `remove`, trying again (after `pause`) up to `tries`
+/// times while the error says it is in use. Any other error, and the last
+/// one, is returned.
+fn remove_with_retry(
+    dir: &Path,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+    tries: u32,
+    pause: Duration,
+) -> std::io::Result<()> {
+    let mut left = tries.max(1);
+    loop {
+        match remove(dir) {
+            Err(e) if is_in_use(&e) && left > 1 => {
+                left -= 1;
+                std::thread::sleep(pause);
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Removes a copy folder, waiting out a file the system still holds.
+fn remove_copy_dir(dir: &Path) -> std::io::Result<()> {
+    remove_with_retry(
+        dir,
+        |d| std::fs::remove_dir_all(d),
+        REMOVE_TRIES,
+        REMOVE_PAUSE,
+    )
 }
 
 /// The folder the copies are made in: `<data>/tmp`.
@@ -109,7 +153,7 @@ pub(crate) fn sweep_stale_copies(dir: &Path, now: SystemTime, max_age: Duration)
             .is_some_and(|age| age > max_age);
         if meta.is_dir()
             && stale
-            && let Err(e) = std::fs::remove_dir_all(&path)
+            && let Err(e) = remove_copy_dir(&path)
         {
             tracing::warn!(error = %e, "could not remove an old database copy");
         }
@@ -620,6 +664,49 @@ mod tests {
         );
         drop(copies);
         assert!(!dir.exists(), "dropping what came back deletes it");
+    }
+
+    #[test]
+    fn delete_retries_on_sharing_violation() {
+        let busy = || std::io::Error::from_raw_os_error(32);
+        let mut calls = 0;
+        let r = remove_with_retry(
+            Path::new("x"),
+            |_| {
+                calls += 1;
+                if calls <= 2 { Err(busy()) } else { Ok(()) }
+            },
+            5,
+            Duration::ZERO,
+        );
+        assert!(r.is_ok());
+        assert_eq!(calls, 3);
+        // Gives up after the last try and returns that error.
+        let mut calls = 0;
+        let r = remove_with_retry(
+            Path::new("x"),
+            |_| {
+                calls += 1;
+                Err(busy())
+            },
+            3,
+            Duration::ZERO,
+        );
+        assert!(r.is_err());
+        assert_eq!(calls, 3);
+        // Other errors are not retried.
+        let mut calls = 0;
+        let r = remove_with_retry(
+            Path::new("x"),
+            |_| {
+                calls += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            },
+            5,
+            Duration::ZERO,
+        );
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
     }
 
     #[test]

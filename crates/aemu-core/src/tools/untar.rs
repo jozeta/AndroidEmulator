@@ -49,6 +49,15 @@ pub(crate) enum UntarError {
     Cancelled,
 }
 
+/// Whether `name` ends in an extension Windows Explorer acts on by itself
+/// (internet shortcut, Explorer command, library and search connector).
+fn is_windows_shell_link(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".url", ".scf", ".library-ms", ".searchconnector-ms"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 /// `c` as a path part on the host, or `None` when the device's name is not a
 /// plain name: empty, `.`, `..`, or holding `/`, `\`, `:`, NUL or a control
 /// character.
@@ -62,6 +71,11 @@ fn host_component(c: &str) -> Option<String> {
         return None;
     }
     let stem = c.split('.').next().unwrap_or("").trim_end();
+    if is_windows_shell_link(c) {
+        // Windows reads these files when a folder is opened (a network path
+        // inside leaks credentials), so they are kept as plain text.
+        return Some(format!("{c}.txt"));
+    }
     let awkward = c.contains(['<', '>', '"', '|', '?', '*'])
         || c.ends_with(['.', ' '])
         || is_windows_device_name(stem);
@@ -635,6 +649,23 @@ mod tests {
         assert_eq!((r.files, r.names_skipped), (3, 2));
         assert_eq!(all(&out), ["_COM1", "_con.txt", "same"]);
         assert_eq!(std::fs::read(out.join("same")).unwrap(), b"3");
+    }
+
+    #[test]
+    fn windows_shell_link_names_get_a_txt_suffix() {
+        for (raw, want) in [
+            ("a.url", "a.url.txt"),
+            ("b.scf", "b.scf.txt"),
+            ("c.library-ms", "c.library-ms.txt"),
+            ("d.searchConnector-ms", "d.searchConnector-ms.txt"),
+            ("E.URL", "E.URL.txt"),
+            ("f.SearchConnector-MS", "f.SearchConnector-MS.txt"),
+        ] {
+            assert_eq!(host_component(raw).as_deref(), Some(want), "{raw}");
+        }
+        for same in ["a.txt", "url", "x.urls", "notes.scf.bak", "x.library"] {
+            assert_eq!(host_component(same).as_deref(), Some(same), "{same}");
+        }
     }
 
     #[test]

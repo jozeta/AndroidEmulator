@@ -463,7 +463,7 @@ above the table then offers **Open** (a folder or link) or **View** (a file), **
 **Rename…**, **Delete…** and a **…** menu with Copy path. Double-click a row, or press Enter on
 the selected one, to open the folder or view the file. Device names are shown as plain text (also
 in the path buttons and the "Opening…" line); Copy path is off for a path that holds invisible or
-right-to-left characters, so what you copy is what you see. Each
+direction-control characters, so what you copy is what you see. Each
 part of the path is a button, **Back**, **Forward**, **Up** and **Refresh** walk the folders you
 visited, and the quick links jump to Storage, Download, `/data/local/tmp` and (Research devices
 only, with root) `/data/data`; or type a folder in the path field and press Enter. While a folder

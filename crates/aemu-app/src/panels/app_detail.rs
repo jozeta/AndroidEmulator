@@ -493,7 +493,6 @@ The device asks you to confirm on its screen. Android 12 and later leave out the
         });
 }
 
-/// The yes/no line for the change waiting to be confirmed.
 /// Asks to confirm the pending change; returns where the question was drawn.
 fn confirm_bar(
     ui: &mut Ui,
