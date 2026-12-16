@@ -289,11 +289,25 @@ fn arc(center: Pos2, radius: f32, a0: f32, a1: f32) -> Vec<Pos2> {
         .collect()
 }
 
+/// The colour a tool's icon is drawn in: `color`, except that Proxy takes the
+/// `muted` token while the proxy is off (`active` false; an error leaves it
+/// off too). The button stays clickable.
+fn icon_color(tool: Tool, active: bool, color: Color32, muted: Color32) -> Color32 {
+    if tool == Tool::Proxy && !active {
+        muted
+    } else {
+        color
+    }
+}
+
 /// Draws the icon of `tool` centred in `rect` (an 18-point design grid).
 /// `active` turns the Record icon into a red dot with "REC" (a recording
-/// runs) and fills the Proxy icon (the device is on the proxy).
+/// runs) and fills the Proxy icon (the device is on the proxy); the Proxy icon
+/// is drawn in the muted colour while it is off.
 pub fn paint_icon(painter: &Painter, rect: Rect, tool: Tool, color: Color32, active: bool) {
     let recording = active;
+    let muted = crate::theme::palette(painter.ctx().theme()).muted;
+    let color = icon_color(tool, active, color, muted);
     let c = rect.center();
     let s = rect.width().min(rect.height()) / 18.0;
     let p = |x: f32, y: f32| c + vec2(x, y) * s;
@@ -653,6 +667,17 @@ mod tests {
             ToolAction::Send(Command::Proxy(ProxyCommand::Disable(d))) if d == "d"
         ));
         assert!(needs_running(Tool::Proxy));
+    }
+
+    #[test]
+    fn proxy_icon_is_dimmed_while_the_proxy_is_off() {
+        let text = Color32::WHITE;
+        let muted = Color32::GRAY;
+        // On: the normal colour. Off: the muted token. Both stay clickable.
+        assert_eq!(icon_color(Tool::Proxy, true, text, muted), text);
+        assert_eq!(icon_color(Tool::Proxy, false, text, muted), muted);
+        // Other tools are not affected by `active`.
+        assert_eq!(icon_color(Tool::Record, false, text, muted), text);
     }
 
     #[test]

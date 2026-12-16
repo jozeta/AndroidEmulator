@@ -38,6 +38,10 @@ All notable changes to AndroidEmulator are listed here, newest first.
 - Database copies are removed again, off the main loop, after a short wait when Windows still holds a file.
 - A second database that can't open because two are still busy now says "Wait a moment or restart the app."
 
+### Changed
+
+- The Proxy button in the device toolbar is drawn in the muted colour while the proxy is off (it stays clickable) and in the normal colour, with the globe filled, while it is on.
+
 ### Fixed
 
 - Logcat: with Wrap off, the list stuck to the bottom ended well above the bottom of the window, leaving an empty strip under the newest line. Every row is now drawn exactly as tall as the list counts it, so the lines fill the whole view.
