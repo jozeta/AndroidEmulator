@@ -399,8 +399,7 @@ pub(crate) async fn ensure_trusted(core: &SharedCore, device: &str) -> Result<()
 /// boot, its certificate is installed if needed only where the user
 /// installed it before (see [`unattended`]); no consent is recorded here.
 pub(crate) async fn refresh_trust(core: &SharedCore, device: &str) -> Result<(), UserError> {
-    let avd = devices::find_avd(core, device)?;
-    device_task(core, device, unattended(&avd, Apply::IfNeeded)).await
+    device_task(core, device, Apply::IfRecorded).await
 }
 
 /// Records in the device's `aemu.toml` that the user installed the
@@ -831,6 +830,13 @@ enum Apply {
     /// The user stopped trusting the certificate on the device: every
     /// certificate of ours goes, its own too.
     Withdraw,
+    /// Unattended (device-up, identity changes): `IfNeeded` where the user
+    /// installed the certificate before, otherwise `NoNew`. Decided under
+    /// the device lock, from the record as it is when the task runs (see
+    /// [`unattended`]).
+    IfRecorded,
+    /// As `IfRecorded`, with `AfterBoot` for a recorded device.
+    AfterBootIfRecorded,
 }
 
 /// The detail of a device whose certificate was installed again after it
@@ -840,9 +846,17 @@ const INSTALLED_AFTER_BOOT: &str = "Installed again after the device started. Re
 /// was offline.
 const OFFLINE_RETRY_PAUSE: Duration = Duration::from_secs(1);
 
-/// What device-up and identity changes may do on a Research device: install
-/// only where the user installed the certificate before.
-fn unattended(avd: &aemu_avd::Avd, installing: Apply) -> Apply {
+/// What an unattended task (`IfRecorded`, `AfterBootIfRecorded`) does on a
+/// Research device: install only where the user installed the certificate
+/// before. Resolved in the device task from the AVD read under its lock, so
+/// an install recorded while a boot task waited is seen. Other kinds are
+/// returned as they are.
+fn unattended(avd: &aemu_avd::Avd, apply: Apply) -> Apply {
+    let installing = match apply {
+        Apply::IfRecorded => Apply::IfNeeded,
+        Apply::AfterBootIfRecorded => Apply::AfterBoot,
+        other => return other,
+    };
     if avd.meta.ca_installed {
         installing
     } else {
@@ -890,7 +904,9 @@ async fn device_up(
         }
         return device_task(core, id, Apply::CheckOnly).await;
     }
-    let apply = unattended(&avd, Apply::AfterBoot);
+    // Whether it installs is decided when the task runs, after the wait:
+    // the user may install (or turn the proxy on) while it boots.
+    let apply = Apply::AfterBootIfRecorded;
     wait_booted(core, id).await?;
     // The wait can be long: the device may have stopped and started again
     // meanwhile, and that run has its own device-up.
@@ -903,7 +919,7 @@ async fn device_up(
         return Ok(());
     }
     match device_task(core, id, apply).await {
-        Err(e) if apply != Apply::NoNew && offline(&e) && current() == generation => {
+        Err(e) if recorded(core, id) && offline(&e) && current() == generation => {
             tracing::info!(device = id, details = %e.details, "device offline after boot; installing the certificate once more");
             tokio::time::sleep(OFFLINE_RETRY_PAUSE).await;
             wait_booted(core, id).await?;
@@ -911,6 +927,12 @@ async fn device_up(
         }
         other => other,
     }
+}
+
+/// Whether the user's install is recorded for the device now (only such a
+/// device's boot install is tried once more when it was offline).
+fn recorded(core: &SharedCore, id: &str) -> bool {
+    devices::find_avd(core, id).is_ok_and(|a| a.meta.ca_installed)
 }
 
 /// Waits until Android has finished starting (`sys.boot_completed`).
@@ -977,11 +999,7 @@ fn spawn_device(core: &SharedCore, id: &str, apply: Apply) {
 fn spawn_unattended(core: &SharedCore, id: &str) {
     let (core, id) = (core.clone(), id.to_owned());
     tokio::spawn(async move {
-        let r = match devices::find_avd(&core, &id) {
-            Ok(avd) => device_task(&core, &id, unattended(&avd, Apply::IfNeeded)).await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = r {
+        if let Err(e) = device_task(&core, &id, Apply::IfRecorded).await {
             failed(&core, Some(&id), e);
         }
     });
@@ -1065,6 +1083,8 @@ async fn device_task_noted(
     let lock = device_lock(core, id);
     let _one = lock.lock().await;
     let avd = devices::find_avd(core, id)?;
+    // Unattended: decided now, from the record read under the lock.
+    let apply = unattended(&avd, apply);
     let identity = identity_for(&core.settings(), id).map(str::to_owned);
     if avd.meta.kind == DeviceKind::PlayStore {
         if apply == Apply::Always {
@@ -1119,7 +1139,12 @@ async fn device_task_noted(
     // Without the user's choice (no record, or Stop trusting) the device
     // keeps none of ours: a quick boot or a snapshot load can bring back
     // the mounts of a run in which it trusted its own certificate.
-    let (push_mine, wanted) = if matches!(apply, Apply::NoNew | Apply::Withdraw) {
+    // (The unattended kinds are resolved above; were one left, it would
+    // trust nothing new.)
+    let (push_mine, wanted) = if matches!(
+        apply,
+        Apply::NoNew | Apply::Withdraw | Apply::IfRecorded | Apply::AfterBootIfRecorded
+    ) {
         (None, Vec::new())
     } else {
         (mine, wanted)
@@ -1132,7 +1157,7 @@ async fn device_task_noted(
         Apply::CheckOnly => false,
         Apply::IfNeeded | Apply::AfterBoot => extra || (mine.is_some() && !trusted),
         Apply::Always => mine.is_some() || extra,
-        Apply::NoNew | Apply::Withdraw => extra,
+        Apply::NoNew | Apply::Withdraw | Apply::IfRecorded | Apply::AfterBootIfRecorded => extra,
     };
     if apply == Apply::NoNew && mine.is_some() && !trusted {
         tracing::info!(

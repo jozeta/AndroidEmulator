@@ -9,6 +9,7 @@ use aemu_certs::CertStore;
 use aemu_core::*;
 use aemu_platform::KeyStore;
 use aemu_testkit::fixtures::INJECT_OUT_NSENTER_FAILED;
+use aemu_testkit::scripts::AdbRule;
 use common::certdev::*;
 use common::*;
 
@@ -129,6 +130,34 @@ fn a_quick_boot_without_the_record_removes_the_certificate_it_brought_back() {
         dev.calls()
     );
     assert!(!install_recorded(&h, &id));
+}
+
+/// The user installs while the device is still booting: the boot check
+/// that runs after boot completes goes by the record as it is then, so it
+/// keeps the certificate just installed.
+#[test]
+fn an_install_during_boot_survives_the_boot_check() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    dev.reset();
+    // Boot doesn't complete until `booted` exists.
+    let gate = h.tmp.path().join("booted");
+    let mut rules = vec![
+        AdbRule::ok("*\"'getprop' 'sys.boot_completed'\"*", "")
+            .then(&format!("[ -f '{}' ] && echo 1", gate.display())),
+    ];
+    rules.extend(dev.rules());
+    h.with_adb(&rules);
+    set_default(&h, &a.id);
+    let id = h.running(DeviceKind::Research);
+    h.send(certs(CertCommand::Install(id.clone())));
+    assert_eq!(device_cert(&mut h, &id, 1).0, TRUSTED);
+    assert!(install_recorded(&h, &id));
+    std::fs::write(&gate, "").unwrap();
+    let (status, _, _, _) = device_cert(&mut h, &id, 2);
+    assert_eq!(status, TRUSTED, "kept: {:?}", dev.calls());
+    assert_eq!(injects(&dev), 1, "{:?}", dev.calls());
 }
 
 #[test]
