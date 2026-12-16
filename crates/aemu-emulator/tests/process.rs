@@ -14,6 +14,7 @@ fn opts() -> LaunchOptions {
         tcpdump: None,
         writable_system: false,
         wipe_data: false,
+        legacy_wifi: false,
     }
 }
 

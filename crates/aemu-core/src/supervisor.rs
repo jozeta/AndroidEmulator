@@ -332,6 +332,9 @@ async fn run_spawned(
             tcpdump: tcpdump.clone(),
             writable_system: false,
             wipe_data: false,
+            // Wi-Fi on the network captures see (not the network simulator):
+            // always on Research devices, and for every start with capture.
+            legacy_wifi: avd.meta.kind == aemu_avd::DeviceKind::Research || capture,
         };
         let mut proc = match EmulatorProcess::spawn(
             &core.emulator_bin(),

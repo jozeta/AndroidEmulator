@@ -2311,13 +2311,25 @@ mod unix {
         aemu_testkit::fake_console::FakeConsole,
         tokio::runtime::Runtime,
     ) {
+        console_device_kind(DeviceKind::Research)
+    }
+
+    /// Like [`console_device`] for a device of `kind`.
+    fn console_device_kind(
+        kind: DeviceKind,
+    ) -> (
+        Harness,
+        String,
+        aemu_testkit::fake_console::FakeConsole,
+        tokio::runtime::Runtime,
+    ) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (grpc, _fake, _task) = rt.block_on(aemu_testkit::fake_grpc::start("tok"));
         let (console, fake_console, _ctask) =
             rt.block_on(aemu_testkit::fake_console::start("ctok"));
         let mut h = Harness::new();
         h.write_console_token("ctok");
-        let id = h.create("Phone");
+        let id = h.create_kind("Phone", kind);
         h.start(h.options_with_ports(console, grpc));
         h.send(Command::StartDevice {
             id: id.clone(),
@@ -2640,6 +2652,59 @@ mod unix {
             aemu_testkit::fake_console::FAKE_WEBM
         );
         assert!(!written.exists(), "moved out of console_out");
+        h.quit(true);
+    }
+
+    /// Whether a launch keeps Wi-Fi on the network path captures see.
+    fn capturable_wifi(launch: &[String]) -> bool {
+        launch
+            .windows(2)
+            .any(|w| w[0] == "-feature" && w[1] == "-WiFiPacketStream")
+    }
+
+    #[test]
+    fn wifi_stays_capturable_on_research_devices_and_starts_with_capture() {
+        let mut h = Harness::new();
+        let research = h.create_kind("Research", DeviceKind::Research);
+        let play = h.create_kind("Play", DeviceKind::PlayStore);
+        let play_capture = h.create_kind("PlayCap", DeviceKind::PlayStore);
+        h.start(h.options_logging_argv());
+        for id in [&research, &play] {
+            h.send(Command::StartDevice {
+                id: id.clone(),
+                cold_boot: false,
+                snapshot: None,
+                capture: false,
+            });
+            h.wait_state(id, |s| *s == RunState::Running);
+        }
+        start_capture(&mut h, &play_capture);
+        let launches = h.emulator_launches();
+        let of = |id: &str| {
+            launches
+                .iter()
+                .find(|l| l.windows(2).any(|w| w[0] == "-avd" && w[1] == id))
+                .unwrap_or_else(|| panic!("{id} in {launches:?}"))
+                .clone()
+        };
+        assert!(capturable_wifi(&of(&research)), "{:?}", of(&research));
+        assert!(!capturable_wifi(&of(&play)), "{:?}", of(&play));
+        assert!(
+            capturable_wifi(&of(&play_capture)),
+            "{:?}",
+            of(&play_capture)
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn record_is_refused_on_a_play_device_not_started_with_capture() {
+        let (mut h, id, console, _rt) = console_device_kind(DeviceKind::PlayStore);
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        let e = h.wait_error("Start the device with capture");
+        assert!(e.title.contains("Wi-Fi"), "{e:?}");
+        wait_recorder(&mut h, &id, "the recorder state", Option::is_none);
+        assert!(console_args(&console, "network capture start ").is_empty());
         h.quit(true);
     }
 }

@@ -318,6 +318,15 @@ Record is off, with the reason on hover, while the device isn't running, while i
 boot (Start with capture), and for a device that was already running when the app started if its
 newest capture may still be written; stop and start it to record. One recording per device.
 
+What a capture holds: the emulator captures its own (QEMU) network. From emulator 36.5, Wi-Fi goes
+through a separate network simulator by default, which no capture sees, so the app starts every
+**Research** device, and every device started with **Start with capture**, with
+`-feature -WiFiPacketStream`, which keeps Wi-Fi on the captured network (Wi-Fi Direct and nearby
+discovery between emulators are then off). A **Play Store** device started normally keeps the
+simulator, so Record is off there ("Start the device with capture to record its Wi-Fi traffic");
+use Start with capture instead. The Raw capture section says which applies. HTTPS stays encrypted
+in a capture; the proxy decrypts it.
+
 **See an app's traffic.** Open the developer panel's **Traffic** tab and switch **Proxy** on (or
 click the **Proxy** button in the toolbar, ⌘⇧P, Ctrl+Shift+P; it is filled while the device is on
 the proxy). The tab shows the listener's port ("On · 127.0.0.1:<port>"); Android's global proxy
@@ -931,9 +940,11 @@ saves it first; if that isn't possible, the app says so.
   to a folder without spaces (macOS: `TMPDIR`). Screenshots are not affected. The same applies to
   **Record** in the Raw capture section. Emulators that only take a bare file name (37.x) write into
   the device's own folder instead, so this doesn't apply to them.
-- **What a capture sees.** Boot captures and Record use the emulator's own packet capture. Newer
-  emulators route Wi-Fi traffic through their network simulator, which this capture may not see;
-  if a capture misses an app's traffic, use the Traffic tab's proxy.
+- **What a capture sees.** Boot captures and Record see the emulator's own (QEMU) network. Research
+  devices and starts with capture keep Wi-Fi there (`-feature -WiFiPacketStream`); a Play Store
+  device started normally sends Wi-Fi through the network simulator, which isn't captured. Not yet
+  checked live: that a capture holds an app's traffic, and that `10.0.2.2` and the proxy behave as
+  before on that path.
 - **File names use UTC.** Screenshot, recording and export names carry the time in UTC, not local time.
 - **Signing digest.** The Details card shows the digest PackageManager reports, not a hash of the
   signing certificate.

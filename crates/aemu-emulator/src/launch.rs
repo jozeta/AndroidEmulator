@@ -15,6 +15,10 @@ pub struct LaunchOptions {
     pub tcpdump: Option<PathBuf>,
     pub writable_system: bool,
     pub wipe_data: bool,
+    /// `-feature -WiFiPacketStream`: Wi-Fi goes through the QEMU (slirp)
+    /// network again instead of the network simulator (the default from
+    /// emulator 36.5), so `-tcpdump` and `network capture` see it.
+    pub legacy_wifi: bool,
 }
 
 impl LaunchOptions {
@@ -54,6 +58,10 @@ impl LaunchOptions {
         if self.wipe_data {
             a.push("-wipe-data".into());
         }
+        if self.legacy_wifi {
+            a.push("-feature".into());
+            a.push("-WiFiPacketStream".into());
+        }
         a
     }
 }
@@ -92,6 +100,7 @@ mod tests {
             tcpdump: None,
             writable_system: false,
             wipe_data: false,
+            legacy_wifi: false,
         }
     }
 
@@ -130,6 +139,7 @@ mod tests {
         o.tcpdump = Some(PathBuf::from("/tmp/x.pcap"));
         o.writable_system = true;
         o.wipe_data = true;
+        o.legacy_wifi = true;
         let a = strs(o.args());
         assert_eq!(
             a[11..],
@@ -142,7 +152,9 @@ mod tests {
                 "-tcpdump",
                 "/tmp/x.pcap",
                 "-writable-system",
-                "-wipe-data"
+                "-wipe-data",
+                "-feature",
+                "-WiFiPacketStream"
             ]
         );
     }

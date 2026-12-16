@@ -16,11 +16,18 @@
 //!
 //! One capture per device: the console's start would silently end a boot
 //! capture, so Record is refused while one runs (or may run).
+//!
+//! The capture sees the QEMU (slirp) network only. Research devices, and
+//! any device started with capture, are launched with
+//! `-feature -WiFiPacketStream` so their Wi-Fi goes that way too; a Play
+//! Store device started without capture sends Wi-Fi through the network
+//! simulator, so Record is refused there.
 
 use crate::Event;
 use crate::capture::{InUse, create_capture_file, emit_list, file_name_for, list_files};
 use crate::media::{console, staging_dir, start_console_file};
 use crate::state::{SharedCore, not_running, uerr};
+use aemu_avd::DeviceKind;
 use aemu_emulator::{ConsoleCommand, RunState};
 use aemu_sdk::UserError;
 use std::path::{Path, PathBuf};
@@ -90,7 +97,11 @@ pub(crate) fn stop_recording(core: &SharedCore, id: String) {
 }
 
 /// Why the device can't record now, or its console port.
-fn may_start(core: &SharedCore, id: &str) -> Result<(u16, bool), UserError> {
+fn may_start(
+    core: &SharedCore,
+    id: &str,
+    kind: Option<DeviceKind>,
+) -> Result<(u16, bool), UserError> {
     let live = core.live();
     let Some(l) = live.get(id).filter(|l| l.state == RunState::Running) else {
         return Err(not_running(id));
@@ -110,12 +121,22 @@ fn may_start(core: &SharedCore, id: &str) -> Result<(u16, bool), UserError> {
             "",
         ));
     }
+    if kind == Some(DeviceKind::PlayStore) {
+        return Err(uerr(
+            "Start the device with capture to record its Wi-Fi traffic",
+            "A Play Store device started without capture sends its Wi-Fi traffic through \
+             the emulator's network simulator, which a capture can't see. Stop it and \
+             choose Start with capture.",
+            "",
+        ));
+    }
     let port = l.console_port.ok_or_else(|| not_running(id))?;
     Ok((port, l.capture_known))
 }
 
 async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
-    let (port, known) = may_start(core, id)?;
+    let kind = crate::devices::find_avd(core, id).ok().map(|a| a.meta.kind);
+    let (port, known) = may_start(core, id, kind)?;
     if !known {
         // Attached at startup: an earlier run may have started it with
         // capture. Its newest file is then possibly still written.

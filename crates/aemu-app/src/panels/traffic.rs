@@ -1853,7 +1853,7 @@ impl TrafficView {
             }
         }
         self.cert_section(ui, id, facts, cert_room, out);
-        self.capture_section(ui, id, out);
+        self.capture_section(ui, id, kind, out);
         if let Some(text) = self.copy.take() {
             ui.ctx().copy_text(text.clone());
             #[cfg(test)]
@@ -2328,7 +2328,7 @@ impl TrafficView {
     }
 
     /// The Raw capture section at the bottom of the tab.
-    fn capture_section(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+    fn capture_section(&mut self, ui: &mut Ui, id: &str, kind: DeviceKind, out: &mut Vec<Command>) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let open = self.capture_open;
@@ -2338,7 +2338,7 @@ impl TrafficView {
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked();
             if !open {
-                muted(ui, "Packets from boot, read from a capture file");
+                muted(ui, "Raw packets in .pcap files, recorded or from boot");
             }
             if toggle {
                 self.capture_open = !open;
@@ -2348,7 +2348,7 @@ impl TrafficView {
             egui::ScrollArea::vertical()
                 .id_salt(("traffic-capture", id))
                 .auto_shrink([false, false])
-                .show(ui, |ui| self.capture.ui(ui, id, self.running, out));
+                .show(ui, |ui| self.capture.ui(ui, id, self.running, kind, out));
         }
     }
 }

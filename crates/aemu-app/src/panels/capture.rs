@@ -15,8 +15,8 @@ use crate::library::START_WITH_CAPTURE;
 use crate::model::{Availability, format_bytes};
 use crate::widgets::{REVEAL_LABEL, action_button, muted, truncate};
 use aemu_core::{
-    CaptureCommand, CaptureFile, Command, Conversation, DnsQuery, Endpoint, Event, PcapRecording,
-    Proto, Summary, sanitize_line,
+    CaptureCommand, CaptureFile, Command, Conversation, DeviceKind, DnsQuery, Endpoint, Event,
+    PcapRecording, Proto, Summary, sanitize_line,
 };
 use egui::{Id, Label, RichText, Ui, vec2};
 use std::path::{Path, PathBuf};
@@ -67,6 +67,7 @@ pub const RECORD_BOOT_CAPTURE: &str =
 pub const RECORD_MAYBE_CAPTURING: &str =
     "This device may already be capturing; stop it and start it again to record";
 pub const RECORD_PENDING: &str = "Waiting for the emulator…";
+pub const RECORD_PLAY_WIFI: &str = "Start the device with capture to record its Wi-Fi traffic";
 const RECORD_HOVER: &str = "Record this device's packets from now on into a .pcap file \
      (opens in Wireshark)";
 /// Seconds between size updates of a recording.
@@ -189,18 +190,41 @@ pub fn summarize_availability(f: &CaptureFile) -> Availability {
 
 /// Whether Record can start a recording now: the device runs, nothing
 /// else captures (a boot capture's file is `running`; one of a device
-/// attached at startup may be), and no Record or Stop is on its way.
-pub fn record_availability(running: bool, files: &[CaptureFile], pending: bool) -> Availability {
+/// attached at startup may be), its Wi-Fi is on the network a capture sees
+/// (Research devices; a Play Store device only when started with capture,
+/// and then its boot capture runs), and no Record or Stop is on its way.
+pub fn record_availability(
+    running: bool,
+    kind: DeviceKind,
+    files: &[CaptureFile],
+    pending: bool,
+) -> Availability {
     if !running {
         Err(RECORD_NOT_RUNNING)
     } else if files.iter().any(|f| f.running) {
         Err(RECORD_BOOT_CAPTURE)
+    } else if kind == DeviceKind::PlayStore {
+        Err(RECORD_PLAY_WIFI)
     } else if files.iter().any(|f| f.maybe_running) {
         Err(RECORD_MAYBE_CAPTURING)
     } else if pending {
         Err(RECORD_PENDING)
     } else {
         Ok(())
+    }
+}
+
+/// What a capture of a device of `kind` holds, shown in the section.
+pub fn capture_note(kind: DeviceKind) -> String {
+    match kind {
+        DeviceKind::Research => "Captures hold this device's Wi-Fi and mobile traffic as raw \
+             packets. HTTPS stays encrypted here; the proxy decrypts it."
+            .into(),
+        DeviceKind::PlayStore => format!(
+            "A Play Store device sends Wi-Fi through the emulator's network simulator, which \
+             isn't captured unless the device was started with {START_WITH_CAPTURE}. HTTPS \
+             stays encrypted here; the proxy decrypts it."
+        ),
     }
 }
 
@@ -348,14 +372,22 @@ impl CaptureView {
 
     /// The section's contents (the Traffic tab draws its title): Record
     /// (or the recording in progress) and Refresh, the files with their
-    /// buttons, then the summary. `running`: the device runs.
-    pub fn ui(&mut self, ui: &mut Ui, device: &str, running: bool, out: &mut Vec<Command>) {
+    /// buttons, then the summary. `running`: the device runs; `kind`: what
+    /// it is (a Play Store device's Wi-Fi is captured only from boot).
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        device: &str,
+        running: bool,
+        kind: DeviceKind,
+        out: &mut Vec<Command>,
+    ) {
         if !self.requested {
             self.requested = true;
             out.push(Command::Capture(CaptureCommand::List(device.to_string())));
         }
         ui.horizontal_wrapped(|ui| {
-            self.recorder_ui(ui, device, running, out);
+            self.recorder_ui(ui, device, running, kind, out);
             if ui
                 .small_button("Refresh")
                 .on_hover_text("List this device's captures again")
@@ -364,6 +396,7 @@ impl CaptureView {
                 out.push(Command::Capture(CaptureCommand::List(device.to_string())));
             }
         });
+        muted(ui, capture_note(kind));
         if let Some(e) = &self.error {
             let color = crate::theme::palette_of(ui).bad_text;
             ui.add(Label::new(RichText::new(e.as_str()).color(color)).wrap());
@@ -397,10 +430,17 @@ impl CaptureView {
 
     /// Record, or the red dot, time, size and Stop recording of the
     /// recording in progress (its size is asked for about once a second).
-    fn recorder_ui(&mut self, ui: &mut Ui, device: &str, running: bool, out: &mut Vec<Command>) {
+    fn recorder_ui(
+        &mut self,
+        ui: &mut Ui,
+        device: &str,
+        running: bool,
+        kind: DeviceKind,
+        out: &mut Vec<Command>,
+    ) {
         let red = crate::theme::palette_of(ui).bad_text;
         let Some(rec) = self.recording else {
-            let available = record_availability(running, &self.files, self.record_pending);
+            let available = record_availability(running, kind, &self.files, self.record_pending);
             ui.label(RichText::new(RECORD_DOT).color(if available.is_ok() {
                 red
             } else {
@@ -622,7 +662,9 @@ mod tests {
     ) -> (Vec<Command>, Vec<(String, egui::Rect)>) {
         let mut out = vec![];
         let input = table::testing::input((900.0, 900.0), events);
-        let mut output = ctx.run_ui(input, |ui| v.ui(ui, "d", running, &mut out));
+        let mut output = ctx.run_ui(input, |ui| {
+            v.ui(ui, "d", running, DeviceKind::Research, &mut out)
+        });
         output.textures_delta.clear();
         let texts = output
             .shapes
@@ -653,6 +695,8 @@ mod tests {
         out
     }
 
+    const R: DeviceKind = DeviceKind::Research;
+
     fn recorder(v: &mut CaptureView, device: &str, recording: Option<PcapRecording>) {
         v.on_event(
             "d",
@@ -675,24 +719,27 @@ mod tests {
     fn record_is_off_with_a_reason_unless_the_device_runs_without_capture() {
         let none: Vec<CaptureFile> = vec![];
         assert_eq!(
-            record_availability(false, &none, false),
+            record_availability(false, R, &none, false),
             Err(RECORD_NOT_RUNNING)
         );
-        assert_eq!(record_availability(true, &none, false), Ok(()));
-        assert_eq!(record_availability(true, &none, true), Err(RECORD_PENDING));
+        assert_eq!(record_availability(true, R, &none, false), Ok(()));
+        assert_eq!(
+            record_availability(true, R, &none, true),
+            Err(RECORD_PENDING)
+        );
         let boot = file("d-20261216-100000.pcap", 300, true);
         assert_eq!(
-            record_availability(true, std::slice::from_ref(&boot), false),
+            record_availability(true, R, std::slice::from_ref(&boot), false),
             Err(RECORD_BOOT_CAPTURE)
         );
         let mut maybe = file("d-20261216-100000.pcap", 300, false);
         maybe.maybe_running = true;
         assert_eq!(
-            record_availability(true, &[maybe], false),
+            record_availability(true, R, &[maybe], false),
             Err(RECORD_MAYBE_CAPTURING)
         );
         let done = file("d-20261215-100000.pcap", 200, false);
-        assert_eq!(record_availability(true, &[done], false), Ok(()));
+        assert_eq!(record_availability(true, R, &[done], false), Ok(()));
 
         // A stopped device's Record does nothing.
         let ctx = egui::Context::default();
@@ -706,6 +753,66 @@ mod tests {
         listed(&mut v, vec![boot]);
         let (_, texts) = pass(&ctx, &mut v, vec![]);
         assert!(click(&ctx, &mut v, rect_of(&texts, RECORD).center()).is_empty());
+    }
+
+    #[test]
+    fn a_play_device_records_wifi_only_when_started_with_capture() {
+        let none: Vec<CaptureFile> = vec![];
+        let play = DeviceKind::PlayStore;
+        assert_eq!(
+            record_availability(true, play, &none, false),
+            Err(RECORD_PLAY_WIFI)
+        );
+        assert_eq!(
+            RECORD_PLAY_WIFI,
+            "Start the device with capture to record its Wi-Fi traffic"
+        );
+        // Started with capture: that capture already holds the Wi-Fi traffic.
+        let boot = file("d-20261216-100000.pcap", 300, true);
+        assert_eq!(
+            record_availability(true, play, &[boot], false),
+            Err(RECORD_BOOT_CAPTURE)
+        );
+        assert_eq!(
+            record_availability(false, play, &none, false),
+            Err(RECORD_NOT_RUNNING)
+        );
+
+        // The section says what is and isn't captured, and Record does nothing.
+        let ctx = egui::Context::default();
+        let mut v = CaptureView::new();
+        let run = |v: &mut CaptureView, events| {
+            let mut out = vec![];
+            let input = table::testing::input((900.0, 900.0), events);
+            let mut output = ctx.run_ui(input, |ui| v.ui(ui, "d", true, play, &mut out));
+            output.textures_delta.clear();
+            let texts: Vec<(String, egui::Rect)> = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (out, texts)
+        };
+        run(&mut v, vec![]);
+        listed(&mut v, vec![]);
+        let (_, texts) = run(&mut v, vec![]);
+        let all: String = texts.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(
+            all.contains("network simulator") && all.contains(START_WITH_CAPTURE),
+            "{texts:?}"
+        );
+        let [down, up] = table::testing::click_at(rect_of(&texts, RECORD).center());
+        let mut out = run(&mut v, down).0;
+        out.extend(run(&mut v, up).0);
+        assert!(out.is_empty(), "{out:?}");
+        // A Research device's note says Wi-Fi is captured.
+        assert!(capture_note(DeviceKind::Research).contains("Wi-Fi"));
+        assert_ne!(capture_note(DeviceKind::Research), capture_note(play));
     }
 
     #[test]
