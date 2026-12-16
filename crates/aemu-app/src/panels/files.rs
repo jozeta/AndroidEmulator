@@ -74,6 +74,9 @@ fn columns(all: bool) -> &'static [Col<'static>] {
 const NAME_FIELD_LIMIT: usize = 255;
 /// Shown under a rename or new-folder field that holds a name the device
 /// can't take.
+/// Said when a rename field was filled with the plain form of the name.
+const PLAIN_NAME_NOTE: &str =
+    "Characters that don't show were left out of the name; a new name can't hold them.";
 const BAD_NAME: &str = "Use a name without / or control characters, up to 255 bytes.";
 /// The hover text of a disabled Delete or Rename on a protected path.
 const PROTECTED: &str = "Outside app and user storage — use the Shell tab for system files";
@@ -284,6 +287,11 @@ impl FilesView {
     /// The path to open when Enter is pressed in the field. The field shows
     /// the plain form of the path; unchanged, it opens the exact path, and a
     /// changed one is only taken when the exact path shows as it is.
+    /// The path field's text was edited: an earlier refusal no longer applies.
+    fn edit_changed(&mut self) {
+        self.path_refused = None;
+    }
+
     fn submitted_path(&self) -> Result<String, &'static str> {
         if self.edit == aemu_core::sanitize_line(&self.edit_raw, false) {
             Ok(self.edit_raw.clone())
@@ -727,6 +735,9 @@ impl FilesView {
                     .char_limit(PATH_LIMIT)
                     .desired_width((ui.available_width() - 110.0).max(100.0)),
             );
+            if field.changed() {
+                self.edit_changed();
+            }
             if field.lost_focus()
                 && ui.input(|i| i.key_pressed(Key::Enter))
                 && !self.edit.is_empty()
@@ -895,6 +906,9 @@ impl FilesView {
         }
         if self.rename.as_ref().is_some_and(|e| e.error) {
             muted(ui, BAD_NAME);
+        }
+        if self.rename.as_ref().is_some_and(|e| e.note) {
+            muted(ui, PLAIN_NAME_NOTE);
         }
         // While the next folder loads, the old one is dimmed and takes no
         // clicks, and the keyboard is not its either.
@@ -1171,13 +1185,20 @@ struct NameEdit {
     started: bool,
     /// The last Enter held a name the device can't take.
     error: bool,
+    /// The name was made plain to fill the field.
+    note: bool,
 }
 
 impl NameEdit {
+    /// A field for renaming `name`. The field holds the name as drawn
+    /// (plain): a name with characters that don't show would be refused as a
+    /// new name, so those are left out and `note` says so.
     fn renaming(name: &str) -> Self {
+        let plain = aemu_core::sanitize_line(name, false);
         Self {
             name: name.to_owned(),
-            text: name.to_owned(),
+            note: plain != name,
+            text: plain,
             ..Self::default()
         }
     }
@@ -1190,7 +1211,10 @@ impl NameEdit {
             return Some(NameAnswer::Cancel);
         }
         if enter {
-            if !self.name.is_empty() && self.text == self.name {
+            if !self.name.is_empty()
+                && (self.text == self.name
+                    || self.text == aemu_core::sanitize_line(&self.name, false))
+            {
                 return Some(NameAnswer::Cancel);
             }
             if valid_entry_name(&self.text) {
@@ -1253,7 +1277,7 @@ fn item_state(entry: &FileEntry, folder: &str, busy: &Busy) -> Result<(), &'stat
 /// The question before a delete: it names the item, and for a folder says
 /// that everything inside goes too.
 fn delete_prompt(name: &str, kind: FileKind, via: Option<&str>) -> String {
-    let name = truncate(name, 40);
+    let name = truncate(&aemu_core::sanitize_line(name, false), 40);
     let mut text = match kind {
         FileKind::Dir => {
             format!("Delete the folder {name} and everything inside it? This can't be undone.")
@@ -1266,7 +1290,7 @@ fn delete_prompt(name: &str, kind: FileKind, via: Option<&str>) -> String {
     if let Some(real) = via {
         text.push_str(&format!(
             " It is in a folder reached via link to {}.",
-            truncate(real, 80)
+            truncate(&aemu_core::sanitize_line(real, false), 80)
         ));
     }
     text
@@ -2178,6 +2202,35 @@ mod tests {
         // Moving to another folder drops the question.
         v.go("d", "/sdcard/x".into(), &mut out);
         assert!(v.confirm_delete.is_none());
+    }
+
+    #[test]
+    fn delete_prompt_shows_the_sanitized_name() {
+        let p = delete_prompt("a\u{202e}b\u{200d}c", FileKind::File, None);
+        assert!(p.contains("Delete abc?"), "{p}");
+        let via = delete_prompt("a", FileKind::File, Some("/x/\u{202e}y"));
+        assert!(!via.contains('\u{202e}'), "{via}");
+    }
+
+    #[test]
+    fn rename_prefills_the_plain_name_and_says_why() {
+        let mut e = NameEdit::renaming("a\u{200d}b");
+        assert_eq!(e.text, "ab");
+        assert!(e.note);
+        // Enter without a change closes the field; it is not a rename to "ab".
+        assert_eq!(e.finish(true, false, false), Some(NameAnswer::Cancel));
+        assert!(!NameEdit::renaming("plain").note);
+    }
+
+    #[test]
+    fn a_path_refusal_goes_when_the_field_text_changes() {
+        let mut v = FilesView::default();
+        v.ask("d", "/sdcard/a\u{200b}b".into(), &mut vec![]);
+        v.edit.push('x');
+        assert!(v.submitted_path().is_err());
+        v.path_refused = Some(UNEDITABLE_PATH);
+        v.edit_changed();
+        assert_eq!(v.path_refused, None);
     }
 
     #[test]

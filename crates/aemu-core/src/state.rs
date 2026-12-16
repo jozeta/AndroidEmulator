@@ -755,6 +755,24 @@ mod tests {
         assert_eq!(task.await.expect("not aborted"), "cleaned up");
     }
 
+    #[tokio::test]
+    async fn disconnect_still_aborts_a_transfer_that_does_not_stop_itself() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut live = Live::new(RunState::Running, "Phone".into(), tx);
+        let task = tokio::spawn(std::future::pending::<()>());
+        live.transfers.insert(
+            1,
+            TransferHandle {
+                task: Some(task.abort_handle()),
+                key: "pull".into(),
+                cancel: Arc::new(crate::tools::Cancel::default()),
+                graceful: false,
+            },
+        );
+        drop(live.disconnect());
+        assert!(task.await.expect_err("aborted").is_cancelled());
+    }
+
     #[test]
     fn epochs_are_never_reused_by_a_later_run() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

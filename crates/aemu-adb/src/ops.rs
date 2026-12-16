@@ -837,7 +837,10 @@ impl Adb {
 
     /// Changes a device file or folder (see [`FsOp`]). The Rust side is the
     /// first gate: absolute plain paths in the user areas of
-    /// [`protected_path`] and bare valid names. The change itself is one
+    /// [`protected_path`], an existing name that is safe
+    /// (`safe_existing_name`) and a new name (a rename target, a new folder)
+    /// that is also free of invisible characters ([`valid_entry_name`]). The
+    /// change itself is one
     /// device-side script (see `FS_SCRIPT`) that resolves the folder and
     /// checks the user areas again before it acts on `./<name>`. Every path
     /// and name is one argv entry, never part of a command line. `prefix` is
@@ -2666,12 +2669,25 @@ mod tests {
                 .fs_op(S, &[], FsOp::Delete(format!("/sdcard/{leaf}")))
                 .await
                 .expect_err(leaf);
-            assert!(
-                matches!(err, AdbError::InvalidName | AdbError::InvalidPath),
-                "{leaf:?}: {err:?}"
-            );
+            let expected = if leaf.contains('\0') {
+                matches!(err, AdbError::InvalidPath)
+            } else {
+                matches!(err, AdbError::InvalidName)
+            };
+            assert!(expected, "{leaf:?}: {err:?}");
         }
         assert!(argv(&log).is_empty());
+    }
+
+    #[test]
+    fn existing_names_with_invisible_characters_are_safe() {
+        for name in ["a\u{202e}b", "a\u{200b}b", "x\u{890}y", "\u{feff}a"] {
+            assert!(safe_existing_name(name), "{name:?}");
+            assert!(!valid_entry_name(name), "{name:?}");
+        }
+        for bad in ["", ".", "..", "a/b", "a\x07b", "a\u{0}b"] {
+            assert!(!safe_existing_name(bad), "{bad:?}");
+        }
     }
 
     #[tokio::test]

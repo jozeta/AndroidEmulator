@@ -61,31 +61,53 @@ impl DbCopy {
 
 impl Drop for DbCopy {
     fn drop(&mut self) {
-        if let Err(e) = remove_copy_dir(&self.dir)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            // The sweep at the next start gets it.
-            tracing::warn!(error = %e, "could not remove a database copy");
+        match std::fs::remove_dir_all(&self.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            #[cfg(windows)]
+            Err(e) if is_sharing_violation(&e) => {
+                // Not on the command loop: a thread waits the file out.
+                let dir = std::mem::take(&mut self.dir);
+                std::thread::spawn(move || {
+                    if let Err(e) = remove_with_retry(
+                        &dir,
+                        |d| std::fs::remove_dir_all(d),
+                        REMOVE_TRIES,
+                        REMOVE_PAUSE,
+                    ) && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(error = %e, "could not remove a database copy");
+                    }
+                });
+            }
+            Err(e) => {
+                // The sweep at the next start gets it.
+                tracing::warn!(error = %e, "could not remove a database copy");
+            }
+            Ok(()) => {}
         }
     }
 }
 
-/// How often and how long a folder removal is tried again when the system
-/// says a file is still in use (Windows holds a file SQLite just closed for
-/// a moment, or while a virus scanner reads it).
-const REMOVE_TRIES: u32 = 5;
+/// How often (and how long in all, about a second) a folder removal is tried
+/// again on Windows when another program still holds a file (SQLite just
+/// closed it, or a virus scanner reads it).
+#[cfg(windows)]
+const REMOVE_TRIES: u32 = 10;
+#[cfg(windows)]
 const REMOVE_PAUSE: Duration = Duration::from_millis(100);
 
-/// Whether `e` is the system saying the item is in use (Windows sharing and
-/// lock violations, or a denied access that clears when the other side lets
-/// go).
-fn is_in_use(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(32 | 33))
+/// Whether `e` is a Windows sharing (32) or lock (33) violation: another
+/// program still holds a file, which clears by itself. Nothing else is tried
+/// again.
+#[cfg(any(windows, test))]
+fn is_sharing_violation(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32 | 33))
 }
 
 /// Removes `dir` with `remove`, trying again (after `pause`) up to `tries`
 /// times while the error says it is in use. Any other error, and the last
 /// one, is returned.
+#[cfg(any(windows, test))]
 fn remove_with_retry(
     dir: &Path,
     mut remove: impl FnMut(&Path) -> std::io::Result<()>,
@@ -95,23 +117,13 @@ fn remove_with_retry(
     let mut left = tries.max(1);
     loop {
         match remove(dir) {
-            Err(e) if is_in_use(&e) && left > 1 => {
+            Err(e) if is_sharing_violation(&e) && left > 1 => {
                 left -= 1;
                 std::thread::sleep(pause);
             }
             other => return other,
         }
     }
-}
-
-/// Removes a copy folder, waiting out a file the system still holds.
-fn remove_copy_dir(dir: &Path) -> std::io::Result<()> {
-    remove_with_retry(
-        dir,
-        |d| std::fs::remove_dir_all(d),
-        REMOVE_TRIES,
-        REMOVE_PAUSE,
-    )
 }
 
 /// The folder the copies are made in: `<data>/tmp`.
@@ -153,7 +165,7 @@ pub(crate) fn sweep_stale_copies(dir: &Path, now: SystemTime, max_age: Duration)
             .is_some_and(|age| age > max_age);
         if meta.is_dir()
             && stale
-            && let Err(e) = remove_copy_dir(&path)
+            && let Err(e) = std::fs::remove_dir_all(&path)
         {
             tracing::warn!(error = %e, "could not remove an old database copy");
         }
@@ -694,19 +706,26 @@ mod tests {
         );
         assert!(r.is_err());
         assert_eq!(calls, 3);
-        // Other errors are not retried.
-        let mut calls = 0;
-        let r = remove_with_retry(
-            Path::new("x"),
-            |_| {
-                calls += 1;
-                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
-            },
-            5,
-            Duration::ZERO,
-        );
-        assert!(r.is_err());
-        assert_eq!(calls, 1);
+        // Other errors (a denied access too) fail at once, without a pause.
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let mut calls = 0;
+            let start = std::time::Instant::now();
+            let r = remove_with_retry(
+                Path::new("x"),
+                |_| {
+                    calls += 1;
+                    Err(std::io::Error::from(kind))
+                },
+                5,
+                Duration::from_secs(30),
+            );
+            assert!(r.is_err());
+            assert_eq!(calls, 1, "{kind:?}");
+            assert!(start.elapsed() < Duration::from_secs(5), "{kind:?} slept");
+        }
     }
 
     #[test]

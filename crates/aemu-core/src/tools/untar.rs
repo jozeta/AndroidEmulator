@@ -49,18 +49,54 @@ pub(crate) enum UntarError {
     Cancelled,
 }
 
-/// Whether `name` ends in an extension Windows Explorer acts on by itself
-/// (internet shortcut, Explorer command, library and search connector).
-fn is_windows_shell_link(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".url", ".scf", ".library-ms", ".searchconnector-ms"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+/// Extensions (lower case) that Windows Explorer or macOS Finder act on when
+/// a folder is opened or the file is: shortcuts, search and library files
+/// (they can reach a network path and leak credentials), themes, scripts and
+/// programs. Such a file is written with `.txt` added, so it stays plain text.
+const AUTO_RUN_EXTENSIONS: &[&str] = &[
+    ".lnk",
+    ".url",
+    ".website",
+    ".scf",
+    ".library-ms",
+    ".searchconnector-ms",
+    ".search-ms",
+    ".settingcontent-ms",
+    ".theme",
+    ".themepack",
+    ".appref-ms",
+    ".pif",
+    ".scr",
+    ".exe",
+    ".com",
+    ".bat",
+    ".cmd",
+    ".msi",
+    ".msp",
+    ".hta",
+    ".cpl",
+    ".msc",
+    ".reg",
+    ".vbs",
+    ".vbe",
+    ".wsf",
+    ".wsh",
+    ".terminal",
+    ".command",
+];
+
+/// Whether the final host `name` is one that is acted on by itself (see
+/// [`AUTO_RUN_EXTENSIONS`], and the folder settings file `desktop.ini`).
+fn is_auto_run_name(name: &str) -> bool {
+    let lower = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    lower == "desktop.ini" || AUTO_RUN_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
 /// `c` as a path part on the host, or `None` when the device's name is not a
 /// plain name: empty, `.`, `..`, or holding `/`, `\`, `:`, NUL or a control
-/// character.
+/// character. Awkward names (Windows device names, reserved characters,
+/// trailing dots or spaces) are mapped and cut first; a name that is then one
+/// of [`AUTO_RUN_EXTENSIONS`] (or `desktop.ini`) gets `.txt` added.
 fn host_component(c: &str) -> Option<String> {
     if c.is_empty() || c == "." || c == ".." {
         return None;
@@ -71,18 +107,20 @@ fn host_component(c: &str) -> Option<String> {
         return None;
     }
     let stem = c.split('.').next().unwrap_or("").trim_end();
-    if is_windows_shell_link(c) {
-        // Windows reads these files when a folder is opened (a network path
-        // inside leaks credentials), so they are kept as plain text.
-        return Some(format!("{c}.txt"));
-    }
     let awkward = c.contains(['<', '>', '"', '|', '?', '*'])
         || c.ends_with(['.', ' '])
         || is_windows_device_name(stem);
-    Some(if awkward {
+    // The name that will be written comes first (mapped and cut); only then
+    // is it looked at, so a cut can't leave an extension unseen or hide one.
+    let name = if awkward {
         safe_file_name(c)
     } else {
         c.to_owned()
+    };
+    Some(if is_auto_run_name(&name) {
+        format!("{name}.txt")
+    } else {
+        name
     })
 }
 
@@ -666,6 +704,53 @@ mod tests {
         for same in ["a.txt", "url", "x.urls", "notes.scf.bak", "x.library"] {
             assert_eq!(host_component(same).as_deref(), Some(same), "{same}");
         }
+    }
+
+    #[test]
+    fn auto_run_names_are_kept_as_text_after_all_mapping() {
+        for (raw, want) in [
+            ("a.url.", "a.url.txt"),
+            ("a.url ", "a.url.txt"),
+            ("a.url?", "a.url_"),
+            ("A.URL", "A.URL.txt"),
+            ("run.LNK", "run.LNK.txt"),
+            ("x.terminal", "x.terminal.txt"),
+            ("x.command", "x.command.txt"),
+            ("setup.exe", "setup.exe.txt"),
+            ("a.searchConnector-ms", "a.searchConnector-ms.txt"),
+            ("desktop.ini", "desktop.ini.txt"),
+            ("Desktop.INI", "Desktop.INI.txt"),
+        ] {
+            assert_eq!(host_component(raw).as_deref(), Some(want), "{raw}");
+        }
+        for same in ["a.js", "a.ps1", "a.webloc", "a.desktop", "notdesktop.ini"] {
+            assert_eq!(host_component(same).as_deref(), Some(same), "{same}");
+        }
+        // A long awkward name is cut first, then the extension is looked at
+        // on the name that will be written.
+        let cut = format!("{}.lnk?", "a".repeat(96));
+        assert_eq!(
+            host_component(&cut).as_deref(),
+            Some(format!("{}.lnk.txt", "a".repeat(96)).as_str())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_files_never_get_an_exec_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut e = file("top/run.sh", b"x");
+        e[100..107].copy_from_slice(b"0000755");
+        e[148..156].copy_from_slice(b"        ");
+        let sum: u32 = e[..512].iter().map(|b| u32::from(*b)).sum();
+        e[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        let (_tmp, tar, out) = setup(&[e]);
+        extract_folder(&tar, "top", &out, BIG, 100).unwrap();
+        let mode = std::fs::metadata(out.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0, "{mode:o}");
     }
 
     #[test]

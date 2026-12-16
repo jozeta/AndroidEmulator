@@ -527,7 +527,7 @@ work only where the Files tab can read: shared storage, and a debuggable app's d
 are disabled, with the reason as hover text, for an app that isn't debuggable).
 
 **Manage files.** Select a row, then use the bar above the list: Open or View, Pull, Rename,
-Delete, and Copy path in its **…** menu. **Rename...** turns the name into a field in its row: Enter confirms, Escape (or clicking
+Delete, and Copy path in its **…** menu. **Rename...** turns the name into a field in its row (characters that don't show are left out of what the field holds; a new name can't contain them): Enter confirms, Escape (or clicking
 elsewhere) cancels; a name with a `/`, a control character, `.` or `..`, or one longer than 255
 bytes is refused, and an existing name is never replaced (the notice says so). **Delete...** asks
 first, naming the item (for a folder: "and everything inside it"), and can't be undone. **New
