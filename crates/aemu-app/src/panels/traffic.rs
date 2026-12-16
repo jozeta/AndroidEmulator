@@ -1982,15 +1982,16 @@ impl TrafficView {
         self.strip(ui);
         if self.mode == TrafficMode::Intercept {
             self.intercept_drawn = Some(Instant::now());
-            if self.list_stale || self.intercept.body_wanted() {
-                // The main window's pass pulls them.
-                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-            }
             self.switches(ui, id, kind, out);
             self.dialog_ui(ui);
             self.intercept.running = self.running;
             self.intercept.proxy_on = self.proxy.on;
             self.intercept.ui(ui, id, &self.held, out);
+            // Checked after the view, so a row picked this pass gets its
+            // body at once: the main window's pass pulls them.
+            if self.list_stale || self.intercept.body_wanted() {
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
             self.hand_off(ui, pick);
             return;
         }

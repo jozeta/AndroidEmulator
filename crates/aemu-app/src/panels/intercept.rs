@@ -280,6 +280,9 @@ pub struct InterceptView {
     /// pressed: a button click acts only on that one (so a press made on
     /// another item's button never lands on one that opened meanwhile).
     armed: Option<HeldId>,
+    /// The Forward button's id in the last pass (tests focus it).
+    #[cfg(test)]
+    forward_id: Option<Id>,
     /// The open item's body text is wanted from the core.
     want_body: Option<HeldId>,
     /// Why the core refused the last verdict on the item in the editor,
@@ -690,7 +693,8 @@ impl InterceptView {
         let busy = self.sent == Some(e.id);
         let seen = shown_before == Some(e.id);
         let armed = self.armed == Some(e.id);
-        let mut clicked = false;
+        let mut mouse = false;
+        let mut forward_id = None;
         let editor_id = Id::unique(("intercept-editor", id, e.id.0));
         // ⌘/Ctrl+Enter alone, with the focus in the editor or nowhere.
         let focus = ui.memory(|m| m.focused());
@@ -738,13 +742,18 @@ impl InterceptView {
                     if busy {
                         ui.spinner();
                     }
+                    forward_id = Some(forward.id);
+                    // A mouse click must have begun on this item; a
+                    // keyboard or screen reader press needs only that it
+                    // was shown (`seen`).
+                    let by_mouse = |r: &egui::Response| r.clicked_by(egui::PointerButton::Primary);
                     if forward.clicked() {
                         verdict = Some(Verdict::Forward);
-                        clicked = true;
+                        mouse = by_mouse(&forward);
                     }
                     if drop.clicked() {
                         verdict = Some(Verdict::Drop);
-                        clicked = true;
+                        mouse = by_mouse(&drop);
                     }
                 });
                 ui.add_space(4.0);
@@ -777,7 +786,7 @@ impl InterceptView {
             e.count_invisible();
         }
         let command = match verdict {
-            Some(_) if busy || !seen || (clicked && !armed) => None,
+            Some(_) if busy || !seen || (mouse && !armed) => None,
             Some(Verdict::Forward) => Some(e.forward(id)),
             Some(Verdict::Drop) => Some(InterceptCommand::Drop {
                 device: id.to_string(),
@@ -787,6 +796,12 @@ impl InterceptView {
         };
         let held_id = e.id;
         self.shown = Some(held_id);
+        #[cfg(test)]
+        {
+            self.forward_id = forward_id;
+        }
+        #[cfg(not(test))]
+        let _ = forward_id;
         if edited {
             self.refused = None;
         }
@@ -1268,6 +1283,47 @@ mod tests {
                 out.as_slice(),
                 [Command::Intercept(InterceptCommand::Forward {
                     id: HeldId(3),
+                    ..
+                })]
+            ),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn forward_and_drop_work_from_the_keyboard_after_a_row_pick() {
+        let two = [request(1), request(2)];
+        let ctx = egui::Context::default();
+        let mut v = view();
+        pass(&ctx, &mut v, &two, vec![]);
+        // Item 1 leaves by itself; the user picks row 2 with the mouse.
+        let rest = &two[1..];
+        v.held_changed(rest, Instant::now());
+        let (_, texts) = pass(&ctx, &mut v, rest, vec![]);
+        let row = queue_row(&two[1], Duration::ZERO);
+        let [down, up] = table::testing::click_at(at(&texts, &row));
+        pass(&ctx, &mut v, rest, down);
+        pass(&ctx, &mut v, rest, up);
+        pass(&ctx, &mut v, rest, vec![]);
+        // Then Space on the focused Forward button (as Tab, or VoiceOver,
+        // would press it).
+        let forward = v.forward_id.expect("Forward drawn");
+        ctx.memory_mut(|m| m.request_focus(forward));
+        pass(&ctx, &mut v, rest, vec![]);
+        let space = |pressed| egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut out = pass(&ctx, &mut v, rest, vec![space(true)]).0;
+        out.extend(pass(&ctx, &mut v, rest, vec![space(false)]).0);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Intercept(InterceptCommand::Forward {
+                    id: HeldId(2),
                     ..
                 })]
             ),
