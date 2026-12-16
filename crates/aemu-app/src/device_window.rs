@@ -2188,11 +2188,16 @@ fn status_ui(ui: &mut Ui, id: &str, st: &mut WindowState, p: &Palette, out: &mut
                 ui.label(RichText::new(text).size(15.0));
                 ui.add_space(8.0);
                 if primary_button(ui, true, "Start").clicked() {
-                    out.push(Command::StartDevice {
-                        id: id.to_string(),
-                        cold_boot: false,
-                        snapshot: None,
-                    });
+                    out.push(crate::library::start_command(id, false));
+                }
+                if ui
+                    .button(crate::library::START_WITH_CAPTURE)
+                    .on_hover_text(
+                        "Records the device's raw network traffic from boot into a .pcap file.",
+                    )
+                    .clicked()
+                {
+                    out.push(crate::library::start_command(id, true));
                 }
                 if ui.button("Close").clicked() {
                     close_window(&ctx, st);
@@ -5776,5 +5781,32 @@ mod tests {
         w.update_device(&device("d", RunState::Stopped), None);
         pass(&ctx, &w, vec![]);
         assert!(lock(&w.state).tools.apps.stale);
+    }
+
+    #[test]
+    fn a_stopped_window_offers_start_with_capture() {
+        let ctx = Context::default();
+        let size = vec2(444.0, 800.0);
+        let w = DeviceWindow::new(device("d", RunState::Stopped), None);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.0, size, None);
+        let at = text_rect(&output, crate::library::START_WITH_CAPTURE)
+            .expect("the button is drawn")
+            .center();
+        let (mut out, _) = run_pass(
+            &ctx,
+            &w,
+            vec![egui::Event::PointerMoved(at), click(at, true)],
+            1.1,
+            size,
+            None,
+        );
+        out.extend(run_pass(&ctx, &w, vec![click(at, false)], 1.2, size, None).0);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::StartDevice { capture: true, cold_boot: false, snapshot: None, id }] if id == "d"
+            ),
+            "{out:?}"
+        );
     }
 }

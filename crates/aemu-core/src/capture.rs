@@ -1,0 +1,503 @@
+//! Raw captures of a device's traffic from boot (the emulator's
+//! `-tcpdump`): where the files go, listing them per device, summarising
+//! one off the runtime, revealing and deleting them.
+//!
+//! Every path from the UI is checked before use: it must name a regular
+//! `.pcap` file (not a link) directly inside `AppPaths::captures`, after
+//! canonicalising both. Capture files are hostile input; their summary is
+//! bounded by `aemu_capture::Limits`.
+
+use crate::Event;
+use crate::state::{SharedCore, is_active, uerr};
+use aemu_capture::{CaptureError, Limits, Summary};
+use aemu_platform::AppPaths;
+use aemu_sdk::UserError;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use time::OffsetDateTime;
+
+/// What the UI asks about raw captures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureCommand {
+    /// List device `id`'s capture files (answered with `Event::Captures`).
+    List(String),
+    /// Summarise a capture file on a worker thread (answered with
+    /// `Event::CaptureSummary` or `Event::CaptureFailed`). A summary that
+    /// runs is cancelled first; a cancelled one sends nothing.
+    Summarize(PathBuf),
+    /// Cancel the summary that runs, if any.
+    Cancel,
+    /// Show the file in Finder / Explorer.
+    Reveal(PathBuf),
+    /// Delete the file (refused while its device writes it), then list the
+    /// device's files again.
+    Delete(PathBuf),
+}
+
+/// One capture file of a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureFile {
+    pub path: PathBuf,
+    pub size: u64,
+    /// Last change, Unix seconds (0 if unknown).
+    pub modified: i64,
+    /// The device runs and writes this file now.
+    pub running: bool,
+}
+
+const EXT: &str = "pcap";
+
+/// Keeps a device id safe in a file name (ids are already plain; this is
+/// belt and braces).
+fn file_safe(avd: &str) -> String {
+    avd.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// `<captures>/<avd>-<yyyymmdd-hhmmss>.pcap` for a capture started at `now`
+/// (its own offset: the caller passes local time). Only the name; see
+/// [`create_capture_file`] for the file.
+pub fn capture_path(paths: &AppPaths, avd: &str, now: OffsetDateTime) -> PathBuf {
+    paths.captures.join(format!(
+        "{}-{:04}{:02}{:02}-{:02}{:02}{:02}.{EXT}",
+        file_safe(avd),
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    ))
+}
+
+/// The current local time (UTC if the offset isn't known).
+pub(crate) fn local_now() -> OffsetDateTime {
+    let now = OffsetDateTime::now_utc();
+    let offset = aemu_platform::local_offset_secs(now.unix_timestamp());
+    time::UtcOffset::from_whole_seconds(offset)
+        .map(|o| now.to_offset(o))
+        .unwrap_or(now)
+}
+
+/// Pre-creates the capture file for a start of `avd` at `now`, owner-only
+/// (0600, never an existing file or a link), in the owner-only captures
+/// folder. A name already taken (two starts in one second) gets `-2`, `-3`….
+pub(crate) fn create_capture_file(
+    paths: &AppPaths,
+    avd: &str,
+    now: OffsetDateTime,
+) -> std::io::Result<PathBuf> {
+    aemu_platform::ensure_private_dir(&paths.captures)?;
+    let first = capture_path(paths, avd, now);
+    let stem = first
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut last = None;
+    for n in 1..=9 {
+        let path = if n == 1 {
+            first.clone()
+        } else {
+            paths.captures.join(format!("{stem}-{n}.{EXT}"))
+        };
+        match aemu_platform::create_private_file(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free capture name")))
+}
+
+/// The device a capture file name belongs to: `<avd>-<8 digits>-<6
+/// digits>[-<digit>].pcap`, or `None` for any other name.
+pub(crate) fn device_of(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(&format!(".{EXT}"))?;
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    // An optional `-N` for a second start in the same second.
+    let stem = match stem.rsplit_once('-') {
+        Some((head, n)) if digits(n, 1) => head,
+        _ => stem,
+    };
+    let (head, hms) = stem.rsplit_once('-')?;
+    let (avd, ymd) = head.rsplit_once('-')?;
+    (digits(ymd, 8) && digits(hms, 6) && !avd.is_empty()).then_some(avd)
+}
+
+fn refused(what: &str) -> UserError {
+    uerr(
+        format!("Couldn't use this capture file: {what}"),
+        "Pick a capture from the list.",
+        "",
+    )
+}
+
+/// The canonical path of a capture file the UI named, if it is a regular
+/// `.pcap` file (not a link) directly inside the captures folder.
+pub(crate) fn checked(paths: &AppPaths, path: &Path) -> Result<PathBuf, UserError> {
+    if path.extension().is_none_or(|e| e != EXT) {
+        return Err(refused("not a .pcap file"));
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| refused("it doesn't exist"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(refused("not a plain file"));
+    }
+    let dir = std::fs::canonicalize(&paths.captures).map_err(|_| refused("no captures folder"))?;
+    let real = std::fs::canonicalize(path).map_err(|_| refused("it doesn't exist"))?;
+    if real.parent() != Some(dir.as_path()) {
+        return Err(refused("it isn't in the captures folder"));
+    }
+    Ok(real)
+}
+
+/// The capture file names that devices write now.
+fn running_names(core: &SharedCore) -> Vec<std::ffi::OsString> {
+    core.live()
+        .values()
+        .filter(|l| is_active(&l.state))
+        .filter_map(|l| l.capture.as_ref()?.file_name().map(|n| n.to_os_string()))
+        .collect()
+}
+
+/// Device `device`'s capture files, newest first. Links and anything but
+/// regular files are left out.
+pub(crate) fn list_files(
+    dir: &Path,
+    device: &str,
+    running: &[std::ffi::OsString],
+) -> Vec<CaptureFile> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<CaptureFile> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            if device_of(name.to_str()?)? != device {
+                return None;
+            }
+            // `DirEntry::metadata` does not follow links.
+            let meta = e.metadata().ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or(0);
+            Some(CaptureFile {
+                path: e.path(),
+                size: meta.len(),
+                modified,
+                running: running.contains(&name),
+            })
+        })
+        .collect();
+    files.sort_by(|a, b| b.modified.cmp(&a.modified).then(b.path.cmp(&a.path)));
+    files
+}
+
+/// Sends device `device`'s list (read off the runtime).
+pub(crate) fn emit_list(core: &SharedCore, device: String) {
+    let core = core.clone();
+    tokio::spawn(async move {
+        let dir = core.paths.captures.clone();
+        let running = running_names(&core);
+        let d = device.clone();
+        let files = tokio::task::spawn_blocking(move || list_files(&dir, &d, &running))
+            .await
+            .unwrap_or_default();
+        core.emit(Event::Captures { device, files });
+    });
+}
+
+fn failed(core: &SharedCore, path: PathBuf, error: UserError) {
+    core.emit(Event::CaptureFailed { path, error });
+}
+
+pub(crate) fn handle(core: &SharedCore, cmd: CaptureCommand) {
+    match cmd {
+        CaptureCommand::List(device) => emit_list(core, device),
+        CaptureCommand::Cancel => {
+            if let Some(job) = core
+                .capture_job
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                job.store(true, Ordering::Relaxed);
+            }
+        }
+        CaptureCommand::Summarize(path) => match checked(&core.paths, &path) {
+            Ok(real) => summarize_file(core, path, real),
+            Err(e) => failed(core, path, e),
+        },
+        CaptureCommand::Reveal(path) => match checked(&core.paths, &path) {
+            Ok(real) => {
+                if !aemu_platform::reveal_in_file_manager(&real) {
+                    failed(
+                        core,
+                        path,
+                        uerr(
+                            "Couldn't show the capture file",
+                            "Open the folder yourself.",
+                            "",
+                        ),
+                    );
+                }
+            }
+            Err(e) => failed(core, path, e),
+        },
+        CaptureCommand::Delete(path) => delete(core, path),
+    }
+}
+
+fn delete(core: &SharedCore, path: PathBuf) {
+    let real = match checked(&core.paths, &path) {
+        Ok(real) => real,
+        Err(e) => return failed(core, path, e),
+    };
+    let Some(name) = real.file_name().map(|n| n.to_os_string()) else {
+        return failed(core, path, refused("no file name"));
+    };
+    if running_names(core).contains(&name) {
+        return failed(
+            core,
+            path,
+            uerr(
+                "This capture is in use",
+                "Stop the device before deleting the capture it writes.",
+                "",
+            ),
+        );
+    }
+    let device = name.to_str().and_then(device_of).map(str::to_string);
+    let core = core.clone();
+    tokio::spawn(async move {
+        let r = tokio::task::spawn_blocking(move || std::fs::remove_file(&real)).await;
+        match r {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => failed(
+                &core,
+                path,
+                uerr("Couldn't delete the capture", "Try again.", e.to_string()),
+            ),
+            Err(e) => failed(
+                &core,
+                path,
+                uerr("Couldn't delete the capture", "Try again.", e.to_string()),
+            ),
+        }
+        if let Some(device) = device {
+            emit_list(&core, device);
+        }
+    });
+}
+
+/// Opens the file without following a link (it was checked just before).
+fn open_capture(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a plain file"));
+    }
+    Ok(file)
+}
+
+fn summarize_file(core: &SharedCore, shown: PathBuf, real: PathBuf) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(old) = core
+        .capture_job
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(cancel.clone())
+    {
+        old.store(true, Ordering::Relaxed);
+    }
+    let c = core.clone();
+    let mine = cancel.clone();
+    spawn_summary(
+        cancel,
+        move || open_capture(&real).map_err(|e| CaptureError::Io(e.kind().to_string())),
+        move |result| {
+            // Only the job still registered clears the slot.
+            {
+                let mut job = c.capture_job.lock().unwrap_or_else(|e| e.into_inner());
+                if job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &mine)) {
+                    *job = None;
+                }
+            }
+            match result {
+                None => {}
+                Some(Ok(summary)) => c.emit(Event::CaptureSummary {
+                    path: shown,
+                    summary,
+                }),
+                Some(Err(e)) => failed(
+                    &c,
+                    shown,
+                    uerr(
+                        "Couldn't summarise the capture",
+                        "The file may be damaged or not a capture.",
+                        e.to_string(),
+                    ),
+                ),
+            }
+        },
+    );
+}
+
+/// Opens and summarises a capture on a blocking thread (never on the
+/// runtime), then calls `done` with the result, or `None` if `cancel` was
+/// set meanwhile.
+pub(crate) fn spawn_summary<R, O, D>(
+    cancel: Arc<AtomicBool>,
+    open: O,
+    done: D,
+) -> tokio::task::JoinHandle<()>
+where
+    R: Read + Send,
+    O: FnOnce() -> Result<R, CaptureError> + Send + 'static,
+    D: FnOnce(Option<Result<Summary, CaptureError>>) + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let result = open().and_then(|r| aemu_capture::summarize(r, &Limits::default(), &cancel));
+        done((!cancel.load(Ordering::Relaxed)).then_some(result));
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn device_names_are_read_back_from_file_names() {
+        assert_eq!(device_of("Phone-20261216-101112.pcap"), Some("Phone"));
+        assert_eq!(device_of("a-b-20261216-101112.pcap"), Some("a-b"));
+        assert_eq!(device_of("Phone-20261216-101112-2.pcap"), Some("Phone"));
+        for bad in [
+            "Phone-20261216-101112.txt",
+            "-20261216-101112.pcap",
+            "Phone-2026121-101112.pcap",
+            "Phone.pcap",
+            "Phone-20261216-10111x.pcap",
+        ] {
+            assert_eq!(device_of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_second_start_in_the_same_second_gets_its_own_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(tmp.path().to_path_buf());
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let a = create_capture_file(&paths, "d", now).unwrap();
+        let b = create_capture_file(&paths, "d", now).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            device_of(b.file_name().unwrap().to_str().unwrap()),
+            Some("d")
+        );
+    }
+
+    /// A pcap stream: a header, then (after the gate opens) the same small
+    /// UDP record over and over, without end.
+    struct Gated {
+        header: Option<Vec<u8>>,
+        gate: mpsc::Receiver<()>,
+        open: bool,
+        record: Vec<u8>,
+    }
+
+    impl Read for Gated {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(h) = self.header.take() {
+                buf[..h.len()].copy_from_slice(&h);
+                return Ok(h.len());
+            }
+            if !self.open {
+                let _ = self.gate.recv();
+                self.open = true;
+            }
+            let n = buf.len().min(self.record.len());
+            buf[..n].copy_from_slice(&self.record[..n]);
+            Ok(n)
+        }
+    }
+
+    fn header() -> Vec<u8> {
+        let mut h = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0];
+        h.extend_from_slice(&[0; 8]);
+        h.extend_from_slice(&65535u32.to_le_bytes());
+        h.extend_from_slice(&1u32.to_le_bytes());
+        h
+    }
+
+    fn record() -> Vec<u8> {
+        // Ethernet + IPv4 + UDP, no payload: 42 bytes.
+        let mut frame = vec![0u8; 12];
+        frame.extend_from_slice(&[0x08, 0x00]);
+        frame.extend_from_slice(&[
+            0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 2, 15, 1, 1, 1, 1,
+        ]);
+        frame.extend_from_slice(&[0x30, 0x39, 0x00, 0x35, 0, 8, 0, 0]);
+        let mut r = Vec::new();
+        r.extend_from_slice(&1u32.to_le_bytes());
+        r.extend_from_slice(&0u32.to_le_bytes());
+        r.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        r.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        r.extend_from_slice(&frame);
+        r
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn summary_runs_off_the_runtime_and_cancels() {
+        let (gate_tx, gate) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let reader = Gated {
+            header: Some(header()),
+            gate,
+            open: false,
+            record: record(),
+        };
+        let task = spawn_summary(
+            cancel.clone(),
+            move || Ok(reader),
+            move |r| {
+                let _ = done_tx.send(r.map(|r| r.map(|s| s.packets)));
+            },
+        );
+        // The summary blocks in its reader, yet this single-threaded
+        // runtime still runs: the work is on a blocking thread.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished());
+        cancel.store(true, Ordering::Relaxed);
+        gate_tx.send(()).unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(10), done_rx)
+            .await
+            .expect("the summary stops soon after a cancel")
+            .unwrap();
+        assert!(r.is_none(), "a cancelled summary reports nothing: {r:?}");
+    }
+}

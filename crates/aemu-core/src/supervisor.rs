@@ -148,6 +148,7 @@ pub(crate) fn start_device(
     id: &str,
     cold_boot: bool,
     snapshot: Option<String>,
+    capture: bool,
 ) -> Result<(), UserError> {
     let avd = find_avd(core, id)?;
     let (tx, rx) = unbounded_channel();
@@ -169,7 +170,14 @@ pub(crate) fn start_device(
         );
     }
     core.emit_devices();
-    tokio::spawn(run_spawned(core.clone(), avd, cold_boot, snapshot, rx));
+    tokio::spawn(run_spawned(
+        core.clone(),
+        avd,
+        cold_boot,
+        snapshot,
+        capture,
+        rx,
+    ));
     Ok(())
 }
 
@@ -203,6 +211,7 @@ async fn run_spawned(
     mut avd: aemu_avd::Avd,
     cold_boot: bool,
     snapshot: Option<String>,
+    capture: bool,
     mut ctl: UnboundedReceiver<Ctl>,
 ) {
     let id = avd.id.clone();
@@ -239,6 +248,40 @@ async fn run_spawned(
     // From the server that answered, not from a value another start may change.
     let env = emulator_env(&core.paths, adb.port());
     let adb = Some(adb);
+    // `-tcpdump` only works at launch: the file is made (owner-only) now.
+    let tcpdump = if capture {
+        let (paths, avd_id) = (core.paths.clone(), id.clone());
+        let made = tokio::task::spawn_blocking(move || {
+            crate::capture::create_capture_file(&paths, &avd_id, crate::capture::local_now())
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+        match made {
+            Ok(file) => {
+                if let Some(l) = core.live().get_mut(&id) {
+                    l.capture = Some(file.clone());
+                }
+                crate::capture::emit_list(&core, id.clone());
+                Some(file)
+            }
+            Err(details) => {
+                fail(
+                    &core,
+                    &id,
+                    "Couldn't create the capture file",
+                    uerr(
+                        format!("Couldn't start {name} with capture"),
+                        "Check that the app's data folder is writable, or start without capture.",
+                        details,
+                    ),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let dirs = core.discovery_dirs();
     let mut excluded: Vec<u16> = vec![];
     let mut attempt = 1;
@@ -261,7 +304,7 @@ async fn run_spawned(
             cold_boot,
             snapshot: snapshot.clone(),
             http_proxy: None,
-            tcpdump: None,
+            tcpdump: tcpdump.clone(),
             writable_system: false,
             wipe_data: false,
         };
@@ -739,7 +782,8 @@ pub(crate) async fn restart(core: SharedCore, id: String) -> Result<(), UserErro
             "the device did not stop",
         ));
     }
-    start_device(&core, &id, false, None)
+    // A fresh capture needs Start with capture again.
+    start_device(&core, &id, false, None, false)
 }
 
 /// Quit: stop every device of this app (in parallel; also those found

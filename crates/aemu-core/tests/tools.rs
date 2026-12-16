@@ -436,6 +436,7 @@ fn root_from_an_earlier_run_does_not_count_for_the_next() {
         id: id.clone(),
         cold_boot: false,
         snapshot: None,
+        capture: false,
     });
     h.wait_state(&id, |s| *s == RunState::Running);
     // The first list answers (whatever it says); the new run then needs root

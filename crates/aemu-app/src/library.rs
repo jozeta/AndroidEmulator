@@ -18,6 +18,29 @@ use std::collections::BTreeMap;
 const EDIT_UNREADABLE: &str = "This device's hardware settings can't be read";
 const NAME_LIMIT: usize = 60;
 
+/// The Library's and a stopped device window's "start with `-tcpdump`".
+pub const START_WITH_CAPTURE: &str = "Start with capture";
+
+/// Whether a device in `state` can be started with capture: only at launch
+/// (the emulator takes `-tcpdump` then and only then).
+pub fn start_with_capture_availability(state: &RunState) -> crate::model::Availability {
+    match state {
+        RunState::Stopped | RunState::Failed(_) => Ok(()),
+        RunState::Running => Err("Capture starts with the device: stop it first"),
+        _ => Err("Wait until the device has settled"),
+    }
+}
+
+/// Starts device `id`, with or without a raw capture from boot.
+pub fn start_command(id: &str, capture: bool) -> Command {
+    Command::StartDevice {
+        id: id.to_string(),
+        cold_boot: false,
+        snapshot: None,
+        capture,
+    }
+}
+
 pub struct LibraryView<'a> {
     pub devices: &'a [DeviceSummary],
     pub devices_loaded: bool,
@@ -172,11 +195,7 @@ fn buttons(
             actions.push(Action::OpenDevice(id.clone()));
         }
     } else if action_button(ui, "Start", a.start) {
-        actions.push(Action::Send(Command::StartDevice {
-            id: id.clone(),
-            cold_boot: false,
-            snapshot: None,
-        }));
+        actions.push(Action::Send(start_command(id, false)));
     }
     if action_button(ui, "Stop", a.stop) {
         actions.push(Action::Send(Command::StopDevice(id.clone())));
@@ -267,6 +286,7 @@ fn snapshots_menu(
                             id: d.id.clone(),
                             cold_boot: false,
                             snapshot: Some(s.name.clone()),
+                            capture: false,
                         }
                     };
                     actions.push(Action::Send(command));
@@ -279,6 +299,13 @@ fn snapshots_menu(
 
 fn more_menu(ui: &mut Ui, d: &DeviceSummary, a: &Actions, actions: &mut Vec<Action>) {
     ui.set_min_width(200.0);
+    if menu_item(
+        ui,
+        START_WITH_CAPTURE,
+        start_with_capture_availability(&d.state),
+    ) {
+        actions.push(Action::Send(start_command(&d.id, true)));
+    }
     if menu_item(ui, "Open device settings", a.open_settings) {
         actions.push(Action::Send(Command::OpenAndroidSettings(d.id.clone())));
     }
@@ -342,5 +369,84 @@ mod tests {
         };
         let line = activity_line(&d, 0);
         assert!(line.contains("Disk use: 3"), "{line}");
+    }
+
+    fn device(state: RunState) -> DeviceSummary {
+        DeviceSummary {
+            id: "d".into(),
+            display_name: "d".into(),
+            kind: DeviceKind::Research,
+            form_factor: FormFactor::Phone,
+            android_version: "16".into(),
+            api_level: "36".into(),
+            abi: "arm64-v8a".into(),
+            resolution: (1080, 2424),
+            state,
+            last_used: None,
+            disk_bytes: 0,
+            snapshots: vec![],
+            recording: false,
+            ram_mb: None,
+            cores: None,
+            storage_gb: None,
+            screen_on: None,
+        }
+    }
+
+    /// One pass of the "⋯" menu's contents for `d`; returns its actions and
+    /// where "Start with capture" was drawn.
+    fn menu_pass(
+        ctx: &egui::Context,
+        d: &DeviceSummary,
+        events: Vec<egui::Event>,
+    ) -> (Vec<Action>, Option<egui::Rect>) {
+        let a = action_availability(&d.state);
+        let mut actions = vec![];
+        let input = crate::panels::table::testing::input((400.0, 400.0), events);
+        let mut output = ctx.run_ui(input, |ui| more_menu(ui, d, &a, &mut actions));
+        output.textures_delta.clear();
+        let rect = output.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == START_WITH_CAPTURE => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        });
+        (actions, rect)
+    }
+
+    fn sends_capture_start(actions: &[Action]) -> bool {
+        actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::Send(Command::StartDevice {
+                    capture: true,
+                    cold_boot: false,
+                    snapshot: None,
+                    id,
+                }) if id == "d"
+            )
+        })
+    }
+
+    #[test]
+    fn start_with_capture_menu_item_sends_the_command() {
+        let ctx = egui::Context::default();
+        let d = device(RunState::Stopped);
+        let (_, rect) = menu_pass(&ctx, &d, vec![]);
+        let at = rect.expect("the menu item is drawn").center();
+        let [down, up] = crate::panels::table::testing::click_at(at);
+        let (mut actions, _) = menu_pass(&ctx, &d, down);
+        actions.extend(menu_pass(&ctx, &d, up).0);
+        assert!(sends_capture_start(&actions));
+
+        // A running device can't start a capture: the item is off.
+        let ctx = egui::Context::default();
+        let d = device(RunState::Running);
+        let (_, rect) = menu_pass(&ctx, &d, vec![]);
+        let [down, up] = crate::panels::table::testing::click_at(rect.unwrap().center());
+        let (mut actions, _) = menu_pass(&ctx, &d, down);
+        actions.extend(menu_pass(&ctx, &d, up).0);
+        assert!(!sends_capture_start(&actions));
+        assert!(start_with_capture_availability(&d.state).is_err());
     }
 }

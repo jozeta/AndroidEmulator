@@ -13,6 +13,12 @@ pub mod adb;
 pub mod adb_complete;
 pub mod app_detail;
 pub mod apps;
+// Until the Traffic tab places the Raw capture section.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the Traffic tab is not built yet")
+)]
+pub mod capture;
 pub mod clipboard;
 pub mod context;
 pub mod database;

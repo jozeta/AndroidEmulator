@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod backup_format;
+mod capture;
 mod certs;
 mod commands;
 mod components;
@@ -33,6 +34,7 @@ pub use aemu_adb::{LINE_LIMIT, LogBufferKind, sanitize_line};
 pub use aemu_avd::{
     AvdSpec, DeviceKind, DeviceProfile, FormFactor, SnapshotInfo, builtin_profiles,
 };
+pub use aemu_capture::{CaptureError, Conversation, DnsQuery, Endpoint, Proto, Summary};
 pub use aemu_certs::{
     CertCurrency, CertStatus, ExportPassword, IdentityStatus, PKCS12_WARNING, PublicFormat,
     TrustStore,
@@ -49,6 +51,7 @@ pub use aemu_sdk::{
     UserError,
 };
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
+pub use capture::{CaptureCommand, CaptureFile, capture_path};
 pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use commands::Command;
 pub use content::Content;
@@ -270,6 +273,22 @@ pub enum Event {
         device: String,
         state: HostIsolation,
     },
+    /// Device `device`'s raw capture files, newest first (after
+    /// `CaptureCommand::List`, a delete, and a start with capture).
+    Captures {
+        device: String,
+        files: Vec<CaptureFile>,
+    },
+    /// The summary of the capture file at `path` (as the UI named it).
+    CaptureSummary {
+        path: PathBuf,
+        summary: Summary,
+    },
+    /// A capture command for `path` was refused or failed.
+    CaptureFailed {
+        path: PathBuf,
+        error: UserError,
+    },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,
@@ -445,6 +464,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         certs_tx,
         cert_ops: Mutex::default(),
         proxy,
+        capture_job: Mutex::default(),
     });
     let thread_core = core.clone();
     let thread = match std::thread::Builder::new()

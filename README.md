@@ -274,6 +274,19 @@ click Open on a running device). Stop shuts down cleanly, and Restart is a butto
 in the device's menu and need the device stopped. Unavailable actions are
 greyed out with the reason.
 
+**Capture this boot (a boot's raw traffic).** The emulator can record a device's whole network
+traffic from the first packet, but only when it starts. Choose **Start with capture** in a stopped
+device's **⋯** menu in the library, or under Start in a stopped device's window. The capture goes to
+`captures/<device>-<yyyymmdd-hhmmss>.pcap` in the data folder (the folder and the file are
+owner-only) and grows until the device stops. Restart starts without capture: a fresh capture needs
+Start with capture again. The Traffic tab's **Raw capture** section (part of the Traffic tab, which
+is still being built) lists the device's captures,
+newest first (the one being written is marked Capturing), with **Summarize** (conversations with
+protocol, endpoints, packets, bytes and first and last time, UDP 443 shown as "QUIC (not
+decrypted)", and DNS queries with name, type, count and first answer; it runs in the background and
+can be cancelled), **Show in Finder** (Show in Explorer on Windows) and **Delete** (asks first; off
+while the device writes the file). Open a capture in Wireshark for the packets themselves.
+
 **Snapshots.** In the device window, Snapshots saves the current state under a name and restores
 or deletes a saved one. A stopped device can also boot into a snapshot from the library. A loaded
 snapshot brings its own adb daemon: the Logcat stream reconnects by itself with a marker, the shell shows that it ended (Restart

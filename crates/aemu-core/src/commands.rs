@@ -24,6 +24,9 @@ pub enum Command {
         id: String,
         cold_boot: bool,
         snapshot: Option<String>,
+        /// Launch with `-tcpdump` into a new file in `AppPaths::captures`
+        /// (only at launch: Restart starts without capture).
+        capture: bool,
     },
     StopDevice(String),
     RestartDevice(String),
@@ -114,6 +117,8 @@ pub enum Command {
     Certs(crate::CertCommand),
     /// A device proxy or flow store command (see [`crate::ProxyCommand`]).
     Proxy(crate::ProxyCommand),
+    /// A raw capture command (see [`crate::CaptureCommand`]).
+    Capture(crate::CaptureCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
     /// send `Event::QuitReady`.
     Quit,
@@ -154,7 +159,8 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             id,
             cold_boot,
             snapshot,
-        } => supervisor::start_device(core, &id, cold_boot, snapshot)?,
+            capture,
+        } => supervisor::start_device(core, &id, cold_boot, snapshot, capture)?,
         Command::StopDevice(id) => {
             if crate::proxy::is_on(core, &id) {
                 // Off goes to the device before it stops (bounded).
@@ -297,6 +303,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             let _ = core.certs_tx.send(cmd);
         }
         Command::Proxy(cmd) => crate::proxy::handle(core, cmd),
+        Command::Capture(cmd) => crate::capture::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}
     }

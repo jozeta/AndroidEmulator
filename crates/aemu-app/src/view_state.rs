@@ -330,7 +330,11 @@ impl ViewState {
             | Event::FlowsChanged
             | Event::SessionLoaded { .. }
             | Event::ProxyNotice { .. }
-            | Event::HostIsolation { .. } => {}
+            | Event::HostIsolation { .. }
+            // The Traffic tab's Raw capture section (`panels::capture`).
+            | Event::Captures { .. }
+            | Event::CaptureSummary { .. }
+            | Event::CaptureFailed { .. } => {}
             Event::CertFailed { device, error } => match device {
                 Some(id) => self.push_message(Message::device_error(id, error)),
                 None => self.push_error(error),

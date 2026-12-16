@@ -731,6 +731,7 @@ fn an_unknown_android_version_is_noted_on_a_check() {
         id: id.clone(),
         cold_boot: false,
         snapshot: None,
+        capture: false,
     });
     h.wait_state(&id, |s| *s == RunState::Running);
     h.send(certs(CertCommand::Check(id.clone())));

@@ -183,6 +183,7 @@ echo AEMU_NET_END"#
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         Rig {
@@ -642,6 +643,7 @@ fn device_up_after_a_serial_is_reused_leaves_the_other_device_alone() {
         id: a.clone(),
         cold_boot: false,
         snapshot: None,
+        capture: false,
     });
     h.wait_state(&a, |s| *s == RunState::Running);
     // A stops while still booting; B gets the freed console port.
@@ -651,6 +653,7 @@ fn device_up_after_a_serial_is_reused_leaves_the_other_device_alone() {
         id: b.clone(),
         cold_boot: false,
         snapshot: None,
+        capture: false,
     });
     h.wait_state(&b, |s| *s == RunState::Running);
     // B's device holds a value A's marker names (A wrote it once).
@@ -1033,6 +1036,7 @@ fn a_device_up_that_fails_says_isolation_could_not_be_applied() {
         id: id.clone(),
         cold_boot: false,
         snapshot: None,
+        capture: false,
     });
     h.wait_state(&id, |s| *s == RunState::Running);
     let mut r = Rig {
@@ -1387,6 +1391,7 @@ fn verify_resolves_on_check_hit_and_times_out_otherwise() {
         id: id.clone(),
         cold_boot: false,
         snapshot: None,
+        capture: false,
     });
     h.wait_state(&id, |s| *s == RunState::Running);
     let mut r = Rig {

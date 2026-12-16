@@ -126,6 +126,46 @@ impl Harness {
         opts
     }
 
+    /// The file [`Harness::options_logging_argv`]'s emulator writes to.
+    pub fn emulator_argv_log(&self) -> PathBuf {
+        self.tmp.path().join("emulator-argv.log")
+    }
+
+    /// [`Harness::options`] whose emulator first appends its arguments (one
+    /// per line, then `--end--`) to [`Harness::emulator_argv_log`].
+    pub fn options_logging_argv(&self) -> CoreOptions {
+        let mut opts = self.options(RUN_FOREVER);
+        let inner = opts.emulator_bin.clone().unwrap();
+        let log = self.emulator_argv_log();
+        let body = format!(
+            "printf '%s\\n' \"$@\" >> '{log}'\necho '--end--' >> '{log}'\nexec '{inner}' \"$@\"",
+            log = log.display(),
+            inner = inner.display()
+        );
+        opts.emulator_bin = Some(aemu_testkit::scripts::write_script(
+            &self.bin(),
+            "logging-emulator",
+            &body,
+        ));
+        opts
+    }
+
+    /// The argument lists of every emulator launch so far (see
+    /// [`Harness::options_logging_argv`]).
+    pub fn emulator_launches(&self) -> Vec<Vec<String>> {
+        let text = std::fs::read_to_string(self.emulator_argv_log()).unwrap_or_default();
+        let mut out = vec![];
+        let mut cur = vec![];
+        for line in text.lines() {
+            if line == "--end--" {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(line.to_string());
+            }
+        }
+        out
+    }
+
     pub fn write_console_token(&self, token: &str) {
         let home = self.tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -241,6 +281,7 @@ impl Harness {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         self.wait_state(&id, |s| *s == RunState::Running);
         id

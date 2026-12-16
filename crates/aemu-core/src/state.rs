@@ -124,6 +124,8 @@ pub(crate) struct Live {
     /// The private database copies the device's windows have open; each
     /// one's folder is deleted when it is dropped from here.
     pub db_copies: Vec<crate::tools::DbCopy>,
+    /// The raw capture file this run writes (started with capture).
+    pub capture: Option<std::path::PathBuf>,
 }
 
 /// A running transfer: the way to cancel it and the key of the action for
@@ -216,6 +218,7 @@ impl Live {
             adb_cmd: None,
             transfers: Default::default(),
             db_copies: Vec::new(),
+            capture: None,
         }
     }
 
@@ -424,6 +427,8 @@ pub(crate) struct Core {
     pub cert_ops: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The traffic proxy: its engine, flow store and devices that use it.
     pub proxy: crate::proxy::Proxy,
+    /// The cancel flag of the capture summary that runs (at most one).
+    pub capture_job: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 impl Core {

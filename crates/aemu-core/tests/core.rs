@@ -165,6 +165,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         let states: Vec<RunState> = h.seen.iter().filter_map(|e| state_in(e, &id)).collect();
@@ -199,6 +200,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         h.send(Command::EditDevice {
@@ -290,6 +292,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         let failed = h.wait_state(&id, |s| matches!(s, RunState::Failed(_)));
@@ -332,6 +335,7 @@ mod unix {
                 id: id.clone(),
                 cold_boot: false,
                 snapshot: None,
+                capture: false,
             });
         }
         h.wait_state(&a, |s| *s == RunState::Running);
@@ -355,6 +359,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         let pid = h.emulator_pid(&id);
@@ -373,6 +378,7 @@ mod unix {
             id: "nope".into(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_error("Device not found");
         h.send(Command::Screenshot("nope".into()));
@@ -662,6 +668,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         let first = h.emulator_pid(&id);
@@ -727,6 +734,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         h.quit(true);
@@ -1190,6 +1198,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         let states: Vec<RunState> = h.seen.iter().filter_map(|e| state_in(e, &id)).collect();
@@ -1236,6 +1245,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         (h, id, fake)
@@ -1438,6 +1448,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         h.send(Command::OpenStream {
@@ -1490,6 +1501,7 @@ mod unix {
                 id: id.clone(),
                 cold_boot: false,
                 snapshot: None,
+                capture: false,
             });
         }
         for id in &ids {
@@ -1535,6 +1547,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         assert_eq!(h.console_ports(), vec![second_console]);
@@ -1573,6 +1586,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         h.send(Command::StartRecording(id.clone()));
@@ -1758,6 +1772,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_for("screen off", |e| {
             matches!(e, Event::ScreenOn { on: false, .. })
@@ -1790,6 +1805,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         drain_for(&mut h, Duration::from_secs(2));
@@ -1854,6 +1870,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         let failed = h.wait_state(&id, |s| matches!(s, RunState::Failed(_)));
         assert_eq!(
@@ -1888,6 +1905,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_state(&id, |s| *s == RunState::Running);
         let port: u16 = std::fs::read_to_string(&seen_port)
@@ -1920,6 +1938,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_for("screen on", |e| {
             matches!(e, Event::ScreenOn { on: true, .. })
@@ -1950,6 +1969,7 @@ mod unix {
             id: id.clone(),
             cold_boot: false,
             snapshot: None,
+            capture: false,
         });
         h.wait_for("screen on", |e| {
             matches!(e, Event::ScreenOn { on: true, .. })
@@ -1972,6 +1992,190 @@ mod unix {
             new_name: "bad\nname".into(),
         });
         h.wait_for("an error", |e| matches!(e, Event::Error(_)));
+        h.quit(true);
+    }
+
+    fn start_capture(h: &mut Harness, id: &str) {
+        h.send(Command::StartDevice {
+            id: id.to_string(),
+            cold_boot: false,
+            snapshot: None,
+            capture: true,
+        });
+        h.wait_state(id, |s| *s == RunState::Running);
+    }
+
+    /// The `-tcpdump` value of one launch, if any.
+    fn tcpdump_arg(launch: &[String]) -> Option<std::path::PathBuf> {
+        launch
+            .windows(2)
+            .find(|w| w[0] == "-tcpdump")
+            .map(|w| std::path::PathBuf::from(&w[1]))
+    }
+
+    /// The capture files the core lists for `id`.
+    fn listed(h: &mut Harness, id: &str) -> Vec<CaptureFile> {
+        h.send(Command::Capture(CaptureCommand::List(id.to_string())));
+        let want = id.to_string();
+        match h.wait_for(
+            "the capture list",
+            |e| matches!(e, Event::Captures { device, .. } if *device == want),
+        ) {
+            Event::Captures { files, .. } => files,
+            _ => unreachable!(),
+        }
+    }
+
+    fn capture_failed(h: &mut Harness, p: &std::path::Path) -> UserError {
+        let want = p.to_path_buf();
+        match h.wait_for(
+            "a refused capture path",
+            |e| matches!(e, Event::CaptureFailed { path, .. } if *path == want),
+        ) {
+            Event::CaptureFailed { error, .. } => error,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn capture_start_adds_tcpdump_arg() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options_logging_argv());
+        start_capture(&mut h, &id);
+        let launches = h.emulator_launches();
+        assert_eq!(launches.len(), 1, "{launches:?}");
+        let file = tcpdump_arg(&launches[0]).expect("a -tcpdump argument");
+        assert_eq!(file.parent(), Some(h.paths.captures.as_path()));
+        let name = file.file_name().unwrap().to_str().unwrap().to_string();
+        let stamp = name
+            .strip_prefix(&format!("{id}-"))
+            .and_then(|r| r.strip_suffix(".pcap"))
+            .unwrap_or_else(|| panic!("{name}"));
+        // yyyymmdd-hhmmss
+        assert_eq!(stamp.len(), 15, "{stamp}");
+        assert!(
+            stamp.chars().enumerate().all(|(i, c)| if i == 8 {
+                c == '-'
+            } else {
+                c.is_ascii_digit()
+            }),
+            "{stamp}"
+        );
+        // Listed as running; deleting it is refused while it runs.
+        let files = listed(&mut h, &id);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].running);
+        h.send(Command::Capture(CaptureCommand::Delete(file.clone())));
+        let e = capture_failed(&mut h, &file);
+        assert!(e.title.contains("in use"), "{e:?}");
+        assert!(file.exists());
+        h.quit(true);
+    }
+
+    #[test]
+    fn capture_file_is_precreated_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options_logging_argv());
+        start_capture(&mut h, &id);
+        let file = tcpdump_arg(&h.emulator_launches()[0]).unwrap();
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let dir = std::fs::metadata(&h.paths.captures).unwrap();
+        assert_eq!(dir.permissions().mode() & 0o777, 0o700);
+        // The pure name helper agrees on the folder and the device prefix.
+        let named = capture_path(&h.paths, &id, time::OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(
+            named,
+            h.paths.captures.join(format!("{id}-19700101-000000.pcap"))
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn restart_starts_without_capture() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options_logging_argv());
+        start_capture(&mut h, &id);
+        h.send(Command::RestartDevice(id.clone()));
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        h.wait_state(&id, |s| *s == RunState::Running);
+        let launches = h.emulator_launches();
+        assert_eq!(launches.len(), 2, "{launches:?}");
+        assert!(tcpdump_arg(&launches[0]).is_some());
+        assert_eq!(tcpdump_arg(&launches[1]), None, "{:?}", launches[1]);
+        // The earlier capture is kept, and no longer running.
+        let files = listed(&mut h, &id);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(!files[0].running);
+        h.quit(true);
+    }
+
+    #[test]
+    fn paths_outside_captures_are_refused() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        // A pcap header with no packets (little-endian, Ethernet).
+        let mut pcap = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0];
+        pcap.extend_from_slice(&[0; 8]);
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&1u32.to_le_bytes());
+        let outside = h.paths.root.join("outside.pcap");
+        std::fs::write(&outside, &pcap).unwrap();
+        let dotdot = h.paths.captures.join("..").join("outside.pcap");
+        let link = h.paths.captures.join("dev-20260101-000000.pcap");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let text = h.paths.captures.join("dev-20260101-000001.txt");
+        std::fs::write(&text, &pcap).unwrap();
+        for p in [&dotdot, &link, &text, &outside] {
+            for cmd in [
+                CaptureCommand::Delete(p.clone()),
+                CaptureCommand::Summarize(p.clone()),
+                CaptureCommand::Reveal(p.clone()),
+            ] {
+                h.send(Command::Capture(cmd));
+                let e = capture_failed(&mut h, p);
+                assert!(!e.title.is_empty());
+            }
+        }
+        assert!(outside.exists() && text.exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert!(
+            !h.seen
+                .iter()
+                .any(|e| matches!(e, Event::CaptureSummary { .. })),
+            "nothing outside was summarised"
+        );
+        // A real capture inside is summarised and deleted.
+        let inside = h.paths.captures.join("dev-20260101-000002.pcap");
+        std::fs::write(&inside, &pcap).unwrap();
+        h.send(Command::Capture(CaptureCommand::Summarize(inside.clone())));
+        let want = inside.clone();
+        match h.wait_for(
+            "a summary",
+            |e| matches!(e, Event::CaptureSummary { path, .. } if *path == want),
+        ) {
+            Event::CaptureSummary { summary, .. } => {
+                assert_eq!(summary.packets, 0);
+                assert!(summary.conversations.is_empty());
+            }
+            _ => unreachable!(),
+        }
+        h.send(Command::Capture(CaptureCommand::Delete(inside.clone())));
+        // The device's list comes again after a delete.
+        let files = match h.wait_for(
+            "the list after a delete",
+            |e| matches!(e, Event::Captures { device, .. } if device == "dev"),
+        ) {
+            Event::Captures { files, .. } => files,
+            _ => unreachable!(),
+        };
+        assert!(!inside.exists());
+        assert!(files.is_empty(), "{files:?}");
         h.quit(true);
     }
 }
