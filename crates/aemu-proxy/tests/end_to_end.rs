@@ -380,20 +380,35 @@ async fn one_accept_event_per_connection() {
 }
 
 #[tokio::test]
-async fn a_connection_closed_over_budget_is_reported_in_the_next_event() {
+async fn a_connection_closed_over_budget_marks_the_device_blind_at_once() {
     use tokio::io::AsyncReadExt;
     let mut rig = rig().await;
+    let blind = rig.engine.blind_since(DEVICE);
     rig.engine.set_connection_limits(100, 1);
-    let held = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+    // The device's listener restarts on the same port: the slot is the
+    // device's, so it still counts.
+    let port = rig
+        .engine
+        .start_listener_on(
+            DEVICE,
+            rig.proxy_ca.issuer(),
+            rig.proxy_ca.expires,
+            rig.port,
+        )
+        .await
+        .unwrap();
+    assert_eq!(port, rig.port);
+    let held = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), rig.accepts.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((first.missed, first.missed_from), (0, None));
-    // Over the budget: closed without an event.
-    let mut rejected = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+    assert_eq!(blind.take(), None, "nothing missed yet");
+    // Over the budget: closed without an event, and the slot says so at
+    // once (no later accept needed).
+    let mut rejected = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
     let mut buf = [0u8; 1];
@@ -403,21 +418,22 @@ async fn a_connection_closed_over_budget_is_reported_in_the_next_event() {
         .unwrap_or(0);
     assert_eq!(n, 0, "closed");
     assert!(rig.accepts.try_recv().is_err(), "no event for it");
+    let since = blind.take().expect("blind since the close");
+    assert!(since >= first.at && since <= std::time::Instant::now());
+    assert_eq!(blind.take(), None, "taken");
     drop(held);
-    // The next accepted connection carries the count and since when.
-    let next = loop {
-        let _c = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
-            .await
-            .unwrap();
-        if let Ok(Some(e)) =
-            tokio::time::timeout(Duration::from_millis(300), rig.accepts.recv()).await
-        {
-            break e;
-        }
-    };
-    assert!(next.missed >= 1, "{next:?}");
-    let from = next.missed_from.expect("since when");
-    assert!(from <= next.at && from >= first.at);
+}
+
+#[test]
+fn blind_since_keeps_the_earliest_instant() {
+    let t = std::time::Instant::now();
+    let slot = aemu_proxy::BlindSince::default();
+    slot.mark(t + Duration::from_millis(500));
+    slot.mark(t);
+    slot.mark(t + Duration::from_millis(900));
+    let other = slot.clone();
+    assert_eq!(other.take(), Some(t), "one slot, the earliest");
+    assert_eq!(slot.take(), None);
 }
 
 #[tokio::test]

@@ -80,13 +80,27 @@ pub struct AcceptEvent {
     pub client: SocketAddr,
     /// The listener's port that accepted it (where the device connected).
     pub port: u16,
-    /// Connections this listener closed over its budget or couldn't report
-    /// (a full queue), counted since it started.
-    pub missed: u64,
-    /// When the earliest of those not yet reported in a delivered event
-    /// happened (`None`: all were).
-    pub missed_from: Option<Instant>,
     pub at: Instant,
+}
+
+/// Since when a device had a connection nobody was told about: closed over
+/// the budget, or its `AcceptEvent` lost to a full queue. One slot per
+/// device, shared by its listeners (restarts and standbys included) and
+/// by whoever else drops its events; marked at once, taken by the reader.
+#[derive(Debug, Clone, Default)]
+pub struct BlindSince(Arc<Mutex<Option<Instant>>>);
+
+impl BlindSince {
+    /// Notes a missed connection at `at` (the earliest is kept).
+    pub fn mark(&self, at: Instant) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(slot.map_or(at, |s| s.min(at)));
+    }
+
+    /// The earliest missed connection since the last take.
+    pub fn take(&self) -> Option<Instant> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -132,6 +146,8 @@ struct EngineInner {
     next_conn: AtomicU64,
     tls_timeout_ms: Arc<AtomicU64>,
     listeners: Mutex<HashMap<String, Running>>,
+    /// Per device: see [`BlindSince`].
+    blind: Mutex<HashMap<String, BlindSince>>,
     /// Client connections open over all listeners, and the budgets.
     active_total: Arc<AtomicUsize>,
     limit_total: AtomicUsize,
@@ -234,6 +250,7 @@ impl ProxyEngine {
                 next_conn: AtomicU64::new(1),
                 tls_timeout_ms: Arc::new(AtomicU64::new(millis(TLS_REJECT_TIMEOUT))),
                 listeners: Mutex::new(HashMap::new()),
+                blind: Mutex::new(HashMap::new()),
                 active_total: Arc::new(AtomicUsize::new(0)),
                 limit_total: AtomicUsize::new(MAX_CONNECTIONS_TOTAL),
                 limit_listener: AtomicUsize::new(MAX_CONNECTIONS_PER_LISTENER),
@@ -373,6 +390,7 @@ impl ProxyEngine {
             accept_tx: inner.accept_tx.clone(),
             engine: Arc::clone(inner),
             token: token.clone(),
+            blind: self.blind_since(device),
         }));
         tracing::info!(port = addr.port(), "proxy listener started");
         Ok(Running {
@@ -404,6 +422,18 @@ impl ProxyEngine {
         running.ctx.clear();
         self.inner.policy.remove_own_port(running.addr.port());
         self.inner.policy.remove_own_port(running.inner_port);
+    }
+
+    /// The device's [`BlindSince`] slot (the same one for every listener
+    /// of the device, made on first use).
+    pub fn blind_since(&self, device: &str) -> BlindSince {
+        self.inner
+            .blind
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(device.to_string())
+            .or_default()
+            .clone()
     }
 
     /// See [`BoundPorts`].
@@ -598,13 +628,12 @@ struct AcceptLoop {
     accept_tx: mpsc::Sender<AcceptEvent>,
     engine: Arc<EngineInner>,
     token: CancellationToken,
+    /// The device's slot for connections nobody is told about.
+    blind: BlindSince,
 }
 
 async fn accept_loop(l: AcceptLoop) {
     let active = Arc::new(AtomicUsize::new(0));
-    // Connections closed over the budget or not reported (`AcceptEvent`).
-    let mut missed: u64 = 0;
-    let mut missed_from: Option<Instant> = None;
     loop {
         let accepted = tokio::select! {
             r = l.public.accept() => r,
@@ -626,9 +655,10 @@ async fn accept_loop(l: AcceptLoop) {
             || total.load(Ordering::SeqCst) >= engine.limit_total.load(Ordering::SeqCst)
         {
             tracing::debug!("over the proxy's connection budget; a connection was closed");
+            // Marked before the close is seen: no app may be named for a
+            // window this connection's socket can be in.
+            l.blind.mark(Instant::now());
             drop(client);
-            missed += 1;
-            missed_from.get_or_insert_with(Instant::now);
             continue;
         }
         let conn = engine.next_conn.fetch_add(1, Ordering::Relaxed);
@@ -638,16 +668,10 @@ async fn accept_loop(l: AcceptLoop) {
             conn,
             client: peer,
             port: l.port,
-            missed,
-            missed_from,
             at,
         });
-        if sent.is_ok() {
-            missed_from = None;
-        } else {
-            // This one is not reported either: the next event says so.
-            missed += 1;
-            missed_from.get_or_insert(at);
+        if sent.is_err() {
+            l.blind.mark(at);
         }
         active.fetch_add(1, Ordering::SeqCst);
         total.fetch_add(1, Ordering::SeqCst);

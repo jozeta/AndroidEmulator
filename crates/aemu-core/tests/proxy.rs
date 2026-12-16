@@ -114,14 +114,16 @@ echo "browser $u" >> '{d}/calls'"#
             )),
         );
         // The device's TCP tables: one socket of uid 10190 to the proxy's
-        // port (the one `http_proxy` names), and its package table.
+        // port (the one `http_proxy` names), a new one (local port) for
+        // every read, and its package table.
         rules.push(
             AdbRule::ok("*\"cat /proc/net/tcp;\"*", "").then(&format!(
                 r#"p=$(cut -d: -f2 '{g}/http_proxy'); h=$(printf '%04X' "$p")
+n=$(cat '{d}/netreads' 2>/dev/null | wc -l); l=$(printf '%04X' $((50000 + n)))
 echo "$p" >> '{d}/netreads'
 echo AEMU_TCP4
 echo "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
-echo "   1: 0F02000A:C350 0202000A:$h 01 00000000:00000000 00:00000000 00000000 10190        0 54321 1"
+echo "   1: 0F02000A:$l 0202000A:$h 01 00000000:00000000 00:00000000 00000000 10190        0 54321 1"
 echo AEMU_TCP6
 echo AEMU_NET_END"#
             )),
@@ -1452,13 +1454,26 @@ fn a_check_page_hit_shows_up_as_flows_changed_and_clear_empties_the_store() {
 fn research_connections_are_mapped_to_their_app() {
     let (mut r, cert) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
     let port = r.enable();
-    two_checks_on_one_connection(port, &ca_pem(&r.h, &cert.unwrap().id));
+    let ca = ca_pem(&r.h, &cert.unwrap().id);
+    two_checks_on_one_connection(port, &ca);
     let flows = check_flows(&r.h, 2);
     assert_eq!(flows[0].conn, flows[1].conn, "one connection");
-    eventually("the app of the connection", || {
+    // The first read can't date what it shows: no app for that connection.
+    eventually("the first connection decided", || {
         check_flows(&r.h, 2)
             .iter()
+            .all(|f| f.package.as_deref() == Some("unknown"))
+    });
+    // A connection after its window, with steady reads: named.
+    std::thread::sleep(Duration::from_millis(2500));
+    two_checks_on_one_connection(port, &ca);
+    eventually("the app of the next connection", || {
+        let flows = check_flows(&r.h, 4);
+        flows
+            .iter()
+            .filter(|f| f.conn != flows[0].conn)
             .all(|f| f.package.as_deref() == Some("com.example.notes"))
+            && flows.iter().filter(|f| f.conn != flows[0].conn).count() == 2
     });
     // The device was read for the listener's port.
     let reads = std::fs::read_to_string(r.dev.dir.join("netreads")).unwrap();

@@ -18,12 +18,14 @@
 //! - Sockets not given out yet that belong to more than one uid block it.
 //! - A blind span overlapping the window blocks it. The view is blind while
 //!   it is incomplete:
-//!   - a connection the engine closed over its budget or couldn't report
-//!     (`AcceptEvent::missed`);
-//!   - an accept the core's queue dropped, or one over [`MAX_PENDING`];
+//!   - a connection the engine closed over its budget or couldn't report,
+//!     or an accept the core's queue dropped: each marks the device's
+//!     `aemu_proxy::BlindSince` slot at once, which is taken right before
+//!     every round of decisions (after the reads);
+//!   - an accept over [`MAX_PENDING`];
 //!   - a read that was skipped, failed or cut;
 //!   - sockets that couldn't be noted;
-//!   - the first read of a new run.
+//!   - the first read of the mapper or of a new run.
 //!
 //!   It stays blind until the next complete read.
 //! - An accept decided more than [`SETTLE_SLACK`] after its window is
@@ -349,6 +351,9 @@ pub(crate) trait Guest {
     fn ports(&self) -> Vec<u16>;
     /// The time now (a read is stamped with it once it completed).
     fn now(&self) -> Instant;
+    /// Takes the device's slot of connections nobody was told about
+    /// (`aemu_proxy::BlindSince`): since when, if any.
+    fn take_blind(&mut self) -> Option<Instant>;
     /// The device's sockets and its run (a new run forgets what was seen).
     fn sockets(
         &mut self,
@@ -374,10 +379,10 @@ pub(crate) struct DeviceMapper {
     table: Vec<(String, u32)>,
     table_at: Option<Instant>,
     pending: Vec<Pending>,
-    /// Per listener port: how many connections the engine reported missed.
-    missed: HashMap<u16, u64>,
     /// When the latest complete read finished.
     last_complete: Option<Instant>,
+    /// When the mapper was made: its first read can't date what it shows.
+    created: Instant,
 }
 
 impl DeviceMapper {
@@ -389,8 +394,8 @@ impl DeviceMapper {
             table: Vec::new(),
             table_at: None,
             pending: Vec::new(),
-            missed: HashMap::new(),
             last_complete: None,
+            created: Instant::now(),
         }
     }
 
@@ -399,10 +404,11 @@ impl DeviceMapper {
         self.gate.next_at(now)
     }
 
-    /// A connection of the device was accepted but not handed to the
-    /// mapper (a full queue), from `from` on.
-    pub(crate) fn missed_from(&mut self, from: Instant) {
-        self.corr.blind_from(from);
+    /// Test helper: this run of the device was read completely at `at`.
+    #[cfg(test)]
+    fn prime(&mut self, run: u64, at: Instant) {
+        self.run = Some(run);
+        self.last_complete = Some(at);
     }
 
     /// When the oldest waiting accept is due to be decided.
@@ -425,14 +431,6 @@ impl DeviceMapper {
         }
         let mut out = Vec::new();
         for e in events {
-            // Connections the engine closed or couldn't report: their
-            // sockets have no accept to be counted against.
-            let seen = self.missed.entry(e.port).or_insert(0);
-            if e.missed > *seen {
-                self.corr
-                    .blind_from(e.missed_from.unwrap_or(e.at).min(e.at));
-            }
-            *seen = (*seen).max(e.missed);
             self.corr.accept(e.port, e.at);
             if self.pending.len() >= MAX_PENDING {
                 self.corr.blind_from(e.at);
@@ -472,13 +470,18 @@ impl DeviceMapper {
             }
         };
         let done = guest.now();
-        if self.run.is_some_and(|old| old != run) {
-            // Another run of the device: nothing seen holds.
-            self.corr.forget_sockets();
-            self.corr
-                .blind_from(self.last_complete.unwrap_or(now).min(now));
-            self.table.clear();
-            self.table_at = None;
+        match self.run {
+            // The first read: its sockets may be older than anything known.
+            None => self.corr.blind_from(self.created.min(now)),
+            Some(old) if old != run => {
+                // Another run of the device: nothing seen holds.
+                self.corr.forget_sockets();
+                self.corr
+                    .blind_from(self.last_complete.unwrap_or(now).min(now));
+                self.table.clear();
+                self.table_at = None;
+            }
+            Some(_) => {}
         }
         self.run = Some(run);
         self.corr.set_ports(&guest.ports());
@@ -497,6 +500,13 @@ impl DeviceMapper {
         guest: &mut impl Guest,
         now: Instant,
     ) -> Vec<(u64, String)> {
+        // Connections nobody was told about (closed over the budget, or an
+        // event dropped), up to this moment: after every read of this
+        // pass, right before the decisions, so none slips in between. The
+        // span stays open until the next complete read.
+        if let Some(from) = guest.take_blind() {
+            self.corr.blind_from(from.min(now));
+        }
         let (mut due, rest): (Vec<Pending>, Vec<Pending>) =
             self.pending.iter().partition(|p| p.at + WINDOW <= now);
         self.pending = rest;
@@ -755,6 +765,8 @@ mod tests {
         table_reads: usize,
         clock: Instant,
         read_takes: Duration,
+        /// The device's slot of missed connections (see `BlindSince`).
+        blind: Option<Instant>,
         /// The read fails, or is cut (a cap hit).
         fail: bool,
         complete: bool,
@@ -772,6 +784,7 @@ mod tests {
                 table_reads: 0,
                 clock,
                 read_takes: Duration::ZERO,
+                blind: None,
                 fail: false,
                 complete: true,
             }
@@ -787,6 +800,9 @@ mod tests {
         }
         fn now(&self) -> Instant {
             self.clock
+        }
+        fn take_blind(&mut self) -> Option<Instant> {
+            self.blind.take()
         }
         async fn sockets(&mut self) -> Result<(u64, Vec<GuestSocket>, bool), String> {
             assert!(self.research, "a Play Store device is never read");
@@ -810,10 +826,15 @@ mod tests {
             conn,
             client: SocketAddr::from(([127, 0, 0, 1], 50000)),
             port: PORT,
-            missed: 0,
-            missed_from: None,
             at,
         }
+    }
+
+    /// A mapper that has read this run of the device long before `t`.
+    fn mapper(t: Instant) -> DeviceMapper {
+        let mut m = DeviceMapper::new();
+        m.prime(1, t.checked_sub(Duration::from_secs(10)).unwrap_or(t));
+        m
     }
 
     /// Takes `events` at `at`, then decides them once their window passed.
@@ -834,8 +855,18 @@ mod tests {
     fn the_single_app_case_still_assigns() {
         let t = Instant::now();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        // The first read of the run can't date what it shows.
+        let mut g = FakeGuest::research(vec![to_proxy(49999, 10190)], t);
         let mut m = DeviceMapper::new();
+        let early = t - Duration::from_secs(5);
+        g.clock = early;
+        assert_eq!(
+            run(&rt, &mut m, &mut g, &[accept(9, early)], early),
+            [(9, "unknown".into())]
+        );
+        // Steady reads after it: named.
+        g.sockets = vec![to_proxy(50000, 10190)];
+        g.clock = t;
         // Not decided before its window has passed.
         assert!(rt.block_on(m.accept(&mut g, &[accept(1, t)], t)).is_empty());
         assert_eq!(m.next_deadline(), Some(t + WINDOW));
@@ -854,7 +885,7 @@ mod tests {
         let t = Instant::now();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
-        let mut m = DeviceMapper::new();
+        let mut m = mapper(t);
         assert!(rt.block_on(m.accept(&mut g, &[accept(1, t)], t)).is_empty());
         let later = ms(t, 300);
         g.clock = later;
@@ -875,7 +906,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
         g.read_takes = Duration::from_secs(5);
-        let mut m = DeviceMapper::new();
+        let mut m = mapper(t);
         let out = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
         assert_eq!(out, [(1, "unknown".into())]);
     }
@@ -893,7 +924,7 @@ mod tests {
         // Through the mapper: 20 accepts in a second, 4 reads.
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut g = FakeGuest::research(vec![], t);
-        let mut m = DeviceMapper::new();
+        let mut m = mapper(t);
         for n in 0..20u64 {
             let now = ms(t, n * 50);
             g.clock = now;
@@ -910,7 +941,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
         g.research = false;
-        let mut m = DeviceMapper::new();
+        let mut m = mapper(t);
         let labels = rt.block_on(m.accept(&mut g, &[accept(1, t), accept(2, t)], t));
         assert_eq!(labels, [(1, "unknown".into()), (2, "unknown".into())]);
         assert_eq!((g.socket_reads, g.table_reads), (0, 0));
@@ -924,7 +955,7 @@ mod tests {
         let t = Instant::now();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut g = FakeGuest::research(vec![to_proxy(50000, 10300)], t);
-        let mut m = DeviceMapper::new();
+        let mut m = mapper(t);
         // A miss reads the table (once for the first lookup).
         let l = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
         assert_eq!(l, [(1, "unknown".into())]);
@@ -972,32 +1003,64 @@ mod tests {
         let mut victim = to_proxy(50000, 10190);
         victim.state = 8; // CLOSE_WAIT: still owned.
         let mut g = FakeGuest::research(vec![victim], t);
-        let mut m = DeviceMapper::new();
-        let mut h = accept(1, t);
-        h.missed = 1;
-        h.missed_from = Some(t - Duration::from_secs(3));
-        assert_eq!(run(&rt, &mut m, &mut g, &[h], t), [(1, "unknown".into())]);
+        let mut m = mapper(t);
+        // The engine marked the device's slot when it closed the victim's.
+        g.blind = Some(t - Duration::from_secs(3));
+        assert_eq!(
+            run(&rt, &mut m, &mut g, &[accept(1, t)], t),
+            [(1, "unknown".into())]
+        );
     }
 
     #[test]
-    fn a_dropped_event_gives_unknown() {
+    fn a_miss_with_no_later_accept_gives_unknown() {
+        // Read, then a connection is closed over the budget; no accept
+        // follows, the waiting one settles on its deadline.
         let t = Instant::now();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        // Dropped by the engine's full queue: the next event says so.
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        let mut m = mapper(t);
+        assert!(rt.block_on(m.accept(&mut g, &[accept(1, t)], t)).is_empty());
+        g.blind = Some(ms(t, 500));
+        assert_eq!(
+            rt.block_on(m.settle(&mut g, t + WINDOW)),
+            [(1, "unknown".into())]
+        );
+    }
+
+    #[test]
+    fn a_drop_between_read_and_settle_gives_unknown() {
+        // The read is done; then an event is dropped (a full queue) before
+        // the waiting accept is decided, in the same pass.
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
+        let mut m = mapper(t);
+        assert!(rt.block_on(m.accept(&mut g, &[accept(1, t)], t)).is_empty());
+        g.blind = Some(ms(t, 1900));
+        assert_eq!(
+            rt.block_on(m.settle(&mut g, t + WINDOW)),
+            [(1, "unknown".into())]
+        );
+        // The span lasts until the next complete read (at 5 s)...
+        g.sockets = vec![to_proxy(50001, 10190)];
+        g.clock = ms(t, 5000);
+        let l = run(&rt, &mut m, &mut g, &[accept(2, ms(t, 5000))], ms(t, 5000));
+        assert_eq!(l, [(2, "unknown".into())]);
+        // ...and the slot was taken: a later accept is named again.
+        g.sockets = vec![to_proxy(50002, 10190)];
+        g.clock = ms(t, 8000);
+        let l = run(&rt, &mut m, &mut g, &[accept(3, ms(t, 8000))], ms(t, 8000));
+        assert_eq!(l, [(3, "com.example.notes".into())]);
+    }
+
+    #[test]
+    fn the_first_read_of_a_run_gives_unknown() {
+        let t = Instant::now();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // An app's socket left from before the mapper knew the run.
         let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
         let mut m = DeviceMapper::new();
-        let first = accept(1, t);
-        let mut second = accept(2, ms(t, 300));
-        second.missed = 1;
-        second.missed_from = Some(ms(t, 100));
-        g.sockets.push(to_proxy(50001, 10190));
-        let mut out = run(&rt, &mut m, &mut g, &[first, second], ms(t, 300));
-        out.sort();
-        assert_eq!(out, [(1, "unknown".into()), (2, "unknown".into())]);
-        // Dropped by the core's per-device queue: noted on the mapper.
-        let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
-        let mut m = DeviceMapper::new();
-        m.missed_from(ms(t, 100));
         assert_eq!(
             run(&rt, &mut m, &mut g, &[accept(1, t)], t),
             [(1, "unknown".into())]
@@ -1011,7 +1074,7 @@ mod tests {
         let n = MAX_PENDING as u64 + 1;
         let sockets = (0..n).map(|i| to_proxy(20000 + i as u16, 10190)).collect();
         let mut g = FakeGuest::research(sockets, t);
-        let mut m = DeviceMapper::new();
+        let mut m = mapper(t);
         let events: Vec<_> = (0..n).map(|i| accept(i, t)).collect();
         let now_unknown = rt.block_on(m.accept(&mut g, &events, t));
         assert_eq!(now_unknown, [(n - 1, "unknown".into())]);
@@ -1030,7 +1093,7 @@ mod tests {
                 "failed" => g.fail = true,
                 _ => g.complete = false,
             }
-            let mut m = DeviceMapper::new();
+            let mut m = mapper(t);
             let l = run(&rt, &mut m, &mut g, &[accept(1, t)], t);
             assert_eq!(l, [(1, "unknown".into())], "{failure}");
             // The next complete read ends the span; what it shows can't
@@ -1051,7 +1114,7 @@ mod tests {
         let t = Instant::now();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
-        let mut m = DeviceMapper::new();
+        let mut m = mapper(t);
         rt.block_on(m.accept(&mut g, &[accept(1, t)], t));
         let late = t + WINDOW + SETTLE_SLACK + Duration::from_millis(1);
         assert_eq!(rt.block_on(m.settle(&mut g, late)), [(1, "unknown".into())]);
@@ -1101,7 +1164,7 @@ mod tests {
         let (a, b, other) = (flow(7), flow(7), flow(8));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut g = FakeGuest::research(vec![to_proxy(50000, 10190)], t);
-        let mut m = DeviceMapper::new();
+        let mut m = mapper(t);
         let pkg = |id| store.detail(id).unwrap().summary.package;
         rt.block_on(map_accepts(
             &mut m,

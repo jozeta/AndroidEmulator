@@ -27,7 +27,7 @@ use crate::state::{SharedCore, not_running, uerr};
 use crate::{Event, certs, devices};
 use aemu_avd::DeviceKind;
 use aemu_emulator::RunState;
-use aemu_proxy::{AcceptEvent, FlowId, FlowStore, ProxyEngine, Side, UpstreamConfig};
+use aemu_proxy::{AcceptEvent, BlindSince, FlowId, FlowStore, ProxyEngine, Side, UpstreamConfig};
 use aemu_sdk::UserError;
 use std::collections::HashMap;
 use std::io::Read;
@@ -1258,33 +1258,35 @@ pub(crate) async fn accept_worker(core: SharedCore) {
     let Some(mut rx) = rx else { return };
     let weak = Arc::downgrade(&core);
     drop(core);
-    let mut mappers: HashMap<String, (tokio::sync::mpsc::Sender<AcceptEvent>, Dropped)> =
+    let mut mappers: HashMap<String, (tokio::sync::mpsc::Sender<AcceptEvent>, BlindSince)> =
         HashMap::new();
     while let Some(event) = rx.recv().await {
-        let (tx, dropped) = mappers.entry(event.device.clone()).or_insert_with(|| {
+        let (tx, blind) = mappers.entry(event.device.clone()).or_insert_with(|| {
             let (tx, rx) = tokio::sync::mpsc::channel(ACCEPTS_PER_DEVICE);
-            let dropped = Dropped::default();
+            // The engine's slot for the device: its listeners and this
+            // queue mark the same one.
+            // (No core: the mapper ends at once anyway.)
+            let blind = weak
+                .upgrade()
+                .map(|c| c.proxy.engine.blind_since(&event.device))
+                .unwrap_or_default();
             tokio::spawn(map_device(
                 weak.clone(),
                 event.device.clone(),
                 rx,
-                Arc::clone(&dropped),
+                blind.clone(),
             ));
-            (tx, dropped)
+            (tx, blind)
         });
         let at = event.at;
         if tx.try_send(event).is_err() {
             // Its device socket has no accept to be counted against: the
-            // mapper is told, so that window is unknown.
-            let mut first = lock(dropped);
-            *first = Some(first.map_or(at, |f| f.min(at)));
+            // mapper sees the mark before its next decision.
+            blind.mark(at);
             tracing::debug!("too many connections waiting to be mapped; one has no app");
         }
     }
 }
-
-/// When the earliest accept the mapper didn't get was made (a full queue).
-type Dropped = Arc<Mutex<Option<std::time::Instant>>>;
 
 /// Maps one device's accepts in batches: one read of the device (when the
 /// gate allows) for everything waiting; each accept is decided once its
@@ -1293,7 +1295,7 @@ async fn map_device(
     core: std::sync::Weak<crate::state::Core>,
     device: String,
     mut rx: tokio::sync::mpsc::Receiver<AcceptEvent>,
-    dropped: Dropped,
+    blind: BlindSince,
 ) {
     let mut mapper = crate::uidmap::DeviceMapper::new();
     // A device's kind never changes; it is looked up (a scan of the AVDs)
@@ -1318,9 +1320,6 @@ async fn map_device(
             () = tokio::time::sleep_until(due.unwrap_or_else(std::time::Instant::now).into()),
                 if due.is_some() => {}
         }
-        if let Some(from) = lock(&dropped).take() {
-            mapper.missed_from(from);
-        }
         let Some(core) = core.upgrade() else { return };
         if research.is_none() {
             research = devices::find_avd(&core, &device)
@@ -1331,6 +1330,7 @@ async fn map_device(
             core: &core,
             device: &device,
             research: research.unwrap_or(false),
+            blind: &blind,
         };
         let store = Arc::clone(&core.proxy.live);
         let now = std::time::Instant::now();
@@ -1343,6 +1343,8 @@ struct DeviceGuest<'a> {
     core: &'a SharedCore,
     device: &'a str,
     research: bool,
+    /// The device's slot of connections the mapper was never told about.
+    blind: &'a BlindSince,
 }
 
 impl crate::uidmap::Guest for DeviceGuest<'_> {
@@ -1352,6 +1354,10 @@ impl crate::uidmap::Guest for DeviceGuest<'_> {
 
     fn now(&self) -> std::time::Instant {
         std::time::Instant::now()
+    }
+
+    fn take_blind(&mut self) -> Option<std::time::Instant> {
+        self.blind.take()
     }
 
     fn ports(&self) -> Vec<u16> {
