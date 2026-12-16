@@ -1423,7 +1423,10 @@ impl TrafficView {
             Event::ProxyState { error: Some(e), .. } if e.title == DECODE_FAILED => {
                 self.inspector.decode_failed(error_line(e))
             }
-            Event::Captures { .. } | Event::CaptureSummary { .. } | Event::CaptureFailed { .. } => {
+            Event::Captures { .. }
+            | Event::CaptureRecorder { .. }
+            | Event::CaptureSummary { .. }
+            | Event::CaptureFailed { .. } => {
                 self.capture.on_event(device, event);
             }
             _ => {}
@@ -2423,7 +2426,7 @@ impl TrafficView {
             egui::ScrollArea::vertical()
                 .id_salt(("traffic-capture", id))
                 .auto_shrink([false, false])
-                .show(ui, |ui| self.capture.ui(ui, id, out));
+                .show(ui, |ui| self.capture.ui(ui, id, self.running, out));
         }
     }
 }

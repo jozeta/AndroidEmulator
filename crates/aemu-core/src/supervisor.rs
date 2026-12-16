@@ -101,8 +101,11 @@ async fn or_ctl<T>(ctl: &mut UnboundedReceiver<Ctl>, fut: impl Future<Output = T
 fn finish_stopped(core: &SharedCore, id: &str) {
     // The entry leaves the map first, so its copies are deleted (with the
     // rest of it) without the live lock.
-    let removed = core.live().remove(id);
+    let mut removed = core.live().remove(id);
     let relist = removed.as_ref().is_some_and(capture_may_change);
+    if let Some(rec) = removed.as_mut().and_then(|l| l.pcap.take()) {
+        crate::capture_record::keep_after_exit(core, id, rec);
+    }
     let lost = removed.and_then(|mut l| {
         let lost = l.recording.is_some().then(|| l.display_name.clone());
         drop(l.disconnect());
@@ -120,6 +123,13 @@ fn finish_stopped(core: &SharedCore, id: &str) {
     }
 }
 
+/// Before a device stops or is left running: saves its screen recording
+/// and its pcap recording.
+async fn save_before_stop(core: &SharedCore, id: &str) {
+    save_recording_before_stop(core, id).await;
+    crate::capture_record::save_before_stop(core, id).await;
+}
+
 /// Whether the end of this run changes what the device's capture list
 /// says (a capture it wrote, or one it may have written).
 fn capture_may_change(l: &Live) -> bool {
@@ -132,6 +142,9 @@ fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
         let mut live = core.live();
         match live.get_mut(id) {
             Some(l) => {
+                if let Some(rec) = l.pcap.take() {
+                    crate::capture_record::keep_after_exit(core, id, rec);
+                }
                 let lost = l.recording.is_some().then(|| l.display_name.clone());
                 let copies = l.disconnect();
                 l.state = RunState::Failed(state_text.to_string());
@@ -565,7 +578,7 @@ async fn on_ctl_spawned(
 ) {
     match cmd {
         Some(Ctl::Detach(ack)) => {
-            save_recording_before_stop(core, id).await;
+            save_before_stop(core, id).await;
             proc.detach();
             let _ = ack.send(());
         }
@@ -587,7 +600,7 @@ async fn stop_spawned(
     client: Option<EmulatorClient>,
 ) {
     core.set_state(id, RunState::Stopping);
-    save_recording_before_stop(core, id).await;
+    save_before_stop(core, id).await;
     if let Some(c) = client {
         if let Err(e) = c.shutdown().await {
             tracing::warn!("gRPC shutdown of {id} failed: {e}");
@@ -686,7 +699,7 @@ async fn run_attached(
                 }
             }
             Step::Ctl(Some(Ctl::Detach(ack))) => {
-                save_recording_before_stop(&core, &id).await;
+                save_before_stop(&core, &id).await;
                 let _ = ack.send(());
                 return;
             }
@@ -715,7 +728,7 @@ async fn stop_attached(
     client: Option<&EmulatorClient>,
 ) -> bool {
     core.set_state(id, RunState::Stopping);
-    save_recording_before_stop(core, id).await;
+    save_before_stop(core, id).await;
     if let Some(c) = client {
         match c.shutdown().await {
             Ok(()) => {

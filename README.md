@@ -305,6 +305,18 @@ decrypted)", and DNS queries with name, type, count and first answer; it runs in
 can be cancelled), **Show in Finder** (Show in Explorer on Windows) and **Delete** (asks first; off
 while the device writes the file). Open a capture in Wireshark for the packets themselves.
 
+**Record a pcap file.** To capture a device that is already running, from now on: open the Traffic
+tab's **Raw capture** section and click **● Record**. While it records, the section shows a red dot,
+the time so far and the file's size (updated every second), and **Stop recording**. The emulator
+writes into a private temporary folder without spaces (its console can't take the space in
+"Application Support"); when you stop, the file moves to `captures/<device>-<yyyymmdd-hhmmss>.pcap`
+in the data folder, owner-only, and appears in the list, where **Summarize** and **Show in Finder**
+(Show in Explorer on Windows) work as for any capture; the `.pcap` opens in Wireshark. Stopping the
+device (or quitting) stops and saves a recording, and if the emulator dies, what it wrote is kept.
+Record is off, with the reason on hover, while the device isn't running, while it captures from
+boot (Start with capture), and for a device that was already running when the app started if its
+newest capture may still be written; stop and start it to record. One recording per device.
+
 **See an app's traffic.** Open the developer panel's **Traffic** tab and switch **Proxy** on (or
 click the **Proxy** button in the toolbar, ⌘⇧P, Ctrl+Shift+P; it is filled while the device is on
 the proxy). The tab shows the listener's port ("On · 127.0.0.1:<port>"); Android's global proxy
@@ -909,7 +921,11 @@ saves it first; if that isn't possible, the app says so.
 
 - **Recording needs a temporary folder without spaces.** The emulator's recorder can't take a path
   with spaces; on Windows profiles whose name contains a space, set `TEMP` to a folder without
-  spaces (macOS: `TMPDIR`). Screenshots are not affected.
+  spaces (macOS: `TMPDIR`). Screenshots are not affected. The same applies to **Record** in the
+  Raw capture section.
+- **What a capture sees.** Boot captures and Record use the emulator's own packet capture. Newer
+  emulators route Wi-Fi traffic through their network simulator, which this capture may not see;
+  if a capture misses an app's traffic, use the Traffic tab's proxy.
 - **File names use UTC.** Screenshot, recording and export names carry the time in UTC, not local time.
 - **Signing digest.** The Details card shows the digest PackageManager reports, not a hash of the
   signing certificate.

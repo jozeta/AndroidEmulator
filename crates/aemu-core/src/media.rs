@@ -161,11 +161,11 @@ pub(crate) async fn screenshot(core: SharedCore, id: String) -> Result<(), UserE
 }
 
 /// A fresh, private, whitespace-free folder for the console to record into
-/// (the console command can't carry spaces): `<temp>/aemu-rec-XXXXXX`,
+/// (the console command can't carry spaces): `<temp>/<prefix>XXXXXX`,
 /// created new (never an existing folder or link) and removed when dropped.
-fn staging_dir() -> Result<tempfile::TempDir, UserError> {
+pub(crate) fn staging_dir(prefix: &str) -> Result<tempfile::TempDir, UserError> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix("aemu-rec-");
+    builder.prefix(prefix);
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
     let dir = builder.tempdir().map_err(save_error)?;
@@ -199,7 +199,11 @@ pub(crate) fn verify_console(core: &SharedCore, id: &str, port: u16) -> Result<(
     }
 }
 
-async fn console(core: &SharedCore, id: &str, port: u16) -> Result<ConsoleClient, UserError> {
+pub(crate) async fn console(
+    core: &SharedCore,
+    id: &str,
+    port: u16,
+) -> Result<ConsoleClient, UserError> {
     verify_console(core, id, port)?;
     let home = core
         .console_token_home()
@@ -235,7 +239,7 @@ pub(crate) async fn start_recording(core: SharedCore, id: String) -> Result<(), 
             "",
         ));
     }
-    let dir = staging_dir()?;
+    let dir = staging_dir("aemu-rec-")?;
     let file = free_path(dir.path(), &format!("{id}-{}", timestamp()), "webm");
     let mut c = console(&core, &id, port).await?;
     c.start_recording(&file).await.map_err(|e| {
@@ -514,8 +518,8 @@ mod tests {
 
     #[test]
     fn staging_dirs_are_fresh_private_and_removed() {
-        let a = staging_dir().unwrap();
-        let b = staging_dir().unwrap();
+        let a = staging_dir("aemu-rec-").unwrap();
+        let b = staging_dir("aemu-rec-").unwrap();
         assert_ne!(a.path(), b.path());
         let name = a.path().file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("aemu-rec-"), "{name}");

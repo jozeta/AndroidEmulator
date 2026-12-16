@@ -1,6 +1,7 @@
-//! Raw captures of a device's traffic from boot (the emulator's
-//! `-tcpdump`): where the files go, listing them per device, summarising
-//! one off the runtime, revealing and deleting them.
+//! Raw captures of a device's traffic, from boot (the emulator's
+//! `-tcpdump`) or recorded on a running device (`capture_record.rs`): where
+//! the files go, listing them per device, summarising one off the runtime,
+//! revealing and deleting them.
 //!
 //! Every path from the UI is checked before use: it must name a regular
 //! `.pcap` file (not a link) directly inside `AppPaths::captures`, after
@@ -34,6 +35,13 @@ pub enum CaptureCommand {
     /// Delete the file (refused while its device writes it), then list the
     /// device's files again.
     Delete(PathBuf),
+    /// Start recording running device `id`'s packets (refused while it
+    /// records or captures from boot). Answered with
+    /// `Event::CaptureRecorder` and `Event::Captures`, or an error.
+    Record(String),
+    /// Stop device `id`'s recording and save it into the captures folder,
+    /// then list the device's files again.
+    StopRecording(String),
 }
 
 /// One capture file of a device.
@@ -71,7 +79,12 @@ fn file_safe(avd: &str) -> String {
 /// (its own offset: the caller passes local time). Only the name; see
 /// [`create_capture_file`] for the file.
 pub fn capture_path(paths: &AppPaths, avd: &str, now: OffsetDateTime) -> PathBuf {
-    paths.captures.join(format!(
+    paths.captures.join(file_name_for(avd, now))
+}
+
+/// `<avd>-<yyyymmdd-hhmmss>.pcap` for a capture started at `now`.
+pub(crate) fn file_name_for(avd: &str, now: OffsetDateTime) -> String {
+    format!(
         "{}-{:04}{:02}{:02}-{:02}{:02}{:02}.{EXT}",
         file_safe(avd),
         now.year(),
@@ -80,7 +93,7 @@ pub fn capture_path(paths: &AppPaths, avd: &str, now: OffsetDateTime) -> PathBuf
         now.hour(),
         now.minute(),
         now.second()
-    ))
+    )
 }
 
 /// The current local time (UTC if the offset isn't known).
@@ -168,11 +181,11 @@ pub(crate) fn checked(paths: &AppPaths, path: &Path) -> Result<PathBuf, UserErro
 #[derive(Debug, Default, Clone)]
 pub(crate) struct InUse {
     /// The file names that running devices of this app run write.
-    running: Vec<std::ffi::OsString>,
+    pub running: Vec<std::ffi::OsString>,
     /// Running devices whose capture isn't known (attached at startup: an
     /// earlier run may have started them with capture). Their newest file
     /// may still be written.
-    unknown: Vec<String>,
+    pub unknown: Vec<String>,
 }
 
 fn in_use(core: &SharedCore) -> InUse {
@@ -254,16 +267,26 @@ pub(crate) fn list_files(dir: &Path, device: &str, u: &InUse) -> Vec<CaptureFile
     files
 }
 
-/// Sends device `device`'s list (read off the runtime).
+/// Sends device `device`'s recorder state and list (read off the runtime).
 pub(crate) fn emit_list(core: &SharedCore, device: String) {
     let core = core.clone();
     tokio::spawn(async move {
         let dir = core.paths.captures.clone();
         let u = in_use(&core);
+        let rec = crate::capture_record::current(&core, &device);
         let d = device.clone();
-        let files = tokio::task::spawn_blocking(move || list_files(&dir, &d, &u))
-            .await
-            .unwrap_or_default();
+        let (recording, files) = tokio::task::spawn_blocking(move || {
+            (
+                crate::capture_record::status_of(rec),
+                list_files(&dir, &d, &u),
+            )
+        })
+        .await
+        .unwrap_or_default();
+        core.emit(Event::CaptureRecorder {
+            device: device.clone(),
+            recording,
+        });
         core.emit(Event::Captures { device, files });
     });
 }
@@ -314,6 +337,8 @@ pub(crate) fn handle(core: &SharedCore, cmd: CaptureCommand) {
             Err(e) => failed(core, path, e),
         },
         CaptureCommand::Delete(path) => delete(core, path),
+        CaptureCommand::Record(id) => crate::capture_record::record(core, id),
+        CaptureCommand::StopRecording(id) => crate::capture_record::stop_recording(core, id),
     }
 }
 

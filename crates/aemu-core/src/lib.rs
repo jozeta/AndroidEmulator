@@ -9,6 +9,7 @@
 
 mod backup_format;
 mod capture;
+mod capture_record;
 mod certs;
 mod commands;
 mod components;
@@ -56,6 +57,7 @@ pub use aemu_sdk::{
 };
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
 pub use capture::{CaptureCommand, CaptureFile, capture_path};
+pub use capture_record::PcapRecording;
 pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use commands::Command;
 pub use content::Content;
@@ -297,6 +299,12 @@ pub enum Event {
     Captures {
         device: String,
         files: Vec<CaptureFile>,
+    },
+    /// Device `device`'s pcap recording in progress (`None`: none), sent
+    /// before every `Captures` of the device (so also on start and stop).
+    CaptureRecorder {
+        device: String,
+        recording: Option<PcapRecording>,
     },
     /// The summary of the capture file at `path` (as the UI named it).
     CaptureSummary {

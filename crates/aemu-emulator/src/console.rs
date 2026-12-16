@@ -30,6 +30,12 @@ pub enum ConsoleCommand {
     ScreenRecordStart(PathBuf),
     /// `screenrecord stop`
     ScreenRecordStop,
+    /// `network capture start <file>`: the emulator writes the device's
+    /// packets to `file` (libpcap format), ending any capture in progress
+    /// (also one started with `-tcpdump`).
+    NetworkCaptureStart(PathBuf),
+    /// `network capture stop`: ends the capture in progress, if any.
+    NetworkCaptureStop,
     /// `avd name`
     AvdName,
     /// `kill`: the emulator exits at once (no clean shutdown).
@@ -41,21 +47,32 @@ impl ConsoleCommand {
     pub fn render(&self) -> Result<String, EmuError> {
         match self {
             ConsoleCommand::ScreenRecordStart(path) => {
-                let p = path.to_str().ok_or_else(|| {
-                    EmuError::InvalidArgument("recording path is not valid UTF-8".into())
-                })?;
-                if p.is_empty() || p.chars().any(|c| c.is_control() || c.is_whitespace()) {
-                    return Err(EmuError::InvalidArgument(
-                        "recording path is empty or has whitespace or control characters".into(),
-                    ));
-                }
-                Ok(format!("screenrecord start {p}"))
+                Ok(format!("screenrecord start {}", console_path(path)?))
             }
             ConsoleCommand::ScreenRecordStop => Ok("screenrecord stop".into()),
+            ConsoleCommand::NetworkCaptureStart(path) => {
+                Ok(format!("network capture start {}", console_path(path)?))
+            }
+            ConsoleCommand::NetworkCaptureStop => Ok("network capture stop".into()),
             ConsoleCommand::AvdName => Ok("avd name".into()),
             ConsoleCommand::Kill => Ok("kill".into()),
         }
     }
+}
+
+/// A file path as one console argument: UTF-8, not empty, no whitespace
+/// (an argument ends at a space) and no control characters (no second
+/// command can ride along on a newline).
+fn console_path(path: &Path) -> Result<&str, EmuError> {
+    let p = path
+        .to_str()
+        .ok_or_else(|| EmuError::InvalidArgument("recording path is not valid UTF-8".into()))?;
+    if p.is_empty() || p.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(EmuError::InvalidArgument(
+            "recording path is empty or has whitespace or control characters".into(),
+        ));
+    }
+    Ok(p)
 }
 
 /// Parses the text received so far. Returns `None` while the response is not
@@ -173,6 +190,20 @@ impl ConsoleClient {
             .map(|_| ())
     }
 
+    /// `network capture start <file>`
+    pub async fn start_capture(&mut self, file: &Path) -> Result<(), EmuError> {
+        self.command(&ConsoleCommand::NetworkCaptureStart(file.to_path_buf()))
+            .await
+            .map(|_| ())
+    }
+
+    /// `network capture stop`
+    pub async fn stop_capture(&mut self) -> Result<(), EmuError> {
+        self.command(&ConsoleCommand::NetworkCaptureStop)
+            .await
+            .map(|_| ())
+    }
+
     async fn send_line(&mut self, line: &str) -> Result<(), EmuError> {
         let mut data = Vec::with_capacity(line.len() + 2);
         data.extend_from_slice(line.as_bytes());
@@ -278,6 +309,33 @@ mod tests {
             "/tmp/a\tb",
         ] {
             let r = ConsoleCommand::ScreenRecordStart(PathBuf::from(bad)).render();
+            assert!(matches!(r, Err(EmuError::InvalidArgument(_))), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn network_capture_renders_and_rejects_bad_paths() {
+        assert_eq!(
+            ConsoleCommand::NetworkCaptureStart(PathBuf::from("/tmp/aemu-pcap-x/d.pcap"))
+                .render()
+                .unwrap(),
+            "network capture start /tmp/aemu-pcap-x/d.pcap"
+        );
+        assert_eq!(
+            ConsoleCommand::NetworkCaptureStop.render().unwrap(),
+            "network capture stop"
+        );
+        for bad in [
+            "/tmp/x\nkill",
+            "/tmp/x\rkill",
+            "",
+            "/tmp/\0x",
+            // The app's data folder on macOS: the space is refused; the
+            // caller records into a space-free staging folder instead.
+            "/Users/u/Library/Application Support/AndroidEmulator/captures/d.pcap",
+            "/tmp/a\tb",
+        ] {
+            let r = ConsoleCommand::NetworkCaptureStart(PathBuf::from(bad)).render();
             assert!(matches!(r, Err(EmuError::InvalidArgument(_))), "{bad:?}");
         }
     }

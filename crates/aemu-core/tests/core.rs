@@ -2303,4 +2303,246 @@ mod unix {
         assert!(files.is_empty(), "{files:?}");
         h.quit(true);
     }
+
+    /// A running spawned device that talks to a fake console and gRPC
+    /// server (no screen recording, no boot capture).
+    fn console_device() -> (
+        Harness,
+        String,
+        aemu_testkit::fake_console::FakeConsole,
+        tokio::runtime::Runtime,
+    ) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (grpc, _fake, _task) = rt.block_on(aemu_testkit::fake_grpc::start("tok"));
+        let (console, fake_console, _ctask) =
+            rt.block_on(aemu_testkit::fake_console::start("ctok"));
+        let mut h = Harness::new();
+        h.write_console_token("ctok");
+        let id = h.create("Phone");
+        h.start(h.options_with_ports(console, grpc));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+            capture: false,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        (h, id, fake_console, rt)
+    }
+
+    /// Waits for the recorder state of `id` that `pred` accepts.
+    fn wait_recorder(
+        h: &mut Harness,
+        id: &str,
+        what: &str,
+        pred: impl Fn(&Option<PcapRecording>) -> bool,
+    ) -> Option<PcapRecording> {
+        let want = id.to_string();
+        match h.wait_for(what, |e| {
+            matches!(e, Event::CaptureRecorder { device, recording }
+                if *device == want && pred(recording))
+        }) {
+            Event::CaptureRecorder { recording, .. } => recording,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The path of the `network capture start` the console received.
+    fn console_capture_path(
+        console: &aemu_testkit::fake_console::FakeConsole,
+    ) -> std::path::PathBuf {
+        let line = console
+            .commands()
+            .into_iter()
+            .find(|c| c.starts_with("network capture start "))
+            .expect("a network capture start");
+        std::path::PathBuf::from(line.trim_start_matches("network capture start "))
+    }
+
+    fn mode(p: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    fn fake_pcap() -> Vec<u8> {
+        let mut want = aemu_testkit::fake_console::FAKE_PCAP_HEADER.to_vec();
+        want.extend_from_slice(&aemu_testkit::fake_console::FAKE_PCAP_RECORD);
+        want
+    }
+
+    #[test]
+    fn recording_a_pcap_on_a_running_device() {
+        let (mut h, id, console, _rt) = console_device();
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        let rec = wait_recorder(&mut h, &id, "the recording", Option::is_some).unwrap();
+        assert!(rec.started > 0, "{rec:?}");
+        // The console got a private, space-free staging file outside the
+        // captures folder (the data folder may have a space in it).
+        let staging = console_capture_path(&console);
+        let text = staging.to_str().unwrap();
+        assert!(!text.contains(char::is_whitespace), "{text}");
+        assert!(!staging.starts_with(&h.paths.root), "{text}");
+        assert_eq!(mode(staging.parent().unwrap()), 0o700);
+        assert_eq!(mode(&staging), 0o600);
+        // A second Record is refused while one runs.
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        let e = h.wait_error("recording");
+        assert!(e.title.contains("Already recording"), "{e:?}");
+        assert_eq!(
+            console
+                .commands()
+                .iter()
+                .filter(|c| c.starts_with("network capture start"))
+                .count(),
+            1
+        );
+        // A list also reports the recording and the size so far.
+        h.send(Command::Capture(CaptureCommand::List(id.clone())));
+        let rec = wait_recorder(&mut h, &id, "the size", |r| {
+            r.as_ref().is_some_and(|r| r.size >= 24)
+        });
+        assert!(rec.is_some());
+        // Stop: the file lands in the captures folder, owner-only, and is
+        // listed as done.
+        h.send(Command::Capture(CaptureCommand::StopRecording(id.clone())));
+        wait_recorder(&mut h, &id, "the stop", Option::is_none);
+        let want = id.clone();
+        let e = h.wait_for("the list after the stop", |e| {
+            matches!(e, Event::Captures { device, files } if *device == want && files.len() == 1)
+        });
+        let Event::Captures { files, .. } = e else {
+            unreachable!()
+        };
+        let f = &files[0];
+        assert!(!f.running && !f.maybe_running, "{f:?}");
+        assert_eq!(f.path.parent(), Some(h.paths.captures.as_path()));
+        let name = f.path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&format!("{id}-")) && name.ends_with(".pcap"));
+        assert_eq!(mode(&f.path), 0o600);
+        assert_eq!(std::fs::read(&f.path).unwrap(), fake_pcap());
+        assert!(!staging.exists() && !staging.parent().unwrap().exists());
+        assert!(
+            console
+                .commands()
+                .contains(&"network capture stop".to_string())
+        );
+        // The saved file can be summarised.
+        h.send(Command::Capture(CaptureCommand::Summarize(f.path.clone())));
+        let want = f.path.clone();
+        h.wait_for(
+            "a summary",
+            |e| matches!(e, Event::CaptureSummary { path, .. } if *path == want),
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn stopping_a_device_saves_its_pcap_recording() {
+        let (mut h, id, console, _rt) = console_device();
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        wait_recorder(&mut h, &id, "the recording", Option::is_some);
+        h.send(Command::StopDevice(id.clone()));
+        h.wait_state(&id, |s| *s == RunState::Stopped);
+        let want = id.clone();
+        let done = move |e: &Event| {
+            matches!(e, Event::Captures { device, files } if *device == want
+                && files.len() == 1 && files.iter().all(|f| !f.running))
+        };
+        let e = match h.seen.iter().find(|e| done(e)) {
+            Some(e) => e.clone(),
+            None => h.wait_for("the saved capture", &done),
+        };
+        let Event::Captures { files, .. } = e else {
+            unreachable!()
+        };
+        assert_eq!(std::fs::read(&files[0].path).unwrap(), fake_pcap());
+        assert!(
+            console
+                .commands()
+                .contains(&"network capture stop".to_string())
+        );
+        h.quit(true);
+    }
+
+    #[test]
+    fn a_pcap_recording_is_kept_when_the_emulator_dies() {
+        let (mut h, id, _console, _rt) = console_device();
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        wait_recorder(&mut h, &id, "the recording", Option::is_some);
+        let pid = h.emulator_pid(&id);
+        // SAFETY: a plain signal to the fake emulator script this test runs.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        h.wait_state(&id, |s| matches!(s, RunState::Failed(_)));
+        let want = id.clone();
+        let saved = move |e: &Event| matches!(e, Event::Captures { device, files } if *device == want && files.len() == 1);
+        let e = match h.seen.iter().find(|e| saved(e)) {
+            Some(e) => e.clone(),
+            None => h.wait_for("the kept capture", &saved),
+        };
+        let Event::Captures { files, .. } = e else {
+            unreachable!()
+        };
+        // Only the header was written before the emulator died.
+        assert_eq!(
+            std::fs::read(&files[0].path).unwrap(),
+            aemu_testkit::fake_console::FAKE_PCAP_HEADER
+        );
+        assert_eq!(mode(&files[0].path), 0o600);
+        h.quit(true);
+    }
+
+    #[test]
+    fn record_is_refused_on_a_stopped_device() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        let e = h.wait_error("running");
+        assert!(!e.title.is_empty());
+        wait_recorder(&mut h, &id, "the recorder state", Option::is_none);
+        h.quit(true);
+    }
+
+    #[test]
+    fn record_is_refused_while_a_boot_capture_runs() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options_logging_argv());
+        start_capture(&mut h, &id);
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        let e = h.wait_error("capturing");
+        assert!(e.title.contains("already capturing"), "{e:?}");
+        wait_recorder(&mut h, &id, "the recorder state", Option::is_none);
+        h.quit(true);
+    }
+
+    #[test]
+    fn record_is_refused_while_an_attached_capture_may_run() {
+        let a = Attached::prepared(&[], 0.0, |h, id| {
+            let p = h.paths.captures.join(format!("{id}-20261215-100000.pcap"));
+            std::fs::write(p, b"").unwrap();
+        });
+        let mut a = a;
+        let id = a.id.clone();
+        a.h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        let e = a.h.wait_error("capturing");
+        assert!(e.title.contains("may already be capturing"), "{e:?}");
+        a.end();
+    }
+
+    #[test]
+    fn a_failed_record_start_leaves_nothing_behind() {
+        let (mut h, id, console, _rt) = console_device();
+        console
+            .fail_capture_start
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.send(Command::Capture(CaptureCommand::Record(id.clone())));
+        let e = h.wait_error("recording packets");
+        assert!(e.title.contains("Couldn't start"), "{e:?}");
+        wait_recorder(&mut h, &id, "the recorder state", Option::is_none);
+        let staging = console_capture_path(&console);
+        assert!(!staging.parent().unwrap().exists());
+        assert!(listed(&mut h, &id).is_empty());
+        h.quit(true);
+    }
 }

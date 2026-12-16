@@ -1,0 +1,401 @@
+//! Recording a pcap file on a device that is already running, with the
+//! emulator console's `network capture start <file>` / `network capture
+//! stop` (a boot capture uses `-tcpdump` instead, see `capture.rs`).
+//!
+//! A console argument can't hold a space, and the data folder on macOS
+//! (`~/Library/Application Support/…`) has one. So, like a screen
+//! recording, the emulator writes into a fresh, private, space-free
+//! staging folder (`<temp>/aemu-pcap-XXXXXX`, 0700, file pre-created 0600);
+//! when the recording stops (by the user, with the device, or because the
+//! emulator died) the file is moved into `AppPaths::captures` under a newly
+//! reserved, owner-only `<avd>-<yyyymmdd-hhmmss>.pcap` and listed.
+//!
+//! One capture per device: the console's start would silently end a boot
+//! capture, so Record is refused while one runs (or may run).
+
+use crate::Event;
+use crate::capture::{InUse, create_capture_file, emit_list, file_name_for, list_files};
+use crate::media::{console, staging_dir};
+use crate::state::{SharedCore, not_running, uerr};
+use aemu_emulator::RunState;
+use aemu_sdk::UserError;
+use std::path::{Path, PathBuf};
+use time::OffsetDateTime;
+
+/// A pcap recording in progress (state of a running device).
+pub(crate) struct PcapRec {
+    /// Held only so the staging folder lives as long as the recording;
+    /// dropping it removes the folder and anything left in it.
+    pub _dir: tempfile::TempDir,
+    /// The file the emulator writes.
+    pub file: PathBuf,
+    /// When it started (local time), for the final file name.
+    pub started: OffsetDateTime,
+}
+
+/// A recording in progress, as the UI sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcapRecording {
+    /// Start, Unix seconds.
+    pub started: i64,
+    /// Bytes written so far.
+    pub size: u64,
+}
+
+/// The device's recording (path and start) for [`status_of`].
+pub(crate) fn current(core: &SharedCore, id: &str) -> Option<(PathBuf, i64)> {
+    core.live().get(id).and_then(|l| {
+        l.pcap
+            .as_ref()
+            .map(|p| (p.file.clone(), p.started.unix_timestamp()))
+    })
+}
+
+/// Reads the size of a recording (blocking: a file system call).
+pub(crate) fn status_of(rec: Option<(PathBuf, i64)>) -> Option<PcapRecording> {
+    rec.map(|(file, started)| PcapRecording {
+        started,
+        size: std::fs::symlink_metadata(&file)
+            .map(|m| m.len())
+            .unwrap_or(0),
+    })
+}
+
+/// `CaptureCommand::Record`: starts a recording in the background; a
+/// refusal or failure is reported as an error. The device's recorder state
+/// and captures are sent either way.
+pub(crate) fn record(core: &SharedCore, id: String) {
+    let core = core.clone();
+    tokio::spawn(async move {
+        if let Err(e) = start(&core, &id).await {
+            core.error(e);
+        }
+        emit_list(&core, id);
+    });
+}
+
+/// `CaptureCommand::StopRecording`: stops and saves in the background.
+pub(crate) fn stop_recording(core: &SharedCore, id: String) {
+    let core = core.clone();
+    tokio::spawn(async move {
+        if let Err(e) = stop(&core, &id).await {
+            core.error(e);
+        }
+        emit_list(&core, id);
+    });
+}
+
+/// Why the device can't record now, or its console port.
+fn may_start(core: &SharedCore, id: &str) -> Result<(u16, bool), UserError> {
+    let live = core.live();
+    let Some(l) = live.get(id).filter(|l| l.state == RunState::Running) else {
+        return Err(not_running(id));
+    };
+    if l.pcap.is_some() {
+        return Err(uerr(
+            "Already recording packets",
+            "Stop the current recording first.",
+            "",
+        ));
+    }
+    if l.capture.is_some() {
+        return Err(uerr(
+            "This device is already capturing from boot",
+            "That capture ends when the device stops. Stop the device to record \
+             a new capture.",
+            "",
+        ));
+    }
+    let port = l.console_port.ok_or_else(|| not_running(id))?;
+    Ok((port, l.capture_known))
+}
+
+async fn start(core: &SharedCore, id: &str) -> Result<(), UserError> {
+    let (port, known) = may_start(core, id)?;
+    if !known {
+        // Attached at startup: an earlier run may have started it with
+        // capture. Its newest file is then possibly still written.
+        let dir = core.paths.captures.clone();
+        let mut u = InUse::default();
+        u.unknown.push(id.to_string());
+        let device = id.to_string();
+        let maybe = tokio::task::spawn_blocking(move || {
+            list_files(&dir, &device, &u)
+                .first()
+                .is_some_and(|f| f.maybe_running)
+        })
+        .await
+        .unwrap_or(true);
+        if maybe {
+            return Err(uerr(
+                "This device may already be capturing",
+                "It was already running when the app started, maybe with capture. \
+                 Stop the device and start it again to record.",
+                "",
+            ));
+        }
+    }
+    let started = crate::capture::local_now();
+    let dir = staging_dir("aemu-pcap-")?;
+    let file = dir.path().join(file_name_for(id, started));
+    aemu_platform::create_private_file(&file).map_err(|e| {
+        uerr(
+            "Couldn't start recording packets",
+            "Check that the temporary folder is writable.",
+            e.to_string(),
+        )
+    })?;
+    // Registered before the console is asked, so a second Record is
+    // refused at once; taken back if the start fails.
+    {
+        let mut live = core.live();
+        match live.get_mut(id) {
+            Some(l) if l.state == RunState::Running && l.pcap.is_none() => {
+                l.pcap = Some(PcapRec {
+                    _dir: dir,
+                    file: file.clone(),
+                    started,
+                });
+            }
+            Some(l) if l.pcap.is_some() => {
+                return Err(uerr(
+                    "Already recording packets",
+                    "Stop the current recording first.",
+                    "",
+                ));
+            }
+            _ => return Err(not_running(id)),
+        }
+    }
+    let result = match console(core, id, port).await {
+        Ok(mut c) => c.start_capture(&file).await.map_err(|e| e.to_string()),
+        Err(e) => Err(format!("{}: {}", e.title, e.details)),
+    };
+    let mut live = core.live();
+    let mine = live
+        .get_mut(id)
+        .filter(|l| l.pcap.as_ref().is_some_and(|p| p.file == file));
+    match (result, mine) {
+        (Ok(()), Some(l)) => {
+            // The console's start ends any capture that ran, so what this
+            // device captures is known from here on.
+            l.capture_known = true;
+            tracing::info!("packet recording of {id} started");
+            Ok(())
+        }
+        // The device stopped meanwhile; its stop saved what there is.
+        (Ok(()), None) => Ok(()),
+        (Err(details), mine) => {
+            // Removes the staging folder (after the lock is let go).
+            let taken = mine.and_then(|l| l.pcap.take());
+            drop(live);
+            drop(taken);
+            Err(uerr(
+                "Couldn't start recording packets",
+                "Try again in a moment.",
+                details,
+            ))
+        }
+    }
+}
+
+async fn stop(core: &SharedCore, id: &str) -> Result<(), UserError> {
+    let Some(port) = core
+        .live()
+        .get(id)
+        .filter(|l| l.pcap.is_some())
+        .map(|l| l.console_port)
+    else {
+        // Already saved by another path (a device stop that raced).
+        return Ok(());
+    };
+    let port = port.ok_or_else(|| not_running(id))?;
+    let stopped = match console(core, id, port).await {
+        Ok(mut c) => c.stop_capture().await.map_err(|e| e.to_string()),
+        Err(e) => Err(format!("{}: {}", e.title, e.details)),
+    };
+    // Whoever takes the recording out of the state saves it.
+    let rec = core.live().get_mut(id).and_then(|l| l.pcap.take());
+    match (stopped, rec) {
+        (_, None) => Ok(()),
+        (Ok(()), Some(rec)) => save(core, id, rec).await,
+        (Err(details), Some(rec)) => {
+            // Still writing: put it back so a later stop (or the device's)
+            // saves it.
+            if let Some(l) = core.live().get_mut(id)
+                && l.pcap.is_none()
+            {
+                l.pcap = Some(rec);
+            }
+            Err(uerr(
+                "Couldn't stop recording packets",
+                "Try again in a moment. Stopping the device also saves the recording.",
+                details,
+            ))
+        }
+    }
+}
+
+/// Before a device stops (or is left running at quit): ends a recording in
+/// progress and saves it.
+pub(crate) async fn save_before_stop(core: &SharedCore, id: &str) {
+    let Some(port) = core
+        .live()
+        .get(id)
+        .filter(|l| l.pcap.is_some())
+        .map(|l| l.console_port)
+    else {
+        return;
+    };
+    let stopped = match port {
+        Some(port) => match console(core, id, port).await {
+            Ok(mut c) => c.stop_capture().await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.details),
+        },
+        None => Err("no console port".into()),
+    };
+    if let Err(e) = stopped {
+        // The file is kept anyway: a pcap cut short is still readable.
+        tracing::warn!("network capture stop of {id} failed: {e}");
+    }
+    let rec = core.live().get_mut(id).and_then(|l| l.pcap.take());
+    if let Some(rec) = rec
+        && let Err(e) = save(core, id, rec).await
+    {
+        core.error(e);
+    }
+    emit_list(core, id.to_string());
+}
+
+/// The emulator is gone (it exited or died): keeps what it wrote.
+pub(crate) fn keep_after_exit(core: &SharedCore, id: &str, rec: PcapRec) {
+    let core = core.clone();
+    let id = id.to_string();
+    tokio::spawn(async move {
+        if let Err(e) = save(&core, &id, rec).await {
+            core.error(e);
+        }
+        emit_list(&core, id);
+    });
+}
+
+/// Moves the recording into the captures folder under a new, owner-only
+/// name; the staging folder goes with `rec`.
+async fn save(core: &SharedCore, id: &str, rec: PcapRec) -> Result<(), UserError> {
+    let paths = core.paths.clone();
+    let device = id.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        let target = create_capture_file(&paths, &device, rec.started)?;
+        if let Err(e) = move_into(&rec.file, &target) {
+            let _ = std::fs::remove_file(&target);
+            return Err(e);
+        }
+        drop(rec);
+        Ok::<_, std::io::Error>(target)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))
+    .and_then(|r| r);
+    match result {
+        Ok(target) => {
+            tracing::info!("packet recording of {id} saved");
+            core.emit(Event::Saved {
+                what: "Packet capture".into(),
+                path: target,
+            });
+            Ok(())
+        }
+        Err(e) => Err(uerr(
+            format!(
+                "The packet recording of {} couldn't be saved",
+                core.name_of(id)
+            ),
+            "Check that the app's data folder is writable.",
+            e.to_string(),
+        )),
+    }
+}
+
+/// Moves regular file `from` (never a link) onto `to`, a file this app
+/// just reserved, by rename or, across volumes, by copying into it; then
+/// makes `to` owner-only (0600), whatever mode the emulator gave `from`.
+pub(crate) fn move_into(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(from)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", from.display()),
+        ));
+    }
+    if std::fs::rename(from, to).is_err() {
+        let mut src = open_no_follow(from, false)?;
+        let mut dst = open_no_follow(to, true)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        std::fs::remove_file(from)?;
+    }
+    let f = open_no_follow(to, false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    drop(f);
+    Ok(())
+}
+
+/// Opens a regular file without following a link: to read, or to write
+/// over (truncated, never created).
+fn open_no_follow(path: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    if write {
+        open.write(true).truncate(true);
+    } else {
+        open.read(true);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
+    let f = open.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_recording_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("a.pcap");
+        let to = tmp.path().join("b.pcap");
+        std::fs::write(&from, b"pcap").unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o644)).unwrap();
+        aemu_platform::create_private_file(&to).unwrap();
+        move_into(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"pcap");
+        let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_never_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.pcap");
+        std::fs::write(&real, b"x").unwrap();
+        let from = tmp.path().join("link.pcap");
+        std::os::unix::fs::symlink(&real, &from).unwrap();
+        let to = tmp.path().join("b.pcap");
+        aemu_platform::create_private_file(&to).unwrap();
+        assert!(move_into(&from, &to).is_err());
+        assert!(std::fs::symlink_metadata(&from).is_ok());
+    }
+}

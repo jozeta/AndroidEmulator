@@ -465,6 +465,7 @@ impl ViewState {
             | Event::SessionLoaded { .. }
             | Event::BodyDecoded { .. }
             | Event::Captures { .. }
+            | Event::CaptureRecorder { .. }
             | Event::CaptureSummary { .. }
             | Event::CaptureFailed { .. } => {
                 // Several changes in a batch need one repaint.
@@ -1193,6 +1194,22 @@ mod tests {
         assert!(matches!(
             s.window_events[0],
             WindowEvent::Traffic(Event::FlowsChanged)
+        ));
+    }
+
+    #[test]
+    fn a_pcap_recorder_state_reaches_the_traffic_tabs() {
+        let mut s = ViewState::new();
+        s.apply(Event::CaptureRecorder {
+            device: "d".into(),
+            recording: Some(aemu_core::PcapRecording {
+                started: 1,
+                size: 24,
+            }),
+        });
+        assert!(matches!(
+            s.window_events.as_slice(),
+            [WindowEvent::Traffic(Event::CaptureRecorder { device, .. })] if device == "d"
         ));
     }
 }

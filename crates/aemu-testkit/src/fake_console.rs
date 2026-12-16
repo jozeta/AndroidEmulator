@@ -1,6 +1,8 @@
 //! An in-process fake emulator console: checks the auth token, records the
 //! command lines it receives and acts on `screenrecord` like the emulator
-//! (the recording file is written when the recording stops).
+//! (the recording file is written when the recording stops) and on
+//! `network capture` (the pcap header is written at the start, one packet
+//! at the stop).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -11,6 +13,18 @@ use tokio::net::TcpListener;
 /// What the fake writes into a recording when it stops.
 pub const FAKE_WEBM: &[u8] = b"\x1a\x45\xdf\xa3fake-webm";
 
+/// A little-endian pcap header (Ethernet), as `network capture start`
+/// writes it.
+pub const FAKE_PCAP_HEADER: [u8; 24] = [
+    0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 1, 0, 0, 0,
+];
+
+/// One pcap record (an Ethernet frame of 14 zero-filled bytes), appended
+/// when the capture stops.
+pub const FAKE_PCAP_RECORD: [u8; 30] = [
+    1, 0, 0, 0, 0, 0, 0, 0, 14, 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
 const BANNER: &[u8] = b"Android Console: Authentication required\r\n\
 Android Console: type 'auth <auth_token>' to authenticate\r\n\
 \r\n\
@@ -20,6 +34,9 @@ OK\r\n";
 pub struct FakeConsole {
     log: Arc<Mutex<Vec<String>>>,
     recording: Arc<Mutex<Option<PathBuf>>>,
+    capture: Arc<Mutex<Option<PathBuf>>>,
+    /// When set, `network capture start` fails and writes nothing.
+    pub fail_capture_start: Arc<AtomicBool>,
     /// When set, `screenrecord stop` fails and nothing is written.
     pub fail_stop: Arc<AtomicBool>,
     /// Milliseconds `screenrecord stop` waits before it is handled, so tests
@@ -40,6 +57,11 @@ impl FakeConsole {
         self.stops_received.load(Ordering::SeqCst)
     }
 
+    /// The file `network capture start` writes now, if any.
+    pub fn capture_file(&self) -> Option<PathBuf> {
+        self.capture.lock().ok().and_then(|c| c.clone())
+    }
+
     /// How many `auth ...` lines were received, right or wrong.
     pub fn auth_attempts(&self) -> usize {
         self.auths.load(Ordering::SeqCst)
@@ -52,6 +74,26 @@ impl FakeConsole {
         if let Some(path) = line.strip_prefix("screenrecord start ") {
             if let Ok(mut r) = self.recording.lock() {
                 *r = Some(PathBuf::from(path));
+            }
+        } else if let Some(path) = line.strip_prefix("network capture start ") {
+            if self.fail_capture_start.load(Ordering::SeqCst) {
+                return b"KO: could not start capture: Permission denied\r\n";
+            }
+            // Like the emulator: the file is opened for writing (truncated),
+            // a capture in progress is ended first.
+            if std::fs::write(path, FAKE_PCAP_HEADER).is_err() {
+                return b"KO: could not start capture: No such file or directory\r\n";
+            }
+            if let Ok(mut c) = self.capture.lock() {
+                *c = Some(PathBuf::from(path));
+            }
+        } else if line == "network capture stop" {
+            // No error when nothing runs, like the emulator.
+            if let Some(p) = self.capture.lock().ok().and_then(|mut c| c.take()) {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&p) {
+                    let _ = f.write_all(&FAKE_PCAP_RECORD);
+                }
             }
         } else if line == "screenrecord stop" {
             if self.fail_stop.load(Ordering::SeqCst) {

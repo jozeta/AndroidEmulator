@@ -129,6 +129,8 @@ pub(crate) struct Live {
     /// This app started the run, so `capture` is known (an attached
     /// device may have been started with capture by an earlier run).
     pub capture_known: bool,
+    /// The pcap recording in progress (started on the running device).
+    pub pcap: Option<crate::capture_record::PcapRec>,
 }
 
 /// A running transfer: the way to cancel it and the key of the action for
@@ -223,6 +225,7 @@ impl Live {
             db_copies: Vec::new(),
             capture: None,
             capture_known: false,
+            pcap: None,
         }
     }
 

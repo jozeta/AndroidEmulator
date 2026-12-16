@@ -1,8 +1,10 @@
-//! The Traffic tab's Raw capture section: a device's capture files (made by
-//! Start with capture), newest first, with Summarize, Show in Finder and
-//! Delete; and the summary of one file in two tables, conversations and
-//! DNS queries. The tab places it (`CaptureView::ui`) and passes it the
-//! core's capture events (`CaptureView::on_event`).
+//! The Traffic tab's Raw capture section: Record (a pcap of a running
+//! device's packets from now on, with a red dot, the time and the size
+//! while it records, and Stop recording); a device's capture files (made
+//! by Start with capture or Record), newest first, with Summarize, Show in
+//! Finder and Delete; and the summary of one file in two tables,
+//! conversations and DNS queries. The tab places it (`CaptureView::ui`) and
+//! passes it the core's capture events (`CaptureView::on_event`).
 //!
 //! Capture contents are untrusted: DNS names, endpoints and errors are drawn
 //! as plain, truncated labels only.
@@ -13,8 +15,8 @@ use crate::library::START_WITH_CAPTURE;
 use crate::model::{Availability, format_bytes};
 use crate::widgets::{REVEAL_LABEL, action_button, muted, truncate};
 use aemu_core::{
-    CaptureCommand, CaptureFile, Command, Conversation, DnsQuery, Endpoint, Event, Proto, Summary,
-    sanitize_line,
+    CaptureCommand, CaptureFile, Command, Conversation, DnsQuery, Endpoint, Event, PcapRecording,
+    Proto, Summary, sanitize_line,
 };
 use egui::{Id, Label, RichText, Ui, vec2};
 use std::path::{Path, PathBuf};
@@ -53,6 +55,22 @@ const RUNNING_SUMMARIZE: &str = "The device is still writing this capture";
 /// A file whose device was already running when the app started: it may
 /// still be written.
 pub const MAYBE_RECORDING: &str = "May still be recording; stop the device first";
+/// Starts a pcap recording of the running device.
+pub const RECORD: &str = "Record";
+/// Ends the pcap recording and saves it.
+pub const STOP_RECORDING: &str = "Stop recording";
+/// The red dot by Record and by a recording in progress.
+pub const RECORD_DOT: &str = "\u{25CF}";
+pub const RECORD_NOT_RUNNING: &str = "Start the device to record its packets";
+pub const RECORD_BOOT_CAPTURE: &str =
+    "This device is capturing from boot; that capture ends when the device stops";
+pub const RECORD_MAYBE_CAPTURING: &str =
+    "This device may already be capturing; stop it and start it again to record";
+pub const RECORD_PENDING: &str = "Waiting for the emulator…";
+const RECORD_HOVER: &str = "Record this device's packets from now on into a .pcap file \
+     (opens in Wireshark)";
+/// Seconds between size updates of a recording.
+const POLL_SECS: f64 = 1.0;
 const NAME_CHARS: usize = 120;
 const DNS_CHARS: usize = 120;
 
@@ -169,8 +187,56 @@ pub fn summarize_availability(f: &CaptureFile) -> Availability {
     }
 }
 
+/// Whether Record can start a recording now: the device runs, nothing
+/// else captures (a boot capture's file is `running`; one of a device
+/// attached at startup may be), and no Record or Stop is on its way.
+pub fn record_availability(running: bool, files: &[CaptureFile], pending: bool) -> Availability {
+    if !running {
+        Err(RECORD_NOT_RUNNING)
+    } else if files.iter().any(|f| f.running) {
+        Err(RECORD_BOOT_CAPTURE)
+    } else if files.iter().any(|f| f.maybe_running) {
+        Err(RECORD_MAYBE_CAPTURING)
+    } else if pending {
+        Err(RECORD_PENDING)
+    } else {
+        Ok(())
+    }
+}
+
+/// `Recording 01:15 · 2.0 KB` for a recording at Unix second `now`.
+pub fn recording_line(rec: &PcapRecording, now: i64) -> String {
+    let secs = (now - rec.started).max(0);
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    let time = if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    };
+    format!("Recording {time} · {}", format_bytes(rec.size))
+}
+
+/// Whether a recording's size is due to be asked for again (`last`: when
+/// it last was, in egui seconds; unset right after the core's answer).
+pub fn poll_due(last: Option<f64>, now: f64) -> bool {
+    last.is_some_and(|l| now - l >= POLL_SECS)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Default)]
 pub struct CaptureView {
+    /// The device's pcap recording in progress (as the core last said).
+    recording: Option<PcapRecording>,
+    /// Record or Stop recording was sent; waiting for the core's answer.
+    record_pending: bool,
+    /// When the recording's size was last asked for (egui seconds).
+    last_poll: Option<f64>,
     files: Vec<CaptureFile>,
     /// The core answered a list request.
     loaded: bool,
@@ -196,6 +262,11 @@ impl CaptureView {
     #[cfg(test)]
     pub fn files(&self) -> &[CaptureFile] {
         &self.files
+    }
+
+    #[cfg(test)]
+    pub fn recording(&self) -> Option<PcapRecording> {
+        self.recording
     }
 
     #[cfg(test)]
@@ -231,6 +302,14 @@ impl CaptureView {
     pub fn on_event(&mut self, device: &str, event: &Event) {
         match event {
             Event::Captures { device: d, files } if d == device => self.set_files(files.clone()),
+            Event::CaptureRecorder {
+                device: d,
+                recording,
+            } if d == device => {
+                self.recording = *recording;
+                self.record_pending = false;
+                self.last_poll = None;
+            }
             Event::CaptureSummary { path, summary } if self.summarizing.as_ref() == Some(path) => {
                 self.summarizing = None;
                 self.error = None;
@@ -267,14 +346,16 @@ impl CaptureView {
         out.push(Command::Capture(CaptureCommand::Cancel));
     }
 
-    /// The section's contents (the Traffic tab draws its title): Refresh,
-    /// the files with their buttons, then the summary.
-    pub fn ui(&mut self, ui: &mut Ui, device: &str, out: &mut Vec<Command>) {
+    /// The section's contents (the Traffic tab draws its title): Record
+    /// (or the recording in progress) and Refresh, the files with their
+    /// buttons, then the summary. `running`: the device runs.
+    pub fn ui(&mut self, ui: &mut Ui, device: &str, running: bool, out: &mut Vec<Command>) {
         if !self.requested {
             self.requested = true;
             out.push(Command::Capture(CaptureCommand::List(device.to_string())));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            self.recorder_ui(ui, device, running, out);
             if ui
                 .small_button("Refresh")
                 .on_hover_text("List this device's captures again")
@@ -299,8 +380,8 @@ impl CaptureView {
             muted(
                 ui,
                 format!(
-                    "No captures yet. To record this device's raw traffic from boot, stop it \
-                     and choose {START_WITH_CAPTURE}."
+                    "No captures yet. {RECORD} saves this device's packets from now on. To \
+                     capture from boot, stop the device and choose {START_WITH_CAPTURE}."
                 ),
             );
             return;
@@ -312,6 +393,55 @@ impl CaptureView {
         }
         ui.add_space(6.0);
         self.summary_ui(ui, out);
+    }
+
+    /// Record, or the red dot, time, size and Stop recording of the
+    /// recording in progress (its size is asked for about once a second).
+    fn recorder_ui(&mut self, ui: &mut Ui, device: &str, running: bool, out: &mut Vec<Command>) {
+        let red = crate::theme::palette_of(ui).bad_text;
+        let Some(rec) = self.recording else {
+            let available = record_availability(running, &self.files, self.record_pending);
+            ui.label(RichText::new(RECORD_DOT).color(if available.is_ok() {
+                red
+            } else {
+                ui.visuals().weak_text_color()
+            }));
+            let response = ui.add_enabled(available.is_ok(), egui::Button::new(RECORD));
+            match available {
+                Ok(()) => {
+                    if response.on_hover_text(RECORD_HOVER).clicked() {
+                        self.record_pending = true;
+                        out.push(Command::Capture(CaptureCommand::Record(device.to_string())));
+                    }
+                }
+                Err(reason) => {
+                    response.on_disabled_hover_text(reason);
+                }
+            }
+            return;
+        };
+        let now = ui.input(|i| i.time);
+        if self.last_poll.is_none() {
+            self.last_poll = Some(now);
+        } else if poll_due(self.last_poll, now) {
+            self.last_poll = Some(now);
+            out.push(Command::Capture(CaptureCommand::List(device.to_string())));
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(POLL_SECS));
+        ui.label(RichText::new(RECORD_DOT).color(red));
+        ui.label(RichText::new(recording_line(&rec, unix_now())).color(red));
+        let stop = if self.record_pending {
+            Err(RECORD_PENDING)
+        } else {
+            Ok(())
+        };
+        if action_button(ui, STOP_RECORDING, stop) {
+            self.record_pending = true;
+            out.push(Command::Capture(CaptureCommand::StopRecording(
+                device.to_string(),
+            )));
+        }
     }
 
     fn file_row(&mut self, ui: &mut Ui, f: &CaptureFile, out: &mut Vec<Command>) {
@@ -474,15 +604,25 @@ mod tests {
         }
     }
 
-    /// One pass of the section; returns its commands and the texts drawn.
+    /// One pass of the section of a running device; returns its commands
+    /// and the texts drawn.
     fn pass(
         ctx: &egui::Context,
         v: &mut CaptureView,
         events: Vec<egui::Event>,
     ) -> (Vec<Command>, Vec<(String, egui::Rect)>) {
+        pass_with(ctx, v, true, events)
+    }
+
+    fn pass_with(
+        ctx: &egui::Context,
+        v: &mut CaptureView,
+        running: bool,
+        events: Vec<egui::Event>,
+    ) -> (Vec<Command>, Vec<(String, egui::Rect)>) {
         let mut out = vec![];
         let input = table::testing::input((900.0, 900.0), events);
-        let mut output = ctx.run_ui(input, |ui| v.ui(ui, "d", &mut out));
+        let mut output = ctx.run_ui(input, |ui| v.ui(ui, "d", running, &mut out));
         output.textures_delta.clear();
         let texts = output
             .shapes
@@ -498,10 +638,144 @@ mod tests {
     }
 
     fn click(ctx: &egui::Context, v: &mut CaptureView, at: egui::Pos2) -> Vec<Command> {
+        click_with(ctx, v, true, at)
+    }
+
+    fn click_with(
+        ctx: &egui::Context,
+        v: &mut CaptureView,
+        running: bool,
+        at: egui::Pos2,
+    ) -> Vec<Command> {
         let [down, up] = table::testing::click_at(at);
-        let mut out = pass(ctx, v, down).0;
-        out.extend(pass(ctx, v, up).0);
+        let mut out = pass_with(ctx, v, running, down).0;
+        out.extend(pass_with(ctx, v, running, up).0);
         out
+    }
+
+    fn recorder(v: &mut CaptureView, device: &str, recording: Option<PcapRecording>) {
+        v.on_event(
+            "d",
+            &Event::CaptureRecorder {
+                device: device.into(),
+                recording,
+            },
+        );
+    }
+
+    fn rect_of(texts: &[(String, egui::Rect)], label: &str) -> egui::Rect {
+        texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+            .1
+    }
+
+    #[test]
+    fn record_is_off_with_a_reason_unless_the_device_runs_without_capture() {
+        let none: Vec<CaptureFile> = vec![];
+        assert_eq!(
+            record_availability(false, &none, false),
+            Err(RECORD_NOT_RUNNING)
+        );
+        assert_eq!(record_availability(true, &none, false), Ok(()));
+        assert_eq!(record_availability(true, &none, true), Err(RECORD_PENDING));
+        let boot = file("d-20261216-100000.pcap", 300, true);
+        assert_eq!(
+            record_availability(true, std::slice::from_ref(&boot), false),
+            Err(RECORD_BOOT_CAPTURE)
+        );
+        let mut maybe = file("d-20261216-100000.pcap", 300, false);
+        maybe.maybe_running = true;
+        assert_eq!(
+            record_availability(true, &[maybe], false),
+            Err(RECORD_MAYBE_CAPTURING)
+        );
+        let done = file("d-20261215-100000.pcap", 200, false);
+        assert_eq!(record_availability(true, &[done], false), Ok(()));
+
+        // A stopped device's Record does nothing.
+        let ctx = egui::Context::default();
+        let mut v = CaptureView::new();
+        pass_with(&ctx, &mut v, false, vec![]);
+        listed(&mut v, vec![]);
+        let (_, texts) = pass_with(&ctx, &mut v, false, vec![]);
+        let at = rect_of(&texts, RECORD).center();
+        assert!(click_with(&ctx, &mut v, false, at).is_empty());
+        // Nor while the device captures from boot.
+        listed(&mut v, vec![boot]);
+        let (_, texts) = pass(&ctx, &mut v, vec![]);
+        assert!(click(&ctx, &mut v, rect_of(&texts, RECORD).center()).is_empty());
+    }
+
+    #[test]
+    fn record_then_stop_recording() {
+        let ctx = egui::Context::default();
+        let mut v = CaptureView::new();
+        pass(&ctx, &mut v, vec![]);
+        listed(&mut v, vec![]);
+        let (_, texts) = pass(&ctx, &mut v, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == RECORD_DOT), "{texts:?}");
+        let at = rect_of(&texts, RECORD).center();
+        let out = click(&ctx, &mut v, at);
+        assert!(
+            matches!(out.as_slice(), [Command::Capture(CaptureCommand::Record(d))] if d == "d"),
+            "{out:?}"
+        );
+        // Once only, until the core answers.
+        assert!(click(&ctx, &mut v, at).is_empty());
+        // Another device's recording is not this one's.
+        let rec = PcapRecording {
+            started: 1_000,
+            size: 2048,
+        };
+        recorder(&mut v, "other", Some(rec));
+        assert_eq!(v.recording(), None);
+        recorder(&mut v, "d", Some(rec));
+        assert_eq!(v.recording(), Some(rec));
+        let (_, texts) = pass(&ctx, &mut v, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == RECORD_DOT), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t.starts_with("Recording ") && t.ends_with(&format_bytes(2048))),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|(t, _)| t == RECORD), "{texts:?}");
+        let at = rect_of(&texts, STOP_RECORDING).center();
+        let out = click(&ctx, &mut v, at);
+        assert!(
+            matches!(out.as_slice(), [Command::Capture(CaptureCommand::StopRecording(d))] if d == "d"),
+            "{out:?}"
+        );
+        assert!(click(&ctx, &mut v, at).is_empty(), "once only");
+        // Stopped: Record again, and the saved file is listed with its
+        // Summarize and Show in Finder.
+        recorder(&mut v, "d", None);
+        listed(&mut v, vec![file("d-20261216-100000.pcap", 300, false)]);
+        let (_, texts) = pass(&ctx, &mut v, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == RECORD), "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == "Summarize"), "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == REVEAL_LABEL), "{texts:?}");
+    }
+
+    #[test]
+    fn the_recording_line_counts_time_and_bytes() {
+        let rec = PcapRecording {
+            started: 1_000,
+            size: 2048,
+        };
+        assert_eq!(
+            recording_line(&rec, 1_075),
+            format!("Recording 01:15 · {}", format_bytes(2048))
+        );
+        assert!(recording_line(&rec, 1_000 + 3_725).starts_with("Recording 1:02:05 · "));
+        // A clock that went back shows zero, not a negative time.
+        assert!(recording_line(&rec, 900).starts_with("Recording 00:00 · "));
+        // The size is asked for again about once a second.
+        assert!(!poll_due(None, 5.0));
+        assert!(!poll_due(Some(5.0), 5.5));
+        assert!(poll_due(Some(5.0), 6.0));
     }
 
     fn listed(v: &mut CaptureView, files: Vec<CaptureFile>) {
