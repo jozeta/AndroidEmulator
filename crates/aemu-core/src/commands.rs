@@ -128,6 +128,8 @@ pub enum Command {
     Certs(crate::CertCommand),
     /// A device proxy or flow store command (see [`crate::ProxyCommand`]).
     Proxy(crate::ProxyCommand),
+    /// An Intercept command (see [`crate::InterceptCommand`]).
+    Intercept(crate::InterceptCommand),
     /// A raw capture command (see [`crate::CaptureCommand`]).
     Capture(crate::CaptureCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
@@ -173,6 +175,8 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             capture,
         } => supervisor::start_device(core, &id, cold_boot, snapshot, capture)?,
         Command::StopDevice(id) => {
+            // Held items are released before the device stops.
+            crate::intercept::off(core, &id);
             if crate::proxy::is_on(core, &id) {
                 // Off goes to the device before it stops (bounded).
                 let c = core.clone();
@@ -319,6 +323,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             let _ = core.certs_tx.send(cmd);
         }
         Command::Proxy(cmd) => crate::proxy::handle(core, cmd),
+        Command::Intercept(cmd) => crate::intercept::handle(core, cmd),
         Command::Capture(cmd) => crate::capture::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}

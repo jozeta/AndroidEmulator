@@ -184,6 +184,101 @@ impl TrafficPrefs {
     }
 }
 
+/// The shortest and longest Intercept auto-forward, in seconds (the
+/// proxy's `MIN_AUTO_FORWARD` and `MAX_AUTO_FORWARD`).
+const MIN_AUTO_FORWARD_SECS: u16 = 60;
+const MAX_AUTO_FORWARD_SECS: u16 = 240;
+/// The most query errors a refusal names.
+const MAX_NAMED_ERRORS: usize = 3;
+/// The longest token a refusal quotes, in characters.
+const MAX_NAMED_TOKEN_CHARS: usize = 40;
+
+/// Intercept's settings (`[intercept]`), the same for every device.
+/// Changed from the Traffic tab, not in the settings dialog: saved through
+/// `InterceptCommand::SetSettings`, echoed as `Event::InterceptSettings`,
+/// and kept from the live settings by `UpdateSettings`. Whether Intercept
+/// is on is never stored: it starts off every run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterceptSettings {
+    /// Seconds until a held item is sent on unchanged (60 to 240, default
+    /// 120).
+    pub auto_forward_secs: u16,
+    /// Pause responses (default off).
+    pub responses: bool,
+    /// Pause requests (default on).
+    pub requests: bool,
+    /// Never pause images, fonts, CSS, scripts and media, told by the
+    /// path's extension (default on).
+    pub skip_static: bool,
+    /// Pause only what this traffic filter query matches (default empty:
+    /// everything); at most 500 characters.
+    pub pause_when: String,
+}
+
+impl Default for InterceptSettings {
+    fn default() -> Self {
+        InterceptSettings {
+            auto_forward_secs: 120,
+            responses: false,
+            requests: true,
+            skip_static: true,
+            pause_when: String::new(),
+        }
+    }
+}
+
+impl InterceptSettings {
+    /// Why these can't be used, if they can't (the pause query's errors
+    /// named).
+    pub fn problem(&self) -> Option<String> {
+        auto_forward_problem(self.auto_forward_secs).or_else(|| pause_problem(&self.pause_when))
+    }
+}
+
+fn auto_forward_problem(secs: u16) -> Option<String> {
+    (!(MIN_AUTO_FORWARD_SECS..=MAX_AUTO_FORWARD_SECS).contains(&secs)).then(|| {
+        format!(
+            "Auto-forward must be 1 to 4 minutes ({MIN_AUTO_FORWARD_SECS} to {MAX_AUTO_FORWARD_SECS} seconds), not {secs} seconds"
+        )
+    })
+}
+
+/// Why `query` can't be the pause condition, if it can't: too long, a
+/// control character, or the tokens the traffic filter refuses (at most
+/// three named, each made plain and cut).
+fn pause_problem(query: &str) -> Option<String> {
+    if query.chars().count() > MAX_QUERY_CHARS {
+        return Some(format!(
+            "The pause condition is longer than {MAX_QUERY_CHARS} characters"
+        ));
+    }
+    if query.chars().any(char::is_control) {
+        return Some("The pause condition can't hold line breaks or control characters".into());
+    }
+    let (_, errors) = crate::flowquery::FlowQuery::parse(query);
+    if errors.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = errors
+        .iter()
+        .take(MAX_NAMED_ERRORS)
+        .map(|e| {
+            let token: String = e.token.chars().take(MAX_NAMED_TOKEN_CHARS).collect();
+            format!("{}: {}", aemu_adb::sanitize_line(&token, false), e.reason)
+        })
+        .collect();
+    let more = errors.len().saturating_sub(MAX_NAMED_ERRORS);
+    let more = if more > 0 {
+        format!(" (and {more} more)")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "The pause condition can't be used: {}{more}",
+        named.join("; ")
+    ))
+}
+
 /// A named log query the user saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedFilter {
@@ -229,6 +324,8 @@ pub struct Settings {
     pub proxy: ProxySettings,
     /// The Traffic tab's columns, CONNECT choice and Filters panel.
     pub traffic: TrafficPrefs,
+    /// Intercept's auto-forward, sides, static files and pause condition.
+    pub intercept: InterceptSettings,
 }
 
 impl Default for Settings {
@@ -244,6 +341,7 @@ impl Default for Settings {
             device_identities: BTreeMap::new(),
             proxy: ProxySettings::default(),
             traffic: TrafficPrefs::default(),
+            intercept: InterceptSettings::default(),
         }
     }
 }
@@ -262,6 +360,18 @@ struct SettingsFile {
     device_identities: Option<BTreeMap<String, String>>,
     proxy: Option<ProxyFile>,
     traffic: Option<TrafficFile>,
+    intercept: Option<InterceptFile>,
+}
+
+/// On-disk form of [`InterceptSettings`] (`[intercept]`); every key
+/// optional. There is no key for on: Intercept starts off every run.
+#[derive(Serialize, Deserialize, Default)]
+struct InterceptFile {
+    auto_forward_secs: Option<u16>,
+    responses: Option<bool>,
+    requests: Option<bool>,
+    skip_static: Option<bool>,
+    pause_when: Option<String>,
 }
 
 /// On-disk form of [`TrafficPrefs`] (`[traffic]`); every key optional.
@@ -331,6 +441,9 @@ impl Settings {
             return Err(problem);
         }
         if let Some(problem) = self.traffic.problem() {
+            return Err(problem);
+        }
+        if let Some(problem) = self.intercept.problem() {
             return Err(problem);
         }
         if let Some(path) = &self.proxy.upstream_ca {
@@ -451,7 +564,36 @@ impl Settings {
             device_identities: BTreeMap::new(),
             proxy: ProxySettings::default(),
             traffic: TrafficPrefs::default(),
+            intercept: InterceptSettings::default(),
         };
+        if let Some(i) = file.intercept {
+            let d = InterceptSettings::default();
+            // A hand-edited value that can't be used falls back to its
+            // default, not a broken file.
+            let auto_forward_secs = match i.auto_forward_secs {
+                Some(secs) if auto_forward_problem(secs).is_none() => secs,
+                Some(_) => {
+                    warnings.push("ignored an invalid Intercept auto-forward".into());
+                    d.auto_forward_secs
+                }
+                None => d.auto_forward_secs,
+            };
+            let pause_when = match i.pause_when {
+                Some(q) if pause_problem(&q).is_none() => q,
+                Some(_) => {
+                    warnings.push("ignored an invalid Intercept pause condition".into());
+                    d.pause_when.clone()
+                }
+                None => d.pause_when.clone(),
+            };
+            settings.intercept = InterceptSettings {
+                auto_forward_secs,
+                responses: i.responses.unwrap_or(d.responses),
+                requests: i.requests.unwrap_or(d.requests),
+                skip_static: i.skip_static.unwrap_or(d.skip_static),
+                pause_when,
+            };
+        }
         if let Some(t) = file.traffic {
             settings.traffic = TrafficPrefs {
                 columns: TrafficPrefs::cleaned(t.columns, &mut warnings),
@@ -533,6 +675,13 @@ impl Settings {
                 columns: self.traffic.columns.clone(),
                 filters_open: Some(self.traffic.filters_open),
             }),
+            intercept: Some(InterceptFile {
+                auto_forward_secs: Some(self.intercept.auto_forward_secs),
+                responses: Some(self.intercept.responses),
+                requests: Some(self.intercept.requests),
+                skip_static: Some(self.intercept.skip_static),
+                pause_when: Some(self.intercept.pause_when.clone()),
+            }),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
         if let Some(parent) = path.parent() {
@@ -611,6 +760,53 @@ mod tests {
         let path = dir.path().join("settings.toml");
         std::fs::write(&path, text).unwrap();
         Settings::load(&path)
+    }
+
+    #[test]
+    fn intercept_settings_roundtrip_and_bad_values_fall_back() {
+        let d = InterceptSettings::default();
+        assert_eq!(
+            (d.auto_forward_secs, d.responses, d.requests, d.skip_static),
+            (120, false, true, true)
+        );
+        assert_eq!(d.pause_when, "");
+        assert_eq!(load_text("").0.intercept, d);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let s = Settings {
+            intercept: InterceptSettings {
+                auto_forward_secs: 200,
+                responses: true,
+                requests: false,
+                skip_static: false,
+                pause_when: "host:api \"path:/a b\"".into(),
+            },
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).0, s);
+        // Whether Intercept is on is never read from the file.
+        let (s, warning) = load_text("[intercept]\non = true\nresponses = true\n");
+        assert!(s.intercept.responses);
+        assert_eq!(warning, None);
+        // A hand-edited value that can't be used falls back alone.
+        let (s, warning) = load_text(
+            "[intercept]\nauto_forward_secs = 10\npause_when = \"status:abc\"\nrequests = false\n",
+        );
+        assert_eq!(s.intercept.auto_forward_secs, 120);
+        assert_eq!(s.intercept.pause_when, "");
+        assert!(!s.intercept.requests);
+        let warning = warning.unwrap();
+        assert!(warning.contains("auto-forward") && warning.contains("pause condition"));
+        // The dialog's validation names the Intercept problem too.
+        let bad = Settings {
+            intercept: InterceptSettings {
+                auto_forward_secs: 241,
+                ..InterceptSettings::default()
+            },
+            ..Settings::default()
+        };
+        assert!(bad.validate().unwrap_err().contains("1 to 4 minutes"));
     }
 
     #[test]

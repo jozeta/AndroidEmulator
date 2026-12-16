@@ -185,6 +185,13 @@ fn extension(path: &str) -> Option<String> {
     (!ext.is_empty() && ext.len() <= 8).then(|| ext.to_ascii_lowercase())
 }
 
+/// What kind of file a request's path names, from its extension alone
+/// (ignoring case; the query and fragment don't count): what is known
+/// before the response. `None` when the path has no known extension.
+pub fn request_kind(path: &str) -> Option<FlowKind> {
+    extension(path).and_then(|e| kind_of_extension(&e))
+}
+
 /// What kind of file a flow's response is: from its content type (the
 /// essence, parameters ignored), or from the path's extension when the
 /// type is missing or `application/octet-stream`.
@@ -437,6 +444,14 @@ impl FlowQuery {
     /// Whether the query has no usable condition (everything matches).
     pub fn is_empty(&self) -> bool {
         self.conditions.is_empty()
+    }
+
+    /// Whether a condition looks at the connection's app (`package:`,
+    /// also negated).
+    pub fn names_package(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|c| matches!(c.test, Test::Package(_)))
     }
 
     /// Whether `s` passes every condition.
@@ -816,6 +831,15 @@ mod tests {
             let (_, errors) = FlowQuery::parse(bad);
             assert_eq!(errors.len(), 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn flowquery_names_package_only_for_the_package_key() {
+        assert!(q("package:com.x").names_package());
+        assert!(q("host:a -package:com.x").names_package());
+        assert!(!q("host:a path:/package").names_package());
+        assert!(!q("package").names_package(), "a word, not the key");
+        assert!(!q("").names_package());
     }
 
     #[test]

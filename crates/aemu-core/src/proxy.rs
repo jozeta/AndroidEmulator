@@ -219,6 +219,8 @@ pub(crate) struct Proxy {
     /// failure was logged already (once per reason).
     isolation: Mutex<HashMap<String, HostIsolation>>,
     warned: Mutex<HashMap<String, String>>,
+    /// The devices with Intercept on (see `intercept`).
+    pub(crate) intercept: crate::intercept::Switches,
 }
 
 impl Proxy {
@@ -246,7 +248,18 @@ impl Proxy {
             session_op: tokio::sync::Mutex::new(()),
             isolation: Mutex::default(),
             warned: Mutex::default(),
+            intercept: crate::intercept::Switches::default(),
         }
+    }
+
+    /// The engine's Intercept hub (held items of every device).
+    pub(crate) fn hub(&self) -> Arc<aemu_proxy::InterceptHub> {
+        self.engine.intercept()
+    }
+
+    /// Whether quit has begun.
+    pub(crate) fn closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
     }
 
     pub(crate) fn bound_ports(&self) -> aemu_proxy::BoundPorts {
@@ -844,6 +857,9 @@ async fn block_quic(core: &SharedCore, device: &str) -> Result<(), UserError> {
 /// (a run whose record is gone), the device is cleared only when its value
 /// is the one the marker notes.
 async fn disable(core: &SharedCore, device: &str, adb: bool) -> Result<(), UserError> {
+    // Intercept goes off with the proxy; held items are released while
+    // their connections are still open.
+    crate::intercept::off(core, device);
     let lock = core.proxy.op_lock(device);
     let _one = lock.lock().await;
     let was = core.proxy.devices().get(device).cloned();
@@ -1127,6 +1143,7 @@ async fn set_quic_block(core: &SharedCore, device: &str, on: bool) -> Result<(),
 /// Off before the device stops or its window closes: at most
 /// [`OFF_LIMIT`], then the listener is stopped regardless.
 pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
+    crate::intercept::off(core, device);
     if !core.proxy.is_on(device) {
         return;
     }
@@ -1146,8 +1163,10 @@ pub(crate) fn is_on(core: &SharedCore, device: &str) -> bool {
     core.proxy.is_on(device)
 }
 
-/// The device's window closed: its proxy goes off (in the background).
+/// The device's window closed: Intercept goes off at once, its proxy in
+/// the background.
 pub(crate) fn window_closed(core: &SharedCore, device: &str) {
+    crate::intercept::off(core, device);
     if core.proxy.is_on(device) {
         let (c, d) = (core.clone(), device.to_owned());
         tokio::spawn(async move { off_bounded(&c, &d).await });
@@ -1157,6 +1176,8 @@ pub(crate) fn window_closed(core: &SharedCore, device: &str) {
 /// The device exited or was lost: its listener stops at once (then the
 /// record goes, after an operation that may be running).
 pub(crate) fn device_gone(core: &SharedCore, device: &str) {
+    // Released before the listener stops.
+    crate::intercept::off(core, device);
     let (c, d) = (core.clone(), device.to_owned());
     tokio::spawn(async move {
         c.proxy.engine.stop_listener(&d).await;
@@ -1168,10 +1189,13 @@ pub(crate) fn device_gone(core: &SharedCore, device: &str) {
     });
 }
 
-/// Quit: no new proxy; every device with the proxy on is switched off
-/// (together at most [`OFF_LIMIT`]), then every listener stops.
+/// Quit: no new proxy or Intercept; every held item is released, every
+/// device with the proxy on is switched off (together at most
+/// [`OFF_LIMIT`]), then every listener stops.
 pub(crate) async fn quit(core: &SharedCore) {
     core.proxy.closing.store(true, Ordering::SeqCst);
+    // Every held item is released before any listener stops.
+    crate::intercept::quit(core);
     let on: Vec<String> = core.proxy.devices().keys().cloned().collect();
     let offs = on.iter().map(|d| disable(core, d, true));
     if tokio::time::timeout(OFF_LIMIT, futures::future::join_all(offs))

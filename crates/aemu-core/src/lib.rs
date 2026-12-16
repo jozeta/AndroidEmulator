@@ -19,6 +19,7 @@ mod devices;
 mod flowquery;
 mod frames;
 mod history;
+mod intercept;
 mod logevents;
 mod logquery;
 mod media;
@@ -44,14 +45,15 @@ pub use aemu_certs::{
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 pub use aemu_platform::{AccelStatus, AppPaths};
 pub use aemu_proxy::{
-    BodyForm, BodyInfo, CHECK_HOST, CredentialCheck, CredentialMode, EditError, EditMark,
-    FlowDetail, FlowId, FlowState, FlowStore, FlowSummary, HOP_BY_HOP, Header, HoldOutcome,
-    MAX_CURL_BODY, MAX_EDIT_BODY, MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_TARGET, NewFlow, Origin,
-    Original, Protocol, RequestHead, ResponseHead, Side, StoreLimits, Transport, editable_text,
-    fix_framing, fix_request_framing, flow_credential_check, flow_has_credentials,
-    flows_credential_check, flows_have_credentials, has_credentials, parse_request_head,
-    parse_response_head, render_request_head, render_response_head, shell_quote,
-    tls_rejected_label, to_curl, to_curl_checked, validate_headers,
+    BodyForm, BodyInfo, CHECK_HOST, CredentialCheck, CredentialMode, DEFAULT_AUTO_FORWARD,
+    DecideError, EditError, EditMark, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary,
+    HOP_BY_HOP, Header, HeldBody, HeldId, HeldKind, HeldView, HoldOutcome, MAX_AUTO_FORWARD,
+    MAX_CURL_BODY, MAX_EDIT_BODY, MAX_EDIT_HEAD, MAX_EDIT_HEADERS, MAX_HELD, MAX_TARGET,
+    MIN_AUTO_FORWARD, NewFlow, Origin, Original, Protocol, RequestHead, ResponseHead, Side,
+    StoreLimits, Transport, editable_text, fix_framing, fix_request_framing, flow_credential_check,
+    flow_has_credentials, flows_credential_check, flows_have_credentials, has_credentials,
+    parse_request_head, parse_response_head, render_request_head, render_response_head,
+    shell_quote, tls_rejected_label, to_curl, to_curl_checked, validate_headers,
 };
 /// Session files, for the UI's tests (a read-only store); the app itself
 /// saves and loads them through `ProxyCommand`.
@@ -69,10 +71,11 @@ pub use commands::Command;
 pub use content::Content;
 pub use flowquery::{
     COMMON_METHODS, FLOW_IS_VALUES, FLOW_QUERY_KEYS, FlowKind, FlowQuery, FlowToken, SortKey,
-    flow_kind, flow_query_help, flow_token, sort_flows,
+    flow_kind, flow_query_help, flow_token, request_kind, sort_flows,
 };
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
+pub use intercept::InterceptCommand;
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{
     IsKey, LOG_IS_VALUES, LOG_QUERY_KEYS, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError,
@@ -86,8 +89,9 @@ pub use proxy::{
 };
 pub use secrets::*;
 pub use settings::{
-    DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS, MAX_TRAFFIC_COLUMNS,
-    MIN_PANEL_WIDTH, ProxySettings, SavedFilter, Settings, TrafficPrefs, clamp_panel_width,
+    DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, InterceptSettings, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS,
+    MAX_TRAFFIC_COLUMNS, MIN_PANEL_WIDTH, ProxySettings, SavedFilter, Settings, TrafficPrefs,
+    clamp_panel_width,
 };
 pub use sweep::sweep_stale;
 /// Flow times (`FlowSummary::started`), for the UI and its tests.
@@ -297,6 +301,30 @@ pub enum Event {
         device: String,
         message: String,
     },
+    /// Whether Intercept is on for device `device` (after `On`, `Off`, and
+    /// when it goes off with the proxy, the window, a stop, the device
+    /// exiting or quit); `error` says why `On` was refused.
+    InterceptState {
+        device: String,
+        on: bool,
+        error: Option<UserError>,
+    },
+    /// Device `device`'s held items changed (at most every 100 ms): pull
+    /// them again with [`CoreHandle::intercept_held`].
+    InterceptChanged {
+        device: String,
+    },
+    /// A verdict on held item `id` wasn't taken: the item is gone, or the
+    /// edit was refused (then it stays held). `reason` names the line,
+    /// never the edited text.
+    InterceptRefused {
+        device: String,
+        id: HeldId,
+        reason: String,
+    },
+    /// The Intercept settings after an `InterceptCommand::SetSettings` was
+    /// saved.
+    InterceptSettings(InterceptSettings),
     /// What the device's apps can reach on this computer through
     /// `10.0.2.2` (sent when a device comes up and when its proxy changes).
     HostIsolation {
@@ -411,6 +439,7 @@ pub struct CoreHandle {
     pub frames: FrameStore,
     flows: proxy::Shown,
     proxy_ports: aemu_proxy::BoundPorts,
+    intercept: Arc<aemu_proxy::InterceptHub>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -428,6 +457,13 @@ impl CoreHandle {
     /// the core has quit.
     pub fn proxy_ports(&self) -> aemu_proxy::BoundPorts {
         self.proxy_ports.clone()
+    }
+
+    /// Device `device`'s held Intercept items, oldest first (pull them
+    /// after `Event::InterceptChanged`, and for the countdown). Their
+    /// heads and bodies are untrusted text.
+    pub fn intercept_held(&self, device: &str) -> Vec<HeldView> {
+        self.intercept.held(device)
     }
 
     /// Waits for the core thread to end (after `QuitReady`, or after the
@@ -476,6 +512,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let proxy = proxy::Proxy::new(&paths.tmp, paths.root.join("proxy"));
     let flows = proxy.shown();
     let proxy_ports = proxy.bound_ports();
+    let intercept = proxy.hub();
     let core = Arc::new(Core {
         paths,
         host,
@@ -521,6 +558,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         frames,
         flows,
         proxy_ports,
+        intercept,
         thread,
     }
 }
@@ -596,6 +634,7 @@ async fn run(
     tokio::spawn(certs::worker(core.clone(), certs_rx));
     tokio::spawn(proxy::flows_worker(core.clone()));
     tokio::spawn(proxy::accept_worker(core.clone()));
+    tokio::spawn(intercept::changes_worker(core.clone()));
     if let Err(e) = core.paths.ensure_dirs() {
         core.error(uerr(
             "Couldn't create the app's data folder",

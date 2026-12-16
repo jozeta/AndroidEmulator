@@ -198,6 +198,9 @@ pub struct SettingsDraft {
     /// Not edited here (changed from the Traffic tab); carried so the
     /// draft is the whole settings.
     pub traffic: aemu_core::TrafficPrefs,
+    /// Not edited here either (the Traffic tab's Intercept view); carried
+    /// so the draft is the whole settings.
+    pub intercept: aemu_core::InterceptSettings,
     /// The settings last checked and the answer (checking reads the
     /// upstream CA file, so it runs only when the draft changed).
     checked: Option<(Settings, Result<(), String>)>,
@@ -219,6 +222,7 @@ impl SettingsDraft {
             device_identities: s.device_identities.clone(),
             proxy: ProxySettingsDraft::from_settings(&s.proxy),
             traffic: s.traffic.clone(),
+            intercept: s.intercept.clone(),
             checked: None,
             #[cfg(test)]
             checks: 0,
@@ -259,6 +263,7 @@ impl SettingsDraft {
             device_identities: self.device_identities.clone(),
             proxy: self.proxy.to_settings(),
             traffic: self.traffic.clone(),
+            intercept: self.intercept.clone(),
         }
     }
 }

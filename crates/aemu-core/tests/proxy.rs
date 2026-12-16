@@ -1670,3 +1670,431 @@ fn export_har_answers_saved_or_a_proxy_state_error() {
     assert!(!stale.exists());
     h.quit(true);
 }
+
+/// Intercept through the core: switched per device, and every held item
+/// released (sent on unchanged) on every way out.
+mod intercept {
+    use super::*;
+
+    /// A plain-HTTP GET of `http://192.0.2.1<path>` through the listener on
+    /// `port`, in the background (it waits at the breakpoint): its status
+    /// or error. 192.0.2.1 is a documentation address: nothing answers, so
+    /// a released request just waits for the server until its timeout.
+    fn request(port: u16, path: &str) -> std::thread::JoinHandle<Result<u16, String>> {
+        let url = format!("http://192.0.2.1{path}");
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                reqwest::Client::builder()
+                    .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+                    .timeout(Duration::from_secs(6))
+                    .build()
+                    .unwrap()
+                    .get(url)
+                    .send()
+                    .await
+                    .map(|r| r.status().as_u16())
+                    .map_err(|e| format!("{e:?}"))
+            })
+        })
+    }
+
+    fn send(r: &Rig, c: InterceptCommand) {
+        r.h.send(Command::Intercept(c));
+    }
+
+    /// The device's held items, once there are `n`.
+    fn held(r: &Rig, n: usize) -> Vec<HeldView> {
+        let handle = r.h.handle();
+        eventually("held items", || handle.intercept_held(&r.id).len() >= n);
+        handle.intercept_held(&r.id)
+    }
+
+    /// The next `InterceptState` of the device: whether it is on, and the
+    /// error.
+    fn state(r: &mut Rig) -> (bool, Option<UserError>) {
+        let id = r.id.clone();
+        match r.h.wait_for(
+            "an intercept state",
+            |e| matches!(e, Event::InterceptState { device, .. } if *device == id),
+        ) {
+            Event::InterceptState { on, error, .. } => (on, error),
+            _ => unreachable!(),
+        }
+    }
+
+    fn turn_on(r: &mut Rig) {
+        send(r, InterceptCommand::On(r.id.clone()));
+        assert_eq!(state(r), (true, None));
+    }
+
+    /// What happened to the flow's request at the breakpoint.
+    fn outcome(store: &FlowStore, flow: FlowId) -> Option<HoldOutcome> {
+        store.detail(flow).and_then(|d| d.req_hold)
+    }
+
+    fn released(store: &FlowStore, items: &[HeldView]) {
+        for item in items {
+            eventually("the release", || {
+                outcome(store, item.flow) == Some(HoldOutcome::Released)
+            });
+        }
+    }
+
+    /// Waits until the store has a flow whose path is `path`.
+    fn flow_seen(r: &Rig, path: &str) {
+        let store = r.h.handle().flows().0;
+        eventually("the flow", || {
+            store
+                .summaries_since(0, 100)
+                .rows
+                .iter()
+                .any(|f| f.path == path)
+        });
+    }
+
+    #[test]
+    fn intercept_on_needs_no_proxy_but_holds_only_proxied_traffic() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        turn_on(&mut r);
+        assert!(r.h.handle().intercept_held(&r.id).is_empty());
+        let port = r.enable();
+        let client = request(port, "/a/b?x=1");
+        let items = held(&r, 1);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, HeldKind::Request);
+        assert_eq!(items[0].summary.host, "192.0.2.1");
+        assert_eq!(items[0].summary.path, "/a/b?x=1");
+        let id = r.id.clone();
+        r.h.wait_for(
+            "intercept changed",
+            |e| matches!(e, Event::InterceptChanged { device } if *device == id),
+        );
+        // A static file is never held (skip static is on by default).
+        let _image = request(port, "/logo.PNG?v=2");
+        flow_seen(&r, "/logo.PNG?v=2");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(r.h.handle().intercept_held(&r.id).len(), 1);
+        send(
+            &r,
+            InterceptCommand::Drop {
+                device: r.id.clone(),
+                id: items[0].id,
+            },
+        );
+        assert_eq!(client.join().unwrap(), Ok(502));
+        let store = r.h.handle().flows().0;
+        assert_eq!(outcome(&store, items[0].flow), Some(HoldOutcome::Dropped));
+    }
+
+    #[test]
+    fn intercept_off_releases_held() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let _client = request(port, "/off");
+        let items = held(&r, 1);
+        send(&r, InterceptCommand::Off(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+        assert!(r.h.handle().intercept_held(&r.id).is_empty());
+        released(&r.h.handle().flows().0, &items);
+        // The proxy stays on.
+        assert_eq!(r.setting("http_proxy"), Some(ours(port)));
+    }
+
+    #[test]
+    fn proxy_off_releases_every_held_request() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let _clients: Vec<_> = (0..3).map(|n| request(port, &format!("/p{n}"))).collect();
+        let items = held(&r, 3);
+        r.send(ProxyCommand::Disable(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+        assert!(r.h.handle().intercept_held(&r.id).is_empty());
+        released(&r.h.handle().flows().0, &items);
+        let s = r.state_where(|s| !s.on);
+        assert!(s.error.is_none(), "{s:?}");
+    }
+
+    #[test]
+    fn window_close_turns_intercept_off() {
+        // Without the proxy (the proxy's own window hook has nothing to do).
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        turn_on(&mut r);
+        r.h.send(Command::CloseStream(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+        // With the proxy and a held request.
+        turn_on(&mut r);
+        let port = r.enable();
+        let _client = request(port, "/w");
+        let items = held(&r, 1);
+        r.h.send(Command::CloseStream(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+        released(&r.h.handle().flows().0, &items);
+    }
+
+    #[test]
+    fn device_gone_releases_held() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let _client = request(port, "/gone");
+        let items = held(&r, 1);
+        let pid = r.h.emulator_pid(&r.id);
+        std::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status()
+            .unwrap();
+        assert_eq!(state(&mut r), (false, None));
+        assert!(r.h.handle().intercept_held(&r.id).is_empty());
+        // Released before its listener stopped (a stopped listener drops
+        // the connection, and the flow would have no hold outcome).
+        released(&r.h.handle().flows().0, &items);
+    }
+
+    #[test]
+    fn stop_request_turns_intercept_off() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        turn_on(&mut r);
+        r.h.send(Command::StopDevice(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+    }
+
+    #[test]
+    fn intercept_on_a_stopped_device_is_refused() {
+        let mut h = Harness::new();
+        let id = h.create_kind("Phone", DeviceKind::PlayStore);
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::Intercept(InterceptCommand::On(id.clone())));
+        let e = h.wait_for(
+            "an intercept state",
+            |e| matches!(e, Event::InterceptState { device, .. } if *device == id),
+        );
+        let Event::InterceptState { on, error, .. } = e else {
+            unreachable!()
+        };
+        assert!(!on);
+        assert!(error.is_some());
+        h.quit(true);
+    }
+
+    #[test]
+    fn quit_releases_held_before_listeners_stop() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let _clients: Vec<_> = (0..2).map(|n| request(port, &format!("/q{n}"))).collect();
+        let items = held(&r, 2);
+        let store = r.h.handle().flows().0;
+        let asked = Instant::now();
+        r.h.quit(true);
+        // Proxy off (at most 3 s), then the devices stop (1 s grace).
+        assert!(
+            asked.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            asked.elapsed()
+        );
+        // A listener stopped first would have dropped the connections, and
+        // their flows would have no hold outcome.
+        for item in &items {
+            assert_eq!(outcome(&store, item.flow), Some(HoldOutcome::Released));
+        }
+    }
+
+    #[test]
+    fn intercept_is_off_at_start_even_if_on_before() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        turn_on(&mut r);
+        r.h.quit(true);
+        r.h.seen.clear();
+        r.seen_states = 0;
+        r.h.start(r.h.options(RUN_FOREVER));
+        r.h.send(Command::StartDevice {
+            id: r.id.clone(),
+            cold_boot: false,
+            snapshot: None,
+            capture: false,
+        });
+        let id = r.id.clone();
+        r.h.wait_state(&id, |s| *s == RunState::Running);
+        let port = r.enable();
+        let _client = request(port, "/after");
+        flow_seen(&r, "/after");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(r.h.handle().intercept_held(&r.id).is_empty());
+        assert!(
+            !r.h.seen
+                .iter()
+                .any(|e| matches!(e, Event::InterceptState { on: true, .. })),
+            "{:#?}",
+            r.h.seen
+        );
+    }
+
+    #[test]
+    fn forward_edited_with_crlf_answers_refused() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let client = request(port, "/edit");
+        let items = held(&r, 1);
+        let item = items[0].id;
+        send(
+            &r,
+            InterceptCommand::ForwardEdited {
+                device: r.id.clone(),
+                id: item,
+                head: "GET /edit HTTP/1.1\r\nHost: 192.0.2.1\r\nX-A: 1\rX-Injected: 1\r\n".into(),
+                body: None,
+            },
+        );
+        let id = r.id.clone();
+        let e = r.h.wait_for(
+            "the refusal",
+            |e| matches!(e, Event::InterceptRefused { device, .. } if *device == id),
+        );
+        let Event::InterceptRefused {
+            id: refused,
+            reason,
+            ..
+        } = e
+        else {
+            unreachable!()
+        };
+        assert_eq!(refused, item);
+        assert!(reason.starts_with("Line 3"), "{reason}");
+        assert!(!reason.contains("Injected"), "{reason}");
+        // Still held: the edit changed nothing.
+        assert_eq!(r.h.handle().intercept_held(&r.id).len(), 1);
+        send(
+            &r,
+            InterceptCommand::Drop {
+                device: r.id.clone(),
+                id: item,
+            },
+        );
+        assert_eq!(client.join().unwrap(), Ok(502));
+        // A verdict on an item that is gone is refused too.
+        send(
+            &r,
+            InterceptCommand::Forward {
+                device: r.id.clone(),
+                id: item,
+            },
+        );
+        let e = r.h.wait_for(
+            "the second refusal",
+            |e| matches!(e, Event::InterceptRefused { device, .. } if *device == id),
+        );
+        let Event::InterceptRefused { reason, .. } = e else {
+            unreachable!()
+        };
+        assert_eq!(reason, "It isn't held any more");
+    }
+
+    #[test]
+    fn intercept_forward_all_sends_every_held_item_on() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let _clients: Vec<_> = (0..2).map(|n| request(port, &format!("/f{n}"))).collect();
+        let items = held(&r, 2);
+        send(&r, InterceptCommand::ForwardAll(r.id.clone()));
+        let store = r.h.handle().flows().0;
+        for item in &items {
+            eventually("forwarded", || {
+                outcome(&store, item.flow) == Some(HoldOutcome::Forwarded)
+            });
+        }
+        assert!(r.h.handle().intercept_held(&r.id).is_empty());
+    }
+
+    fn intercept_settings() -> InterceptSettings {
+        InterceptSettings {
+            auto_forward_secs: 90,
+            responses: true,
+            requests: true,
+            skip_static: false,
+            pause_when: "host:example.com".into(),
+        }
+    }
+
+    #[test]
+    fn bad_pause_query_is_refused_with_its_error() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::Intercept(InterceptCommand::SetSettings(
+            InterceptSettings {
+                pause_when: "host:x status:abc".into(),
+                ..intercept_settings()
+            },
+        )));
+        let e = h.wait_error("Intercept");
+        assert!(e.details.contains("status:abc"), "{e:?}");
+        assert_eq!(
+            Settings::load(&h.paths.settings_file).0.intercept,
+            InterceptSettings::default()
+        );
+        // An auto-forward out of range too.
+        h.send(Command::Intercept(InterceptCommand::SetSettings(
+            InterceptSettings {
+                auto_forward_secs: 30,
+                ..intercept_settings()
+            },
+        )));
+        let e = h.wait_error("Intercept");
+        assert!(e.details.contains("1 to 4 minutes"), "{e:?}");
+        h.quit(true);
+    }
+
+    #[test]
+    fn settings_dialog_cannot_overwrite_intercept_settings() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let file = h.paths.settings_file.clone();
+        let wanted = intercept_settings();
+        h.send(Command::Intercept(InterceptCommand::SetSettings(
+            wanted.clone(),
+        )));
+        h.wait_for(
+            "intercept settings",
+            |e| matches!(e, Event::InterceptSettings(s) if *s == wanted),
+        );
+        assert_eq!(Settings::load(&file).0.intercept, wanted);
+        // The settings dialog doesn't know them: they stay.
+        h.send(Command::UpdateSettings(Settings {
+            adb_port: h.adb_port,
+            channel: Channel::Beta,
+            ..Settings::default()
+        }));
+        h.wait_for("settings", |e| {
+            matches!(e, Event::Settings { settings, .. }
+                if settings.channel == Channel::Beta && settings.intercept == wanted)
+        });
+        assert_eq!(Settings::load(&file).0.intercept, wanted);
+        h.quit(true);
+    }
+
+    #[test]
+    fn new_intercept_settings_apply_to_a_device_that_is_on() {
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        // Only example.com pauses now.
+        send(
+            &r,
+            InterceptCommand::SetSettings(InterceptSettings {
+                pause_when: "host:example.com".into(),
+                ..InterceptSettings::default()
+            }),
+        );
+        r.h.wait_for("intercept settings", |e| {
+            matches!(e, Event::InterceptSettings(_))
+        });
+        let _client = request(port, "/not-paused");
+        flow_seen(&r, "/not-paused");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(r.h.handle().intercept_held(&r.id).is_empty());
+    }
+}

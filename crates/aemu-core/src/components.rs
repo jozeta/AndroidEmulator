@@ -226,6 +226,7 @@ pub(crate) async fn update_settings(
     settings.panel_width = live.panel_width;
     settings.saved_filters = live.saved_filters.clone();
     settings.traffic = live.traffic.clone();
+    settings.intercept = live.intercept.clone();
     settings.default_identity = live.default_identity.clone();
     settings.device_identities = live.device_identities.clone();
     // Reads the upstream CA file, if one is set: off the runtime.

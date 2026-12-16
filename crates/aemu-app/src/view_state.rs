@@ -350,6 +350,15 @@ impl ViewState {
                     settings.traffic = prefs;
                 }
             }
+            Event::InterceptSettings(intercept) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.intercept = intercept;
+                }
+            }
+            // The Intercept view (next) shows these; nothing to keep yet.
+            Event::InterceptState { .. }
+            | Event::InterceptChanged { .. }
+            | Event::InterceptRefused { .. } => {}
             Event::ComponentProgress(ev) => self.on_component_event(ev),
             Event::InstallRejected { path, error } => {
                 self.finished_installs.push((path, false));
