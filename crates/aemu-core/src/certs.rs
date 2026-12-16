@@ -1,7 +1,8 @@
 //! Certificate identities and device trust: the identity store (keys in the
 //! configured keystore), the default and per-device identity choice in the
-//! settings, and the system CA on Research devices, checked and re-applied
-//! whenever a device comes up (start, attach, snapshot load).
+//! settings, and the system CA on Research devices, checked whenever a
+//! device comes up (start, attach, snapshot load) and installed again there
+//! when the user installed it on that device before.
 //!
 //! Commands are handled one after the other by [`worker`], in the order
 //! they arrive; every store call runs on a blocking thread (a keystore
@@ -182,7 +183,7 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             report(core, Some(&device), r);
             emit_identities(core).await;
             if changed && core.state_of(&device) == RunState::Running {
-                spawn_device(core, &device, Apply::IfNeeded);
+                spawn_unattended(core, &device);
             }
             if changed {
                 crate::proxy::identities_changed(core);
@@ -236,7 +237,14 @@ async fn handle(core: &SharedCore, cmd: CertCommand) {
             report(core, None, r);
         }
         CertCommand::Install(device) => match install_identity(core, &device).await {
-            Ok(()) => spawn_device(core, &device, Apply::Always),
+            Ok(()) => {
+                // The user's choice: from now on it is installed again
+                // after every boot.
+                if let Err(e) = record_install(core, &device).await {
+                    failed(core, Some(&device), e);
+                }
+                spawn_device(core, &device, Apply::Always);
+            }
             Err(e) => failed(core, Some(&device), e),
         },
         CertCommand::Check(device) => spawn_device(core, &device, Apply::CheckOnly),
@@ -358,8 +366,35 @@ pub(crate) async fn is_active_identity(core: &SharedCore, identity: &str) -> boo
 
 /// Before the proxy goes on for a Research device: its certificate is
 /// checked and installed when the device doesn't trust it as a system CA.
+/// Turning the proxy on installs it, so this counts as the user's choice
+/// too (see [`record_install`]).
 pub(crate) async fn ensure_trusted(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    if let Err(e) = record_install(core, device).await {
+        failed(core, Some(device), e);
+    }
     device_task(core, device, Apply::IfNeeded).await
+}
+
+/// Records in the device's `aemu.toml` that the user installed the
+/// certificate on it (Install, or the proxy turned on): only such a device
+/// gets it installed again by itself after a boot. Play Store devices are
+/// never recorded.
+async fn record_install(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let mut avd = devices::find_avd(core, device)?;
+    if avd.meta.kind != DeviceKind::Research || avd.meta.ca_installed {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || aemu_avd::update_meta(&mut avd, |m| m.ca_installed = true))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()))
+        .map_err(|details| {
+            uerr(
+                "Couldn't save that the certificate was installed",
+                "It is not installed again by itself after the device restarts. Check that the app's data folder is writable.",
+                details,
+            )
+        })
 }
 
 /// Runs `f` on the identity store on a blocking thread, opening the store
@@ -698,46 +733,143 @@ enum Apply {
     IfNeeded,
     /// Install in any case (a manual re-apply).
     Always,
+    /// After a boot, on a device the user installed the certificate on:
+    /// as `IfNeeded`, and an install says that apps already open need a
+    /// restart.
+    AfterBoot,
+    /// On a device the user never installed the certificate on: nothing
+    /// new is trusted. Certificates of ours it shouldn't hold (revoked,
+    /// rotated, removed) are removed; its own is kept only if it already
+    /// trusts it.
+    NoNew,
 }
 
-/// A device came up (started, attached, or a snapshot was loaded): every
-/// Research device is checked after boot and its certificate installed if
-/// needed; one without an identity (or with a rotated, revoked or removed
-/// one) only gets certificates of ours removed, and only when the check
-/// finds one. No identity is created here. A Play Store device with an
-/// identity is reported as unknown until Verify; one without gets no call
-/// at all. Runs in the background.
+/// The detail of a device whose certificate was installed again after it
+/// booted: apps started before that still use the store they read.
+const INSTALLED_AFTER_BOOT: &str = "Installed again after the device started. Restart apps that were already open, such as Chrome, so they use it";
+/// How long the boot install waits before its one retry of a device that
+/// was offline.
+const OFFLINE_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// What device-up and identity changes may do on a Research device: install
+/// only where the user installed the certificate before.
+fn unattended(avd: &aemu_avd::Avd, installing: Apply) -> Apply {
+    if avd.meta.ca_installed {
+        installing
+    } else {
+        Apply::NoNew
+    }
+}
+
+/// A device came up (started, attached, or a snapshot was loaded), once
+/// per run of it (its adbd generation, which a snapshot load renews): every
+/// Research device is checked after boot. Its certificate is installed if
+/// needed only when the user installed it on that device before (Install,
+/// or the proxy turned on: `ca_installed` in its `aemu.toml`); otherwise
+/// nothing new is trusted and only certificates of ours it shouldn't hold
+/// are removed. One without an identity (or with a rotated, revoked or
+/// removed one) likewise only gets certificates of ours removed, and only
+/// when the check finds one. A device that is offline right after boot is
+/// tried once more; what still fails is one "Couldn't check" banner. No
+/// identity is created here. A Play Store device with an identity is
+/// reported as unknown until Verify; one without gets no call at all. Runs
+/// in the background.
 pub(crate) fn on_device_up(core: &SharedCore, id: &str) {
     let has_identity = identity_for(&core.settings(), id).is_some();
+    let generation = core.live().get(id).map(|l| l.generation);
     let (core, id) = (core.clone(), id.to_owned());
     tokio::spawn(async move {
-        if let Err(e) = device_up(&core, &id, has_identity).await
+        if let Err(e) = device_up(&core, &id, has_identity, generation).await
             // A device that stopped meanwhile needs no message.
             && core.state_of(&id) == RunState::Running
         {
-            failed(&core, Some(&id), e);
+            failed(&core, Some(&id), boot_error(&core, &id, e));
         }
     });
 }
 
-async fn device_up(core: &SharedCore, id: &str, has_identity: bool) -> Result<(), UserError> {
-    let kind = devices::find_avd(core, id)?.meta.kind;
-    if kind == DeviceKind::PlayStore && !has_identity {
+async fn device_up(
+    core: &SharedCore,
+    id: &str,
+    has_identity: bool,
+    generation: Option<u64>,
+) -> Result<(), UserError> {
+    let avd = devices::find_avd(core, id)?;
+    if avd.meta.kind == DeviceKind::PlayStore {
+        if !has_identity {
+            return Ok(());
+        }
+        return device_task(core, id, Apply::CheckOnly).await;
+    }
+    let apply = unattended(&avd, Apply::AfterBoot);
+    wait_booted(core, id).await?;
+    // The wait can be long: the device may have stopped and started again
+    // meanwhile, and that run has its own device-up.
+    let current = || core.live().get(id).map(|l| l.generation);
+    if current() != generation {
+        tracing::info!(
+            device = id,
+            "device changed while booting; certificate check skipped"
+        );
         return Ok(());
     }
-    if kind == DeviceKind::Research {
-        let (adb, serial, _) = crate::tools::plain_target(core, id).await?;
-        adb.wait_boot_completed(&serial, core.knobs.boot_timeout)
-            .await
-            .map_err(|e| {
-                uerr(
-                    format!("{CERT_CHECK_FAILED} {}", core.name_of(id)),
-                    "Android didn't finish starting. Use Install when it has.",
-                    e.to_string(),
-                )
-            })?;
+    match device_task(core, id, apply).await {
+        Err(e) if apply != Apply::NoNew && offline(&e) && current() == generation => {
+            tracing::info!(device = id, details = %e.details, "device offline after boot; installing the certificate once more");
+            tokio::time::sleep(OFFLINE_RETRY_PAUSE).await;
+            wait_booted(core, id).await?;
+            device_task(core, id, apply).await
+        }
+        other => other,
     }
-    device_task(core, id, Apply::IfNeeded).await
+}
+
+/// Waits until Android has finished starting (`sys.boot_completed`).
+async fn wait_booted(core: &SharedCore, id: &str) -> Result<(), UserError> {
+    let (adb, serial, _) = crate::tools::plain_target(core, id).await?;
+    adb.wait_boot_completed(&serial, core.knobs.boot_timeout)
+        .await
+        .map_err(|e| {
+            uerr(
+                format!("{CERT_CHECK_FAILED} {}", core.name_of(id)),
+                "Android didn't finish starting. Use Install when it has.",
+                e.to_string(),
+            )
+        })
+}
+
+/// Whether a device task failed because the device was offline or gone for
+/// a moment (as while adbd restarts right after boot), not for good, and
+/// before anything was installed: a status check that already lost the
+/// device twice ([`LOST_AGAIN`]) and an install that ran are not tried
+/// again.
+fn offline(e: &UserError) -> bool {
+    let text = e.details.to_ascii_lowercase();
+    e.next_step != LOST_AGAIN
+        && !e.title.starts_with(INSTALL_FAILED)
+        && (text.contains("device offline")
+            || text.contains("no devices/emulators found")
+            || (text.contains("device '") && text.contains("not found"))
+            || text.contains("error: closed"))
+}
+
+/// A device-up failure as a "Couldn't check the certificate" banner (the UI
+/// keeps one per device and clears it when a later check succeeds); the
+/// original title goes into the details.
+fn boot_error(core: &SharedCore, id: &str, e: UserError) -> UserError {
+    if e.title.starts_with(CERT_CHECK_FAILED) {
+        return e;
+    }
+    let details = if e.details.is_empty() {
+        e.title
+    } else {
+        format!("{}: {}", e.title, e.details)
+    };
+    uerr(
+        format!("{CERT_CHECK_FAILED} {}", core.name_of(id)),
+        e.next_step,
+        details,
+    )
 }
 
 /// Runs a device task in the background, reporting its error.
@@ -750,9 +882,26 @@ fn spawn_device(core: &SharedCore, id: &str, apply: Apply) {
     });
 }
 
+/// After an identity change on a running device: installed if needed where
+/// the user installed the certificate before, otherwise only certificates
+/// of ours it shouldn't hold are removed (see [`unattended`]).
+fn spawn_unattended(core: &SharedCore, id: &str) {
+    let (core, id) = (core.clone(), id.to_owned());
+    tokio::spawn(async move {
+        let r = match devices::find_avd(&core, &id) {
+            Ok(avd) => device_task(&core, &id, unattended(&avd, Apply::IfNeeded)).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = r {
+            failed(&core, Some(&id), e);
+        }
+    });
+}
+
 /// Updates the running devices after an identity change: Research devices
 /// with an identity (`all`: every Research device, so a revoked
-/// certificate goes from devices that no longer use it too).
+/// certificate goes from devices that no longer use it too), as
+/// [`spawn_unattended`] says.
 fn update_running(core: &SharedCore, all: bool) {
     let settings = core.settings();
     let running: Vec<String> = core
@@ -762,15 +911,10 @@ fn update_running(core: &SharedCore, all: bool) {
         .map(|(id, _)| id.clone())
         .collect();
     for id in running {
-        if all || identity_for(&settings, &id).is_some() {
-            let core = core.clone();
-            tokio::spawn(async move {
-                let research = devices::find_avd(&core, &id)
-                    .is_ok_and(|a| a.meta.kind == DeviceKind::Research);
-                if research && let Err(e) = device_task(&core, &id, Apply::IfNeeded).await {
-                    failed(&core, Some(&id), e);
-                }
-            });
+        let research =
+            devices::find_avd(core, &id).is_ok_and(|a| a.meta.kind == DeviceKind::Research);
+        if research && (all || identity_for(&settings, &id).is_some()) {
+            spawn_unattended(core, &id);
         }
     }
 }
@@ -878,23 +1022,34 @@ async fn device_task_noted(
         .collect();
     let state = run_status(core, id, &mut t, &names, &title).await?;
     let (mut result, wanted) = evaluate(&state, &known, mine);
+    let trusted = result
+        == (
+            CertStatus::Trusted(TrustStore::System),
+            CertCurrency::Current,
+        );
+    // Without the user's choice the device keeps its own certificate only
+    // if it already trusts it; nothing is pushed.
+    let (push_mine, wanted) = if apply == Apply::NoNew && !trusted {
+        (None, Vec::new())
+    } else {
+        (mine, wanted)
+    };
     let extra = state
         .ours
         .iter()
         .any(|n| !wanted.iter().any(|w| &w.file_name == n));
     let install = match apply {
         Apply::CheckOnly => false,
-        Apply::IfNeeded => {
-            extra
-                || (mine.is_some()
-                    && result
-                        != (
-                            CertStatus::Trusted(TrustStore::System),
-                            CertCurrency::Current,
-                        ))
-        }
+        Apply::IfNeeded | Apply::AfterBoot => extra || (mine.is_some() && !trusted),
         Apply::Always => mine.is_some() || extra,
+        Apply::NoNew => extra,
     };
+    if apply == Apply::NoNew && mine.is_some() && !trusted {
+        tracing::info!(
+            device = id,
+            "certificate not installed: the user hasn't installed it on this device"
+        );
+    }
     let (mount, note) = MountMode::for_api_level(&avd.api_level());
     if let Some(note) = note {
         detail = Some(match detail {
@@ -903,10 +1058,20 @@ async fn device_task_noted(
         });
     }
     if install {
-        let push = mine.map(|k| k.cert.bytes.as_slice());
+        let push = push_mine.map(|k| k.cert.bytes.as_slice());
+        let adding = push.is_some() && !trusted;
         inject(core, id, &t.adb, &t.serial, mount, push, wanted).await?;
         let state = run_status(core, id, &mut t, &names, &title).await?;
         result = evaluate(&state, &known, mine).0;
+        if adding {
+            tracing::info!(device = id, ?apply, "certificate installed");
+        }
+        if adding && apply == Apply::AfterBoot {
+            detail = Some(match detail {
+                Some(d) => format!("{d}. {INSTALLED_AFTER_BOOT}"),
+                None => INSTALLED_AFTER_BOOT.to_owned(),
+            });
+        }
     }
     emit_status(core, id, result, identity, detail);
     Ok(())
@@ -981,6 +1146,9 @@ async fn run_status(
 /// How the title of a failed certificate check starts (the device name
 /// follows): the UI clears such a banner once a check succeeds.
 pub const CERT_CHECK_FAILED: &str = "Couldn't check the certificate on";
+
+/// How the title of a failed install starts (the device name follows).
+const INSTALL_FAILED: &str = "Couldn't install the certificate on";
 
 /// What [`run_script`] says when the output has no marker: cut off (adb
 /// restarted, the device went away) or not run at all (the device's shell
@@ -1084,7 +1252,7 @@ async fn inject(
     push: Option<&[u8]>,
     wanted: Vec<CertRef>,
 ) -> Result<(), UserError> {
-    let title = format!("Couldn't install the certificate on {}", core.name_of(id));
+    let title = format!("{INSTALL_FAILED} {}", core.name_of(id));
     let again = "Restart the device and try again.";
     if let Some(bytes) = push
         && let Some(cert) = wanted.first()

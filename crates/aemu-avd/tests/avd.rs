@@ -4,6 +4,7 @@ use std::path::Path;
 use aemu_avd::{
     AvdError, AvdSpec, DeviceKind, FormFactor, avd_id_for, builtin_profiles, clone_avd, create_avd,
     delete_avd, dir_size, is_locked, list_avds, list_snapshots, touch_last_used, update_hardware,
+    update_meta,
 };
 
 fn spec(name: &str, kind: DeviceKind, api: &str) -> AvdSpec {
@@ -449,4 +450,21 @@ fn clone_failure_leaves_no_destination() {
     assert!(!h.path().join("Dst.avd").exists());
     assert!(!h.path().join("Dst.ini").exists());
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn update_meta_keeps_changes_saved_meanwhile_and_clones_start_unrecorded() {
+    let h = home();
+    let mut stale = create_avd(h.path(), &spec("Lab", DeviceKind::Research, "37")).unwrap();
+    let mut fresh = list_avds(h.path()).into_iter().next().unwrap();
+    update_meta(&mut fresh, |m| m.ca_installed = true).unwrap();
+    // `stale` was listed before the record: a later change keeps it.
+    touch_last_used(&mut stale).unwrap();
+    let again = list_avds(h.path()).into_iter().next().unwrap();
+    assert!(again.meta.ca_installed);
+    assert!(again.meta.last_used.is_some());
+    assert!(!h.path().join("Lab.avd").join("aemu.toml.new").exists());
+    let copy = clone_avd(h.path(), &again, "Copy").unwrap();
+    assert!(!copy.meta.ca_installed, "a copy is not trusted by itself");
+    assert_eq!(copy.meta.kind, DeviceKind::Research);
 }

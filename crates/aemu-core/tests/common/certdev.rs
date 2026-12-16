@@ -39,7 +39,14 @@ case "$op" in
       adberr) echo "error: device offline" >&2; exit 1 ;;
     esac
     printf %s "$marker" ;;
-  root) echo "root" >> "$D/calls" ;;
+  root)
+    # Not logged in `calls`. `root-fail`: so many `adb root` calls fail
+    # as on a device that is still offline.
+    f=$(cat "$D/root-fail" 2>/dev/null || echo 0)
+    if [ "$f" -gt 0 ]; then
+      echo $((f - 1)) > "$D/root-fail"; echo "error: device offline" >&2; exit 1
+    fi
+    echo "restarting adbd as root" ;;
   status)
     echo "status" >> "$D/calls"
     # adbd restarted mid-script: part of the output, no marker, exit 0
@@ -138,6 +145,13 @@ impl FakeDevice {
         std::fs::write(self.dir.join("status-cut"), n.to_string()).unwrap();
     }
 
+    /// An `adb root` rule (for [`Harness::with_adb_first`]) whose next `n`
+    /// calls fail with "error: device offline".
+    pub fn failing_root(&self, n: u32) -> AdbRule {
+        std::fs::write(self.dir.join("root-fail"), n.to_string()).unwrap();
+        AdbRule::ok("*\" root\"", "").then(&self.run("root"))
+    }
+
     /// The next `n` status calls fail in adb itself with `stderr` (exit 1).
     pub fn fail_status(&self, n: u32, stderr: &str) {
         std::fs::write(self.dir.join("status-fail-text"), stderr).unwrap();
@@ -190,4 +204,22 @@ pub fn set_default(h: &Harness, id: &str) {
     let mut text = std::fs::read_to_string(&h.paths.settings_file).unwrap();
     text.push_str(&format!("default_identity = \"{id}\"\n"));
     std::fs::write(&h.paths.settings_file, text).unwrap();
+}
+
+fn avd_of(h: &Harness, device: &str) -> aemu_avd::Avd {
+    aemu_avd::list_avds(&h.paths.avd_home)
+        .into_iter()
+        .find(|a| a.id == device)
+        .unwrap()
+}
+
+/// Records in the device's `aemu.toml` that the user installed the
+/// certificate on it (as an earlier Install did).
+pub fn record_install(h: &Harness, device: &str) {
+    aemu_avd::update_meta(&mut avd_of(h, device), |m| m.ca_installed = true).unwrap();
+}
+
+/// Whether the device's `aemu.toml` records an install by the user.
+pub fn install_recorded(h: &Harness, device: &str) -> bool {
+    avd_of(h, device).meta.ca_installed
 }

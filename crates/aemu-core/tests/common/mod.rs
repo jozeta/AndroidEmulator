@@ -221,6 +221,18 @@ impl Harness {
         }
     }
 
+    /// Keeps every event that arrives within `wait` in `seen`.
+    pub fn drain(&mut self, wait: std::time::Duration) {
+        let deadline = Instant::now() + wait;
+        while let Ok(e) = self
+            .handle()
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            self.seen.push(e);
+        }
+    }
+
     /// Waits until the device list shows `id` in a wanted state; the
     /// latest list already received counts too.
     pub fn wait_state(&mut self, id: &str, want: impl Fn(&RunState) -> bool) -> RunState {
@@ -253,11 +265,18 @@ impl Harness {
     /// Replaces the fake adb with one that answers by `rules`, after the
     /// rules a Research device needs to become root. Call before `start`.
     pub fn with_adb(&self, rules: &[AdbRule]) {
-        let mut all = vec![
+        self.with_adb_first(&[], rules);
+    }
+
+    /// [`Self::with_adb`] with `first` matched before the root rules (to make
+    /// `adb root` fail, say).
+    pub fn with_adb_first(&self, first: &[AdbRule], rules: &[AdbRule]) {
+        let mut all = first.to_vec();
+        all.extend([
             // `adb ... root` ends with it (a device script may contain " root").
             AdbRule::ok("*\" root\"", "restarting adbd as root\n"),
             AdbRule::ok("*\"'id' '-u'\"*", "0\n"),
-        ];
+        ]);
         all.extend(rules.iter().cloned());
         scripted_adb(&self.bin(), &all);
     }
@@ -277,7 +296,18 @@ impl Harness {
     /// Creates a device of `kind`, starts the core and the device, and waits
     /// until it runs. Returns the device id.
     pub fn running(&mut self, kind: DeviceKind) -> String {
+        self.running_prepared(kind, |_, _| {})
+    }
+
+    /// [`Self::running`] with `prepare(harness, id)` run on the new device
+    /// before the core starts (to change its `aemu.toml`, say).
+    pub fn running_prepared(
+        &mut self,
+        kind: DeviceKind,
+        prepare: impl FnOnce(&Harness, &str),
+    ) -> String {
         let id = self.create_kind("Phone", kind);
+        prepare(self, &id);
         self.start(self.options(RUN_FOREVER));
         self.send(Command::StartDevice {
             id: id.clone(),

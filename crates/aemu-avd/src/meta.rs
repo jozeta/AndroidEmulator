@@ -16,6 +16,15 @@ pub struct AvdMeta {
     /// RFC3339 UTC timestamp of the last launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used: Option<String>,
+    /// The user installed the proxy certificate on this device with the app
+    /// at least once (Research devices): only then is it installed again by
+    /// itself after the device boots.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ca_installed: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl AvdMeta {
@@ -77,7 +86,17 @@ mod tests {
             profile_id: "pixel_9".into(),
             form_factor: FormFactor::Phone,
             last_used: Some("2026-12-14T10:00:00Z".into()),
+            ca_installed: true,
         };
         assert_eq!(AvdMeta::from_toml(&m.to_toml().unwrap()).unwrap(), m);
+    }
+
+    #[test]
+    fn older_meta_files_load_without_the_install_record() {
+        let text = "kind = \"research\"\nprofile_id = \"pixel_9\"\nform_factor = \"phone\"\n";
+        let m = AvdMeta::from_toml(text).unwrap();
+        assert!(!m.ca_installed);
+        // Not written while unset.
+        assert!(!m.to_toml().unwrap().contains("ca_installed"));
     }
 }

@@ -431,9 +431,13 @@ and the **Certificate** section at the bottom of the tab opens by itself. Instal
 system CA; a spinner shows while it runs, then the status line ("Trusted as a system CA"). If a step
 fails, it is named where the button is (for example "Couldn't bind the certificate folder into
 zygote64"). After an install that worked, restart the browser or app: Chrome keeps its earlier trust
-decisions. The install lasts until the device restarts; the app installs it again whenever the
-device comes up. **Verify** (with the proxy on) opens a check page in the device's browser and says
-whether it got through. The **Identity** choice picks which identity this device uses (**Default**,
+decisions. The install lasts until the device restarts. Once you have installed it on a device
+(Install certificate, Re-apply, or turning the proxy on), the app installs it again by itself after
+every cold boot, quick boot, snapshot load or restart of that device, once Android has started
+(trying once more if the device is still offline); the status then says "Installed again after the
+device started" and asks you to restart apps that were already open, such as Chrome. A device you
+never installed it on is only checked, never given the certificate by itself. **Verify** (with the
+proxy on) opens a check page in the device's browser and says whether it got through. The **Identity** choice picks which identity this device uses (**Default**,
 or one of its own). On Android 17 (API 37) the section notes that apps targeting Android 17 require
 Certificate Transparency and won't accept this CA.
 

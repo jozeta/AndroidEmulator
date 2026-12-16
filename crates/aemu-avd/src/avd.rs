@@ -303,6 +303,7 @@ pub fn create_avd(avd_home: &Path, spec: &AvdSpec) -> Result<Avd, AvdError> {
         profile_id: spec.profile.id.clone(),
         form_factor: spec.profile.form_factor,
         last_used: None,
+        ca_installed: false,
     };
     let target = format!("android-{}", spec.api_level);
     let dir = avd_home.join(format!("{id}.avd"));
@@ -379,6 +380,7 @@ fn infer_meta(config: &IniFile) -> AvdMeta {
         profile_id,
         form_factor,
         last_used: None,
+        ca_installed: false,
     }
 }
 
@@ -515,8 +517,11 @@ pub fn clone_avd(avd_home: &Path, src: &Avd, new_display_name: &str) -> Result<A
         .map(str::to_string)
         .unwrap_or_else(|| format!("android-{}", src.api_level()));
     let pointer = pointer_ini(&id, &dir, &target)?;
+    // The copy is a device the user hasn't chosen to trust the proxy
+    // certificate on yet.
     let meta = AvdMeta {
         last_used: None,
+        ca_installed: false,
         ..src.meta.clone()
     };
 
@@ -663,11 +668,25 @@ pub fn is_locked(avd: &Avd) -> bool {
 
 /// Records now as the AVD's last launch time.
 pub fn touch_last_used(avd: &mut Avd) -> Result<(), AvdError> {
-    let meta = AvdMeta {
-        last_used: Some(now_rfc3339()),
-        ..avd.meta.clone()
-    };
-    write_meta(&avd.dir, &meta)?;
+    update_meta(avd, |m| m.last_used = Some(now_rfc3339()))
+}
+
+/// Changes the AVD's `aemu.toml`: read again from disk first (another
+/// change may have been saved since `avd` was listed; `avd.meta` when the
+/// file can't be read), then written whole through a temporary file, so a
+/// reader never sees half of it.
+pub fn update_meta(avd: &mut Avd, change: impl FnOnce(&mut AvdMeta)) -> Result<(), AvdError> {
+    let mut meta = fs::read_to_string(avd.dir.join(META_FILE))
+        .ok()
+        .and_then(|t| AvdMeta::from_toml(&t).ok())
+        .unwrap_or_else(|| avd.meta.clone());
+    change(&mut meta);
+    let tmp = avd.dir.join(format!("{META_FILE}.new"));
+    fs::write(&tmp, meta.to_toml()?)?;
+    if let Err(e) = fs::rename(&tmp, avd.dir.join(META_FILE)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     avd.meta = meta;
     Ok(())
 }

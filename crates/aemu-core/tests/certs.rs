@@ -61,8 +61,9 @@ fn cert_failed(h: &mut Harness) -> (Option<String>, UserError) {
 
 const TRUSTED: CertStatus = CertStatus::Trusted(TrustStore::System);
 
-/// A Research device with `default` as its identity, running, its fake
-/// device holding `holds`.
+/// A Research device with `default` as its identity, on which the user
+/// installed the certificate before (so it is installed again at boot),
+/// running, its fake device holding `holds`.
 fn running_research(h: &mut Harness, dev: &FakeDevice, default: &Cert, holds: &[&Cert]) -> String {
     dev.holds(holds);
     if holds.is_empty() {
@@ -70,7 +71,138 @@ fn running_research(h: &mut Harness, dev: &FakeDevice, default: &Cert, holds: &[
     }
     h.with_adb(&dev.rules());
     set_default(h, &default.id);
+    h.running_prepared(DeviceKind::Research, record_install)
+}
+
+/// [`running_research`] for a device the user never installed the
+/// certificate on.
+fn running_unrecorded(h: &mut Harness, dev: &FakeDevice, default: &Cert) -> String {
+    dev.reset();
+    h.with_adb(&dev.rules());
+    set_default(h, &default.id);
     h.running(DeviceKind::Research)
+}
+
+/// How many `inject` calls the fake device saw.
+fn injects(dev: &FakeDevice) -> usize {
+    dev.calls()
+        .iter()
+        .filter(|c| c.starts_with("inject"))
+        .count()
+}
+
+#[test]
+fn a_device_the_user_never_installed_on_gets_nothing_at_boot() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_unrecorded(&mut h, &dev, &a);
+    let (status, currency, identity, _) = device_cert(&mut h, &id, 1);
+    assert_eq!(
+        (status, currency),
+        (CertStatus::NotTrusted, CertCurrency::Current)
+    );
+    assert_eq!(identity.as_deref(), Some(a.id.as_str()));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(dev.calls(), ["status"], "checked, never installed");
+    assert!(!install_recorded(&h, &id));
+}
+
+#[test]
+fn install_is_recorded_and_a_cold_boot_installs_again() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    let id = running_unrecorded(&mut h, &dev, &a);
+    assert_eq!(device_cert(&mut h, &id, 1).0, CertStatus::NotTrusted);
+    h.send(certs(CertCommand::Install(id.clone())));
+    assert_eq!(device_cert(&mut h, &id, 2).0, TRUSTED);
+    assert!(install_recorded(&h, &id), "the user's choice is kept");
+    // A cold boot: the in-memory store is gone.
+    dev.reset();
+    h.send(Command::RestartDevice(id.clone()));
+    h.wait_state(&id, |s| *s == RunState::Stopped);
+    h.wait_state(&id, |s| *s == RunState::Running);
+    let (status, currency, _, detail) = device_cert(&mut h, &id, 3);
+    assert_eq!((status, currency), (TRUSTED, CertCurrency::Current));
+    assert!(
+        detail
+            .as_deref()
+            .is_some_and(|d| d.contains("Restart apps")),
+        "{detail:?}"
+    );
+    assert_eq!(injects(&dev), 2, "{:?}", dev.calls());
+    h.drain(std::time::Duration::from_millis(300));
+    assert!(
+        !h.seen.iter().any(|e| matches!(e, Event::CertFailed { .. })),
+        "no error"
+    );
+}
+
+#[test]
+fn the_boot_install_never_touches_a_play_store_device() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    h.with_adb(&dev.rules());
+    set_default(&h, &a.id);
+    // Even with a record (written by hand, say).
+    let id = h.running_prepared(DeviceKind::PlayStore, record_install);
+    let (status, _, _, _) = device_cert(&mut h, &id, 1);
+    assert_eq!(status, CertStatus::Unknown("Use Verify to check".into()));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(dev.calls().is_empty(), "{:?}", dev.calls());
+    assert!(
+        !aemu_testkit::scripts::argv_words(&h.adb_log)
+            .iter()
+            .any(|a| a == "root"),
+        "no root call"
+    );
+}
+
+#[test]
+fn the_boot_install_tries_once_more_when_the_device_is_offline() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    dev.reset();
+    // Right after boot adbd isn't there yet: `adb root` finds it offline.
+    h.with_adb_first(&[dev.failing_root(1)], &dev.rules());
+    set_default(&h, &a.id);
+    let id = h.running_prepared(DeviceKind::Research, record_install);
+    let (status, _, _, _) = device_cert(&mut h, &id, 1);
+    assert_eq!(status, TRUSTED);
+    assert_eq!(injects(&dev), 1, "{:?}", dev.calls());
+    h.drain(std::time::Duration::from_millis(300));
+    assert!(
+        !h.seen.iter().any(|e| matches!(e, Event::CertFailed { .. })),
+        "no error for an install that worked the second time"
+    );
+}
+
+#[test]
+fn a_boot_install_that_fails_again_is_one_check_banner() {
+    let mut h = Harness::new();
+    let dev = FakeDevice::new(&h);
+    let a = new_identity(&h, "Lab");
+    dev.reset();
+    h.with_adb_first(&[dev.failing_root(10)], &dev.rules());
+    set_default(&h, &a.id);
+    let id = h.running_prepared(DeviceKind::Research, record_install);
+    let (device, error) = cert_failed(&mut h);
+    assert_eq!(device.as_deref(), Some(id.as_str()));
+    // The title the UI clears once a later check succeeds.
+    assert!(error.title.starts_with(CERT_CHECK_FAILED), "{error:?}");
+    assert!(error.details.contains("device offline"), "{error:?}");
+    // One retry, then one banner.
+    h.drain(std::time::Duration::from_millis(1500));
+    let banners = h
+        .seen
+        .iter()
+        .filter(|e| matches!(e, Event::CertFailed { .. }))
+        .count();
+    assert_eq!(banners, 1);
+    assert_eq!(injects(&dev), 0);
 }
 
 #[test]
@@ -204,6 +336,7 @@ fn attach_without_grpc_still_runs_device_up() {
     h.with_adb(&dev.rules());
     set_default(&h, &a.id);
     let id = h.create("Phone");
+    record_install(&h, &id);
     let mut child = std::process::Command::new("sleep")
         .arg("600")
         .spawn()
@@ -222,13 +355,14 @@ fn attach_without_grpc_still_runs_device_up() {
 fn snapshot_load_rechecks_status() {
     let dev_dir = std::cell::RefCell::new(None);
     let cert = std::cell::RefCell::new(None);
-    let mut a = Attached::prepared(&[], 0.0, |h, _| {
+    let mut a = Attached::prepared(&[], 0.0, |h, id| {
         let dev = FakeDevice::new(h);
         let c = new_identity(h, "Lab");
         dev.holds(&[&c]);
         // Replaces the fake adb `Attached` wrote (ours answer boot too).
         h.with_adb(&dev.rules());
         set_default(h, &c.id);
+        record_install(h, id);
         *dev_dir.borrow_mut() = Some(dev);
         *cert.borrow_mut() = Some(c);
     });
@@ -681,8 +815,10 @@ fn broken_install_output_is_an_error_not_trust() {
         let id = running_research(&mut h, &dev, &a, &[]);
         let (device, error) = cert_failed(&mut h);
         assert_eq!(device.as_deref(), Some(id.as_str()), "{mode}");
+        // At boot: the "Couldn't check" banner, saying the install failed.
         assert!(
-            error.title.contains("Couldn't install"),
+            error.title.starts_with(CERT_CHECK_FAILED)
+                && error.details.starts_with("Couldn't install"),
             "{mode}: {error:?}"
         );
         // An install is never run twice.
