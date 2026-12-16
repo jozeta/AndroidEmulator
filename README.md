@@ -6,43 +6,47 @@ Android Studio, no Java), creates phone and tablet devices with or without Googl
 security toolbox: HTTPS interception with certificate management, a traffic inspector, packet
 capture, root shell, Frida and API call recording.
 
-**Version:** 0.3.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools) and M2b
-(researcher tools) are implemented; the security toolbox below ("Planned features") comes in later milestones. Started
+**Version:** 1.0.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
+(researcher tools) and M3a (traffic and certificates) are implemented; the rest of the security
+toolbox (traffic power tools, Frida, assessment workspace) comes in later milestones. Started
 2026-12-14.
 
 > M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); the live
-> run of M2 and M2b on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
+> run of M2, M2b and M3a on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
 
-### 0.3.0 (2026-12-16, milestone M2b: researcher tools)
+### 1.0.0 (2026-12-16, milestone M3a: traffic and certificates)
 
-- **Logcat:** one query bar (`tag:Foo -message:noise level:warn age:5m is:crash`, regular
-  expressions, `package:mine`) with saved queries, process start and end markers, grouped crashes and
-  ANRs with Previous/Next crash, highlighted secrets with a count, a Buffers menu and copying of
-  selected lines.
-- **Apps:** a Details view per app (version, SDK levels, UID, installer, signing digest, debuggable
-  and allowBackup chips), runtime permissions you can grant and revoke, app ops with a mode menu,
-  **Back up data** (the app's own backup, unpacked safely into the exports folder) and
-  **Use as app context** to scope Logcat, Processes and Files to one app.
-- **Processes:** a table with CPU % and memory, a tree view, "This app only" and a detail pane (command
-  line, open ports and files) with Logcat for this PID, Stop app and Kill.
-- **Files:** a table with Mode, Owner, Group and SELinux label; delete, rename and new folder; a file
-  viewer (text, hex, XML, JSON, preferences); Find recent changes and secrets; and **Open as
-  database**, a read-only SQLite browser with SQL, sorting and CSV export.
-- **Shell:** up to four sessions per device, search (⌘F), Save transcript and a History menu.
-- **adb tab:** history, Tab completion, Presets, and a **Clipboard** section to read and set the
-  device clipboard.
-- New setting **Remember command history** (off by default).
-- Safer edges: Clear history asks first; device names show as plain text in the Files path and
-  Copy path refuses hidden characters; quitting stops running copies; database cells show their
-  whole value on hover.
+- **Traffic tab** with a **Proxy** switch per device (and a toolbar button, ⌘⇧P, dimmed while off):
+  every HTTP and HTTPS request as a row (time, device, app (inferred), method, host, path, status,
+  kind, type, protocol, sizes, duration), sorting, multi-select, a **Columns** menu, and the
+  **inspector** under the table in a split you can drag (Overview, Headers, Query, Cookies, Body,
+  Raw; coloured HTML, XML and JSON; gzip and deflate decoding; PNG and JPEG preview on request).
+- **Filters:** a filter field with an **ⓘ** help (`host:`, `path:`, `method:`, `status:`,
+  `kind:`, `size:`, `reqsize:`, `duration:`, `scheme:`, `proto:`, `package:`, `is:tunnel` and more),
+  a **Filters** panel that edits the same text with clicks, and an **All apps** picker.
+- **Exports:** Copy URL, Copy as cURL, HAR export (chosen rows or all shown), and saved sessions
+  (`.aemutraffic`) you can open again read-only; credentials are found and left out unless you
+  include them, checked again when the file is written.
+- **Certificates:** identities (local CAs) whose private keys stay in the macOS Keychain or Windows
+  Credential Manager, managed in **Settings → Certificates** (new, rename, default, rotate, revoke,
+  remove, export PEM/DER, PKCS#12 behind a warning). On Research devices the certificate is
+  installed as a system CA, and again after every boot once you chose it (**Stop trusting on this
+  device** takes that back); Play Store devices get a guided user-CA install and **Verify**.
+- **Upstream proxy** (Burp Suite, mitmproxy, HTTP Toolkit or custom), **Block QUIC** on Research
+  devices, and **host isolation** that keeps a device's apps off this computer's private services.
+- **Raw capture:** **Start with capture** (from boot) or **Record** on a running device into a pcap
+  file, with a summary of conversations and DNS queries.
+- **Logcat:** quick filters (**Errors**, **Warnings**, **Crashes**, **Secrets**, **×** to clear) and
+  the **ⓘ** query help; lists now fill to the bottom of the window.
+- **Chrome graphics fix** on Research devices (on by default): turns off Chrome's Vulkan path, which
+  draws corrupted blocks on emulator 37 with Android 17 on Apple Silicon.
+- **Fixed:** with platform-tools 37 every device script failed ("the device didn't run the
+  script"); device commands now reach adb as one quoted line.
 
-Known limits of this version: the signing digest is the one PackageManager reports, not a
-certificate hash; CPU % is an average since the process started; the database browser works on a
-copy of the file; the clipboard needs an image with the emulator's clipboard service; and backups on
-Android 12 and later leave out apps that aren't debuggable. New screenshots for these features are
-still to be added after the live run.
+Known limits of this version are listed under [Known limits](#known-limits). Screenshots of the
+Traffic tab, the inspector, certificate settings and capture summaries follow after the live run.
 
 Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
@@ -129,12 +133,19 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Upstream CA file (`[proxy]` `upstream_ca`) | none | Settings → Proxy. The path of a PEM file with extra CA certificates the proxy trusts for servers (for example your upstream proxy's own CA). At most 1 MiB; a file that can't be read or holds no PEM certificate can't be saved, and the reason is shown. |
 | Accept invalid upstream certificates (`[proxy]` `accept_invalid_upstream`) | `false` | Settings → Proxy. Accepts any server certificate. Switching it on asks first and shows a warning while on: anyone between this computer and a server could read and change the traffic. |
 | Block QUIC when the proxy goes on (`[proxy]` `block_quic`) | `true` | Settings → Proxy. Research devices only (it needs root): blocks UDP 443 while the proxy is on, so apps use HTTPS through the proxy instead of QUIC. Each device's Traffic tab can switch it too. |
+| Traffic columns (`[traffic]` `columns`) | all columns | **Columns** over the Traffic table (or a right-click on a column title). The columns that are on, the same for every device; at least one stays on. **Reset columns** goes back to all. |
+| Traffic Filters panel open (`[traffic]` `filters_open`) | `false` | Whether the Traffic tab's **Filters** panel is open; remembered from the tab. |
+| Trust the proxy certificate after boot (`ca_installed` in the device's `aemu.toml`) | `false` | Set by **Install certificate**, **Re-apply** or turning the proxy on for a Research device; cleared by **Stop trusting on this device** and by revoking the identity it used. While set, the certificate is installed again after every boot of that device. Not copied by Clone. |
 | Chrome graphics fix (`chrome_fix` in the device's `aemu.toml`) | on (Research devices) | The library's **⋯** menu → **Chrome graphics fix (turn off Vulkan in Chrome)**, per device, also while it runs. Writes Chrome's command line `_ --disable-features=Vulkan` after every boot; off removes it again if unchanged. Play Store devices: off, "Needs root (Research devices)". See Troubleshooting. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
 another folder. It holds `sdk/` (the app's own Android SDK), `avd/` (devices), `android-user-home/`
-(the private adb key), `sessions/`, `logs/` and `settings.toml`. The app never reads or writes an
+(the private adb key), `sessions/`, `logs/`, `certs/` (public certificates and the identity list;
+private keys are only in the OS keystore), `captures/` (pcap files), `tmp/` (traffic bodies too big
+for memory, database copies, removed when no longer needed), `proxy/` (a note of the proxy value the
+app set on each device, so a crash can be cleaned up), `history/` (only with Remember command
+history on) and `settings.toml`. Folders and files the app creates there are owner-only. The app never reads or writes an
 existing Android SDK or `~/.android`.
 
 **Logs:** emulator output goes to `logs/emulator-<device>-<time>.log`; the 10 newest per device are kept.
@@ -146,7 +157,9 @@ emulator's own `emulator-*.log` files are not redacted.
 
 **Emulator flags:** every device starts with `-grpc <port> -grpc-use-token -qt-hide-window -port
 <console> -no-metrics -crash-report-mode never`, so the emulator sends no usage statistics or crash
-reports to Google.
+reports to Google. Research devices, and every **Start with capture**, also get `-feature
+-WiFiPacketStream` (Wi-Fi on the emulator's own network, where captures see it), and a start with
+capture adds `-tcpdump <file>`.
 
 **One instance:** only one copy of the app runs at a time; starting a second one says
 "AndroidEmulator is already running".
@@ -333,8 +346,8 @@ click the **Proxy** button in the toolbar, ⌘⇧P, Ctrl+Shift+P; it is filled w
 the proxy). The tab shows the listener's port ("On · 127.0.0.1:<port>"); Android's global proxy
 setting points at it, so apps that honour it send their HTTP and HTTPS traffic through the app. On a
 Research device the app's certificate is installed as a system CA first, so HTTPS is decrypted; on a
-Play Store device most HTTPS shows as TLS-rejected rows until the certificate is installed (the
-tab's Certificate section comes in a later version). Each request becomes a row: time, device,
+Play Store device most HTTPS shows as TLS-rejected rows until the certificate is installed (see
+**Trust the proxy on a Play Store device** below). Each request becomes a row: time, device,
 app, method, host, path, status, kind, type, protocol, request and response size and duration. The
 **Kind** column says what kind of file the response is (HTML, Script, CSS, Image, Font, Media,
 JSON, XML, Text, Binary or Other), from its content type, or from the path's extension when the type
@@ -496,7 +509,7 @@ and the arrow keys are passed on. The window keeps the phone's size and can't be
 are no black bars beside the screen.
 
 **Find the buttons.** The toolbar on the right has Library at the top, then Install APK, Proxy
-(filled while the device is on the proxy) and Developer tools; at the bottom, from top to bottom: Rotate; Screenshot and Record; Snapshots;
+(dimmed while the proxy is off, filled while the device is on the proxy) and Developer tools; at the bottom, from top to bottom: Rotate; Screenshot and Record; Snapshots;
 Android settings and Power (gaps separate the groups). In a short window (a phone turned to
 landscape) the gaps and buttons get a little smaller so every button fits. The bar under the screen
 has Back, Home and Recents. Volume up and down have no buttons, only shortcuts.
@@ -975,6 +988,24 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   the device don't show until you open it again.
 - **Clipboard depends on the image.** Without the emulator's clipboard service the section is off.
 - **Backups on Android 12 and later** leave out the data of apps that aren't debuggable.
+- **Recording with a bare file name.** Emulators that refuse a path for a recording are recognised
+  by the text of their console's error ("must be a bare filename"); an emulator that words it
+  differently isn't retried with a bare name and the recording fails with its message.
+- **Certificate Transparency on Android 17.** Apps that target Android 17 (API 37) require CT and
+  refuse the proxy's CA even as a system CA; such rows are labelled "Likely blocked by Certificate
+  Transparency", a guess from timing.
+- **User CAs on Play Store devices.** Without root the certificate can only be a user CA, which
+  Chrome accepts but most apps ignore. Use a Research device for them.
+- **The app behind a connection is a guess.** On Research devices it is matched by time and port
+  from the device's connection table; `unknown` is normal when that isn't certain.
+- **Brotli and zstd bodies are not decoded**; they show as encoded binary.
+- **WebSocket and HTTP/2 detail** come with M3b: WebSocket messages and HTTP/2 frames and streams
+  aren't shown yet.
+- **QUIC is never decrypted.** It is blocked on Research devices while the proxy is on (so apps fall
+  back to HTTPS) and shows only as "QUIC (not decrypted)" in captures.
+- **Wi-Fi on Play Store devices isn't captured** unless the device is started with **Start with
+  capture** (see What a capture holds).
+- **Screenshots** in this README predate 1.0.0; the new tabs are shown after the live run.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
 
 ## Development
@@ -1011,13 +1042,18 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
   </tr>
 </table>
 
-Screenshots of the developer and researcher tools (Apps, Logcat, Processes, Files, Shell, adb)
-follow after the live run of 0.2.0 and 0.3.0.
+Screenshots of the developer and researcher tools (Apps, Logcat, Processes, Files, Shell, adb) and
+of the Traffic tab, the inspector, certificate settings and capture summaries follow after the live
+run of 0.2.0, 0.3.0 and 1.0.0.
 
 ## Security
 
-See [SECURITY.md](SECURITY.md). Planned for M3a: private CA keys stay in the OS keystore and never appear in logs or
-exports. Already true: all local services listen on `127.0.0.1` only; downloads are checksum-verified.
+See [SECURITY.md](SECURITY.md) for the threat model. In short: private CA keys stay in the OS
+keystore and never appear in logs, settings or session files (only an explicit PKCS#12 export with a
+password takes one out); all local services, the proxy included, listen on `127.0.0.1` only;
+downloads are checksum-verified; everything from devices and traffic is shown as plain, size-limited
+text. Changes the app makes inside a Research device (certificate, iptables rules, Chrome's command
+line) are listed there too.
 
 ## License
 

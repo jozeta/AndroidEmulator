@@ -10,20 +10,25 @@ toolbox for developers and security researchers. The approved design is
 `docs/superpowers/specs/2026-12-14-androidemulator-design.md`; read it before planning any work.
 The research behind it is in `reports/Android emulator wrapper research.md` (local, gitignored).
 
-Status: milestone M2b (researcher tools, version 0.3.0) is implemented on branch
-`m2b-researcher-tools` (on top of M2, developer tools, 0.2.0, branch `m2-developer-tools`) and was
-reviewed per task; the live run of M2 and M2b on macOS (Research and Play Store devices, panels,
-new screenshots) is still pending. Not pushed or merged yet. Milestone M1 (emulator manager) is merged and passed
+Status: milestone M3a (traffic and certificates, version 1.0.0) is implemented on branch
+`m3a-traffic-certs`, on top of M2b (researcher tools, 0.3.0, branch `m2b-researcher-tools`) and M2
+(developer tools, 0.2.0, branch `m2-developer-tools`), and was reviewed per task; the live run of
+M2, M2b and M3a on macOS (Research and Play Store devices, panels, proxy, certificate injection,
+captures, new screenshots; the owner's live checks are listed at the end of
+`docs/superpowers/plans/2026-12-16-m3a-traffic-certs.md` Task 18) is still pending. Not pushed or merged yet. Milestone M1 (emulator manager) is merged and passed
 a live end-to-end run on macOS 2026-12-15 (emulator 37.3.10, Android 16 Research image: boot
 ~40 s, stream, touch, rotate, keys, snapshots, screenshot, recording, stop, quit; gRPC/console/adb
 on loopback only; `~/.android` untouched). Windows is untested. Automating the egui UI with macOS
 accessibility needs the app frontmost and CGEvent mouse-move + click.
 
-**Open release blockers:** (1) third-party license notices (egui fonts OFL-1.1/Ubuntu-font-1.0 and all
-crate licenses, now also `egui_extras`, `rusqlite` with bundled SQLite (public domain), `regex`,
-`flate2`, `quick-xml`, `rcgen`, `x509-parser`, `md-5`, `time`, `aws-lc-rs`, `image` (MIT/Apache-2.0),
-`zune-jpeg` and `zune-core` (MIT/Apache-2.0/Zlib)) must ship with any distributed binary. Generate a notices file and link it from
-About before the first release. (2) Windows is untested.
+**Open release blockers:** (1) third-party license notices must ship with any distributed binary:
+build the notices file from the generated crate list `docs/third-party-crates.txt` (584 crates
+from `cargo tree -p aemu-app -e normal --target all`, command in its header; regenerate it, never
+hand-edit it; it includes hudsucker, tokio-tungstenite/tungstenite, moka, rcgen, time, x509-parser,
+p12-keystore and its RustCrypto stack, pcap-parser with nom/circular, md-5, image/zune-jpeg,
+serde_json, base64, aws-lc-rs, rusqlite) plus the egui fonts (OFL-1.1, Ubuntu-font-1.0) and bundled
+SQLite (public domain), and link it from About. (2) Windows is untested. (3) Legal read of SDK
+license §3.1 before the first public release. Version 1.0.0 is set locally; no release is published.
 
 ## Decisions (don't reopen without the owner)
 
@@ -52,6 +57,20 @@ About before the first release. (2) Windows is untested.
   limit, row and cell caps; the app reaches it only through aemu-core re-exports).
 - Public open source (MIT) eventually; legal read of SDK license §3.1 before the first public release.
 - Signing/notarization set up in M1; CA private keys in the OS keystore.
+- M3a (traffic and certificates): **one proxy listener per device** on 127.0.0.1 (the emulator's
+  NAT hides which device connects), all sharing one engine and flow store; listeners end with
+  their device on every exit path. **aws-lc-rs is the only rustls provider**; hudsucker without its
+  rustls client and its `decoder` (`br`/`zstd` bodies stay encoded). Keystore through
+  `security-framework` and `windows-sys` Credential Manager directly, **no `keyring` crate**, no
+  on-disk dev key (`MemoryKeyStore` only in tests and debug `AEMU_KEYSTORE=memory`). Traffic
+  sessions are a **versioned zip** (`.aemutraffic`: `manifest.json`, `flows.jsonl`, `bodies/`), not
+  SQLite. The app reaches `aemu-certs`, `aemu-proxy` and `aemu-capture` **only through `aemu-core`
+  re-exports**. QUIC is blocked (iptables `AEMU_QUIC`), never decrypted. Research devices (and
+  every start with capture) launch with `-feature -WiFiPacketStream` so Wi-Fi stays on slirp, where
+  captures and host isolation see it. The CA is re-applied after boot only where the device's
+  `aemu.toml` has `ca_installed`.
+- Device commands go to adb as **one quoted line** after `shell`/`exec-out` (`aemu-adb`
+  `device_argv`): adb 37 re-quotes `exec-out` arguments after the first, so never pass several.
 - Milestones: M1 emulator manager · M2 developer tools · M3a traffic + certificates (= v1.0) ·
   M3b traffic power tools (1.1) · M4 app analysis + Frida (1.2) · M5 assessment workspace (1.3).
 
@@ -83,14 +102,15 @@ and uploads them as artifacts; it never publishes a release.
 ## Layout
 
 ```
-crates/aemu-platform  paths (AppPaths, AEMU_DATA_DIR), acceleration checks, process helpers, app version
+crates/aemu-platform  paths (AppPaths, AEMU_DATA_DIR), acceleration checks, process helpers, app version; `keystore` (`KeyStore` trait, macOS Keychain and Windows Credential Manager, `SecretBytes`, `RefusingKeyStore`, `MemoryKeyStore` for tests)
 crates/aemu-sdk       component manager: repository XML, licenses, download, verify, install/update
 crates/aemu-avd       device profiles, AVD .ini files, snapshots, clone/delete; per-device `aemu.toml` (`update_meta`: `ca_installed` the user's CA choice, `chrome_fix`)
 crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), logs; feature `test-fakes`
 crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell PTY session (`pty.rs`), install, logcat/adb streams, packages, processes, files; `tests/live_adb.rs` (ignored live check)
-crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `logquery` (Logcat query language), `logevents` (process and crash markers), `secrets` (shared secret rules), `history` (command history store), `backup_format` (backup header and inflation), `chrome_fix` (Chrome's command line without Vulkan on Research devices, after each boot); `certs` installs the CA again after boot only where `ca_installed`; `tools/` (apps, `backup`, logcat, processes, files, `dbcopy` private database copies, `search`, `access`, `clipboard`, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it), `sqlite` re-exports for the UI
+crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `logquery` (Logcat query language), `logevents` (process and crash markers), `secrets` (shared secret rules), `history` (command history store), `backup_format` (backup header and inflation), `chrome_fix` (Chrome's command line without Vulkan on Research devices, after each boot); `certs` (certificate commands, device trust status, installs the CA again after boot only where `ca_installed`), `proxy` (per-device proxy toggle, stale-proxy cleanup, QUIC block, listener lifecycle, exports), `uidmap` (connection to app, Research devices), `flowquery` (traffic filter language), `capture` and `capture_record` (pcap list, summary, Record via the console), `sweep` (leftover temporary folders at start); `tools/` (apps, `backup`, logcat, processes, files, `dbcopy` private database copies, `search`, `access`, `clipboard`, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it), `sqlite` re-exports for the UI
 crates/aemu-sqlite    read-only, capped SQLite access to a pulled database copy (`Database`, `DbWorker` thread, CSV export)
-crates/aemu-certs     certificate identities (M3a): `CertStore` (create, rename, rotate, revoke, remove, `issuer`), CA generation with `rcgen`, keys only in the `KeyStore` (`put_new`), `subject_hash_old`
+crates/aemu-certs     certificate identities (M3a): `CertStore` (create, rename, rotate, revoke, remove, `issuer`), CA generation with `rcgen`, keys only in the `KeyStore` (`put_new`), `subject_hash_old`, PEM/DER/PKCS#12 export, device install and status scripts (`scripts/`)
+crates/aemu-proxy     the proxy (M3a): hudsucker engine with one loopback listener per device, flow model and bounded `FlowStore` with spill files, HAR, cURL, credentials check, `.aemutraffic` sessions, upstream proxy and TLS
 crates/aemu-capture   pcap and pcapng summaries (M3a): conversations and DNS queries (`summarize`, `parse_packet`, `parse_dns`); hostile input, capped, no indexing (`clippy::indexing_slicing` denied)
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
 crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer and researcher tabs (app detail, logcat and `logquery_bar.rs`, processes, files, `viewer.rs`, `find.rs`, `database.rs` the SQLite browser, shell and terminal, adb, `clipboard.rs`, traffic with `traffic_filters.rs` (the Filters panel's query edits) and `highlight.rs` (body syntax colours)), `pickers.rs` file dialogs)
@@ -98,8 +118,7 @@ proto/                emulator_controller.proto (Apache-2.0, vendored with its l
 docs/superpowers/     design specs and implementation plans
 ```
 
-M3a adds `aemu-proxy` and `aemu-capture` next to `aemu-certs` (design §7). In M1 adb is a plain
-CLI wrapper around Google's `adb` binary (no `adb_client` crate).
+In M1 adb is a plain CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 
 ## Working agreements
 
@@ -124,7 +143,7 @@ CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 - Run `/security-review` on changes to certificates, proxy, downloads or parsers.
 - Keep CI (`.github/workflows/ci.yml`) green; record user-visible changes under "Unreleased" in
   `CHANGELOG.md`.
-- Version 0.3.0 (in `VERSION`). Show it in the app (library footer and About window, read from that
+- Version 1.0.0 (in `VERSION`). Show it in the app (library footer and About window, read from that
   file). Bump it on every push that changes the app (patch: fixes, minor: features, major: breaking
   changes), and in the same commit move "Unreleased" under the new version and update the README's
   version and "What's new". Also keep `version` in `[package.metadata.packager]` of

@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-adb"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "aemu-platform",
  "aemu-testkit",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-app"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "aemu-core",
  "aemu-platform",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-avd"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-capture"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "pcap-parser",
  "thiserror 2.0.21",
@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-certs"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "aemu-adb",
  "aemu-platform",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-core"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "aemu-adb",
  "aemu-avd",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-emulator"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "aemu-platform",
  "aemu-testkit",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-platform"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "core-foundation 0.10.1",
  "directories",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-proxy"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "aemu-platform",
  "aemu-proxy",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-sdk"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "aemu-platform",
  "futures",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-sqlite"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "aemu-testkit"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "aemu-emulator",
  "flate2",

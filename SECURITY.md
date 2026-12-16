@@ -21,8 +21,18 @@ Only the latest version on the `main` branch receives security fixes.
 - The user's devices and their app data (disk images, snapshots, screenshots and recordings).
 - The adb key in `android-user-home` inside the app's data folder. Whoever holds it can talk to
   devices that trust it.
-- The private keys of the certificate identities (local CAs). Whoever holds one can intercept the
-  TLS traffic of every device that trusts that CA.
+- The private keys of the certificate identities (local CAs), kept only in the OS keystore. Whoever
+  holds one can intercept the TLS traffic of every device that trusts that CA.
+- Exported PKCS#12 files: a CA private key encrypted with the user's password, written only on an
+  explicit export behind a warning, as a new owner-only file. Once written it is the user's to guard.
+- Recorded traffic: the flows in memory, the bodies spilled to owner-only files under `tmp/`
+  (removed when flows are dropped or cleared, when the store closes, and at the next start after a
+  crash), and saved sessions (`.aemutraffic`) and HAR exports, which can hold credentials unless
+  the user exported them without (the default when any are found).
+- Packet captures (`captures/*.pcap`, owner-only): a device's raw traffic, unencrypted where the
+  traffic was. They stay until the user deletes them.
+- The proxy notes under `proxy/` (owner-only): the `http_proxy` value the app set on each device,
+  so a crash can be cleaned up without touching a proxy the user set.
 
 ### Private keys and the OS keystore
 
@@ -78,6 +88,10 @@ name (kept within 64 characters); the full name stays in the list.
 - APKs and other files the user installs or opens.
 - Google's repository XML.
 - Downloads from Google's host.
+- Everything the proxy sees: requests from the device's apps and responses from servers (headers,
+  bodies, URLs, TLS handshakes), and the upstream servers and upstream proxy themselves.
+- Pcap and pcapng files (`aemu-capture` reads them as hostile: capped, no indexing).
+- Traffic session files (`.aemutraffic`) a user opens, which may come from anyone.
 
 Streamed output (Logcat, shell) is flow-controlled: above 20,000 lines waiting for the window, new lines are dropped and counted.
 Device strings (process names, file names, link targets, log text, error details) are made plain when they arrive: control characters become visible symbols, and invisible direction marks, zero-width characters, soft hyphens, tag characters and the Unicode line and paragraph separators are dropped. Folder listings are requested with `ls -lab`, which escapes line breaks in names.
@@ -104,6 +118,21 @@ App backups (Apps, detail view, **Back up data**): the backup stream is hostile 
 
 Bounded buffers (every untrusted stream or result has a cap; past it the data is cut and the cut is told):
 
+- Traffic (M3a): at most 50,000 flows; bodies 256 KiB each in memory and 128 MiB together, larger
+  ones spilled to files of at most 64 MiB each and 4 GiB together (at most 64 written at once,
+  nothing spilled below 1 GiB free disk); 256 MiB for everything but bodies; a decoded copy 64 MiB;
+  the inspector reads 1 MiB a page; 200 headers and 64 KiB of headers per side; URLs 16 KiB; HAR and
+  session files 4 GiB; an opened session 110,000 entries, a 64 KiB manifest, a 256 MiB flow list,
+  1 MiB per line and 64 MiB per body; an upstream CA file 1 MiB; syntax colours only up to 256 KiB;
+  image preview 16 MiB in, 4096 × 4096 pixels, 64 MiB while decoding; filters 500 characters; the
+  app picker 200 entries; 1,000 cached leaf certificates per listener; 1,024 accept events waiting.
+- Device reads for traffic: the TCP tables at most four times a second per device and 2 MiB; the
+  TLS-rejected timer 10 seconds; Verify 20 seconds.
+- Captures: 2 GiB read, 5 million packets, 50,000 conversations, 20,000 DNS names of at most 255
+  bytes, 128 compression jumps, a record or block of at most 1 MiB.
+- Keystore and log: a keystore secret at most 2,048 bytes; a log event buffered up to 1 MiB and
+  written at most 64 KiB.
+
 - Streams from the device: Logcat and adb output 20,000 lines waiting; Shell 256 KiB parsed per frame, 2 MiB waiting, 4 MiB between core and window; clipboard 1 MiB read (64 KiB accepted from the emulator, 16 KiB shown).
 - Transfers: pulls, exports and bug reports 2 GiB, stopped below 1 GiB free disk; backups 2 GiB as sent and 2 GiB inflated, 100,000 entries; tar long-name and PAX headers 64 KiB.
 - Parsers: `dumpsys package` 2 MiB; file viewer 4 MiB read, JSON 16 MiB in, 128 deep, 32 MiB out; secret search 2,000 findings, 1 MiB output, 60 seconds; processes 500 open files and 200 ports per detail, 5000 tree rows, 64 levels.
@@ -115,6 +144,16 @@ Bounded buffers (every untrusted stream or result has a cap; past it the data is
 - Device and app: whatever runs inside the emulated device can produce any output, so the app
   never trusts it.
 - Google's host and app: only Google's SDK host is contacted; its files are verified before use.
+- Proxy listeners and other local users: each listener is on 127.0.0.1, but on a shared computer
+  any other local user can connect to it while it runs, and it is then an **open forward proxy**
+  for them (it fetches any public address and records the flow in this user's store). This is an
+  accepted residual risk; turn the proxy off on shared computers when not in use. Listeners end
+  with their device (proxy off, stop, restart, window closed, device lost, quit).
+- A device and our CA: a device that trusts an identity's CA trusts whoever holds that key. The
+  key stays in the OS keystore; rotation and revocation delete it and take the CA off running
+  Research devices.
+- Upstream: with an upstream proxy set, every recorded request goes on to that host; one that
+  isn't this computer is shown as "Traffic will go to another computer".
 
 The private adb server listens on 127.0.0.1 only, on a free port picked at every start (a port that already answers is never used, so another local user can't pass off a server of their own as ours, apart from a race between checking the port and adb binding it), but on a shared computer other local users can connect to it, the same as with the standard adb server on port 5037.
 
@@ -262,8 +301,64 @@ with leaf certificates signed by the device's CA.
   debug level. hudsucker's own events and spans hold full URIs, so the app's log filter turns the
   `hudsucker` target off at every level.
 
+### What the app changes inside a device
+
+Research devices only (Play Store devices have no root and are never changed this way):
+
+- **The CA as a system CA.** The install script copies the system CA folder into a new `tmpfs`
+  with the identity's certificate added (SELinux context kept), mounts it over
+  `/system/etc/security/cacerts`, and on Android 14 and later also bind-mounts it (recursively from
+  Android 15) over the APEX `com.android.conscrypt` cacerts folder in the shell's, the zygote
+  processes' and their children's (the running apps') mount namespaces (`nsenter`). Each step is
+  named when it fails, and a failure before the new `tmpfs` is complete unmounts it again. Nothing is written to the system image: all of it **vanishes on reboot** (and on a
+  snapshot load the app checks again). It is put back after boot **only** on a device whose
+  `aemu.toml` holds `ca_installed = true`, which only Install certificate, Re-apply or turning the
+  proxy on sets, and which **Stop trusting on this device** and revoking the identity clear. A
+  device without that record is only checked, and certificates of ours it shouldn't hold are
+  removed. A Play Store device gets a user CA only through the user's own steps in Android's
+  settings.
+- **iptables chains.** `AEMU_HOST` (host isolation, see above) and `AEMU_QUIC` (rejects outgoing UDP
+  443 while the proxy is on and Block QUIC is set), both for IPv4 and IPv6, hooked into `OUTPUT`;
+  rules are checked before they are added, so nothing stacks. They live in the kernel only and go
+  on reboot; `AEMU_QUIC` is removed when the proxy goes off.
+- **Android's global proxy.** `http_proxy` is set to `10.0.2.2:<port>` while the proxy is on and
+  cleared (`:0`, then deleted with the `global_http_proxy_*` keys) when it goes off; a value the
+  app didn't set is left alone.
+- **Chrome's command line** (the Chrome graphics fix, on by default, per device): the line
+  `_ --disable-features=Vulkan` in `/data/local/tmp/chrome-command-line`, written as the shell user
+  (never as root, so no other shell process can turn a root write elsewhere through a link), and
+  in `/data/local/chrome-command-line`, written as root through a `mktemp` file next to it that is
+  checked, filled and moved into place only while the name is still free. Nothing is ever written,
+  changed or removed through a link; a file that holds anything else is left alone; turning the
+  fix off removes a file only when it holds exactly that line. Chrome is never stopped. These
+  files survive a reboot (they are in `/data`), and are made to match the setting after every
+  boot.
+
+### Network path and captures
+
+The emulator offers two network paths for Wi-Fi: its own QEMU user network (slirp), where
+`10.0.2.2` is this computer's loopback and where `-tcpdump` and the console's `network capture`
+see the packets, and, from emulator 36.5, a separate network simulator (netsim) that neither
+capture sees. Research devices, and every start with capture, launch with `-feature
+-WiFiPacketStream` so Wi-Fi stays on slirp: the host-isolation rules and captures then cover the
+same path the proxy uses, at the cost of Wi-Fi Direct and nearby discovery between emulators. Play
+Store devices started normally keep netsim, so **Record** is off there. Pcap files are written by
+the emulator into a private temporary folder without spaces, or, on emulators that take only a
+bare file name (recognised by the console's error text), into the device's own `console_out/`
+folder made owner-only first; the file is then moved into `captures/` (0600). Only regular `.pcap`
+files directly inside `captures/` are listed, summarised or deleted.
+
+### Residue in memory
+
+egui keeps laid-out text (galleys) and widget state in its own caches. Text shown on screen
+(traffic, bodies, device output, the masked password fields) can stay in those caches and in freed
+memory until it is overwritten; the app doesn't wipe them. Only the secret types (keys, passwords)
+are wiped on drop.
+
 ### Top risks
 
 - Untrusted device or download data handled as trusted: validate it where it comes in.
-- Other local users reaching the loopback services (adb, emulator gRPC) on a shared computer. The
-  emulator's gRPC always needs a token.
+- Other local users reaching the loopback services (adb, emulator gRPC, proxy listeners) on a
+  shared computer. The emulator's gRPC always needs a token; adb and the proxy have none.
+- A CA private key leaving the keystore (a PKCS#12 export, or a program the user lets through the
+  macOS Keychain prompt; on Windows any program running as the user).
