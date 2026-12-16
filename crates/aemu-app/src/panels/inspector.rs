@@ -1,0 +1,1959 @@
+//! The Traffic tab's request and response inspector, and what turns
+//! recorded flows into text: query parameters, cookies, form fields and body
+//! views.
+//!
+//! Every byte shown came from device or network traffic and is untrusted:
+//! headers are read lossily, bodies are read in pages of at most 1 MiB,
+//! and everything is made plain (`sanitize_line`) and drawn as plain `egui`
+//! text only. HTML is shown as text and never rendered; XML entities are
+//! never expanded; images are decoded only on a click, on a worker thread,
+//! within limits (see [`super::imagepreview`]). Secret-looking parts of
+//! headers and text bodies are highlighted with the Logcat helper, which
+//! names the rule only.
+
+use super::imagepreview::PreviewJob;
+use super::lines::fixed_row;
+use super::logbuffer::{Hit, hits_of};
+use super::logcat::message_job;
+use crate::model::format_bytes;
+use crate::theme;
+use crate::widgets::{muted, truncate};
+use aemu_core::{
+    BodyForm, BodyInfo, Command, FlowDetail, FlowId, FlowState, FlowStore, Header, ProxyCommand,
+    Side, Transport, hex_rows, pretty_json, pretty_xml, sanitize_line, sha256_hex,
+    tls_rejected_label,
+};
+use egui::{Button, Label, Layout, RichText, ScrollArea, Ui, vec2};
+use std::sync::Arc;
+
+/// What the inspector says when its flow went away (cleared, dropped, or a
+/// session closed under it).
+pub const GONE: &str = "This request is no longer available";
+/// A QUIC (UDP) flow's protocol: the proxy never sees inside it.
+pub const QUIC_LABEL: &str = "QUIC (not decrypted)";
+/// The most query parameters, cookies or form fields listed.
+pub const MAX_ITEMS: usize = 500;
+/// One page of a body: the first one and every "Load more".
+pub const PAGE: u64 = 1024 * 1024;
+/// Bytes of a binary body shown as hex.
+pub const HEX_PREVIEW: usize = 4096;
+/// A line of a body is broken into pieces this long before it is made
+/// plain (a minified body is one long line).
+const PIECE_CHARS: usize = 2000;
+/// Characters of a header value or URL drawn on a row.
+const ROW_CHARS: usize = 2000;
+/// Bytes of a body the Raw tab shows.
+const RAW_BODY: usize = 64 * 1024;
+
+/// The inspector's tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectTab {
+    Overview,
+    Headers,
+    Query,
+    Cookies,
+    Body,
+    Raw,
+}
+
+impl InspectTab {
+    pub const ALL: [InspectTab; 6] = [
+        InspectTab::Overview,
+        InspectTab::Headers,
+        InspectTab::Query,
+        InspectTab::Cookies,
+        InspectTab::Body,
+        InspectTab::Raw,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            InspectTab::Overview => "Overview",
+            InspectTab::Headers => "Headers",
+            InspectTab::Query => "Query",
+            InspectTab::Cookies => "Cookies",
+            InspectTab::Body => "Body",
+            InspectTab::Raw => "Raw",
+        }
+    }
+
+    /// Whether the tab shows one side (request or response).
+    fn sided(self) -> bool {
+        matches!(
+            self,
+            InspectTab::Headers | InspectTab::Cookies | InspectTab::Body | InspectTab::Raw
+        )
+    }
+}
+
+/// One cookie: from a request's `Cookie` header (no attributes) or a
+/// response's `Set-Cookie` (with its attributes, such as `Path=/`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    pub attrs: Vec<String>,
+}
+
+/// How a body is shown. Every text is plain already.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyView {
+    Text(String),
+    Json(String),
+    Xml(String),
+    /// Plain text: HTML is never rendered.
+    Html(String),
+    /// A PNG or JPEG: shown on a click ("Show image").
+    Image,
+    Binary {
+        mime: String,
+        len: u64,
+        sha256: String,
+        hex: String,
+    },
+    /// Stored compressed, with no decoded copy.
+    Encoded {
+        encoding: String,
+    },
+}
+
+/// How much of a body is shown: the first page, and a page more per "Load
+/// more".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BodyPager {
+    pub shown: u64,
+    pub total: u64,
+}
+
+impl BodyPager {
+    pub fn new(total: u64) -> BodyPager {
+        BodyPager {
+            shown: total.min(PAGE),
+            total,
+        }
+    }
+
+    /// One more page (never past the end).
+    pub fn load_more(&mut self) {
+        self.shown = self.shown.saturating_add(PAGE).min(self.total);
+    }
+
+    pub fn has_more(&self) -> bool {
+        self.shown < self.total
+    }
+}
+
+/// `s` with `%XX` escapes (and `+` as a space when `plus`) decoded; a bad
+/// escape stays as written, invalid UTF-8 becomes `�`.
+fn percent_decode(s: &str, plus: bool) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(if plus && b == b'+' { b' ' } else { b });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `name=value` pairs split at `sep`, decoded (empty pieces skipped), at
+/// most [`MAX_ITEMS`].
+fn pairs(text: &str, sep: char, plus: bool) -> Vec<(String, String)> {
+    text.split(sep)
+        .filter(|p| !p.is_empty())
+        .take(MAX_ITEMS)
+        .map(|p| {
+            let (n, v) = p.split_once('=').unwrap_or((p, ""));
+            (percent_decode(n, plus), percent_decode(v, plus))
+        })
+        .collect()
+}
+
+/// The query parameters of a request path, percent-decoded (lossy), at
+/// most [`MAX_ITEMS`].
+pub fn query_params(path: &str) -> Vec<(String, String)> {
+    let without_fragment = path.split('#').next().unwrap_or("");
+    match without_fragment.split_once('?') {
+        Some((_, query)) => pairs(query, '&', true),
+        None => Vec::new(),
+    }
+}
+
+/// The cookies of one side: a request's `Cookie` headers, or a response's
+/// `Set-Cookie` headers; values lossy, at most [`MAX_ITEMS`].
+pub fn cookies(headers: &[Header], side: Side) -> Vec<Cookie> {
+    let wanted = match side {
+        Side::Request => "cookie",
+        Side::Response => "set-cookie",
+    };
+    let mut out = Vec::new();
+    for h in headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case(wanted))
+    {
+        let value = String::from_utf8_lossy(&h.value);
+        match side {
+            Side::Request => {
+                for piece in value.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+                    if out.len() >= MAX_ITEMS {
+                        return out;
+                    }
+                    let (name, v) = piece.split_once('=').unwrap_or((piece, ""));
+                    out.push(Cookie {
+                        name: name.trim().to_string(),
+                        value: v.trim().to_string(),
+                        attrs: vec![],
+                    });
+                }
+            }
+            Side::Response => {
+                if out.len() >= MAX_ITEMS {
+                    return out;
+                }
+                let mut parts = value.split(';').map(str::trim);
+                let first = parts.next().unwrap_or("");
+                let (name, v) = first.split_once('=').unwrap_or((first, ""));
+                out.push(Cookie {
+                    name: name.trim().to_string(),
+                    value: v.trim().to_string(),
+                    attrs: parts
+                        .filter(|p| !p.is_empty())
+                        .take(MAX_ITEMS)
+                        .map(str::to_string)
+                        .collect(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The media type of a `Content-Type` value, lower case, without
+/// parameters.
+fn mime_of(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// The `boundary` parameter of a multipart content type.
+fn boundary_of(content_type: &str) -> Option<String> {
+    content_type.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case("boundary") {
+            return None;
+        }
+        let v = v.trim().trim_matches('"');
+        (!v.is_empty() && v.len() <= 200).then(|| v.to_string())
+    })
+}
+
+/// Where `needle` first occurs in `hay` at or after `from`.
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > hay.len() {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|p| p + from)
+}
+
+/// A form body's fields: `application/x-www-form-urlencoded` split into
+/// decoded names and values; `multipart/form-data` as each part's headers
+/// (joined by `; `) and its size, never its contents. `None` for other
+/// types. At most [`MAX_ITEMS`].
+pub fn form_fields(body: &[u8], content_type: &str) -> Option<Vec<(String, String)>> {
+    let mime = mime_of(content_type);
+    if mime == "application/x-www-form-urlencoded" {
+        return Some(pairs(&String::from_utf8_lossy(body), '&', true));
+    }
+    if mime != "multipart/form-data" {
+        return None;
+    }
+    let delimiter = format!("--{}", boundary_of(content_type)?);
+    let delimiter = delimiter.as_bytes();
+    let mut out = Vec::new();
+    let mut at = find(body, delimiter, 0)?;
+    while out.len() < MAX_ITEMS {
+        let start = at + delimiter.len();
+        if body.get(start..start + 2) == Some(b"--") {
+            break;
+        }
+        let part_start = if body.get(start..start + 2) == Some(b"\r\n") {
+            start + 2
+        } else {
+            start
+        };
+        let Some(next) = find(body, delimiter, part_start) else {
+            break;
+        };
+        // The line break before the next delimiter belongs to it.
+        let part_end = if next >= 2 && body.get(next - 2..next) == Some(b"\r\n") {
+            next - 2
+        } else {
+            next
+        };
+        let part = body
+            .get(part_start..part_end.max(part_start))
+            .unwrap_or(&[]);
+        let (head, size) = match find(part, b"\r\n\r\n", 0) {
+            Some(i) => (&part[..i], part.len() - i - 4),
+            None => (part, 0),
+        };
+        let head = String::from_utf8_lossy(head)
+            .split("\r\n")
+            .map(|l| sanitize_line(l, false))
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        out.push((head, format!("{size} bytes")));
+        at = next;
+    }
+    Some(out)
+}
+
+/// Whether `bytes` is text: UTF-8 (a character cut at the page's end is
+/// fine) without NUL.
+fn is_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0)
+        && match std::str::from_utf8(bytes) {
+            Ok(_) => true,
+            Err(e) => e.error_len().is_none(),
+        }
+}
+
+/// Text made plain for drawing, its long lines broken into pieces first.
+fn plain_body(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let mut piece = String::new();
+        let mut count = 0;
+        for c in line.chars() {
+            if count == PIECE_CHARS {
+                out.push_str(&sanitize_line(&piece, true));
+                out.push('\n');
+                piece.clear();
+                count = 0;
+            }
+            piece.push(c);
+            count += 1;
+        }
+        out.push_str(&sanitize_line(&piece, true));
+    }
+    out
+}
+
+/// A hex dump of the first [`HEX_PREVIEW`] bytes.
+fn hex_preview(bytes: &[u8]) -> String {
+    let head = &bytes[..bytes.len().min(HEX_PREVIEW)];
+    hex_rows(head, 0, HEX_PREVIEW / 16)
+        .iter()
+        .map(|r| format!("{:08x}  {}  {}", r.offset, r.hex, r.ascii))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// How the body `bytes` (a stored page, not compressed) with the given
+/// content type is shown.
+pub fn body_view(bytes: &[u8], content_type: Option<&str>) -> BodyView {
+    let mime = content_type.map(mime_of).unwrap_or_default();
+    if matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/jpg") {
+        return BodyView::Image;
+    }
+    if !is_text(bytes) {
+        return BodyView::Binary {
+            mime: if mime.is_empty() {
+                "unknown".to_string()
+            } else {
+                sanitize_line(&truncate(&mime, 200), false)
+            },
+            len: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+            hex: hex_preview(bytes),
+        };
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or(""),
+    };
+    let json = mime == "application/json" || mime == "text/json" || mime.ends_with("+json");
+    let html = mime == "text/html" || mime == "application/xhtml+xml";
+    let xml = !html && (mime == "application/xml" || mime == "text/xml" || mime.ends_with("+xml"));
+    if html {
+        return BodyView::Html(plain_body(text));
+    }
+    if json && let Some(pretty) = pretty_json(text) {
+        return BodyView::Json(plain_body(&pretty));
+    }
+    if xml && let Some(pretty) = pretty_xml(text) {
+        return BodyView::Xml(plain_body(&pretty));
+    }
+    BodyView::Text(plain_body(text))
+}
+
+/// [`body_view`] of a stored body whose `Content-Encoding` is `encoding`:
+/// a compressed body (without a decoded copy) is never shown as text.
+pub fn body_view_for(bytes: &[u8], content_type: Option<&str>, encoding: Option<&str>) -> BodyView {
+    match encoding_of(encoding) {
+        Encoding::None => body_view(bytes, content_type),
+        Encoding::Decodable(e) | Encoding::NotDecoded(e) => BodyView::Encoded { encoding: e },
+    }
+}
+
+/// A body's `Content-Encoding`, as far as the inspector cares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Encoding {
+    None,
+    /// gzip or deflate: "Decode" makes a decoded copy.
+    Decodable(String),
+    /// Anything else (br, zstd, …): shown as binary, not decoded.
+    NotDecoded(String),
+}
+
+pub fn encoding_of(encoding: Option<&str>) -> Encoding {
+    let e = encoding
+        .map(|e| sanitize_line(&truncate(e.trim(), 60), false).to_ascii_lowercase())
+        .unwrap_or_default();
+    match e.as_str() {
+        "" | "identity" => Encoding::None,
+        "gzip" | "x-gzip" | "deflate" => Encoding::Decodable(e),
+        _ => Encoding::NotDecoded(e),
+    }
+}
+
+/// The line about a body's encoding.
+pub fn encoding_note(e: &Encoding) -> Option<String> {
+    match e {
+        Encoding::None => None,
+        Encoding::Decodable(e) => Some(format!("Compressed with {e}")),
+        Encoding::NotDecoded(e) => Some(format!("Encoded with {e}; not decoded")),
+    }
+}
+
+/// The lines of a body text with their secret hits (worked out once).
+fn lines_with_hits(text: &str) -> Vec<(String, Vec<Hit>)> {
+    text.split('\n')
+        .map(|l| (l.to_string(), hits_of(l)))
+        .collect()
+}
+
+/// The page of a body held by the inspector.
+#[derive(Debug)]
+struct LoadedBody {
+    side: Side,
+    form: BodyForm,
+    /// The summary's `seq` it was read at (a growing body is read again).
+    seq: u64,
+    bytes: Vec<u8>,
+    pager: BodyPager,
+    view: BodyView,
+    /// The view's text as lines with their secret hits.
+    lines: Vec<(String, Vec<Hit>)>,
+}
+
+/// The image preview of the body shown.
+#[derive(Default)]
+enum Preview {
+    #[default]
+    None,
+    Decoding(PreviewJob),
+    Shown(egui::TextureHandle, [usize; 2]),
+    Failed(&'static str),
+}
+
+impl std::fmt::Debug for Preview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Preview::None => "None",
+            Preview::Decoding(_) => "Decoding",
+            Preview::Shown(..) => "Shown",
+            Preview::Failed(_) => "Failed",
+        })
+    }
+}
+
+/// The inspector of the focused flow: what it shows and what it read (one
+/// flow's detail and one body page set), dropped whenever the store changes.
+#[derive(Debug)]
+pub struct Inspector {
+    pub tab: InspectTab,
+    pub side: Side,
+    flow: Option<FlowId>,
+    /// `(store epoch, flow epoch)` the cache belongs to.
+    key: (u64, u64),
+    seq: u64,
+    detail: Option<FlowDetail>,
+    body: Option<LoadedBody>,
+    /// The flow (or a page of it) went away.
+    gone: bool,
+    preview: Preview,
+    /// A decode was asked for and not answered.
+    decoding: Option<Side>,
+    /// What the last decode said, if it failed.
+    pub decode_error: Option<String>,
+}
+
+impl Default for Inspector {
+    fn default() -> Self {
+        Inspector {
+            tab: InspectTab::Overview,
+            side: Side::Response,
+            flow: None,
+            key: (0, 0),
+            seq: 0,
+            detail: None,
+            body: None,
+            gone: false,
+            preview: Preview::None,
+            decoding: None,
+            decode_error: None,
+        }
+    }
+}
+
+impl Inspector {
+    /// Forgets what was read.
+    fn drop_cache(&mut self) {
+        self.detail = None;
+        self.body = None;
+        self.preview = Preview::None;
+        self.decoding = None;
+        self.decode_error = None;
+    }
+
+    /// Whether a detail or body page is held.
+    #[cfg(test)]
+    pub fn has_cache(&self) -> bool {
+        self.detail.is_some() || self.body.is_some()
+    }
+
+    /// Whether the flow shown went away.
+    #[cfg(test)]
+    pub fn is_gone(&self) -> bool {
+        self.gone
+    }
+
+    /// Follows the focused flow `focus` of `store` (whose epoch from the
+    /// core is `store_epoch`): another store, a cleared one or another flow
+    /// drops the cache; a changed row reads the detail again. A flow the
+    /// store no longer has shows [`GONE`].
+    pub fn sync(&mut self, store: &FlowStore, store_epoch: u64, focus: Option<FlowId>) {
+        let key = (store_epoch, store.version().0);
+        if key != self.key || focus != self.flow {
+            self.drop_cache();
+            self.gone = false;
+            self.key = key;
+            self.flow = focus;
+        }
+        let Some(id) = focus else {
+            return;
+        };
+        if self.gone || self.detail.is_some() {
+            return;
+        }
+        match store.detail(id) {
+            Some(d) => {
+                self.seq = d.summary.seq;
+                self.detail = Some(d);
+            }
+            None => self.lose(),
+        }
+    }
+
+    /// The table's row of the flow shown is at `seq`: a newer row (a
+    /// response came, the body grew) is read again at the next sync.
+    pub fn row_seq(&mut self, seq: u64) {
+        if self.detail.is_some() && seq != self.seq {
+            self.detail = None;
+        }
+    }
+
+    /// The flow went away: drop everything, say so.
+    fn lose(&mut self) {
+        self.drop_cache();
+        self.gone = true;
+    }
+
+    fn info(&self, side: Side) -> Option<&BodyInfo> {
+        let d = self.detail.as_ref()?;
+        Some(match side {
+            Side::Request => &d.req_body,
+            Side::Response => &d.res_body,
+        })
+    }
+
+    /// The content type of a side (the response's from the summary, the
+    /// request's from its headers).
+    fn content_type(&self, side: Side) -> Option<String> {
+        let d = self.detail.as_ref()?;
+        let headers = match side {
+            Side::Request => &d.req_headers,
+            Side::Response => &d.res_headers,
+        };
+        headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+            .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+    }
+
+    /// Reads the first page of the side shown (the decoded copy when there
+    /// is one), unless it is held for this row already.
+    pub fn ensure_body(&mut self, store: &FlowStore) {
+        let (Some(id), Some(info)) = (self.flow, self.info(self.side).cloned()) else {
+            return;
+        };
+        let (form, total) = match info.decoded {
+            Some((len, _)) => (BodyForm::Decoded, len),
+            None => (BodyForm::Raw, info.len),
+        };
+        let held = self
+            .body
+            .as_ref()
+            .is_some_and(|b| b.side == self.side && b.form == form && b.seq == self.seq);
+        if held {
+            return;
+        }
+        let mut pager = BodyPager::new(total);
+        if let Some(b) = self
+            .body
+            .as_ref()
+            .filter(|b| b.side == self.side && b.form == form)
+        {
+            pager.shown = b.pager.shown.min(total).max(pager.shown);
+        }
+        let want = usize::try_from(pager.shown).unwrap_or(usize::MAX);
+        let Some(bytes) = store.body(id, self.side, form, 0, want) else {
+            self.lose();
+            return;
+        };
+        self.set_body(form, bytes, pager, &info);
+    }
+
+    fn set_body(&mut self, form: BodyForm, bytes: Vec<u8>, pager: BodyPager, info: &BodyInfo) {
+        let ct = self.content_type(self.side);
+        let encoding = match form {
+            BodyForm::Decoded => None,
+            BodyForm::Raw => info.encoding.as_deref(),
+        };
+        let view = body_view_for(&bytes, ct.as_deref(), encoding);
+        let lines = match &view {
+            BodyView::Text(t) | BodyView::Json(t) | BodyView::Xml(t) | BodyView::Html(t) => {
+                lines_with_hits(t)
+            }
+            _ => Vec::new(),
+        };
+        if !matches!(view, BodyView::Image) {
+            self.preview = Preview::None;
+        }
+        self.body = Some(LoadedBody {
+            side: self.side,
+            form,
+            seq: self.seq,
+            bytes,
+            pager,
+            view,
+            lines,
+        });
+    }
+
+    /// "Load more": one more page of the body shown.
+    pub fn load_more(&mut self, store: &FlowStore) {
+        let (Some(id), Some(b)) = (self.flow, self.body.as_ref()) else {
+            return;
+        };
+        let (side, form, mut pager) = (b.side, b.form, b.pager);
+        let offset = b.bytes.len() as u64;
+        pager.load_more();
+        let want = usize::try_from(pager.shown.saturating_sub(offset)).unwrap_or(usize::MAX);
+        let Some(more) = store.body(id, side, form, offset, want) else {
+            self.lose();
+            return;
+        };
+        let Some(info) = self.info(side).cloned() else {
+            self.lose();
+            return;
+        };
+        let mut bytes = self.body.take().map(|b| b.bytes).unwrap_or_default();
+        bytes.extend_from_slice(&more);
+        self.set_body(form, bytes, pager, &info);
+    }
+
+    /// The core decoded a body: read it again.
+    pub fn decoded(&mut self, id: FlowId, side: Side) {
+        if self.flow == Some(id) {
+            self.decoding = None;
+            self.decode_error = None;
+            self.detail = None;
+            self.body = None;
+            self.preview = Preview::None;
+            let _ = side;
+        }
+    }
+
+    /// A decode failed (the core's error, plain).
+    pub fn decode_failed(&mut self, text: String) {
+        if self.decoding.take().is_some() {
+            self.decode_error = Some(text);
+        }
+    }
+
+    /// Draws the inspector of the focused flow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        salt: &str,
+        store: &Arc<FlowStore>,
+        api: u32,
+        system_trusted: bool,
+        out: &mut Vec<Command>,
+    ) {
+        if let Preview::Decoding(job) = &mut self.preview
+            && let Some(result) = job.poll()
+        {
+            self.preview = match result {
+                Ok(image) => {
+                    let size = image.resolution();
+                    let texture = ui.ctx().load_texture(
+                        "traffic-preview",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    Preview::Shown(texture, size)
+                }
+                Err(why) => Preview::Failed(why),
+            };
+        }
+        if self.gone {
+            muted(ui, GONE);
+            return;
+        }
+        let Some(d) = self.detail.clone() else {
+            return;
+        };
+        let p = theme::palette_of(ui);
+        // The request line heads every tab (method, full URL, version).
+        let line = request_line(&d.summary);
+        ui.add(Label::new(RichText::new(line.as_str()).monospace().strong()).truncate())
+            .on_hover_text(line.as_str());
+        ui.horizontal_wrapped(|ui| {
+            for tab in InspectTab::ALL {
+                if ui
+                    .add(Button::selectable(self.tab == tab, tab.label()))
+                    .clicked()
+                {
+                    self.tab = tab;
+                }
+            }
+            if self.tab.sided() {
+                ui.separator();
+                for (side, label) in [(Side::Request, "Request"), (Side::Response, "Response")] {
+                    if ui
+                        .add(Button::selectable(self.side == side, label))
+                        .clicked()
+                    {
+                        self.side = side;
+                    }
+                }
+            }
+        });
+        ui.add_space(2.0);
+        if matches!(self.tab, InspectTab::Body | InspectTab::Raw) {
+            self.ensure_body(store);
+            if self.gone {
+                muted(ui, GONE);
+                return;
+            }
+        }
+        let height = ui.available_height().max(40.0);
+        super::list_background(ui, height);
+        match self.tab {
+            InspectTab::Overview => {
+                ScrollArea::vertical()
+                    .id_salt(("inspector-overview", salt))
+                    .auto_shrink([false, false])
+                    .max_height(height)
+                    .show(ui, |ui| overview(ui, &d, api, system_trusted, &p));
+            }
+            InspectTab::Headers => {
+                let (headers, side) = match self.side {
+                    Side::Request => (&d.req_headers, "request"),
+                    Side::Response => (&d.res_headers, "response"),
+                };
+                let lines: Vec<(String, Vec<Hit>)> = headers
+                    .iter()
+                    .map(|h| {
+                        let line = sanitize_line(
+                            &truncate(
+                                &format!("{}: {}", h.name, String::from_utf8_lossy(&h.value)),
+                                ROW_CHARS,
+                            ),
+                            false,
+                        );
+                        let hits = hits_of(&line);
+                        (line, hits)
+                    })
+                    .collect();
+                if lines.is_empty() {
+                    muted(ui, format!("No {side} headers"));
+                } else {
+                    text_lines(ui, ("inspector-headers", salt), &lines, height, &p);
+                }
+                if d.headers_truncated {
+                    muted(ui, "Some headers weren't kept (too many or too large)");
+                }
+            }
+            InspectTab::Query => {
+                let params = query_params(&d.summary.path);
+                if params.is_empty() {
+                    muted(ui, "No query parameters");
+                } else {
+                    let lines = pair_lines(&params, " = ");
+                    text_lines(ui, ("inspector-query", salt), &lines, height, &p);
+                }
+            }
+            InspectTab::Cookies => {
+                let headers = match self.side {
+                    Side::Request => &d.req_headers,
+                    Side::Response => &d.res_headers,
+                };
+                let list = cookies(headers, self.side);
+                if list.is_empty() {
+                    muted(ui, "No cookies");
+                } else {
+                    let lines: Vec<(String, Vec<Hit>)> = list
+                        .iter()
+                        .map(|c| {
+                            let mut text = format!("{} = {}", c.name, c.value);
+                            if !c.attrs.is_empty() {
+                                text.push_str(&format!("   ({})", c.attrs.join("; ")));
+                            }
+                            let line = sanitize_line(&truncate(&text, ROW_CHARS), false);
+                            let hits = hits_of(&line);
+                            (line, hits)
+                        })
+                        .collect();
+                    text_lines(ui, ("inspector-cookies", salt), &lines, height, &p);
+                }
+            }
+            InspectTab::Body => self.body_tab(ui, salt, store, height, &p, out),
+            InspectTab::Raw => self.raw_tab(ui, salt, &d, height, &p),
+        }
+    }
+
+    fn body_tab(
+        &mut self,
+        ui: &mut Ui,
+        salt: &str,
+        store: &Arc<FlowStore>,
+        height: f32,
+        p: &theme::Palette,
+        out: &mut Vec<Command>,
+    ) {
+        let Some(info) = self.info(self.side).cloned() else {
+            return;
+        };
+        let Some(id) = self.flow else {
+            return;
+        };
+        if info.len == 0 && info.decoded.is_none() {
+            muted(ui, "No body");
+            return;
+        }
+        let Some(b) = self.body.as_ref() else {
+            return;
+        };
+        let total = b.pager.total;
+        let shown = b.bytes.len() as u64;
+        let form = b.form;
+        let view = b.view.clone();
+        let more = b.pager.has_more();
+        // Facts first: size, cut, decoded.
+        let mut facts = format!("{} stored", format_bytes(info.len));
+        if info.truncated {
+            facts.push_str(" (cut: the rest wasn't kept)");
+        }
+        if let Some((len, cut)) = info.decoded {
+            facts.push_str(&format!(
+                " · decoded {}{}",
+                format_bytes(len),
+                if cut { " (cut)" } else { "" }
+            ));
+        }
+        if more {
+            facts.push_str(&format!(
+                " · showing {} of {}",
+                format_bytes(shown),
+                format_bytes(total)
+            ));
+        }
+        let mut load_more = false;
+        ui.horizontal_wrapped(|ui| {
+            muted(ui, facts);
+            if more
+                && ui
+                    .button("Load more")
+                    .on_hover_text("Show the next 1 MiB of the body")
+                    .clicked()
+            {
+                load_more = true;
+            }
+        });
+        if load_more {
+            self.load_more(store);
+            return;
+        }
+        // The request's form fields, above its text.
+        if self.side == Side::Request
+            && let Some(ct) = self.content_type(Side::Request)
+            && let Some(b) = self.body.as_ref()
+            && let Some(fields) = form_fields(&b.bytes, &ct)
+            && !fields.is_empty()
+        {
+            ui.label(RichText::new("Form fields").strong());
+            let lines = pair_lines(&fields, " = ");
+            let h = (lines.len() as f32 * 20.0).min(height * 0.4);
+            text_lines(ui, ("inspector-form", salt), &lines, h, p);
+            ui.add_space(4.0);
+        }
+        let rest = ui.available_height().max(40.0);
+        match view {
+            BodyView::Text(_) | BodyView::Json(_) | BodyView::Xml(_) | BodyView::Html(_) => {
+                if matches!(view, BodyView::Html(_)) {
+                    muted(ui, "HTML is shown as text; it is never rendered.");
+                }
+                if let Some(b) = self.body.as_ref() {
+                    text_lines(ui, ("inspector-body", salt), &b.lines, rest, p);
+                }
+            }
+            BodyView::Encoded { encoding } => {
+                let e = encoding_of(Some(&encoding));
+                if let Some(note) = encoding_note(&e) {
+                    muted(ui, note);
+                }
+                if let Encoding::Decodable(_) = e {
+                    let busy = self.decoding == Some(self.side);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, Button::new("Decode"))
+                            .on_hover_text("Keep a decoded copy next to the raw body")
+                            .on_disabled_hover_text("Decoding…")
+                            .clicked()
+                        {
+                            self.decoding = Some(self.side);
+                            self.decode_error = None;
+                            out.push(Command::Proxy(ProxyCommand::DecodeBody {
+                                id,
+                                side: self.side,
+                            }));
+                        }
+                        if busy {
+                            ui.spinner();
+                        }
+                    });
+                }
+                if let Some(e) = &self.decode_error {
+                    ui.label(RichText::new(e.as_str()).color(p.bad_text));
+                }
+                if let Some(b) = self.body.as_ref() {
+                    binary_facts(
+                        ui,
+                        salt,
+                        &b.bytes,
+                        info.sha256.as_deref(),
+                        "",
+                        total,
+                        rest,
+                        p,
+                    );
+                }
+            }
+            BodyView::Binary { mime, .. } => {
+                if let Some(b) = self.body.as_ref() {
+                    let whole = (form == BodyForm::Raw)
+                        .then_some(info.sha256.as_deref())
+                        .flatten();
+                    binary_facts(ui, salt, &b.bytes, whole, &mime, total, rest, p);
+                }
+            }
+            BodyView::Image => self.image(ui, salt, store, id, form, total, p),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn image(
+        &mut self,
+        ui: &mut Ui,
+        salt: &str,
+        store: &Arc<FlowStore>,
+        id: FlowId,
+        form: BodyForm,
+        total: u64,
+        p: &theme::Palette,
+    ) {
+        let ct = self
+            .content_type(self.side)
+            .map(|c| sanitize_line(&truncate(&mime_of(&c), 100), false))
+            .unwrap_or_default();
+        muted(ui, format!("Image · {ct} · {}", format_bytes(total)));
+        match &self.preview {
+            Preview::None => {
+                if ui
+                    .button("Show image")
+                    .on_hover_text("Decode this image and show it (PNG and JPEG up to 4096 × 4096)")
+                    .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.preview = Preview::Decoding(PreviewJob::spawn(
+                        Arc::clone(store),
+                        id,
+                        self.side,
+                        form,
+                        move || ctx.request_repaint(),
+                    ));
+                }
+            }
+            Preview::Decoding(_) => {
+                ui.spinner();
+            }
+            Preview::Failed(why) => {
+                ui.label(RichText::new(*why).color(p.bad_text));
+            }
+            Preview::Shown(texture, size) => {
+                let (w, h) = (size[0] as f32, size[1] as f32);
+                ScrollArea::both()
+                    .id_salt(("inspector-image", salt))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let scale = (ui.available_width() / w).min(1.0);
+                        ui.image((texture.id(), vec2(w * scale, h * scale)));
+                    });
+            }
+        }
+    }
+
+    fn raw_tab(
+        &mut self,
+        ui: &mut Ui,
+        salt: &str,
+        d: &FlowDetail,
+        height: f32,
+        p: &theme::Palette,
+    ) {
+        let s = &d.summary;
+        let version = match s.protocol {
+            Some(aemu_core::Protocol::Http2) => "HTTP/2",
+            _ => "HTTP/1.1",
+        };
+        let (first, headers) = match self.side {
+            Side::Request => (format!("{} {} {version}", s.method, s.path), &d.req_headers),
+            Side::Response => (
+                match s.status {
+                    Some(code) => format!("{version} {code}"),
+                    None => format!("{version} (no response)"),
+                },
+                &d.res_headers,
+            ),
+        };
+        let mut text = first;
+        for h in headers {
+            text.push('\n');
+            text.push_str(&h.name);
+            text.push_str(": ");
+            text.push_str(&String::from_utf8_lossy(&h.value));
+        }
+        text.push('\n');
+        if let Some(b) = self.body.as_ref() {
+            let head = &b.bytes[..b.bytes.len().min(RAW_BODY)];
+            match &b.view {
+                BodyView::Binary { .. } | BodyView::Image | BodyView::Encoded { .. } => {
+                    text.push_str(&format!(
+                        "\n[{} of binary body]",
+                        format_bytes(b.pager.total)
+                    ));
+                }
+                _ => {
+                    text.push('\n');
+                    text.push_str(&String::from_utf8_lossy(head));
+                    if (b.bytes.len() as u64) < b.pager.total || b.bytes.len() > RAW_BODY {
+                        text.push_str("\n[…]");
+                    }
+                }
+            }
+        }
+        let lines = lines_with_hits(&plain_body(&text));
+        text_lines(ui, ("inspector-raw", salt), &lines, height, p);
+    }
+}
+
+/// `name<sep>value` lines (made plain) with their secret hits.
+fn pair_lines(pairs: &[(String, String)], sep: &str) -> Vec<(String, Vec<Hit>)> {
+    pairs
+        .iter()
+        .map(|(n, v)| {
+            let line = sanitize_line(&truncate(&format!("{n}{sep}{v}"), ROW_CHARS), false);
+            let hits = hits_of(&line);
+            (line, hits)
+        })
+        .collect()
+}
+
+/// Plain lines in a scrolling list, monospace, the secret-looking parts
+/// highlighted (the hover names the rule, never the text).
+fn text_lines(
+    ui: &mut Ui,
+    salt: (&str, &str),
+    lines: &[(String, Vec<Hit>)],
+    height: f32,
+    p: &theme::Palette,
+) {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let row = ui.fonts_mut(|f| f.row_height(&font));
+    let color = ui.visuals().text_color();
+    ScrollArea::both()
+        .id_salt(salt)
+        .max_height(height)
+        .auto_shrink([false, true])
+        .show_rows(ui, row, lines.len(), |ui, range| {
+            for (text, hits) in &lines[range] {
+                fixed_row(ui, row, Layout::left_to_right(egui::Align::Center), |ui| {
+                    let job = message_job(text, hits, &font, color, p);
+                    let response = ui.add(Label::new(job).extend());
+                    if !hits.is_empty() {
+                        let mut labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
+                        labels.dedup();
+                        response
+                            .on_hover_text(format!("Looks like a secret: {}", labels.join(", ")));
+                    }
+                });
+            }
+        });
+}
+
+/// A binary body's type, size, SHA-256 and a hex preview.
+#[allow(clippy::too_many_arguments)]
+fn binary_facts(
+    ui: &mut Ui,
+    salt: &str,
+    bytes: &[u8],
+    whole_sha256: Option<&str>,
+    mime: &str,
+    total: u64,
+    height: f32,
+    p: &theme::Palette,
+) {
+    let sha = match whole_sha256 {
+        Some(s) => sanitize_line(&truncate(s, 64), false),
+        None if (bytes.len() as u64) < total => {
+            format!("{} (of the bytes shown)", sha256_hex(bytes))
+        }
+        None => sha256_hex(bytes),
+    };
+    if !mime.is_empty() {
+        muted(ui, format!("Type: {mime}"));
+    }
+    muted(ui, format!("Size: {}", format_bytes(total)));
+    muted(ui, format!("SHA-256: {sha}"));
+    let lines: Vec<(String, Vec<Hit>)> = hex_preview(bytes)
+        .split('\n')
+        .map(|l| (l.to_string(), Vec::new()))
+        .collect();
+    text_lines(ui, ("inspector-hex", salt), &lines, height, p);
+}
+
+/// The Overview tab: the flow's facts as label and value rows.
+/// The HTTP version a flow used, as a request line says it (`None` for a
+/// QUIC flow, which is never decrypted).
+fn http_version(s: &aemu_core::FlowSummary) -> Option<&'static str> {
+    if s.transport == Transport::Udp {
+        return None;
+    }
+    Some(match s.protocol {
+        Some(aemu_core::Protocol::Http2) => "HTTP/2",
+        _ => "HTTP/1.1",
+    })
+}
+
+/// The request line: method, full URL and HTTP version (plain, cut).
+pub fn request_line(s: &aemu_core::FlowSummary) -> String {
+    let version = http_version(s).unwrap_or(QUIC_LABEL);
+    sanitize_line(
+        &truncate(&format!("{} {} {version}", s.method, s.url()), ROW_CHARS),
+        false,
+    )
+}
+
+/// Headers as plain lines, secret-looking parts highlighted (labels only).
+fn header_rows(ui: &mut Ui, title: &str, headers: &[Header], p: &theme::Palette) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).strong());
+    if headers.is_empty() {
+        muted(ui, "None");
+        return;
+    }
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    for h in headers {
+        let line = sanitize_line(
+            &truncate(
+                &format!("{}: {}", h.name, String::from_utf8_lossy(&h.value)),
+                ROW_CHARS,
+            ),
+            false,
+        );
+        let hits = hits_of(&line);
+        let job = message_job(&line, &hits, &font, color, p);
+        let response = ui.add(Label::new(job).wrap());
+        if !hits.is_empty() {
+            let mut labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
+            labels.dedup();
+            response.on_hover_text(format!("Looks like a secret: {}", labels.join(", ")));
+        }
+    }
+}
+
+fn overview(ui: &mut Ui, d: &FlowDetail, api: u32, system_trusted: bool, p: &theme::Palette) {
+    let s = &d.summary;
+    let plain = |t: &str| sanitize_line(&truncate(t, ROW_CHARS), false);
+    let protocol = if s.transport == Transport::Udp {
+        QUIC_LABEL.to_string()
+    } else {
+        s.protocol
+            .map(|p| p.label().to_string())
+            .unwrap_or_default()
+    };
+    let status = match (&s.state, s.status) {
+        (FlowState::TlsRejected, _) => tls_rejected_label(api, system_trusted).to_string(),
+        (FlowState::Error(e), _) => format!("Error: {}", plain(e)),
+        (_, Some(code)) => code.to_string(),
+        (FlowState::Pending, None) => "Waiting for the response…".to_string(),
+        (FlowState::Complete, None) => String::new(),
+    };
+    let rows: [(&str, String); 8] = [
+        ("Status", status),
+        ("Protocol", protocol),
+        ("Device", plain(&s.device)),
+        (
+            "App (inferred)",
+            format!("{} (inferred)", plain(s.package_label())),
+        ),
+        (
+            "Content type",
+            s.content_type.as_deref().map(plain).unwrap_or_default(),
+        ),
+        ("Request body", format_bytes(s.req_size)),
+        ("Response body", format_bytes(s.res_size)),
+        (
+            "Duration",
+            s.duration_ms
+                .map(|ms| format!("{ms} ms"))
+                .unwrap_or_default(),
+        ),
+    ];
+    egui::Grid::new("inspector-overview-grid")
+        .num_columns(2)
+        .striped(false)
+        .show(ui, |ui| {
+            for (label, value) in rows {
+                ui.label(RichText::new(label).color(p.muted));
+                ui.add(Label::new(value).wrap());
+                ui.end_row();
+            }
+        });
+    header_rows(ui, "Request headers", &d.req_headers, p);
+    header_rows(ui, "Response headers", &d.res_headers, p);
+    if d.headers_truncated {
+        muted(ui, "Some headers weren't kept (too many or too large)");
+    }
+}
+
+/// The credentials dialog's line when the rules found credentials.
+pub const CRED_FOUND: &str = "This contains credentials (tokens, cookies, passwords or keys).";
+/// ...and when some bodies couldn't be checked.
+pub const CRED_UNCHECKED: &str = "Some bodies couldn't be checked for credentials (compressed or binary); without credentials they are left out.";
+
+/// The user's answer in the credentials dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredChoice {
+    WithoutCredentials,
+    Include,
+    Cancel,
+}
+
+/// What the credentials dialog asks about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredAction {
+    /// Copy as cURL: both commands are made already.
+    Curl {
+        keep: String,
+        redacted: String,
+    },
+    Har(Vec<FlowId>),
+}
+
+/// The credentials dialog: which case happened, and for what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredDialog {
+    pub found: bool,
+    pub unchecked: bool,
+    pub action: CredAction,
+}
+
+impl CredDialog {
+    /// The button that leaves the credentials out.
+    pub fn without_label(&self) -> &'static str {
+        match self.action {
+            CredAction::Curl { .. } => "Copy without credentials",
+            CredAction::Har(_) => "Export without credentials",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::traffic::TrafficView;
+    use crate::panels::{DeviceKind, table};
+    use crate::pickers::{self, Pick};
+    use aemu_core::{
+        Command, CredentialMode, Event, FlowState, FlowStore, NewFlow, OffsetDateTime, Protocol,
+        ProxyCommand, StoreLimits, Transport,
+    };
+    use egui::Modifiers;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn h(name: &str, value: &str) -> Header {
+        Header {
+            name: name.into(),
+            value: value.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn json_body_is_reindented_and_invalid_json_falls_back_to_text() {
+        let v = body_view(
+            br#"{"a":[1,2],"b":"x"}"#,
+            Some("application/json; charset=utf-8"),
+        );
+        let BodyView::Json(text) = v else {
+            panic!("{v:?}");
+        };
+        assert!(text.contains("\n  \"a\": ["), "{text}");
+        // A +json type counts too.
+        assert!(matches!(
+            body_view(b"[1]", Some("application/problem+json")),
+            BodyView::Json(_)
+        ));
+        // Not JSON after all: plain text, as it is.
+        assert_eq!(
+            body_view(br#"{"a":"#, Some("application/json")),
+            BodyView::Text(r#"{"a":"#.into())
+        );
+        // Control characters are made visible.
+        let BodyView::Text(t) = body_view(b"{\x1b[31m", Some("application/json")) else {
+            panic!();
+        };
+        assert!(!t.contains('\u{1b}'), "{t:?}");
+    }
+
+    #[test]
+    fn xml_body_is_pretty_printed_without_entities() {
+        let xml = br#"<?xml version="1.0"?><!DOCTYPE r [<!ENTITY e "EXPANDED">]><r><a>&e;</a></r>"#;
+        let v = body_view(xml, Some("application/xml"));
+        let BodyView::Xml(text) = v else {
+            panic!("{v:?}");
+        };
+        assert!(!text.contains("EXPANDED"), "{text}");
+        assert!(!text.contains("DOCTYPE"), "{text}");
+        assert!(text.contains("&e;"), "kept as written: {text}");
+        assert!(text.contains("\n  <a>"), "{text}");
+        assert!(matches!(
+            body_view(b"<a>", Some("text/xml")),
+            BodyView::Text(_)
+        ));
+    }
+
+    #[test]
+    fn html_is_shown_as_plain_text() {
+        let html = b"<html><body><script>alert(1)</script><b>hi</b>\x07</body></html>";
+        let v = body_view(html, Some("text/html; charset=utf-8"));
+        let BodyView::Html(text) = v else {
+            panic!("{v:?}");
+        };
+        assert!(
+            text.starts_with("<html><body><script>alert(1)</script>"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{7}'), "made plain");
+    }
+
+    #[test]
+    fn binary_shows_type_size_hash_and_hex() {
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
+        let v = body_view(&bytes, Some("application/octet-stream"));
+        let BodyView::Binary {
+            mime,
+            len,
+            sha256,
+            hex,
+        } = v
+        else {
+            panic!("{v:?}");
+        };
+        assert_eq!(mime, "application/octet-stream");
+        assert_eq!(len, 10_000);
+        assert_eq!(sha256, aemu_core::sha256_hex(&bytes));
+        assert!(hex.starts_with("00000000  00 01 02 03"), "{hex}");
+        // 4 KiB of hex: 256 rows of 16 bytes.
+        assert_eq!(hex.lines().count(), 256);
+        // Without a type, and an image we don't decode, still binary facts.
+        assert!(
+            matches!(body_view(&[0, 1, 2], None), BodyView::Binary { mime, .. } if mime == "unknown")
+        );
+        assert!(matches!(
+            body_view(b"GIF89a\0", Some("image/gif")),
+            BodyView::Binary { .. }
+        ));
+        assert_eq!(body_view(b"\x89PNG", Some("image/png")), BodyView::Image);
+        assert_eq!(body_view(b"\xff\xd8", Some("image/jpeg")), BodyView::Image);
+    }
+
+    #[test]
+    fn gzip_body_offers_decode_and_br_says_not_decoded() {
+        assert_eq!(
+            encoding_of(Some("gzip")),
+            Encoding::Decodable("gzip".into())
+        );
+        assert_eq!(
+            encoding_of(Some(" Deflate ")),
+            Encoding::Decodable("deflate".into())
+        );
+        assert_eq!(encoding_of(Some("br")), Encoding::NotDecoded("br".into()));
+        assert_eq!(encoding_of(Some("identity")), Encoding::None);
+        assert_eq!(encoding_of(None), Encoding::None);
+        assert_eq!(
+            encoding_note(&Encoding::NotDecoded("br".into())).as_deref(),
+            Some("Encoded with br; not decoded")
+        );
+        assert_eq!(
+            encoding_note(&Encoding::Decodable("gzip".into())).as_deref(),
+            Some("Compressed with gzip")
+        );
+        // A compressed body without a decoded copy is never shown as text.
+        assert_eq!(
+            body_view_for(b"\x1f\x8b\x08", Some("application/json"), Some("gzip")),
+            BodyView::Encoded {
+                encoding: "gzip".into()
+            }
+        );
+        assert!(matches!(
+            body_view_for(b"{}", Some("application/json"), None),
+            BodyView::Json(_)
+        ));
+        // An odd encoding name is made plain.
+        assert_eq!(
+            encoding_of(Some("x\u{202e}y")),
+            Encoding::NotDecoded("xy".into())
+        );
+    }
+
+    #[test]
+    fn query_params_are_decoded_and_capped() {
+        assert_eq!(
+            query_params("/s?q=a%20b&n=2&flag&x=%E2%9C%93+y&bad=%zz#frag"),
+            [
+                ("q".to_string(), "a b".to_string()),
+                ("n".into(), "2".into()),
+                ("flag".into(), String::new()),
+                ("x".into(), "✓ y".into()),
+                ("bad".into(), "%zz".into()),
+            ]
+        );
+        assert!(query_params("/no-query").is_empty());
+        // Invalid UTF-8 after decoding is lossy, never a panic.
+        assert_eq!(query_params("/?a=%ff")[0].1, "\u{fffd}");
+        let many = format!("/?{}", vec!["a=1"; 2000].join("&"));
+        assert_eq!(query_params(&many).len(), 500);
+    }
+
+    #[test]
+    fn cookies_split_request_and_set_cookie() {
+        let req = [h("Cookie", "a=1; b=two; flag"), h("Accept", "*/*")];
+        assert_eq!(
+            cookies(&req, Side::Request),
+            [
+                Cookie {
+                    name: "a".into(),
+                    value: "1".into(),
+                    attrs: vec![]
+                },
+                Cookie {
+                    name: "b".into(),
+                    value: "two".into(),
+                    attrs: vec![]
+                },
+                Cookie {
+                    name: "flag".into(),
+                    value: String::new(),
+                    attrs: vec![]
+                },
+            ]
+        );
+        let res = [
+            h("Set-Cookie", "sid=xyz; Path=/; HttpOnly; Secure"),
+            h("set-cookie", "theme=dark"),
+            h("Cookie", "ignored=1"),
+        ];
+        let got = cookies(&res, Side::Response);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].name, "sid");
+        assert_eq!(got[0].value, "xyz");
+        assert_eq!(got[0].attrs, ["Path=/", "HttpOnly", "Secure"]);
+        assert_eq!(got[1].name, "theme");
+        // The response's Set-Cookie isn't a request cookie, and the other way.
+        assert!(cookies(&res[..2], Side::Request).is_empty());
+        let many = h("Cookie", &vec!["c=1"; 2000].join("; "));
+        assert_eq!(cookies(&[many], Side::Request).len(), 500);
+    }
+
+    #[test]
+    fn form_urlencoded_is_split() {
+        assert_eq!(
+            form_fields(
+                b"user=al+ice&pw=%21x&empty=",
+                "application/x-www-form-urlencoded"
+            ),
+            Some(vec![
+                ("user".to_string(), "al ice".to_string()),
+                ("pw".into(), "!x".into()),
+                ("empty".into(), String::new()),
+            ])
+        );
+        assert_eq!(form_fields(b"{}", "application/json"), None);
+        // Multipart: each part's headers and size, never its contents.
+        let body = b"--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhello\r\n--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n\x00\x01\x02\r\n--XyZ--\r\n";
+        let parts = form_fields(body, "multipart/form-data; boundary=XyZ").expect("parts");
+        assert_eq!(
+            parts,
+            [
+                (
+                    "Content-Disposition: form-data; name=\"a\"".to_string(),
+                    "5 bytes".to_string()
+                ),
+                (
+                    "Content-Disposition: form-data; name=\"f\"; filename=\"x.bin\"; Content-Type: application/octet-stream".into(),
+                    "3 bytes".into()
+                ),
+            ]
+        );
+        assert_eq!(
+            form_fields(body, "multipart/form-data"),
+            None,
+            "no boundary"
+        );
+    }
+
+    #[test]
+    fn load_more_adds_one_mib() {
+        const MIB: u64 = 1024 * 1024;
+        let mut p = BodyPager::new(3 * MIB + 5);
+        assert_eq!(p.shown, MIB);
+        p.load_more();
+        assert_eq!(p.shown, 2 * MIB);
+        p.load_more();
+        p.load_more();
+        assert_eq!(p.shown, 3 * MIB + 5, "never past the end");
+        assert!(!p.has_more());
+        let small = BodyPager::new(10);
+        assert_eq!((small.shown, small.has_more()), (10, false));
+    }
+
+    // The Traffic tab's exports and the inspector, through its view.
+
+    fn store(dir: &tempfile::TempDir) -> Arc<FlowStore> {
+        Arc::new(FlowStore::new(
+            dir.path().join("spill"),
+            StoreLimits::default(),
+        ))
+    }
+
+    fn begin(s: &FlowStore, host: &str, headers: Vec<Header>) -> FlowId {
+        s.begin(
+            NewFlow {
+                started: OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time"),
+                device: "d".into(),
+                conn: 1,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: host.into(),
+                path: "/x?q=1".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+            },
+            headers,
+        )
+    }
+
+    fn view(s: &Arc<FlowStore>, epoch: u64) -> TrafficView {
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(s), epoch);
+        v.pull(s, epoch);
+        v
+    }
+
+    /// One pass of the tab: commands, the picker asked for, texts drawn.
+    fn pass(
+        ctx: &egui::Context,
+        v: &mut TrafficView,
+        events: Vec<egui::Event>,
+    ) -> (Vec<Command>, Option<Pick>, Vec<(String, egui::Rect)>) {
+        let mut out = vec![];
+        let mut pick = None;
+        let input = table::testing::input((1400.0, 1200.0), events);
+        let mut output = ctx.run_ui(input, |ui| {
+            v.ui(ui, "d", DeviceKind::Research, &mut pick, &mut out)
+        });
+        output.textures_delta.clear();
+        let mut texts = vec![];
+        fn walk(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                _ => {}
+            }
+        }
+        for c in &output.shapes {
+            walk(&c.shape, &mut texts);
+        }
+        (out, pick, texts)
+    }
+
+    fn drawn(v: &mut TrafficView) -> Vec<String> {
+        let ctx = egui::Context::default();
+        pass(&ctx, v, vec![]);
+        pass(&ctx, v, vec![])
+            .2
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    /// Clicks the last text `label` drawn; the commands and picker.
+    fn click(v: &mut TrafficView, label: &str) -> (Vec<Command>, Option<Pick>) {
+        let ctx = egui::Context::default();
+        pass(&ctx, v, vec![]);
+        let (_, _, texts) = pass(&ctx, v, vec![]);
+        let at = texts
+            .iter()
+            .rev()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+            .1
+            .center();
+        let [down, up] = table::testing::click_at(at);
+        let (mut out, p1, _) = pass(&ctx, v, down);
+        let (more, p2, _) = pass(&ctx, v, up);
+        out.extend(more);
+        (out, p1.or(p2))
+    }
+
+    #[test]
+    fn copy_curl_with_credentials_asks_first() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(
+            &s,
+            "api.test",
+            vec![h("Authorization", "Bearer abc.def.ghi")],
+        );
+        let clean = begin(&s, "ok.test", vec![h("Accept", "*/*")]);
+        let mut v = view(&s, 1);
+        // Nothing to hide: copied at once.
+        v.copy_curl(clean);
+        let copied = v.take_copy().expect("copied");
+        assert!(
+            copied.starts_with("curl --globoff --url 'https://ok.test/x?q=1'"),
+            "{copied}"
+        );
+        assert!(v.cred_dialog().is_none());
+        // Credentials: nothing is copied before the user chooses.
+        v.copy_curl(id);
+        assert_eq!(v.take_copy(), None);
+        let dialog = v.cred_dialog().expect("asks");
+        assert!(dialog.found && !dialog.unchecked);
+        let texts = drawn(&mut v);
+        assert!(texts.iter().any(|t| t == CRED_FOUND), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Copy without credentials"));
+        assert!(texts.iter().any(|t| t == "Include them"));
+        click(&mut v, "Copy without credentials");
+        let copied = v.take_copy().expect("copied");
+        assert!(copied.contains("Authorization: [redacted]"), "{copied}");
+        assert!(!copied.contains("abc.def.ghi"), "{copied}");
+        assert!(v.cred_dialog().is_none());
+        // "Include them" is a choice of its own.
+        v.copy_curl(id);
+        v.answer_dialog(CredChoice::Include);
+        assert!(v.take_copy().expect("copied").contains("abc.def.ghi"));
+        // A request curl can't take is refused with a plain message.
+        let bad = s.begin(
+            NewFlow {
+                started: OffsetDateTime::UNIX_EPOCH,
+                device: "d".into(),
+                conn: 1,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "bad.test".into(),
+                path: "/a\u{1b}b".into(),
+                protocol: None,
+                transport: Transport::Tcp,
+            },
+            vec![],
+        );
+        v.copy_curl(bad);
+        assert_eq!(v.take_copy(), None);
+        let (ok, line) = v.action_line().expect("says why");
+        assert!(!ok && line.contains("control characters"), "{line}");
+    }
+
+    #[test]
+    fn export_selected_har_uses_selection() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let a = begin(&s, "a.test", vec![]);
+        begin(&s, "b.test", vec![]);
+        let c = begin(&s, "c.test", vec![]);
+        let mut v = view(&s, 1);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.click_row(&shown, 2, Modifiers::COMMAND);
+        v.export_selected(None);
+        v.wait_checks();
+        let pick = v.take_pick().expect("asks where");
+        assert_eq!(
+            pick,
+            Pick::SaveHar {
+                ids: vec![a, c],
+                mode: CredentialMode::Keep
+            }
+        );
+        let dest = PathBuf::from("/tmp/x.har");
+        let out = pickers::commands_for("d", &pick, vec![dest.clone()]);
+        assert!(
+            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::ExportHar { ids, mode: CredentialMode::Keep, dest: d })] if ids == &vec![a, c] && d == &dest),
+            "{out:?}"
+        );
+        // With credentials (or bodies that can't be checked) it asks first,
+        // and says which.
+        let secret = begin(&s, "s.test", vec![h("Cookie", "sid=1")]);
+        s.respond(secret, 200, vec![]);
+        let mut sink = s.body_sink(secret, Side::Response);
+        sink.write(&[0, 1, 2, 3]);
+        sink.close();
+        s.finish(secret, FlowState::Complete);
+        v.export_har(vec![secret], None);
+        v.wait_checks();
+        assert_eq!(v.take_pick(), None);
+        let d = v.cred_dialog().expect("asks");
+        assert!(d.found && d.unchecked);
+        let texts = drawn(&mut v);
+        assert!(texts.iter().any(|t| t == CRED_FOUND), "{texts:?}");
+        assert!(texts.iter().any(|t| t == CRED_UNCHECKED), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Export without credentials"));
+        v.answer_dialog(CredChoice::WithoutCredentials);
+        assert_eq!(
+            v.take_pick(),
+            Some(Pick::SaveHar {
+                ids: vec![secret],
+                mode: CredentialMode::Redact
+            })
+        );
+        // The export's result shows by the Export control.
+        v.after_pick(
+            &Pick::SaveHar {
+                ids: vec![secret],
+                mode: CredentialMode::Redact,
+            },
+            true,
+            None,
+        );
+        v.on_event(
+            "d",
+            &Event::ProxyState {
+                device: "d".into(),
+                on: false,
+                port: None,
+                quic_blocked: None,
+                error: Some(aemu_core::UserError {
+                    title: aemu_core::HAR_EXPORT_FAILED.into(),
+                    next_step: "Check the folder.".into(),
+                    details: "disk full".into(),
+                }),
+            },
+        );
+        let (ok, line) = v.action_line().expect("the error");
+        assert!(
+            !ok && line.starts_with(aemu_core::HAR_EXPORT_FAILED),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn save_and_load_session_buttons_send_commands() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        begin(&s, "a.test", vec![]);
+        let mut v = view(&s, 1);
+        let (out, pick) = click(&mut v, "Save session…");
+        assert!(out.is_empty());
+        let pick = pick.expect("asks where");
+        assert_eq!(pick, Pick::SaveSession);
+        let dest = dir.path().join("new.aemutraffic");
+        assert_eq!(pickers::refusal(&pick, std::slice::from_ref(&dest)), None);
+        let out = pickers::commands_for("d", &pick, vec![dest.clone()]);
+        assert!(
+            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::SaveSession(p))] if p == &dest)
+        );
+        // An existing file is never written over: said by the Save control.
+        std::fs::write(&dest, b"x").expect("write");
+        let refused = pickers::refusal(&pick, std::slice::from_ref(&dest)).expect("refused");
+        v.after_pick(&pick, true, Some(refused));
+        let texts = drawn(&mut v);
+        assert!(texts.iter().any(|t| t == refused), "{texts:?}");
+        // Saved: the path shows there too.
+        v.after_pick(&pick, true, None);
+        v.on_event(
+            "d",
+            &Event::Saved {
+                what: aemu_core::SAVED_SESSION.into(),
+                path: dest.clone(),
+            },
+        );
+        let (ok, line) = v.action_line().expect("saved");
+        assert!(ok && line.contains("new.aemutraffic"), "{line}");
+        // A failed save shows its error there.
+        v.after_pick(&pick, true, None);
+        v.on_event(
+            "d",
+            &Event::Error(aemu_core::UserError {
+                title: aemu_core::SESSION_SAVE_FAILED.into(),
+                next_step: String::new(),
+                details: "body unreadable".into(),
+            }),
+        );
+        let (ok, line) = v.action_line().expect("error");
+        assert!(!ok && line.contains("body unreadable"), "{line}");
+        let (_, pick) = click(&mut v, "Open session…");
+        let pick = pick.expect("asks which");
+        assert_eq!(pick, Pick::OpenSession);
+        let out = pickers::commands_for("d", &pick, vec![dest.clone()]);
+        assert!(
+            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::LoadSession(p))] if p == &dest)
+        );
+        // Cancelled: nothing is sent, nothing waits.
+        assert!(pickers::commands_for("d", &pick, vec![]).is_empty());
+        v.after_pick(&pick, false, None);
+        assert_eq!(v.action_line(), None);
+    }
+
+    #[test]
+    fn loaded_session_banner_and_read_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let live = store(&dir);
+        begin(&live, "live.test", vec![]);
+        let saved_dir = tempfile::tempdir().expect("dir");
+        let path = saved_dir.path().join("s.aemutraffic");
+        aemu_core::save_session(&live, &live.ids(), &path, "test").expect("save");
+        let (session, _) =
+            aemu_core::load_session(&path, saved_dir.path().join("spill")).expect("load");
+        let session = Arc::new(session);
+        let mut v = view(&session, 2);
+        v.on_event(
+            "d",
+            &Event::SessionLoaded {
+                file: "s.aemutraffic".into(),
+                flows: 1,
+                skipped: 0,
+            },
+        );
+        let texts = drawn(&mut v);
+        let banner = "Saved session: s.aemutraffic — read-only";
+        assert!(texts.iter().any(|t| t == banner), "{texts:?}");
+        // Clear is off; Close session goes back to live traffic.
+        let (out, _) = click(&mut v, "Clear");
+        assert!(out.is_empty());
+        let (out, _) = click(&mut v, "Close session");
+        assert!(
+            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::CloseSession)]),
+            "{out:?}"
+        );
+        // Back on the live store: no banner.
+        v.set_source(Arc::clone(&live), 3);
+        let texts = drawn(&mut v);
+        assert!(!texts.iter().any(|t| t == banner), "{texts:?}");
+    }
+
+    #[test]
+    fn inspector_forgets_a_flow_lost_to_a_store_switch() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "a.test", vec![h("Accept", "*/*")]);
+        s.respond(id, 200, vec![h("Content-Type", "text/plain")]);
+        let mut sink = s.body_sink(id, Side::Response);
+        sink.write(b"hello body");
+        sink.close();
+        s.finish(id, FlowState::Complete);
+        let mut v = view(&s, 1);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Body;
+        v.inspector.side = Side::Response;
+        let texts = drawn(&mut v);
+        assert!(texts.iter().any(|t| t.contains("hello body")), "{texts:?}");
+        assert!(v.inspector.has_cache());
+        // Clear races the inspector: the store's epoch changes and the flow
+        // is gone. The cached detail and body go; it says so.
+        s.clear();
+        v.inspector.sync(&s, 1, Some(id));
+        assert!(!v.inspector.has_cache());
+        assert!(v.inspector.is_gone());
+        // A page read that finds the flow gone (a closed session's folder
+        // removed under it) says so too, and drops what it had.
+        let id2 = begin(&s, "b.test", vec![]);
+        s.respond(id2, 200, vec![]);
+        let mut sink = s.body_sink(id2, Side::Response);
+        sink.write(&vec![b'a'; 3 * 1024 * 1024]);
+        sink.close();
+        s.finish(id2, FlowState::Complete);
+        v.inspector.sync(&s, 1, Some(id2));
+        v.inspector.ensure_body(&s);
+        assert!(v.inspector.has_cache() && !v.inspector.is_gone());
+        s.clear();
+        v.inspector.load_more(&s);
+        assert!(v.inspector.is_gone());
+        assert!(!v.inspector.has_cache());
+        // Drawn: the message, no stale text.
+        v.pull(&s, 1);
+        let texts = drawn(&mut v);
+        assert!(!texts.iter().any(|t| t.contains("hello body")), "{texts:?}");
+    }
+}

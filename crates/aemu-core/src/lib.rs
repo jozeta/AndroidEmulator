@@ -42,11 +42,14 @@ pub use aemu_certs::{
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 pub use aemu_platform::{AccelStatus, AppPaths};
 pub use aemu_proxy::{
-    BodyForm, CHECK_HOST, CredentialMode, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary,
-    Header, MAX_CURL_BODY, NewFlow, Protocol, Side, StoreLimits, Transport, flow_has_credentials,
-    flows_have_credentials, has_credentials, shell_quote, tls_rejected_label, to_curl,
-    to_curl_checked,
+    BodyForm, BodyInfo, CHECK_HOST, CredentialCheck, CredentialMode, FlowDetail, FlowId, FlowState,
+    FlowStore, FlowSummary, Header, MAX_CURL_BODY, NewFlow, Protocol, Side, StoreLimits, Transport,
+    flow_credential_check, flow_has_credentials, flows_credential_check, flows_have_credentials,
+    has_credentials, shell_quote, tls_rejected_label, to_curl, to_curl_checked,
 };
+/// Session files, for the UI's tests (a read-only store); the app itself
+/// saves and loads them through `ProxyCommand`.
+pub use aemu_proxy::{LoadReport, SessionError, load_session, save_session};
 pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
     UserError,
@@ -56,15 +59,20 @@ pub use capture::{CaptureCommand, CaptureFile, capture_path};
 pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use commands::Command;
 pub use content::Content;
-pub use flowquery::{FlowQuery, SortKey, sort_flows};
+pub use flowquery::{
+    FLOW_IS_VALUES, FLOW_QUERY_KEYS, FlowQuery, SortKey, flow_query_help, sort_flows,
+};
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{
-    IsKey, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError, TokenMeaning, parse_log_time_ms,
-    query_tokens, token_meaning,
+    IsKey, LOG_IS_VALUES, LOG_QUERY_KEYS, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError,
+    TokenMeaning, log_query_help, parse_log_time_ms, query_tokens, token_meaning,
 };
-pub use proxy::{HostIsolation, ProxyCommand, QUIC_NEEDS_ROOT, is_our_proxy_value};
+pub use proxy::{
+    DECODE_FAILED, HAR_EXPORT_FAILED, HostIsolation, ProxyCommand, QUIC_NEEDS_ROOT, SAVED_HAR,
+    SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, is_our_proxy_value,
+};
 pub use secrets::*;
 pub use settings::{
     DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS, MIN_PANEL_WIDTH,

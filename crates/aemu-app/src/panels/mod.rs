@@ -19,6 +19,8 @@ pub mod context;
 pub mod database;
 pub mod files;
 pub mod find;
+pub mod imagepreview;
+pub mod inspector;
 pub mod keys;
 pub mod lines;
 pub mod listnav;
@@ -780,7 +782,7 @@ impl Tools {
             match kind {
                 PanelKind::Apps => self.apps.ui(ui, id, device, &busy, &mut self.pick, out),
                 PanelKind::Logcat => self.logcat.ui(ui, id, &busy, out),
-                PanelKind::Traffic => self.traffic.ui(ui, id, device, out),
+                PanelKind::Traffic => self.traffic.ui(ui, id, device, &mut self.pick, out),
                 PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
                 PanelKind::Files => self.files.ui(ui, id, device, &busy, &mut self.pick, out),
                 PanelKind::Shell => {
@@ -1094,7 +1096,6 @@ mod tests {
                     line(1830, "ActivityManager", "ANR in com.example.notes"),
                 ]));
                 t.logcat.active.filter.query_text = "level:bogus".into();
-                t.logcat.bar.syntax = true;
             },
             PanelKind::Logcat,
         );

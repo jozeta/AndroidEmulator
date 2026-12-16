@@ -40,8 +40,8 @@ pub use flow::{
 };
 pub use handler::tls_rejected_label;
 pub use har::{
-    ExportError, MAX_HAR_BYTES, flow_has_credentials, flows_have_credentials, write_har,
-    write_har_checked,
+    CredentialCheck, ExportError, MAX_HAR_BYTES, flow_credential_check, flow_has_credentials,
+    flows_credential_check, flows_have_credentials, write_har, write_har_checked,
 };
 pub use session::{
     FlowRecord, LoadReport, SESSION_FORMAT, SESSION_VERSION, SessionError, load_session,

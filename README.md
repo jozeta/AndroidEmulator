@@ -254,7 +254,7 @@ or a name; that level and above), `age` (`30s`, `5m`, `2h`, `1d`, measured again
 matching lines out; quotes keep a value together. A bad token turns into a red hint under the field
 and the rest of the query still applies; a query is at most 500 characters. **Saved** lists your saved
 queries (click one to use it, `x` deletes it after a confirmation), has a name field with **Save
-query** for the current query and a **Syntax** entry that shows a short help of these keys; saved queries are kept
+query** for the current query; the **ⓘ** at the end of the query field explains every key on hover (or a click); saved queries are kept
 for all devices. Process starts and ends that `system_server` logged show as a row of their own
 (`PROCESS STARTED com.example.notes (4021)`) above the log line; these rows are not log text and
 are not in a saved file. Crashes and ANRs get a coloured bar on the left and a **Crash** or **ANR**
@@ -318,7 +318,10 @@ move the selection once a row was clicked, and Escape gives the keyboard back to
 **App (inferred)** column is a best guess: on a Research device the app reads the device's connection
 table as root and matches each connection to the app that opened it, so `unknown` is normal when it
 can't tell; on a Play Store device every row says `unknown` ("App names need root (Research
-devices)"). To see one app, type `package:com.example.app` in the filter. The filter takes
+devices)"). To see one app, pick it in the **All apps** list next to the filter (it lists the apps
+seen in the rows, each marked "(inferred)", and `unknown`; off on a Play Store device) or type
+`package:com.example.app`; picking **All apps** takes the token out again and keeps the rest of the
+filter. The **ⓘ** at the end of the filter field explains every filter on hover (or a click). The filter takes
 `host:`, `method:`, `status:404` or `status:4xx`, `device:`, `package:`, `type:`, `is:error`,
 `is:tls-rejected`, `-` to leave rows out, quotes for values with spaces, and bare words that match the
 URL; a token it can't use is named under the field in red and the rest still applies. **Errors** and
@@ -331,6 +334,34 @@ saved session is shown ("This is a saved session; close it to clear live traffic
 the switches says what the device's apps can reach on this computer (host isolation), and a notice
 appears when the device had a proxy set outside the app (left alone). Switch **Proxy** off to take
 the device off the proxy; stopping the device or closing its window does that too.
+
+**Inspect a request.** Click a row: the inspector under the table shows it (with several rows
+chosen, the one clicked last; with none, "Select a request to see it here"). Drag the line between
+the table and the inspector to give either more room. Every tab starts with the request line
+(method, full URL and HTTP version; a QUIC flow says "QUIC (not decrypted)"). **Overview** shows the
+status, protocol, device, app (inferred), content type, sizes and duration, and the request and
+response headers at a glance. **Headers**, **Cookies**, **Body** and **Raw** show the request or the
+response (switch with **Request** and **Response**); **Query** lists the URL's parameters, decoded.
+Bodies are read 1 MiB at a time (**Load more** adds the next MiB). JSON and XML are indented (XML
+entities are never expanded), HTML is shown as text and never rendered, a form body lists its fields
+(a multipart one its parts' headers and sizes), and a binary body shows its type, size, SHA-256 and a
+4 KiB hex preview. A gzip or deflate body offers **Decode** (Brotli and zstd say "not decoded"). A
+PNG or JPEG response shows **Show image**, which decodes it in the background, up to 16 MiB and
+4096 × 4096 pixels. Parts of headers and text bodies that look like secrets are highlighted; the
+hover names the kind, never the text. If the request goes away (cleared, or its saved session
+closed) the inspector says "This request is no longer available".
+
+**Export traffic.** Right-click a row for **Copy URL**, **Copy as cURL (bash/zsh)** and **Export
+selected as HAR…** (the selected rows, or the row clicked). **Export HAR…** over the table exports
+the rows shown (as filtered). When the flows hold credentials, or bodies that can't be checked for
+them (compressed or binary), the app asks first and says which: **Copy without credentials** or
+**Export without credentials** masks them (`[redacted]`) and leaves unchecked bodies out; **Include
+them** keeps everything. A request with control characters can't be copied as cURL (the reason
+shows; export it as HAR). The HAR check runs in the background. **Save session…** saves all the
+traffic shown as a `.aemutraffic` file (always a new file: an existing one is refused with a
+message), **Open session…** shows a saved one read-only under the banner "Saved session: <name> —
+read-only" while live traffic keeps recording, and **Close session** goes back to it. What an
+export, copy or save did, or why it failed, shows right under these buttons.
 
 **Send traffic to Burp, mitmproxy or HTTP Toolkit.** Open **Settings** in the library footer and, under
 **Proxy**, choose the tool as the upstream proxy (Burp Suite and mitmproxy listen on

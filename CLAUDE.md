@@ -21,7 +21,8 @@ accessibility needs the app frontmost and CGEvent mouse-move + click.
 
 **Open release blockers:** (1) third-party license notices (egui fonts OFL-1.1/Ubuntu-font-1.0 and all
 crate licenses, now also `egui_extras`, `rusqlite` with bundled SQLite (public domain), `regex`,
-`flate2`, `quick-xml`, `rcgen`, `x509-parser`, `md-5`, `time`, `aws-lc-rs`) must ship with any distributed binary. Generate a notices file and link it from
+`flate2`, `quick-xml`, `rcgen`, `x509-parser`, `md-5`, `time`, `aws-lc-rs`, `image` (MIT/Apache-2.0),
+`zune-jpeg` and `zune-core` (MIT/Apache-2.0/Zlib)) must ship with any distributed binary. Generate a notices file and link it from
 About before the first release. (2) Windows is untested.
 
 ## Decisions (don't reopen without the owner)

@@ -883,7 +883,7 @@ fn log_row(
 
 /// The message as one text, the parts that look like secrets (`hits`, inside
 /// `message`) on a warning background.
-fn message_job(
+pub(super) fn message_job(
     message: &str,
     hits: &[Hit],
     font: &egui::FontId,

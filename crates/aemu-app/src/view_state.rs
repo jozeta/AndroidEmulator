@@ -327,12 +327,23 @@ impl ViewState {
             }
             Event::Saved { what, path } => {
                 self.push_message(Message::info(crate::panels::saved_text(&what, &path)));
+                // The Traffic tab also says it by the control that saved.
+                if what == aemu_core::SAVED_HAR || what == aemu_core::SAVED_SESSION {
+                    self.window_events
+                        .push(WindowEvent::Traffic(Event::Saved { what, path }));
+                }
             }
             Event::Clipboard(text) => {
                 self.tools_line = Some(text.clone());
                 return vec![Effect::Clipboard(text)];
             }
             Event::Error(e) => {
+                if e.title == aemu_core::SESSION_SAVE_FAILED
+                    || e.title == aemu_core::SESSION_OPEN_FAILED
+                {
+                    self.window_events
+                        .push(WindowEvent::Traffic(Event::Error(e.clone())));
+                }
                 self.last_error_details = Some(e.details.clone());
                 if self.accel == AccelState::Checking {
                     self.accel = AccelState::Unknown;
@@ -353,6 +364,14 @@ impl ViewState {
                 });
             }
             Event::ProxyState { .. } => {
+                // An export's or decode's error goes to the Traffic tabs (the
+                // one that started it shows it).
+                if let Event::ProxyState { error: Some(e), .. } = &event
+                    && (e.title == aemu_core::HAR_EXPORT_FAILED
+                        || e.title == aemu_core::DECODE_FAILED)
+                {
+                    self.window_events.push(WindowEvent::Traffic(event.clone()));
+                }
                 if let Some((device, status)) = ProxyStatus::of_event(&event) {
                     let t = self.traffic.entry(device.to_string()).or_default();
                     t.proxy = status;
@@ -368,6 +387,7 @@ impl ViewState {
             }
             Event::FlowsChanged
             | Event::SessionLoaded { .. }
+            | Event::BodyDecoded { .. }
             | Event::Captures { .. }
             | Event::CaptureSummary { .. }
             | Event::CaptureFailed { .. } => {
@@ -382,7 +402,7 @@ impl ViewState {
                 }
             }
             // The certificate settings and the inspector (later tasks).
-            Event::Identities(_) | Event::BodyDecoded { .. } => {}
+            Event::Identities(_) => {}
             Event::CertFailed { device, error } => match device {
                 Some(id) => self.push_message(Message::device_error(id, error)),
                 None => self.push_error(error),

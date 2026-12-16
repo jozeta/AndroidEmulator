@@ -1,8 +1,13 @@
 //! Native file pickers (rfd). A picker blocks until the user chooses, so it
 //! runs in the device window's callback after the window's lock is released.
 
-use aemu_core::{Command, ToolCommand};
-use std::path::PathBuf;
+use aemu_core::{Command, CredentialMode, FlowId, ProxyCommand, ToolCommand};
+use std::path::{Path, PathBuf};
+
+/// Said by the Save session control when the chosen file exists: a session
+/// is always a new file.
+pub const SESSION_EXISTS: &str =
+    "A file with that name already exists, and a session never replaces one. Choose a new name.";
 
 /// A file picker a device window asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +16,25 @@ pub enum Pick {
     Apks,
     /// Files to copy to the device folder `remote_dir`.
     Push { remote_dir: String },
+    /// Where to write a HAR file of the flows `ids`.
+    SaveHar {
+        ids: Vec<FlowId>,
+        mode: CredentialMode,
+    },
+    /// Where to save the traffic shown as a session file.
+    SaveSession,
+    /// A session file to open.
+    OpenSession,
+}
+
+impl Pick {
+    /// A picker of the Traffic tab (it hears how it ended).
+    pub fn is_traffic(&self) -> bool {
+        matches!(
+            self,
+            Pick::SaveHar { .. } | Pick::SaveSession | Pick::OpenSession
+        )
+    }
 }
 
 /// Shows the picker; returns the chosen files (none if cancelled). Not
@@ -23,8 +47,40 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .add_filter("Android app (APK)", &["apk"])
             .pick_files(),
         Pick::Push { .. } => dialog.set_title("Copy to device").pick_files(),
+        Pick::SaveHar { .. } => dialog
+            .set_title("Export HAR")
+            .add_filter("HAR file", &["har"])
+            .set_file_name("traffic.har")
+            .save_file()
+            .map(|p| vec![p]),
+        Pick::SaveSession => dialog
+            .set_title("Save traffic session")
+            .add_filter("Traffic session", &["aemutraffic"])
+            .set_file_name("traffic.aemutraffic")
+            .save_file()
+            .map(|p| vec![p]),
+        Pick::OpenSession => dialog
+            .set_title("Open traffic session")
+            .add_filter("Traffic session", &["aemutraffic"])
+            .pick_file()
+            .map(|p| vec![p]),
     };
     chosen.unwrap_or_default()
+}
+
+/// Why the files chosen in `pick` are refused before anything is sent: a
+/// session is never saved over an existing file (the save dialog may have
+/// offered to replace it).
+pub fn refusal(pick: &Pick, paths: &[PathBuf]) -> Option<&'static str> {
+    match (pick, paths.first()) {
+        (Pick::SaveSession, Some(p)) if exists(p) => Some(SESSION_EXISTS),
+        _ => None,
+    }
+}
+
+/// Whether anything (also a broken link) is at `p`.
+fn exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
 }
 
 /// The commands for the files chosen in `pick` on device `id`.
@@ -45,6 +101,27 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
             },
         }],
         Pick::Push { .. } => vec![],
+        Pick::SaveHar { ids, mode } => paths
+            .into_iter()
+            .take(1)
+            .map(|dest| {
+                Command::Proxy(ProxyCommand::ExportHar {
+                    ids: ids.clone(),
+                    mode: *mode,
+                    dest,
+                })
+            })
+            .collect(),
+        Pick::SaveSession => paths
+            .into_iter()
+            .take(1)
+            .map(|p| Command::Proxy(ProxyCommand::SaveSession(p)))
+            .collect(),
+        Pick::OpenSession => paths
+            .into_iter()
+            .take(1)
+            .map(|p| Command::Proxy(ProxyCommand::LoadSession(p)))
+            .collect(),
     }
 }
 

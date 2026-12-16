@@ -23,39 +23,67 @@ pub const QUERY_DEBOUNCE: Duration = Duration::from_millis(150);
 /// Characters of a bad token shown in the hint under the field.
 const TOKEN_SHOWN: usize = 30;
 
-/// The keys of the query language, for the Syntax help.
-pub const SYNTAX_LINES: &[(&str, &str)] = &[
-    (
-        "word, -word",
-        "text in the tag or message (- leaves lines out)",
-    ),
-    (
-        "tag:x  message:x",
-        "text in that part; add ~ for a regular expression: tag~:^Foo",
-    ),
-    ("level:warn", "that level and above (v d i w e f)"),
-    (
-        "age:5m",
-        "lines at most that old by the newest line (s, m, h, d)",
-    ),
-    (
-        "package:name",
-        "lines of an app; package:mine is the app context",
-    ),
-    ("pid:123  tid:123", "one process or thread"),
-    (
-        "is:crash  is:anr",
-        "crashes and ANRs, with their whole stack",
-    ),
-    (
-        "is:stacktrace  is:marker",
-        "stack lines; process markers and notes",
-    ),
-    (
-        "\"two words\"",
-        "quotes keep a value together: message:\"slow query\"",
-    ),
-];
+/// The letter drawn in the circle of the help icon at the end of a query
+/// field (egui's fonts have no ⓘ, so the circle is drawn).
+pub const INFO_ICON: &str = "i";
+/// What the help icon is called (screen readers).
+pub const INFO_LABEL: &str = "Query help";
+
+/// A query language's help as hover text: one line per key (from the
+/// parser's own keys), then words, negation and quotes.
+pub fn query_help_text(lines: &[(String, String)]) -> String {
+    let mut text = String::from("Words are separated by spaces and all must match.\n");
+    for (example, what) in lines {
+        text.push_str(&format!("\n{example}   {what}"));
+    }
+    text
+}
+
+/// The Logcat query's help text.
+pub fn log_help_text() -> String {
+    query_help_text(&aemu_core::log_query_help())
+}
+
+/// The width an [`info_icon`] takes, for the field before it.
+pub fn info_icon_width(ui: &Ui) -> f32 {
+    ui.spacing().interact_size.y + ui.spacing().item_spacing.x
+}
+
+/// The ⓘ icon at the end of a query field: `help` on hover, and kept open
+/// by a click or tap (nothing only works on hover).
+pub fn info_icon(ui: &mut Ui, help: &str) {
+    let side = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), INFO_LABEL));
+    let p = crate::theme::palette_of(ui);
+    let color = if response.hovered() {
+        p.accent
+    } else {
+        p.muted
+    };
+    let painter = ui.painter_at(rect.expand(1.0));
+    painter.circle_stroke(rect.center(), side * 0.36, egui::Stroke::new(1.3, color));
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        INFO_ICON,
+        egui::FontId::proportional(side * 0.5),
+        color,
+    );
+    let open_id = response.id.with("open");
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(open_id, open));
+    }
+    let response = response.on_hover_cursor(egui::CursorIcon::Help);
+    if open {
+        response.show_tooltip_text(help.to_string());
+    } else {
+        response.on_hover_text(help.to_string());
+    }
+}
 
 /// The part of the filter the user edits and the cache is keyed on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,8 +330,6 @@ pub fn toggle_quick_token(text: &str, quick: QuickFilter) -> String {
 pub struct BarState {
     /// The name being typed for "Save query".
     pub save_name: String,
-    /// The Syntax help shows.
-    pub syntax: bool,
     /// A saved filter whose deletion waits for a confirmation.
     pub confirm_delete: Option<String>,
     /// What the field shows while the user types, until the view follows.
@@ -511,12 +537,13 @@ impl LogcatView {
                     TextEdit::singleline(&mut text)
                         .hint_text(QUERY_HINT)
                         .char_limit(MAX_QUERY_CHARS)
-                        .desired_width(ui.available_width().max(120.0)),
+                        .desired_width((ui.available_width() - info_icon_width(ui)).max(120.0)),
                 )
                 .changed();
             if edited {
                 self.edit_query(&text, Instant::now());
             }
+            info_icon(ui, &log_help_text());
         });
         if self.active.filter.min_level != level_before {
             // The rows the selection pointed at are another view now.
@@ -559,9 +586,6 @@ impl LogcatView {
             }
         });
         self.confirm_delete_row(ui, out);
-        if self.bar.syntax {
-            syntax_help(ui);
-        }
     }
 
     /// The quick filters (Errors, Warnings, Crashes, Secrets with its count)
@@ -672,14 +696,9 @@ impl LogcatView {
                 self.save_filter(&name, out);
                 ui.close();
             }
-            ui.separator();
-            if ui.button("Syntax").clicked() {
-                self.bar.syntax = !self.bar.syntax;
-                ui.close();
-            }
         })
         .response
-        .on_hover_text("Saved queries, and the query syntax");
+        .on_hover_text("Saved queries");
     }
 
     fn confirm_delete_row(&mut self, ui: &mut Ui, out: &mut Vec<Command>) {
@@ -702,16 +721,27 @@ impl LogcatView {
     }
 }
 
-/// The short help: one line per key.
-fn syntax_help(ui: &mut Ui) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.label(RichText::new("Query syntax").strong());
-        muted(ui, "Words are separated by spaces and all must match.");
-        for (key, what) in SYNTAX_LINES {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(*key).monospace());
-                muted(ui, *what);
-            });
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_help_names_every_key_and_is_secret() {
+        let help = log_help_text();
+        for key in aemu_core::LOG_QUERY_KEYS {
+            assert!(help.contains(&format!("{key}:")), "{key} in {help}");
         }
-    });
+        for v in aemu_core::LOG_IS_VALUES {
+            assert!(help.contains(&format!("is:{v}")), "is:{v} in {help}");
+        }
+        assert!(help.contains("is:secret"));
+    }
+
+    #[test]
+    fn the_info_icon_is_in_eguis_fonts() {
+        use egui::epaint::text::{FontDefinitions, Fonts, TextOptions};
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let mut view = fonts.with_pixels_per_point(1.0);
+        assert!(view.has_glyphs(&egui::FontId::proportional(16.0), INFO_ICON));
+    }
 }

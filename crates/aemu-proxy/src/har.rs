@@ -535,6 +535,79 @@ const OMITTED: &str = "[body omitted: contains credentials]";
 /// decoded copy, or not text).
 const UNCHECKED: &str = "[body omitted: could not be checked for credentials]";
 
+/// What exporting flows without credentials would change: `found`, a
+/// header, URL part or body the rules flag (masked or left out);
+/// `unchecked`, a body that can't be checked (compressed without a decoded
+/// copy, or not text), which Redact mode leaves out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CredentialCheck {
+    pub found: bool,
+    pub unchecked: bool,
+}
+
+impl CredentialCheck {
+    /// Whether Redact mode changes anything.
+    pub fn any(self) -> bool {
+        self.found || self.unchecked
+    }
+
+    fn both(self) -> bool {
+        self.found && self.unchecked
+    }
+}
+
+/// What [`write_har_checked`] in Redact mode would mask or leave out of
+/// flow `id` (headers, URL parts, request and response bodies), and why.
+/// Reads the bodies: blocking, not for the UI thread with large bodies.
+/// Nothing for a flow no longer in the store.
+pub fn flow_credential_check(
+    store: &FlowStore,
+    id: FlowId,
+    is_secret: &dyn Fn(&str) -> bool,
+) -> CredentialCheck {
+    let mut check = CredentialCheck::default();
+    let Some(d) = store.detail(id) else {
+        return check;
+    };
+    let r = Redactor {
+        mode: CredentialMode::Redact,
+        is_secret,
+    };
+    check.found = r.meta_changes(&d);
+    store.sync();
+    for (side, info) in [(Side::Request, &d.req_body), (Side::Response, &d.res_body)] {
+        if check.both() {
+            break;
+        }
+        let (src, _) = source(store, id, side, info);
+        match plan(&src, info, &r) {
+            Plan::Omit(UNCHECKED) => check.unchecked = true,
+            Plan::Omit(_) => check.found = true,
+            _ => {}
+        }
+    }
+    check
+}
+
+/// [`flow_credential_check`] over all of `ids` (blocking); stops once both
+/// cases are seen.
+pub fn flows_credential_check(
+    store: &FlowStore,
+    ids: &[FlowId],
+    is_secret: &dyn Fn(&str) -> bool,
+) -> CredentialCheck {
+    let mut all = CredentialCheck::default();
+    for &id in ids {
+        let one = flow_credential_check(store, id, is_secret);
+        all.found |= one.found;
+        all.unchecked |= one.unchecked;
+        if all.both() {
+            break;
+        }
+    }
+    all
+}
+
 /// Whether exporting flow `id` without credentials would change it: what
 /// [`write_har_checked`] masks or leaves out in Redact mode (headers, URL
 /// parts, request and response bodies, including bodies that can't be
@@ -545,23 +618,7 @@ pub fn flow_has_credentials(
     id: FlowId,
     is_secret: &dyn Fn(&str) -> bool,
 ) -> bool {
-    let Some(d) = store.detail(id) else {
-        return false;
-    };
-    let r = Redactor {
-        mode: CredentialMode::Redact,
-        is_secret,
-    };
-    if r.meta_changes(&d) {
-        return true;
-    }
-    store.sync();
-    [(Side::Request, &d.req_body), (Side::Response, &d.res_body)]
-        .into_iter()
-        .any(|(side, info)| {
-            let (src, _) = source(store, id, side, info);
-            matches!(plan(&src, info, &r), Plan::Omit(_))
-        })
+    flow_credential_check(store, id, is_secret).any()
 }
 
 /// [`flow_has_credentials`] for any of `ids` (blocking).
@@ -1070,5 +1127,54 @@ mod tests {
             "[redacted]"
         );
         assert_eq!(v["log"]["entries"][0]["request"]["cookies"][1]["name"], "a");
+    }
+
+    #[test]
+    fn credential_check_tells_found_from_unchecked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let secret = begin(&s, "/me", Some(Protocol::Http1), vec![]);
+        s.respond(secret, 200, vec![]);
+        body(&s, secret, Side::Response, b"{\"t\":\"hunter2\"}");
+        s.finish(secret, FlowState::Complete);
+        let binary = begin(&s, "/img", Some(Protocol::Http1), vec![]);
+        s.respond(binary, 200, vec![]);
+        body(&s, binary, Side::Response, &[0, 159, 146, 150]);
+        s.finish(binary, FlowState::Complete);
+        let clean = begin(&s, "/ok", Some(Protocol::Http1), vec![]);
+        s.respond(clean, 200, vec![]);
+        body(&s, clean, Side::Response, b"fine");
+        s.finish(clean, FlowState::Complete);
+        let check = |ids: &[FlowId]| flows_credential_check(&s, ids, &test_secret);
+        assert_eq!(
+            check(&[secret]),
+            CredentialCheck {
+                found: true,
+                unchecked: false
+            }
+        );
+        assert_eq!(
+            check(&[binary]),
+            CredentialCheck {
+                found: false,
+                unchecked: true
+            }
+        );
+        assert_eq!(
+            check(&[clean, binary, secret]),
+            CredentialCheck {
+                found: true,
+                unchecked: true
+            }
+        );
+        assert!(!check(&[clean, FlowId(999)]).any());
+        assert!(check(&[binary]).any());
+        // The yes/no form agrees.
+        assert!(flow_has_credentials(&s, binary, &test_secret));
+        assert!(!flow_has_credentials(&s, clean, &test_secret));
+        assert_eq!(
+            flow_credential_check(&s, secret, &test_secret),
+            check(&[secret])
+        );
     }
 }

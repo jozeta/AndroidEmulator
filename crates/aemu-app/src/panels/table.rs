@@ -225,8 +225,24 @@ pub fn show_with_hover(
     ui: &mut Ui,
     spec: &Spec,
     nav: &mut ListNav,
+    cell: impl FnMut(&mut Ui, usize, usize),
+    hover: impl FnMut(usize, usize) -> Option<String>,
+) -> TableOut {
+    show_with_menu(ui, spec, nav, cell, hover, None)
+}
+
+/// Fills a row's context menu: `(ui, row)`.
+pub type RowMenu<'a> = &'a mut dyn FnMut(&mut Ui, usize);
+
+/// [`show_with_hover`], and `menu(ui, row)` fills a row's context menu
+/// (a secondary click on the row).
+pub fn show_with_menu(
+    ui: &mut Ui,
+    spec: &Spec,
+    nav: &mut ListNav,
     mut cell: impl FnMut(&mut Ui, usize, usize),
     mut hover: impl FnMut(usize, usize) -> Option<String>,
+    mut menu: Option<RowMenu<'_>>,
 ) -> TableOut {
     let mut out = TableOut::default();
     let p = crate::theme::palette_of(ui);
@@ -380,6 +396,9 @@ pub fn show_with_hover(
                     }
                 }
                 let response = row.response();
+                if let Some(menu) = menu.as_mut() {
+                    response.context_menu(|ui| menu(ui, i));
+                }
                 if response.double_clicked() {
                     out.double_clicked = Some(i);
                 }

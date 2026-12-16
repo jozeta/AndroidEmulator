@@ -885,7 +885,17 @@ impl DeviceWindow {
             // it every window's event loop, until the user chooses. The lock
             // is released first, so nothing waits on this window's state.
             if let Some(pick) = pick {
-                out.extend(pickers::commands_for(&id, &pick, pickers::run_pick(&pick)));
+                let paths = pickers::run_pick(&pick);
+                let refused = pickers::refusal(&pick, &paths);
+                if pick.is_traffic() {
+                    lock(&state)
+                        .tools
+                        .traffic
+                        .after_pick(&pick, !paths.is_empty(), refused);
+                }
+                if refused.is_none() {
+                    out.extend(pickers::commands_for(&id, &pick, paths));
+                }
             }
             for command in out {
                 // A gone core is reported by the main window.

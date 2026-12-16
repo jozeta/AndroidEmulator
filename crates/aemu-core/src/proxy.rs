@@ -118,6 +118,20 @@ const FLOWS_EVERY: Duration = Duration::from_millis(100);
 const STORE_SHUTDOWN: Duration = Duration::from_secs(3);
 /// The Decisions text for QUIC on a Play Store device.
 pub const QUIC_NEEDS_ROOT: &str = "Needs root. Apps that honour the proxy setting don't use QUIC through it; others may bypass the proxy.";
+/// The title of the error when a body couldn't be decoded (a `ProxyState`
+/// error: the Traffic tab shows it in the inspector).
+pub const DECODE_FAILED: &str = "Couldn't decode the body";
+/// The title of the error when a HAR export failed (a `ProxyState` error:
+/// the Traffic tab shows it by its Export control).
+pub const HAR_EXPORT_FAILED: &str = "Couldn't export the HAR file";
+/// The title of the error when a session couldn't be saved (`Event::Error`).
+pub const SESSION_SAVE_FAILED: &str = "Couldn't save the traffic session";
+/// The title of the error when a session couldn't be opened (`Event::Error`).
+pub const SESSION_OPEN_FAILED: &str = "Couldn't open the traffic session";
+/// `Event::Saved`'s `what` for a HAR export.
+pub const SAVED_HAR: &str = "HAR file";
+/// `Event::Saved`'s `what` for a saved traffic session.
+pub const SAVED_SESSION: &str = "Traffic session";
 /// The largest page read from a stored body while decoding.
 const DECODE_PAGE: usize = 1024 * 1024;
 /// A loaded session's spill folder in `<data>/tmp`: this and random hex.
@@ -321,11 +335,7 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                         emit_state(
                             &c,
                             &device,
-                            Some(uerr(
-                                "Couldn't decode the body",
-                                "The raw body is still shown.",
-                                why,
-                            )),
+                            Some(uerr(DECODE_FAILED, "The raw body is still shown.", why)),
                         );
                     }
                 }
@@ -337,7 +347,7 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                 let first = ids.first().copied();
                 match export_har(Arc::clone(&store), ids, mode, dest).await {
                     Ok(path) => c.emit(Event::Saved {
-                        what: "HAR file".into(),
+                        what: SAVED_HAR.into(),
                         path,
                     }),
                     Err(why) => {
@@ -349,7 +359,7 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                             &c,
                             &device,
                             Some(uerr(
-                                "Couldn't export the HAR file",
+                                HAR_EXPORT_FAILED,
                                 "Check that the folder is writable and has enough space.",
                                 why,
                             )),
@@ -363,11 +373,11 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
             tokio::spawn(async move {
                 match save_session_file(store, dest).await {
                     Ok(path) => c.emit(Event::Saved {
-                        what: "Traffic session".into(),
+                        what: SAVED_SESSION.into(),
                         path,
                     }),
                     Err(why) => c.emit(Event::Error(uerr(
-                        "Couldn't save the traffic session",
+                        SESSION_SAVE_FAILED,
                         "Choose a new file name in a folder that is writable and has enough space.",
                         why,
                     ))),
@@ -383,7 +393,7 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                         skipped: report.skipped,
                     }),
                     Err(why) => c.emit(Event::Error(uerr(
-                        "Couldn't open the traffic session",
+                        SESSION_OPEN_FAILED,
                         "The traffic shown hasn't changed.",
                         why,
                     ))),

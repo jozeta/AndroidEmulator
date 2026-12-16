@@ -329,6 +329,61 @@ fn parse_is(v: &str) -> Option<IsKey> {
 const KEYS: [&str; 8] = [
     "tag", "message", "level", "age", "package", "pid", "tid", "is",
 ];
+/// The keys the query knows (for its help).
+pub const LOG_QUERY_KEYS: [&str; 8] = KEYS;
+/// What `is:` takes.
+pub const LOG_IS_VALUES: [&str; 5] = ["crash", "anr", "stacktrace", "secret", "marker"];
+
+/// The query's help, made from its keys: `(example, what it does)`, one
+/// pair per key, then plain words, negation and quotes.
+pub fn log_query_help() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = KEYS
+        .iter()
+        .map(|&key| {
+            let (example, what) = match key {
+                "tag" => (
+                    "tag:Foo  tag~:^Foo".to_string(),
+                    "text in the tag; add ~ for a regular expression",
+                ),
+                "message" => (
+                    "message:x  message~:x".into(),
+                    "text in the message; add ~ for a regular expression",
+                ),
+                "level" => ("level:warn".into(), "that level and above (v d i w e f)"),
+                "age" => (
+                    "age:5m".into(),
+                    "lines at most that old by the newest line (s, m, h, d)",
+                ),
+                "package" => (
+                    "package:name".into(),
+                    "lines of an app; package:mine is the app context",
+                ),
+                "pid" => ("pid:123".into(), "one process"),
+                "tid" => ("tid:123".into(), "one thread"),
+                "is" => (
+                    LOG_IS_VALUES
+                        .iter()
+                        .map(|v| format!("is:{v}"))
+                        .collect::<Vec<_>>()
+                        .join("  "),
+                    "crashes and ANRs with their stack, stack lines, lines that look like secrets, process markers",
+                ),
+                other => (format!("{other}:"), "a key"),
+            };
+            (example, what.to_string())
+        })
+        .collect();
+    out.push(("word".into(), "text in the tag or message".into()));
+    out.push((
+        "-tag:chatty".into(),
+        "a leading - leaves matching lines out (any token)".into(),
+    ));
+    out.push((
+        "message:\"slow query\"".into(),
+        "quotes keep spaces in a value".into(),
+    ));
+    out
+}
 
 fn parse_token(tok: &Token, context: Option<&str>) -> Result<Option<Condition>, String> {
     let mut negated = false;
@@ -459,6 +514,28 @@ pub fn parse_log_time_ms(time: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_log_is_value_parses() {
+        for v in LOG_IS_VALUES {
+            assert!(parse_is(v).is_some(), "is:{v}");
+        }
+    }
+
+    #[test]
+    fn help_names_every_key_and_is_value() {
+        let help = log_query_help();
+        let text: String = help.iter().map(|(k, w)| format!("{k} {w}\n")).collect();
+        for key in LOG_QUERY_KEYS {
+            assert!(text.contains(&format!("{key}:")), "{key} in {text}");
+        }
+        for v in LOG_IS_VALUES {
+            assert!(text.contains(&format!("is:{v}")), "is:{v} in {text}");
+        }
+        assert!(help.iter().all(|(k, w)| !k.is_empty() && !w.is_empty()));
+        assert!(text.contains("-"), "negation");
+        assert!(text.contains('"'), "quotes");
+    }
+
     use super::*;
     use std::time::{Duration, Instant};
 

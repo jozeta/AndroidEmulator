@@ -52,6 +52,54 @@ enum Test {
 const KEYS: [&str; 7] = [
     "host", "method", "status", "device", "package", "type", "is",
 ];
+/// The keys the filter knows (for its help).
+pub const FLOW_QUERY_KEYS: [&str; 7] = KEYS;
+/// What `is:` takes.
+pub const FLOW_IS_VALUES: [&str; 2] = ["error", "tls-rejected"];
+
+/// The filter's help, made from its keys: `(example, what it does)`, one
+/// pair per key, then plain words, negation and quotes.
+pub fn flow_query_help() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = KEYS
+        .iter()
+        .map(|&key| {
+            let (example, what) = match key {
+                "host" => ("host:api.example.com".to_string(), "text in the host"),
+                "method" => ("method:POST".into(), "the request method"),
+                "status" => (
+                    "status:404  status:4xx".into(),
+                    "a status code, or a class of them",
+                ),
+                "device" => ("device:Pixel".into(), "text in the device's name"),
+                "package" => (
+                    "package:com.example.app".into(),
+                    "the app (inferred: a best guess; unknown when not known)",
+                ),
+                "type" => ("type:json".into(), "text in the response's content type"),
+                "is" => (
+                    FLOW_IS_VALUES
+                        .iter()
+                        .map(|v| format!("is:{v}"))
+                        .collect::<Vec<_>>()
+                        .join("  "),
+                    "failed in the proxy or upstream; the app refused the proxy's certificate",
+                ),
+                other => (format!("{other}:"), "a key"),
+            };
+            (example, what.to_string())
+        })
+        .collect();
+    out.push(("word".into(), "text anywhere in the URL".into()));
+    out.push((
+        "-host:google.com".into(),
+        "a leading - leaves matching flows out (any token)".into(),
+    ));
+    out.push((
+        "type:\"text/html\"".into(),
+        "quotes keep spaces in a value".into(),
+    ));
+    out
+}
 
 impl FlowQuery {
     /// Parses `text` (at most [`MAX_QUERY_CHARS`] characters).
@@ -182,7 +230,7 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
         "is" => match lower.as_str() {
             "error" => Test::Error,
             "tls-rejected" => Test::TlsRejected,
-            _ => return Err("is: is one of error, tls-rejected".into()),
+            _ => return Err(format!("is: is one of {}", FLOW_IS_VALUES.join(", "))),
         },
         _ => return Err("unknown key".into()),
     })
@@ -249,6 +297,29 @@ pub fn sort_flows(rows: &mut [FlowSummary], key: SortKey, desc: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_is_value_parses() {
+        for v in FLOW_IS_VALUES {
+            let (_, errors) = FlowQuery::parse(&format!("is:{v}"));
+            assert!(errors.is_empty(), "is:{v}");
+        }
+    }
+
+    #[test]
+    fn help_names_every_key_and_is_value() {
+        let help = flow_query_help();
+        let text: String = help.iter().map(|(k, w)| format!("{k} {w}\n")).collect();
+        for key in FLOW_QUERY_KEYS {
+            assert!(text.contains(&format!("{key}:")), "{key} in {text}");
+        }
+        for v in FLOW_IS_VALUES {
+            assert!(text.contains(&format!("is:{v}")), "is:{v} in {text}");
+        }
+        assert!(help.iter().all(|(k, w)| !k.is_empty() && !w.is_empty()));
+        assert!(text.contains("-"), "negation");
+        assert!(text.contains('"'), "quotes");
+    }
+
     use super::*;
     use aemu_proxy::{FlowId, FlowState, Protocol, Transport};
     use time::OffsetDateTime;

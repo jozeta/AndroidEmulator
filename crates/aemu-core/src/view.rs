@@ -524,6 +524,13 @@ pub fn plain_text(bytes: &[u8]) -> String {
     out
 }
 
+/// The SHA-256 of `bytes` in lower-case hex (the inspector's binary body
+/// facts).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The lines of `text`, at most `max` of them.
 pub fn plain_lines(text: &str, max: usize) -> Vec<String> {
     text.split('\n').take(max).map(str::to_owned).collect()
@@ -534,6 +541,14 @@ mod tests {
     use super::*;
 
     const SQLITE: &[u8] = b"SQLite format 3\0\x10\x00";
+
+    #[test]
+    fn sha256_hex_is_lower_case_hex() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn detect_covers_every_kind() {
