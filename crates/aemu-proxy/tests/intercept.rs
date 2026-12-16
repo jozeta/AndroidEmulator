@@ -898,3 +898,55 @@ async fn headers_named_in_connection_are_dropped_from_an_edit() {
     let flow = finished(&rig, item.flow).await;
     assert_eq!(header(&flow.req_headers, "x-hop"), None);
 }
+
+#[tokio::test]
+async fn budget_stays_with_a_body_the_client_has_not_read() {
+    let rig = rig().await;
+    // Room for one body read at a time.
+    rig.engine
+        .set_intercept_buffer_budget(aemu_proxy::MAX_EDIT_BODY);
+    // Every response is read for a body condition that never matches, so
+    // each passes on, resumed from what was read.
+    let hub = hub_with(
+        &rig,
+        InterceptConfig {
+            when: Some(Arc::new(|facts: &aemu_proxy::PauseFacts<'_>| {
+                facts.body.is_some_and(|b| b.starts_with(b"never"))
+            })),
+            when_uses_body: true,
+            ..responses_only()
+        },
+    );
+    let server = support::http_server().await;
+    // A long body the client never reads: its buffered prefix can't leave.
+    let unread = rig
+        .client()
+        .get(format!("http://127.0.0.1:{}/endless", server.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unread.status(), 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // The budget is still taken: an item to hold is held head-only.
+    hub.set_config(DEVICE, Some(responses_only()));
+    let url = format!("http://127.0.0.1:{}/hello", server.port);
+    let get = |url: String| {
+        let client = rig.client();
+        tokio::spawn(async move { client.get(url).send().await.unwrap().text().await.unwrap() })
+    };
+    let task = get(url.clone());
+    let item = held_one(&hub).await;
+    assert_eq!(item.body, HeldBody::TooLarge);
+    hub.decide(DEVICE, item.id, Verdict::Forward).unwrap();
+    assert_eq!(task.await.unwrap(), "hello");
+
+    // Once the client lets go of the unread body, the budget is back.
+    drop(unread);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let task = get(url);
+    let item = held_one(&hub).await;
+    assert_eq!(item.body, HeldBody::Text("hello".into()));
+    hub.decide(DEVICE, item.id, Verdict::Forward).unwrap();
+    assert_eq!(task.await.unwrap(), "hello");
+}

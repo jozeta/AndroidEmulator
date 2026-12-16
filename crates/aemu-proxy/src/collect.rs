@@ -135,6 +135,47 @@ impl HttpBody for Resume {
     }
 }
 
+/// `body` unchanged, owning `guard` until the body has ended (its last
+/// frame was taken, or it failed) or is dropped: buffered bytes keep their
+/// reservation until they have left, however slowly the peer reads.
+pub(crate) fn keeping<G: Send + Sync + Unpin + 'static>(body: Body, guard: Option<G>) -> Body {
+    if guard.is_none() {
+        return body;
+    }
+    Body::from(BoxBody::new(Keeping { body, guard }))
+}
+
+struct Keeping<G> {
+    body: Body,
+    guard: Option<G>,
+}
+
+impl<G: Send + Sync + Unpin + 'static> HttpBody for Keeping<G> {
+    type Data = Bytes;
+    type Error = hudsucker::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        // `Body` is `Unpin`, so `Keeping` is too.
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.body).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
+            this.guard = None;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -249,6 +290,26 @@ mod tests {
             Collected::Failed(why) => assert!(!why.is_empty()),
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn keeping_lets_go_at_the_end_or_on_drop() {
+        let guard = std::sync::Arc::new(());
+        // Kept while frames are left, let go at the end of the stream.
+        let frames = vec![Frame::data(Bytes::from_static(b"ab"))];
+        let mut kept = keeping(body(frames, false), Some(std::sync::Arc::clone(&guard)));
+        assert_eq!(std::sync::Arc::strong_count(&guard), 2);
+        let first = kept.frame().await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap().as_ref(), b"ab");
+        assert_eq!(std::sync::Arc::strong_count(&guard), 2, "not ended yet");
+        assert!(kept.frame().await.is_none());
+        assert_eq!(std::sync::Arc::strong_count(&guard), 1, "let go at the end");
+        drop(kept);
+        // A body never read to its end lets go when dropped.
+        let stalled = keeping(body(Vec::new(), true), Some(std::sync::Arc::clone(&guard)));
+        assert_eq!(std::sync::Arc::strong_count(&guard), 2);
+        drop(stalled);
+        assert_eq!(std::sync::Arc::strong_count(&guard), 1);
     }
 
     #[tokio::test]

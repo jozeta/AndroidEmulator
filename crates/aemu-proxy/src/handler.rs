@@ -25,7 +25,7 @@ use rustls::server::ClientHello;
 use time::OffsetDateTime;
 
 use crate::check::{self, Checks, is_check_host};
-use crate::collect::{Collected, collect_capped, resume};
+use crate::collect::{Collected, collect_capped, keeping, resume};
 use crate::dest::{Policy, Refusal, ResolveError};
 use crate::dial::{CANCELLED_TEXT, Dial, DialState, Dialer, OpenError};
 use crate::flow::{
@@ -611,6 +611,15 @@ enum Passed<T> {
     Answer(Response<Body>),
 }
 
+impl<T> Passed<T> {
+    fn map(self, f: impl FnOnce(T) -> T) -> Passed<T> {
+        match self {
+            Passed::On(t) => Passed::On(f(t)),
+            answer @ Passed::Answer(_) => answer,
+        }
+    }
+}
+
 /// `true` when hyper-tungstenite would accept the upgrade (so hudsucker
 /// connects to the server): HTTP/1.1, a key, and version 13.
 fn valid_ws_handshake<B>(req: &Request<B>) -> bool {
@@ -888,6 +897,7 @@ impl FlowHandler {
     /// condition looks at the body. A body read for the condition alone is
     /// passed on untouched when it doesn't match. Out of budget, an item to
     /// hold is held head-only, and a condition on the body doesn't match.
+    /// The room is kept by the outgoing body until it has been sent.
     /// `Err` when the body failed while being read.
     async fn pause_read(
         &self,
@@ -941,7 +951,8 @@ impl FlowHandler {
                 body: read.whole().map(|b| &b[..]),
             };
             if !when(&facts) {
-                return Ok(Pause::Pass(read.into_body()));
+                // Still buffered until it has left: the body keeps the room.
+                return Ok(Pause::Pass(keeping(read.into_body(), Some(permit))));
             }
         }
         Ok(Pause::Hold(read, Some(permit)))
@@ -984,7 +995,7 @@ impl FlowHandler {
         summary.package = package;
         let (parts, body) = req.into_parts();
         let headers = headers_of(&parts.headers);
-        let (read, _permit) = match self
+        let (read, permit) = match self
             .pause_read(&cfg, Side::Request, &mut summary, &headers, body)
             .await
         {
@@ -1021,19 +1032,22 @@ impl FlowHandler {
             head,
             body: read.view(),
         };
-        let Some((verdict, outcome)) = self.ctx.intercept.try_hold(&self.ctx.device, item).await
-        else {
-            return Passed::On(Request::from_parts(parts, read.into_body()));
-        };
-        self.ctx.store.set_hold(id, Side::Request, outcome);
-        match verdict {
-            Verdict::Forward => Passed::On(Request::from_parts(parts, read.into_body())),
-            Verdict::Drop => {
-                self.end_current(DROPPED_TEXT);
-                Passed::Answer(check::plain(StatusCode::BAD_GATEWAY, DROPPED_REQUEST))
+        let passed = match self.ctx.intercept.try_hold(&self.ctx.device, item).await {
+            None => Passed::On(Request::from_parts(parts, read.into_body())),
+            Some((verdict, outcome)) => {
+                self.ctx.store.set_hold(id, Side::Request, outcome);
+                match verdict {
+                    Verdict::Forward => Passed::On(Request::from_parts(parts, read.into_body())),
+                    Verdict::Drop => {
+                        self.end_current(DROPPED_TEXT);
+                        Passed::Answer(check::plain(StatusCode::BAD_GATEWAY, DROPPED_REQUEST))
+                    }
+                    Verdict::Edited { head, body } => self.edited_request(parts, read, &head, body),
+                }
             }
-            Verdict::Edited { head, body } => self.edited_request(parts, read, &head, body),
-        }
+        };
+        // The outgoing body keeps the buffer room until it has left.
+        passed.map(|req| req.map(|b| keeping(b, permit)))
     }
 
     /// The request as edited: method, target, headers and body from the
@@ -1149,7 +1163,7 @@ impl FlowHandler {
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case("content-type"))
             .map(|h| String::from_utf8_lossy(&h.value).into_owned());
-        let (read, _permit) = match self
+        let (read, permit) = match self
             .pause_read(&cfg, Side::Response, &mut summary, &headers, body)
             .await
         {
@@ -1175,19 +1189,24 @@ impl FlowHandler {
             head: original_head.clone(),
             body: read.view(),
         };
-        let Some((verdict, outcome)) = self.ctx.intercept.try_hold(&self.ctx.device, item).await
-        else {
-            return Passed::On(Response::from_parts(parts, read.into_body()));
-        };
-        self.ctx.store.set_hold(id, Side::Response, outcome);
-        match verdict {
-            Verdict::Forward => Passed::On(Response::from_parts(parts, read.into_body())),
-            Verdict::Drop => {
-                self.end_current(DROPPED_TEXT);
-                Passed::Answer(check::plain(StatusCode::BAD_GATEWAY, DROPPED_RESPONSE))
+        let passed = match self.ctx.intercept.try_hold(&self.ctx.device, item).await {
+            None => Passed::On(Response::from_parts(parts, read.into_body())),
+            Some((verdict, outcome)) => {
+                self.ctx.store.set_hold(id, Side::Response, outcome);
+                match verdict {
+                    Verdict::Forward => Passed::On(Response::from_parts(parts, read.into_body())),
+                    Verdict::Drop => {
+                        self.end_current(DROPPED_TEXT);
+                        Passed::Answer(check::plain(StatusCode::BAD_GATEWAY, DROPPED_RESPONSE))
+                    }
+                    Verdict::Edited { head, body } => {
+                        self.edited_response(parts, read, &head, body)
+                    }
+                }
             }
-            Verdict::Edited { head, body } => self.edited_response(parts, read, &head, body),
-        }
+        };
+        // The outgoing body keeps the buffer room until it has left.
+        passed.map(|res| res.map(|b| keeping(b, permit)))
     }
 
     /// The response as edited: status, reason, headers and body.

@@ -295,7 +295,8 @@ impl InterceptHub {
 
     /// Reserves room to buffer one body of at most `MAX_EDIT_BODY` for
     /// `device`; `None` when its budget is used up. The room is given back
-    /// when the permit is dropped.
+    /// when the permit is dropped (the proxy path drops it only once the
+    /// buffered body has been sent on or dropped).
     pub(crate) fn reserve_buffer(&self, device: &str) -> Option<BufferPermit> {
         let used = Arc::clone(
             self.buffered
