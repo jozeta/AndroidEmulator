@@ -107,7 +107,7 @@ CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 - **Private keys** never in logs, settings, exports or crash reports: use redacting newtypes, and
   `tracing` with a redaction layer. Secrets are kept out by the redacting types (`Secret`,
   `DiscoveryInfo`'s `Debug`) first; the app logs to `<data>/logs/app.log` (aemu-app `logging.rs`, INFO
-  for our crates, WARN for dependencies) through `RedactingMakeWriter`, which buffers each whole event
+  for our crates, WARN for dependencies) through `RedactingMakeWriter` (`logging/redact.rs`), which buffers each whole event
   (1 MiB cap), runs `aemu_core::redact_secrets` on it (every `SECRET_RULES` match, no scan window,
   plus the host-only PEM private-key block rule, which stays out of `SECRET_RULES`), then cuts the
   redacted text to 64 KiB (`…[cut]`) and only then takes the file lock (`Locked`, poison-tolerant).
