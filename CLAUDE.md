@@ -105,9 +105,12 @@ CLI wrapper around Google's `adb` binary (no `adb_client` crate).
 - Plan before building; implement in small, tested steps (failing test first).
 - Never commit secrets. `.env` files are gitignored; commit only `.env.example` with placeholders.
 - **Private keys** never in logs, settings, exports or crash reports: use redacting newtypes, and
-  `tracing` with a redaction layer. Today secrets are kept out by the redacting types (`Secret`,
-  `DiscoveryInfo`'s `Debug`); the app logs to `<data>/logs/app.log` (aemu-app `logging.rs`, INFO for
-  our crates, WARN for dependencies). The tracing redaction layer itself is still planned (M3a).
+  `tracing` with a redaction layer. Secrets are kept out by the redacting types (`Secret`,
+  `DiscoveryInfo`'s `Debug`) first; the app logs to `<data>/logs/app.log` (aemu-app `logging.rs`, INFO
+  for our crates, WARN for dependencies) through `RedactingMakeWriter`, which buffers each whole event
+  (64 KiB cap, then `…[cut]`) and runs `aemu_core::redact_secrets` on it (every `SECRET_RULES` match,
+  no scan window, plus the host-only PEM private-key block rule, which stays out of `SECRET_RULES`).
+  A new crate that logs goes into `OWN_CRATES`.
 - **Untrusted data** (device output, APK contents, network bodies, repository XML, downloads) is
   shown as plain text only, size-limited, never rendered as HTML or executed. Zip paths are checked
   for traversal; downloads are checksum-verified before unpacking.

@@ -5,8 +5,12 @@
 //! copied into logs or error messages by accident. Every pattern is valid
 //! POSIX ERE so the same rules can run on the device with `grep -E`; the host
 //! then re-checks the hits with the regex crate (the exact rule).
+//!
+//! [`redact_secrets`] uses the same compiled rules (plus a host-only rule for
+//! whole PEM private-key blocks) to blank secrets out of the app's log file.
 
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 /// Text beyond this many bytes is ignored by [`scan`] and [`has_secret`].
@@ -78,9 +82,18 @@ pub const SECRET_RULES: &[SecretRule] = &[
     },
 ];
 
+/// Host-only rule for [`redact_secrets`]: a whole PEM private-key block over
+/// several lines, up to its END line or, when that is missing (a cut event),
+/// to the end of the text. Not POSIX ERE, so it stays out of [`SECRET_RULES`].
+const PEM_BLOCK: &str = "(?s)-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----.*?(-----END ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----|\\z)";
+
+/// What [`redact_secrets`] puts in place of a secret.
+const REDACTED: &str = "[redacted]";
+
 struct Compiled {
     regexes: Vec<Regex>,
     set: RegexSet,
+    pem_block: Regex,
 }
 
 // The patterns are constants covered by tests, so a failure here is a bug.
@@ -108,7 +121,15 @@ fn compiled() -> &'static Compiled {
         .size_limit(SIZE_LIMIT * SECRET_RULES.len())
         .build()
         .expect("secret rule set compiles");
-        Compiled { regexes, set }
+        let pem_block = RegexBuilder::new(PEM_BLOCK)
+            .size_limit(SIZE_LIMIT)
+            .build()
+            .expect("PEM block rule compiles");
+        Compiled {
+            regexes,
+            set,
+            pem_block,
+        }
     })
 }
 
@@ -164,6 +185,40 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
 /// for what lies beyond that.)
 pub fn has_secret(text: &str) -> bool {
     compiled().set.is_match(bounded(text))
+}
+
+/// Every secret in `text`, replaced by `[redacted]`: all matches of the
+/// rules over the whole text (no [`SCAN_LIMIT`], no hit cap), plus whole PEM
+/// private-key blocks over several lines (a host-only rule). Text without
+/// hits comes back borrowed.
+pub fn redact_secrets(text: &str) -> Cow<'_, str> {
+    let c = compiled();
+    let mut ranges: Vec<(usize, usize)> = c
+        .pem_block
+        .find_iter(text)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    for idx in c.set.matches(text).iter() {
+        ranges.extend(c.regexes[idx].find_iter(text).map(|m| (m.start(), m.end())));
+    }
+    if ranges.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    ranges.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (start, end) in ranges {
+        if end <= done {
+            continue;
+        }
+        if start >= done {
+            out.push_str(&text[done..start]);
+            out.push_str(REDACTED);
+        }
+        done = end;
+    }
+    out.push_str(&text[done..]);
+    Cow::Owned(out)
 }
 
 /// Arguments for a device `grep -E`: `-i` once, then `-e <pattern>` per rule.
@@ -293,6 +348,75 @@ mod tests {
         // A secret past the limit is ignored; multibyte text is cut safely.
         let late = format!("{}password=hunter2", "é".repeat(3000)); // secret-scan:allow
         assert!(!has_secret(&late));
+    }
+
+    /// A fake 3-line PKCS#8 key body (not a real key).
+    const FAKE_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\nZmFrZWZha2VmYWtlZmFrZWZha2VmYWtlZmFrZWZha2VmYWtlZmFr\nbm90LWEta2V5\n-----END PRIVATE KEY-----"; // secret-scan:allow
+
+    #[test]
+    fn pem_block_is_redacted_whole() {
+        let t = format!("before\n{FAKE_PEM}\nafter");
+        assert_eq!(redact_secrets(&t), "before\n[redacted]\nafter");
+    }
+
+    #[test]
+    fn pem_block_without_end_is_redacted_to_the_end() {
+        let t = "x -----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIGZha2VmYWtl\nbm90LWEta2V5"; // secret-scan:allow
+        assert_eq!(redact_secrets(t), "x [redacted]");
+    }
+
+    #[test]
+    fn secret_past_4_kib_is_redacted() {
+        let t = format!("{} Bearer abcdef0123456789 tail", "a ".repeat(5 * 1024)); // secret-scan:allow
+        assert!(t.find("Bearer").unwrap() >= 10 * 1024);
+        let r = redact_secrets(&t);
+        assert!(!r.contains("abcdef0123456789"));
+        assert!(r.ends_with(" [redacted] tail"));
+    }
+
+    #[test]
+    fn every_hit_is_redacted_beyond_the_scan_cap() {
+        let t = "mail a@example.com ".repeat(100);
+        let r = redact_secrets(&t);
+        assert!(!r.contains("@example.com"));
+        assert_eq!(r.matches("[redacted]").count(), 100);
+    }
+
+    #[test]
+    fn clean_lines_are_untouched() {
+        let t = "2026-12-16T10:00:00Z  INFO aemu_core: device started serial=emulator-5554";
+        assert!(matches!(redact_secrets(t), Cow::Borrowed(s) if s == t));
+    }
+
+    #[test]
+    fn redaction_is_linear() {
+        has_secret(""); // compile the rules before timing
+        let mut t = String::new();
+        while t.len() < 64 * 1024 {
+            t.push_str("Bearer a@b.co -----BEGIN PRIVATE KEY----- eyJx.eyJ password= "); // secret-scan:allow
+        }
+        let plain = "a@".repeat(32 * 1024);
+        // Many near misses with one real hit at the end.
+        let near = format!("{}x@y.co", "a.b@c-".repeat(10 * 1024));
+        let t0 = Instant::now();
+        assert!(redact_secrets(&t).contains("[redacted]"));
+        assert!(matches!(redact_secrets(&plain), Cow::Borrowed(_)));
+        assert!(redact_secrets(&near).ends_with("[redacted]"));
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn pem_rule_is_not_in_secret_rules() {
+        assert_eq!(SECRET_RULES.len(), 7);
+        assert!(SECRET_RULES.iter().all(|r| !r.pattern.contains("END")));
+        assert!(SECRET_RULES.iter().all(|r| r.pattern != PEM_BLOCK));
+        let args = grep_args();
+        assert_eq!(args.len(), 1 + 2 * SECRET_RULES.len());
+        assert!(args.iter().all(|a| !a.contains("END")));
     }
 
     #[test]
