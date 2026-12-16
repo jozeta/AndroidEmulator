@@ -21,12 +21,13 @@ use crate::pickers::Pick;
 use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
     BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
-    DeviceKind, Event, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary,
+    DeviceKind, Event, FlowFacts, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary,
     HAR_EXPORT_FAILED, HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand,
     InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, ProxyCommand, QUIC_NEEDS_ROOT, QueryError,
-    SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, Side,
-    SortKey, TrafficPrefs, Transport, UserError, flow_kind, flows_credential_check, has_secret,
-    sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
+    SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED,
+    SearchSnapshot, Side, SortKey, TrafficPrefs, Transport, UserError, flow_kind, flow_token,
+    flows_credential_check, has_secret, query_tokens, sanitize_line, sort_flows,
+    tls_rejected_label, to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -71,6 +72,10 @@ pub const MIN_SPLIT: f32 = 0.15;
 pub const MAX_SPLIT: f32 = 0.85;
 /// What the filter field says when it is empty.
 pub const QUERY_HINT: &str = "host:api.example.com -method:GET status:4xx is:error";
+/// The searching line before the core's first answer.
+pub const SEARCH_STARTING: &str = "Searching bodies and headers…";
+/// The keys whose answer needs the core's body search.
+const CONTENT_KEYS: [&str; 4] = ["body", "header", "req", "res"];
 /// Characters of a bad token shown in the hint under the field.
 const TOKEN_SHOWN: usize = 30;
 /// Characters of a cell drawn (a URL may be 16 KiB).
@@ -635,6 +640,8 @@ struct ShownKey {
     sort: (SortKey, bool),
     all_devices: bool,
     device: String,
+    /// Bumped whenever the search results change.
+    search: u64,
 }
 
 /// An export or session action sent to the core (after its picker).
@@ -762,6 +769,86 @@ pub struct TrafficView {
     list_stale: bool,
     /// When the Intercept view was last drawn.
     intercept_drawn: Option<Instant>,
+    /// The content tokens the core searches for this window (sent with
+    /// `ProxyCommand::Search`), if any.
+    search_asked: Option<String>,
+    /// The core's search as last pulled (`CoreHandle::flow_search`).
+    search: Option<SearchSnapshot>,
+    /// `Event::SearchProgress` came: pull the search again.
+    search_stale: bool,
+    /// Bumped whenever the search or its results change.
+    search_seq: u64,
+}
+
+/// What the table knows from the core's body search: a row whose content
+/// isn't known (yet) is hidden.
+struct SearchFacts<'a>(Option<&'a SearchSnapshot>);
+
+impl FlowFacts for SearchFacts<'_> {
+    fn content_match(&self, id: FlowId) -> Option<bool> {
+        self.0.filter(|s| s.matched.contains(&id)).map(|_| true)
+    }
+}
+
+/// The content tokens of `query` (`body:`, `header:`, `req:`, `res:`, also
+/// negated), as typed: what the core searches for.
+pub fn content_tokens(query: &str) -> String {
+    query_tokens(query)
+        .into_iter()
+        .filter(|raw| flow_token(raw).is_some_and(|t| CONTENT_KEYS.contains(&t.key.as_str())))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `n` and the noun, singular or plural.
+fn count_of(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The line under the filter while it has content keys: what the search
+/// is doing (sentence case), and whether Stop applies.
+pub fn search_line(snap: Option<&SearchSnapshot>) -> (String, bool) {
+    let Some(s) = snap else {
+        return (SEARCH_STARTING.to_string(), true);
+    };
+    let matches = count_of(s.matched.len(), "match", "matches");
+    if !s.done {
+        return (
+            format!(
+                "Searching bodies and headers: {} of {} flows",
+                s.checked, s.total
+            ),
+            true,
+        );
+    }
+    if s.checked < s.total {
+        return (
+            format!(
+                "Search stopped after {} of {} flows: {matches}",
+                s.checked, s.total
+            ),
+            false,
+        );
+    }
+    (
+        format!("Searched {}: {matches}", count_of(s.total, "flow", "flows")),
+        false,
+    )
+}
+
+/// What the unsearchable count says, if there are any.
+pub fn unsearchable_line(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        let verb = if n == 1 {
+            "it never matches"
+        } else {
+            "they never match"
+        };
+        format!(
+            "{} couldn't be searched (compressed with brotli, zstd or another encoding, or damaged), so {verb}",
+            count_of(n, "body", "bodies")
+        )
+    })
 }
 
 impl Default for TrafficView {
@@ -821,6 +908,10 @@ impl Default for TrafficView {
             held: Vec::new(),
             list_stale: false,
             intercept_drawn: None,
+            search_asked: None,
+            search: None,
+            search_stale: false,
+            search_seq: 0,
         }
     }
 }
@@ -981,10 +1072,11 @@ impl TrafficView {
     /// table order: this device's (or every device's) rows that pass the
     /// query, sorted stably.
     pub fn visible(&self, device: &str) -> Vec<usize> {
+        let facts = SearchFacts(self.current_search());
         let picked: Vec<usize> = (0..self.rows.len())
             .filter(|&i| {
                 let r = &self.rows[i];
-                (self.all_devices || r.device == device) && self.query.matches(r)
+                (self.all_devices || r.device == device) && self.query.matches_with(r, &facts)
             })
             .collect();
         if self.sort == (SortKey::Time, false) && self.in_time_order(&picked) {
@@ -1015,6 +1107,7 @@ impl TrafficView {
             sort: self.sort,
             all_devices: self.all_devices,
             device: device.to_string(),
+            search: self.search_seq,
         };
         if let Some((k, rows)) = &self.shown
             && *k == key
@@ -1200,6 +1293,12 @@ impl TrafficView {
                 for (label, key, shown, hint) in [
                     ("Host", "host", &f.host, "Text in the host"),
                     ("Path", "path", &f.path, "Text in the path"),
+                    (
+                        "Body contains",
+                        "body",
+                        &f.body,
+                        "Text in a request or response body",
+                    ),
                 ] {
                     ui.label(label);
                     self.text_field(ui, id, key, shown, hint, q);
@@ -1343,7 +1442,12 @@ impl TrafficView {
                 .desired_width(240.0),
         );
         if response.changed() {
-            *q = filt::set_text(q, key, text.trim());
+            *q = if key == "body" {
+                // Only its own token: a second `body:` typed stays.
+                filt::set_body(q, text.trim())
+            } else {
+                filt::set_text(q, key, text.trim())
+            };
             self.editing = Some((key, text));
         } else if response.lost_focus() && matches!(&self.editing, Some((k, _)) if *k == key) {
             self.editing = None;
@@ -1401,6 +1505,44 @@ impl TrafficView {
         self.query_text = text.to_string();
         self.query = query;
         self.errors = errors;
+    }
+
+    /// Asks the core to search for the query's content tokens when they
+    /// changed (or to stop when there are none any more).
+    pub fn sync_search(&mut self, id: &str, out: &mut Vec<Command>) {
+        let tokens = content_tokens(&self.query_text);
+        let wanted = (!tokens.is_empty()).then_some(tokens);
+        if wanted == self.search_asked {
+            return;
+        }
+        let window = id.to_string();
+        out.push(Command::Proxy(match &wanted {
+            Some(query) => ProxyCommand::Search {
+                window,
+                query: query.clone(),
+            },
+            None => ProxyCommand::StopSearch { window },
+        }));
+        self.search_asked = wanted;
+        self.search = None;
+        self.search_seq += 1;
+    }
+
+    /// The core's search for this window as pulled (`None`: it has none).
+    pub fn set_search(&mut self, snap: Option<SearchSnapshot>) {
+        self.search = snap;
+        self.search_seq += 1;
+    }
+
+    /// Whether the search is to be pulled again (once per change).
+    pub fn take_search_stale(&mut self) -> bool {
+        std::mem::take(&mut self.search_stale)
+    }
+
+    /// The search results for the query shown, if the core has them.
+    fn current_search(&self) -> Option<&SearchSnapshot> {
+        let asked = self.search_asked.as_ref()?;
+        self.search.as_ref().filter(|s| s.query == *asked)
     }
 
     /// The query's first problem, shown under the field.
@@ -1609,6 +1751,7 @@ impl TrafficView {
             Event::ChromeHsts { device: d, result } if d == device => {
                 self.cert.chrome_hsts(result.clone());
             }
+            Event::SearchProgress { window } if window == device => self.search_stale = true,
             Event::InterceptState { .. }
             | Event::InterceptChanged { .. }
             | Event::InterceptRefused { .. }
@@ -1968,6 +2111,7 @@ impl TrafficView {
         out: &mut Vec<Command>,
     ) {
         self.poll_checks();
+        self.sync_search(id, out);
         let source = self.source.clone();
         let (read_only, dropped) = match &source {
             Some((store, epoch)) => {
@@ -2459,6 +2603,34 @@ impl TrafficView {
     }
 
     /// The filter, its problems, the quick filters, the scope and Clear.
+    /// The searching line while the filter has content keys: what the
+    /// search is doing, a Stop button while it runs, and how many bodies
+    /// couldn't be searched.
+    fn search_status(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        if self.search_asked.is_none() {
+            return;
+        }
+        let snap = self.current_search();
+        let (line, can_stop) = search_line(snap);
+        let unsearchable = snap.and_then(|s| unsearchable_line(s.unsearchable));
+        ui.horizontal_wrapped(|ui| {
+            muted(ui, line);
+            if can_stop
+                && ui
+                    .button("Stop")
+                    .on_hover_text("Stop searching; the matches found so far stay")
+                    .clicked()
+            {
+                out.push(Command::Proxy(ProxyCommand::StopSearch {
+                    window: id.to_string(),
+                }));
+            }
+        });
+        if let Some(line) = unsearchable {
+            ui.add(Label::new(RichText::new(line).small()).wrap());
+        }
+    }
+
     fn filter_bar(
         &mut self,
         ui: &mut Ui,
@@ -2487,6 +2659,7 @@ impl TrafficView {
             let color = crate::theme::palette_of(ui).bad_text;
             ui.label(RichText::new(line).color(color).small());
         }
+        self.search_status(ui, id, out);
         self.filters_panel(ui, id, kind, out);
         ui.horizontal_wrapped(|ui| {
             for (label, token, hover) in [
@@ -3085,6 +3258,159 @@ mod tests {
         assert_eq!(hosts(&v, "a"), ["one.test"]);
         v.set_query("");
         assert_eq!(hosts(&v, "a"), ["one.test", "three.test"]);
+    }
+
+    fn snapshot(
+        query: &str,
+        matched: &[FlowId],
+        (checked, total, unsearchable): (usize, usize, usize),
+        done: bool,
+    ) -> SearchSnapshot {
+        SearchSnapshot {
+            query: query.into(),
+            generation: 1,
+            matched: Arc::new(matched.iter().copied().collect()),
+            checked,
+            total,
+            unsearchable,
+            done,
+        }
+    }
+
+    fn searches(out: &[Command]) -> Vec<ProxyCommand> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Proxy(
+                    p @ (ProxyCommand::Search { .. } | ProxyCommand::StopSearch { .. }),
+                ) => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_hidden_until_content_is_known() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir, 100);
+        let a = begin(&s, "d", "one.test", 1);
+        let b = begin(&s, "d", "two.test", 2);
+        let mut v = TrafficView::default();
+        v.pull(&s, 1);
+        v.set_query("host:test BODY:secret -header:x");
+        let mut out = vec![];
+        v.sync_search("d", &mut out);
+        let want = ProxyCommand::Search {
+            window: "d".into(),
+            query: "BODY:secret -header:x".into(),
+        };
+        assert_eq!(searches(&out), [want]);
+        // Sent once.
+        out.clear();
+        v.sync_search("d", &mut out);
+        assert!(out.is_empty());
+        assert!(hosts(&v, "d").is_empty(), "not known yet");
+        v.set_search(Some(snapshot(
+            "BODY:secret -header:x",
+            &[b],
+            (1, 2, 0),
+            false,
+        )));
+        assert_eq!(hosts(&v, "d"), ["two.test"]);
+        // Another query's results are not used.
+        v.set_search(Some(snapshot("body:other", &[a, b], (2, 2, 0), true)));
+        assert!(hosts(&v, "d").is_empty());
+        // A change outside the content tokens keeps the search.
+        v.set_search(Some(snapshot(
+            "BODY:secret -header:x",
+            &[a, b],
+            (2, 2, 0),
+            true,
+        )));
+        v.set_query("host:one BODY:secret -header:x");
+        v.sync_search("d", &mut out);
+        assert!(out.is_empty());
+        assert_eq!(hosts(&v, "d"), ["one.test"]);
+        // Without content keys the search ends and the rows show.
+        v.set_query("host:test");
+        v.sync_search("d", &mut out);
+        assert_eq!(
+            searches(&out),
+            [ProxyCommand::StopSearch { window: "d".into() }]
+        );
+        assert_eq!(hosts(&v, "d"), ["one.test", "two.test"]);
+    }
+
+    #[test]
+    fn searching_line_shows_progress_and_stop() {
+        let (_dir, mut v) = two_devices();
+        v.set_query("body:secret");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == SEARCH_STARTING), "{texts:?}");
+        v.set_search(Some(snapshot("body:secret", &[], (120, 5000, 0), false)));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Searching bodies and headers: 120 of 5000 flows"),
+            "{texts:?}"
+        );
+        let out = click_text(&mut v, DeviceKind::Research, "Stop");
+        assert_eq!(
+            searches(&out),
+            [ProxyCommand::StopSearch { window: "d".into() }]
+        );
+        // Finished: what it found, no Stop.
+        let id = v.rows()[0].id;
+        v.set_search(Some(snapshot("body:secret", &[id], (2, 2, 0), true)));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts.iter().any(|t| t == "Searched 2 flows: 1 match"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Stop"), "{texts:?}");
+        // Stopped part way.
+        v.set_search(Some(snapshot("body:secret", &[], (40, 5000, 0), true)));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Search stopped after 40 of 5000 flows: 0 matches"),
+            "{texts:?}"
+        );
+        // No line without content keys.
+        v.set_query("host:one");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(!texts.iter().any(|t| t.starts_with("Search")), "{texts:?}");
+    }
+
+    #[test]
+    fn unsearchable_count_is_said() {
+        let (_dir, mut v) = two_devices();
+        v.set_query("body:secret");
+        let mut out = vec![];
+        v.sync_search("d", &mut out);
+        v.set_search(Some(snapshot("body:secret", &[], (5, 5, 3), true)));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("3 bodies couldn't be searched")),
+            "{texts:?}"
+        );
+        v.set_search(Some(snapshot("body:secret", &[], (5, 5, 1), true)));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("1 body couldn't be searched")),
+            "{texts:?}"
+        );
+        v.set_search(Some(snapshot("body:secret", &[], (5, 5, 0), true)));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            !texts.iter().any(|t| t.contains("couldn't be searched")),
+            "{texts:?}"
+        );
     }
 
     #[test]

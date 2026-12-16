@@ -143,6 +143,8 @@ pub struct Filters {
     pub host: String,
     pub path: String,
     pub device: String,
+    /// The first plain `body:` token's text.
+    pub body: String,
     /// `[min, max]` of the response size, request size and duration (ms).
     pub size: [Option<Bound>; 2],
     pub reqsize: [Option<Bound>; 2],
@@ -243,6 +245,7 @@ pub fn read(query: &str) -> Filters {
     f.host = first(false, "host").unwrap_or_default();
     f.path = first(false, "path").unwrap_or_default();
     f.device = first(false, "device").unwrap_or_default();
+    f.body = first(false, "body").unwrap_or_default();
     let bound = |key: &str, end: End| {
         tokens
             .iter()
@@ -356,6 +359,31 @@ fn replace(query: &str, key: &str, value: &str, which: impl Fn(&FlowToken) -> bo
 /// `proto:`, `scheme:`); empty removes it.
 pub fn set_text(query: &str, key: &str, value: &str) -> String {
     replace(query, key, value, |_| true)
+}
+
+/// Sets the text of the first plain `body:` token (the "Body contains"
+/// box), where it is, or adds one; empty removes it. Other `body:` tokens
+/// (negated, or a second one typed) stay as they are.
+pub fn set_body(query: &str, value: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut at: Option<usize> = None;
+    for (raw, t) in read_tokens(query) {
+        if at.is_none() && is(&t, false, "body") {
+            at = Some(out.len());
+        } else {
+            out.push(raw);
+        }
+    }
+    let value = value.replace('"', "");
+    let value = value.trim();
+    if !value.is_empty() {
+        let new = token(false, "body", value);
+        match at {
+            Some(i) => out.insert(i, new),
+            None => out.push(new),
+        }
+    }
+    out.join(" ")
 }
 
 /// Sets one end of a size range (`size:>=100k`); `None` or an empty
@@ -610,5 +638,23 @@ mod tests {
             set_duration("duration:>=2s x", End::Min, "9"),
             "duration:>=9 x"
         );
+    }
+
+    #[test]
+    fn body_box_edits_one_body_token() {
+        assert_eq!(set_body("host:a", "token"), "host:a body:token");
+        assert_eq!(
+            set_body("body:old host:a body:two", "new"),
+            "body:new host:a body:two",
+            "only the first plain one"
+        );
+        assert_eq!(set_body("body:old host:a", ""), "host:a");
+        assert_eq!(set_body("body:old host:a", "  "), "host:a");
+        assert_eq!(set_body("-body:x", "y"), "-body:x body:y", "negated kept");
+        assert_eq!(set_body("res:x", "y"), "res:x body:y");
+        assert_eq!(set_body("", "two words"), "body:\"two words\"");
+        assert_eq!(read("x body:\"a b\" body:c").body, "a b");
+        assert_eq!(read("-body:x").body, "");
+        assert_eq!(read(&set_body("", "Secret")).body, "Secret");
     }
 }

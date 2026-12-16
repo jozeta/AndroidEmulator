@@ -14,9 +14,8 @@
 //! with the reason only, which names a line, never its text).
 
 use crate::Event;
-use crate::flowquery::{
-    BodyText, ContentQuery, FlowContent, FlowKind, FlowQuery, body_text, request_kind,
-};
+use crate::analysis::body_text;
+use crate::flowquery::{BodyText, ContentQuery, FlowContent, FlowKind, FlowQuery, request_kind};
 use crate::settings::InterceptSettings;
 use crate::state::{SharedCore, not_running, uerr};
 use aemu_emulator::RunState;

@@ -56,7 +56,7 @@ pub enum HostIsolation {
 
 /// A proxy command for one device (`Command::Proxy`). The upstream proxy is
 /// part of the settings (`UpdateSettings`), not a command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProxyCommand {
     /// Switch the device (AVD id) onto its own listener; answered with
     /// `Event::ProxyState`.
@@ -106,6 +106,15 @@ pub enum ProxyCommand {
     /// Stop Chrome and remove the HSTS list it learned (Research devices
     /// only; root). Answered with `Event::ChromeHsts`.
     ForgetChromeHsts { device: String },
+    /// Search the bodies and headers of the store shown for the content
+    /// tokens (`body:`, `header:`, `req:`, `res:`) of `query`, for window
+    /// `window` (its device's AVD id): its earlier search ends. A query
+    /// without them only ends it. Progress comes as
+    /// `Event::SearchProgress`; the results from
+    /// `CoreHandle::flow_search`.
+    Search { window: String, query: String },
+    /// Stop window `window`'s search; what it found so far stays.
+    StopSearch { window: String },
 }
 
 /// How a HAR export treats credentials (headers such as `Authorization`
@@ -170,8 +179,6 @@ pub const TRAFFIC_CHANGED_EXPORT: &str = "The traffic changed; export again";
 pub const TRAFFIC_CHANGED_SAVE: &str = "The traffic changed; save again";
 /// `Event::Saved`'s `what` for a saved traffic session.
 pub const SAVED_SESSION: &str = "Traffic session";
-/// The largest page read from a stored body while decoding.
-const DECODE_PAGE: usize = 1024 * 1024;
 /// A loaded session's spill folder in `<data>/tmp`: this and random hex.
 pub(crate) const SESSION_PREFIX: &str = "session-";
 
@@ -228,6 +235,8 @@ pub(crate) struct Proxy {
     warned: Mutex<HashMap<String, String>>,
     /// The devices with Intercept on (see `intercept`).
     pub(crate) intercept: crate::intercept::Switches,
+    /// Each window's body search.
+    pub(crate) searches: Arc<crate::flowsearch::Searches>,
 }
 
 impl Proxy {
@@ -256,6 +265,7 @@ impl Proxy {
             isolation: Mutex::default(),
             warned: Mutex::default(),
             intercept: crate::intercept::Switches::default(),
+            searches: Arc::default(),
         }
     }
 
@@ -505,6 +515,26 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                     ))),
                 }
             });
+        }
+        ProxyCommand::Search { window, query } => {
+            if c.proxy.closing() {
+                return;
+            }
+            let weak = Arc::downgrade(&c);
+            let emit: crate::flowsearch::Emit = Arc::new(move |w: &str| {
+                if let Some(core) = weak.upgrade() {
+                    core.emit(Event::SearchProgress {
+                        window: w.to_owned(),
+                    });
+                }
+            });
+            let searches = Arc::clone(&c.proxy.searches);
+            searches.start(&window, &query, c.proxy.shown(), emit);
+        }
+        ProxyCommand::StopSearch { window } => {
+            if c.proxy.searches.stop(&window) {
+                c.emit(Event::SearchProgress { window });
+            }
         }
         ProxyCommand::CloseSession => {
             tokio::spawn(async move {
@@ -1214,9 +1244,10 @@ pub(crate) fn is_on(core: &SharedCore, device: &str) -> bool {
     core.proxy.is_on(device)
 }
 
-/// The device's window closed: Intercept goes off at once, its proxy in
-/// the background.
+/// The device's window closed: its body search ends, Intercept goes off at
+/// once, its proxy in the background.
 pub(crate) fn window_closed(core: &SharedCore, device: &str) {
+    core.proxy.searches.close(device);
     crate::intercept::off(core, device);
     crate::hsts::off(core, device);
     if core.proxy.is_on(device) {
@@ -1247,6 +1278,7 @@ pub(crate) fn device_gone(core: &SharedCore, device: &str) {
 /// [`OFF_LIMIT`]), then every listener stops.
 pub(crate) async fn quit(core: &SharedCore) {
     core.proxy.closing.store(true, Ordering::SeqCst);
+    core.proxy.searches.quit().await;
     // Every held item is released before any listener stops.
     crate::intercept::quit(core);
     let on: Vec<String> = core.proxy.devices().keys().cloned().collect();
@@ -1867,34 +1899,6 @@ async fn watch_changes<T: PartialEq>(
     }
 }
 
-/// Reads a stored raw body page by page.
-struct BodyReader<'a> {
-    store: &'a FlowStore,
-    id: FlowId,
-    side: Side,
-    offset: u64,
-}
-
-impl Read for BodyReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let want = buf.len().min(DECODE_PAGE);
-        let page = self
-            .store
-            .body(
-                self.id,
-                self.side,
-                aemu_proxy::BodyForm::Raw,
-                self.offset,
-                want,
-            )
-            .ok_or_else(|| std::io::Error::other("the body is no longer stored"))?;
-        let n = page.len().min(want);
-        buf[..n].copy_from_slice(&page[..n]);
-        self.offset += n as u64;
-        Ok(n)
-    }
-}
-
 /// Notes the first error of the decoder it wraps (to tell a corrupt body
 /// from a failed write).
 struct Noted<R> {
@@ -1927,7 +1931,7 @@ fn decode_body(store: &FlowStore, id: FlowId, side: Side) -> Result<(), String> 
         .unwrap_or_default();
     // Bytes still queued for the spill writer must be on disk first.
     store.sync();
-    let raw = BodyReader {
+    let raw = crate::analysis::BodyReader {
         store,
         id,
         side,
@@ -1936,16 +1940,10 @@ fn decode_body(store: &FlowStore, id: FlowId, side: Side) -> Result<(), String> 
     let decoder: Box<dyn Read + '_> = match encoding.as_str() {
         "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(raw)),
         "deflate" => {
-            let mut head = [0u8; 2];
-            let peek = store
+            let head = store
                 .body(id, side, aemu_proxy::BodyForm::Raw, 0, 2)
                 .unwrap_or_default();
-            head[..peek.len()].copy_from_slice(&peek);
-            // RFC 9110 says zlib; some servers send raw deflate.
-            let zlib = peek.len() == 2
-                && head[0] & 0x0f == 8
-                && (u16::from(head[0]) << 8 | u16::from(head[1])) % 31 == 0;
-            if zlib {
+            if crate::analysis::is_zlib(&head) {
                 Box::new(flate2::read::ZlibDecoder::new(raw))
             } else {
                 Box::new(flate2::read::DeflateDecoder::new(raw))

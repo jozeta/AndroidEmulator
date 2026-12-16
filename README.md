@@ -381,12 +381,23 @@ with `>`, `>=`, `<`, `<=` or `=` and `b`, `k`/`kb` or `m`/`mb` (`size:>100k`), `
 `s` (`duration:>500`; a request still waiting never matches), `scheme:http`, `https` or `tunnel` (a
 tunnel passed on without being inspected), `proto:h1`, `h2` or `quic`, `device:`, `package:`, `type:`,
 `is:error`, `is:tls-rejected`, `is:tunnel` (a CONNECT tunnel whose TLS was decrypted, as in an opened
-session; the live proxy records only its requests), `-` to leave rows out,
+session; the live proxy records only its requests), `is:edited` (a rule or you changed the request or
+response), `is:sent` (sent from the Repeater or the Intruder), `-` to leave rows out,
 quotes for values with spaces, and bare words that match the URL; a token it can't use is named under
-the field in red and the rest still applies. **Filters** under the field opens a panel that does the
+the field in red and the rest still applies. Four keys look inside the messages: `body:x` (either
+body), `header:x` (any header line of either side, as `name: value`), and `req:x` and `res:x` (the
+headers and body of the request or the response). They ignore case and read the first 1 MiB of each
+body (gzip and deflate are decoded in memory; nothing is written back). A body that can't be read
+(brotli, zstd or another encoding, or damaged data) never matches, not even with `-`. The app
+searches the recorded flows in the background, newest first, and keeps searching flows as they
+complete until the filter changes: a line under the field says "Searching bodies and headers: 1200
+of 5000 flows" with a **Stop** button (the matches found so far stay), then "Searched 5000 flows: 12
+matches", and how many bodies couldn't be searched. Rows show once the search has found them.
+Closing the window or quitting ends the search. **Filters** under the field opens a panel that does the
 same with clicks: **Methods** checkboxes (unticking one adds `-method:<name>`), **Kind** chips (All,
 HTML, Scripts, CSS, Images, Fonts, Media, JSON, XML, Other), **Status** checkboxes (1xx to 5xx and No
-response, plus Errors only and TLS rejected), **Host** and **Path** search boxes, the **App** list, a
+response, plus Errors only and TLS rejected), **Host**, **Path** and **Body contains** search boxes
+(Body contains edits one `body:` token), the **App** list, a
 **Device** list (with All devices ticked), **Response size** and **Request size** from and to (B, KB
 or MB), **Duration** from and to in ms, and **Protocol** and **Scheme** lists. Every control only adds,
 changes or removes its own tokens in the filter field and reads its state back from it, so typing

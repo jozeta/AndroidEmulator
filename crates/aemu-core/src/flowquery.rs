@@ -39,6 +39,8 @@
 //! A bad token becomes a [`QueryError`] and is skipped; the rest still
 //! applies. Plain substring tests only (no regular expressions).
 
+#[cfg(test)]
+use crate::analysis::body_text;
 use crate::logquery::{MAX_QUERY_CHARS, QueryError, Token, tokenize};
 use aemu_proxy::{FlowId, FlowState, FlowSummary, Header, Origin, Protocol, Transport};
 use std::cmp::Ordering;
@@ -330,7 +332,7 @@ struct ContentTest {
 }
 
 /// The most of a body that content keys read.
-pub const MAX_SEARCH_BYTES: usize = 1024 * 1024;
+pub const MAX_SEARCH_BYTES: usize = crate::analysis::ANALYSIS_BODY;
 
 /// A body as the content keys see it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,48 +461,6 @@ impl ContentTest {
         }
         (!unknown).then_some(false)
     }
-}
-
-/// A body's text for the content keys: the first [`MAX_SEARCH_BYTES`] of
-/// it, decoded by `Content-Encoding` (gzip and deflate; none or identity
-/// is plain), lossily as UTF-8. `None` when it can't be read.
-pub(crate) fn body_text(headers: &[Header], bytes: &[u8]) -> Option<String> {
-    use std::io::Read;
-    let encoding = headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("content-encoding"))
-        .map(|h| String::from_utf8_lossy(&h.value).trim().to_lowercase())
-        .unwrap_or_default();
-    let cap = MAX_SEARCH_BYTES as u64;
-    let mut out = Vec::new();
-    match encoding.as_str() {
-        "" | "identity" => {
-            let n = bytes.len().min(MAX_SEARCH_BYTES);
-            out.extend_from_slice(bytes.get(..n)?);
-        }
-        "gzip" | "x-gzip" => {
-            flate2::read::GzDecoder::new(bytes)
-                .take(cap)
-                .read_to_end(&mut out)
-                .ok()?;
-        }
-        "deflate" => {
-            // Most servers send zlib; some send the raw stream.
-            if flate2::read::ZlibDecoder::new(bytes)
-                .take(cap)
-                .read_to_end(&mut out)
-                .is_err()
-            {
-                out.clear();
-                flate2::read::DeflateDecoder::new(bytes)
-                    .take(cap)
-                    .read_to_end(&mut out)
-                    .ok()?;
-            }
-        }
-        _ => return None,
-    }
-    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// A comparison of `size:`, `reqsize:` and `duration:`.

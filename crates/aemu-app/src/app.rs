@@ -333,6 +333,11 @@ impl App {
                 window.set_held_body(held, self.core.intercept_held_body(id, held));
                 changed = true;
             }
+            // The body search, after `SearchProgress` (the events above).
+            if window.take_search_stale() {
+                window.set_search(self.core.flow_search(id));
+                changed = true;
+            }
             if changed {
                 ctx.request_repaint_of(window.viewport());
             }

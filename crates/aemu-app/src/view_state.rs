@@ -368,6 +368,17 @@ impl ViewState {
                     self.window_events.push(WindowEvent::Traffic(event));
                 }
             }
+            // A window's body search has news; several in a batch need
+            // one pull.
+            Event::SearchProgress { window } => {
+                let again = self.window_events.iter().any(|w| {
+                    matches!(w, WindowEvent::Traffic(Event::SearchProgress { window: d }) if *d == window)
+                });
+                if !again {
+                    self.window_events
+                        .push(WindowEvent::Traffic(Event::SearchProgress { window }));
+                }
+            }
             Event::ComponentProgress(ev) => self.on_component_event(ev),
             Event::InstallRejected { path, error } => {
                 self.finished_installs.push((path, false));
@@ -1292,6 +1303,28 @@ mod tests {
             s.window_events
         );
         assert!(s.messages.is_empty());
+    }
+
+    #[test]
+    fn search_progress_reaches_the_traffic_tabs_once_per_window() {
+        let mut s = ViewState::new();
+        let progress = |window: &str| Event::SearchProgress {
+            window: window.into(),
+        };
+        s.apply(progress("d"));
+        s.apply(progress("d"));
+        s.apply(progress("e"));
+        assert!(
+            matches!(
+                s.window_events.as_slice(),
+                [
+                    WindowEvent::Traffic(Event::SearchProgress { window: a }),
+                    WindowEvent::Traffic(Event::SearchProgress { window: b }),
+                ] if a == "d" && b == "e"
+            ),
+            "{:?}",
+            s.window_events
+        );
     }
 
     #[test]

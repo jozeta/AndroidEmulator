@@ -837,6 +837,17 @@ impl DeviceWindow {
         lock(&self.state).tools.traffic.set_held_body(id, full);
     }
 
+    /// Whether the Traffic tab's body search is to be pulled again (once
+    /// per `Event::SearchProgress`).
+    pub fn take_search_stale(&self) -> bool {
+        lock(&self.state).tools.traffic.take_search_stale()
+    }
+
+    /// The core's body search for this window (`None`: it has none).
+    pub fn set_search(&self, snap: Option<aemu_core::SearchSnapshot>) {
+        lock(&self.state).tools.traffic.set_search(snap);
+    }
+
     /// The flows to show (and their store's epoch) and what the core said
     /// about this device's proxy; takes a waiting proxy notice. True if the
     /// window must redraw.

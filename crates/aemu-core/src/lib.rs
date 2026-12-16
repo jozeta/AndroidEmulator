@@ -7,6 +7,7 @@
 //! there.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod analysis;
 mod backup_format;
 mod capture;
 mod capture_record;
@@ -17,6 +18,7 @@ mod components;
 mod content;
 mod devices;
 mod flowquery;
+mod flowsearch;
 mod frames;
 mod history;
 mod hsts;
@@ -64,6 +66,7 @@ pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
     UserError,
 };
+pub use analysis::ANALYSIS_BODY;
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
 pub use capture::{CaptureCommand, CaptureFile, capture_path};
 pub use capture_record::PcapRecording;
@@ -76,6 +79,7 @@ pub use flowquery::{
     FlowContent, FlowFacts, FlowKind, FlowQuery, FlowToken, MAX_SEARCH_BYTES, NoFacts, SortKey,
     flow_kind, flow_query_help, flow_token, request_kind, sort_flows,
 };
+pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
 pub use hsts::{CHROME_HSTS_FORGOTTEN, CHROME_HSTS_NEEDS_ROOT, CHROME_HSTS_NONE};
@@ -318,6 +322,12 @@ pub enum Event {
     InterceptChanged {
         device: String,
     },
+    /// Window `window`'s body search (`ProxyCommand::Search`) has news (at
+    /// most every 100 ms, and when it is stopped): pull it with
+    /// [`CoreHandle::flow_search`].
+    SearchProgress {
+        window: String,
+    },
     /// A verdict on held item `id` wasn't taken: the item is gone, or the
     /// edit was refused (then it stays held). `reason` names the line,
     /// never the edited text.
@@ -460,6 +470,7 @@ pub struct CoreHandle {
     proxy_ports: aemu_proxy::BoundPorts,
     intercept: Arc<aemu_proxy::InterceptHub>,
     hsts: aemu_proxy::HstsSwitches,
+    searches: Arc<flowsearch::Searches>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -497,6 +508,12 @@ impl CoreHandle {
     /// How many items device `device` holds (cheap: no text).
     pub fn intercept_held_count(&self, device: &str) -> usize {
         self.intercept.held_count(device)
+    }
+
+    /// Window `window`'s body search as it stands (after
+    /// `Event::SearchProgress`), if it has one.
+    pub fn flow_search(&self, window: &str) -> Option<SearchSnapshot> {
+        self.searches.snapshot(window)
     }
 
     /// Whether Remove HSTS is on for device `device` now.
@@ -552,6 +569,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let proxy_ports = proxy.bound_ports();
     let intercept = proxy.hub();
     let hsts = proxy.hsts_switches();
+    let searches = Arc::clone(&proxy.searches);
     let core = Arc::new(Core {
         paths,
         host,
@@ -599,6 +617,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         proxy_ports,
         intercept,
         hsts,
+        searches,
         thread,
     }
 }
