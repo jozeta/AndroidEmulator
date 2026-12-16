@@ -492,8 +492,7 @@ impl LogcatView {
     /// it is: the list scrolls sideways.
     fn columns_list(&mut self, ui: &mut Ui, total: usize) {
         let p = theme::palette_of(ui);
-        let font = egui::TextStyle::Monospace.resolve(ui.style());
-        let row_height = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().item_spacing.y;
+        let row_height = list_row_height(ui);
         let buffer = &self.buffer;
         let shown = buffer.shown();
         let (selection, keyboard) = (&self.selected, self.nav.focused);
@@ -502,22 +501,28 @@ impl LogcatView {
             ScrollArea::both()
                 .auto_shrink([false, false])
                 .stick_to_bottom(true),
-            row_height,
+            // The list navigation counts rows with the spacing between them.
+            row_height + ui.spacing().item_spacing.y,
         );
+        // `show_rows` takes the height without the spacing and adds it itself;
+        // every row is drawn exactly that tall, so the rows fill the view.
         let output = area.show_rows(ui, row_height, total, |ui, range| {
             for row in range {
                 let Some(s) = shown.get(row) else {
                     continue;
                 };
-                if draw_row(
-                    ui,
-                    buffer,
-                    s,
-                    &p,
-                    picked(buffer, s, selection),
-                    keyboard,
-                    false,
-                ) {
+                let hit = fixed_row(ui, row_height, |ui| {
+                    draw_row(
+                        ui,
+                        buffer,
+                        s,
+                        &p,
+                        picked(buffer, s, selection),
+                        keyboard,
+                        false,
+                    )
+                });
+                if hit {
                     clicked = Some(row);
                 }
             }
@@ -908,6 +913,43 @@ fn message_job(
     job
 }
 
+/// The height of a row of the columns list, without the spacing between
+/// rows: the tallest of its texts and the level badge.
+fn list_row_height(ui: &mut Ui) -> f32 {
+    let style = ui.style().clone();
+    [egui::TextStyle::Monospace, egui::TextStyle::Body]
+        .iter()
+        .map(|s| {
+            let font = s.resolve(&style);
+            ui.fonts_mut(|f| f.row_height(&font))
+        })
+        .fold(BADGE_SIZE, f32::max)
+}
+
+/// Draws a row with `add`, taking exactly `height` (plus the spacing) of the
+/// list, however tall its contents: the scroll area counts on it. As wide as
+/// the contents, so the list still scrolls sideways.
+fn fixed_row<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Min)),
+    );
+    let clip = ui.clip_rect();
+    row.set_clip_rect(clip.intersect(egui::Rect::from_x_y_ranges(clip.x_range(), rect.y_range())));
+    let inner = add(&mut row);
+    let width = row.min_rect().width().max(rect.width());
+    ui.allocate_rect(
+        egui::Rect::from_min_size(rect.min, vec2(width, height)),
+        Sense::hover(),
+    );
+    inner
+}
+
+/// The side of the level badge.
+const BADGE_SIZE: f32 = 16.0;
+
 /// A cell `width` wide (the contents are cut to it).
 fn fixed(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     ui.allocate_ui(vec2(width, ui.spacing().interact_size.y.min(18.0)), |ui| {
@@ -924,7 +966,7 @@ fn level_badge(ui: &mut Ui, level: LogLevel, p: &theme::Palette) {
         LogLevel::Info => p.ok,
         LogLevel::Debug | LogLevel::Verbose => p.muted,
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(BADGE_SIZE, BADGE_SIZE), Sense::hover());
     ui.painter()
         .rect_filled(rect, 3.0, color.gamma_multiply(0.85));
     ui.painter().text(
@@ -1940,6 +1982,74 @@ mod tests {
         let text = v.copy_selection();
         assert!(text.contains("one") && text.contains("reconnected"));
         assert_eq!(text.lines().count(), 2);
+    }
+
+    /// The bottom of the text `want` drawn in `shapes`, if it was drawn.
+    fn text_bottom(shapes: &[egui::epaint::ClippedShape], want: &str) -> Option<f32> {
+        fn walk(shape: &egui::Shape, want: &str) -> Option<f32> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == want => {
+                    Some(t.pos.y + t.galley.size().y)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, want)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|c| walk(&c.shape, want))
+    }
+
+    #[test]
+    fn the_list_stuck_to_the_bottom_fills_the_view() {
+        for wrap in [false, true] {
+            list_fills_the_view(wrap);
+        }
+    }
+
+    /// The newest line ends at the bottom of a list stuck to it.
+    fn list_fills_the_view(wrap: bool) {
+        let ctx = egui::Context::default();
+        let mut v = LogcatView::default();
+        let n = 2304;
+        v.buffer.push(lines(0..n));
+        v.refresh_filter();
+        v.buffer.ensure_filtered(&v.active);
+        let total = v.buffer.shown().len();
+        assert_eq!(total, n);
+        let (mut bottom, mut row) = (0.0, 0.0);
+        let mut last = None;
+        // A few passes, so sticking to the bottom has settled.
+        for _ in 0..4 {
+            let mut o = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    bottom = ui.available_rect_before_wrap().bottom();
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    row = ui.fonts_mut(|f| f.row_height(&font));
+                    if wrap {
+                        v.wrapped_list(ui, total);
+                    } else {
+                        v.columns_list(ui, total);
+                    }
+                },
+            );
+            o.textures_delta.clear();
+            last = text_bottom(&o.shapes, &format!("line {}", n - 1));
+        }
+        let last = last.expect("the newest line is drawn");
+        assert!(
+            bottom - last <= row + 8.0,
+            "wrap {wrap}: the newest line ends at {last}, the view at {bottom} (a row is {row})"
+        );
+        assert!(
+            last <= bottom + 1.0,
+            "wrap {wrap}: the newest line ends below the view"
+        );
     }
 
     #[test]
