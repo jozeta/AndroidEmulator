@@ -10,9 +10,15 @@
 //! the three proxy settings deleted, the QUIC block removed, the listener
 //! stopped. Off is sent on Disable, window close, a stop request and quit
 //! (bounded, then the app goes on); when a device exits or is lost, its
-//! listener is stopped (no MITM listener outlives its device). Whenever a
-//! device comes up, a `10.0.2.2:<n>` value that isn't this run's is deleted
-//! (a stale value from a crash cuts the device off the network).
+//! listener is stopped (no MITM listener outlives its device).
+//!
+//! Before each value is written, a marker `<data>/proxy/<avd-id>` (0600)
+//! notes it; it goes after a confirmed clear. When a device comes up with
+//! the proxy off, its value is cleared only when it equals the marker (a
+//! stale value from a crash cuts the device off the network); any other
+//! `10.0.2.2:<n>` (a researcher's own Burp, say) is left alone with a
+//! notice. Off is `http_proxy` = `:0` first (Android drops a global proxy
+//! at once only for that), then the keys are deleted.
 //!
 //! One proxy operation at a time per device. Everything a device sends is
 //! untrusted: the setting read back is only compared, never shown raw.
@@ -25,7 +31,7 @@ use aemu_proxy::{AcceptEvent, FlowId, FlowStore, ProxyEngine, Side, UpstreamConf
 use aemu_sdk::UserError;
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -51,13 +57,19 @@ pub enum ProxyCommand {
     DecodeBody { id: FlowId, side: Side },
 }
 
-/// The settings keys a proxy can be in. `http_proxy` is ours; the other two
-/// are what Android writes for a proxy set through its own UI.
-const PROXY_KEYS: [&str; 3] = [
+/// The settings keys a proxy can be in. `http_proxy` is ours; the others
+/// are what Android writes for a global proxy (also when it applies ours).
+const PROXY_KEYS: [&str; 4] = [
     "http_proxy",
     "global_http_proxy_host",
     "global_http_proxy_port",
+    "global_http_proxy_exclusion_list",
 ];
+/// The value that makes Android drop its global proxy at once (deleting
+/// the key alone takes effect only at the next boot).
+const CLEAR_VALUE: &str = ":0";
+/// A marker holds one short value.
+const MAX_MARKER: u64 = 128;
 /// The host loopback as the emulator's guest sees it.
 const HOST_FROM_GUEST: &str = "10.0.2.2";
 /// Off on quit, window close and stop request waits at most this long.
@@ -110,13 +122,15 @@ pub(crate) struct Proxy {
     /// Something may have changed the flows while no proxy is on.
     wake: Notify,
     accept_rx: Mutex<Option<tokio::sync::mpsc::Receiver<AcceptEvent>>>,
+    /// `<data>/proxy`: one marker per device with the value last written.
+    markers: PathBuf,
 }
 
 impl Proxy {
     /// The engine (no listener yet, a direct upstream until the settings
     /// are applied in [`apply_upstream`]) and its live store, spilling into
     /// a new private folder under `tmp`.
-    pub(crate) fn new(tmp: &Path) -> Proxy {
+    pub(crate) fn new(tmp: &Path, markers: PathBuf) -> Proxy {
         let live = Arc::new(FlowStore::new(
             tmp.join(format!("flows-{}", run_id())),
             aemu_proxy::StoreLimits::default(),
@@ -132,6 +146,7 @@ impl Proxy {
             closing: AtomicBool::new(false),
             wake: Notify::new(),
             accept_rx: Mutex::new(Some(accept_rx)),
+            markers,
         }
     }
 
@@ -284,6 +299,102 @@ async fn start_listener(
         })
 }
 
+/// A marker's path; `None` for an id that can't be a plain file name.
+fn marker_path(dir: &Path, device: &str) -> Option<PathBuf> {
+    let plain = !device.is_empty()
+        && device.len() <= 128
+        && !device.starts_with('.')
+        && device
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    plain.then(|| dir.join(device))
+}
+
+/// Notes `value` as the one this app writes to the device (owner-only,
+/// replaced whole by a rename, never written through a link).
+fn write_marker(dir: &Path, device: &str, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = marker_path(dir, device).ok_or_else(|| std::io::Error::other("odd device id"))?;
+    aemu_platform::ensure_private_dir(dir)?;
+    let tmp = dir.join(format!(".{device}.{}", random_hex()));
+    let written = aemu_platform::create_private_file(&tmp).and_then(|mut f| {
+        f.write_all(value.as_bytes())?;
+        f.sync_all()
+    });
+    let done = written.and_then(|()| std::fs::rename(&tmp, &path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// The value the marker notes: only from a plain file, at most
+/// [`MAX_MARKER`] bytes.
+fn read_marker(dir: &Path, device: &str) -> Option<String> {
+    let path = marker_path(dir, device)?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_MARKER {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.trim().to_owned())
+}
+
+fn remove_marker(dir: &Path, device: &str) {
+    if let Some(path) = marker_path(dir, device)
+        && let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(device, "proxy marker not removed: {e}");
+    }
+}
+
+/// Notes the value, then writes it to the device. Without a marker nothing
+/// is written (the next start couldn't tell it from a user's own value).
+async fn put_ours(
+    core: &SharedCore,
+    adb: &aemu_adb::Adb,
+    serial: &str,
+    device: &str,
+    port: u16,
+) -> Result<(), String> {
+    let value = proxy_value(port);
+    let (dir, d, v) = (core.proxy.markers.clone(), device.to_owned(), value.clone());
+    tokio::task::spawn_blocking(move || write_marker(&dir, &d, &v))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("couldn't note the proxy value: {e}"))?;
+    adb.put_global_setting(serial, "http_proxy", &value)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Turns the device's global proxy off: `:0` first (in effect at once),
+/// then every proxy key deleted; after a full clear the marker goes. The
+/// first error, if any.
+async fn clear_proxy(
+    core: &SharedCore,
+    adb: &aemu_adb::Adb,
+    serial: &str,
+    device: &str,
+) -> Result<(), String> {
+    let mut first = adb
+        .put_global_setting(serial, "http_proxy", CLEAR_VALUE)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    if let Err(e) = delete_proxy_keys(adb, serial).await {
+        first.get_or_insert(e);
+    }
+    match first {
+        Some(e) => Err(e),
+        None => {
+            remove_marker(&core.proxy.markers, device);
+            Ok(())
+        }
+    }
+}
+
 /// Deletes every proxy key on the device; the first error, if any.
 async fn delete_proxy_keys(adb: &aemu_adb::Adb, serial: &str) -> Result<(), String> {
     let mut first = None;
@@ -317,13 +428,13 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
     let port = start_listener(core, device, &identity, 0).await?;
     let switched = async {
         let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
-        adb.put_global_setting(&serial, "http_proxy", &proxy_value(port))
+        put_ours(core, &adb, &serial, device, port)
             .await
             .map_err(|e| {
                 uerr(
                     title,
                     "Wait until the device has fully started, then try again.",
-                    e.to_string(),
+                    e,
                 )
             })?;
         Ok::<_, UserError>((adb, serial))
@@ -338,7 +449,7 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
     };
     // Quit began or the device went away meanwhile: undo.
     if core.proxy.closing.load(Ordering::SeqCst) || !running(core, device) {
-        let _ = delete_proxy_keys(&adb, &serial).await;
+        let _ = clear_proxy(core, &adb, &serial, device).await;
         core.proxy.engine.stop_listener(device).await;
         return Err(uerr(
             title,
@@ -373,11 +484,11 @@ async fn disable(core: &SharedCore, device: &str, adb: bool) -> Result<(), UserE
     let _one = lock.lock().await;
     let was = core.proxy.devices().remove(device);
     let mut error = None;
-    if adb && running(core, device) {
+    if adb && was.is_some() && running(core, device) {
         let title = "Couldn't turn the proxy off on the device";
         match crate::tools::plain_target(core, device).await {
             Ok((adb, serial, _)) => {
-                if let Err(e) = delete_proxy_keys(&adb, &serial).await {
+                if let Err(e) = clear_proxy(core, &adb, &serial, device).await {
                     error = Some(uerr(title, "Turn the proxy off again.", e));
                 }
                 if was.as_ref().is_some_and(|o| o.quic == Some(true))
@@ -529,12 +640,21 @@ pub(crate) fn on_device_up(core: &SharedCore, device: &str) {
 }
 
 async fn device_up(core: &SharedCore, device: &str, was_on: bool) -> Result<(), UserError> {
-    let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
+    let (adb, serial, generation) = crate::tools::plain_target(core, device).await?;
     adb.wait_boot_completed(&serial, core.knobs.boot_timeout)
         .await
         .map_err(|e| uerr("not booted", "", e.to_string()))?;
     let lock = core.proxy.op_lock(device);
     let _one = lock.lock().await;
+    // The wait can be long: the device may have stopped meanwhile and
+    // another one taken its serial. Only the same run goes on.
+    let same = crate::tools::plain_target(core, device)
+        .await
+        .is_ok_and(|(_, s, g)| s == serial && g == generation);
+    if !same {
+        tracing::info!(device, "device changed while booting; proxy check skipped");
+        return Ok(());
+    }
     let value = adb
         .get_global_setting(&serial, "http_proxy")
         .await
@@ -544,25 +664,13 @@ async fn device_up(core: &SharedCore, device: &str, was_on: bool) -> Result<(), 
         return Ok(());
     }
     match on {
-        None => {
-            if value.as_deref().is_some_and(is_our_proxy_value) {
-                tracing::info!(device, "clearing a stale proxy of ours");
-                delete_proxy_keys(&adb, &serial)
-                    .await
-                    .map_err(|e| uerr("can't clear the stale proxy", "", e))?;
-                let research = devices::find_avd(core, device)
-                    .is_ok_and(|a| a.meta.kind == DeviceKind::Research);
-                if research && let Err(e) = quic(core, device, false).await {
-                    tracing::warn!(device, details = %e.details, "stale QUIC block not removed");
-                }
-            }
-        }
+        None => stale_check(core, &adb, &serial, device, value.as_deref()).await?,
         Some(on) => {
             let want = proxy_value(on.port);
             if value.as_deref() != Some(want.as_str()) {
-                adb.put_global_setting(&serial, "http_proxy", &want)
+                put_ours(core, &adb, &serial, device, on.port)
                     .await
-                    .map_err(|e| uerr("can't restore http_proxy", "", e.to_string()))?;
+                    .map_err(|e| uerr("can't restore http_proxy", "", e))?;
             }
             if on.quic == Some(true)
                 && let Err(e) = quic(core, device, true).await
@@ -574,11 +682,56 @@ async fn device_up(core: &SharedCore, device: &str, was_on: bool) -> Result<(), 
     Ok(())
 }
 
+/// With the proxy off at device-up: a value this app wrote (it equals the
+/// marker) is cleared, with the QUIC block of a Research device; any other
+/// host proxy is left alone and the user told. A marker that doesn't match
+/// is no longer needed.
+async fn stale_check(
+    core: &SharedCore,
+    adb: &aemu_adb::Adb,
+    serial: &str,
+    device: &str,
+    value: Option<&str>,
+) -> Result<(), UserError> {
+    let dir = core.proxy.markers.clone();
+    let d = device.to_owned();
+    let marker = tokio::task::spawn_blocking(move || read_marker(&dir, &d))
+        .await
+        .ok()
+        .flatten();
+    match (value, marker) {
+        (Some(v), Some(m)) if v == m => {
+            tracing::info!(device, "clearing a stale proxy of ours");
+            clear_proxy(core, adb, serial, device)
+                .await
+                .map_err(|e| uerr("can't clear the stale proxy", "", e))?;
+            let research =
+                devices::find_avd(core, device).is_ok_and(|a| a.meta.kind == DeviceKind::Research);
+            if research && let Err(e) = quic(core, device, false).await {
+                tracing::warn!(device, details = %e.details, "stale QUIC block not removed");
+            }
+        }
+        (value, marker) => {
+            if marker.is_some() {
+                remove_marker(&core.proxy.markers, device);
+            }
+            if value.is_some_and(is_our_proxy_value) {
+                tracing::info!(device, "a host proxy set outside the app is left alone");
+                core.emit(Event::ProxyNotice {
+                    device: device.to_owned(),
+                    message: "This device uses a proxy on this computer that was set outside the app. It was left as it is.".into(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The identity choices or statuses changed (set default, assign, rotate,
 /// revoke, remove): every device with the proxy on whose identity is no
 /// longer the one its listener signs with gets a listener with the new one
-/// (re-injected first on a Research device), on the same port when it is
-/// free; one whose identity can't sign any more is switched off.
+/// (re-injected first on a Research device); one whose identity can't sign
+/// any more is switched off.
 pub(crate) fn identities_changed(core: &SharedCore) {
     let on: Vec<String> = core.proxy.devices().keys().cloned().collect();
     for device in on {
@@ -625,30 +778,48 @@ async fn refresh_identity(core: &SharedCore, device: &str) -> Result<(), UserErr
     restart_listener(core, device, &want, on.port).await
 }
 
-/// Restarts the device's listener with `identity` on `port`, or on another
-/// one (then the device is pointed at it) when `port` was taken meanwhile.
+/// Make-before-break restart with `identity`: a new listener on a new port
+/// while the old one (on `old_port`, where the device points) keeps
+/// running; the device is moved to it, and only then the old one stops.
+/// When the new listener or the move fails, the old listener stays and the
+/// device and the record are left as they were (with the error).
 async fn restart_listener(
     core: &SharedCore,
     device: &str,
     identity: &str,
-    port: u16,
+    old_port: u16,
 ) -> Result<(), UserError> {
-    let new_port = match start_listener(core, device, identity, port).await {
-        Ok(p) => p,
-        Err(_) => start_listener(core, device, identity, 0).await?,
-    };
-    if new_port != port {
+    let title = "Couldn't restart the proxy";
+    let keep = "The proxy keeps running as before. Turn it off and on again to retry.";
+    let (issuer, expires) = certs::issuer_for(core, identity).await?;
+    let standby = core
+        .proxy
+        .engine
+        .start_standby(device, issuer, expires)
+        .await
+        .map_err(|e| uerr(title, keep, e.to_string()))?;
+    let new_port = standby.port();
+    let moved = async {
         let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
-        adb.put_global_setting(&serial, "http_proxy", &proxy_value(new_port))
-            .await
-            .map_err(|e| {
-                uerr(
-                    "Couldn't move the device to the proxy's new port",
-                    "Turn the proxy off and on again.",
-                    e.to_string(),
-                )
-            })?;
+        if let Err(e) = put_ours(core, &adb, &serial, device, new_port).await {
+            // The device still points at the old port: so does the marker.
+            let (dir, d, v) = (
+                core.proxy.markers.clone(),
+                device.to_owned(),
+                proxy_value(old_port),
+            );
+            let _ = tokio::task::spawn_blocking(move || write_marker(&dir, &d, &v)).await;
+            return Err(uerr(title, keep, e));
+        }
+        Ok(())
     }
+    .await;
+    if let Err(e) = moved {
+        // Dropping the standby stops it; the old listener keeps serving.
+        drop(standby);
+        return Err(e);
+    }
+    let new_port = core.proxy.engine.promote(device, standby).await;
     if let Some(o) = core.proxy.devices().get_mut(device) {
         o.port = new_port;
         identity.clone_into(&mut o.identity);
@@ -686,7 +857,8 @@ fn upstream_config(p: &crate::ProxySettings) -> UpstreamConfig {
 }
 
 /// Hands the settings' upstream to the engine and restarts every running
-/// listener on its port, so no pooled connection keeps the old upstream.
+/// listener (make-before-break), so no pooled connection keeps the old
+/// upstream.
 pub(crate) async fn apply_upstream(core: &SharedCore) {
     let settings = core.settings().proxy;
     let cfg = tokio::task::spawn_blocking(move || upstream_config(&settings)).await;
@@ -913,6 +1085,38 @@ mod tests {
     use aemu_proxy::{FlowState, NewFlow, Protocol, StoreLimits, Transport};
     use std::io::Write;
     use std::sync::atomic::AtomicU64;
+
+    #[cfg(unix)]
+    #[test]
+    fn markers_are_private_plain_files_named_by_a_plain_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("proxy");
+        write_marker(&dir, "Pixel_9", "10.0.2.2:4000").unwrap();
+        write_marker(&dir, "Pixel_9", "10.0.2.2:4001").unwrap();
+        assert_eq!(
+            read_marker(&dir, "Pixel_9").as_deref(),
+            Some("10.0.2.2:4001")
+        );
+        let mode = std::fs::metadata(dir.join("Pixel_9"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // Only the marker is left (no temporary file).
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        for odd in ["", "..", ".x", "a/b", "a b"] {
+            assert!(write_marker(&dir, odd, "v").is_err(), "{odd:?}");
+            assert_eq!(read_marker(&dir, odd), None);
+        }
+        // A link under the name is never read.
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::write(&elsewhere, "10.0.2.2:5000").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join("Linked")).unwrap();
+        assert_eq!(read_marker(&dir, "Linked"), None);
+        remove_marker(&dir, "Pixel_9");
+        assert_eq!(read_marker(&dir, "Pixel_9"), None);
+    }
 
     #[test]
     fn our_proxy_values_are_recognised() {

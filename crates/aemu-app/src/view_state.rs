@@ -309,7 +309,8 @@ impl ViewState {
             | Event::DeviceCert { .. }
             | Event::ProxyState { .. }
             | Event::BodyDecoded { .. }
-            | Event::FlowsChanged => {}
+            | Event::FlowsChanged
+            | Event::ProxyNotice { .. } => {}
             Event::CertFailed { error, .. } => self.push_error(error),
             Event::Accel(status) => self.accel = AccelState::Known(status),
             Event::QuitReady => {

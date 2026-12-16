@@ -117,6 +117,42 @@ struct EngineInner {
     server_wait_ms: AtomicU64,
 }
 
+/// A listener started beside a device's current one
+/// ([`ProxyEngine::start_standby`]); stopped when dropped unless promoted.
+pub struct Standby {
+    running: Option<Running>,
+    policy: Arc<Policy>,
+}
+
+impl Standby {
+    /// The loopback port it listens on.
+    pub fn port(&self) -> u16 {
+        self.running.as_ref().map_or(0, |r| r.addr.port())
+    }
+}
+
+impl std::fmt::Debug for Standby {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Standby")
+            .field("port", &self.port())
+            .finish()
+    }
+}
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        if let Some(r) = self.running.take() {
+            r.token.cancel();
+            r.accept.abort();
+            r.proxy.abort();
+            r.ctx.clear();
+            self.policy.remove_own_port(r.addr.port());
+            self.policy.remove_own_port(r.inner_port);
+            tracing::info!("standby proxy listener stopped");
+        }
+    }
+}
+
 struct Running {
     addr: SocketAddr,
     inner_port: u16,
@@ -207,6 +243,59 @@ impl ProxyEngine {
     ) -> Result<u16, ProxyError> {
         let ca = LeafAuthority::new(issuer, ca_expires, LEAF_CACHE)?;
         self.stop_listener(device).await;
+        let running = self.bind_listener(device, ca, port).await?;
+        let port = running.addr.port();
+        self.install(device, running).await;
+        Ok(port)
+    }
+
+    /// Make-before-break: a second listener for `device` on a new free
+    /// port, while its current one keeps running. Nothing changes until
+    /// [`promote`](Self::promote); a standby that is dropped is stopped.
+    pub async fn start_standby(
+        &self,
+        device: &str,
+        issuer: Issuer<'static, KeyPair>,
+        ca_expires: OffsetDateTime,
+    ) -> Result<Standby, ProxyError> {
+        let ca = LeafAuthority::new(issuer, ca_expires, LEAF_CACHE)?;
+        let running = self.bind_listener(device, ca, 0).await?;
+        Ok(Standby {
+            running: Some(running),
+            policy: Arc::clone(&self.inner.policy),
+        })
+    }
+
+    /// Makes `standby` the device's listener and stops the one it replaces;
+    /// the standby's port.
+    pub async fn promote(&self, device: &str, mut standby: Standby) -> u16 {
+        let running = standby
+            .running
+            .take()
+            .expect("a standby holds its listener");
+        let port = running.addr.port();
+        self.install(device, running).await;
+        port
+    }
+
+    async fn install(&self, device: &str, running: Running) {
+        let replaced = self
+            .inner
+            .lock_listeners()
+            .insert(device.to_string(), running);
+        // Another start for the same device raced this one (or a standby
+        // replaces it): stop the old one.
+        if let Some(old) = replaced {
+            self.stop_running(old).await;
+        }
+    }
+
+    async fn bind_listener(
+        &self,
+        device: &str,
+        ca: LeafAuthority,
+        port: u16,
+    ) -> Result<Running, ProxyError> {
         let public = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|e| ProxyError::Bind(e.to_string()))?;
@@ -259,22 +348,14 @@ impl ProxyEngine {
             token: token.clone(),
         }));
         tracing::info!(port = addr.port(), "proxy listener started");
-        let replaced = inner.lock_listeners().insert(
-            device.to_string(),
-            Running {
-                addr,
-                inner_port: inner_addr.port(),
-                token,
-                accept,
-                proxy,
-                ctx,
-            },
-        );
-        // Another start for the same device raced this one: stop it.
-        if let Some(old) = replaced {
-            self.stop_running(old).await;
-        }
-        Ok(addr.port())
+        Ok(Running {
+            addr,
+            inner_port: inner_addr.port(),
+            token,
+            accept,
+            proxy,
+            ctx,
+        })
     }
 
     /// Stops the device's listener and cuts its live connections; the port
@@ -692,6 +773,38 @@ mod tests {
             .unwrap_or(0);
         buf.truncate(n);
         buf
+    }
+
+    fn accepts(port: u16) -> bool {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_standby_runs_beside_the_listener_until_promoted_or_dropped() {
+        let (_dir, engine, old) = engine().await;
+        let (ca, expires) = issuer();
+        let standby = engine.start_standby("d", ca, expires).await.unwrap();
+        let new = standby.port();
+        assert_ne!(new, old);
+        // Both listen: the device's setting stays valid while it moves.
+        assert!(accepts(old) && accepts(new));
+        assert_eq!(engine.listener_port("d"), Some(old));
+        // A dropped standby goes; the listener stays.
+        drop(standby);
+        // The aborted tasks let go of the socket at their next poll.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!accepts(new));
+        assert!(accepts(old));
+        // A promoted one replaces the listener.
+        let (ca, expires) = issuer();
+        let standby = engine.start_standby("d", ca, expires).await.unwrap();
+        let new = standby.port();
+        assert_eq!(engine.promote("d", standby).await, new);
+        assert_eq!(engine.listener_port("d"), Some(new));
+        assert!(!accepts(old));
+        assert!(accepts(new));
+        engine.stop_listener("d").await;
+        assert!(!accepts(new));
     }
 
     #[tokio::test]

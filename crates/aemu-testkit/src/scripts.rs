@@ -172,7 +172,8 @@ pub fn global_settings_rules(dir: &Path) -> Vec<AdbRule> {
             r#"{key}; if [ -f '{d}'/"$k" ]; then cat '{d}'/"$k"; echo; else echo null; fi"#
         )),
         AdbRule::ok("*\"'settings' 'put' 'global' \"*", "").then(&format!(
-            r#"{key}; v=${{10#\'}}; v=${{v%\'}}; printf %s "$v" > '{d}'/"$k""#
+            r#"{key}; [ -f '{d}/.puts-fail' ] && {{ echo "Error: put refused" >&2; exit 1; }}
+v=${{10#\'}}; v=${{v%\'}}; printf %s "$v" > '{d}'/"$k""#
         )),
         AdbRule::ok("*\"'settings' 'delete' 'global' \"*", "").then(&format!(
             r#"{key}; if [ -f '{d}'/"$k" ]; then rm -f '{d}'/"$k"; echo "Deleted 1 rows"; else echo "Deleted 0 rows"; fi"#
@@ -190,6 +191,17 @@ pub fn global_setting(dir: &Path, key: &str) -> Option<String> {
 pub fn set_global_setting(dir: &Path, key: &str, value: &str) {
     std::fs::create_dir_all(dir).expect("create the settings folder");
     std::fs::write(dir.join(key), value).expect("write the setting");
+}
+
+/// Makes every `settings put global` of [`global_settings_rules`] in `dir`
+/// fail (`on`) or work again.
+pub fn fail_global_puts(dir: &Path, on: bool) {
+    let flag = dir.join(".puts-fail");
+    if on {
+        std::fs::write(flag, "").expect("write the flag");
+    } else {
+        let _ = std::fs::remove_file(flag);
+    }
 }
 
 /// The lines a fake adb logged (empty if it never ran).

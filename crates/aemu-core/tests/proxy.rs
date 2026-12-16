@@ -10,7 +10,9 @@ mod common;
 
 use aemu_certs::CertStore;
 use aemu_core::*;
-use aemu_testkit::scripts::{AdbRule, global_setting, global_settings_rules, set_global_setting};
+use aemu_testkit::scripts::{
+    AdbRule, fail_global_puts, global_setting, global_settings_rules, set_global_setting,
+};
 use common::certdev::*;
 use common::*;
 use std::path::PathBuf;
@@ -106,6 +108,49 @@ echo "browser $u" >> '{d}/calls'"#
             },
             cert,
         )
+    }
+
+    /// Like [`Rig::running`], but the app's marker says it wrote `marker`
+    /// as the device's proxy value in an earlier run.
+    fn running_marked(kind: DeviceKind, presets: &[(&str, &str)], marker: &str) -> Rig {
+        let (mut h, dev, global, quic_log) = Rig::prepare();
+        for (k, v) in presets {
+            set_global_setting(&global, k, v);
+        }
+        h.with_adb(&Rig::rules(&dev, &global, &quic_log));
+        let id = h.create_kind("Phone", kind);
+        write_marker(&h, &id, marker);
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::StartDevice {
+            id: id.clone(),
+            cold_boot: false,
+            snapshot: None,
+        });
+        h.wait_state(&id, |s| *s == RunState::Running);
+        Rig {
+            h,
+            dev,
+            id,
+            global,
+            quic_log,
+            seen_states: 0,
+        }
+    }
+
+    fn marker(&self) -> Option<String> {
+        std::fs::read_to_string(marker_path(&self.h, &self.id)).ok()
+    }
+
+    /// Waits for the notice about a proxy set outside the app.
+    fn notice(&mut self) -> String {
+        let id = self.id.clone();
+        match self.h.wait_for(
+            "a proxy notice",
+            |e| matches!(e, Event::ProxyNotice { device, .. } if *device == id),
+        ) {
+            Event::ProxyNotice { message, .. } => message,
+            _ => unreachable!(),
+        }
     }
 
     fn send(&self, c: ProxyCommand) {
@@ -207,6 +252,25 @@ fn eventually(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
+fn marker_path(h: &Harness, id: &str) -> PathBuf {
+    h.paths.root.join("proxy").join(id)
+}
+
+fn write_marker(h: &Harness, id: &str, value: &str) {
+    let p = marker_path(h, id);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, value).unwrap();
+}
+
+/// Where `cmd` comes in the device's shell commands (first match).
+fn position(cmds: &[String], cmd: &str) -> usize {
+    cmds.iter()
+        .position(|c| c == cmd)
+        .unwrap_or_else(|| panic!("no {cmd}: {cmds:?}"))
+}
+
+const CLEAR: &str = "'settings' 'put' 'global' 'http_proxy' ':0'";
+
 fn port_closed(port: u16) -> bool {
     std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
 }
@@ -249,6 +313,7 @@ fn lab(h: &Harness) -> Cert {
 #[test]
 fn enable_sets_global_proxy_to_the_listener_port() {
     let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    assert_eq!(r.marker(), None);
     let port = r.enable();
     assert_eq!(r.setting("http_proxy"), Some(ours(port)));
     assert!(!port_closed(port), "the listener answers on 127.0.0.1");
@@ -339,39 +404,43 @@ fn enable_on_research_injects_a_new_default_identity() {
 fn disable_deletes_all_three_settings() {
     let (mut r, _) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
     let port = r.enable();
+    // The app noted what it wrote, before writing it.
+    assert_eq!(r.marker(), Some(ours(port)));
     set_global_setting(&r.global, "global_http_proxy_host", "10.0.2.2");
     set_global_setting(&r.global, "global_http_proxy_port", &port.to_string());
+    set_global_setting(&r.global, "global_http_proxy_exclusion_list", "");
     r.send(ProxyCommand::Disable(r.id.clone()));
     let s = r.state_where(|s| !s.on);
     assert!(s.error.is_none(), "{s:?}");
     assert_eq!(s.port, None);
+    // `:0` first: Android drops a proxy at once only for that value.
+    let cmds = r.shell_cmds();
+    let cleared = position(&cmds, CLEAR);
     for key in [
         "http_proxy",
         "global_http_proxy_host",
         "global_http_proxy_port",
+        "global_http_proxy_exclusion_list",
     ] {
         assert_eq!(r.setting(key), None, "{key}");
-        assert!(
-            r.shell_cmds()
-                .iter()
-                .any(|c| *c == format!("'settings' 'delete' 'global' '{key}'")),
-            "{key}"
-        );
+        let deleted = position(&cmds, &format!("'settings' 'delete' 'global' '{key}'"));
+        assert!(cleared < deleted, "{key}: {cmds:?}");
     }
+    assert_eq!(r.marker(), None, "the marker goes after a clear");
     assert!(port_closed(port));
     assert_eq!(r.quic(), ["on", "off"], "the QUIC block went with it");
 }
 
 #[test]
 fn device_up_clears_our_stale_proxy() {
-    let (r, _) = Rig::running(
+    let r = Rig::running_marked(
         DeviceKind::PlayStore,
-        None,
         &[
             ("http_proxy", "10.0.2.2:41234"),
             ("global_http_proxy_host", "10.0.2.2"),
             ("global_http_proxy_port", "41234"),
         ],
+        "10.0.2.2:41234",
     );
     eventually("the stale proxy to go", || {
         [
@@ -381,7 +450,104 @@ fn device_up_clears_our_stale_proxy() {
         ]
         .iter()
         .all(|k| r.setting(k).is_none())
+            && r.marker().is_none()
     });
+    let cmds = r.shell_cmds();
+    assert!(position(&cmds, CLEAR) < position(&cmds, "'settings' 'delete' 'global' 'http_proxy'"));
+}
+
+#[test]
+fn a_host_proxy_set_outside_the_app_survives_device_up_with_a_notice() {
+    // A researcher's own Burp on the host, set by hand.
+    let (mut r, _) = Rig::running(
+        DeviceKind::Research,
+        None,
+        &[("http_proxy", "10.0.2.2:8080")],
+    );
+    let message = r.notice();
+    assert!(message.contains("outside the app"), "{message}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.setting("http_proxy").as_deref(), Some("10.0.2.2:8080"));
+    let cmds = r.shell_cmds();
+    assert!(
+        !cmds.iter().any(|c| c.contains("'delete'") || c == CLEAR),
+        "{cmds:?}"
+    );
+    // No iptables for it (the root a Research device's tools get at start
+    // is theirs, not the proxy's).
+    assert!(r.quic().is_empty());
+    assert!(!cmds.iter().any(|c| c.contains("AEMU_QUIC")), "{cmds:?}");
+}
+
+#[test]
+fn a_stale_marker_with_another_value_does_not_clear() {
+    let mut r = Rig::running_marked(
+        DeviceKind::Research,
+        &[("http_proxy", "10.0.2.2:8080")],
+        "10.0.2.2:41234",
+    );
+    r.notice();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(r.setting("http_proxy").as_deref(), Some("10.0.2.2:8080"));
+    let cmds = r.shell_cmds();
+    assert!(
+        !cmds.iter().any(|c| c.contains("'delete'") || c == CLEAR),
+        "{cmds:?}"
+    );
+    assert!(r.quic().is_empty());
+}
+
+#[test]
+fn device_up_after_a_serial_is_reused_leaves_the_other_device_alone() {
+    let (mut h, dev, global, quic_log) = Rig::prepare();
+    // Boot doesn't complete until `booted` exists.
+    let gate = h.tmp.path().join("booted");
+    let mut rules = vec![
+        AdbRule::ok("*\"'getprop' 'sys.boot_completed'\"*", "")
+            .then(&format!("[ -f '{}' ] && echo 1", gate.display())),
+    ];
+    rules.extend(Rig::rules(&dev, &global, &quic_log));
+    h.with_adb(&rules);
+    let a = h.create_kind("Phone", DeviceKind::Research);
+    let b = h.create_kind("Tablet", DeviceKind::Research);
+    h.start(h.options(RUN_FOREVER));
+    h.send(Command::StartDevice {
+        id: a.clone(),
+        cold_boot: false,
+        snapshot: None,
+    });
+    h.wait_state(&a, |s| *s == RunState::Running);
+    // A stops while still booting; B gets the freed console port.
+    h.send(Command::StopDevice(a.clone()));
+    h.wait_state(&a, |s| *s == RunState::Stopped);
+    h.send(Command::StartDevice {
+        id: b.clone(),
+        cold_boot: false,
+        snapshot: None,
+    });
+    h.wait_state(&b, |s| *s == RunState::Running);
+    // B's device holds a value A's marker names (A wrote it once).
+    set_global_setting(&global, "http_proxy", "10.0.2.2:41234");
+    write_marker(&h, &a, "10.0.2.2:41234");
+    std::fs::write(&gate, "").unwrap();
+    let mut r = Rig {
+        h,
+        dev,
+        id: b.clone(),
+        global,
+        quic_log,
+        seen_states: 0,
+    };
+    // B's own check sees a value it didn't write.
+    r.notice();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(r.setting("http_proxy").as_deref(), Some("10.0.2.2:41234"));
+    let cmds = r.shell_cmds();
+    assert!(
+        !cmds.iter().any(|c| c.contains("'delete'") || c == CLEAR),
+        "{cmds:?}"
+    );
+    assert!(r.quic().is_empty());
 }
 
 #[test]
@@ -502,9 +668,13 @@ fn rotate_restarts_listeners_with_the_new_issuer() {
     assert_eq!(check_through(port, &ca_pem(&r.h, &a.id)), Ok(200));
     r.h.send(Command::Certs(CertCommand::Rotate(a.id.clone())));
     let s = r.state_where(|s| s.on);
-    // The same port, unless another socket took it in the moment it was
-    // free (parallel tests do): then the device follows the new one.
+    // Make-before-break: a new listener on a new port, the device moved to
+    // it, then the old one stopped.
+    let old = port;
     let port = s.port.unwrap();
+    assert_ne!(port, old);
+    assert!(port_closed(old));
+    assert_eq!(r.marker(), Some(ours(port)));
     let two = |e: &Event| matches!(e, Event::Identities(l) if l.len() == 2);
     let seen = r.h.seen.iter().find(|e| two(e)).cloned();
     let list = match seen.unwrap_or_else(|| r.h.wait_for("identities", two)) {
@@ -520,6 +690,29 @@ fn rotate_restarts_listeners_with_the_new_issuer() {
     assert!(check_through(port, &ca_pem(&r.h, &a.id)).is_err());
     assert!(r.dev.calls().contains(&format!("inject {}", b.file_name)));
     assert_eq!(r.setting("http_proxy"), Some(ours(port)));
+}
+
+#[test]
+fn a_restart_whose_put_fails_keeps_the_old_listener() {
+    let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
+    let a = a.unwrap();
+    let port = r.enable();
+    fail_global_puts(&r.global, true);
+    r.h.send(Command::Certs(CertCommand::Rotate(a.id.clone())));
+    let s = r.state_where(|s| s.error.is_some());
+    // Still on, on the port the device was last told, which still listens.
+    assert!(s.on, "{s:?}");
+    assert_eq!(s.port, Some(port));
+    assert_eq!(r.setting("http_proxy"), Some(ours(port)));
+    assert_eq!(r.marker(), Some(ours(port)));
+    assert_eq!(check_through(port, &ca_pem(&r.h, &a.id)), Ok(200));
+    // Once puts work again, turning it off clears the device.
+    fail_global_puts(&r.global, false);
+    r.send(ProxyCommand::Disable(r.id.clone()));
+    let s = r.state_where(|s| !s.on);
+    assert!(s.error.is_none(), "{s:?}");
+    assert_eq!(r.setting("http_proxy"), None);
+    assert!(port_closed(port));
 }
 
 #[test]

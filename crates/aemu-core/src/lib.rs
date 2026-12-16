@@ -243,6 +243,12 @@ pub enum Event {
     /// The flows in [`CoreHandle::flows`] changed (at most every 100 ms):
     /// pull them again.
     FlowsChanged,
+    /// Something about device `device`'s proxy the user should know (for
+    /// example a proxy set outside the app that was left alone).
+    ProxyNotice {
+        device: String,
+        message: String,
+    },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,
@@ -379,7 +385,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         ComponentManager::new(paths.clone(), host, sources).with_channel_max(settings.channel);
     let (devices_tx, devices_rx) = tokio::sync::mpsc::unbounded_channel();
     let (certs_tx, certs_rx) = tokio::sync::mpsc::unbounded_channel();
-    let proxy = proxy::Proxy::new(&paths.tmp);
+    let proxy = proxy::Proxy::new(&paths.tmp, paths.root.join("proxy"));
     let flows = proxy.shown();
     let core = Arc::new(Core {
         paths,

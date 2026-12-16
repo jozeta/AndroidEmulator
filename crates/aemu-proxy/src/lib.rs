@@ -24,7 +24,7 @@ mod upstream;
 
 pub use body::BodySink;
 pub use check::CHECK_HOST;
-pub use engine::{AcceptEvent, ProxyEngine, ProxyError};
+pub use engine::{AcceptEvent, ProxyEngine, ProxyError, Standby};
 pub use flow::{
     BodyForm, BodyInfo, FlowDetail, FlowId, FlowState, FlowSummary, Header, NewFlow, Protocol,
     Pull, Side, StoreLimits, Transport,
