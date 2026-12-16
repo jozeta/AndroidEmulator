@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use crate::ca::{LEAF_CACHE, LeafAuthority};
 use crate::check::Checks;
 use crate::dest::Policy;
+use crate::dial::Dialer;
 use crate::handler::{FlowHandler, ListenerCtx};
 use crate::store::FlowStore;
 use crate::upstream::{Upstream, UpstreamConfig, UpstreamConnector};
@@ -96,6 +97,7 @@ struct EngineInner {
     store: Arc<FlowStore>,
     upstream: Arc<Upstream>,
     policy: Arc<Policy>,
+    dialer: Arc<Dialer>,
     checks: Arc<Checks>,
     accept_tx: mpsc::Sender<AcceptEvent>,
     next_conn: AtomicU64,
@@ -145,6 +147,7 @@ impl ProxyEngine {
             inner: Arc::new(EngineInner {
                 store,
                 upstream: Arc::new(Upstream::new(upstream, Arc::clone(&policy))),
+                dialer: Arc::new(Dialer::new(Arc::clone(&policy))),
                 policy,
                 checks: Arc::new(Checks::default()),
                 accept_tx,
@@ -200,6 +203,7 @@ impl ProxyEngine {
             device.to_string(),
             Arc::clone(&inner.store),
             Arc::clone(&inner.policy),
+            Arc::clone(&inner.dialer),
             Arc::clone(&inner.checks),
             Arc::clone(&inner.tls_timeout_ms),
         ));
@@ -319,6 +323,32 @@ impl ProxyEngine {
     #[doc(hidden)]
     pub fn set_test_hosts(&self, hosts: Vec<(String, Vec<std::net::IpAddr>)>) {
         self.inner.policy.set_test_hosts(Some(hosts));
+    }
+
+    /// Test knob: a test-hosts lookup takes `delay`.
+    #[doc(hidden)]
+    pub fn set_test_lookup_delay(&self, delay: Duration) {
+        self.inner.policy.set_test_lookup_delay(delay);
+    }
+
+    /// Test knob: how long a pinned dial's port waits to be used
+    /// (default 10 s).
+    #[doc(hidden)]
+    pub fn set_dial_wait(&self, wait: Duration) {
+        self.inner.dialer.set_wait(wait);
+    }
+
+    /// Test knob: pinned dials whose port or relay is still open.
+    #[doc(hidden)]
+    pub fn live_dials(&self) -> usize {
+        self.inner.dialer.live()
+    }
+
+    /// Test knob: the engine's own ports now open (two per listener, plus
+    /// one per waiting pinned dial).
+    #[doc(hidden)]
+    pub fn own_port_count(&self) -> usize {
+        self.inner.policy.own_port_count()
     }
 
     /// Test knob: the connection budgets (engine-wide, per listener;

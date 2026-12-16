@@ -51,9 +51,23 @@ pub(crate) struct Policy {
     /// Test knob: when set, names resolve only through this table (no
     /// real lookups at all).
     test_hosts: Mutex<Option<HashMap<String, Vec<IpAddr>>>>,
+    /// Test knob: a test-hosts lookup takes this long (milliseconds).
+    test_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Policy {
+    pub fn set_test_lookup_delay(&self, delay: std::time::Duration) {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.test_delay_ms
+            .store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How many of the engine's own ports are open (listeners, inner ports
+    /// and pinned dials).
+    pub fn own_port_count(&self) -> usize {
+        self.ports().len()
+    }
+
     pub fn set_test_hosts(&self, hosts: Option<Vec<(String, Vec<IpAddr>)>>) {
         *self
             .test_hosts
@@ -134,6 +148,12 @@ impl Policy {
                     .cloned()
             });
         if let Some(found) = table {
+            let delay = self
+                .test_delay_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
             return found
                 .map(|ips| {
                     ips.into_iter()

@@ -337,6 +337,24 @@ pub async fn read_head<S: tokio::io::AsyncRead + Unpin>(io: &mut S) -> String {
 }
 
 /// Polls `f` until it gives `Some`, for at most `secs` seconds.
+/// Reads one whole response (head and a `Content-Length` body) so the
+/// connection can be used again; returns the head.
+pub async fn read_response<S: tokio::io::AsyncRead + Unpin>(io: &mut S) -> String {
+    let head = read_head(io).await;
+    let len = head
+        .lines()
+        .find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    let _ = tokio::time::timeout(Duration::from_secs(5), io.read_exact(&mut body)).await;
+    head
+}
+
 pub async fn eventually<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     loop {

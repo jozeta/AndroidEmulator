@@ -139,10 +139,18 @@ with leaf certificates signed by the device's CA.
   tunnels (neither TLS nor HTTP inside) and WebSocket upgrades itself. It is pointed at a
   one-shot loopback port of the proxy instead of the server, which connects to the checked
   addresses (IPv4 first, the next one when one fails, each checked again) and never looks the
-  name up again; that port counts as one of the proxy's own while it is open. A raw tunnel to the
-  check host is refused. Raw tunnels are recorded as "Tunnel (not inspected)" flows when they
-  close, as errors when no address could be reached. WebSocket upgrades pass only for `http://`
-  targets; any other scheme, including WebSocket over TLS, gets 501.
+  name up again. That port is open only while needed, at most 10 seconds: it closes once it is
+  used, when the tunnel turns out to be TLS or HTTP, when the connection closes, or when the wait
+  runs out; it counts as one of the proxy's own while it is open. It serves whichever local client
+  connects first: another local process, or the guest through 10.0.2.2, could take it, but would
+  only get a connection to an address already checked for that request, never the device's
+  bytes (hudsucker's own connection is then refused, and the device's tunnel fails). One
+  connection holds at most 128 tunnels and 128 WebSocket dials at once. A raw tunnel to the check
+  host is refused. Raw tunnels are recorded as "Tunnel (not inspected)" flows when they end or
+  their connection closes, and as errors when no address could be reached, the port wasn't used
+  in time, or the client closed before the server was reached. WebSocket upgrades pass only for
+  `http://` targets (any other scheme, including WebSocket over TLS, gets 501), and only when
+  they are valid (HTTP/1.1, a key, version 13; otherwise 400 and no dial).
 - **With an upstream proxy**, plain HTTP and intercepted HTTPS requests go through it and their
   names are resolved by it (the literal and numeric checks still apply), but the CONNECT that
   carries HTTPS is still resolved and checked locally first, so a name that doesn't resolve on

@@ -909,3 +909,124 @@ async fn non_canonical_numeric_hosts_are_refused() {
     }
     assert_eq!(http.hits(), 0);
 }
+
+// ---- Fix round 3: pinned dials never outlive their use ----
+
+/// No pinned dial is left: no dial task, and only the listener's two own
+/// ports (public and inner) remain.
+async fn no_dials_left(rig: &Rig) {
+    let engine = &rig.engine;
+    eventually(5, || {
+        (engine.live_dials() == 0 && engine.own_port_count() == 2).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connect_closed_mid_resolve_leaves_no_dial() {
+    use tokio::io::AsyncWriteExt;
+    let rig = rig().await;
+    let echo = support::echo_server().await;
+    rig.engine.set_test_hosts(test_host("slow.test"));
+    rig.engine.set_test_lookup_delay(Duration::from_millis(300));
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    tcp.write_all(connect_head("slow.test", echo.port).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(tcp);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    no_dials_left(&rig).await;
+    assert_eq!(echo.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_never_used_dial_closes_after_the_wait() {
+    let rig = rig().await;
+    rig.engine.set_dial_wait(Duration::from_millis(200));
+    let echo = support::echo_server().await;
+    rig.engine.set_test_hosts(test_host("idle.test"));
+    // The client keeps the tunnel open and sends nothing.
+    let (_tcp, reply) = support::raw_request(rig.port, &connect_head("idle.test", echo.port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(rig.engine.live_dials() >= 1);
+    no_dials_left(&rig).await;
+    assert_eq!(echo.hits(), 0);
+}
+
+#[tokio::test]
+async fn upgrades_without_a_key_open_no_dial() {
+    use tokio::io::AsyncWriteExt;
+    let rig = rig().await;
+    let echo = support::echo_server().await;
+    let host = format!("127.0.0.1:{}", echo.port);
+    let head = ws_head(&host).replace("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n", "");
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        tcp.write_all(head.as_bytes()).await.unwrap();
+        let reply = support::read_response(&mut tcp).await;
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    }
+    assert_eq!(rig.engine.live_dials(), 0);
+    no_dials_left(&rig).await;
+    assert_eq!(echo.hits(), 0);
+}
+
+#[tokio::test]
+async fn h2_connect_streams_keep_their_own_dials() {
+    use http_body_util::Empty;
+    use hyper::body::Bytes;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let rig = rig().await;
+    rig.engine.set_dial_wait(Duration::from_millis(300));
+    let echo = support::echo_server().await;
+    rig.engine.set_test_hosts(test_host("raw.test"));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .unwrap();
+    let driver = tokio::spawn(conn);
+    let connect = || {
+        hyper::Request::builder()
+            .method("CONNECT")
+            .uri(format!("raw.test:{}", echo.port))
+            .body(Empty::<Bytes>::new())
+            .unwrap()
+    };
+    let res1 = send.send_request(connect()).await.unwrap();
+    assert_eq!(res1.status(), 200);
+    let one = hyper::upgrade::on(res1).await.unwrap();
+    let res2 = send.send_request(connect()).await.unwrap();
+    assert_eq!(res2.status(), 200);
+    let mut two = TokioIo::new(hyper::upgrade::on(res2).await.unwrap());
+    // Stream 1 is reset unused; stream 2 is used at once.
+    drop(one);
+    let mut buf = [0u8; 5];
+    two.write_all(b"PING\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), two.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"PING\n");
+    // Stream 1's dial runs out; stream 2's relay is untouched by it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    two.write_all(b"PONG\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), two.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"PONG\n");
+    drop(two);
+    drop(send);
+    driver.abort();
+    no_dials_left(&rig).await;
+}
