@@ -479,33 +479,59 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
 /// Turns the device's proxy off: with `adb`, the device's settings and the
 /// QUIC block first (a device that is gone gets only its listener
 /// stopped).
+///
+/// The record (and listener) stay until the device's proxy is cleared: if
+/// the clear fails the proxy is still on, with the error. With no record
+/// (a run whose record is gone), the device is cleared only when its value
+/// is the one the marker notes.
 async fn disable(core: &SharedCore, device: &str, adb: bool) -> Result<(), UserError> {
     let lock = core.proxy.op_lock(device);
     let _one = lock.lock().await;
-    let was = core.proxy.devices().remove(device);
+    let was = core.proxy.devices().get(device).cloned();
     let mut error = None;
-    if adb && was.is_some() && running(core, device) {
+    if adb && running(core, device) {
         let title = "Couldn't turn the proxy off on the device";
-        match crate::tools::plain_target(core, device).await {
-            Ok((adb, serial, _)) => {
-                if let Err(e) = clear_proxy(core, &adb, &serial, device).await {
-                    error = Some(uerr(title, "Turn the proxy off again.", e));
-                }
-                if was.as_ref().is_some_and(|o| o.quic == Some(true))
-                    && let Err(e) = quic(core, device, false).await
-                {
-                    error.get_or_insert(e);
-                }
-            }
-            Err(e) => error = Some(e),
+        let (adb, serial, _) = crate::tools::plain_target(core, device)
+            .await
+            .map_err(|e| uerr(title, "Turn the proxy off again.", e.details))?;
+        let ours = match &was {
+            Some(_) => true,
+            None => marked_value(core, &adb, &serial, device).await,
+        };
+        if ours {
+            clear_proxy(core, &adb, &serial, device)
+                .await
+                .map_err(|e| uerr(title, "Turn the proxy off again.", e))?;
+        }
+        if was.as_ref().is_some_and(|o| o.quic == Some(true))
+            && let Err(e) = quic(core, device, false).await
+        {
+            // The proxy is off; only the QUIC rules may be left.
+            error = Some(e);
         }
     }
+    core.proxy.devices().remove(device);
     core.proxy.engine.stop_listener(device).await;
     core.proxy.wake.notify_one();
     if was.is_some() {
         tracing::info!(device, "proxy off");
     }
     error.map_or(Ok(()), Err)
+}
+
+/// Whether the device's `http_proxy` is the value the marker notes.
+async fn marked_value(core: &SharedCore, adb: &aemu_adb::Adb, serial: &str, device: &str) -> bool {
+    let (dir, d) = (core.proxy.markers.clone(), device.to_owned());
+    let marker = tokio::task::spawn_blocking(move || read_marker(&dir, &d))
+        .await
+        .ok()
+        .flatten();
+    let Some(marker) = marker else {
+        return false;
+    };
+    adb.get_global_setting(serial, "http_proxy")
+        .await
+        .is_ok_and(|v| v.as_deref() == Some(marker.as_str()))
 }
 
 /// Runs the QUIC script (root; Research devices only).
@@ -864,18 +890,15 @@ pub(crate) async fn apply_upstream(core: &SharedCore) {
     let cfg = tokio::task::spawn_blocking(move || upstream_config(&settings)).await;
     let Ok(cfg) = cfg else { return };
     core.proxy.engine.set_upstream(cfg);
-    let on: Vec<(String, On)> = core
-        .proxy
-        .devices()
-        .iter()
-        .map(|(d, o)| (d.clone(), o.clone()))
-        .collect();
-    for (device, o) in on {
+    let on: Vec<String> = core.proxy.devices().keys().cloned().collect();
+    for device in on {
         let lock = core.proxy.op_lock(&device);
         let _one = lock.lock().await;
-        if !core.proxy.is_on(&device) {
+        // What is current now, under the lock (an operation may have
+        // moved or ended it meanwhile).
+        let Some(o) = core.proxy.devices().get(&device).cloned() else {
             continue;
-        }
+        };
         if let Err(e) = restart_listener(core, &device, &o.identity, o.port).await {
             emit_state(core, &device, Some(e));
         }

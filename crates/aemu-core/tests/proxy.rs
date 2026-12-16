@@ -716,6 +716,70 @@ fn a_restart_whose_put_fails_keeps_the_old_listener() {
 }
 
 #[test]
+fn a_failed_clear_keeps_the_proxy_on_with_an_error() {
+    let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    let port = r.enable();
+    fail_global_puts(&r.global, true);
+    r.send(ProxyCommand::Disable(r.id.clone()));
+    let s = r.state_where(|s| s.error.is_some());
+    // The device may still use the proxy: the record and listener stay.
+    assert!(s.on, "{s:?}");
+    assert_eq!(s.port, Some(port));
+    assert!(!port_closed(port));
+    assert_eq!(r.marker(), Some(ours(port)));
+    // Once the device takes it, off works.
+    fail_global_puts(&r.global, false);
+    r.send(ProxyCommand::Disable(r.id.clone()));
+    let s = r.state_where(|s| !s.on);
+    assert!(s.error.is_none(), "{s:?}");
+    assert!(port_closed(port));
+    assert_eq!(r.setting("http_proxy"), None);
+    assert_eq!(r.marker(), None);
+}
+
+/// A running device whose device-up check is done, with the proxy off.
+fn checked_rig() -> Rig {
+    let (r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+    eventually("the device-up check", || {
+        r.shell_cmds()
+            .iter()
+            .any(|c| c == "'settings' 'get' 'global' 'http_proxy'")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    r
+}
+
+#[test]
+fn disable_without_a_record_clears_a_value_the_marker_names() {
+    let mut r = checked_rig();
+    // Written by this app in a run whose record is gone.
+    set_global_setting(&r.global, "http_proxy", "10.0.2.2:41234");
+    write_marker(&r.h, &r.id, "10.0.2.2:41234");
+    r.send(ProxyCommand::Disable(r.id.clone()));
+    let s = r.state_where(|s| !s.on);
+    assert!(s.error.is_none(), "{s:?}");
+    assert_eq!(r.setting("http_proxy"), None);
+    assert!(r.shell_cmds().iter().any(|c| c == CLEAR));
+    assert_eq!(r.marker(), None);
+}
+
+#[test]
+fn disable_without_a_record_leaves_another_value_alone() {
+    let mut r = checked_rig();
+    set_global_setting(&r.global, "http_proxy", "10.0.2.2:8080");
+    write_marker(&r.h, &r.id, "10.0.2.2:41234");
+    r.send(ProxyCommand::Disable(r.id.clone()));
+    let s = r.state_where(|s| !s.on);
+    assert!(s.error.is_none(), "{s:?}");
+    assert_eq!(r.setting("http_proxy").as_deref(), Some("10.0.2.2:8080"));
+    let cmds = r.shell_cmds();
+    assert!(
+        !cmds.iter().any(|c| c.contains("'delete'") || c == CLEAR),
+        "{cmds:?}"
+    );
+}
+
+#[test]
 fn revoke_stops_listeners_using_it() {
     let (mut r, a) = Rig::running(DeviceKind::Research, Some(&lab), &[]);
     let a = a.unwrap();
