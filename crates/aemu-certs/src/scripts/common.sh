@@ -2,7 +2,8 @@
 set -u
 R=""
 if [ "$0" = sh-test ]; then R="${AEMU_ROOT:-}"; fi
-D="$R/data/local/tmp/aemu-ca"
+P="$R/data/local/tmp/aemu-ca"
+S="$R/dev/aemu-ca"
 SYS="$R/system/etc/security/cacerts"
 APEX="$R/apex/com.android.conscrypt/cacerts"
 MI="$R/proc/self/mountinfo"
@@ -15,6 +16,13 @@ valid() {
 num() {
   case "$1" in ""|*[!0-9]*) return 1;; esac
   return 0
+}
+sha() {
+  _h=$(sha256sum "$1" 2>/dev/null) || return 1
+  _h=${_h%% *}
+  case "$_h" in ""|*[!0-9a-f]*) return 1;; esac
+  [ ${#_h} -eq 64 ] || return 1
+  printf '%s' "$_h"
 }
 tdev() {
   _r=""

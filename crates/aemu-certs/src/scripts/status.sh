@@ -7,12 +7,12 @@ STORE=$SYS
 if [ -d "$APEX" ]; then STORE=$APEX; fi
 if [ -n "$(tdev "$MI" "$SYS")" ]; then echo "tmpfs yes"; else echo "tmpfs no"; fi
 check="$*"
-if [ -f "$D/ours" ] && [ ! -L "$D/ours" ]; then
+if [ ! -L "$S" ] && [ -f "$S/ours" ] && [ ! -L "$S/ours" ]; then
   while read -r _o; do
     valid "$_o" || continue
     echo "ours $_o"
     case " $check " in *" $_o "*) ;; *) check="$check $_o";; esac
-  done < "$D/ours"
+  done < "$S/ours"
 fi
 for _f in "$STORE"/*; do _n=${_f##*/}; valid "$_n" && echo "system $_n"; done
 z=""
@@ -22,9 +22,8 @@ done
 ZS=""
 if [ -n "$z" ]; then ZS="$R/proc/$z/root${STORE#"$R"}"; fi
 for _n in $check; do
-  { [ -f "$D/$_n" ] && [ ! -L "$D/$_n" ]; } || continue
-  if cmp -s "$STORE/$_n" "$D/$_n"; then echo "same $_n"; fi
-  if [ -n "$ZS" ] && cmp -s "$ZS/$_n" "$D/$_n"; then echo "zygote $_n"; fi
+  if [ -f "$STORE/$_n" ] && _h=$(sha "$STORE/$_n"); then echo "sha $_n $_h"; fi
+  if [ -n "$ZS" ] && [ -f "$ZS/$_n" ] && _h=$(sha "$ZS/$_n"); then echo "zsha $_n $_h"; fi
 done
 for _f in "$R/data/misc/user/0/cacerts-added"/*; do _n=${_f##*/}; valid "$_n" && echo "user $_n"; done
 printf 'end\n%s' "$m"

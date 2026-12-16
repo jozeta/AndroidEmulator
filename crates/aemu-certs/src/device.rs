@@ -3,47 +3,63 @@
 //! their output and the evaluation of a device's trust state.
 //!
 //! House rule for device scripts: the script text is a constant; every value
-//! (mode, marker, file names) goes in as its own positional argument after
-//! the `$0` placeholder `sh`, and is quoted by `aemu_adb::device_quote` when
-//! the core sends it. The scripts end with the per-call marker, which the
-//! core strips (`read_marked`) before calling the parsers here. Script output
-//! is untrusted: the parsers accept only the exact line forms the scripts
-//! print, bounded in size, and refuse everything else.
+//! (mode, marker, file names, hashes) goes in as its own positional argument
+//! after the `$0` placeholder `sh`, and is quoted by `aemu_adb::device_quote`
+//! when the core sends it. The scripts end with the per-call marker, which
+//! the core strips (`read_marked`) before calling the parsers here. Script
+//! output is untrusted: the parsers accept only the exact line forms the
+//! scripts print, bounded in size, and refuse everything else.
 //!
-//! ## `inject.sh` (`$1` mode `classic`/`bind`/`rbind`, `$2` marker, then file names)
+//! ## `inject.sh` (`$1` mode `classic`/`bind`/`rbind`, `$2` marker, then `<name> <sha256>` pairs)
 //!
-//! The certificates to install were pushed to `/data/local/tmp/aemu-ca/<name>`
-//! (see [`device_cert`] and [`cert_file_name`]). The script:
-//! - mounts a `tmpfs` over `/system/etc/security/cacerts` once, seeded with a
-//!   copy of the real store (the Conscrypt APEX store from API 34), and
-//!   unmounts it again when a step fails before the copy is complete and
-//!   labelled; the real store is never written;
-//! - removes the names in its `ours` list that are no longer wanted, refuses
-//!   to replace a system certificate under one of our names, copies the
-//!   wanted ones in (`root:root`, `0644`, `u:object_r:system_file:s0`) and
+//! Each certificate ([`device_cert`]) was pushed to
+//! `/data/local/tmp/aemu-ca/<name>`, a folder the `shell` user can change.
+//! The script trusts nothing there: it copies each file into the root-only
+//! staging folder `/dev/aemu-ca` (created `root:root 0700`; refused when it
+//! is a link, not a folder, or not root's 0700), checks its SHA-256 against
+//! the host's value there, deletes the pushed copy and works only from the
+//! staged one afterwards (a re-apply without a push reuses it). The `ours`
+//! list lives there too, so it is gone after a reboot with the tmpfs. Then:
+//! - mounts a `tmpfs` (`mode=0755,uid=0,gid=0`, plus `context=<label>` when
+//!   the source folder's label could be read with `stat -c %C`) over
+//!   `/system/etc/security/cacerts` once, seeded with a copy of the real
+//!   store (the Conscrypt APEX store from API 34), and unmounts it again when
+//!   a step fails before the copy is complete, hash-checked and labelled
+//!   (printing `fail roll back` when that unmount fails); the real store is
+//!   never written;
+//! - removes the names in `ours` that are no longer wanted, refuses to
+//!   replace a system certificate under one of our names, copies the wanted
+//!   ones in, checks their SHA-256 again, sets `0:0`, `0644` and the label
+//!   (the source's, else `system_security_cacerts_file` from API 34 or
+//!   `system_file` before; `chcon` only when a file doesn't have it yet) and
 //!   writes the new `ours` list;
 //! - from API 34, binds the tmpfs over `/apex/com.android.conscrypt/cacerts`
-//!   in its own mount namespace, in `zygote`/`zygote64` and in each running
-//!   child of them (`nsenter --mount=/proc/<pid>/ns/mnt`; `--rbind` from API
-//!   35). A namespace whose Conscrypt folder already shows our tmpfs (same
-//!   device number in its `mountinfo`) is skipped and an older tmpfs there is
-//!   unmounted first, so re-applying never stacks mounts. A child that exited
-//!   meanwhile is skipped; any other failure fails the step.
+//!   in its own mount namespace, in `zygote`/`zygote64`, in each running
+//!   child of them and in the children of a child zygote (`*_zygote`:
+//!   `webview_zygote`, app zygotes) (`nsenter --mount=/proc/<pid>/ns/mnt`;
+//!   `--rbind` from API 35). A namespace whose Conscrypt folder already shows
+//!   our tmpfs (same device number in its `mountinfo`) is skipped and an
+//!   older tmpfs there is unmounted first, so re-applying never stacks
+//!   mounts. A process that exited meanwhile is skipped; any other failure
+//!   fails the step.
 //!
 //! Each step prints `ok <step>` or `fail <step>` and the script stops at the
-//! first failure with that step's exit code (64 arguments, 65 root, 66
-//! certificate files, 67 `nsenter` missing, 68 no Conscrypt folder, 69..73
-//! tmpfs set-up, 74 a system certificate holds one of our names, 75..79 file
-//! updates, 80 shell namespace, 81 zygote, 82 zygote64, 83 no zygote found,
-//! 84 app namespaces). A full run ends with `done`.
+//! first failure with that step's exit code: 64 arguments, 65 root, 66
+//! staging folder, 67 staging a file, 68 staged hash, 69 removing the pushed
+//! copy, 70 `nsenter` missing, 71 no Conscrypt folder, 72 label, 73..77
+//! tmpfs set-up, 78 a system certificate holds one of our names, 79..81 file
+//! updates, 82 copied hash, 83 labels, 84 list, 85 shell namespace, 86
+//! zygote, 87 zygote64, 88 no zygote found, 89 app namespaces. A full run
+//! ends with `done`.
 //!
 //! ## `status.sh` (`$1` marker, then the file names to check)
 //!
 //! Prints `tmpfs yes|no`, `ours <name>` per entry of the `ours` list,
 //! `system <name>` per file in the active store (Conscrypt from API 34),
-//! `same <name>` when that store's copy equals the pushed copy, `zygote
-//! <name>` when zygote's view of the store (`/proc/<pid>/root`) holds the
-//! same content, `user <name>` per file of the user store, then `end`. It
+//! `sha <name> <sha256>` for each checked name (and each of `ours`) in that
+//! store, `zsha <name> <sha256>` for the same in zygote's view of it
+//! (`/proc/<pid>/root`), `user <name>` per file of the user store, then
+//! `end`. The host compares the hashes with its identities' certificates. It
 //! prints `error root` or `error arguments` instead when it can't run.
 
 use crate::{CertError, IdentityStatus, subject_hash_old};
@@ -116,51 +132,72 @@ impl MountMode {
     }
 }
 
+/// A certificate as the device should hold it: its file name in the store
+/// and the SHA-256 (64 lower-hex digits) of its bytes ([`DeviceCert`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertRef {
+    pub file_name: String,
+    pub sha256: String,
+}
+
 /// What one install run should leave on a device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallPlan {
     pub mount: MountMode,
-    /// The certificate file names that should be installed (each pushed to
-    /// `/data/local/tmp/aemu-ca/` first); names of ours not in the list are
-    /// removed. Each must pass [`valid_cert_file_name`] (the script refuses
-    /// the run otherwise).
-    pub wanted: Vec<String>,
+    /// The certificates that should be installed (each pushed to
+    /// `/data/local/tmp/aemu-ca/` first, or still staged from an earlier
+    /// run); ours not in the list are removed. Each name must pass
+    /// [`valid_cert_file_name`] and each hash be 64 lower-hex digits (the
+    /// script refuses the run otherwise).
+    pub wanted: Vec<CertRef>,
 }
 
 /// The `adb shell` arguments of an install run:
-/// `["sh", "-c", INJECT_SH, "sh", <mode>, <marker>, <names...>]`.
+/// `["sh", "-c", INJECT_SH, "sh", <mode>, <marker>, <name>, <sha256>, ...]`.
 pub fn inject_args(plan: &InstallPlan, marker: &str) -> Vec<String> {
     let mut args: Vec<String> = ["sh", "-c", INJECT_SH, "sh", plan.mount.arg(), marker]
         .into_iter()
         .map(str::to_owned)
         .collect();
-    args.extend(plan.wanted.iter().cloned());
+    for cert in &plan.wanted {
+        args.push(cert.file_name.clone());
+        args.push(cert.sha256.clone());
+    }
     args
 }
+
+/// The step the script prints after a failure when it could not unmount the
+/// tmpfs it had just mounted.
+const ROLL_BACK_STEP: &str = "roll back";
 
 /// The steps an install run printed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InjectReport {
-    /// Each step's name and whether it succeeded, in order.
+    /// Each step's name and whether it succeeded, in order (a failed roll
+    /// back is the last entry, `("roll back", false)`).
     pub steps: Vec<(String, bool)>,
     /// The step that failed (the run stopped there).
     pub failed: Option<String>,
+    /// After the failure, the fresh tmpfs could not be unmounted: the
+    /// device may be left with an incomplete certificate store until reboot.
+    pub rollback_failed: bool,
 }
 
 /// Parses [`INJECT_SH`]'s output (marker already stripped): `ok <step>`
-/// lines, then either `fail <step>` or `done`. Anything else is an error.
+/// lines, then either `done` or `fail <step>` (optionally followed by
+/// `fail roll back`). Anything else is an error.
 pub fn parse_inject_output(out: &[u8]) -> Result<InjectReport, CertError> {
     let text = bounded_text(out, MAX_INJECT_OUTPUT, "install")?;
     let mut steps = Vec::new();
-    let mut failed = None;
-    let mut finished = false;
+    let mut failed: Option<String> = None;
+    let mut rollback_failed = false;
+    let mut done = false;
     for line in text.lines() {
-        // Nothing may follow `done` or a failure.
-        if finished || steps.len() >= MAX_STEPS {
+        if done || rollback_failed || steps.len() >= MAX_STEPS {
             return Err(odd("install"));
         }
-        if line == "done" {
-            finished = true;
+        if line == "done" && failed.is_none() {
+            done = true;
             continue;
         }
         let (ok, name) = match line.split_once(' ') {
@@ -171,24 +208,36 @@ pub fn parse_inject_output(out: &[u8]) -> Result<InjectReport, CertError> {
         if !valid_step_name(name) {
             return Err(odd("install"));
         }
-        steps.push((name.to_owned(), ok));
-        if !ok {
+        if failed.is_some() {
+            // Only a failed roll back may follow a failure.
+            if ok || name != ROLL_BACK_STEP {
+                return Err(odd("install"));
+            }
+            rollback_failed = true;
+        } else if !ok {
+            if name == ROLL_BACK_STEP {
+                return Err(odd("install"));
+            }
             failed = Some(name.to_owned());
-            finished = true;
         }
+        steps.push((name.to_owned(), ok));
     }
-    if !finished {
+    if !done && failed.is_none() {
         return Err(CertError::Parse(
             "The install script stopped before it finished".into(),
         ));
     }
-    Ok(InjectReport { steps, failed })
+    Ok(InjectReport {
+        steps,
+        failed,
+        rollback_failed,
+    })
 }
 
 /// The `adb shell` arguments of a status check:
 /// `["sh", "-c", STATUS_SH, "sh", <marker>, <names...>]`. `names` are the
-/// file names to compare with their pushed copies (the script also compares
-/// every name in its `ours` list).
+/// file names whose hashes to report (the script adds every name in its
+/// `ours` list).
 pub fn status_args(names: &[String], marker: &str) -> Vec<String> {
     let mut args: Vec<String> = ["sh", "-c", STATUS_SH, "sh", marker]
         .into_iter()
@@ -199,7 +248,8 @@ pub fn status_args(names: &[String], marker: &str) -> Vec<String> {
 }
 
 /// A device's certificate state as [`STATUS_SH`] reports it. Every name is a
-/// valid certificate file name (`<8 hex>.<digit>`), each listed once.
+/// valid certificate file name (`<8 hex>.<digit>`), each listed once; every
+/// hash is 64 lower-hex digits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeviceCertState {
     /// Our tmpfs is mounted over `/system/etc/security/cacerts`.
@@ -208,37 +258,33 @@ pub struct DeviceCertState {
     pub ours: Vec<String>,
     /// Every name in the active system store.
     pub system_names: Vec<String>,
-    /// Checked names that zygote's view of the store holds with the same
-    /// content as the pushed copy (what new apps will see).
-    pub zygote_names: Vec<String>,
     /// Every name in the user store (`/data/misc/user/0/cacerts-added`).
     pub user_names: Vec<String>,
-    /// Checked names whose copy in the system store equals the pushed copy.
-    pub same_content: Vec<String>,
+    /// `(name, sha256)` of the checked names in the system store.
+    pub store_sha256: Vec<(String, String)>,
+    /// `(name, sha256)` of the checked names in zygote's view of the store
+    /// (what new apps will see).
+    pub zygote_sha256: Vec<(String, String)>,
 }
 
 /// Parses [`STATUS_SH`]'s output (marker already stripped).
 pub fn parse_status(out: &[u8]) -> Result<DeviceCertState, CertError> {
     let text = bounded_text(out, MAX_STATUS_OUTPUT, "status")?;
     let mut lines = text.lines();
-    match lines.next() {
-        Some("error root") => {
-            return Err(CertError::Parse(
-                "The certificate check needs root on the device".into(),
-            ));
-        }
-        Some("error arguments") => {
-            return Err(CertError::Parse(
-                "The certificate check refused its arguments".into(),
-            ));
-        }
-        _ => {}
-    }
-    let mut lines = text.lines();
     let mut state = DeviceCertState {
         tmpfs: match lines.next() {
             Some("tmpfs yes") => true,
             Some("tmpfs no") => false,
+            Some("error root") => {
+                return Err(CertError::Parse(
+                    "The certificate check needs root on the device".into(),
+                ));
+            }
+            Some("error arguments") => {
+                return Err(CertError::Parse(
+                    "The certificate check refused its arguments".into(),
+                ));
+            }
             _ => return Err(odd("status")),
         },
         ..DeviceCertState::default()
@@ -252,18 +298,39 @@ pub fn parse_status(out: &[u8]) -> Result<DeviceCertState, CertError> {
             finished = true;
             continue;
         }
-        let Some((key, name)) = line.split_once(' ') else {
+        let mut words = line.split(' ');
+        let (Some(key), Some(name)) = (words.next(), words.next()) else {
             return Err(odd("status"));
         };
         if !valid_cert_file_name(name) {
             return Err(odd("status"));
         }
+        let hashes = match key {
+            "sha" => Some(&mut state.store_sha256),
+            "zsha" => Some(&mut state.zygote_sha256),
+            _ => None,
+        };
+        if let Some(hashes) = hashes {
+            let (Some(hash), None) = (words.next(), words.next()) else {
+                return Err(odd("status"));
+            };
+            if !valid_sha256(hash) {
+                return Err(odd("status"));
+            }
+            match hashes.iter().find(|(n, _)| n == name) {
+                Some((_, h)) if h != hash => return Err(odd("status")),
+                Some(_) => {}
+                None => hashes.push((name.to_owned(), hash.to_owned())),
+            }
+            continue;
+        }
+        if words.next().is_some() {
+            return Err(odd("status"));
+        }
         let list = match key {
             "ours" => &mut state.ours,
             "system" => &mut state.system_names,
-            "zygote" => &mut state.zygote_names,
             "user" => &mut state.user_names,
-            "same" => &mut state.same_content,
             _ => return Err(odd("status")),
         };
         if !list.iter().any(|x| x == name) {
@@ -308,64 +375,81 @@ pub enum CertCurrency {
     Foreign,
 }
 
-/// The device's trust in our certificates. `active_file` is the file name of
-/// the identity in use for this device; `known` maps the file names of every
-/// identity in the store to its status. A system name counts only when its
-/// content matches the pushed copy (`same_content`) and zygote's view holds
-/// it too; a user-store name counts by name (Android writes that copy
-/// itself, and the id in every subject makes names unique per identity).
-/// The active certificate wins; otherwise a revoked one is reported before a
-/// rotated one, then a foreign one.
+/// The device's trust in our certificates. `active` is the certificate of
+/// the identity in use for this device; `known` lists the certificates of
+/// every identity in the store with its status. A system certificate counts
+/// only when the store's copy and zygote's view both have its SHA-256; a
+/// user-store certificate counts by name (Android writes that copy itself,
+/// and the id in every subject makes names unique per identity). The active
+/// certificate wins; otherwise a revoked one is reported before a rotated
+/// one, then a foreign one (a name in `ours` that no identity has, present
+/// in both views).
 pub fn evaluate(
     state: &DeviceCertState,
-    active_file: &str,
-    known: &[(String, IdentityStatus)],
+    active: &CertRef,
+    known: &[(CertRef, IdentityStatus)],
 ) -> (CertStatus, CertCurrency) {
-    let has = |list: &[String], name: &str| list.iter().any(|x| x == name);
-    let trust = |name: &str| {
-        if has(&state.same_content, name)
-            && has(&state.system_names, name)
-            && has(&state.zygote_names, name)
+    let hash_of = |list: &[(String, String)], name: &str| {
+        list.iter().find(|(n, _)| n == name).map(|(_, h)| h.clone())
+    };
+    let in_system = |name: &str| state.system_names.iter().any(|x| x == name);
+    let trust = |cert: &CertRef| {
+        let name = cert.file_name.as_str();
+        let wanted = Some(cert.sha256.clone());
+        if in_system(name)
+            && hash_of(&state.store_sha256, name) == wanted
+            && hash_of(&state.zygote_sha256, name) == wanted
         {
             Some(TrustStore::System)
-        } else if has(&state.user_names, name) {
+        } else if state.user_names.iter().any(|x| x == name) {
             Some(TrustStore::User)
         } else {
             None
         }
     };
-    if let Some(store) = trust(active_file) {
+    if let Some(store) = trust(active) {
         return (CertStatus::Trusted(store), CertCurrency::Current);
     }
     for (wanted, currency) in [
         (IdentityStatus::Revoked, CertCurrency::Revoked),
         (IdentityStatus::Rotated, CertCurrency::Rotated),
     ] {
-        for (name, status) in known {
+        for (cert, status) in known {
             if *status == wanted
-                && let Some(store) = trust(name)
+                && let Some(store) = trust(cert)
             {
                 return (CertStatus::Trusted(store), currency);
             }
         }
     }
     for name in &state.ours {
-        if name != active_file
-            && !known.iter().any(|(k, _)| k == name)
-            && let Some(store) = trust(name)
+        let is_known = name == &active.file_name || known.iter().any(|(c, _)| &c.file_name == name);
+        let store = hash_of(&state.store_sha256, name);
+        if !is_known
+            && in_system(name)
+            && store.is_some()
+            && store == hash_of(&state.zygote_sha256, name)
         {
-            return (CertStatus::Trusted(store), CertCurrency::Foreign);
+            return (
+                CertStatus::Trusted(TrustStore::System),
+                CertCurrency::Foreign,
+            );
         }
     }
     (CertStatus::NotTrusted, CertCurrency::Current)
 }
 
-/// The device file name for a certificate with subject hash `hash`:
-/// `<hash>.0`, or the next free suffix when a system certificate that is not
-/// ours (not in `state.ours`) holds it. Our own earlier copy is never a
-/// collision, so re-applying keeps the name. When `.0` to `.9` are all
-/// taken, `<hash>.9` is returned and the install script refuses it.
+/// The device file name for a certificate with subject hash `hash` (8
+/// lower-hex digits, `subject_hash_old`): `<hash>.0`, or the next free
+/// suffix when a system certificate that is not ours (not in `state.ours`)
+/// holds it. Our own earlier copy is never a collision, so re-applying keeps
+/// the name. When `.0` to `.9` are all taken, `<hash>.9` is returned and the
+/// install script refuses it.
 pub fn cert_file_name(hash: &str, state: &DeviceCertState) -> String {
+    debug_assert!(
+        valid_cert_file_name(&format!("{hash}.0")),
+        "cert_file_name wants a subject hash (8 lower-hex digits)"
+    );
     let taken = |name: &str| {
         state.system_names.iter().any(|x| x == name) && !state.ours.iter().any(|x| x == name)
     };
@@ -379,19 +463,34 @@ pub fn cert_file_name(hash: &str, state: &DeviceCertState) -> String {
 /// 8 lower-hex digits, a dot and one digit.
 pub fn valid_cert_file_name(name: &str) -> bool {
     let b = name.as_bytes();
-    b.len() == 10
-        && b[..8]
-            .iter()
-            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        && b[8] == b'.'
-        && b[9].is_ascii_digit()
+    b.len() == 10 && is_lower_hex(&b[..8]) && b[8] == b'.' && b[9].is_ascii_digit()
+}
+
+/// A certificate checked for a device ([`device_cert`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCert {
+    /// `subject_hash_old`, for [`cert_file_name`].
+    pub subject_hash: String,
+    /// SHA-256 of `bytes`, 64 lower-hex digits.
+    pub sha256: String,
+    /// The bytes to push: the PEM block, ending in a newline.
+    pub bytes: Vec<u8>,
+}
+
+impl DeviceCert {
+    /// The [`CertRef`] of this certificate under `file_name`.
+    pub fn as_ref_named(&self, file_name: String) -> CertRef {
+        CertRef {
+            file_name,
+            sha256: self.sha256.clone(),
+        }
+    }
 }
 
 /// Checks a certificate before it is pushed to a device: exactly one PEM
 /// `CERTIFICATE` block (surrounding whitespace allowed), at most
-/// [`MAX_CERT_BYTES`], a valid X.509 CA certificate. Returns its
-/// `subject_hash_old` and the bytes to push (the block, ending in a newline).
-pub fn device_cert(pem: &[u8]) -> Result<(String, Vec<u8>), CertError> {
+/// [`MAX_CERT_BYTES`], a valid X.509 CA certificate.
+pub fn device_cert(pem: &[u8]) -> Result<DeviceCert, CertError> {
     let bad = || CertError::Parse("Not a single PEM CA certificate".into());
     if pem.len() > MAX_CERT_BYTES {
         return Err(bad());
@@ -411,10 +510,27 @@ pub fn device_cert(pem: &[u8]) -> Result<(String, Vec<u8>), CertError> {
     if !cert.is_ca() {
         return Err(bad());
     }
-    let hash = subject_hash_old(&block.contents)?;
+    let subject_hash = subject_hash_old(&block.contents)?;
     let mut bytes = text.as_bytes().to_vec();
     bytes.push(b'\n');
-    Ok((hash, bytes))
+    Ok(DeviceCert {
+        subject_hash,
+        sha256: sha256_hex(&bytes),
+        bytes,
+    })
+}
+
+/// SHA-256 of `bytes` as 64 lower-hex digits.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes))
+}
+
+fn valid_sha256(text: &str) -> bool {
+    text.len() == 64 && is_lower_hex(text.as_bytes())
+}
+
+fn is_lower_hex(bytes: &[u8]) -> bool {
+    bytes.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A step name as the install script prints it: 1 to 40 of `a-z`, `0-9`

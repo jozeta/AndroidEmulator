@@ -1,28 +1,84 @@
 # shellcheck shell=sh
 mode="${1:-}"; m="${2:-}"
 if [ $# -ge 2 ]; then shift 2; else set --; fi
-fresh=0; sdev=""; BO=--bind; kids=""; SRC=$SYS
-OURS="$D/ours"; B="$D/base"; CTX=u:object_r:system_file:s0
+PAIRS="$*"; names=""
+fresh=0; sdev=""; BO=--bind; kids=""; SRC=$SYS; CTX=""; CTXOPT=""
+OURS="$S/ours"; B="$S/base"
 end() { printf '%s' "$m"; exit "$1"; }
 fail() {
-  if [ "$fresh" = 1 ]; then umount "$SYS" >/dev/null 2>&1; fi
-  printf 'fail %s\n' "$2"; end "$1"
+  printf 'fail %s\n' "$2"
+  if [ "$fresh" = 1 ]; then
+    umount "$SYS" >/dev/null 2>&1 || printf 'fail roll back\n'
+  fi
+  end "$1"
 }
 step() {
-  _c=$1; _n=$2; shift 2
-  if "$@" >/dev/null 2>&1; then printf 'ok %s\n' "$_n"; else fail "$_c" "$_n"; fi
+  _sc=$1; _sn=$2; shift 2
+  if "$@" >/dev/null 2>&1; then printf 'ok %s\n' "$_sn"; else fail "$_sc" "$_sn"; fi
 }
 in_list() { _x=$1; shift; for _y; do [ "$_x" = "$_y" ] && return 0; done; return 1; }
 args_ok() {
   case "$mode" in classic|bind|rbind) ;; *) return 1;; esac
   [ -n "$m" ] || return 1
-  for _w; do valid "$_w" || return 1; done
+  [ $(($# % 2)) -eq 0 ] || return 1
+  while [ $# -gt 0 ]; do
+    valid "$1" || return 1
+    case "$2" in ""|*[!0-9a-f]*) return 1;; esac
+    [ ${#2} -eq 64 ] || return 1
+    names="$names $1"
+    shift 2
+  done
+}
+want_sha() {
+  _n=$1
+  # shellcheck disable=SC2086
+  set -- $PAIRS
+  while [ $# -gt 1 ]; do
+    if [ "$1" = "$_n" ]; then printf '%s' "$2"; return 0; fi
+    shift 2
+  done
+  return 1
 }
 is_root() { [ "$(id -u)" = 0 ]; }
-certs_ok() {
-  { [ -d "$D" ] && [ ! -L "$D" ]; } || return 1
-  { chown root:root "$D" && chmod 700 "$D"; } || return 1
-  for _w; do { [ -f "$D/$_w" ] && [ ! -L "$D/$_w" ] && [ -s "$D/$_w" ]; } || return 1; done
+staging() {
+  [ ! -L "$S" ] || return 1
+  if [ -e "$S" ]; then
+    [ -d "$S" ] || return 1
+  else
+    mkdir "$S" || return 1
+    { chown 0:0 "$S" && chmod 700 "$S"; } || return 1
+  fi
+  [ ! -L "$S" ] && [ "$(stat -c '%u %a' "$S")" = "0 700" ]
+}
+stage() {
+  for _w in $names; do
+    if [ -e "$P/$_w" ] || [ -L "$P/$_w" ]; then
+      { [ -f "$P/$_w" ] && [ ! -L "$P/$_w" ]; } || return 1
+      { cp "$P/$_w" "$S/.$_w.new" && chmod 600 "$S/.$_w.new" && mv -f "$S/.$_w.new" "$S/$_w"; } || return 1
+    fi
+    [ -f "$S/$_w" ] || return 1
+  done
+}
+staged_ok() {
+  for _w in $names; do
+    [ "$(sha "$S/$_w")" = "$(want_sha "$_w")" ] || { rm -f "$S/$_w"; return 1; }
+  done
+}
+unpush() { for _w in $names; do rm -f "$P/$_w" || return 1; done; }
+read_label() {
+  _l=$(stat -c %C "$SRC" 2>/dev/null) || _l=""
+  _t=${_l#u:object_r:}; _t=${_t%:s0}
+  case "$_l" in
+    u:object_r:*:s0) case "$_t" in ""|*[!a-z0-9_]*) _l="";; esac;;
+    *) _l="";;
+  esac
+  if [ -n "$_l" ]; then
+    CTX=$_l; CTXOPT=",context=$_l"
+  elif [ "$mode" = classic ]; then
+    CTX=u:object_r:system_file:s0
+  else
+    CTX=u:object_r:system_security_cacerts_file:s0
+  fi
 }
 unstale_here() {
   _k=0
@@ -47,25 +103,39 @@ write_list() {
   chmod 600 "$OURS.new" && mv -f "$OURS.new" "$OURS"
 }
 names_free() {
-  for _w; do
+  for _w in $names; do
     if [ -e "$SYS/$_w" ] || [ -L "$SYS/$_w" ]; then
-      in_list "$_w" $old || cmp -s "$D/$_w" "$SYS/$_w" || return 1
+      # shellcheck disable=SC2086
+      in_list "$_w" $old || cmp -s "$S/$_w" "$SYS/$_w" || return 1
     fi
   done
 }
 remove_old() {
   for _v in $old; do
-    in_list "$_v" "$@" || rm -f "$SYS/$_v" || return 1
+    # shellcheck disable=SC2086
+    in_list "$_v" $names || { rm -f "$SYS/$_v" "$S/$_v" || return 1; }
   done
 }
 copy_new() {
-  for _w; do
-    { cp "$D/$_w" "$SYS/.$_w.new" && mv -f "$SYS/.$_w.new" "$SYS/$_w"; } || return 1
+  for _w in $names; do
+    { cp "$S/$_w" "$SYS/.$_w.new" && mv -f "$SYS/.$_w.new" "$SYS/$_w"; } || return 1
   done
 }
+copied_ok() {
+  for _w in $names; do
+    [ "$(sha "$SYS/$_w")" = "$(want_sha "$_w")" ] || { rm -f "$SYS/$_w"; return 1; }
+  done
+}
+all_labelled() {
+  _ls=$(stat -c %C "$SYS" "$SYS"/* 2>/dev/null) || return 1
+  [ -n "$_ls" ] || return 1
+  for _l in $_ls; do [ "$_l" = "$CTX" ] || return 1; done
+}
 labels() {
-  { chown root:root "$SYS" && chmod 755 "$SYS" && chcon "$CTX" "$SYS"; } || return 1
-  chown root:root "$SYS"/* && chmod 644 "$SYS"/* && chcon "$CTX" "$SYS"/*
+  { chown 0:0 "$SYS" "$SYS"/* && chmod 755 "$SYS" && chmod 644 "$SYS"/*; } || return 1
+  all_labelled && return 0
+  chcon "$CTX" "$SYS" "$SYS"/* || return 1
+  all_labelled
 }
 bind_here() {
   [ "$(tdev "$MI" "$APEX")" = "$sdev" ] && return 0
@@ -86,19 +156,36 @@ bind_ns() {
   nsenter --mount="$_ns" -- mount "$BO" "$SYS" "$APEX" || return 1
   [ "$(tdev "$_mi" "$APEX")" = "$sdev" ]
 }
+bind_one() {
+  bind_ns "$1" && return 0
+  [ -d "$R/proc/$1" ] && return 1
+  return 0
+}
 bind_kids() {
   for _q; do
     num "$_q" || continue
-    bind_ns "$_q" || { [ -d "$R/proc/$_q" ] && return 1; }
+    bind_one "$_q" || return 1
+    _nm=$(tr '\000' '\n' < "$R/proc/$_q/cmdline" 2>/dev/null | head -n 1)
+    case "$_nm" in
+      *_zygote)
+        for _g in $(ps -o PID= -P "$_q" 2>/dev/null); do
+          num "$_g" || continue
+          bind_one "$_g" || return 1
+        done;;
+    esac
   done
   return 0
 }
 step 64 "check arguments" args_ok "$@"
 step 65 "check root" is_root
-step 66 "check certificates" certs_ok "$@"
+step 66 "prepare staging" staging
+step 67 "stage certificates" stage
+step 68 "check staged hashes" staged_ok
+step 69 "remove pushed copies" unpush
 if [ "$mode" != classic ]; then
-  step 67 "check nsenter" command -v nsenter
-  step 68 "check conscrypt" test -d "$APEX"
+  step 70 "check nsenter" command -v nsenter
+  step 71 "check conscrypt" test -d "$APEX"
+  SRC=$APEX
   if [ "$mode" = rbind ]; then BO=--rbind; fi
 fi
 old=""
@@ -106,32 +193,35 @@ if [ -f "$OURS" ] && [ ! -L "$OURS" ]; then
   while read -r _o; do valid "$_o" && old="$old $_o"; done < "$OURS"
 fi
 sdev=$(tdev "$MI" "$SYS")
-if [ -z "$sdev" ] && [ $# -eq 0 ]; then printf 'done\n'; end 0; fi
+if [ -z "$sdev" ] && [ -z "$names" ]; then printf 'done\n'; end 0; fi
+step 72 "read label" read_label
 if [ -z "$sdev" ]; then
   if [ "$mode" != classic ]; then
-    SRC=$APEX
-    step 69 "unmount stale copy" unstale_here
+    step 73 "unmount stale copy" unstale_here
   fi
-  step 70 "copy system certificates" seed_copy
-  step 71 "mount tmpfs" mount -t tmpfs tmpfs "$SYS"
+  step 74 "copy system certificates" seed_copy
+  step 75 "mount tmpfs" mount -t tmpfs -o "mode=0755,uid=0,gid=0$CTXOPT" tmpfs "$SYS"
   fresh=1
-  step 72 "restore system certificates" seed_restore
+  step 76 "restore system certificates" seed_restore
   sdev=$(tdev "$MI" "$SYS")
-  step 73 "check tmpfs" test -n "$sdev"
+  step 77 "check tmpfs" test -n "$sdev"
   old=""
 fi
-step 74 "check free names" names_free "$@"
-step 75 "update list" write_list $old "$@"
-step 76 "remove old certificates" remove_old "$@"
-step 77 "copy certificates" copy_new "$@"
-step 78 "set labels" labels
+step 78 "check free names" names_free
+# shellcheck disable=SC2086
+step 79 "update list" write_list $old $names
+step 80 "remove old certificates" remove_old
+step 81 "copy certificates" copy_new
+step 82 "check copied hashes" copied_ok
+step 83 "set labels" labels
 fresh=0
-step 79 "write list" write_list "$@"
+# shellcheck disable=SC2086
+step 84 "write list" write_list $names
 if [ "$mode" != classic ]; then
-  step 80 "bind shell" bind_here
+  step 85 "bind shell" bind_here
   zs=0
   for z in zygote zygote64; do
-    zc=81; [ "$z" = zygote64 ] && zc=82
+    zc=86; [ "$z" = zygote64 ] && zc=87
     for p in $(pidof "$z" 2>/dev/null); do
       num "$p" || continue
       zs=1
@@ -139,8 +229,9 @@ if [ "$mode" != classic ]; then
       kids="$kids $(ps -o PID= -P "$p" 2>/dev/null)"
     done
   done
-  step 83 "find zygote" test "$zs" = 1
-  step 84 "bind apps" bind_kids $kids
+  step 88 "find zygote" test "$zs" = 1
+  # shellcheck disable=SC2086
+  step 89 "bind apps" bind_kids $kids
 fi
 printf 'done\n'
 end 0

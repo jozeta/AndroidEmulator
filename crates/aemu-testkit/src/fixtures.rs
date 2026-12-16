@@ -307,6 +307,11 @@ pub fn backup_fixture(compressed: bool) -> Vec<u8> {
     backup_of(&backup_fixture_tar(), compressed)
 }
 
+/// SHA-256 of the test CA file (`aemu-certs` `tests/data/fixture-ca.crt`),
+/// whose device file name is `92fe6ff2.0`.
+pub const FIXTURE_CA_SHA256: &str =
+    "489d1ae47b5a5860f5f9515ec4703d55cfacbf8eaee6f93c2a0d947350e70880";
+
 /// `aemu-certs` `status.sh` output (marker already stripped) on an API 36
 /// device before injection: the Conscrypt store, nothing of ours.
 pub const CERT_STATUS_API36_FRESH: &str = "\
@@ -317,40 +322,35 @@ end
 ";
 
 /// `status.sh` on an API 36 device after `92fe6ff2.0` was injected: our
-/// tmpfs, our list, the same content in the Conscrypt store and in
-/// zygote's view.
+/// tmpfs, our list, and the SHA-256 of the copy in the Conscrypt store and
+/// in zygote's view.
 pub const CERT_STATUS_API36_INJECTED: &str = "\
 tmpfs yes
 ours 92fe6ff2.0
 system 00673b5b.0
 system 04f60c28.0
 system 92fe6ff2.0
-same 92fe6ff2.0
-zygote 92fe6ff2.0
+sha 92fe6ff2.0 489d1ae47b5a5860f5f9515ec4703d55cfacbf8eaee6f93c2a0d947350e70880
+zsha 92fe6ff2.0 489d1ae47b5a5860f5f9515ec4703d55cfacbf8eaee6f93c2a0d947350e70880
 end
 ";
 
 /// `status.sh` on an API 33 device (classic `/system/etc/security/cacerts`)
 /// after `92fe6ff2.0` was injected.
-pub const CERT_STATUS_API33_INJECTED: &str = "\
-tmpfs yes
-ours 92fe6ff2.0
-system 00673b5b.0
-system 04f60c28.0
-system 92fe6ff2.0
-same 92fe6ff2.0
-zygote 92fe6ff2.0
-end
-";
+pub const CERT_STATUS_API33_INJECTED: &str = CERT_STATUS_API36_INJECTED;
 
 /// `inject.sh` output (marker stripped) of a first injection on an API 36
 /// device (`rbind` mode, one zygote64).
 pub const INJECT_OUT_API36_OK: &str = "\
 ok check arguments
 ok check root
-ok check certificates
+ok prepare staging
+ok stage certificates
+ok check staged hashes
+ok remove pushed copies
 ok check nsenter
 ok check conscrypt
+ok read label
 ok unmount stale copy
 ok copy system certificates
 ok mount tmpfs
@@ -360,6 +360,7 @@ ok check free names
 ok update list
 ok remove old certificates
 ok copy certificates
+ok check copied hashes
 ok set labels
 ok write list
 ok bind shell
@@ -373,9 +374,13 @@ done
 pub const INJECT_OUT_NSENTER_FAILED: &str = "\
 ok check arguments
 ok check root
-ok check certificates
+ok prepare staging
+ok stage certificates
+ok check staged hashes
+ok remove pushed copies
 ok check nsenter
 ok check conscrypt
+ok read label
 ok unmount stale copy
 ok copy system certificates
 ok mount tmpfs
@@ -385,6 +390,7 @@ ok check free names
 ok update list
 ok remove old certificates
 ok copy certificates
+ok check copied hashes
 ok set labels
 ok write list
 ok bind shell

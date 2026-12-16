@@ -1,19 +1,31 @@
 use super::*;
 use aemu_testkit::fixtures::{
     CERT_STATUS_API33_INJECTED, CERT_STATUS_API36_FRESH, CERT_STATUS_API36_INJECTED,
-    INJECT_OUT_API36_OK, INJECT_OUT_NSENTER_FAILED,
+    FIXTURE_CA_SHA256, INJECT_OUT_API36_OK, INJECT_OUT_NSENTER_FAILED,
 };
 
 /// The file name of the test CA (`tests/data/fixture-ca.crt`).
 const OURS: &str = "92fe6ff2.0";
 const FIXTURE: &str = include_str!("../../tests/data/fixture-ca.crt");
+const OTHER_SHA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
 fn state(text: &str) -> DeviceCertState {
     parse_status(text.as_bytes()).unwrap()
 }
 
-fn known(list: &[(&str, IdentityStatus)]) -> Vec<(String, IdentityStatus)> {
-    list.iter().map(|(n, s)| ((*n).to_owned(), *s)).collect()
+fn cref(name: &str, sha: &str) -> CertRef {
+    CertRef {
+        file_name: name.to_owned(),
+        sha256: sha.to_owned(),
+    }
+}
+
+fn ours_ref() -> CertRef {
+    cref(OURS, FIXTURE_CA_SHA256)
+}
+
+fn known(list: &[(CertRef, IdentityStatus)]) -> Vec<(CertRef, IdentityStatus)> {
+    list.to_vec()
 }
 
 #[test]
@@ -34,15 +46,18 @@ fn mount_mode_by_api_level() {
 
 #[test]
 fn inject_args_pass_names_as_arguments_only() {
-    let names = vec![OURS.to_owned(), "0badc0de.1".to_owned()];
+    let wanted = vec![ours_ref(), cref("0badc0de.1", OTHER_SHA)];
     let plan = InstallPlan {
         mount: MountMode::ApexRbind,
-        wanted: names.clone(),
+        wanted: wanted.clone(),
     };
     let args = inject_args(&plan, "5eed5eed5eed5eed");
     assert_eq!(args[..4], ["sh", "-c", INJECT_SH, "sh"]);
     assert_eq!(args[4..6], ["rbind", "5eed5eed5eed5eed"]);
-    assert_eq!(args[6..], names[..]);
+    assert_eq!(
+        args[6..],
+        [OURS, FIXTURE_CA_SHA256, "0badc0de.1", OTHER_SHA]
+    );
     for mode in [MountMode::ClassicTmpfs, MountMode::ApexBind] {
         let plan = InstallPlan {
             mount: mode,
@@ -50,13 +65,14 @@ fn inject_args_pass_names_as_arguments_only() {
         };
         assert_eq!(inject_args(&plan, "m")[4], mode.arg());
     }
+    let names = vec![OURS.to_owned(), "0badc0de.1".to_owned()];
     let status = status_args(&names, "5eed5eed5eed5eed");
     assert_eq!(
         status[..5],
         ["sh", "-c", STATUS_SH, "sh", "5eed5eed5eed5eed"]
     );
     assert_eq!(status[5..], names[..]);
-    for value in names.iter().map(String::as_str).chain(["5eed"]) {
+    for value in [OURS, "0badc0de", "5eed", FIXTURE_CA_SHA256, OTHER_SHA] {
         assert!(!INJECT_SH.contains(value), "{value}");
         assert!(!STATUS_SH.contains(value), "{value}");
     }
@@ -69,13 +85,23 @@ fn inject_args_pass_names_as_arguments_only() {
 fn parse_reports_each_step() {
     let report = parse_inject_output(INJECT_OUT_API36_OK.as_bytes()).unwrap();
     assert_eq!(report.failed, None);
-    assert_eq!(report.steps.len(), 20);
+    assert_eq!(report.steps.len(), 25);
     assert!(report.steps.iter().all(|(_, ok)| *ok));
     assert_eq!(report.steps[0], ("check arguments".to_owned(), true));
-    assert_eq!(report.steps[19], ("bind apps".to_owned(), true));
-    // A run that only had to remove nothing prints just `done`.
+    assert_eq!(report.steps[24], ("bind apps".to_owned(), true));
+    // A run that had nothing to do prints just `done`.
     let empty = parse_inject_output(b"done\n").unwrap();
     assert!(empty.steps.is_empty() && empty.failed.is_none());
+}
+
+#[test]
+fn a_failed_roll_back_is_reported_after_the_failed_step() {
+    let report = parse_inject_output(b"ok check root\nfail set labels\nfail roll back\n").unwrap();
+    assert_eq!(report.failed.as_deref(), Some("set labels"));
+    assert_eq!(report.steps.last(), Some(&("roll back".to_owned(), false)));
+    assert!(report.rollback_failed);
+    let plain = parse_inject_output(INJECT_OUT_NSENTER_FAILED.as_bytes()).unwrap();
+    assert!(!plain.rollback_failed);
 }
 
 #[test]
@@ -85,6 +111,9 @@ fn hostile_inject_output_is_refused() {
         b"ok check root\n",
         b"ok check root\nhello\ndone\n",
         b"fail bind zygote\nok bind apps\n",
+        b"fail bind zygote\nfail roll back\nfail roll back\n",
+        b"fail roll back\n",
+        b"fail x\nfail y\n",
         b"done\nok check root\n",
         b"done\ndone\n",
         b"ok \n done\n",
@@ -117,33 +146,41 @@ fn script_reports_the_failed_step() {
 fn status_parses_the_fixtures() {
     let fresh = state(CERT_STATUS_API36_FRESH);
     assert!(!fresh.tmpfs);
-    assert!(fresh.ours.is_empty() && fresh.same_content.is_empty());
+    assert!(fresh.ours.is_empty() && fresh.store_sha256.is_empty());
     assert_eq!(fresh.system_names, ["00673b5b.0", "04f60c28.0"]);
     let injected = state(CERT_STATUS_API36_INJECTED);
     assert!(injected.tmpfs);
     assert_eq!(injected.ours, [OURS]);
-    assert_eq!(injected.same_content, [OURS]);
-    assert_eq!(injected.zygote_names, [OURS]);
+    let pair = vec![(OURS.to_owned(), FIXTURE_CA_SHA256.to_owned())];
+    assert_eq!(injected.store_sha256, pair);
+    assert_eq!(injected.zygote_sha256, pair);
     assert!(injected.user_names.is_empty());
     // Repeated lines are kept once.
-    let twice = state("tmpfs yes\nsame 92fe6ff2.0\nsame 92fe6ff2.0\nend\n");
-    assert_eq!(twice.same_content, [OURS]);
+    let line = format!("sha {OURS} {FIXTURE_CA_SHA256}\n");
+    let twice = state(&format!("tmpfs yes\n{line}{line}end\n"));
+    assert_eq!(twice.store_sha256, pair);
 }
 
 #[test]
 fn hostile_status_output_is_refused() {
+    let h = FIXTURE_CA_SHA256;
     for bad in [
-        "",
-        "tmpfs yes\n",
-        "system 00673b5b.0\nend\n",
-        "tmpfs maybe\nend\n",
-        "tmpfs yes\nsystem ../../x\nend\n",
-        "tmpfs yes\nsystem 00673B5B.0\nend\n",
-        "tmpfs yes\nsystem 00673b5b.10\nend\n",
-        "tmpfs yes\nother 00673b5b.0\nend\n",
-        "tmpfs yes\nend\nsystem 00673b5b.0\n",
-        "tmpfs yes\ntmpfs no\nend\n",
-        "tmpfs yes\nsystem 00673b5b.0 x\nend\n",
+        String::new(),
+        "tmpfs yes\n".into(),
+        "system 00673b5b.0\nend\n".into(),
+        "tmpfs maybe\nend\n".into(),
+        "tmpfs yes\nsystem ../../x\nend\n".into(),
+        "tmpfs yes\nsystem 00673B5B.0\nend\n".into(),
+        "tmpfs yes\nsystem 00673b5b.10\nend\n".into(),
+        "tmpfs yes\nother 00673b5b.0\nend\n".into(),
+        "tmpfs yes\nend\nsystem 00673b5b.0\n".into(),
+        "tmpfs yes\ntmpfs no\nend\n".into(),
+        "tmpfs yes\nsystem 00673b5b.0 x\nend\n".into(),
+        format!("tmpfs yes\nsha {OURS}\nend\n"),
+        format!("tmpfs yes\nsha {OURS} {}\nend\n", &h[..63]),
+        format!("tmpfs yes\nsha {OURS} {}\nend\n", h.to_uppercase()),
+        format!("tmpfs yes\nzsha {OURS} {h} x\nend\n"),
+        format!("tmpfs yes\nsha {OURS} {h}\nsha {OURS} {OTHER_SHA}\nend\n"),
     ] {
         assert!(
             matches!(parse_status(bad.as_bytes()), Err(CertError::Parse(_))),
@@ -160,7 +197,11 @@ fn hostile_status_output_is_refused() {
 fn evaluate_fresh_is_not_trusted() {
     let st = state(CERT_STATUS_API36_FRESH);
     assert_eq!(
-        evaluate(&st, OURS, &known(&[(OURS, IdentityStatus::Active)])),
+        evaluate(
+            &st,
+            &ours_ref(),
+            &known(&[(ours_ref(), IdentityStatus::Active)])
+        ),
         (CertStatus::NotTrusted, CertCurrency::Current)
     );
 }
@@ -171,8 +212,8 @@ fn evaluate_injected_is_system_current() {
         assert_eq!(
             evaluate(
                 &state(text),
-                OURS,
-                &known(&[(OURS, IdentityStatus::Active)])
+                &ours_ref(),
+                &known(&[(ours_ref(), IdentityStatus::Active)])
             ),
             (
                 CertStatus::Trusted(TrustStore::System),
@@ -185,67 +226,73 @@ fn evaluate_injected_is_system_current() {
 #[test]
 fn evaluate_rotated_cert_present_is_rotated() {
     let st = state(CERT_STATUS_API36_INJECTED);
-    let new = "1234abcd.0";
+    let new = cref("1234abcd.0", OTHER_SHA);
     let list = known(&[
-        (new, IdentityStatus::Active),
-        (OURS, IdentityStatus::Rotated),
+        (new.clone(), IdentityStatus::Active),
+        (ours_ref(), IdentityStatus::Rotated),
     ]);
     assert_eq!(
-        evaluate(&st, new, &list),
+        evaluate(&st, &new, &list),
         (
             CertStatus::Trusted(TrustStore::System),
             CertCurrency::Rotated
         )
     );
     let revoked = known(&[
-        (new, IdentityStatus::Active),
-        (OURS, IdentityStatus::Revoked),
+        (new.clone(), IdentityStatus::Active),
+        (ours_ref(), IdentityStatus::Revoked),
     ]);
     assert_eq!(
-        evaluate(&st, new, &revoked),
+        evaluate(&st, &new, &revoked),
         (
             CertStatus::Trusted(TrustStore::System),
             CertCurrency::Revoked
         )
     );
-    // Ours by name, but unknown to this data folder.
+    // Ours by the device's list, but unknown to this data folder.
     assert_eq!(
-        evaluate(&st, new, &known(&[(new, IdentityStatus::Active)])),
+        evaluate(&st, &new, &known(&[(new.clone(), IdentityStatus::Active)])),
         (
             CertStatus::Trusted(TrustStore::System),
             CertCurrency::Foreign
         )
     );
-    // The name alone counts for nothing: the content must match the pushed
-    // copy.
-    let mut other_content = st.clone();
-    other_content.same_content.clear();
+    // The name alone counts for nothing: the hash must be the identity's.
+    let wrong = cref(OURS, OTHER_SHA);
     assert_eq!(
         evaluate(
-            &other_content,
-            OURS,
-            &known(&[(OURS, IdentityStatus::Active)])
+            &st,
+            &wrong,
+            &known(&[(wrong.clone(), IdentityStatus::Active)])
         ),
         (CertStatus::NotTrusted, CertCurrency::Current)
     );
-    // Not in zygote's view: new apps would not trust it.
+    // Not (or not the same) in zygote's view: new apps would not trust it.
     let mut not_in_zygote = st.clone();
-    not_in_zygote.zygote_names.clear();
-    assert_eq!(
-        evaluate(
-            &not_in_zygote,
-            OURS,
-            &known(&[(OURS, IdentityStatus::Active)])
-        ),
-        (CertStatus::NotTrusted, CertCurrency::Current)
-    );
+    not_in_zygote.zygote_sha256.clear();
+    let mut other_in_zygote = st.clone();
+    other_in_zygote.zygote_sha256 = vec![(OURS.to_owned(), OTHER_SHA.to_owned())];
+    for s in [not_in_zygote, other_in_zygote] {
+        assert_eq!(
+            evaluate(
+                &s,
+                &ours_ref(),
+                &known(&[(ours_ref(), IdentityStatus::Active)])
+            ),
+            (CertStatus::NotTrusted, CertCurrency::Current)
+        );
+    }
 }
 
 #[test]
 fn evaluate_user_store_only_is_user() {
     let st = state("tmpfs no\nsystem 00673b5b.0\nuser 92fe6ff2.0\nend\n");
     assert_eq!(
-        evaluate(&st, OURS, &known(&[(OURS, IdentityStatus::Active)])),
+        evaluate(
+            &st,
+            &ours_ref(),
+            &known(&[(ours_ref(), IdentityStatus::Active)])
+        ),
         (CertStatus::Trusted(TrustStore::User), CertCurrency::Current)
     );
 }
@@ -269,16 +316,21 @@ fn own_cert_is_not_a_collision_on_reapply() {
 }
 
 #[test]
+#[should_panic(expected = "subject hash")]
+#[cfg(debug_assertions)]
+fn cert_file_name_wants_a_subject_hash() {
+    cert_file_name("../x", &DeviceCertState::default());
+}
+
+#[test]
 fn device_cert_accepts_one_pem_ca_certificate() {
-    let (hash, bytes) = device_cert(FIXTURE.as_bytes()).unwrap();
-    assert_eq!(hash, "92fe6ff2");
-    assert!(bytes.starts_with(b"-----BEGIN CERTIFICATE-----\n"));
-    assert!(bytes.ends_with(b"-----END CERTIFICATE-----\n"));
+    let cert = device_cert(FIXTURE.as_bytes()).unwrap();
+    assert_eq!(cert.subject_hash, "92fe6ff2");
+    assert_eq!(cert.sha256, FIXTURE_CA_SHA256);
+    assert_eq!(cert.bytes, FIXTURE.as_bytes());
     assert_eq!(
-        device_cert(format!("\n{FIXTURE}\n\n").as_bytes())
-            .unwrap()
-            .1,
-        bytes
+        device_cert(format!("\n{FIXTURE}\n\n").as_bytes()).unwrap(),
+        cert
     );
     let key = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIA==\n-----END PRIVATE KEY-----\n"; // secret-scan:allow
     for bad in [
@@ -297,9 +349,9 @@ fn device_cert_accepts_one_pem_ca_certificate() {
 
 /// Runs the scripts under the host `sh` against a temporary root (the
 /// `sh-test` hook) with stub `mount`, `umount`, `nsenter`, `chcon`, `chown`,
-/// `id`, `pidof` and `ps` that log their calls and keep fake `mountinfo`
-/// files. zygote64 is pid 100, its children 101 (running) and 102 (exited
-/// meanwhile: no `/proc/102`).
+/// `stat`, `sha256sum`, `id`, `pidof` and `ps` that log their calls and keep
+/// fake `mountinfo` files and labels. zygote64 is pid 100, its children 101
+/// (running) and 102 (exited meanwhile: no `/proc/102`).
 #[cfg(unix)]
 mod script {
     use super::*;
@@ -310,12 +362,20 @@ mod script {
     const ROOT_MOUNT: &str = "20 1 253:0 / / ro - ext4 /dev/block/dm-0 ro\n";
     const SYS: &str = "/system/etc/security/cacerts";
     const APEX: &str = "/apex/com.android.conscrypt/cacerts";
+    const PUSHED: &str = "/data/local/tmp/aemu-ca";
+    const STAGING: &str = "/dev/aemu-ca";
+    const CACERTS_LABEL: &str = "u:object_r:system_security_cacerts_file:s0";
+
+    fn sha_of(body: &str) -> String {
+        sha256_hex(body.as_bytes())
+    }
 
     pub(super) struct Device {
         _tmp: tempfile::TempDir,
         root: PathBuf,
         stubs: PathBuf,
         log: PathBuf,
+        state: PathBuf,
         env: Vec<(String, String)>,
     }
 
@@ -326,6 +386,7 @@ mod script {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().join("root");
             let stubs = tmp.path().join("stubs");
+            let state = tmp.path().join("state");
             let log = tmp.path().join("calls.log");
             let sys = root.join(&SYS[1..]);
             std::fs::create_dir_all(&sys).unwrap();
@@ -343,14 +404,17 @@ mod script {
                 std::fs::write(dir.join("mountinfo"), ROOT_MOUNT).unwrap();
             }
             std::os::unix::fs::symlink(&root, root.join("proc/100/root")).unwrap();
-            std::fs::create_dir_all(root.join("data/local/tmp/aemu-ca")).unwrap();
+            std::fs::create_dir_all(root.join(&PUSHED[1..])).unwrap();
+            std::fs::create_dir_all(root.join("dev")).unwrap();
             std::fs::create_dir_all(&stubs).unwrap();
+            std::fs::create_dir_all(&state).unwrap();
             write_stubs(&stubs);
             Device {
                 _tmp: tmp,
                 root,
                 stubs,
                 log,
+                state,
                 env: Vec::new(),
             }
         }
@@ -369,13 +433,16 @@ mod script {
             format!("{}{p}", self.root.display())
         }
 
-        pub(super) fn push(&self, name: &str, body: &str) {
-            std::fs::write(self.path("/data/local/tmp/aemu-ca").join(name), body).unwrap();
+        /// Pushes `body` as `name` and returns its SHA-256.
+        pub(super) fn push(&self, name: &str, body: &str) -> String {
+            std::fs::write(self.path(PUSHED).join(name), body).unwrap();
+            sha_of(body)
         }
 
         pub(super) fn add_mount(&self, pid: &str, line: &str) {
             let p = self.path(&format!("/proc/{pid}/mountinfo"));
-            let mut text = std::fs::read_to_string(&p).unwrap();
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut text = std::fs::read_to_string(&p).unwrap_or_default();
             text.push_str(line);
             std::fs::write(p, text).unwrap();
         }
@@ -393,6 +460,7 @@ mod script {
                 .args(args)
                 .env("AEMU_ROOT", &self.root)
                 .env("STUB_LOG", &self.log)
+                .env("STUB_DIR", &self.state)
                 .env("PATH", path)
                 .envs(self.env.iter().map(|(k, v)| (k, v)))
                 .output()
@@ -405,9 +473,12 @@ mod script {
             (body, out.status.code().unwrap_or(-1))
         }
 
-        pub(super) fn inject(&self, mode: &str, names: &[&str]) -> (String, i32) {
+        /// Runs `inject.sh` with `(name, sha256)` pairs.
+        pub(super) fn inject(&self, mode: &str, certs: &[(&str, &str)]) -> (String, i32) {
             let mut args = vec![mode, "MARK"];
-            args.extend_from_slice(names);
+            for (n, h) in certs {
+                args.extend([*n, *h]);
+            }
             self.run("sh-test", INJECT_SH, &args)
         }
 
@@ -435,8 +506,12 @@ mod script {
             names
         }
 
+        pub(super) fn read(&self, device_path: &str) -> String {
+            std::fs::read_to_string(self.path(device_path)).unwrap()
+        }
+
         pub(super) fn ours(&self) -> String {
-            std::fs::read_to_string(self.path("/data/local/tmp/aemu-ca/ours")).unwrap()
+            self.read(&format!("{STAGING}/ours"))
         }
     }
 
@@ -449,9 +524,13 @@ mod script {
             &format!(
                 r#"echo "mount $* ns=${{AEMU_NS:-self}}" >> "$STUB_LOG"
 {mi}
+for t; do :; done
 case "$1" in
-  -t) echo "90 1 0:99 / $4 rw - tmpfs tmpfs rw" >> "$mi";;
-  --bind|--rbind) echo "91 1 0:99 / $3 rw - tmpfs tmpfs rw" >> "$mi";;
+  -t)
+    touch "$STUB_DIR/mounted"
+    case "$4" in *context=*) echo "${{4##*context=}}" > "$STUB_DIR/label";; esac
+    echo "90 1 0:99 / $t rw - tmpfs tmpfs rw" >> "$mi";;
+  --bind|--rbind) echo "91 1 0:99 / $t rw - tmpfs tmpfs rw" >> "$mi";;
 esac"#
             ),
         );
@@ -460,6 +539,7 @@ esac"#
             "umount",
             &format!(
                 r#"echo "umount $* ns=${{AEMU_NS:-self}}" >> "$STUB_LOG"
+[ -z "${{UMOUNT_FAIL:-}}" ] || exit 1
 {mi}
 for t; do :; done
 grep -v " $t " "$mi" > "$mi.tmp"; mv "$mi.tmp" "$mi""#
@@ -477,9 +557,50 @@ AEMU_NS=$p exec "$@""#,
         write_script(
             dir,
             "chcon",
-            r#"echo "chcon $*" >> "$STUB_LOG"; [ -z "${CHCON_FAIL:-}" ]"#,
+            r#"echo "chcon $*" >> "$STUB_LOG"
+[ -z "${CHCON_FAIL:-}" ] || exit 1
+echo "$1" > "$STUB_DIR/label""#,
         );
         write_script(dir, "chown", r#"echo "chown $*" >> "$STUB_LOG""#);
+        // `stat -c %C`: labels of the tmpfs (after mount: tmpfs until
+        // labelled) or $STAT_CONTEXT ("FAIL": stat fails). `stat -c '%u %a'`:
+        // uid 0 unless the path is in $STAT_NONROOT, the real mode.
+        write_script(
+            dir,
+            "stat",
+            r#"echo "stat $*" >> "$STUB_LOG"
+fmt=$2; shift 2
+for p; do
+  case "$fmt" in
+    %C)
+      case "$p" in
+        */system/etc/security/cacerts*)
+          if [ -f "$STUB_DIR/mounted" ]; then
+            if [ -f "$STUB_DIR/label" ]; then cat "$STUB_DIR/label"; else echo u:object_r:tmpfs:s0; fi
+            continue
+          fi;;
+      esac
+      c=${STAT_CONTEXT:-u:object_r:system_security_cacerts_file:s0}
+      [ "$c" = FAIL ] && exit 1
+      echo "$c";;
+    "%u %a")
+      u=0
+      case " ${STAT_NONROOT:-} " in *" $p "*) u=2000;; esac
+      a=$(/usr/bin/stat -c %a "$p" 2>/dev/null || /usr/bin/stat -f %Lp "$p") || exit 1
+      echo "$u $a";;
+    *) exit 1;;
+  esac
+done"#,
+        );
+        // Real SHA-256, except a fake one for paths matching $SHA_BAD.
+        write_script(
+            dir,
+            "sha256sum",
+            r#"for p; do :; done
+case "$p" in ${SHA_BAD:-/nonexistent/*}) echo "0000000000000000000000000000000000000000000000000000000000000000  $p"; exit 0;; esac
+for b in /usr/bin/sha256sum /sbin/sha256sum /bin/sha256sum; do [ -x "$b" ] && exec "$b" "$@"; done
+exec shasum -a 256 "$@""#,
+        );
         write_script(dir, "id", "echo 0");
         write_script(
             dir,
@@ -489,7 +610,10 @@ AEMU_NS=$p exec "$@""#,
         write_script(
             dir,
             "ps",
-            r#"[ "$4" = 100 ] && printf '  PID\n  101\n  102\n'"#,
+            r#"case "$4" in
+  100) printf '  PID\n  101\n  102\n';;
+  101) printf '  103\n  104\n';;
+esac"#,
         );
     }
 
@@ -500,20 +624,27 @@ AEMU_NS=$p exec "$@""#,
             .collect()
     }
 
+    /// A device with the test CA pushed; returns it and the CA's pair.
+    fn pushed(apex: bool) -> Device {
+        let dev = Device::new(apex);
+        assert_eq!(dev.push(OURS, FIXTURE), FIXTURE_CA_SHA256);
+        dev
+    }
+
+    const FX: (&str, &str) = (OURS, FIXTURE_CA_SHA256);
+
     #[test]
     fn inject_fixtures_match_the_script() {
-        let dev = Device::new(true);
-        dev.push(OURS, FIXTURE);
+        let dev = pushed(true);
         assert_eq!(
-            dev.inject("rbind", &[OURS]),
+            dev.inject("rbind", &[FX]),
             (INJECT_OUT_API36_OK.to_owned(), 0)
         );
-        let mut failing = Device::new(true);
+        let mut failing = pushed(true);
         failing.set("NSENTER_FAIL", "100");
-        failing.push(OURS, FIXTURE);
         assert_eq!(
-            failing.inject("rbind", &[OURS]),
-            (INJECT_OUT_NSENTER_FAILED.to_owned(), 82)
+            failing.inject("rbind", &[FX]),
+            (INJECT_OUT_NSENTER_FAILED.to_owned(), 87)
         );
     }
 
@@ -522,26 +653,26 @@ AEMU_NS=$p exec "$@""#,
         let dev = Device::new(true);
         assert_eq!(dev.status(&[OURS]), CERT_STATUS_API36_FRESH);
         dev.push(OURS, FIXTURE);
-        assert_eq!(dev.inject("rbind", &[OURS]).1, 0);
+        assert_eq!(dev.inject("rbind", &[FX]).1, 0);
         assert_eq!(dev.status(&[OURS]), CERT_STATUS_API36_INJECTED);
-        let classic = Device::new(false);
-        classic.push(OURS, FIXTURE);
-        assert_eq!(classic.inject("classic", &[OURS]).1, 0);
+        let classic = pushed(false);
+        assert_eq!(classic.inject("classic", &[FX]).1, 0);
         assert_eq!(classic.status(&[OURS]), CERT_STATUS_API33_INJECTED);
     }
 
     #[test]
     fn first_injection_mounts_once_and_binds_every_namespace() {
-        let dev = Device::new(true);
-        dev.push(OURS, FIXTURE);
-        assert_eq!(dev.inject("rbind", &[OURS]).1, 0);
+        let dev = pushed(true);
+        assert_eq!(dev.inject("rbind", &[FX]).1, 0);
         let calls = dev.calls();
         let sys = dev.rooted(SYS);
         let apex = dev.rooted(APEX);
         assert_eq!(
             mounts(&calls),
             [
-                format!("mount -t tmpfs tmpfs {sys} ns=self"),
+                format!(
+                    "mount -t tmpfs -o mode=0755,uid=0,gid=0,context={CACERTS_LABEL} tmpfs {sys} ns=self"
+                ),
                 format!("mount --rbind {sys} {apex} ns=self"),
                 format!("mount --rbind {sys} {apex} ns=100"),
                 format!("mount --rbind {sys} {apex} ns=101"),
@@ -550,53 +681,98 @@ AEMU_NS=$p exec "$@""#,
         // The child 102 exited meanwhile (no /proc/102): skipped, not a
         // failure.
         assert!(!calls.contains("/proc/102/"), "{calls}");
-        assert!(calls.contains(&format!("chcon u:object_r:system_file:s0 {sys}\n")));
-        assert!(calls.contains(&format!("chown root:root {sys}\n")));
+        // The context mount labelled everything: no chcon needed.
+        assert!(!calls.contains("chcon"), "{calls}");
+        assert!(calls.contains(&format!("chown 0:0 {sys} ")), "{calls}");
         assert_eq!(dev.store(), ["00673b5b.0", "04f60c28.0", OURS]);
-        assert_eq!(
-            std::fs::read_to_string(dev.path(SYS).join(OURS)).unwrap(),
-            FIXTURE
-        );
+        assert_eq!(dev.read(&format!("{SYS}/{OURS}")), FIXTURE);
         assert_eq!(dev.ours(), format!("{OURS}\n"));
-        assert!(!dev.path("/data/local/tmp/aemu-ca/base").exists());
+        // Staged in the root-only folder; the pushed copy is gone.
+        assert_eq!(dev.read(&format!("{STAGING}/{OURS}")), FIXTURE);
+        assert!(!dev.path(PUSHED).join(OURS).exists());
+        assert!(!dev.path(&format!("{STAGING}/base")).exists());
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dev.path(STAGING))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn tmpfs_options_and_label_follow_the_source() {
+        // Unreadable label: classic falls back to system_file, chcon labels.
+        let mut classic = pushed(false);
+        classic.set("STAT_CONTEXT", "FAIL");
+        let (out, code) = classic.inject("classic", &[FX]);
+        assert_eq!(code, 0, "{out}");
+        let calls = classic.calls();
+        let sys = classic.rooted(SYS);
+        assert_eq!(
+            mounts(&calls),
+            [format!(
+                "mount -t tmpfs -o mode=0755,uid=0,gid=0 tmpfs {sys} ns=self"
+            )]
+        );
+        assert!(
+            calls.contains(&format!("chcon u:object_r:system_file:s0 {sys} {sys}/")),
+            "{calls}"
+        );
+        // A label that isn't a plain type: the Conscrypt fallback, no
+        // context= option.
+        let mut odd = pushed(true);
+        odd.set("STAT_CONTEXT", "u:object_r:bad-label:s0");
+        assert_eq!(odd.inject("bind", &[FX]).1, 0);
+        let calls = odd.calls();
+        assert!(calls.contains("-o mode=0755,uid=0,gid=0 tmpfs"), "{calls}");
+        assert!(
+            calls.contains(&format!("chcon {CACERTS_LABEL} ")),
+            "{calls}"
+        );
+        // Another valid label read from the source is used as is.
+        let mut other = pushed(true);
+        other.set("STAT_CONTEXT", "u:object_r:system_file:s0");
+        assert_eq!(other.inject("bind", &[FX]).1, 0);
+        assert!(
+            other
+                .calls()
+                .contains(",context=u:object_r:system_file:s0 tmpfs")
+        );
     }
 
     #[test]
     fn reapply_rewrites_files_without_remounting() {
-        let dev = Device::new(true);
-        dev.push(OURS, FIXTURE);
-        assert_eq!(dev.inject("rbind", &[OURS]).1, 0);
+        let dev = pushed(true);
+        assert_eq!(dev.inject("rbind", &[FX]).1, 0);
         dev.calls();
-        dev.push(OURS, "-----BEGIN CERTIFICATE-----\nnew\n");
-        let (out, code) = dev.inject("rbind", &[OURS]);
+        let body = "-----BEGIN CERTIFICATE-----\nnew\n";
+        let sha = dev.push(OURS, body);
+        let (out, code) = dev.inject("rbind", &[(OURS, &sha)]);
         assert_eq!(code, 0, "{out}");
         let calls = dev.calls();
         assert!(mounts(&calls).is_empty(), "{calls}");
         assert!(!calls.contains("nsenter"), "{calls}");
         assert!(!out.contains("mount tmpfs"), "{out}");
-        assert_eq!(
-            std::fs::read_to_string(dev.path(SYS).join(OURS)).unwrap(),
-            "-----BEGIN CERTIFICATE-----\nnew\n"
-        );
-        // A third run is the same: still one tmpfs and one bind per namespace.
-        assert_eq!(dev.inject("rbind", &[OURS]).1, 0);
+        assert_eq!(dev.read(&format!("{SYS}/{OURS}")), body);
+        // A third run needs no push: the staged copy is used. Still one
+        // tmpfs and one bind per namespace.
+        assert_eq!(dev.inject("rbind", &[(OURS, &sha)]).1, 0);
         assert!(mounts(&dev.calls()).is_empty());
         for pid in ["self", "100", "101"] {
-            let mi = std::fs::read_to_string(dev.path(&format!("/proc/{pid}/mountinfo"))).unwrap();
+            let mi = dev.read(&format!("/proc/{pid}/mountinfo"));
             assert!(mi.lines().count() <= 3, "{pid}: {mi}");
         }
     }
 
     #[test]
     fn revoked_name_is_removed_from_ours() {
-        let dev = Device::new(true);
+        let dev = pushed(true);
         let new = "1234abcd.0";
-        dev.push(OURS, FIXTURE);
-        dev.push(new, "-----BEGIN CERTIFICATE-----\nnew\n");
-        assert_eq!(dev.inject("rbind", &[OURS, new]).1, 0);
+        let sha = dev.push(new, "-----BEGIN CERTIFICATE-----\nnew\n");
+        assert_eq!(dev.inject("rbind", &[FX, (new, &sha)]).1, 0);
         assert_eq!(dev.ours(), format!("{OURS}\n{new}\n"));
         dev.calls();
-        assert_eq!(dev.inject("rbind", &[new]).1, 0);
+        assert_eq!(dev.inject("rbind", &[(new, &sha)]).1, 0);
         assert_eq!(dev.store(), ["00673b5b.0", "04f60c28.0", new]);
         assert_eq!(dev.ours(), format!("{new}\n"));
         assert!(mounts(&dev.calls()).is_empty());
@@ -609,16 +785,17 @@ AEMU_NS=$p exec "$@""#,
     #[test]
     fn nothing_wanted_and_no_tmpfs_does_nothing() {
         let dev = Device::new(true);
-        assert_eq!(dev.inject("rbind", &[]), ("ok check arguments\nok check root\nok check certificates\nok check nsenter\nok check conscrypt\ndone\n".to_owned(), 0));
+        let (out, code) = dev.inject("rbind", &[]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.ends_with("ok check conscrypt\ndone\n"), "{out}");
         assert!(mounts(&dev.calls()).is_empty());
     }
 
     #[test]
     fn rbind_used_on_35_and_bind_on_34() {
         for (mode, flag) in [("bind", "--bind"), ("rbind", "--rbind")] {
-            let dev = Device::new(true);
-            dev.push(OURS, FIXTURE);
-            assert_eq!(dev.inject(mode, &[OURS]).1, 0);
+            let dev = pushed(true);
+            assert_eq!(dev.inject(mode, &[FX]).1, 0);
             let calls = dev.calls();
             let binds: Vec<&str> = mounts(&calls)
                 .into_iter()
@@ -632,9 +809,8 @@ AEMU_NS=$p exec "$@""#,
             );
         }
         // Classic: one tmpfs, no bind, no nsenter.
-        let dev = Device::new(false);
-        dev.push(OURS, FIXTURE);
-        let (out, code) = dev.inject("classic", &[OURS]);
+        let dev = pushed(false);
+        let (out, code) = dev.inject("classic", &[FX]);
         assert_eq!(code, 0, "{out}");
         let calls = dev.calls();
         assert_eq!(mounts(&calls).len(), 1, "{calls}");
@@ -644,28 +820,45 @@ AEMU_NS=$p exec "$@""#,
 
     #[test]
     fn a_stale_mount_in_a_namespace_is_replaced_not_stacked() {
-        let dev = Device::new(true);
+        let dev = pushed(true);
         let apex = dev.rooted(APEX);
         dev.add_mount("101", &format!("70 20 0:50 / {apex} rw - tmpfs tmpfs rw\n"));
-        dev.push(OURS, FIXTURE);
-        assert_eq!(dev.inject("bind", &[OURS]).1, 0);
+        assert_eq!(dev.inject("bind", &[FX]).1, 0);
         let calls = dev.calls();
         assert!(
             calls.contains(&format!("umount -l {apex} ns=101")),
             "{calls}"
         );
-        let mi = std::fs::read_to_string(dev.path("/proc/101/mountinfo")).unwrap();
+        let mi = dev.read("/proc/101/mountinfo");
         assert!(!mi.contains("0:50"), "{mi}");
         assert_eq!(mi.matches(&apex).count(), 1, "{mi}");
     }
 
     #[test]
+    fn children_of_a_child_zygote_are_bound_too() {
+        let dev = pushed(true);
+        std::fs::write(dev.path("/proc/101/cmdline"), "webview_zygote\0--x\0").unwrap();
+        dev.add_mount("103", ROOT_MOUNT);
+        assert_eq!(dev.inject("rbind", &[FX]).1, 0);
+        let calls = dev.calls();
+        assert!(calls.contains("ns=103"), "{calls}");
+        // 104 exited meanwhile: skipped.
+        assert!(!calls.contains("/proc/104/"), "{calls}");
+        // A plain app's children are not looked at.
+        let plain = pushed(true);
+        std::fs::write(plain.path("/proc/101/cmdline"), "com.example.app\0").unwrap();
+        plain.add_mount("103", ROOT_MOUNT);
+        assert_eq!(plain.inject("rbind", &[FX]).1, 0);
+        assert!(!plain.calls().contains("ns=103"));
+    }
+
+    #[test]
     fn a_failure_on_a_fresh_tmpfs_unmounts_it() {
-        let mut dev = Device::new(true);
+        let mut dev = pushed(true);
         dev.set("CHCON_FAIL", "1");
-        dev.push(OURS, FIXTURE);
-        let (out, code) = dev.inject("rbind", &[OURS]);
-        assert_eq!(code, 78, "{out}");
+        dev.set("STAT_CONTEXT", "FAIL");
+        let (out, code) = dev.inject("rbind", &[FX]);
+        assert_eq!(code, 83, "{out}");
         assert!(out.ends_with("fail set labels\n"), "{out}");
         let calls = dev.calls();
         assert!(
@@ -676,62 +869,149 @@ AEMU_NS=$p exec "$@""#,
     }
 
     #[test]
+    fn a_failed_roll_back_is_reported() {
+        let mut dev = pushed(true);
+        dev.set("CHCON_FAIL", "1");
+        dev.set("STAT_CONTEXT", "FAIL");
+        dev.set("UMOUNT_FAIL", "1");
+        let (out, code) = dev.inject("rbind", &[FX]);
+        assert_eq!(code, 83, "{out}");
+        assert!(out.ends_with("fail set labels\nfail roll back\n"), "{out}");
+        let report = parse_inject_output(out.as_bytes()).unwrap();
+        assert_eq!(report.failed.as_deref(), Some("set labels"));
+        assert!(report.rollback_failed);
+    }
+
+    #[test]
+    fn a_wrong_hash_is_refused_before_anything_changes() {
+        let dev = pushed(true);
+        let (out, code) = dev.inject("rbind", &[(OURS, OTHER_SHA)]);
+        assert_eq!(code, 68, "{out}");
+        assert!(out.ends_with("fail check staged hashes\n"), "{out}");
+        assert!(mounts(&dev.calls()).is_empty());
+        assert!(!dev.path(&format!("{STAGING}/{OURS}")).exists());
+        assert_eq!(dev.store(), SYSTEM);
+    }
+
+    #[test]
+    fn a_wrong_hash_after_the_copy_rolls_back() {
+        let mut dev = pushed(true);
+        dev.set("SHA_BAD", "*/system/etc/security/cacerts/*");
+        let (out, code) = dev.inject("rbind", &[FX]);
+        assert_eq!(code, 82, "{out}");
+        assert!(out.ends_with("fail check copied hashes\n"), "{out}");
+        let calls = dev.calls();
+        assert!(
+            calls.contains(&format!("umount {} ns=self", dev.rooted(SYS))),
+            "{calls}"
+        );
+        assert!(!dev.path(SYS).join(OURS).exists());
+    }
+
+    #[test]
+    fn an_unsafe_staging_folder_is_refused() {
+        // A link.
+        let dev = pushed(true);
+        let elsewhere = dev.path("/data/local/tmp/elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dev.path(STAGING)).unwrap();
+        let (out, code) = dev.inject("rbind", &[FX]);
+        assert_eq!(
+            (code, out.ends_with("fail prepare staging\n")),
+            (66, true),
+            "{out}"
+        );
+        // A folder with a wider mode.
+        let dev = pushed(true);
+        std::fs::create_dir(dev.path(STAGING)).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dev.path(STAGING), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        assert_eq!(dev.inject("rbind", &[FX]).1, 66);
+        // A folder that isn't root's.
+        let mut dev = pushed(true);
+        std::fs::create_dir(dev.path(STAGING)).unwrap();
+        std::fs::set_permissions(dev.path(STAGING), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let staging = dev.rooted(STAGING);
+        dev.set("STAT_NONROOT", &staging);
+        assert_eq!(dev.inject("rbind", &[FX]).1, 66);
+        // A file.
+        let dev = pushed(true);
+        std::fs::write(dev.path(STAGING), "x").unwrap();
+        assert_eq!(dev.inject("rbind", &[FX]).1, 66);
+        assert!(mounts(&dev.calls()).is_empty());
+    }
+
+    #[test]
     fn a_live_child_that_cannot_be_entered_fails() {
-        let mut dev = Device::new(true);
+        let mut dev = pushed(true);
         dev.set("NSENTER_FAIL", "101");
-        dev.push(OURS, FIXTURE);
-        let (out, code) = dev.inject("rbind", &[OURS]);
-        assert_eq!(code, 84, "{out}");
+        let (out, code) = dev.inject("rbind", &[FX]);
+        assert_eq!(code, 89, "{out}");
         assert!(out.ends_with("ok find zygote\nfail bind apps\n"), "{out}");
     }
 
     #[test]
     fn a_system_cert_under_our_name_is_never_replaced() {
-        let dev = Device::new(true);
+        let dev = pushed(true);
         std::fs::write(dev.path(SYS).join(OURS), "system cert\n").unwrap();
-        dev.push(OURS, FIXTURE);
-        let (out, code) = dev.inject("rbind", &[OURS]);
-        assert_eq!(code, 74, "{out}");
+        let (out, code) = dev.inject("rbind", &[FX]);
+        assert_eq!(code, 78, "{out}");
         assert!(out.ends_with("fail check free names\n"), "{out}");
-        assert_eq!(
-            std::fs::read_to_string(dev.path(SYS).join(OURS)).unwrap(),
-            "system cert\n"
-        );
+        assert_eq!(dev.read(&format!("{SYS}/{OURS}")), "system cert\n");
     }
 
     #[test]
     fn bad_arguments_and_missing_files_fail_early() {
         let dev = Device::new(true);
+        let short = &FIXTURE_CA_SHA256[..63];
+        let upper = FIXTURE_CA_SHA256.to_uppercase();
         for (args, code, step) in [
-            (&["rbind", "MARK", "../x"][..], 64, "check arguments"),
+            (
+                &["rbind", "MARK", "../x", FIXTURE_CA_SHA256][..],
+                64,
+                "check arguments",
+            ),
+            (&["rbind", "MARK", OURS][..], 64, "check arguments"),
+            (&["rbind", "MARK", OURS, short][..], 64, "check arguments"),
+            (&["rbind", "MARK", OURS, &upper][..], 64, "check arguments"),
             (&["other", "MARK"][..], 64, "check arguments"),
             (
-                &["rbind", "MARK", "1234abcd.0"][..],
-                66,
-                "check certificates",
+                &["rbind", "MARK", "1234abcd.0", FIXTURE_CA_SHA256][..],
+                67,
+                "stage certificates",
             ),
         ] {
             let (out, got) = dev.run("sh-test", INJECT_SH, args);
-            assert_eq!(got, code, "{out}");
+            assert_eq!(got, code, "{args:?}: {out}");
             assert!(out.ends_with(&format!("fail {step}\n")), "{out}");
         }
-        let classic = Device::new(false);
-        classic.push(OURS, FIXTURE);
-        let (out, code) = classic.inject("rbind", &[OURS]);
-        assert_eq!(code, 68, "{out}");
+        // A link pushed in place of the certificate.
+        let linked = Device::new(true);
+        std::os::unix::fs::symlink("/etc/hosts", linked.path(PUSHED).join(OURS)).unwrap();
+        assert_eq!(linked.inject("rbind", &[FX]).1, 67);
+        let classic = pushed(false);
+        let (out, code) = classic.inject("rbind", &[FX]);
+        assert_eq!(code, 71, "{out}");
         assert!(mounts(&classic.calls()).is_empty());
     }
 
     #[test]
     fn the_test_root_is_ignored_in_production() {
         // `$0` is `sh` in every production call: AEMU_ROOT has no effect,
-        // so the script looks at the host's real (missing) device paths and
-        // stops before changing anything.
-        let dev = Device::new(true);
-        dev.push(OURS, FIXTURE);
-        let (out, code) = dev.run("sh", INJECT_SH, &["rbind", "MARK", OURS]);
+        // so the script works on the host's real paths, where an unprivileged
+        // user can't create /dev/aemu-ca, and stops before changing anything.
+        let uid = Command::new("id").arg("-u").output().unwrap().stdout;
+        if String::from_utf8_lossy(&uid).trim() == "0" {
+            return; // As root it could create /dev/aemu-ca on this host.
+        }
+        let dev = pushed(true);
+        let (out, code) = dev.run("sh", INJECT_SH, &["rbind", "MARK", OURS, FIXTURE_CA_SHA256]);
         assert_eq!(code, 66, "{out}");
         assert!(mounts(&dev.calls()).is_empty());
         assert_eq!(dev.store(), SYSTEM);
+        assert!(!dev.path(STAGING).exists());
+        assert!(dev.path(PUSHED).join(OURS).exists());
     }
 }

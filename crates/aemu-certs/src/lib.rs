@@ -17,9 +17,9 @@ mod identity;
 mod store;
 
 pub use device::{
-    CertCurrency, CertStatus, DeviceCertState, INJECT_SH, InjectReport, InstallPlan,
-    MAX_CERT_BYTES, MountMode, STATUS_SH, TrustStore, cert_file_name, device_cert, evaluate,
-    inject_args, parse_inject_output, parse_status, status_args, valid_cert_file_name,
+    CertCurrency, CertRef, CertStatus, DeviceCert, DeviceCertState, INJECT_SH, InjectReport,
+    InstallPlan, MAX_CERT_BYTES, MountMode, STATUS_SH, TrustStore, cert_file_name, device_cert,
+    evaluate, inject_args, parse_inject_output, parse_status, status_args, valid_cert_file_name,
 };
 pub use export::{
     ExportPassword, PASSWORD_MIN_CHARS, PKCS12_WARNING, PublicFormat, export_pkcs12, export_public,
