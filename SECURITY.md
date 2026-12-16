@@ -116,7 +116,11 @@ with leaf certificates signed by the device's CA.
 
 - **Loopback only.** Each listener binds `127.0.0.1` on a free port (a test asserts the bound
   address). It relays every connection to its own hudsucker instance on a second loopback port;
-  that inner port answers 403 to any client that didn't come through the relay. A listener is
+  that inner port answers 403 to any request on a connection that didn't come through the relay,
+  and closes an HTTP/1 connection after it. hudsucker accepts on the inner port itself, so such a
+  connection isn't dropped before its first request, an h2 one stays open until its client closes
+  it, and neither counts against the connection limits below; like the listeners, the inner port
+  is reachable from this computer only. A listener is
   stopped, and its live connections are cut, when the device's proxy is turned off or the engine is
   dropped. Like the adb server, other local users on a shared computer can connect to a running
   listener, and device A can use device B's listener (listeners don't check which device connects).
@@ -130,24 +134,31 @@ with leaf certificates signed by the device's CA.
   in any form other than a canonical a.b.c.d (`127.1`, `2130706433`, `0x7f.1`, `0177.0.0.1`) are
   refused with 403 and recorded as refused. Without an upstream proxy, names are resolved by the
   proxy itself, a failed or slow lookup is refused (fail closed), and every address is checked
-  before it connects. Raw CONNECT tunnels (neither TLS nor HTTP inside) and WebSocket upgrades are
-  connected by hudsucker itself; they are pinned to the address the proxy checked, so there is no
-  second lookup. A raw tunnel to the check host is refused. Raw tunnels are recorded as
-  "Tunnel (not inspected)" flows when they close; WebSocket over TLS isn't supported yet (501).
-- **With an upstream proxy**, names are resolved by the upstream proxy, not checked locally (the
-  literal and numeric checks still apply). Raw tunnels and WebSocket upgrades bypass a configured
-  upstream proxy and connect directly.
+  before it connects. Every CONNECT and every WebSocket upgrade is resolved and checked by the
+  proxy before it is answered, with or without an upstream proxy, because hudsucker connects raw
+  tunnels (neither TLS nor HTTP inside) and WebSocket upgrades itself. It is pointed at a
+  one-shot loopback port of the proxy instead of the server, which connects to the checked
+  addresses (IPv4 first, the next one when one fails, each checked again) and never looks the
+  name up again; that port counts as one of the proxy's own while it is open. A raw tunnel to the
+  check host is refused. Raw tunnels are recorded as "Tunnel (not inspected)" flows when they
+  close, as errors when no address could be reached. WebSocket upgrades pass only for `http://`
+  targets; any other scheme, including WebSocket over TLS, gets 501.
+- **With an upstream proxy**, plain HTTP and intercepted HTTPS requests go through it and their
+  names are resolved by it (the literal and numeric checks still apply), but the CONNECT that
+  carries HTTPS is still resolved and checked locally first, so a name that doesn't resolve on
+  this computer is refused. Raw tunnels and WebSocket upgrades don't use the upstream proxy: they
+  connect directly to the locally checked addresses.
 - **Host LAN addresses are not refused.** Services the host exposes on its LAN addresses (for
   example 192.168.x.y) are reachable through the proxy like any other server.
 - **Leaf certificates.** Each listener has its own leaf key (P-256, in memory only; never the
   CA's key). Leaves carry the Authority Key Identifier, `serverAuth`, the host as a DNS or IP
   name, and never outlive the CA (at most a year). At most 1,000 are cached per listener.
-- **Connection limits.** 128 connections per listener and 256 over all listeners (more are closed
-  at accept); the app raises its open-file limit to 10,240 (or the hard limit) at start; 30 seconds
+- **Connection limits.** 128 client connections per listener and 256 over all listeners (more are
+  closed at accept; connections made straight to an inner port aren't counted, see above); the app raises its open-file limit to 10,240 (or the hard limit) at start; 30 seconds
   to send request headers; 128 KiB and 200 headers per HTTP/1.1 request head; 128 KiB header lists
   and 128 streams per h2 connection, with a ping every 30 seconds that must be answered within 20;
   a connection idle for 5 minutes is closed; after an accept error (out of files) the listener
-  pauses 50 ms.
+  pauses 50 ms (hudsucker's inner accept loop doesn't pause).
 - **Bodies are forwarded unchanged** (a gzip body stays compressed for the app) and stored raw
   within the flow store's caps; nothing is decoded on the forward path, so a compression bomb
   costs nothing there.
@@ -156,7 +167,7 @@ with leaf certificates signed by the device's CA.
   than fall back). "Accept invalid upstream certificates" turns certificate checks off for servers
   (handshake signatures are still checked); it is off by default. A changed upstream setting
   applies to new upstream connections; idle pooled ones close within 30 seconds, but busy pooled
-  connections persist, so the listeners are restarted when the upstream setting changes.
+  connections keep the setting they were opened with until they close.
 - **The check host** `check.androidemulator.invalid` is answered by the proxy itself and never
   resolved or forwarded.
 - **Logs** carry hosts and statuses only, never paths, headers or bodies; refusals are logged at

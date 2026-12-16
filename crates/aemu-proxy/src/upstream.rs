@@ -107,15 +107,6 @@ impl Upstream {
         self.set(cfg);
     }
 
-    /// An upstream proxy is set (it resolves names, not us).
-    pub fn via_proxy(&self) -> bool {
-        self.cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .proxy
-            .is_some()
-    }
-
     fn current(&self) -> Arc<Result<HttpsConnector<Route>, String>> {
         Arc::clone(&self.built.read().unwrap_or_else(|e| e.into_inner()))
     }

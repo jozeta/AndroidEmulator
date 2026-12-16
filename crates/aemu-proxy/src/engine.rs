@@ -5,8 +5,11 @@
 //! port. The relay gives each TCP connection an id and an `AcceptEvent`
 //! (for the UID-to-package mapping), caps concurrent connections, closes
 //! idle ones, and lets a stop cut every live connection at once (a revoked
-//! CA must not keep intercepting). hudsucker refuses connections that
-//! didn't come through the relay.
+//! CA must not keep intercepting). hudsucker refuses requests on
+//! connections that didn't come through the relay (403, and an HTTP/1
+//! connection is closed after it). hudsucker 0.25 owns the inner accept
+//! loop, so such connections can't be dropped before their first request
+//! and don't count against the budgets.
 
 use std::collections::HashMap;
 use std::io;
@@ -24,7 +27,7 @@ use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use rcgen::{Issuer, KeyPair};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -199,7 +202,6 @@ impl ProxyEngine {
             Arc::clone(&inner.policy),
             Arc::clone(&inner.checks),
             Arc::clone(&inner.tls_timeout_ms),
-            Arc::clone(&inner.upstream),
         ));
         let token = CancellationToken::new();
         let proxy = Proxy::builder()
@@ -454,17 +456,20 @@ async fn relay(
     token: CancellationToken,
     _guard: ActiveGuard,
 ) {
-    let Ok(Ok(inner)) =
-        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(inner_addr)).await
-    else {
+    // The relay's own address is known (and registered) before it
+    // connects, so hudsucker never sees one of our connections unknown.
+    let Ok((socket, relay_addr)) = relay_socket() else {
         return;
     };
-    let Ok(relay_addr) = inner.local_addr() else {
+    ctx.opened(relay_addr, conn);
+    let Ok(Ok(inner)) =
+        tokio::time::timeout(Duration::from_secs(5), socket.connect(inner_addr)).await
+    else {
+        ctx.closed(relay_addr, conn);
         return;
     };
     let _ = client.set_nodelay(true);
     let _ = inner.set_nodelay(true);
-    ctx.opened(relay_addr, conn);
     let activity = Arc::new(AtomicU64::new(0));
     let start = tokio::time::Instant::now();
     let mut inner = Tracked {
@@ -478,6 +483,14 @@ async fn relay(
         () = token.cancelled() => {}
     }
     ctx.closed(relay_addr, conn);
+}
+
+/// A loopback socket bound to a free port, and that address.
+fn relay_socket() -> io::Result<(TcpSocket, SocketAddr)> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    let addr = socket.local_addr()?;
+    Ok((socket, addr))
 }
 
 /// Returns once nothing moved for `IDLE_TIMEOUT`.
@@ -595,6 +608,12 @@ mod tests {
             .unwrap();
         let reply = read_some(&mut tcp).await;
         assert!(reply.starts_with(b"HTTP/1.1 403"), "{reply:?}");
+        let text = String::from_utf8_lossy(&reply).to_ascii_lowercase();
+        assert!(text.contains("connection: close"), "{text}");
+        // And the connection is closed after the refusal, not kept alive.
+        let mut rest = Vec::new();
+        let eof = tokio::time::timeout(Duration::from_secs(2), tcp.read_to_end(&mut rest)).await;
+        assert!(eof.is_ok(), "the inner port kept a direct client open");
     }
 
     #[tokio::test]

@@ -21,10 +21,10 @@ use time::OffsetDateTime;
 
 use crate::check::{self, Checks, is_check_host};
 use crate::dest::{Policy, Refusal, ResolveError};
+use crate::dial::Dial;
 use crate::flow::{FlowId, FlowState, Header, NewFlow, Protocol, Side, Transport};
 use crate::store::FlowStore;
 use crate::tee::{End, tee_body, tee_body_then};
-use crate::upstream::Upstream;
 
 /// The label a `TlsRejected` flow is shown with, picked when drawn from the
 /// device's current trust: on Android 17 (API 37) and later with our CA in
@@ -46,8 +46,6 @@ pub(crate) struct ListenerCtx {
     /// Milliseconds an intercepted TLS connection may stay without a
     /// request (shared with the engine, so a change applies at once).
     pub tls_timeout_ms: Arc<AtomicU64>,
-    /// Whether an upstream proxy is set (then it resolves names, not us).
-    upstream: Arc<Upstream>,
     /// Our relay's socket (as hudsucker sees the client) → the connection.
     conns: Mutex<HashMap<SocketAddr, Conn>>,
     /// Intercepted TLS connections that haven't sent a request yet.
@@ -59,6 +57,8 @@ pub(crate) struct ListenerCtx {
 struct Conn {
     id: u64,
     tunnel: Option<Tunnel>,
+    /// Pinned dials of WebSocket upgrades on this connection.
+    upgrades: Vec<Dial>,
 }
 
 /// A CONNECT on this connection.
@@ -66,12 +66,25 @@ struct Conn {
 struct Tunnel {
     host: String,
     port: u16,
-    /// The checked `ip:port` hudsucker was given instead of the name
-    /// (what its raw tunnel connects to).
-    pinned: Option<String>,
+    /// The `ip:port` hudsucker was given instead of the name: our pinned
+    /// dial's port (what its raw tunnel connects to).
+    pinned: String,
+    /// The dial behind `pinned` (none for the check host).
+    dial: Option<Dial>,
     started: OffsetDateTime,
     /// TLS or HTTP was seen inside, so its flows show it.
     inspected: bool,
+}
+
+impl Conn {
+    fn cancel_dials(&self) {
+        if let Some(d) = self.tunnel.as_ref().and_then(|t| t.dial.as_ref()) {
+            d.cancel();
+        }
+        for d in &self.upgrades {
+            d.cancel();
+        }
+    }
 }
 
 /// Where a check-host CONNECT is pinned: port 0 never accepts, so a raw
@@ -79,6 +92,7 @@ struct Tunnel {
 const CHECK_HOST_SINK: &str = "127.0.0.1:0";
 
 const WSS_TEXT: &str = "WebSocket over TLS isn't supported through the proxy yet";
+const UPGRADE_SCHEME_TEXT: &str = "The proxy passes WebSocket upgrades only for http:// URLs";
 
 #[derive(Debug)]
 struct PendingTls {
@@ -98,7 +112,6 @@ impl ListenerCtx {
         policy: Arc<Policy>,
         checks: Arc<Checks>,
         tls_timeout_ms: Arc<AtomicU64>,
-        upstream: Arc<Upstream>,
     ) -> ListenerCtx {
         ListenerCtx {
             device,
@@ -106,7 +119,6 @@ impl ListenerCtx {
             policy,
             checks,
             tls_timeout_ms,
-            upstream,
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
@@ -120,14 +132,19 @@ impl ListenerCtx {
             Conn {
                 id: conn,
                 tunnel: None,
+                upgrades: Vec::new(),
             },
         );
     }
 
     /// The connection is gone: a TLS interception without a request, and
-    /// a tunnel that carried neither TLS nor HTTP, are recorded now.
+    /// a tunnel that carried neither TLS nor HTTP, are recorded now. Its
+    /// pinned dials are cut.
     pub fn closed(&self, relay: SocketAddr, conn: u64) {
         let gone = lock(&self.conns).remove(&relay);
+        if let Some(c) = &gone {
+            c.cancel_dials();
+        }
         let pending = lock(&self.pending).remove(&conn);
         if let Some(p) = pending {
             self.record_rejected(conn, p);
@@ -137,9 +154,11 @@ impl ListenerCtx {
         }
     }
 
-    /// Forgets everything (the listener stopped).
+    /// Forgets everything and cuts every pinned dial (the listener stopped).
     pub fn clear(&self) {
-        lock(&self.conns).clear();
+        for (_, c) in lock(&self.conns).drain() {
+            c.cancel_dials();
+        }
         lock(&self.pending).clear();
     }
 
@@ -153,22 +172,38 @@ impl ListenerCtx {
         }
     }
 
-    /// TLS or HTTP showed up inside the connection's tunnel.
+    /// TLS or HTTP showed up inside the connection's tunnel: hudsucker
+    /// won't dial it, so its pinned port closes.
     fn inspected(&self, relay: SocketAddr) {
         if let Some(t) = lock(&self.conns)
             .get_mut(&relay)
             .and_then(|c| c.tunnel.as_mut())
+            && !t.inspected
         {
             t.inspected = true;
+            if let Some(d) = &t.dial {
+                d.cancel();
+            }
+        }
+    }
+
+    fn add_upgrade(&self, relay: SocketAddr, dial: Dial) {
+        if let Some(c) = lock(&self.conns).get_mut(&relay) {
+            c.upgrades.push(dial);
+        } else {
+            dial.cancel();
         }
     }
 
     fn record_raw_tunnel(&self, conn: u64, t: Tunnel) {
         tracing::debug!(host = %t.host, "a tunnel that wasn't inspected ended");
+        let failure = t.dial.as_ref().and_then(Dial::failure);
         let state = if is_check_host(&t.host) {
             FlowState::Error(
                 "The proxy refused it: a tunnel to the check host that isn't TLS".into(),
             )
+        } else if let Some(text) = failure {
+            FlowState::Error(text)
         } else {
             FlowState::Complete
         };
@@ -418,32 +453,27 @@ impl FlowHandler {
             return self.refuse(conn, &target, &method, r).into();
         }
         // A tunnel that turns out to be neither TLS nor HTTP is relayed by
-        // hudsucker straight to the CONNECT's authority: pin it to the
-        // address we checked (no second lookup). The check host is pinned
-        // to a port that never answers and is never resolved. With an
-        // upstream proxy, names are its to resolve (the literal check
-        // above still applies).
-        let pinned = if is_check_host(&target.host) {
-            Some(CHECK_HOST_SINK.to_string())
-        } else if self.ctx.upstream.via_proxy() {
-            None
+        // hudsucker straight to the CONNECT's authority, past our connector
+        // and any upstream proxy: so it is resolved and checked here, in
+        // upstream mode too, and pointed at our pinned dial for those
+        // addresses. The check host goes to a port that never answers and
+        // is never resolved.
+        let (pinned, dial) = if is_check_host(&target.host) {
+            (CHECK_HOST_SINK.to_string(), None)
         } else {
-            match self.ctx.policy.resolve(&target.host, target.port).await {
-                Ok(addrs) => addrs.first().map(ToString::to_string),
-                Err(e) => {
-                    return self
-                        .refuse_with(conn, &target, &method, resolve_refusal(&e))
-                        .into();
-                }
+            match self.pin(&target, &method, conn).await {
+                Ok(dial) => (dial.addr().to_string(), Some(dial)),
+                Err(res) => return (*res).into(),
             }
         };
-        if let Some(p) = &pinned {
-            match p.parse::<http::Uri>() {
-                Ok(uri) => *req.uri_mut() = uri,
-                Err(_) => {
-                    return check::plain(StatusCode::BAD_REQUEST, "The CONNECT names no host.\n")
-                        .into();
+        match pinned.parse::<http::Uri>() {
+            Ok(uri) => *req.uri_mut() = uri,
+            Err(_) => {
+                if let Some(d) = &dial {
+                    d.cancel();
                 }
+                return check::plain(StatusCode::BAD_REQUEST, "The CONNECT names no host.\n")
+                    .into();
             }
         }
         self.ctx.set_tunnel(
@@ -452,6 +482,7 @@ impl FlowHandler {
                 host: target.host,
                 port: target.port,
                 pinned,
+                dial,
                 started: OffsetDateTime::now_utc(),
                 inspected: false,
             },
@@ -459,46 +490,77 @@ impl FlowHandler {
         req.into()
     }
 
+    /// Resolves and checks `target` (failing closed) and opens a pinned
+    /// dial to its addresses; `Err` is the refusal to send.
+    async fn pin(
+        &self,
+        target: &Target,
+        method: &Method,
+        conn: u64,
+    ) -> Result<Dial, Box<Response<Body>>> {
+        let addrs = match self.ctx.policy.resolve(&target.host, target.port).await {
+            Ok(addrs) => addrs,
+            Err(e) => {
+                let res = self.refuse_with(conn, target, method, resolve_refusal(&e));
+                return Err(Box::new(res));
+            }
+        };
+        match Dial::open(addrs, Arc::clone(&self.ctx.policy)).await {
+            Ok(dial) => Ok(dial),
+            Err(e) => {
+                tracing::warn!(error = %e, "the proxy could not open a pinned dial");
+                self.ctx.record_local(
+                    conn,
+                    target,
+                    method,
+                    FlowState::Error(format!("The proxy could not open a connection ({e})")),
+                );
+                Err(Box::new(check::plain(
+                    StatusCode::BAD_GATEWAY,
+                    "AndroidEmulator's proxy could not reach the server.\n",
+                )))
+            }
+        }
+    }
+
     /// A WebSocket upgrade: hudsucker connects it itself (not through our
-    /// connector), so it goes to a checked address. Not inspected (M3b);
-    /// over TLS it isn't supported yet.
+    /// connector or an upstream proxy), so it goes through a pinned dial to
+    /// checked addresses, in upstream mode too. Not inspected (M3b); only
+    /// `http://` targets are passed (over TLS it isn't supported yet).
     async fn on_upgrade(
         &self,
+        relay: SocketAddr,
         conn: u64,
         target: &Target,
         mut req: Request<Body>,
     ) -> RequestOrResponse {
         let method = req.method().clone();
-        if target.scheme == "https" || target.scheme == "wss" {
+        if target.scheme != "http" {
+            let tls = target.scheme == "https" || target.scheme == "wss";
+            let text = if tls { WSS_TEXT } else { UPGRADE_SCHEME_TEXT };
             self.ctx
-                .record_local(conn, target, &method, FlowState::Error(WSS_TEXT.into()));
+                .record_local(conn, target, &method, FlowState::Error(text.into()));
             return check::plain(
                 StatusCode::NOT_IMPLEMENTED,
-                "WebSocket over TLS isn't supported through AndroidEmulator's proxy yet.\n",
+                "AndroidEmulator's proxy passes WebSockets only for http:// URLs (not over TLS yet).\n",
             )
             .into();
         }
-        if !self.ctx.upstream.via_proxy() {
-            let addrs = match self.ctx.policy.resolve(&target.host, target.port).await {
-                Ok(addrs) => addrs,
-                Err(e) => {
-                    return self
-                        .refuse_with(conn, target, &method, resolve_refusal(&e))
-                        .into();
-                }
-            };
-            // The client's Host header stays; only where we connect changes.
-            let pinned = addrs
-                .first()
-                .and_then(|a| with_authority(req.uri(), &a.to_string()));
-            match pinned {
-                Some(uri) => *req.uri_mut() = uri,
-                None => {
-                    return check::plain(StatusCode::BAD_REQUEST, "The request names no host.\n")
-                        .into();
-                }
+        let dial = match self.pin(target, &method, conn).await {
+            Ok(dial) => dial,
+            Err(res) => return (*res).into(),
+        };
+        // The client's Host header stays; only where hudsucker connects
+        // changes.
+        match with_authority(req.uri(), &dial.addr().to_string()) {
+            Some(uri) => *req.uri_mut() = uri,
+            None => {
+                dial.cancel();
+                return check::plain(StatusCode::BAD_REQUEST, "The request names no host.\n")
+                    .into();
             }
         }
+        self.ctx.add_upgrade(relay, dial);
         self.ctx
             .record_local(conn, target, &method, FlowState::Complete);
         req.into()
@@ -562,8 +624,17 @@ impl HttpHandler for FlowHandler {
         req: Request<Body>,
     ) -> RequestOrResponse {
         let Some(conn) = self.ctx.conn(hctx.client_addr) else {
-            // Not through our relay (someone connected to the inner port).
-            return check::plain(StatusCode::FORBIDDEN, "Not a proxy connection.\n").into();
+            // Not through our relay (someone connected to the inner port):
+            // refused, and over HTTP/1 the connection is closed after it.
+            tracing::debug!("a connection to the inner port didn't come through the relay");
+            let mut res = check::plain(StatusCode::FORBIDDEN, "Not a proxy connection.\n");
+            if req.version() != Version::HTTP_2 {
+                res.headers_mut().insert(
+                    http::header::CONNECTION,
+                    http::HeaderValue::from_static("close"),
+                );
+            }
+            return res.into();
         };
         if req.method() == Method::CONNECT {
             return self.on_connect(hctx.client_addr, conn.id, req).await;
@@ -575,9 +646,11 @@ impl HttpHandler for FlowHandler {
         // (pinned) authority: put the name back, so upstream TLS checks it
         // and the connector checks its addresses again.
         if let Some(t) = &conn.tunnel
-            && let Some(pinned) = &t.pinned
             && req.version() != Version::HTTP_2
-            && req.uri().authority().is_some_and(|a| a.as_str() == pinned)
+            && req
+                .uri()
+                .authority()
+                .is_some_and(|a| a.as_str() == t.pinned)
             && let Some(uri) = with_authority(req.uri(), &authority_text(&t.host, t.port))
         {
             *req.uri_mut() = uri;
@@ -593,7 +666,9 @@ impl HttpHandler for FlowHandler {
             return self.refuse(conn.id, &target, &method, r).into();
         }
         if is_upgrade(&req) {
-            return self.on_upgrade(conn.id, &target, req).await;
+            return self
+                .on_upgrade(hctx.client_addr, conn.id, &target, req)
+                .await;
         }
         let id = self.ctx.store.begin(
             target.new_flow(&self.ctx, conn.id, &method),

@@ -65,16 +65,25 @@ mod tests {
         assert_eq!(imp::target(20_000, 50_000, 10_240), 20_000);
     }
 
-    #[test]
-    fn raising_leaves_at_least_the_wanted_or_hard_limit() {
-        let now = raise_open_file_limit().unwrap();
+    fn soft_limit() -> u64 {
         let mut lim = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
         // SAFETY: valid, writable rlimit.
         assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
-        assert_eq!(now, lim.rlim_cur as u64);
-        assert!(now >= (lim.rlim_max as u64).min(WANTED_OPEN_FILES));
+        lim.rlim_cur as u64
+    }
+
+    /// The raise may be refused (macOS `kern.maxfilesperproc` below the
+    /// hard limit); it must never lower the limit, and it reports the
+    /// limit in force.
+    #[test]
+    fn raising_never_lowers_and_reports_the_limit_in_force() {
+        let before = soft_limit();
+        let now = raise_open_file_limit().unwrap();
+        let after = soft_limit();
+        assert_eq!(now, after);
+        assert!(after >= before, "lowered from {before} to {after}");
     }
 }

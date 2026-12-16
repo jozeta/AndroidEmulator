@@ -288,7 +288,12 @@ pub async fn connect_proxy() -> Server {
 
 /// A raw TCP echo server on 127.0.0.1; `hits` counts connections.
 pub async fn echo_server() -> Server {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    echo_server_on("127.0.0.1:0").await
+}
+
+/// [`echo_server`] on another loopback address (`"[::1]:0"`).
+pub async fn echo_server_on(addr: &str) -> Server {
+    let listener = TcpListener::bind(addr).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(AtomicU64::new(0));
     let h = Arc::clone(&hits);

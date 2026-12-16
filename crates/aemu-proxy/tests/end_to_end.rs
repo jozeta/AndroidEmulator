@@ -789,6 +789,107 @@ async fn connect_without_target_gets_400() {
     assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
 }
 
+// ---- Fix round 2: upstream mode, schemes, failed tunnels, fallback ----
+
+/// An upstream proxy setting whose port nothing answers on: raw tunnels and
+/// WebSockets must be checked locally even so (hudsucker dials them).
+fn unused_upstream(rig: &Rig) -> UpstreamConfig {
+    UpstreamConfig {
+        proxy: Some(("127.0.0.1".into(), 9)),
+        ..trusted_upstream(&rig.server_ca)
+    }
+}
+
+#[tokio::test]
+async fn upstream_mode_still_refuses_a_raw_tunnel_to_loopback() {
+    let rig = rig().await;
+    rig.engine.set_upstream(unused_upstream(&rig));
+    rig.engine.set_allow_loopback(false);
+    rig.engine.set_test_hosts(test_host("evil.test"));
+    let echo = support::echo_server().await;
+    let (_tcp, reply) = support::raw_request(rig.port, &connect_head("evil.test", echo.port)).await;
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert_eq!(echo.hits(), 0);
+}
+
+#[tokio::test]
+async fn upstream_mode_still_refuses_a_websocket_to_loopback() {
+    let rig = rig().await;
+    rig.engine.set_upstream(unused_upstream(&rig));
+    rig.engine.set_allow_loopback(false);
+    rig.engine.set_test_hosts(test_host("evil.test"));
+    let echo = support::echo_server().await;
+    let (_tcp, reply) =
+        support::raw_request(rig.port, &ws_head(&format!("evil.test:{}", echo.port))).await;
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert_eq!(echo.hits(), 0);
+}
+
+#[tokio::test]
+async fn upgrades_other_than_plain_http_get_501() {
+    let rig = rig().await;
+    let echo = support::echo_server().await;
+    for scheme in ["ws", "wss", "ftp"] {
+        let host = format!("127.0.0.1:{}", echo.port);
+        let head = ws_head(&host).replacen("GET http://", &format!("GET {scheme}://"), 1);
+        let (_tcp, reply) = support::raw_request(rig.port, &head).await;
+        assert!(reply.starts_with("HTTP/1.1 501"), "{scheme}: {reply}");
+    }
+    assert_eq!(echo.hits(), 0);
+}
+
+#[tokio::test]
+async fn a_raw_tunnel_that_cannot_connect_is_an_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rig = rig().await;
+    // A port nothing listens on any more.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    rig.engine.set_test_hosts(test_host("down.test"));
+    let (mut tcp, reply) = support::raw_request(rig.port, &connect_head("down.test", port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let _ = tcp.write_all(b"PING\n").await;
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(5), tcp.read(&mut buf))
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    assert_eq!(n, 0, "the client sees the tunnel close");
+    drop(tcp);
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.scheme, "tunnel");
+    match &flow.summary.state {
+        FlowState::Error(text) => assert!(text.contains("could not reach"), "{text}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_raw_tunnel_tries_the_next_checked_address() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rig = rig().await;
+    // Only on ::1; the name lists 127.0.0.1 first (where that port is shut).
+    let echo = support::echo_server_on("[::1]:0").await;
+    rig.engine.set_test_hosts(vec![(
+        "two.test".into(),
+        vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+    )]);
+    let (mut tcp, reply) =
+        support::raw_request(rig.port, &connect_head("two.test", echo.port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    tcp.write_all(b"PING\n").await.unwrap();
+    let mut buf = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"PING\n");
+    drop(tcp);
+    let flow = rig.finished_flow().await;
+    assert_eq!(flow.summary.state, FlowState::Complete);
+}
+
 #[tokio::test]
 async fn non_canonical_numeric_hosts_are_refused() {
     // Loopback allowed: the canonical 127.0.0.1 would pass, these must not

@@ -149,14 +149,14 @@ impl Policy {
         }
     }
 
-    /// The addresses `host` resolves to, with the refused ones removed.
-    /// Fails closed: `Err` on a failed or timed-out lookup, and when every
+    /// The addresses `host` resolves to, with the refused ones removed,
+    /// IPv4 first. Fails closed: `Err` on a failed or timed-out lookup, and when every
     /// address was refused (the first reason).
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, ResolveError> {
         self.check_host(host, port).map_err(ResolveError::Refused)?;
         let found = self.lookup(host, port).await?;
         let mut first_refusal = None;
-        let allowed: Vec<SocketAddr> = found
+        let mut allowed: Vec<SocketAddr> = found
             .into_iter()
             .filter(|a| match self.check_ip(a.ip(), a.port()) {
                 Ok(()) => true,
@@ -166,6 +166,9 @@ impl Policy {
                 }
             })
             .collect();
+        // IPv4 first (stable): a host without IPv6 routing still connects
+        // on the first try.
+        allowed.sort_by_key(SocketAddr::is_ipv6);
         match (allowed.is_empty(), first_refusal) {
             (true, Some(r)) => Err(ResolveError::Refused(r)),
             (true, None) => Err(ResolveError::Lookup("the name has no address".into())),
@@ -390,5 +393,31 @@ mod tests {
         p.set_allow_loopback(true);
         let addrs = p.resolve("127.0.0.1", 80).await.unwrap();
         assert_eq!(addrs, vec![SocketAddr::from(([127, 0, 0, 1], 80))]);
+    }
+
+    #[tokio::test]
+    async fn ipv4_addresses_come_first() {
+        let p = Policy::default();
+        p.set_allow_loopback(true);
+        p.set_test_hosts(Some(vec![(
+            "both.test".into(),
+            vec![
+                ip("::1"),
+                ip("127.0.0.1"),
+                ip("2001:db8::1"),
+                ip("127.0.0.2"),
+            ],
+        )]));
+        let addrs = p.resolve("both.test", 80).await.unwrap();
+        let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+        assert_eq!(
+            ips,
+            vec![
+                ip("127.0.0.1"),
+                ip("127.0.0.2"),
+                ip("::1"),
+                ip("2001:db8::1")
+            ]
+        );
     }
 }
