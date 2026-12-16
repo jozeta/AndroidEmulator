@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- Security: groundwork for private keys in the OS keystore (the macOS Keychain, Windows Credential Manager) under the service `io.github.jozeta.androidemulator`. Secrets are at most 2,048 bytes, wiped from memory when no longer used and never shown in logs or error text; nothing uses the store yet.
 - Security: the log file is redacted. Every entry in `logs/app.log` is checked whole against the secret rules, and whatever they match, including whole PEM private-key blocks over several lines, is written as `[redacted]`; only then is an entry longer than 64 KiB cut and marked `…[cut]`. The emulator's own log files are not redacted.
 - The password and key rule also finds escaped forms such as `\"password\":\"…\"` and `token=\"…\"` (in Logcat, the secret search and the log file).
 - Files: items whose names hold a zero-width joiner or non-joiner (Persian and emoji names) can be deleted and renamed again; only a new name (a rename target, a new folder) is still refused when it holds direction-control or invisible characters.

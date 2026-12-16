@@ -51,7 +51,12 @@ libc = "0.2"
 rfd = "0.18"
 portable-pty = "0.9"
 vt100 = { version = "0.18", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Time"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Time"] }
+# Key bytes are wiped on drop (aemu-platform keystore); already in the graph.
+zeroize = "1"
+# macOS Keychain access for CA private keys (aemu-platform keystore); already
+# in the graph through rustls-native-certs.
+security-framework = "3"
 # dev
 wiremock = "0.6"
 tempfile = "3"

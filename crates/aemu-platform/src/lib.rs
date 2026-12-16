@@ -5,6 +5,7 @@ pub mod accel;
 pub mod disk;
 pub mod host;
 pub mod instance;
+pub mod keystore;
 pub mod paths;
 pub mod process;
 pub mod time;
@@ -14,6 +15,10 @@ pub use accel::{AccelStatus, WINDOWS_ACCEL_HELP, parse_accel_check};
 pub use disk::free_space;
 pub use host::{Host, HostArch, HostOs};
 pub use instance::{InstanceLock, acquire_instance_lock};
+pub use keystore::{
+    KEYSTORE_SERVICE, KeyStore, KeyStoreError, MAX_SECRET, MemoryKeyStore, OsKeyStore,
+    RefusingKeyStore, SecretBytes, valid_account,
+};
 pub use paths::{AppPaths, PlatformError};
 pub use process::reveal_in_file_manager;
 pub use time::local_offset_secs;
