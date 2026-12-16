@@ -16,6 +16,8 @@ aemu-proxy = { path = "../aemu-proxy" }
 aemu-sdk = { path = "../aemu-sdk" }
 aws-lc-rs = { workspace = true }
 aemu-sqlite = { path = "../aemu-sqlite" }
+# JWT checks in findings; both already in the graph through aemu-proxy.
+base64 = { workspace = true }
 directories = { workspace = true }
 flate2 = { workspace = true }
 futures = { workspace = true }
@@ -23,6 +25,7 @@ quick-xml = { workspace = true }
 rcgen = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 tar = { version = "0.4.47", default-features = false }
 tempfile = { workspace = true }
 time = { workspace = true }

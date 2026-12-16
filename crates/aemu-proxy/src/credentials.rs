@@ -115,6 +115,18 @@ pub fn has_credentials(d: &FlowDetail, req_body: &[u8], is_secret: impl Fn(&str)
     }
 }
 
+/// The flow's URL as "Export without credentials" (HAR Redact) writes it:
+/// every path segment, query value and fragment that `is_secret` flags is
+/// `[redacted]` (a flagged query name masks the pair). `is_secret` is for
+/// example `aemu_core::has_secret`.
+pub fn redacted_url(s: &FlowSummary, is_secret: &dyn Fn(&str) -> bool) -> String {
+    Redactor {
+        mode: CredentialMode::Redact,
+        is_secret,
+    }
+    .url(s)
+}
+
 /// Whether a body is stored compressed (a `Content-Encoding` other than
 /// `identity`): its raw bytes can't be checked for credentials.
 pub(crate) fn is_compressed(info: &BodyInfo) -> bool {

@@ -17,6 +17,7 @@ mod commands;
 mod components;
 mod content;
 mod devices;
+mod findings;
 mod flowquery;
 mod flowsearch;
 mod frames;
@@ -49,6 +50,8 @@ pub use aemu_certs::{
 };
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 pub use aemu_platform::{AccelStatus, AppPaths};
+/// The URL as the HAR "Export without credentials" writes it (for reports).
+pub use aemu_proxy::redacted_url;
 pub use aemu_proxy::{
     BodyForm, BodyInfo, CHECK_HOST, CredentialCheck, CredentialMode, DEFAULT_AUTO_FORWARD,
     DecideError, EditError, EditMark, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary,
@@ -82,6 +85,7 @@ pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use chrome_fix::{CHROME_FIX_FOREIGN, CHROME_FIX_NEEDS_ROOT, CHROME_FIX_RESTART};
 pub use commands::Command;
 pub use content::Content;
+pub use findings::{Finding, FindingKind, MAX_FINDINGS_PER_FLOW, Severity, Where};
 pub use flowquery::{
     BodyText, COMMON_METHODS, ContentQuery, FLOW_IS_VALUES, FLOW_QUERY_KEYS, FindingTag,
     FlowContent, FlowFacts, FlowKind, FlowQuery, FlowToken, MAX_SEARCH_BYTES, NoFacts, SortKey,
