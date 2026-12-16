@@ -15,6 +15,9 @@ pub(crate) struct BodyState {
     pub mem: Vec<u8>,
     /// The bytes are in the spill file `<id>-req|res`.
     pub spilled: bool,
+    /// Its spill file is open for writing (counts against
+    /// `max_open_spills` until the sink closes).
+    pub open: bool,
     /// Bytes stored (memory or file).
     pub len: u64,
     pub truncated: bool,

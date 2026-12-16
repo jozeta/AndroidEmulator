@@ -69,7 +69,7 @@ impl TransferLimits {
     /// 2 GiB at most, and stop when less than 1 GiB is free.
     pub const DEFAULT: TransferLimits = TransferLimits {
         max_bytes: 2 * 1024 * 1024 * 1024,
-        min_free: 1024 * 1024 * 1024,
+        min_free: aemu_platform::MIN_FREE_DISK,
         idle: None,
     };
 }

@@ -3,6 +3,10 @@
 use std::io;
 use std::path::Path;
 
+/// The app stops writing large local copies (device transfers, spilled
+/// traffic bodies) when less than this is free on the volume: 1 GiB.
+pub const MIN_FREE_DISK: u64 = 1024 * 1024 * 1024;
+
 /// Bytes available to this user on the volume holding `path`.
 ///
 /// The path itself may not exist yet; the nearest existing ancestor is used.

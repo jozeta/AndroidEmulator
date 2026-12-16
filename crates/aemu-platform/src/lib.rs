@@ -12,7 +12,7 @@ pub mod time;
 pub mod window;
 
 pub use accel::{AccelStatus, WINDOWS_ACCEL_HELP, parse_accel_check};
-pub use disk::free_space;
+pub use disk::{MIN_FREE_DISK, free_space};
 pub use host::{Host, HostArch, HostOs};
 pub use instance::{InstanceLock, acquire_instance_lock};
 pub use keystore::{

@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -25,6 +26,8 @@ use crate::flow::Side;
 pub(crate) const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// Backlog the writer may have: data messages not yet written.
 pub(crate) const QUEUE_MSGS: usize = 4096;
+/// The writer looks at the free space again after this many bytes.
+const CHECK_EVERY: u64 = 16 * 1024 * 1024;
 
 /// One spill file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -69,11 +72,17 @@ fn id_of_file_name(name: &str) -> Option<u64> {
         .flatten()
 }
 
-/// The writer's backlog caps (and, in tests, a slow disk).
+/// Reads the free space of the volume holding a path.
+pub(crate) type FreeSpaceFn = fn(&Path) -> io::Result<u64>;
+
+/// The writer's backlog caps, the free-space rule (and, in tests, a slow
+/// disk).
 #[derive(Debug, Clone)]
 pub(crate) struct SpillConfig {
     pub queue_bytes: usize,
     pub queue_msgs: usize,
+    pub free: FreeSpaceFn,
+    pub min_free: u64,
     #[cfg(test)]
     pub delay: std::time::Duration,
 }
@@ -83,6 +92,8 @@ impl Default for SpillConfig {
         SpillConfig {
             queue_bytes: QUEUE_BYTES,
             queue_msgs: QUEUE_MSGS,
+            free: aemu_platform::free_space,
+            min_free: aemu_platform::MIN_FREE_DISK,
             #[cfg(test)]
             delay: std::time::Duration::ZERO,
         }
@@ -110,6 +121,9 @@ struct Shared {
     backlog: Mutex<Backlog>,
     /// Files the writer could not create or write in full: bytes on disk.
     short: Mutex<HashMap<SpillKey, u64>>,
+    /// Less than `min_free` is free (or the free space can't be read): new
+    /// spills are refused until a removal frees enough again.
+    disk_low: AtomicBool,
 }
 
 impl Shared {
@@ -124,6 +138,13 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, written);
+    }
+
+    /// Looks at the free space and records whether it is below the floor.
+    fn check_disk(&self, dir: &Path) -> bool {
+        let low = (self.cfg.free)(dir).map_or(true, |free| free < self.cfg.min_free);
+        self.disk_low.store(low, Ordering::Relaxed);
+        low
     }
 }
 
@@ -142,9 +163,13 @@ impl Spill {
             cfg,
             backlog: Mutex::new(Backlog::default()),
             short: Mutex::new(HashMap::new()),
+            disk_low: AtomicBool::new(false),
         });
         let tx = match aemu_platform::ensure_private_dir(&dir) {
             Ok(()) => {
+                if shared.check_disk(&dir) {
+                    tracing::warn!("little disk space free; large flow bodies are cut");
+                }
                 let (tx, rx) = mpsc::channel();
                 let thread_dir = dir.clone();
                 let thread_shared = Arc::clone(&shared);
@@ -171,6 +196,11 @@ impl Spill {
         self.tx.is_some()
     }
 
+    /// Less than the free-space floor is free: nothing new is spilled.
+    pub fn disk_low(&self) -> bool {
+        self.shared.disk_low.load(Ordering::Relaxed)
+    }
+
     pub fn path(&self, key: SpillKey) -> PathBuf {
         self.dir.join(key.file_name())
     }
@@ -180,12 +210,15 @@ impl Spill {
     }
 
     /// Queues `bytes` for `key` (opening the file first when `open`), or
-    /// gives them back when the backlog is full or there is no writer.
-    /// Never blocks.
+    /// gives them back when the backlog is full, the disk is low or there
+    /// is no writer. Never blocks.
     pub fn write(&self, key: SpillKey, bytes: Vec<u8>, open: bool) -> Result<(), Vec<u8>> {
         let Some(tx) = &self.tx else {
             return Err(bytes);
         };
+        if self.disk_low() {
+            return Err(bytes);
+        }
         {
             let mut b = self
                 .shared
@@ -260,9 +293,17 @@ impl Spill {
 /// removes the folder.
 fn writer(dir: &Path, shared: &Shared, rx: Receiver<Msg>) {
     let mut files: HashMap<SpillKey, (File, u64)> = HashMap::new();
+    let mut since_check = 0u64;
     for msg in rx {
         match msg {
             Msg::Open(key) => {
+                #[cfg(test)]
+                std::thread::sleep(shared.cfg.delay);
+                if shared.check_disk(dir) {
+                    shared.mark_short(key, 0);
+                    continue;
+                }
+                since_check = 0;
                 match aemu_platform::create_private_file(&dir.join(key.file_name())) {
                     Ok(file) => {
                         files.insert(key, (file, 0));
@@ -276,9 +317,21 @@ fn writer(dir: &Path, shared: &Shared, rx: Receiver<Msg>) {
             Msg::Data(key, bytes) => {
                 #[cfg(test)]
                 std::thread::sleep(shared.cfg.delay);
+                if since_check >= CHECK_EVERY {
+                    since_check = 0;
+                    if shared.check_disk(dir) {
+                        // Every open file stops where it is.
+                        for (key, (_, written)) in files.drain() {
+                            shared.mark_short(key, written);
+                        }
+                    }
+                }
                 if let Some((file, written)) = files.get_mut(&key) {
                     match file.write_all(&bytes) {
-                        Ok(()) => *written += bytes.len() as u64,
+                        Ok(()) => {
+                            *written += bytes.len() as u64;
+                            since_check += bytes.len() as u64;
+                        }
                         Err(e) => {
                             tracing::warn!(file = %key.file_name(), error = %e, "could not write a flow spill file");
                             shared.mark_short(key, *written);
@@ -299,6 +352,9 @@ fn writer(dir: &Path, shared: &Shared, rx: Receiver<Msg>) {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&key);
+                if shared.disk_low.load(Ordering::Relaxed) {
+                    shared.check_disk(dir);
+                }
             }
             Msg::RemoveBelow(below) => {
                 files.retain(|key, _| key.id >= below);
@@ -308,6 +364,9 @@ fn writer(dir: &Path, shared: &Shared, rx: Receiver<Msg>) {
                     .unwrap_or_else(PoisonError::into_inner)
                     .retain(|key, _| key.id >= below);
                 remove_files_below(dir, below);
+                if shared.disk_low.load(Ordering::Relaxed) {
+                    shared.check_disk(dir);
+                }
             }
             Msg::Barrier(done) => {
                 let _ = done.send(());

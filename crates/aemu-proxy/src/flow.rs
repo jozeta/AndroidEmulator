@@ -35,7 +35,7 @@ impl Protocol {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum FlowState {
     Pending,
     Complete,
@@ -43,6 +43,23 @@ pub enum FlowState {
     /// An intercepted TLS connection the client gave up on before sending a
     /// request; the label is chosen when drawn (Task 8, design decisions).
     TlsRejected,
+}
+
+impl fmt::Debug for FlowState {
+    /// An error's text only by its length: it may quote traffic.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FlowState::Pending => f.write_str("Pending"),
+            FlowState::Complete => f.write_str("Complete"),
+            FlowState::Error(text) => write!(f, "Error(<{} bytes>)", text.len()),
+            FlowState::TlsRejected => f.write_str("TlsRejected"),
+        }
+    }
+}
+
+/// A path for `Debug` output: without its query, which often carries tokens.
+fn path_without_query(path: &str) -> &str {
+    path.split(['?', '#']).next().unwrap_or("")
 }
 
 /// One header line. `value` is raw bytes (headers need not be UTF-8).
@@ -63,7 +80,7 @@ impl fmt::Debug for Header {
 }
 
 /// What the proxy knows when a request starts; the store assigns id and seq.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NewFlow {
     pub started: OffsetDateTime,
     pub device: String,
@@ -76,8 +93,24 @@ pub struct NewFlow {
     pub transport: Transport,
 }
 
+impl fmt::Debug for NewFlow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewFlow")
+            .field("started", &self.started)
+            .field("device", &self.device)
+            .field("conn", &self.conn)
+            .field("method", &self.method)
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("path", &path_without_query(&self.path))
+            .field("protocol", &self.protocol)
+            .field("transport", &self.transport)
+            .finish()
+    }
+}
+
 /// One row of the traffic table. `seq` changes whenever the row does.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FlowSummary {
     pub id: FlowId,
     pub seq: u64,
@@ -100,6 +133,31 @@ pub struct FlowSummary {
     pub protocol: Option<Protocol>,
 }
 
+impl fmt::Debug for FlowSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlowSummary")
+            .field("id", &self.id)
+            .field("seq", &self.seq)
+            .field("conn", &self.conn)
+            .field("started", &self.started)
+            .field("device", &self.device)
+            .field("package", &self.package)
+            .field("method", &self.method)
+            .field("scheme", &self.scheme)
+            .field("host", &self.host)
+            .field("path", &path_without_query(&self.path))
+            .field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .field("req_size", &self.req_size)
+            .field("res_size", &self.res_size)
+            .field("duration_ms", &self.duration_ms)
+            .field("state", &self.state)
+            .field("transport", &self.transport)
+            .field("protocol", &self.protocol)
+            .finish()
+    }
+}
+
 /// A stored body: `len` bytes kept (at most `max_body`), `truncated` when
 /// more was seen or the spill could not keep up. `sha256` (lower hex) is of
 /// the stored bytes, set once the body is complete. `decoded` is the size of
@@ -113,6 +171,8 @@ pub struct BodyInfo {
     pub decoded: Option<(u64, bool /* truncated */)>,
 }
 
+/// `Debug` shows the summary's safe form, header names and lengths, and
+/// the body facts (no bytes).
 #[derive(Debug, Clone)]
 pub struct FlowDetail {
     pub summary: FlowSummary,
@@ -152,6 +212,15 @@ pub struct StoreLimits {
     pub max_header_bytes: usize,
     /// Longest URL (scheme, host and path together); longer ones are cut.
     pub max_url: usize,
+    /// Memory for everything but bodies (texts, headers, per-flow overhead)
+    /// over all flows; beyond it the oldest flows are dropped and counted.
+    pub max_meta: usize,
+    /// Disk for spill files (raw and decoded) together; beyond it the
+    /// oldest flows are dropped, then the new body is cut.
+    pub max_spill_total: u64,
+    /// Spill files open for writing at once; beyond it a body that needs
+    /// to spill is cut at its in-memory part.
+    pub max_open_spills: usize,
 }
 
 impl Default for StoreLimits {
@@ -164,6 +233,9 @@ impl Default for StoreLimits {
             max_headers: 200,
             max_header_bytes: 64 * 1024,
             max_url: 16 * 1024,
+            max_meta: 256 * 1024 * 1024,
+            max_spill_total: 4 * 1024 * 1024 * 1024,
+            max_open_spills: 64,
         }
     }
 }
@@ -211,5 +283,66 @@ mod tests {
         assert_eq!(l.max_headers, 200);
         assert_eq!(l.max_header_bytes, 65_536);
         assert_eq!(l.max_url, 16_384);
+        assert_eq!(l.max_meta, 268_435_456);
+        assert_eq!(l.max_spill_total, 4_294_967_296);
+        assert_eq!(l.max_open_spills, 64);
+    }
+
+    fn summary() -> FlowSummary {
+        FlowSummary {
+            id: FlowId(3),
+            seq: 9,
+            conn: 1,
+            started: OffsetDateTime::UNIX_EPOCH,
+            device: "emulator-5554".into(),
+            package: Some("com.example".into()),
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "example.com".into(),
+            path: "/login?token=QUERYSECRET".into(),
+            status: Some(200),
+            content_type: None,
+            req_size: 1,
+            res_size: 2,
+            duration_ms: None,
+            state: FlowState::Error("upstream said ERRSECRET".into()),
+            transport: Transport::Tcp,
+            protocol: Some(Protocol::Http2),
+        }
+    }
+
+    #[test]
+    fn debug_of_rows_hides_query_and_error_text() {
+        let s = summary();
+        let new = NewFlow {
+            started: s.started,
+            device: s.device.clone(),
+            conn: 1,
+            method: "GET".into(),
+            scheme: "https".into(),
+            host: "example.com".into(),
+            path: s.path.clone(),
+            protocol: None,
+            transport: Transport::Tcp,
+        };
+        let detail = FlowDetail {
+            summary: s.clone(),
+            req_headers: vec![],
+            res_headers: vec![],
+            headers_truncated: false,
+            req_body: BodyInfo::default(),
+            res_body: BodyInfo::default(),
+        };
+        for text in [
+            format!("{s:?}"),
+            format!("{new:?}"),
+            format!("{detail:?}"),
+            format!("{:?}", s.state),
+        ] {
+            assert!(!text.contains("QUERYSECRET"), "{text}");
+            assert!(!text.contains("ERRSECRET"), "{text}");
+        }
+        assert!(format!("{s:?}").contains("/login"));
+        assert!(format!("{:?}", s.state).contains("23 bytes"));
     }
 }
