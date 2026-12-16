@@ -352,6 +352,7 @@ pub(crate) struct Knobs {
     pub screen_poll_interval: Duration,
     pub exports_dir: Option<PathBuf>,
     pub verify_timeout: Duration,
+    pub host_isolation: bool,
 }
 
 impl Knobs {
@@ -371,6 +372,7 @@ impl Knobs {
             screen_poll_interval: o.screen_poll_interval,
             exports_dir: o.exports_dir.clone(),
             verify_timeout: o.verify_timeout,
+            host_isolation: o.host_isolation,
         }
     }
 }

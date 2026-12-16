@@ -124,34 +124,64 @@ with leaf certificates signed by the device's CA.
   stopped, and its live connections are cut, when the device's proxy is turned off or the engine is
   dropped. Like the adb server, other local users on a shared computer can connect to a running
   listener, and device A can use device B's listener (listeners don't check which device connects).
-- **The 10.0.2.2 exposure and host isolation.** The emulator maps the guest's 10.0.2.2 to the
-  host's loopback, so an app on the device (including a hostile app under analysis) can connect to
-  host loopback services directly, without the proxy. That includes the private adb server, which
-  has no authentication and gives a shell (and root) on every running device, as well as the
-  emulator consoles and gRPC ports, our listeners and their inner and one-shot dial ports, and other
-  devices' listeners.
-  - **Research devices:** as root, the app installs an iptables chain `AEMU_HOST` in `OUTPUT` for
-    destination 10.0.2.2 whenever the device comes up, whether or not the proxy is on.
-    - It refuses TCP and UDP to the private adb server's port and to the whole console/adb range
-      (5554–5683) and gRPC range (8554–8682) the app hands out.
-    - While the device's proxy is on, it refuses all TCP and UDP to 10.0.2.2 except the device's
-      own listener port. This loses nothing, because the proxy already refuses loopback
-      destinations.
-    - When the listener moves to a new port, both ports are allowed until the device has moved.
-    - A new rule set is hooked in before the old one is removed, so there is never a moment
-      without rules.
-    - If root or iptables fails, the device reports "host isolation unavailable" with the reason
-      (`Event::HostIsolation`), logged once at WARN. The proxy still works.
-    - 10.0.2.2 is IPv4 only, so there is no IPv6 rule.
-  - **Play Store devices have no root, so no rule can be set.** Any app on them can reach the
-    private adb server and the other loopback services above. This is reported as unavailable
-    ("no root"). Analyse untrusted apps on Research devices.
-  - Host services other than ours (for example a researcher's own Burp on 10.0.2.2:8080) stay
-    reachable while the proxy is off.
-  - The refusal rule below is defense in depth, not the boundary.
-  - Live-run check: on a Research device, from `adb shell`, send a raw `host:version` request to
-    `10.0.2.2:<adb port>` (for example `printf '000chost:version' | nc 10.0.2.2 <port>`). It must
-    be refused. On a Play Store device it is answered: the documented residual.
+- **The 10.0.2.2 exposure and host isolation.** Inside the emulator, slirp maps the guest's host
+  aliases to this computer's loopback. The aliases are 10.0.2.2, the IPv6 alias fec0::2 when the
+  emulator's IPv6 is on, and the DNS aliases 10.0.2.3–10.0.2.6 when the host's resolver is a
+  loopback address. Through them, an app on the device (including a hostile app under analysis)
+  can connect directly, without the proxy, to:
+  - the private adb server, which has no authentication and gives a shell (and root) on every
+    running device;
+  - the user's own adb server on 5037, if one is running;
+  - the emulator consoles and gRPC ports;
+  - every proxy port of ours: listeners, inner ports and one-shot dial ports.
+
+  **Research devices.** As root, the app installs an iptables chain `AEMU_HOST` in `OUTPUT` (and
+  the same chain with ip6tables).
+  - **Proxy off:**
+    - TCP and UDP to 10.0.2.2 and fec0::2 are refused on the private adb server's port, on 5037,
+      on the console/adb range (5554–5683) and gRPC range (8554–8682) the app hands out, and on
+      the OS ephemeral range 49152–65535. Every port the proxy engine binds is OS-assigned and lies
+      in that range (the macOS and Windows default; a changed system range is not covered).
+    - Other host ports stay reachable, so a developer's own backend on 8080 or 3000 still works.
+  - **Proxy on:** everything to 10.0.2.2 and fec0::2 is refused except the device's own listener
+    port. Nothing is lost, because the proxy already refuses loopback destinations.
+    - Enable allows the listener before the device is pointed at it.
+    - When the listener moves, both ports are allowed until the device has moved.
+  - **The DNS aliases 10.0.2.3–10.0.2.6** are refused everything but port 53 (UDP and TCP), in
+    both modes.
+  - **No gap between rule sets:** a new set is hooked in before the old one is removed.
+
+  **When the rules arrive.** The first set is applied as soon as adbd answers with root, before
+  `sys.boot_completed`. The set is applied again after boot completes; that is the authoritative
+  set.
+  - Between the guest network coming up and that first set there is a window of a few seconds on a
+    cold boot. An app that runs that early (a direct-boot receiver, an early job) can reach host
+    loopback until then.
+  - The device shows "Not set yet: the device is starting" until the rules are in.
+  - **Snapshot loads:** whether a snapshot brings back the kernel rules it was saved with is not
+    verified yet (see the live-run check below). The rules are applied again after every snapshot
+    load either way.
+
+  **Failures are never silent.** If root or iptables fails, or the device doesn't finish starting
+  while no rule was set, the device reports `Unavailable("could not apply: <reason>")` through
+  `Event::HostIsolation`, logged once at WARN. The proxy still works, and turning the proxy on or
+  restarting the device tries again.
+
+  **Play Store devices have no root, so no rule can be set.** Any app on them can reach the private
+  adb server and the other loopback services above. This is reported as unavailable ("no root").
+  Analyse untrusted apps on Research devices.
+
+  The refusal rule below is defense in depth, not the boundary.
+
+  **Live-run checks:**
+  - On a Research device, from `adb shell`, send a raw `host:version` request to
+    `10.0.2.2:<adb port>` (for example `printf '000chost:version' | nc 10.0.2.2 <port>`). It must be
+    refused. On a Play Store device it is answered: the documented residual.
+  - Run the same check against 5037 and a console port, against `fec0::2` (if the image has IPv6),
+    and against `10.0.2.3:<adb port>` on a host whose resolver is 127.0.0.1.
+  - Time the gap between boot and the first rules.
+  - Load a snapshot saved with isolation on, and check with `iptables -S AEMU_HOST` right away
+    whether its rules came back before the app re-applies them.
 - **The refusal rule.** Requests, CONNECTs and WebSocket upgrades to loopback (127.0.0.0/8, ::1,
   `localhost`), the unspecified addresses (0.0.0.0/8, ::), link-local addresses (169.254.0.0/16,
   fe80::/10, which includes cloud metadata services), their IPv4-mapped forms, and numeric hosts

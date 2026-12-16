@@ -297,19 +297,15 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
     }
 }
 
-/// Starts (or restarts) the device's listener with `identity`'s issuer, on
-/// `port` (0: any free one).
-async fn start_listener(
-    core: &SharedCore,
-    device: &str,
-    identity: &str,
-    port: u16,
-) -> Result<u16, UserError> {
+/// Starts the device's listener with `identity`'s issuer on a port the OS
+/// assigns: always inside the ephemeral range that host isolation blocks
+/// for other devices.
+async fn start_listener(core: &SharedCore, device: &str, identity: &str) -> Result<u16, UserError> {
     let title = "Couldn't start the proxy";
     let (issuer, expires) = certs::issuer_for(core, identity).await?;
     core.proxy
         .engine
-        .start_listener_on(device, issuer, expires, port)
+        .start_listener(device, issuer, expires)
         .await
         .map_err(|e| {
             uerr(
@@ -446,7 +442,10 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
         // A just-made identity must be trusted before the first flow.
         certs::ensure_trusted(core, device).await?;
     }
-    let port = start_listener(core, device, &identity, 0).await?;
+    let port = start_listener(core, device, &identity).await?;
+    // The device may reach its listener before it is told to use it (the
+    // base set refuses the ephemeral range the listener is in).
+    isolate(core, device, Some(&[port])).await;
     let switched = async {
         let (adb, serial, _) = crate::tools::plain_target(core, device).await?;
         put_ours(core, &adb, &serial, device, port)
@@ -465,6 +464,7 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
         Ok(v) => v,
         Err(e) => {
             core.proxy.engine.stop_listener(device).await;
+            isolate(core, device, None).await;
             return Err(e);
         }
     };
@@ -472,6 +472,9 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
     if core.proxy.closing.load(Ordering::SeqCst) || !running(core, device) {
         let _ = clear_proxy(core, &adb, &serial, device).await;
         core.proxy.engine.stop_listener(device).await;
+        if running(core, device) {
+            isolate(core, device, None).await;
+        }
         return Err(uerr(
             title,
             "The device stopped or the app is quitting.",
@@ -488,8 +491,6 @@ async fn enable(core: &SharedCore, device: &str) -> Result<(), UserError> {
         },
     );
     tracing::info!(device, port, "proxy on");
-    // Only the listener stays reachable on the host (or why not).
-    isolate(core, device, Some(&[port])).await;
     if research && core.settings().proxy.block_quic {
         quic(core, device, true).await?;
         if let Some(on) = core.proxy.devices().get_mut(device) {
@@ -568,7 +569,32 @@ const NO_ISOLATION_PLAY: &str = "Unavailable on Play Store devices (no root): ap
 /// only (root); a failure is recorded as unavailable (logged once) and
 /// never fails the caller. Sends `Event::HostIsolation`.
 async fn isolate(core: &SharedCore, device: &str, allow_only: Option<&[u16]>) {
-    let state = match isolation_rules(core, device, allow_only).await {
+    let result = isolation_rules(core, device, allow_only).await;
+    record_isolation(core, device, allow_only, result);
+}
+
+/// Why the rules weren't set.
+enum IsoError {
+    /// A Play Store device: no rule is possible.
+    Unsupported,
+    /// The device didn't answer (adb, root): may work a moment later.
+    NotReady(String),
+    /// The device answered but refused the rules.
+    Failed(String),
+}
+
+/// What a device shows while it boots and no rule is set yet.
+const NOT_SET_YET: &str = "Not set yet: the device is starting";
+
+/// Records and sends the state a rule attempt gave (failures logged once
+/// per reason).
+fn record_isolation(
+    core: &SharedCore,
+    device: &str,
+    allow_only: Option<&[u16]>,
+    result: Result<(), IsoError>,
+) {
+    let state = match result {
         Ok(()) => {
             lock(&core.proxy.warned).remove(device);
             match allow_only {
@@ -576,7 +602,9 @@ async fn isolate(core: &SharedCore, device: &str, allow_only: Option<&[u16]>) {
                 None => HostIsolation::Blocked,
             }
         }
-        Err(why) => {
+        Err(IsoError::Unsupported) => HostIsolation::Unavailable(NO_ISOLATION_PLAY.to_owned()),
+        Err(IsoError::NotReady(why) | IsoError::Failed(why)) => {
+            let why = format!("could not apply: {why}");
             let first = lock(&core.proxy.warned).insert(device.to_owned(), why.clone())
                 != Some(why.clone());
             if first {
@@ -585,6 +613,10 @@ async fn isolate(core: &SharedCore, device: &str, allow_only: Option<&[u16]>) {
             HostIsolation::Unavailable(why)
         }
     };
+    set_isolation(core, device, state);
+}
+
+fn set_isolation(core: &SharedCore, device: &str, state: HostIsolation) {
     lock(&core.proxy.isolation).insert(device.to_owned(), state.clone());
     core.emit(Event::HostIsolation {
         device: device.to_owned(),
@@ -596,18 +628,21 @@ async fn isolation_rules(
     core: &SharedCore,
     device: &str,
     allow_only: Option<&[u16]>,
-) -> Result<(), String> {
+) -> Result<(), IsoError> {
     let kind = devices::find_avd(core, device)
-        .map_err(|e| e.title)?
+        .map_err(|e| IsoError::Failed(e.title))?
         .meta
         .kind;
     if kind == DeviceKind::PlayStore {
-        return Err(NO_ISOLATION_PLAY.to_owned());
+        return Err(IsoError::Unsupported);
+    }
+    if !core.knobs.host_isolation {
+        return Err(IsoError::Failed("turned off".to_owned()));
     }
     let t = crate::tools::target(core, device)
         .await
-        .map_err(|e| format!("{}: {}", e.title, e.details))?;
-    t.require_root().map_err(|e| e.title)?;
+        .map_err(|e| IsoError::NotReady(format!("{}: {}", e.title, e.details)))?;
+    t.require_root().map_err(|e| IsoError::NotReady(e.title))?;
     let args = aemu_adb::host_isolation_args(
         t.adb.port(),
         &[
@@ -621,7 +656,67 @@ async fn isolation_rules(
         .shell(&t.serial, &argv)
         .await
         .map(drop)
-        .map_err(|e| e.to_string())
+        .map_err(|e| match e {
+            aemu_adb::AdbError::Failed { .. } => IsoError::Failed(e.to_string()),
+            e => IsoError::NotReady(e.to_string()),
+        })
+}
+
+/// The rule set the device's proxy state calls for (under its op lock).
+fn wanted_ports(core: &SharedCore, device: &str) -> Option<[u16; 1]> {
+    core.proxy.devices().get(device).map(|o| [o.port])
+}
+
+/// Whether `serial` still is this run of `device`.
+async fn same_run(core: &SharedCore, device: &str, serial: &str, generation: u64) -> bool {
+    crate::tools::plain_target(core, device)
+        .await
+        .is_ok_and(|(_, s, g)| s == serial && g == generation)
+}
+
+/// The first rules of a Research device that comes up, as soon as adbd
+/// answers (before boot completes: apps can run before then). Tries every
+/// second until set, refused, the boot completes or `deadline`. Whether
+/// they were set, and the last reason if not.
+async fn isolate_early(
+    core: &SharedCore,
+    adb: &aemu_adb::Adb,
+    device: &str,
+    serial: &str,
+    generation: u64,
+    deadline: tokio::time::Instant,
+) -> (bool, Option<String>) {
+    let mut last;
+    loop {
+        {
+            let lock = core.proxy.op_lock(device);
+            let _one = lock.lock().await;
+            if !same_run(core, device, serial, generation).await {
+                return (false, None);
+            }
+            let ports = wanted_ports(core, device);
+            let allow = ports.as_ref().map(|p| &p[..]);
+            match isolation_rules(core, device, allow).await {
+                Ok(()) => {
+                    record_isolation(core, device, allow, Ok(()));
+                    return (true, None);
+                }
+                Err(IsoError::NotReady(why)) => last = Some(why),
+                Err(other) => {
+                    record_isolation(core, device, allow, Err(other));
+                    return (false, None);
+                }
+            }
+        }
+        let booted = adb
+            .shell(serial, &["getprop", "sys.boot_completed"])
+            .await
+            .is_ok_and(|v| v.trim() == "1");
+        if booted || tokio::time::Instant::now() >= deadline {
+            return (false, last);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Runs the QUIC script (root; Research devices only).
@@ -757,32 +852,67 @@ pub(crate) fn on_device_up(core: &SharedCore, device: &str) {
 
 async fn device_up(core: &SharedCore, device: &str, was_on: bool) -> Result<(), UserError> {
     let (adb, serial, generation) = crate::tools::plain_target(core, device).await?;
-    adb.wait_boot_completed(&serial, core.knobs.boot_timeout)
-        .await
-        .map_err(|e| uerr("not booted", "", e.to_string()))?;
+    let research = core.knobs.host_isolation
+        && devices::find_avd(core, device).is_ok_and(|a| a.meta.kind == DeviceKind::Research);
+    let deadline = tokio::time::Instant::now() + core.knobs.boot_timeout;
+    let mut applied = false;
+    let mut early_why = None;
+    if research {
+        // Rules live in the kernel: set them first thing, then again
+        // after boot (the authoritative set).
+        set_isolation(
+            core,
+            device,
+            HostIsolation::Unavailable(NOT_SET_YET.to_owned()),
+        );
+        let (set, last) = isolate_early(core, &adb, device, &serial, generation, deadline).await;
+        applied = set;
+        if let Some(why) = &last {
+            tracing::info!(device, "host isolation not set before boot: {why}");
+        }
+        early_why = last;
+    } else {
+        isolate(core, device, None).await;
+    }
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if let Err(e) = adb.wait_boot_completed(&serial, left).await {
+        // Never silently without rules: say so.
+        if research && !applied && same_run(core, device, &serial, generation).await {
+            record_isolation(
+                core,
+                device,
+                None,
+                Err(IsoError::NotReady(format!(
+                    "the device didn't finish starting ({e}){}; turn the proxy on or restart the device to retry",
+                    early_why
+                        .map(|w| format!(", last: {w}"))
+                        .unwrap_or_default()
+                ))),
+            );
+        }
+        return Err(uerr("not booted", "", e.to_string()));
+    }
     let lock = core.proxy.op_lock(device);
     let _one = lock.lock().await;
     // The wait can be long: the device may have stopped meanwhile and
     // another one taken its serial. Only the same run goes on.
-    let same = crate::tools::plain_target(core, device)
-        .await
-        .is_ok_and(|(_, s, g)| s == serial && g == generation);
-    if !same {
+    if !same_run(core, device, &serial, generation).await {
         tracing::info!(device, "device changed while booting; proxy check skipped");
         return Ok(());
     }
-    let value = adb
-        .get_global_setting(&serial, "http_proxy")
-        .await
-        .map_err(|e| uerr("can't read http_proxy", "", e.to_string()))?;
     let on = core.proxy.devices().get(device).cloned();
     if on.is_some() && !was_on {
         // Switched on while booting: its rules were set then.
         return Ok(());
     }
-    // Rules live in the kernel: set them on every device-up.
-    let ports = on.as_ref().map(|o| [o.port]);
-    isolate(core, device, ports.as_ref().map(|p| &p[..])).await;
+    if research {
+        let ports = on.as_ref().map(|o| [o.port]);
+        isolate(core, device, ports.as_ref().map(|p| &p[..])).await;
+    }
+    let value = adb
+        .get_global_setting(&serial, "http_proxy")
+        .await
+        .map_err(|e| uerr("can't read http_proxy", "", e.to_string()))?;
     match on {
         None => stale_check(core, &adb, &serial, device, value.as_deref()).await?,
         Some(on) => {

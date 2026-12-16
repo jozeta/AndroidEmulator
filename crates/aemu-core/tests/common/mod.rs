@@ -29,6 +29,10 @@ pub struct Harness {
     pub seen: Vec<Event>,
     /// The key store every core of this harness gets (never the OS one).
     pub keys: std::sync::Arc<aemu_platform::MemoryKeyStore>,
+    /// Host isolation rules on Research devices (off by default: they root
+    /// the device and add adb calls that tests counting calls don't expect;
+    /// the proxy tests turn it on).
+    pub host_isolation: bool,
 }
 
 fn free_port() -> Option<u16> {
@@ -75,6 +79,7 @@ impl Harness {
             handle: None,
             seen: vec![],
             keys: std::sync::Arc::new(aemu_platform::MemoryKeyStore::new()),
+            host_isolation: false,
         }
     }
 
@@ -107,6 +112,7 @@ impl Harness {
             exports_dir: Some(self.exports()),
             keystore: Some(self.keys.clone()),
             verify_timeout: Duration::from_secs(20),
+            host_isolation: self.host_isolation,
         }
     }
 

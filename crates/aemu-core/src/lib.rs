@@ -302,6 +302,9 @@ pub struct CoreOptions {
     pub keystore: Option<Arc<dyn KeyStore>>,
     /// How long Verify waits for the device's browser (default 20 s).
     pub verify_timeout: Duration,
+    /// Set host isolation rules on Research devices (default true). Only
+    /// tests that count a device's adb calls turn it off; the app never does.
+    pub host_isolation: bool,
 }
 
 /// See [`CoreOptions::pick_ports`]: `in_use` -> `(console, grpc)`.
@@ -325,6 +328,7 @@ impl Default for CoreOptions {
             exports_dir: None,
             keystore: None,
             verify_timeout: Duration::from_secs(20),
+            host_isolation: true,
         }
     }
 }

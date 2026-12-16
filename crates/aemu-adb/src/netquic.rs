@@ -49,93 +49,121 @@ pub fn quic_block_args(on: bool) -> Vec<String> {
     ["sh", "-c", script].map(str::to_owned).to_vec()
 }
 
-/// The host as the emulator's guest sees it.
-const HOST: &str = "10.0.2.2";
+/// The host's loopback as the emulator's guest sees it: IPv4, and the
+/// slirp IPv6 host alias.
+const HOST_V4: &str = "10.0.2.2";
+const HOST_V6: &str = "fec0::2";
+/// The emulator's DNS aliases (the host's first to fourth DNS servers);
+/// slirp forwards them on any port, to a loopback resolver too.
+const DNS_V4: [&str; 4] = ["10.0.2.3", "10.0.2.4", "10.0.2.5", "10.0.2.6"];
+/// The user's own adb server (Android Studio, the SDK): it may be trusted
+/// by our devices.
+const USER_ADB_PORT: u16 = 5037;
+/// The OS-assigned (ephemeral) ports of macOS and Windows: every port the
+/// proxy engine binds (listeners, inner and one-shot dial ports) is one.
+pub const EPHEMERAL_PORTS: (u16, u16) = (49152, 65535);
 
 /// The device-shell arguments (`sh -c <script>`, run as root) that set the
-/// host isolation rules, replacing whatever set was there:
+/// host isolation rules, replacing whatever set was there. For the host
+/// alias (`10.0.2.2`, and `fec0::2` with `ip6tables`):
 ///
-/// - `allow_only: None`: TCP and UDP to `10.0.2.2` are refused on
-///   `adb_port` and every range in `blocked` (inclusive).
-/// - `allow_only: Some(ports)`: TCP to `10.0.2.2` is allowed only on
-///   `ports` (the proxy listener; two while it moves), everything else
-///   (TCP and UDP) refused.
+/// - `allow_only: None`: TCP and UDP are refused on `adb_port`, 5037, the
+///   ephemeral range and every range in `blocked` (inclusive); other ports
+///   (a developer's own backend) stay reachable.
+/// - `allow_only: Some(ports)`: TCP is allowed only on `ports` (the proxy
+///   listener; two while it moves), everything else refused.
 ///
-/// The new set is built in `AEMU_HOST_NEXT` and hooked in before the old
-/// chain is unhooked and removed, then renamed `AEMU_HOST`: there is never
-/// a moment without rules. Idempotent. Only numbers from here go into the
-/// script.
+/// The DNS aliases `10.0.2.3`–`10.0.2.6` are refused everything but port 53
+/// in both modes.
+///
+/// Per table, the new set is built in `AEMU_HOST_NEXT` and hooked in before
+/// the old chain is unhooked and removed, then renamed `AEMU_HOST`: there
+/// is never a moment without rules. Idempotent. Only numbers and fixed
+/// addresses from here go into the script.
 pub fn host_isolation_args(
     adb_port: u16,
     blocked: &[(u16, u16)],
     allow_only: Option<&[u16]>,
 ) -> Vec<String> {
-    let mut rules = Vec::new();
-    match allow_only {
-        Some(ports) => {
-            for p in ports {
-                rules.push(format!("-p tcp --dport {p} -j RETURN"));
-            }
-            rules.push("-p tcp -j REJECT".to_owned());
-            rules.push("-p udp -j REJECT".to_owned());
-        }
-        None => {
-            let ranges = std::iter::once((adb_port, adb_port)).chain(blocked.iter().copied());
-            for (lo, hi) in ranges {
-                let (lo, hi) = (lo.min(hi), lo.max(hi));
-                let spec = if lo == hi {
-                    lo.to_string()
-                } else {
-                    format!("{lo}:{hi}")
-                };
-                for proto in ["tcp", "udp"] {
-                    rules.push(format!("-p {proto} --dport {spec} -j REJECT"));
-                }
-            }
+    let mut ranges = vec![(adb_port, adb_port), (USER_ADB_PORT, USER_ADB_PORT)];
+    ranges.extend(blocked.iter().map(|&(lo, hi)| (lo.min(hi), lo.max(hi))));
+    ranges.push(EPHEMERAL_PORTS);
+    let mut specs: Vec<String> = Vec::new();
+    for (lo, hi) in ranges {
+        let spec = if lo == hi {
+            lo.to_string()
+        } else {
+            format!("{lo}:{hi}")
+        };
+        if !specs.contains(&spec) {
+            specs.push(spec);
         }
     }
-    let mut script = String::from(
-        r#"[ "$(id -u)" = 0 ] || { echo "not root" >&2; exit 1; }
-t=iptables
-fail() { echo "$t: $1" >&2; exit 1; }
-"$t" -w -N AEMU_HOST_NEXT 2>/dev/null
-"$t" -w -F AEMU_HOST_NEXT || fail "the new chain can't be made"
-"#,
+    let (mode, allow) = match allow_only {
+        Some(ports) => (
+            "allow",
+            ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        None => ("base", String::new()),
+    };
+    // Short on purpose (one adb argument): the rules are made by loops
+    // over these lists, which hold only numbers.
+    let script = format!(
+        r#"mode="{mode}" allow="{allow}" private="{private}" dns="{dns}"
+[ "$(id -u)" = 0 ] || {{ echo "not root" >&2; exit 1; }}
+fail() {{ echo "$t: $1" >&2; exit 1; }}
+add() {{ "$t" -w -A AEMU_HOST_NEXT "$@" || fail "a rule can't be added"; }}
+for t in iptables ip6tables; do
+  if [ "$t" = iptables ]; then h={HOST_V4}; d=$dns; else h={HOST_V6}; d=; fi
+  "$t" -w -N AEMU_HOST_NEXT 2>/dev/null
+  "$t" -w -F AEMU_HOST_NEXT || fail "the new chain can't be made"
+  if [ "$mode" = allow ]; then
+    for p in $allow; do add -d "$h" -p tcp --dport "$p" -j RETURN; done
+    add -d "$h" -p tcp -j REJECT; add -d "$h" -p udp -j REJECT
+  else
+    for s in $private; do for p in tcp udp; do add -d "$h" -p "$p" --dport "$s" -j REJECT; done; done
+  fi
+  for a in $d; do
+    add -d "$a" -p udp --dport 53 -j RETURN; add -d "$a" -p tcp --dport 53 -j RETURN
+    add -d "$a" -p tcp -j REJECT; add -d "$a" -p udp -j REJECT
+  done
+  "$t" -w -C OUTPUT -j AEMU_HOST_NEXT 2>/dev/null ||
+    "$t" -w -I OUTPUT -j AEMU_HOST_NEXT || fail "the new chain can't be hooked into OUTPUT"
+{REMOVE_OLD}  "$t" -w -E AEMU_HOST_NEXT AEMU_HOST || fail "the new chain can't be renamed"
+done"#,
+        private = specs.join(" "),
+        dns = DNS_V4.join(" "),
     );
-    for rule in &rules {
-        script.push_str(&format!(
-            "\"$t\" -w -A AEMU_HOST_NEXT {rule} || fail \"a rule can't be added\"\n"
-        ));
-    }
-    script.push_str(&format!(
-        r#""$t" -w -C OUTPUT -d {HOST} -j AEMU_HOST_NEXT 2>/dev/null ||
-  "$t" -w -I OUTPUT -d {HOST} -j AEMU_HOST_NEXT || fail "the new chain can't be hooked into OUTPUT"
-{REMOVE_OLD}"$t" -w -E AEMU_HOST_NEXT AEMU_HOST || fail "the new chain can't be renamed"
-"#
-    ));
     ["sh".to_owned(), "-c".to_owned(), script].to_vec()
 }
 
-/// Unhooks (every copy, at most 8) and removes `AEMU_HOST`; an error when
-/// it stays.
+/// Unhooks (every copy, at most 8; also the `-d 10.0.2.2` hook of the
+/// first version) and removes `AEMU_HOST` in table `$t`; an error when it
+/// stays hooked.
 const REMOVE_OLD: &str = r#"n=0
-while [ "$n" -lt 8 ] && "$t" -w -D OUTPUT -d 10.0.2.2 -j AEMU_HOST 2>/dev/null; do n=$((n + 1)); done
+while [ "$n" -lt 8 ] && "$t" -w -D OUTPUT -j AEMU_HOST 2>/dev/null; do n=$((n + 1)); done
+while [ "$n" -lt 16 ] && "$t" -w -D OUTPUT -d 10.0.2.2 -j AEMU_HOST 2>/dev/null; do n=$((n + 1)); done
 "$t" -w -F AEMU_HOST 2>/dev/null
 "$t" -w -X AEMU_HOST 2>/dev/null
-if "$t" -w -C OUTPUT -d 10.0.2.2 -j AEMU_HOST 2>/dev/null; then fail "the old chain is still hooked"; fi
+if "$t" -w -C OUTPUT -j AEMU_HOST 2>/dev/null; then fail "the old chain is still hooked"; fi
 "#;
 
-/// The device-shell arguments that remove the host isolation rules (also a
-/// half-made new chain). Idempotent.
+/// The device-shell arguments that remove the host isolation rules from
+/// both tables (also a half-made new chain). Idempotent.
 pub fn host_isolation_off_args() -> Vec<String> {
     let script = format!(
         r#"[ "$(id -u)" = 0 ] || {{ echo "not root" >&2; exit 1; }}
-t=iptables
 fail() {{ echo "$t: $1" >&2; exit 1; }}
+for t in iptables ip6tables; do
 {REMOVE_OLD}n=0
-while [ "$n" -lt 8 ] && "$t" -w -D OUTPUT -d 10.0.2.2 -j AEMU_HOST_NEXT 2>/dev/null; do n=$((n + 1)); done
+while [ "$n" -lt 8 ] && "$t" -w -D OUTPUT -j AEMU_HOST_NEXT 2>/dev/null; do n=$((n + 1)); done
 "$t" -w -F AEMU_HOST_NEXT 2>/dev/null
 "$t" -w -X AEMU_HOST_NEXT 2>/dev/null
+done
 exit 0"#
     );
     ["sh".to_owned(), "-c".to_owned(), script].to_vec()
@@ -237,8 +265,8 @@ esac"#;
     }
 
     #[cfg(unix)]
-    fn table(state: &std::path::Path) -> Vec<String> {
-        std::fs::read_to_string(state.join("iptables"))
+    fn table_of(state: &std::path::Path, name: &str) -> Vec<String> {
+        std::fs::read_to_string(state.join(name))
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
@@ -246,37 +274,127 @@ esac"#;
     }
 
     #[cfg(unix)]
+    fn table(state: &std::path::Path) -> Vec<String> {
+        table_of(state, "iptables")
+    }
+
+    /// The chain's rules for `addr` (without the chain name).
+    #[cfg(unix)]
+    fn rules_for(state: &std::path::Path, name: &str, addr: &str) -> Vec<String> {
+        let prefix = format!("AEMU_HOST -d {addr} ");
+        table_of(state, name)
+            .iter()
+            .filter_map(|r| r.strip_prefix(&prefix).map(str::to_owned))
+            .collect()
+    }
+
+    /// The private adb port the tests use (not 5037, which is always in).
+    const PRIVATE: u16 = 5137;
+    const RANGES: [(u16, u16); 2] = [(5554, 5683), (8554, 8682)];
+
+    #[cfg(unix)]
     #[test]
     fn host_isolation_blocks_our_ports_and_is_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = fake_bin(tmp.path());
         let state = tmp.path();
-        let base = host_isolation_args(5037, &[(5554, 5683), (8554, 8682)], None);
+        let base = host_isolation_args(PRIVATE, &RANGES, None);
         assert!(run(&base, &bin, state));
-        let want = [
-            "OUTPUT -d 10.0.2.2 -j AEMU_HOST",
-            "chain AEMU_HOST",
-            "AEMU_HOST -p tcp --dport 5037 -j REJECT",
-            "AEMU_HOST -p udp --dport 5037 -j REJECT",
-            "AEMU_HOST -p tcp --dport 5554:5683 -j REJECT",
-            "AEMU_HOST -p udp --dport 5554:5683 -j REJECT",
-            "AEMU_HOST -p tcp --dport 8554:8682 -j REJECT",
-            "AEMU_HOST -p udp --dport 8554:8682 -j REJECT",
-        ];
-        let mut got = table(state);
-        got.sort();
-        let mut sorted = want.map(str::to_owned).to_vec();
-        sorted.sort();
-        assert_eq!(got, sorted);
+        let mut want = vec![];
+        for spec in ["5137", "5037", "5554:5683", "8554:8682", "49152:65535"] {
+            for proto in ["tcp", "udp"] {
+                want.push(format!("-p {proto} --dport {spec} -j REJECT"));
+            }
+        }
+        assert_eq!(rules_for(state, "iptables", "10.0.2.2"), want);
+        // One hook, no destination on it (the rules carry theirs).
+        let hooks: Vec<String> = table(state)
+            .into_iter()
+            .filter(|r| r.starts_with("OUTPUT"))
+            .collect();
+        assert_eq!(hooks, ["OUTPUT -j AEMU_HOST"]);
+        let once = (table(state), table_of(state, "ip6tables"));
         assert!(run(&base, &bin, state), "again");
-        let mut again = table(state);
-        again.sort();
-        assert_eq!(again, sorted, "nothing stacked");
-        // No IPv6 rules: 10.0.2.2 is IPv4 only.
         assert_eq!(
-            std::fs::read_to_string(state.join("ip6tables")).unwrap_or_default(),
-            ""
+            (table(state), table_of(state, "ip6tables")),
+            once,
+            "nothing stacked"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_base_set_always_holds_the_users_adb_and_the_ephemeral_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_bin(tmp.path());
+        let state = tmp.path();
+        assert!(run(&host_isolation_args(PRIVATE, &[], None), &bin, state));
+        let rules = rules_for(state, "iptables", "10.0.2.2");
+        for spec in ["5037", "49152:65535", "5137"] {
+            for proto in ["tcp", "udp"] {
+                let rule = format!("-p {proto} --dport {spec} -j REJECT");
+                assert!(rules.contains(&rule), "{rule}: {rules:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_script_stays_short() {
+        // One adb argument; a long one was seen torn in the fake adb's log.
+        let s = &host_isolation_args(PRIVATE, &RANGES, Some(&[41000, 42000]))[2];
+        assert!(s.len() < 2048, "{}", s.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipv6_rules_mirror_the_ipv4_host_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_bin(tmp.path());
+        let state = tmp.path();
+        for allow in [None, Some(&[41000u16][..])] {
+            assert!(run(
+                &host_isolation_args(PRIVATE, &RANGES, allow),
+                &bin,
+                state
+            ));
+            let v4 = rules_for(state, "iptables", "10.0.2.2");
+            assert!(!v4.is_empty());
+            assert_eq!(rules_for(state, "ip6tables", "fec0::2"), v4, "{allow:?}");
+            assert_eq!(
+                table_of(state, "ip6tables")
+                    .iter()
+                    .filter(|r| r.starts_with("OUTPUT"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_aliases_allow_port_53_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = fake_bin(tmp.path());
+        let state = tmp.path();
+        for allow in [None, Some(&[41000u16][..])] {
+            assert!(run(
+                &host_isolation_args(PRIVATE, &RANGES, allow),
+                &bin,
+                state
+            ));
+            for n in 3..=6 {
+                assert_eq!(
+                    rules_for(state, "iptables", &format!("10.0.2.{n}")),
+                    [
+                        "-p udp --dport 53 -j RETURN",
+                        "-p tcp --dport 53 -j RETURN",
+                        "-p tcp -j REJECT",
+                        "-p udp -j REJECT",
+                    ],
+                    "10.0.2.{n} {allow:?}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -286,25 +404,21 @@ esac"#;
         let bin = fake_bin(tmp.path());
         let state = tmp.path();
         assert!(run(
-            &host_isolation_args(5037, &[(5554, 5683)], None),
+            &host_isolation_args(PRIVATE, &RANGES, None),
             &bin,
             state
         ));
         assert!(run(
-            &host_isolation_args(5037, &[(5554, 5683)], Some(&[41000])),
+            &host_isolation_args(PRIVATE, &RANGES, Some(&[41000])),
             &bin,
             state
         ));
-        let rules: Vec<String> = table(state)
-            .into_iter()
-            .filter(|r| r.starts_with("AEMU_HOST "))
-            .collect();
         assert_eq!(
-            rules,
+            rules_for(state, "iptables", "10.0.2.2"),
             [
-                "AEMU_HOST -p tcp --dport 41000 -j RETURN",
-                "AEMU_HOST -p tcp -j REJECT",
-                "AEMU_HOST -p udp -j REJECT",
+                "-p tcp --dport 41000 -j RETURN",
+                "-p tcp -j REJECT",
+                "-p udp -j REJECT",
             ]
         );
         assert_eq!(
@@ -316,19 +430,17 @@ esac"#;
         );
         // The new chain was hooked in before the old one was unhooked.
         let log = std::fs::read_to_string(state.join("log")).unwrap();
-        let second = log
-            .rfind("-I OUTPUT -d 10.0.2.2 -j AEMU_HOST_NEXT")
-            .unwrap();
-        let unhook = log.rfind("-D OUTPUT -d 10.0.2.2 -j AEMU_HOST").unwrap();
+        let second = log.rfind("iptables -I OUTPUT -j AEMU_HOST_NEXT").unwrap();
+        let unhook = log.rfind("iptables -D OUTPUT -j AEMU_HOST").unwrap();
         assert!(second < unhook, "{log}");
         // Two ports while the listener moves.
         assert!(run(
-            &host_isolation_args(5037, &[], Some(&[41000, 42000])),
+            &host_isolation_args(PRIVATE, &[], Some(&[41000, 42000])),
             &bin,
             state
         ));
         assert_eq!(
-            table(state)
+            rules_for(state, "iptables", "10.0.2.2")
                 .iter()
                 .filter(|r| r.contains("-j RETURN"))
                 .count(),
@@ -343,20 +455,25 @@ esac"#;
         let bin = fake_bin(tmp.path());
         let state = tmp.path();
         assert!(run(
-            &host_isolation_args(5037, &[(5554, 5683)], None),
+            &host_isolation_args(PRIVATE, &RANGES, None),
             &bin,
             state
         ));
+        assert!(!table(state).is_empty());
         assert!(run(&host_isolation_off_args(), &bin, state));
         assert!(run(&host_isolation_off_args(), &bin, state), "twice");
         assert_eq!(table(state), Vec::<String>::new());
+        assert_eq!(table_of(state, "ip6tables"), Vec::<String>::new());
     }
 
     #[test]
     fn host_isolation_script_holds_only_numbers_from_rust() {
-        let s = &host_isolation_args(5037, &[(5683, 5554)], None)[2];
-        // A reversed range is put in order.
-        assert!(s.contains("--dport 5554:5683"), "{s}");
-        assert!(!s.contains("ip6tables"));
+        let s = &host_isolation_args(PRIVATE, &[(5683, 5554)], Some(&[41000]))[2];
+        let first = s.lines().next().unwrap();
+        // A reversed range is put in order; the lists hold numbers only.
+        assert_eq!(
+            first,
+            r#"mode="allow" allow="41000" private="5137 5037 5554:5683 49152:65535" dns="10.0.2.3 10.0.2.4 10.0.2.5 10.0.2.6""#
+        );
     }
 }
