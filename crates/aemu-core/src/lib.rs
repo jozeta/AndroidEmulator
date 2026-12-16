@@ -13,6 +13,7 @@ mod commands;
 mod components;
 mod content;
 mod devices;
+mod flowquery;
 mod frames;
 mod history;
 mod logevents;
@@ -39,8 +40,9 @@ pub use aemu_certs::{
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 pub use aemu_platform::{AccelStatus, AppPaths};
 pub use aemu_proxy::{
-    BodyForm, CHECK_HOST, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary, Header, Protocol,
-    Side, tls_rejected_label,
+    BodyForm, CHECK_HOST, CredentialMode, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary,
+    Header, MAX_CURL_BODY, Protocol, Side, has_credentials, shell_quote, tls_rejected_label,
+    to_curl, to_curl_checked,
 };
 pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
@@ -50,6 +52,7 @@ pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
 pub use certs::{CertCommand, IdentityView, identity_for};
 pub use commands::Command;
 pub use content::Content;
+pub use flowquery::{FlowQuery, SortKey, sort_flows};
 pub use frames::FrameStore;
 pub use history::{History, HistoryKind, HistoryOp};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};

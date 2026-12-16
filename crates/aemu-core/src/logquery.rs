@@ -189,17 +189,18 @@ impl Test {
     }
 }
 
-struct Token {
+/// One space-separated token (shared with the traffic filter).
+pub(crate) struct Token {
     /// The token as typed, for error messages.
-    raw: String,
+    pub(crate) raw: String,
     /// The token without quotes.
-    text: String,
+    pub(crate) text: String,
     /// Byte index in `text` of the first unquoted `:`.
-    colon: Option<usize>,
-    unterminated: bool,
+    pub(crate) colon: Option<usize>,
+    pub(crate) unterminated: bool,
 }
 
-fn tokenize(input: &str) -> Vec<Token> {
+pub(crate) fn tokenize(input: &str) -> Vec<Token> {
     let mut out = vec![];
     let mut chars = input.chars().peekable();
     while let Some(&c) = chars.peek() {

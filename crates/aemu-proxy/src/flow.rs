@@ -136,6 +136,24 @@ pub struct FlowSummary {
     pub protocol: Option<Protocol>,
 }
 
+impl FlowSummary {
+    /// The request's URL: `scheme://host` and the path (with its query).
+    /// Untrusted text, as recorded (already cut to the store's URL limit).
+    pub fn url(&self) -> String {
+        let sep = if self.path.is_empty() || self.path.starts_with('/') {
+            ""
+        } else {
+            "/"
+        };
+        format!("{}://{}{sep}{}", self.scheme, self.host, self.path)
+    }
+
+    /// The app label for exports and filters: `unknown` when not known.
+    pub fn package_label(&self) -> &str {
+        self.package.as_deref().unwrap_or("unknown")
+    }
+}
+
 impl fmt::Debug for FlowSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FlowSummary")

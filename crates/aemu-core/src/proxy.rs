@@ -27,7 +27,9 @@ use crate::state::{SharedCore, not_running, uerr};
 use crate::{Event, certs, devices};
 use aemu_avd::DeviceKind;
 use aemu_emulator::RunState;
-use aemu_proxy::{AcceptEvent, BlindSince, FlowId, FlowStore, ProxyEngine, Side, UpstreamConfig};
+use aemu_proxy::{
+    AcceptEvent, BlindSince, CredentialMode, FlowId, FlowStore, ProxyEngine, Side, UpstreamConfig,
+};
 use aemu_sdk::UserError;
 use std::collections::HashMap;
 use std::io::Read;
@@ -70,6 +72,16 @@ pub enum ProxyCommand {
     /// the body); answered with `Event::BodyDecoded`, or a
     /// `ProxyState` with the error.
     DecodeBody { id: FlowId, side: Side },
+    /// Write the flows `ids` of the store shown (live or a loaded session)
+    /// as a HAR file at `dest` (a path the user chose; an existing file is
+    /// replaced whole). `Redact` masks credential headers and what the
+    /// secret rules flag. Runs on a blocking worker; answered with
+    /// `Event::Saved`, or a `ProxyState` with the error.
+    ExportHar {
+        ids: Vec<FlowId>,
+        mode: CredentialMode,
+        dest: PathBuf,
+    },
 }
 
 /// The settings keys a proxy can be in. `http_proxy` is ours; the others
@@ -300,7 +312,89 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                 }
             });
         }
+        ProxyCommand::ExportHar { ids, mode, dest } => {
+            let store = c.proxy.shown_store();
+            tokio::spawn(async move {
+                let first = ids.first().copied();
+                match export_har(Arc::clone(&store), ids, mode, dest).await {
+                    Ok(path) => c.emit(Event::Saved {
+                        what: "HAR file".into(),
+                        path,
+                    }),
+                    Err(why) => {
+                        let device = first
+                            .and_then(|id| store.detail(id))
+                            .map(|d| d.summary.device)
+                            .unwrap_or_default();
+                        emit_state(
+                            &c,
+                            &device,
+                            Some(uerr(
+                                "Couldn't export the HAR file",
+                                "Check that the folder is writable and has enough space.",
+                                why,
+                            )),
+                        );
+                    }
+                }
+            });
+        }
     }
+}
+
+/// The thread each test export was written on (by destination).
+#[cfg(test)]
+static EXPORT_THREADS: Mutex<Vec<(PathBuf, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+
+/// Writes a HAR file of `ids` at `dest` on a blocking worker (the export
+/// reads spilled bodies and may be large); the path written.
+pub(crate) async fn export_har(
+    store: Arc<FlowStore>,
+    ids: Vec<FlowId>,
+    mode: CredentialMode,
+    dest: PathBuf,
+) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || write_har_file(&store, &ids, mode, &dest).map(|()| dest))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+/// Writes the HAR into a new owner-only temporary file next to `dest`,
+/// then renames it over `dest` (a link there is replaced, never followed).
+/// Blocking. The error text names the file, never flow content.
+fn write_har_file(
+    store: &FlowStore,
+    ids: &[FlowId],
+    mode: CredentialMode,
+    dest: &Path,
+) -> Result<(), String> {
+    #[cfg(test)]
+    lock(&EXPORT_THREADS).push((dest.to_path_buf(), std::thread::current().id()));
+    let name = dest
+        .file_name()
+        .ok_or_else(|| format!("{} is not a file name", dest.display()))?;
+    let dir = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let tmp = dir.join(format!(".{}.{}.part", name.to_string_lossy(), random_hex()));
+    let file =
+        aemu_platform::create_private_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut out = std::io::BufWriter::new(file);
+    let written = aemu_proxy::write_har_checked(store, ids, mode, &crate::has_secret, &mut out)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            let file = out.into_inner().map_err(|e| e.error().to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            // Windows can't rename onto a file that is open elsewhere; the
+            // error then says so.
+            std::fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Starts the device's listener with `identity`'s issuer on a port the OS
@@ -1745,6 +1839,97 @@ mod tests {
         let e = decode_body(&store, id, Side::Response).unwrap_err();
         assert!(e.starts_with("The gzip body is damaged"), "{e}");
         assert!(decode_body(&store, FlowId(999), Side::Response).is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn export_har_runs_off_the_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = store_with_body(tmp.path(), StoreLimits::default(), "", b"hello har");
+        let dest = tmp.path().join("out.har");
+        let path = export_har(
+            Arc::new(store),
+            vec![id],
+            CredentialMode::Keep,
+            dest.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, dest);
+        let ran_on = lock(&EXPORT_THREADS)
+            .iter()
+            .find(|(p, _)| *p == dest)
+            .map(|(_, t)| *t)
+            .unwrap();
+        assert_ne!(
+            ran_on,
+            std::thread::current().id(),
+            "written on a blocking worker, not the runtime's thread"
+        );
+        let text = std::fs::read_to_string(&dest).unwrap();
+        assert!(text.starts_with("{\"log\":"), "{text}");
+        assert!(text.contains("hello har"));
+        let names: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("har"))
+            .collect();
+        assert_eq!(names, ["out.har"], "no temporary file left");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn export_har_replaces_a_link_without_following_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = store_with_body(tmp.path(), StoreLimits::default(), "", b"x");
+        let target = tmp.path().join("precious.txt");
+        std::fs::write(&target, "keep me").unwrap();
+        let dest = tmp.path().join("link.har");
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+        export_har(
+            Arc::new(store),
+            vec![id],
+            CredentialMode::Keep,
+            dest.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        assert!(std::fs::symlink_metadata(&dest).unwrap().is_file());
+        // A folder that doesn't exist: an error, nothing written.
+        let other = tempfile::tempdir().unwrap();
+        let (store, id) = store_with_body(other.path(), StoreLimits::default(), "", b"x");
+        let bad = tmp.path().join("missing").join("out.har");
+        assert!(
+            export_har(Arc::new(store), vec![id], CredentialMode::Keep, bad)
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn credentials_detected_with_the_core_secret_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, id) = store_with_body(tmp.path(), StoreLimits::default(), "", b"");
+        let d = store.detail(id).unwrap();
+        assert!(!aemu_proxy::has_credentials(
+            &d,
+            b"hello",
+            crate::has_secret
+        ));
+        assert!(aemu_proxy::has_credentials(
+            &d,
+            b"user=a&password=hunter22", // secret-scan:allow
+            crate::has_secret
+        ));
+        let mut far = vec![b'a'; 20_000];
+        far.extend_from_slice(b" AKIAABCDEFGHIJKLMNOP "); // secret-scan:allow
+        assert!(aemu_proxy::has_credentials(&d, &far, crate::has_secret));
     }
 
     #[tokio::test(start_paused = true)]

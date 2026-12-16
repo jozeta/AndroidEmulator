@@ -6,17 +6,21 @@
 //! spills large bodies to owner-only files written off the async path, and
 //! never puts header values or body bytes into `Debug` output or logs. The
 //! engine forwards bodies unchanged (a compressed body stays compressed) and
-//! stores the raw bytes; it logs hosts and statuses only.
+//! stores the raw bytes; it logs hosts and statuses only. Recorded flows go
+//! out as HAR or a cURL command, with credentials masked on request.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod body;
 mod ca;
 mod check;
+mod credentials;
+mod curl;
 mod dest;
 mod dial;
 mod engine;
 mod flow;
 mod handler;
+mod har;
 mod spill;
 mod store;
 mod tee;
@@ -24,12 +28,15 @@ mod upstream;
 
 pub use body::BodySink;
 pub use check::CHECK_HOST;
+pub use credentials::{CredentialMode, REDACTED, has_credentials, is_credential_header};
+pub use curl::{MAX_CURL_BODY, shell_quote, to_curl, to_curl_checked};
 pub use engine::{AcceptEvent, BlindSince, BoundPorts, ProxyEngine, ProxyError, Standby};
 pub use flow::{
     BodyForm, BodyInfo, FlowDetail, FlowId, FlowState, FlowSummary, Header, NewFlow, Protocol,
     Pull, Side, StoreLimits, Transport,
 };
 pub use handler::tls_rejected_label;
+pub use har::{ExportError, MAX_HAR_BYTES, write_har, write_har_checked};
 pub use store::{FlowStore, StoreError};
 pub use tee::tee_body;
 pub use upstream::{MAX_ROOTS_PEM, UpstreamConfig, check_roots_pem};

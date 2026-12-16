@@ -1501,3 +1501,41 @@ fn play_store_connections_are_unknown_without_reading_the_device() {
             .any(|c| c.contains("/proc/net") || c.contains("'-U'"))
     );
 }
+
+#[test]
+fn export_har_answers_saved_or_a_proxy_state_error() {
+    let mut h = Harness::new();
+    h.start(h.options(RUN_FOREVER));
+    let dest = h.tmp.path().join("flows.har");
+    h.send(Command::Proxy(ProxyCommand::ExportHar {
+        ids: vec![],
+        mode: CredentialMode::Redact,
+        dest: dest.clone(),
+    }));
+    let e = h.wait_for("the HAR file", |e| matches!(e, Event::Saved { .. }));
+    let Event::Saved { what, path } = e else {
+        unreachable!()
+    };
+    assert_eq!(what, "HAR file");
+    assert_eq!(path, dest);
+    let text = std::fs::read_to_string(&dest).unwrap();
+    assert!(text.contains("\"version\":\"1.2\""), "{text}");
+    assert!(text.contains("\"entries\":[]"), "{text}");
+
+    h.send(Command::Proxy(ProxyCommand::ExportHar {
+        ids: vec![],
+        mode: CredentialMode::Keep,
+        dest: h.tmp.path().join("no-such-folder").join("x.har"),
+    }));
+    let e = h.wait_for("the export error", |e| {
+        matches!(e, Event::ProxyState { error: Some(_), .. })
+    });
+    let Event::ProxyState {
+        error: Some(error), ..
+    } = e
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.title, "Couldn't export the HAR file");
+    h.quit(true);
+}
