@@ -99,6 +99,7 @@ impl Upstream {
         *self.built.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(built);
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Off: only the extra roots are trusted (tests never consult the OS
     /// store this way).
     pub fn set_os_trust(&self, on: bool) {

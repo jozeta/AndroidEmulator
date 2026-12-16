@@ -1030,3 +1030,81 @@ async fn h2_connect_streams_keep_their_own_dials() {
     driver.abort();
     no_dials_left(&rig).await;
 }
+
+// ---- Fix round 4: bounded dials ----
+
+type H2Send = hyper::client::conn::http2::SendRequest<http_body_util::Empty<hyper::body::Bytes>>;
+
+async fn h2_client(port: u16) -> (H2Send, tokio::task::JoinHandle<()>) {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let (send, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
+            .await
+            .unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    (send, driver)
+}
+
+fn h2_connect(authority: &str) -> hyper::Request<http_body_util::Empty<hyper::body::Bytes>> {
+    hyper::Request::builder()
+        .method("CONNECT")
+        .uri(authority)
+        .body(http_body_util::Empty::new())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_17th_tunnel_on_one_connection_is_refused() {
+    let rig = rig().await;
+    let echo = support::echo_server().await;
+    rig.engine.set_test_hosts(test_host("raw.test"));
+    let (mut send, driver) = h2_client(rig.port).await;
+    let authority = format!("raw.test:{}", echo.port);
+    let mut open = Vec::new();
+    for i in 0..16 {
+        let res = send.send_request(h2_connect(&authority)).await.unwrap();
+        assert_eq!(res.status(), 200, "tunnel {i}");
+        open.push(hyper::upgrade::on(res).await.unwrap());
+    }
+    let res = send.send_request(h2_connect(&authority)).await.unwrap();
+    assert_eq!(res.status(), 503);
+    let refused = eventually(5, || {
+        rig.store
+            .summaries_since(0, 100)
+            .rows
+            .into_iter()
+            .find(|r| matches!(&r.state, FlowState::Error(t) if t.contains("Too many")))
+    })
+    .await;
+    assert_eq!(refused.method, "CONNECT");
+    drop(open);
+    drop(send);
+    driver.abort();
+}
+
+#[tokio::test]
+async fn the_engine_wide_dial_limit_refuses_with_503() {
+    let rig = rig().await;
+    rig.engine.set_dial_limit(1);
+    let echo = support::echo_server().await;
+    rig.engine.set_test_hosts(test_host("raw.test"));
+    let (_first, reply) =
+        support::raw_request(rig.port, &connect_head("raw.test", echo.port)).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let (_second, reply) =
+        support::raw_request(rig.port, &connect_head("raw.test", echo.port)).await;
+    assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+    eventually(5, || {
+        rig.store
+            .summaries_since(0, 100)
+            .rows
+            .into_iter()
+            .find(|r| matches!(r.state, FlowState::Error(_)))
+    })
+    .await;
+}

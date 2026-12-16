@@ -56,18 +56,21 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    #[cfg(any(test, feature = "test-knobs"))]
     pub fn set_test_lookup_delay(&self, delay: std::time::Duration) {
         let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         self.test_delay_ms
             .store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     /// How many of the engine's own ports are open (listeners, inner ports
     /// and pinned dials).
     pub fn own_port_count(&self) -> usize {
         self.ports().len()
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     pub fn set_test_hosts(&self, hosts: Option<Vec<(String, Vec<IpAddr>)>>) {
         *self
             .test_hosts

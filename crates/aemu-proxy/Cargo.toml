@@ -25,7 +25,14 @@ tokio-util = { workspace = true }
 tower-service = { workspace = true }
 tracing = { workspace = true }
 
+[features]
+# Test knobs on `ProxyEngine` (fake lookups, no OS trust, short timers,
+# counters). Only this crate's tests turn it on, through the dev-dependency
+# on itself below; the app never does.
+test-knobs = []
+
 [dev-dependencies]
+aemu-proxy = { path = ".", features = ["test-knobs"] }
 flate2 = { workspace = true }
 reqwest = { workspace = true, features = ["http2"] }
 tempfile = { workspace = true }

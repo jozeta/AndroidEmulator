@@ -53,7 +53,7 @@ const MAX_CONNECTIONS_TOTAL: usize = 256;
 /// Client connections one listener serves at once.
 const MAX_CONNECTIONS_PER_LISTENER: usize = 128;
 /// A connection with no byte either way for this long is closed.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// A client has this long to send a request's headers.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Request line plus headers (HTTP/1.1), and header list (h2).
@@ -302,6 +302,7 @@ impl ProxyEngine {
         self.inner.policy.set_allow_loopback(allow);
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: how long an intercepted TLS connection may stay without
     /// a request before it counts as rejected (default 10 s).
     #[doc(hidden)]
@@ -311,6 +312,7 @@ impl ProxyEngine {
             .store(millis(timeout), Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: off, servers are checked against the extra roots only
     /// (tests must not consult the OS trust store).
     #[doc(hidden)]
@@ -318,6 +320,7 @@ impl ProxyEngine {
         self.inner.upstream.set_os_trust(on);
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: names resolve only through `hosts` (every other name
     /// fails to resolve), so tests never do a real lookup.
     #[doc(hidden)]
@@ -325,12 +328,14 @@ impl ProxyEngine {
         self.inner.policy.set_test_hosts(Some(hosts));
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: a test-hosts lookup takes `delay`.
     #[doc(hidden)]
     pub fn set_test_lookup_delay(&self, delay: Duration) {
         self.inner.policy.set_test_lookup_delay(delay);
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: how long a pinned dial's port waits to be used
     /// (default 10 s).
     #[doc(hidden)]
@@ -338,12 +343,21 @@ impl ProxyEngine {
         self.inner.dialer.set_wait(wait);
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
+    /// Test knob: pinned dials open at once over the engine (default 512).
+    #[doc(hidden)]
+    pub fn set_dial_limit(&self, limit: usize) {
+        self.inner.dialer.set_limit(limit);
+    }
+
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: pinned dials whose port or relay is still open.
     #[doc(hidden)]
     pub fn live_dials(&self) -> usize {
         self.inner.dialer.live()
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: the engine's own ports now open (two per listener, plus
     /// one per waiting pinned dial).
     #[doc(hidden)]
@@ -351,6 +365,7 @@ impl ProxyEngine {
         self.inner.policy.own_port_count()
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
     /// Test knob: the connection budgets (engine-wide, per listener;
     /// defaults 256 and 128).
     #[doc(hidden)]

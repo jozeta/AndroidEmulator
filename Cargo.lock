@@ -277,6 +277,7 @@ name = "aemu-proxy"
 version = "0.3.0"
 dependencies = [
  "aemu-platform",
+ "aemu-proxy",
  "aws-lc-rs",
  "flate2",
  "hex",

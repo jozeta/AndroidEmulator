@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 
 use crate::check::{self, Checks, is_check_host};
 use crate::dest::{Policy, Refusal, ResolveError};
-use crate::dial::{CANCELLED_TEXT, Dial, DialState, Dialer};
+use crate::dial::{CANCELLED_TEXT, Dial, DialState, Dialer, OpenError};
 use crate::flow::{FlowId, FlowState, Header, NewFlow, Protocol, Side, Transport};
 use crate::store::FlowStore;
 use crate::tee::{End, tee_body, tee_body_then};
@@ -56,7 +56,7 @@ pub(crate) struct ListenerCtx {
 
 /// Tunnels, and upgrade slots, one connection may hold at once (the h2
 /// stream limit).
-const MAX_TUNNELS: usize = 128;
+const MAX_TUNNELS: usize = 16;
 
 #[derive(Debug)]
 struct Conn {
@@ -98,6 +98,7 @@ const CHECK_TUNNEL_TEXT: &str = "The proxy refused it: a tunnel to the check hos
 const UNUSED_TUNNEL_TEXT: &str = "The tunnel closed before the proxy connected it";
 const TOO_MANY_TEXT: &str = "Too many tunnels at once on one connection";
 const GONE_TEXT: &str = "The connection closed before the tunnel opened";
+const NO_DATA_TEXT: &str = "Tunnel closed without data";
 
 #[derive(Debug)]
 struct PendingTls {
@@ -119,6 +120,7 @@ fn raw_tunnel_state(host: &str, dial: DialState, used: bool) -> FlowState {
         DialState::Failed(text) => FlowState::Error(text),
         DialState::Connecting => FlowState::Error(CANCELLED_TEXT.into()),
         DialState::Waiting if used => FlowState::Error(UNUSED_TUNNEL_TEXT.into()),
+        DialState::Waiting => FlowState::Error(NO_DATA_TEXT.into()),
         _ => FlowState::Complete,
     }
 }
@@ -514,14 +516,13 @@ impl FlowHandler {
         target: &Target,
         method: &Method,
         text: &str,
-    ) -> RequestOrResponse {
+    ) -> Response<Body> {
         self.ctx
             .record_local(conn, target, method, FlowState::Error(text.into()));
         check::plain(
             StatusCode::SERVICE_UNAVAILABLE,
             "AndroidEmulator's proxy can't open this connection now.\n",
         )
-        .into()
     }
 
     async fn on_connect(
@@ -583,7 +584,7 @@ impl FlowHandler {
                 });
                 req.into()
             }
-            Err(text) => self.unavailable(conn, &target, &method, text),
+            Err(text) => self.unavailable(conn, &target, &method, text).into(),
         }
     }
 
@@ -597,6 +598,11 @@ impl FlowHandler {
     ) -> Result<Dial, Box<Response<Body>>> {
         match self.ctx.dialer.open(addrs).await {
             Ok(dial) => Ok(dial),
+            Err(OpenError::Busy) => {
+                tracing::debug!("the proxy's pinned dials are all in use");
+                let text = "Too many connections through the proxy at once";
+                Err(Box::new(self.unavailable(conn, target, method, text)))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "the proxy could not open a pinned dial");
                 self.ctx.record_local(
@@ -671,7 +677,7 @@ impl FlowHandler {
         }
         let slot = self.tunnel.as_ref().map(|t| t.id);
         if let Err(text) = self.ctx.set_upgrade(relay, slot, dial) {
-            return self.unavailable(conn, target, &method, text);
+            return self.unavailable(conn, target, &method, text).into();
         }
         self.ctx
             .record_local(conn, target, &method, FlowState::Complete);
@@ -936,10 +942,12 @@ mod tests {
         )));
         // Bytes came but the proxy never connected it.
         assert!(error(raw_tunnel_state("a.test", DialState::Waiting, true)));
+        // A CONNECT that never carried a byte is noted, not complete.
         assert_eq!(
             raw_tunnel_state("a.test", DialState::Waiting, false),
-            FlowState::Complete
+            FlowState::Error(NO_DATA_TEXT.into())
         );
+        assert_eq!(MAX_TUNNELS, 16);
         assert_eq!(
             raw_tunnel_state("a.test", DialState::Finished, true),
             FlowState::Complete
