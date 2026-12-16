@@ -82,8 +82,128 @@ mv "$F.tmp" "$F"
     fake_emulator(dir, &body)
 }
 
+/// How the fake adb turns a `shell` or `exec-out` call into the words the
+/// device's command runs with, as Google's adb 37 and a device `sh` do.
+///
+/// adb joins the arguments after the service name with spaces and the device
+/// shell re-parses that line. adb 37 (platform-tools 37.0.3) passes the
+/// first argument as it is but single-quotes every later one itself for
+/// `exec-out` (`'` becomes `'\''`); `shell` joins them as they are. The awk
+/// program builds that line from its operands (`ENVIRON["SVC"]` names the
+/// service) and splits it like a shell would, but never expands anything:
+/// unquoted shell syntax (`;`, `|`, `$`, a backquote, globs, ...) or an
+/// unterminated quote stops the fake with exit 98, because on a device it
+/// would run as code. Prints the line, `\036`, the words (each ended by
+/// `\037`), then `x`.
+#[cfg(unix)]
+const DEVICE_WORDS_AWK: &str = r#"
+function q(s,   i, c, o) {
+  o = "'"
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (c == "'") o = o "'\\''"; else o = o c
+  }
+  return o "'"
+}
+function bad(why, s) {
+  printf "fake adb: %s in the device command line: %s\n", why, s > "/dev/stderr"
+  exit 98
+}
+BEGIN {
+  SEP = sprintf("%c", 31)
+  line = ARGV[1]
+  for (i = 2; i < ARGC; i++) {
+    if (ENVIRON["SVC"] == "exec-out") line = line " " q(ARGV[i])
+    else line = line " " ARGV[i]
+  }
+  out = ""; w = ""; inw = 0; st = 0
+  n = length(line)
+  for (i = 1; i <= n; i++) {
+    c = substr(line, i, 1)
+    if (st == 1) { if (c == "'") st = 0; else w = w c; continue }
+    if (st == 2) {
+      if (c == "\"") { st = 0; continue }
+      if (c == "\\") {
+        d = substr(line, i + 1, 1)
+        if (d == "$" || d == "`" || d == "\"" || d == "\\") { w = w d; i++; continue }
+        w = w c; continue
+      }
+      if (c == "$" || c == "`") bad("an expansion", line)
+      w = w c; continue
+    }
+    if (c == " " || c == "\t" || c == "\n") {
+      if (inw) { out = out w SEP; w = ""; inw = 0 }
+      continue
+    }
+    if (c == "'") { inw = 1; st = 1; continue }
+    if (c == "\"") { inw = 1; st = 2; continue }
+    if (c == "\\") { i++; w = w substr(line, i, 1); inw = 1; continue }
+    if (index(";&|<>()$`*?[#~", c) > 0) bad("unquoted shell syntax", line)
+    w = w c; inw = 1
+  }
+  if (st != 0) bad("an unterminated quote", line)
+  if (inw) out = out w SEP
+  printf "%s%c%sx", line, 30, out
+  exit 0
+}
+"#;
+
+/// The part of the fake adb script that runs before its body: for
+/// `shell <args>` and `exec-out <args>` it replaces the device arguments in
+/// `$@` with the words the device's command would get (see
+/// [`DEVICE_WORDS_AWK`]), and sets `_match` to the argv as one line with the
+/// device command line in place of those arguments (what rules match on).
+/// A device `sh` given anything but `-c` as its first argument fails as on a
+/// real device (`sh: '-c': No such file or directory`): on `exec-out` the
+/// message is the output and adb exits 0, on `shell` it goes to stderr with
+/// exit 127.
+#[cfg(unix)]
+fn device_shell_prelude() -> String {
+    let awk = DEVICE_WORDS_AWK.replace('\'', r"'\''");
+    format!(
+        r#"_match="$*"
+_US=$(printf '\037'); _RS=$(printf '\036')
+_pre=""; _k=0
+while [ $# -gt 1 ]; do
+  case "$1" in -P|-s|-H|-L) _pre="$_pre$1$_US$2$_US"; _k=$((_k + 2)); shift 2 ;; *) break ;; esac
+done
+case "$1" in
+shell|exec-out)
+  _svc=$1; _pre="$_pre$1$_US"; _k=$((_k + 1)); shift
+  if [ "$_svc" = shell ]; then
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t|-T|-n|-x) _pre="$_pre$1$_US"; _k=$((_k + 1)); shift ;;
+        -e) _pre="$_pre$1$_US$2$_US"; _k=$((_k + 2)); shift 2 ;;
+        *) break ;;
+      esac
+    done
+  fi
+  if [ $# -gt 0 ]; then
+    _w=$(SVC=$_svc awk -- '{awk}' "$@") || exit 98
+    _w=${{_w%x}}
+    _match=$(printf '%s' "$_pre" | tr '\037' ' ')${{_w%%"$_RS"*}}
+    _w=${{_w#*"$_RS"}}
+    set -f; IFS=$_US; set -- $_pre$_w; unset IFS; set +f
+    eval "_d1=\${{$((_k + 1))-}}; _d2=\${{$((_k + 2))-}}"
+    if [ "$_d1" = sh ] && [ $# -ge $((_k + 2)) ] && [ "$_d2" != -c ]; then
+      if [ "$_svc" = exec-out ]; then printf 'sh: %s: No such file or directory\n' "$_d2"; exit 0; fi
+      printf 'sh: %s: No such file or directory\n' "$_d2" >&2; exit 127
+    fi
+  fi ;;
+esac
+"#
+    )
+}
+
 /// A fake adb that appends each argument as one line to the returned log file,
 /// then runs `body`. Returns `(binary, log)`.
+///
+/// For `shell` and `exec-out` it behaves like Google's adb 37 with a real
+/// device (see [`device_shell_prelude`]): `body` sees the device command's
+/// words in `$@` after the service name (quotes removed by the "device
+/// shell"), and `$_match` holds the argv as one line with the device command
+/// line in place of those arguments. The log keeps the argv adb was given.
 #[cfg(unix)]
 pub fn fake_adb(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
     let log = dir.join("adb-argv.log");
@@ -95,8 +215,9 @@ pub fn fake_adb(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
     // arguments). One write is only guaranteed while the argv is smaller than
     // the stdio buffer (about 4 KiB), which holds for every test here.
     let script = format!(
-        "if [ $# -gt 0 ]; then _argv=$(printf '%s\\n' \"$@\"; echo x); /usr/bin/printf '%s' \"${{_argv%x}}\" >> '{}'; fi\n{body}",
-        log.display()
+        "if [ $# -gt 0 ]; then _argv=$(printf '%s\\n' \"$@\"; echo x); /usr/bin/printf '%s' \"${{_argv%x}}\" >> '{}'; fi\n{}{body}",
+        log.display(),
+        device_shell_prelude()
     );
     (write_script(dir, "adb", &script), log)
 }
@@ -136,12 +257,15 @@ impl AdbRule {
 }
 
 /// A fake adb that logs argv like [`fake_adb`], then answers by the first rule
-/// whose glob matches `"$*"`. Device-shell arguments arrive single-quoted, so
-/// a glob looks like `*"'pm' 'list' 'packages'"*`. No match: exit 0, no output.
+/// whose glob matches the argv joined with spaces, with a `shell` or
+/// `exec-out` device command line as the device gets it (see [`fake_adb`]).
+/// Our device arguments are single-quoted, so a glob looks like
+/// `*"'pm' 'list' 'packages'"*`; `then` snippets see the device's words
+/// (quotes removed) in `$@`. No match: exit 0, no output.
 /// Returns `(binary, log)`.
 #[cfg(unix)]
 pub fn scripted_adb(dir: &Path, rules: &[AdbRule]) -> (PathBuf, PathBuf) {
-    let mut body = String::from("case \"$*\" in\n");
+    let mut body = String::from("case \"$_match\" in\n");
     for (n, r) in rules.iter().enumerate() {
         let out = dir.join(format!("rule-{n}.out"));
         std::fs::write(&out, &r.stdout).expect("write fake adb output");
@@ -165,7 +289,8 @@ pub fn scripted_adb(dir: &Path, rules: &[AdbRule]) -> (PathBuf, PathBuf) {
 pub fn global_settings_rules(dir: &Path) -> Vec<AdbRule> {
     std::fs::create_dir_all(dir).expect("create the settings folder");
     let d = dir.display();
-    // `-P <port> -s <serial> shell 'settings' '<op>' 'global' '<key>' ['<value>']`
+    // `-P <port> -s <serial> shell settings <op> global <key> [<value>]` (the
+    // device's words: the quote strips below change nothing then)
     let key = r#"k=${9#\'}; k=${k%\'}; case "$k" in ""|*/*|.*) exit 2;; esac"#;
     vec![
         AdbRule::ok("*\"'settings' 'get' 'global' \"*", "").then(&format!(
@@ -223,6 +348,68 @@ pub fn argv(log: &Path) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+/// [`argv`], with each `shell` or `exec-out` command line (one argv entry
+/// of single-quoted words, as `aemu-adb` sends it) split back into its
+/// quoted words, so a test can check the words one by one: the lines are
+/// those of a log where every quoted word was its own argv entry. A
+/// command line that isn't made of quoted words only is kept as it is.
+/// Every call must start with `-P` (as `aemu-adb` calls adb).
+pub fn argv_words(log: &Path) -> Vec<String> {
+    let lines = argv(log);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let l = &lines[i];
+        out.push(l.clone());
+        i += 1;
+        if l != "shell" && l != "exec-out" {
+            continue;
+        }
+        let end = lines[i..]
+            .iter()
+            .position(|x| x == "-P")
+            .map_or(lines.len(), |n| i + n);
+        if end == i {
+            continue;
+        }
+        let line = lines[i..end].join("\n");
+        match quoted_words(&line) {
+            Some(words) => out.extend(words.join("\n").split('\n').map(str::to_owned)),
+            None => out.extend(lines[i..end].iter().cloned()),
+        }
+        i = end;
+    }
+    out
+}
+
+/// Splits `'a' 'it'\''s'` into `'a'` and `'it'\''s'`; `None` unless the
+/// text is quoted words joined by single spaces.
+fn quoted_words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut rest = line;
+    loop {
+        let mut word = String::from("'");
+        rest = rest.strip_prefix('\'')?;
+        loop {
+            let close = rest.find('\'')?;
+            word.push_str(&rest[..close]);
+            rest = &rest[close + 1..];
+            if let Some(r) = rest.strip_prefix("\\''") {
+                word.push_str("'\\''");
+                rest = r;
+            } else {
+                break;
+            }
+        }
+        word.push('\'');
+        words.push(word);
+        if rest.is_empty() {
+            return Some(words);
+        }
+        rest = rest.strip_prefix(' ')?;
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -298,6 +485,137 @@ mod tests {
             run(&["'settings'", "'get'", "'global'", "'http_proxy'"]),
             "192.168.1.5:3128\n"
         );
+    }
+
+    /// Runs the fake adb with `args` and a body that prints each word after
+    /// the service name, NUL-ended. Returns (words, stderr, exit code).
+    fn device_words(args: &[&str]) -> (Vec<String>, String, Option<i32>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _log) = fake_adb(
+            tmp.path(),
+            r#"while [ $# -gt 0 ]; do s=$1; shift; case "$s" in shell|exec-out) break;; esac; done
+printf '%s\000' "$@""#,
+        );
+        let out = Command::new(&adb).args(args).output().expect("run");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut words: Vec<String> = text.split('\0').map(str::to_owned).collect();
+        words.pop();
+        (
+            words,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out.status.code(),
+        )
+    }
+
+    const TRICKY: [&str; 7] = [
+        "a b;c",
+        "it's",
+        "$(id) `x` $HOME",
+        "l1\nl2\n",
+        "",
+        "\"q\"",
+        "*",
+    ];
+
+    fn quote(a: &str) -> String {
+        format!("'{}'", a.replace('\'', r"'\''"))
+    }
+
+    #[test]
+    fn one_quoted_line_reaches_the_device_as_its_words() {
+        let line: Vec<String> = TRICKY.iter().map(|a| quote(a)).collect();
+        let line = line.join(" ");
+        for svc in ["exec-out", "shell"] {
+            let (words, err, code) = device_words(&["-P", "1", "-s", "e-1", svc, &line]);
+            assert_eq!(words, TRICKY, "{svc}: {err}");
+            assert_eq!(code, Some(0));
+        }
+    }
+
+    #[test]
+    fn exec_out_quotes_later_arguments_again_like_adb_37() {
+        // As on the owner's device: `adb exec-out "'echo'" "'hi there'"`
+        // prints `'hi there'`, and `adb exec-out echo "a;b"` prints `a;b`.
+        let (words, _, _) = device_words(&["-s", "e-1", "exec-out", "'echo'", "'hi there'"]);
+        assert_eq!(words, ["echo", "'hi there'"]);
+        let (words, _, _) = device_words(&["-s", "e-1", "exec-out", "echo", "a;b"]);
+        assert_eq!(words, ["echo", "a;b"]);
+        // `shell` joins its arguments as they are.
+        let (words, _, _) = device_words(&["-s", "e-1", "shell", "'echo'", "'x'"]);
+        assert_eq!(words, ["echo", "x"]);
+    }
+
+    #[test]
+    fn argv_words_splits_device_command_lines() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = fake_adb(tmp.path(), "");
+        let run = |args: &[&str]| {
+            Command::new(&adb).args(args).output().expect("run");
+        };
+        run(&[
+            "-P",
+            "1",
+            "-s",
+            "e",
+            "exec-out",
+            "'sh' '-c' 'a\nb' 'it'\\''s'",
+        ]);
+        run(&["-P", "1", "push", "x y", "/z"]);
+        run(&["-P", "1", "-s", "e", "shell", "'id'"]);
+        assert_eq!(
+            argv_words(&log),
+            [
+                "-P",
+                "1",
+                "-s",
+                "e",
+                "exec-out",
+                "'sh'",
+                "'-c'",
+                "'a",
+                "b'",
+                "'it'\\''s'",
+                "-P",
+                "1",
+                "push",
+                "x y",
+                "/z",
+                "-P",
+                "1",
+                "-s",
+                "e",
+                "shell",
+                "'id'"
+            ]
+        );
+        assert_eq!(quoted_words("'a' b"), None);
+        assert_eq!(quoted_words("''"), Some(vec!["''".to_owned()]));
+    }
+
+    #[test]
+    fn a_device_sh_refuses_a_quoted_option() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, _log) = scripted_adb(tmp.path(), &[AdbRule::ok("*", "ran\n")]);
+        let run = |args: &[&str]| Command::new(&adb).args(args).output().expect("run");
+        let twice = run(&["-s", "e-1", "exec-out", "'sh'", "'-c'", "'echo hi'"]);
+        assert_eq!(
+            String::from_utf8_lossy(&twice.stdout),
+            "sh: '-c': No such file or directory\n"
+        );
+        assert_eq!(twice.status.code(), Some(0));
+        let once = run(&["-s", "e-1", "exec-out", "'sh' '-c' 'echo hi'"]);
+        assert_eq!(String::from_utf8_lossy(&once.stdout), "ran\n");
+        let shell = run(&["-s", "e-1", "shell", "sh", "'-x'"]);
+        assert_eq!(shell.status.code(), Some(127));
+    }
+
+    #[test]
+    fn unquoted_shell_syntax_stops_the_fake() {
+        for bad in ["a;b", "$(id)", "'open", "x|y", "a*"] {
+            let (_, err, code) = device_words(&["-s", "e-1", "shell", bad]);
+            assert_eq!(code, Some(98), "{bad}");
+            assert!(err.contains("fake adb:"), "{err}");
+        }
     }
 
     #[test]

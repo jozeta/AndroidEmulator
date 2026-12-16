@@ -982,9 +982,10 @@ async fn run_status(
 /// follows): the UI clears such a banner once a check succeeds.
 pub const CERT_CHECK_FAILED: &str = "Couldn't check the certificate on";
 
-/// What [`run_script`] says when the output has no marker: the script
-/// reports a missing root itself, so the answer was cut off.
-const CUT_OFF: &str = "the device's answer ended early (adb restarted or the device went away)";
+/// What [`run_script`] says when the output has no marker: cut off (adb
+/// restarted, the device went away) or not run at all (the device's shell
+/// refused the command), so it names no cause.
+const CUT_OFF: &str = "the device's answer was incomplete";
 /// The next step when the status check lost the device twice.
 const LOST_AGAIN: &str = "Wait a moment, then restart the device to check again.";
 
@@ -1060,7 +1061,7 @@ async fn prepare_push(adb: &Adb, serial: &str) -> Result<(), String> {
         .map_err(|e| format!("adb failed while checking {PUSH_DIR}: {e}"))?;
     let Some(answer) = crate::tools::read_marked(out.bytes, &marker) else {
         return Err(format!(
-            "the device didn't run the check of {PUSH_DIR} (no shell?)"
+            "the device's answer to the check of {PUSH_DIR} was incomplete"
         ));
     };
     match String::from_utf8_lossy(&answer).trim() {

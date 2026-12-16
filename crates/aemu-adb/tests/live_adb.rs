@@ -79,3 +79,28 @@ async fn live_developer_tools() {
         "shell did not answer 0 to id -u"
     );
 }
+
+/// Every device argument reaches the device's shell as one word, whatever the
+/// adb version does to arguments after the first (adb 37 quotes them again).
+#[tokio::test]
+#[ignore = "needs a running device; see the module docs"]
+async fn live_exec_out_keeps_each_argument_one_word() {
+    let (bin, port, serial) = match settings() {
+        Ok(s) => s,
+        Err(name) => {
+            eprintln!("live_exec_out_keeps_each_argument_one_word skipped: set {name}");
+            return;
+        }
+    };
+    let adb = Adb::new(bin.into(), port, Vec::new());
+    let out = adb
+        .exec_out_bytes(
+            &serial,
+            &["sh", "-c", "printf %s \"$1\"", "sh", "a b;c"],
+            1024,
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("exec-out");
+    assert_eq!(String::from_utf8_lossy(&out.bytes), "a b;c");
+}

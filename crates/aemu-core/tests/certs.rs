@@ -123,7 +123,7 @@ fn device_up_injects_when_missing_then_rechecks() {
 
 /// How often the fake adb was asked whether adbd runs as root.
 fn root_checks(h: &Harness) -> usize {
-    let argv = aemu_testkit::scripts::argv(&h.adb_log);
+    let argv = aemu_testkit::scripts::argv_words(&h.adb_log);
     argv.windows(2)
         .filter(|w| w[0] == "'id'" && w[1] == "'-u'")
         .count()
@@ -159,8 +159,8 @@ fn a_status_check_cut_off_again_is_reported_once() {
     let id = running_research(&mut h, &dev, &a, &[&a]);
     let (device, error) = cert_failed(&mut h);
     assert_eq!(device.as_deref(), Some(id.as_str()));
-    // The script never ran without root here: its answer ended early.
-    assert!(error.details.contains("ended early"), "{error:?}");
+    // The script never ran without root here: its answer was cut off.
+    assert!(error.details.contains("was incomplete"), "{error:?}");
     assert!(!error.details.contains("no root"), "{error:?}");
     assert!(!error.next_step.contains("root"), "{error:?}");
     assert!(error.next_step.contains("Wait"), "{error:?}");
@@ -281,7 +281,7 @@ fn play_store_device_is_never_injected() {
     assert_eq!(status, CertStatus::Unknown("Use Verify to check".into()));
     assert!(dev.calls().is_empty(), "{:?}", dev.calls());
     assert!(
-        !aemu_testkit::scripts::argv(&h.adb_log)
+        !aemu_testkit::scripts::argv_words(&h.adb_log)
             .iter()
             .any(|a| a == "root"),
         "no root call"
@@ -828,7 +828,7 @@ fn a_play_store_device_without_identity_gets_no_calls() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(dev.calls().is_empty(), "{:?}", dev.calls());
     assert!(
-        !aemu_testkit::scripts::argv(&h.adb_log)
+        !aemu_testkit::scripts::argv_words(&h.adb_log)
             .iter()
             .any(|a| a == "root"),
         "no root call"

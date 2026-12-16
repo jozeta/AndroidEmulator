@@ -86,7 +86,7 @@ mod unix {
     use super::*;
     use crate::common::*;
     use aemu_emulator::pid_alive;
-    use aemu_testkit::scripts::{argv, fake_adb};
+    use aemu_testkit::scripts::{argv_words as argv, fake_adb};
     use std::time::{Duration, Instant};
 
     fn free_port() -> u16 {
@@ -1719,7 +1719,7 @@ mod unix {
     /// last one repeats), or fails when `answers` is empty.
     fn adb_with_screen(h: &Harness, answers: &[&str]) {
         let counter = h.tmp.path().join("power-count");
-        let mut body = String::from("case \"$*\" in\n*\"'dumpsys' 'power'\"*)\n");
+        let mut body = String::from("case \"$_match\" in\n*\"'dumpsys' 'power'\"*)\n");
         if answers.is_empty() {
             body.push_str("echo 'boom' >&2; exit 1;;\n");
         } else {
@@ -1914,7 +1914,7 @@ mod unix {
             .parse()
             .unwrap();
         assert_ne!(port, 0);
-        let log = aemu_testkit::scripts::argv(&h.adb_log);
+        let log = aemu_testkit::scripts::argv_words(&h.adb_log);
         assert!(
             log.windows(2).any(|w| w == ["-P", &port.to_string()]),
             "{log:?}"

@@ -392,7 +392,7 @@ mod tests {
     use super::*;
     use aemu_adb::Adb;
     use aemu_avd::DeviceKind;
-    use aemu_testkit::scripts::{AdbRule, argv, scripted_adb};
+    use aemu_testkit::scripts::{AdbRule, argv_words as argv, scripted_adb};
 
     /// Prints the argument `k` places from the end (0: the last), like the
     /// device scripts print one of their markers.

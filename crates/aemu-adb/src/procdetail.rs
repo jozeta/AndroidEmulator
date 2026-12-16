@@ -718,7 +718,7 @@ junk\npackage:com.a.one uid:10200\n";
     #[cfg(unix)]
     #[tokio::test]
     async fn the_script_gets_a_placeholder_name_the_pid_the_cap_and_the_marker() {
-        use aemu_testkit::scripts::{argv, scripted_adb};
+        use aemu_testkit::scripts::{argv_words as argv, scripted_adb};
         let tmp = tempfile::tempdir().expect("tempdir");
         let (bin, log) = scripted_adb(tmp.path(), &[]);
         let adb = Adb::new(bin, 5137, vec![]);

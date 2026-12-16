@@ -8,7 +8,9 @@ pub mod certdev;
 
 use aemu_core::*;
 use aemu_testkit::fake_grpc::{self, Fake};
-use aemu_testkit::scripts::{AdbRule, argv, discovery_emulator, fake_adb, scripted_adb};
+use aemu_testkit::scripts::{
+    AdbRule, argv_words as argv, discovery_emulator, fake_adb, scripted_adb,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

@@ -9,7 +9,7 @@ use aemu_testkit::fixtures::{
     INSTALL_NO_ABIS, INSTALL_SUCCESS, LOGCAT_THREADTIME, LS_LA_SDCARD, PM_LIST_PACKAGES_F,
     PM_PATH_SPLIT, PS_A,
 };
-use aemu_testkit::scripts::{AdbRule, argv, scripted_adb};
+use aemu_testkit::scripts::{AdbRule, argv_words as argv, scripted_adb};
 use common::{Attached, Harness};
 use std::path::{Path, PathBuf};
 
@@ -3310,7 +3310,7 @@ fn grep_rule(out: &str) -> AdbRule {
 /// like the device script does.
 fn marker_and_status(dir: &str, status: &str) -> String {
     format!(
-        "prev=''; for a; do if [ \"$prev\" = \"'{dir}'\" ]; then m=$a; fi; prev=$a; done; eval \"printf %s $m\"; printf %s {status}"
+        "prev=''; for a; do if [ \"$prev\" = '{dir}' ]; then m=$a; fi; prev=$a; done; printf %s \"$m\"; printf %s {status}"
     )
 }
 

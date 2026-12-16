@@ -7,7 +7,7 @@ mod common;
 
 use aemu_core::*;
 use aemu_testkit::fixtures::{BACKUP_PACKAGE, backup_fixture, backup_of, tar_entry, tar_of};
-use aemu_testkit::scripts::{AdbRule, argv};
+use aemu_testkit::scripts::{AdbRule, argv_words as argv};
 use common::Harness;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

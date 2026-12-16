@@ -68,7 +68,7 @@ fn no_clipboard_service_gives_the_unavailable_state_and_adb_is_never_asked() {
             ClipboardState::Unavailable(CLIPBOARD_UNAVAILABLE.into())
         );
     }
-    let log = aemu_testkit::scripts::argv(&a.h.adb_log).join(" ");
+    let log = aemu_testkit::scripts::argv_words(&a.h.adb_log).join(" ");
     assert!(!log.contains("clipboard"), "{log}");
     a.end();
 }

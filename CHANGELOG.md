@@ -27,6 +27,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ### Fixed
 
+- With Google's platform-tools 37 the certificate check (and every other device script, file copy, database copy and backup) failed every time with "the device didn't run the script": adb 37 quotes `exec-out` arguments itself, so ours were quoted twice and the device's shell got `'-c'`. Device commands now go to adb as one quoted command line, which every adb version passes on unchanged. A device answer without its end marker now says "the device's answer was incomplete".
 - A Research device that starts from a quick-boot snapshot no longer reports "Couldn't check the certificate … the device didn't run the script" when adbd restarts during the first check: a check cut off that way, or one that finds the device offline for a moment, is run once more after the device answers again and root is confirmed (installs are never repeated). The library shows one banner per problem: the same error replaces the old one, a failed check's banner goes when the device's next check succeeds (other certificate errors stay), and a device's certificate errors go when it stops or starts again.
 
 ## 0.3.0 (2026-12-16), milestone M2b: researcher tools

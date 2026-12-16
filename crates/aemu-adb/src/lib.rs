@@ -167,6 +167,22 @@ fn device_quote(arg: &str) -> String {
     out
 }
 
+/// The host argv for running `args` on the device through `service`
+/// (`shell` or `exec-out`): `-s <serial> <service> <line>`, where `line` is
+/// every argument [`device_quote`]d and joined with spaces, as ONE argv
+/// entry. adb versions differ in what they do to several arguments (adb 37
+/// quotes every `exec-out` argument after the first again, so the device got
+/// `'-c'`), but every version passes the first one as it is. No arguments:
+/// no line.
+fn device_argv(serial: &str, service: &str, args: &[&str]) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = vec!["-s".into(), serial.into(), service.into()];
+    if !args.is_empty() {
+        let line: Vec<String> = args.iter().map(|a| device_quote(a)).collect();
+        argv.push(line.join(" ").into());
+    }
+    argv
+}
+
 /// Serials go into argv after `-s`: reject anything that could be an option or
 /// carry odd characters.
 fn validate_serial(serial: &str) -> Result<(), AdbError> {
@@ -396,11 +412,11 @@ impl Adb {
     }
 
     /// Run a command on the device. Every argument is single-quoted for the
-    /// device shell and passed as its own host argv entry.
+    /// device shell and the whole command line is one host argv entry (see
+    /// [`device_argv`]).
     pub async fn shell(&self, serial: &str, args: &[&str]) -> Result<String, AdbError> {
         validate_serial(serial)?;
-        let mut argv: Vec<OsString> = vec!["-s".into(), serial.into(), "shell".into()];
-        argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
+        let argv = device_argv(serial, "shell", args);
         self.exec(&argv, self.timeout).await?.into_stdout()
     }
 
@@ -510,7 +526,7 @@ mod tests {
         use super::*;
         use std::path::Path;
 
-        pub use aemu_testkit::scripts::argv;
+        pub use aemu_testkit::scripts::argv_words as argv;
 
         pub fn adb(dir: &Path, body: &str, port: u16) -> (Adb, PathBuf) {
             let (bin, log) = aemu_testkit::scripts::fake_adb(dir, body);
@@ -696,7 +712,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.trim(), "ok");
-        let argv = fake::argv(&log);
+        let argv = aemu_testkit::scripts::argv(&log);
         assert_eq!(
             argv,
             vec![
@@ -705,8 +721,7 @@ mod tests {
                 "-s",
                 "emulator-5554",
                 "shell",
-                "'echo'",
-                "'; rm -rf /'"
+                "'echo' '; rm -rf /'"
             ]
         );
         assert_eq!(argv.iter().filter(|a| a.contains("rm -rf")).count(), 1);

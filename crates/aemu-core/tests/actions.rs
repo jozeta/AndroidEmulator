@@ -7,7 +7,7 @@ mod common;
 
 use aemu_core::*;
 use aemu_testkit::fixtures::LOGCAT_THREADTIME;
-use aemu_testkit::scripts::{AdbRule, argv};
+use aemu_testkit::scripts::{AdbRule, argv_words as argv};
 use common::Harness;
 
 /// Any answer of a command (not the bookkeeping that follows it).
@@ -116,8 +116,9 @@ fn logcat_can_continue_from_a_time() {
     );
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::Logcat(_)));
     assert!(
-        log_text(&h)
-            .contains("shell logcat -b main,system,crash -v threadtime -T '12-15 10:00:01.123'"),
+        log_text(&h).contains(
+            "shell 'logcat' '-b' 'main,system,crash' '-v' 'threadtime' '-T' '12-15 10:00:01.123'"
+        ),
         "{}",
         log_text(&h)
     );
@@ -147,7 +148,7 @@ fn start_logcat_passes_the_buffers() {
     );
     h.wait_tool(&id, |u| matches!(u, ToolUpdate::Logcat(_)));
     assert!(
-        log_text(&h).contains("shell logcat -b events,main -v threadtime -T 2000"),
+        log_text(&h).contains("shell 'logcat' '-b' 'events,main' '-v' 'threadtime' '-T' '2000'"),
         "{}",
         log_text(&h)
     );
@@ -159,7 +160,10 @@ fn start_logcat_passes_the_buffers() {
             buffers: vec![LogBufferKind::Crash],
         },
     );
-    wait_for_log(&h, "logcat -b crash -v threadtime -T '12-15 10:00:01.123'");
+    wait_for_log(
+        &h,
+        "'logcat' '-b' 'crash' '-v' 'threadtime' '-T' '12-15 10:00:01.123'",
+    );
     h.quit(true);
 }
 
@@ -176,7 +180,7 @@ fn a_replaced_logcat_stream_stays_silent() {
     ]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::StartLogcat { buffers: vec![] });
-    wait_for_log(&h, "logcat -b main,system,crash");
+    wait_for_log(&h, "'logcat' '-b' 'main,system,crash'");
     tool(
         &h,
         &id,
@@ -184,7 +188,7 @@ fn a_replaced_logcat_stream_stays_silent() {
             buffers: vec![LogBufferKind::Events],
         },
     );
-    wait_for_log(&h, "logcat -b events");
+    wait_for_log(&h, "'logcat' '-b' 'events'");
     let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while let Some(left) = end.checked_duration_since(std::time::Instant::now()) {
         if let Ok(e) = h.handle().events.recv_timeout(left) {

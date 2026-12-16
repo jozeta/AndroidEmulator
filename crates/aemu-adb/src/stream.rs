@@ -10,7 +10,7 @@ use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::{Adb, AdbError, DRAIN_GRACE, MAX_LINE_BYTES, device_quote, validate_serial};
+use crate::{Adb, AdbError, DRAIN_GRACE, MAX_LINE_BYTES, device_argv, validate_serial};
 
 const CHANNEL_CAPACITY: usize = 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -242,9 +242,10 @@ impl Adb {
 
     /// [`logcat`](Self::logcat), but starting at the log time `since`
     /// (`MM-DD HH:MM:SS.mmm`, as in a log line) instead of the last 2000 lines.
-    /// It runs through `adb shell`, which joins its arguments into one command
-    /// line for the device's shell: the time holds a space, so it is quoted
-    /// like every other device argument (`adb logcat` would split it in two).
+    /// It runs through `adb shell` with one quoted command line for the
+    /// device's shell (see `device_argv`): the time holds a space, so it is
+    /// quoted like every other device argument (`adb logcat` would split it
+    /// in two).
     /// The buffer names come from [`LogBufferKind`], never from text.
     pub async fn logcat_since(
         &self,
@@ -253,18 +254,15 @@ impl Adb {
         buffers: &[LogBufferKind],
     ) -> Result<LineStream, AdbError> {
         validate_serial(serial)?;
-        let mut args: Vec<OsString> = ["-s", serial, "shell", "logcat", "-b"]
-            .iter()
-            .map(OsString::from)
-            .collect();
-        args.push(buffer_list(buffers).into());
-        args.extend(["-v", "threadtime", "-T"].map(OsString::from));
-        match since {
-            Some(t) if valid_log_time(t) => args.push(device_quote(t).into()),
+        let from = match since {
+            Some(t) if valid_log_time(t) => t,
             Some(_) => return Err(AdbError::InvalidArgument),
-            None => args.push("2000".into()),
-        }
-        self.spawn_lines(args, false).await
+            None => "2000",
+        };
+        let list = buffer_list(buffers);
+        let device = ["logcat", "-b", &list, "-v", "threadtime", "-T", from];
+        self.spawn_lines(device_argv(serial, "shell", &device), false)
+            .await
     }
 }
 
@@ -439,8 +437,15 @@ mod tests {
             .unwrap();
         assert_eq!(all(&mut s).await, Vec::<String>::new());
         assert_eq!(
-            aemu_testkit::scripts::argv(&log).join(" "),
-            "-P 5137 -s emulator-5554 shell logcat -b main,system,crash -v threadtime -T '12-15 10:00:01.123'"
+            aemu_testkit::scripts::argv(&log),
+            [
+                "-P",
+                "5137",
+                "-s",
+                "emulator-5554",
+                "shell",
+                "'logcat' '-b' 'main,system,crash' '-v' 'threadtime' '-T' '12-15 10:00:01.123'"
+            ]
         );
         assert!(matches!(
             adb.logcat_since("emulator-5554", Some("--help"), &[]).await,
@@ -455,8 +460,15 @@ mod tests {
         let mut s = adb.logcat("emulator-5554", &[]).await.unwrap();
         assert_eq!(all(&mut s).await, Vec::<String>::new());
         assert_eq!(
-            aemu_testkit::scripts::argv(&log).join(" "),
-            "-P 5137 -s emulator-5554 shell logcat -b main,system,crash -v threadtime -T 2000"
+            aemu_testkit::scripts::argv(&log),
+            [
+                "-P",
+                "5137",
+                "-s",
+                "emulator-5554",
+                "shell",
+                "'logcat' '-b' 'main,system,crash' '-v' 'threadtime' '-T' '2000'"
+            ]
         );
         assert!(matches!(
             adb.logcat("-x", &[]).await,
@@ -481,8 +493,15 @@ mod tests {
             .unwrap();
         assert_eq!(all(&mut s).await, Vec::<String>::new());
         assert_eq!(
-            aemu_testkit::scripts::argv(&log).join(" "),
-            "-P 5137 -s emulator-5554 shell logcat -b events,crash -v threadtime -T 2000",
+            aemu_testkit::scripts::argv(&log),
+            [
+                "-P",
+                "5137",
+                "-s",
+                "emulator-5554",
+                "shell",
+                "'logcat' '-b' 'events,crash' '-v' 'threadtime' '-T' '2000'"
+            ],
             "in the order given, once each"
         );
     }

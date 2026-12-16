@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     Adb, AdbError, AppOpMode, Capture, DRAIN_GRACE, Exec, FileEntry, PackageInfo, ProcessInfo,
-    RecentEntry, STDERR_IN_ERROR_CAP, device_quote, dropped_ls_rows, install_failure_reason,
+    RecentEntry, STDERR_IN_ERROR_CAP, device_argv, dropped_ls_rows, install_failure_reason,
     parse_apk_paths, parse_ls_la, parse_package_list, parse_ps, parse_recent_ls, trim_to,
     valid_app_op, valid_package_name, valid_permission, validate_serial,
 };
@@ -515,8 +515,7 @@ impl Adb {
     /// Like `shell` but returns the whole result (a non-zero exit is not an error here).
     async fn shell_exec(&self, serial: &str, args: &[&str]) -> Result<Exec, AdbError> {
         validate_serial(serial)?;
-        let mut argv: Vec<OsString> = os(&["-s", serial, "shell"]);
-        argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
+        let argv = device_argv(serial, "shell", args);
         self.exec(&argv, self.timeout).await
     }
 
@@ -1293,8 +1292,7 @@ impl Adb {
         open.mode(0o600);
         let file = open.open(dest).await?;
         let mut guard = RemoveOnDrop::new(dest);
-        let mut argv = os(&["-s", serial, "exec-out"]);
-        argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
+        let argv = device_argv(serial, "exec-out", args);
         let run = self.stream_to(&argv, file, dest, limits, counter, idle_after_first_byte);
         let result = match tokio::time::timeout(TRANSFER_TIMEOUT, run).await {
             Ok(r) => r,
@@ -1315,8 +1313,7 @@ impl Adb {
         timeout: Duration,
     ) -> Result<CappedOutput, AdbError> {
         validate_serial(serial)?;
-        let mut argv = os(&["-s", serial, "exec-out"]);
-        argv.extend(args.iter().map(|a| OsString::from(device_quote(a))));
+        let argv = device_argv(serial, "exec-out", args);
         match tokio::time::timeout(timeout, self.read_capped(&argv, cap)).await {
             Ok(r) => r,
             Err(_) => Err(AdbError::Timeout),
@@ -1507,7 +1504,7 @@ mod tests {
     use aemu_testkit::fixtures::{
         FIND_RECENT_LS, INSTALL_NO_ABIS, INSTALL_SUCCESS, LS_LA_SDCARD, LS_LABZ_APPDATA,
     };
-    use aemu_testkit::scripts::{AdbRule, argv, scripted_adb};
+    use aemu_testkit::scripts::{AdbRule, argv_words as argv, scripted_adb};
 
     const S: &str = "emulator-5554";
 
@@ -3333,18 +3330,75 @@ drwxr-xr-x root root 4096 2024-01-01 10:00 d\n\
             .expect("output");
         assert_eq!(out.bytes, b"hello");
         assert!(!out.truncated);
+        // One pre-quoted command line after `exec-out`: adb 37 quotes every
+        // argument after the first again, never the first.
         assert_eq!(
-            argv(&log),
+            aemu_testkit::scripts::argv(&log),
             [
                 "-P",
                 "5137",
                 "-s",
                 "emulator-5554",
                 "exec-out",
-                "'cat'",
-                "'/x'"
+                "'cat' '/x'"
             ]
         );
+    }
+
+    /// Arguments that would be code, or split, if they were not quoted.
+    const TRICKY: [&str; 9] = [
+        "a b;c",
+        "it's",
+        "'-c'",
+        "$(touch pwned) `id` $HOME",
+        "line1\nline2\n",
+        "",
+        "\"dq\" \\ end",
+        "*",
+        "x|y && z > /tmp/o",
+    ];
+
+    /// A fake adb whose device prints every word of its command NUL-ended.
+    fn echoing_adb(tmp: &Path) -> (Adb, std::path::PathBuf) {
+        let (bin, log) = aemu_testkit::scripts::fake_adb(
+            tmp,
+            r#"while [ $# -gt 0 ]; do s=$1; shift; case "$s" in shell|exec-out) break;; esac; done
+printf '%s\000' "$@""#,
+        );
+        (Adb::new(bin, 5137, vec![]), log)
+    }
+
+    fn words(bytes: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(bytes);
+        let mut w: Vec<String> = text.split('\0').map(str::to_owned).collect();
+        assert_eq!(w.pop().as_deref(), Some(""), "NUL-ended: {text:?}");
+        w
+    }
+
+    #[tokio::test]
+    async fn device_arguments_survive_as_single_words() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = echoing_adb(tmp.path());
+        let mut args = vec!["sh", "-c", "printf %s \"$1\"", "sh"];
+        args.extend(TRICKY);
+        let out = adb
+            .exec_out_bytes(S, &args, 1 << 16, Duration::from_secs(10))
+            .await
+            .expect("output");
+        assert_eq!(words(&out.bytes), args);
+        let dest = tmp.path().join("words.bin");
+        adb.exec_out_to_file(S, &args, &dest, cap(1 << 16))
+            .await
+            .expect("copy");
+        assert_eq!(words(&std::fs::read(&dest).expect("read")), args);
+        let r = adb.shell_exec(S, &args).await.expect("shell");
+        assert_eq!(words(r.stdout.as_bytes()), args);
+        // Each call is `-P <port> -s <serial> <service> <one line>`.
+        let lines = argv(&log);
+        let calls = lines.iter().filter(|l| *l == "-P").count();
+        assert_eq!(calls, 3, "{lines:?}");
+        assert!(!tmp.path().join("pwned").exists());
+        assert!(!Path::new("pwned").exists());
     }
 
     #[tokio::test]

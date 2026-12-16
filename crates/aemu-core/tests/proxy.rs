@@ -309,7 +309,7 @@ echo AEMU_NET_END"#
 
 fn shell_cmds(log: &std::path::Path) -> Vec<String> {
     let mut cmds: Vec<Vec<String>> = vec![];
-    for line in aemu_testkit::scripts::argv(log) {
+    for line in aemu_testkit::scripts::argv_words(log) {
         if line == "-P" {
             cmds.push(vec![]);
         }
@@ -453,7 +453,7 @@ fn enable_sets_global_proxy_to_the_listener_port() {
     assert_eq!(s, Some(None));
     assert!(r.quic().is_empty());
     assert!(
-        !aemu_testkit::scripts::argv(&r.h.adb_log)
+        !aemu_testkit::scripts::argv_words(&r.h.adb_log)
             .iter()
             .any(|a| a == "root")
     );
@@ -1250,7 +1250,7 @@ fn quic_block_only_on_research() {
     assert_eq!(s.error.unwrap().next_step, PLAY_QUIC_TEXT);
     assert!(r.quic().is_empty());
     assert!(
-        !aemu_testkit::scripts::argv(&r.h.adb_log)
+        !aemu_testkit::scripts::argv_words(&r.h.adb_log)
             .iter()
             .any(|a| a == "root" || a.contains("iptables")),
         "no root call"
