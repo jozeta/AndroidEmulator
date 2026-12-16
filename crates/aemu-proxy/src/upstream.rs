@@ -11,9 +11,10 @@
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -21,24 +22,68 @@ use std::time::Duration;
 use http::Uri;
 use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::connect::proxy::Tunnel;
+use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::TokioIo;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_service::Service;
 
 use crate::dest::{Policy, ResolveError};
 
 type BoxError = Box<dyn StdError + Send + Sync>;
-type Stream = TokioIo<TcpStream>;
+type Stream = TokioIo<Watched>;
 
 /// The largest upstream CA file accepted.
 pub(crate) const MAX_ROOTS_PEM: usize = 1024 * 1024;
 /// How long one TCP connect may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Server connections open at once over the whole engine, and one
+/// listener's share of them. Each holds one descriptor.
+pub(crate) const MAX_SERVER_CONNECTIONS: usize = 1024;
+pub(crate) const MAX_SERVER_PER_LISTENER: usize = 512;
+/// How long a request waits for a free server connection.
+pub(crate) const SERVER_WAIT: Duration = Duration::from_secs(10);
+/// How long a server may stay silent after the proxy last sent it bytes.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// No server connection was free in time (the request gets 503).
+#[derive(Debug)]
+pub(crate) struct ServerBusy;
+
+impl fmt::Display for ServerBusy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Too many server connections at once")
+    }
+}
+
+impl StdError for ServerBusy {}
+
+/// The server sent nothing back in time (the request gets 504).
+#[derive(Debug)]
+struct ResponseTimeout;
+
+impl fmt::Display for ResponseTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The server didn't answer in time")
+    }
+}
+
+impl StdError for ResponseTimeout {}
+
+/// `true` for the error a [`Watched`] read gives when the server is silent.
+pub(crate) fn is_response_timeout(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<ResponseTimeout>())
+}
 
 /// How the proxy reaches servers.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -72,6 +117,8 @@ impl fmt::Debug for UpstreamConfig {
 pub(crate) struct Upstream {
     policy: Arc<Policy>,
     os_trust: AtomicBool,
+    /// [`RESPONSE_TIMEOUT`] in milliseconds (shared with the connectors).
+    response_timeout_ms: Arc<AtomicU64>,
     cfg: RwLock<UpstreamConfig>,
     /// The built connector, or why the configuration can't be used (then
     /// every connection fails with that text: fail closed).
@@ -83,6 +130,7 @@ impl Upstream {
         let up = Upstream {
             policy,
             os_trust: AtomicBool::new(true),
+            response_timeout_ms: Arc::new(AtomicU64::new(millis(RESPONSE_TIMEOUT))),
             cfg: RwLock::new(UpstreamConfig::default()),
             built: RwLock::new(Arc::new(Err("not configured".into()))),
         };
@@ -91,7 +139,12 @@ impl Upstream {
     }
 
     pub fn set(&self, cfg: UpstreamConfig) {
-        let built = build(&cfg, self.os_trust.load(Ordering::SeqCst), &self.policy);
+        let built = build(
+            &cfg,
+            self.os_trust.load(Ordering::SeqCst),
+            &self.policy,
+            &self.response_timeout_ms,
+        );
         if let Err(e) = &built {
             tracing::warn!(error = %e, "the upstream settings can't be used");
         }
@@ -108,6 +161,13 @@ impl Upstream {
         self.set(cfg);
     }
 
+    #[cfg(any(test, feature = "test-knobs"))]
+    /// How long a server may stay silent (default 60 s).
+    pub fn set_response_timeout(&self, timeout: Duration) {
+        self.response_timeout_ms
+            .store(millis(timeout), Ordering::Relaxed);
+    }
+
     fn current(&self) -> Arc<Result<HttpsConnector<Route>, String>> {
         Arc::clone(&self.built.read().unwrap_or_else(|e| e.into_inner()))
     }
@@ -117,6 +177,7 @@ fn build(
     cfg: &UpstreamConfig,
     os_trust: bool,
     policy: &Arc<Policy>,
+    response_timeout_ms: &Arc<AtomicU64>,
 ) -> Result<HttpsConnector<Route>, String> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let roots = match &cfg.extra_roots_pem {
@@ -170,12 +231,19 @@ fn build(
     let route = match &cfg.proxy {
         None => Route::Direct(TcpConnect {
             policy: Some(Arc::clone(policy)),
+            response_timeout_ms: Arc::clone(response_timeout_ms),
         }),
         Some((host, port)) => {
             let uri: Uri = format!("http://{}:{port}", bracket(host))
                 .parse()
                 .map_err(|_| "The upstream proxy's host isn't valid".to_string())?;
-            Route::Tunnel(Tunnel::new(uri, TcpConnect { policy: None }))
+            Route::Tunnel(Tunnel::new(
+                uri,
+                TcpConnect {
+                    policy: None,
+                    response_timeout_ms: Arc::clone(response_timeout_ms),
+                },
+            ))
         }
     };
     Ok(hyper_rustls::HttpsConnectorBuilder::new()
@@ -195,20 +263,206 @@ fn bracket(host: &str) -> String {
     }
 }
 
-/// The connector hudsucker's client uses: the current configuration's.
+/// Permits for server connections: the engine's and one listener's.
+pub(crate) struct ServerSlots {
+    total: Arc<Semaphore>,
+    listener: Arc<Semaphore>,
+    wait: Duration,
+}
+
+impl ServerSlots {
+    /// A listener's slots: `share` of its own, all within `total`.
+    pub fn new(total: Arc<Semaphore>, share: usize, wait: Duration) -> ServerSlots {
+        ServerSlots {
+            total,
+            listener: Arc::new(Semaphore::new(share)),
+            wait,
+        }
+    }
+
+    /// Both permits, waiting at most `wait`.
+    async fn acquire(&self) -> Result<[OwnedSemaphorePermit; 2], BoxError> {
+        let listener = Arc::clone(&self.listener);
+        let total = Arc::clone(&self.total);
+        let both = async move {
+            let l = listener.acquire_owned().await.ok()?;
+            let t = total.acquire_owned().await.ok()?;
+            Some([l, t])
+        };
+        match tokio::time::timeout(self.wait, both).await {
+            Ok(Some(permits)) => Ok(permits),
+            _ => Err(Box::new(ServerBusy)),
+        }
+    }
+}
+
+/// A server connection holding its permits until it is dropped.
+pub(crate) struct Permitted<T> {
+    io: T,
+    _permits: [OwnedSemaphorePermit; 2],
+}
+
+impl<T: hyper::rt::Read + Unpin> hyper::rt::Read for Permitted<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl<T: hyper::rt::Write + Unpin> hyper::rt::Write for Permitted<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+}
+
+impl<T: Connection> Connection for Permitted<T> {
+    fn connected(&self) -> Connected {
+        self.io.connected()
+    }
+}
+
+/// A TCP connection to a server that fails a read once the server has
+/// been silent for the response timeout since the proxy last wrote to it
+/// (no timer while nothing is outstanding, such as an idle pooled
+/// connection or a body the server is still streaming).
+pub(crate) struct Watched {
+    io: TcpStream,
+    timeout: Duration,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Watched {
+    pub fn new(io: TcpStream, timeout: Duration) -> Watched {
+        Watched {
+            io,
+            timeout,
+            deadline: None,
+        }
+    }
+
+    fn arm(&mut self) {
+        let at = tokio::time::Instant::now() + self.timeout;
+        match &mut self.deadline {
+            Some(d) => d.as_mut().reset(at),
+            None => self.deadline = Some(Box::pin(tokio::time::sleep_until(at))),
+        }
+    }
+}
+
+impl AsyncRead for Watched {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.io).poll_read(cx, buf) {
+            Poll::Ready(r) => {
+                if buf.filled().len() > before {
+                    this.deadline = None;
+                }
+                Poll::Ready(r)
+            }
+            Poll::Pending => {
+                let expired = this
+                    .deadline
+                    .as_mut()
+                    .is_some_and(|d| d.as_mut().poll(cx).is_ready());
+                if expired {
+                    this.deadline = None;
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        ResponseTimeout,
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for Watched {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.io).poll_write(cx, buf);
+        if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
+            this.arm();
+            // Register the task with the timer now: the reader may already
+            // be parked on the socket and would otherwise never look again.
+            if let Some(d) = this.deadline.as_mut() {
+                let _ = d.as_mut().poll(cx);
+            }
+        }
+        r
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+impl Connection for Watched {
+    fn connected(&self) -> Connected {
+        self.io.connected()
+    }
+}
+
+/// The connector hudsucker's client uses: the current configuration's,
+/// each connection holding a server slot.
 #[derive(Clone)]
 pub(crate) struct UpstreamConnector {
     up: Arc<Upstream>,
+    slots: Arc<ServerSlots>,
 }
 
 impl UpstreamConnector {
-    pub fn new(up: Arc<Upstream>) -> UpstreamConnector {
-        UpstreamConnector { up }
+    pub fn new(up: Arc<Upstream>, slots: ServerSlots) -> UpstreamConnector {
+        UpstreamConnector {
+            up,
+            slots: Arc::new(slots),
+        }
     }
 }
 
 impl Service<Uri> for UpstreamConnector {
-    type Response = MaybeHttpsStream<Stream>;
+    type Response = Permitted<MaybeHttpsStream<Stream>>;
     type Error = BoxError;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
 
@@ -228,13 +482,19 @@ impl Service<Uri> for UpstreamConnector {
             (None, _) => Err("The request has no host".into()),
         };
         let current = self.up.current();
+        let slots = Arc::clone(&self.slots);
         Box::pin(async move {
             checked?;
             let mut https = match current.as_ref() {
                 Ok(https) => https.clone(),
                 Err(e) => return Err(format!("Upstream settings: {e}").into()),
             };
-            https.call(dst).await
+            let permits = slots.acquire().await?;
+            let io = https.call(dst).await?;
+            Ok(Permitted {
+                io,
+                _permits: permits,
+            })
         })
     }
 }
@@ -281,6 +541,7 @@ impl Service<Uri> for Route {
 #[derive(Clone)]
 pub(crate) struct TcpConnect {
     policy: Option<Arc<Policy>>,
+    response_timeout_ms: Arc<AtomicU64>,
 }
 
 impl Service<Uri> for TcpConnect {
@@ -294,6 +555,7 @@ impl Service<Uri> for TcpConnect {
 
     fn call(&mut self, dst: Uri) -> Self::Future {
         let policy = self.policy.clone();
+        let timeout = Duration::from_millis(self.response_timeout_ms.load(Ordering::Relaxed));
         Box::pin(async move {
             let host = dst.host().ok_or("The request has no host")?.to_string();
             let port = port_of(&dst);
@@ -312,7 +574,7 @@ impl Service<Uri> for TcpConnect {
                 match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
                     Ok(Ok(tcp)) => {
                         let _ = tcp.set_nodelay(true);
-                        return Ok(TokioIo::new(tcp));
+                        return Ok(TokioIo::new(Watched::new(tcp, timeout)));
                     }
                     Ok(Err(e)) => last = Some(Box::new(e)),
                     Err(_) => last = Some("The connection timed out".into()),
@@ -440,6 +702,7 @@ mod tests {
         let up = Upstream {
             policy: Arc::new(Policy::default()),
             os_trust: AtomicBool::new(false),
+            response_timeout_ms: Arc::new(AtomicU64::new(millis(RESPONSE_TIMEOUT))),
             cfg: RwLock::new(UpstreamConfig::default()),
             built: RwLock::new(Arc::new(Err("not configured".into()))),
         };
@@ -488,12 +751,92 @@ mod tests {
     #[tokio::test]
     async fn refused_literal_never_connects() {
         let up = Arc::new(up(UpstreamConfig::default()));
-        let mut conn = UpstreamConnector::new(up);
+        let slots = ServerSlots::new(Arc::new(Semaphore::new(4)), 4, Duration::from_secs(1));
+        let mut conn = UpstreamConnector::new(up, slots);
         let err = conn
             .call("http://127.0.0.1:1/".parse().unwrap())
             .await
             .err()
             .unwrap();
         assert!(err.to_string().contains("refused"), "{err}");
+    }
+
+    /// A server that accepts and holds connections without a byte.
+    async fn holder() -> (Uri, Arc<std::sync::Mutex<Vec<TcpStream>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h = Arc::clone(&held);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = l.accept().await {
+                h.lock().unwrap().push(tcp);
+            }
+        });
+        (format!("http://127.0.0.1:{port}/").parse().unwrap(), held)
+    }
+
+    fn loopback_up() -> Arc<Upstream> {
+        let up = up(UpstreamConfig::default());
+        up.policy.set_allow_loopback(true);
+        Arc::new(up)
+    }
+
+    fn is_busy(e: &BoxError) -> bool {
+        e.downcast_ref::<ServerBusy>().is_some()
+    }
+
+    #[tokio::test]
+    async fn server_connections_are_capped_and_given_back() {
+        assert_eq!(
+            (MAX_SERVER_CONNECTIONS, MAX_SERVER_PER_LISTENER),
+            (1024, 512)
+        );
+        let up = loopback_up();
+        let (uri, _held) = holder().await;
+        let total = Arc::new(Semaphore::new(2));
+        let slots = ServerSlots::new(Arc::clone(&total), 2, Duration::from_millis(100));
+        let mut conn = UpstreamConnector::new(Arc::clone(&up), slots);
+        let one = conn.call(uri.clone()).await.unwrap();
+        let _two = conn.call(uri.clone()).await.unwrap();
+        let err = conn.call(uri.clone()).await.err().unwrap();
+        assert!(is_busy(&err), "{err}");
+        drop(one);
+        assert!(conn.call(uri).await.is_ok(), "a permit came back");
+    }
+
+    #[tokio::test]
+    async fn a_listener_share_caps_before_the_engine() {
+        let up = loopback_up();
+        let (uri, _held) = holder().await;
+        let total = Arc::new(Semaphore::new(4));
+        let wait = Duration::from_millis(100);
+        let mut a = UpstreamConnector::new(
+            Arc::clone(&up),
+            ServerSlots::new(Arc::clone(&total), 1, wait),
+        );
+        let mut b = UpstreamConnector::new(
+            Arc::clone(&up),
+            ServerSlots::new(Arc::clone(&total), 1, wait),
+        );
+        let _a1 = a.call(uri.clone()).await.unwrap();
+        assert!(is_busy(&a.call(uri.clone()).await.err().unwrap()));
+        assert!(b.call(uri).await.is_ok(), "another listener still has room");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (uri, _held) = holder().await;
+        let port = uri.port_u16().unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut w = Watched::new(tcp, Duration::from_millis(100));
+        w.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut buf = [0u8; 8];
+        let err = tokio::time::timeout(Duration::from_secs(5), w.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(is_response_timeout(&err), "{err}");
     }
 }

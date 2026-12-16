@@ -146,10 +146,10 @@ with leaf certificates signed by the device's CA.
   through 10.0.2.2, could take it, but would only get a connection to an address already checked
   for that request, never the device's bytes (hudsucker's own connection is then refused, and the
   device's tunnel fails). The proxy can't tell this apart from a normal tunnel, so such a flow is
-  recorded as Complete. A relayed dial is cut 5 seconds after one side has finished, and after 5
-  minutes without a byte either way. At most 512 dials are open over the whole engine, and one
-  connection holds at most 16 tunnels and 16 WebSocket dials; beyond that the request gets 503
-  and an error flow. A raw tunnel to the check host is refused. Raw tunnels are recorded as
+  recorded as Complete. Once one side of a relayed dial has finished, it is cut when no byte has
+  moved either way for 30 seconds; any relayed dial is cut after 5 minutes without a byte. At
+  most 512 dials are open over the whole engine (256 per listener), and one connection holds at
+  most 16 tunnels and 16 WebSocket dials; beyond that the request gets 503 and an error flow. A raw tunnel to the check host is refused. Raw tunnels are recorded as
   "Tunnel (not inspected)" flows when they end or their connection closes, and as errors when no
   address could be reached, the port wasn't used in time, the client closed before the server was
   reached, or the tunnel closed without carrying any data. WebSocket upgrades pass only for
@@ -170,11 +170,17 @@ with leaf certificates signed by the device's CA.
   to send request headers; 128 KiB and 200 headers per HTTP/1.1 request head; 128 KiB header lists
   and 128 streams per h2 connection, with a ping every 30 seconds that must be answered within 20;
   a connection idle for 5 minutes is closed; after an accept error (out of files) the listener
-  pauses 50 ms (hudsucker's inner accept loop doesn't pause). Worst case for open files, with
-  three descriptors per relayed connection (client, relay socket, hudsucker's end) and three per
-  dial (its port or accepted socket, hudsucker's socket to it, the socket to the server): 256 × 3
-  + 512 × 3 = 2,304, well under the 10,240 soft limit. Connections made straight to an inner port
-  are outside this bound.
+  pauses 50 ms (hudsucker's inner accept loop doesn't pause). Connections to servers are capped
+  at 1,024 over the engine (512 per listener); a request that finds none free within 10 seconds
+  gets 503 and an error flow. A server that sends nothing for 60 seconds after the proxy last
+  wrote to it is cut, and the request gets 504 and an error flow. Worst case for open files:
+  three descriptors per relayed connection (client, relay socket, hudsucker's end), three per
+  dial (its port or accepted socket, hudsucker's socket to it, the socket to the server) and one
+  per server connection, so 256 × 3 + 512 × 3 + 1,024 = 3,328, under the 10,240 soft limit.
+  **Not in this bound:** connections made straight to a listener's inner port, by a local process
+  or by the guest through 10.0.2.2. hudsucker accepts those itself, so a guest app can open them
+  without limit. This is a known residual, to be closed by the planned guest-side block of
+  10.0.2.2.
 - **Bodies are forwarded unchanged** (a gzip body stays compressed for the app) and stored raw
   within the flow store's caps; nothing is decoded on the forward path, so a compression bomb
   costs nothing there.

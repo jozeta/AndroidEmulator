@@ -28,7 +28,7 @@ use rcgen::{Issuer, KeyPair};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -38,7 +38,10 @@ use crate::dest::Policy;
 use crate::dial::Dialer;
 use crate::handler::{FlowHandler, ListenerCtx};
 use crate::store::FlowStore;
-use crate::upstream::{Upstream, UpstreamConfig, UpstreamConnector};
+use crate::upstream::{
+    MAX_SERVER_CONNECTIONS, MAX_SERVER_PER_LISTENER, SERVER_WAIT, ServerSlots, Upstream,
+    UpstreamConfig, UpstreamConnector,
+};
 
 /// Accept events waiting for the core; beyond it new ones are dropped.
 const ACCEPT_QUEUE: usize = 1024;
@@ -107,6 +110,11 @@ struct EngineInner {
     active_total: Arc<AtomicUsize>,
     limit_total: AtomicUsize,
     limit_listener: AtomicUsize,
+    /// Server connections: the engine-wide permits, a listener's share,
+    /// and how long a request waits for one.
+    servers: Mutex<Arc<Semaphore>>,
+    server_share: AtomicUsize,
+    server_wait_ms: AtomicU64,
 }
 
 struct Running {
@@ -127,6 +135,16 @@ impl std::fmt::Debug for ProxyEngine {
 }
 
 impl EngineInner {
+    /// A new listener's server slots.
+    fn server_slots(&self) -> ServerSlots {
+        let total = Arc::clone(&self.servers.lock().unwrap_or_else(PoisonError::into_inner));
+        ServerSlots::new(
+            total,
+            self.server_share.load(Ordering::SeqCst),
+            Duration::from_millis(self.server_wait_ms.load(Ordering::SeqCst)),
+        )
+    }
+
     fn lock_listeners(&self) -> MutexGuard<'_, HashMap<String, Running>> {
         self.listeners
             .lock()
@@ -157,6 +175,9 @@ impl ProxyEngine {
                 active_total: Arc::new(AtomicUsize::new(0)),
                 limit_total: AtomicUsize::new(MAX_CONNECTIONS_TOTAL),
                 limit_listener: AtomicUsize::new(MAX_CONNECTIONS_PER_LISTENER),
+                servers: Mutex::new(Arc::new(Semaphore::new(MAX_SERVER_CONNECTIONS))),
+                server_share: AtomicUsize::new(MAX_SERVER_PER_LISTENER),
+                server_wait_ms: AtomicU64::new(millis(SERVER_WAIT)),
             }),
         };
         (engine, accept_rx)
@@ -211,7 +232,10 @@ impl ProxyEngine {
         let proxy = Proxy::builder()
             .with_listener(internal)
             .with_ca(ca)
-            .with_http_connector(UpstreamConnector::new(Arc::clone(&inner.upstream)))
+            .with_http_connector(UpstreamConnector::new(
+                Arc::clone(&inner.upstream),
+                inner.server_slots(),
+            ))
             .with_http_handler(FlowHandler::new(Arc::clone(&ctx)))
             .with_server(server_builder())
             .with_client(client_builder())
@@ -348,6 +372,33 @@ impl ProxyEngine {
     #[doc(hidden)]
     pub fn set_dial_limit(&self, limit: usize) {
         self.inner.dialer.set_limit(limit);
+    }
+
+    /// Test knob: server connections over the engine, a listener's share,
+    /// and the wait for one (defaults 1024, 512, 10 s). Listeners started
+    /// afterwards use them.
+    #[cfg(any(test, feature = "test-knobs"))]
+    #[doc(hidden)]
+    pub fn set_server_limits(&self, total: usize, per_listener: usize, wait: Duration) {
+        *self
+            .inner
+            .servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(Semaphore::new(total));
+        self.inner
+            .server_share
+            .store(per_listener, Ordering::SeqCst);
+        self.inner
+            .server_wait_ms
+            .store(millis(wait), Ordering::SeqCst);
+    }
+
+    /// Test knob: how long a server may stay silent after the proxy last
+    /// wrote to it (default 60 s).
+    #[cfg(any(test, feature = "test-knobs"))]
+    #[doc(hidden)]
+    pub fn set_response_timeout(&self, timeout: Duration) {
+        self.inner.upstream.set_response_timeout(timeout);
     }
 
     #[cfg(any(test, feature = "test-knobs"))]

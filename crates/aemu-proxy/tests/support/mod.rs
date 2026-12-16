@@ -178,6 +178,27 @@ fn server_builder() -> ServerBuilder<TokioExecutor> {
     ServerBuilder::new(TokioExecutor::new())
 }
 
+/// A TCP server on 127.0.0.1 that accepts, reads and never answers or
+/// closes; `hits` counts connections.
+pub async fn silent_server() -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicU64::new(0));
+    let h = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            h.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while matches!(tcp.read(&mut buf).await, Ok(n) if n > 0) {}
+                // Held open until the client goes.
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    Server { port, hits }
+}
+
 /// A plain HTTP server on 127.0.0.1.
 pub async fn http_server() -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

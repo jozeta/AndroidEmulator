@@ -1108,3 +1108,71 @@ async fn the_engine_wide_dial_limit_refuses_with_503() {
     })
     .await;
 }
+
+// ---- Fix round 5: bounded server connections, response timeout ----
+
+fn client_for(rig: &Rig, port: u16) -> reqwest::Client {
+    reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+        .tls_certs_only([rig.proxy_ca.reqwest_cert()])
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_gets_504() {
+    let rig = rig().await;
+    rig.engine.set_response_timeout(Duration::from_millis(300));
+    let silent = support::silent_server().await;
+    let res = rig
+        .client()
+        .get(format!("http://127.0.0.1:{}/slow", silent.port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 504);
+    let flow = rig.finished_flow().await;
+    match &flow.summary.state {
+        FlowState::Error(text) => assert!(text.contains("didn't answer"), "{text}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn server_connections_beyond_the_limit_get_503_until_one_ends() {
+    let rig = rig().await;
+    rig.engine
+        .set_server_limits(1, 1, Duration::from_millis(200));
+    rig.engine.set_response_timeout(Duration::from_millis(1500));
+    // The limits apply to listeners started after the change.
+    let port = rig
+        .engine
+        .start_listener(DEVICE, rig.proxy_ca.issuer(), rig.proxy_ca.expires)
+        .await
+        .unwrap();
+    let silent = support::silent_server().await;
+    let plain = support::http_server().await;
+    let hold = {
+        let client = client_for(&rig, port);
+        let url = format!("http://127.0.0.1:{}/hold", silent.port);
+        tokio::spawn(async move { client.get(url).send().await.map(|r| r.status()) })
+    };
+    eventually(5, || (silent.hits() == 1).then_some(())).await;
+    let url = format!("http://127.0.0.1:{}/hello", plain.port);
+    let res = client_for(&rig, port).get(&url).send().await.unwrap();
+    assert_eq!(res.status(), 503);
+    assert_eq!(plain.hits(), 0);
+    eventually(5, || {
+        rig.store
+            .summaries_since(0, 100)
+            .rows
+            .into_iter()
+            .find(|r| matches!(&r.state, FlowState::Error(t) if t.contains("Too many")))
+    })
+    .await;
+    // The held request times out; its server connection, and permit, go.
+    assert_eq!(hold.await.unwrap().unwrap(), 504);
+    let res = client_for(&rig, port).get(&url).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+}

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ use crate::dial::{CANCELLED_TEXT, Dial, DialState, Dialer, OpenError};
 use crate::flow::{FlowId, FlowState, Header, NewFlow, Protocol, Side, Transport};
 use crate::store::FlowStore;
 use crate::tee::{End, tee_body, tee_body_then};
+use crate::upstream::{ServerBusy, is_response_timeout};
 
 /// The label a `TlsRejected` flow is shown with, picked when drawn from the
 /// device's current trust: on Android 17 (API 37) and later with our CA in
@@ -52,6 +53,8 @@ pub(crate) struct ListenerCtx {
     /// Intercepted TLS connections that haven't sent a request yet.
     pending: Mutex<HashMap<u64, PendingTls>>,
     next_token: AtomicU64,
+    /// This listener's pinned dials (its share of the engine's).
+    dial_share: Arc<AtomicUsize>,
 }
 
 /// Tunnels, and upgrade slots, one connection may hold at once (the h2
@@ -144,6 +147,7 @@ impl ListenerCtx {
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
+            dial_share: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -447,6 +451,29 @@ fn resolve_refusal(e: &ResolveError) -> String {
     }
 }
 
+enum ErrorKind {
+    Busy,
+    Timeout,
+    Other,
+}
+
+/// Which of our own failures, if any, is behind a client error.
+fn error_kind(err: &(dyn StdError + 'static)) -> ErrorKind {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.is::<ServerBusy>() {
+            return ErrorKind::Busy;
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && is_response_timeout(io)
+        {
+            return ErrorKind::Timeout;
+        }
+        cur = e.source();
+    }
+    ErrorKind::Other
+}
+
 /// An error and its causes, one line (no request data in it).
 fn error_text(err: &(dyn StdError + 'static)) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -596,7 +623,12 @@ impl FlowHandler {
         method: &Method,
         conn: u64,
     ) -> Result<Dial, Box<Response<Body>>> {
-        match self.ctx.dialer.open(addrs).await {
+        match self
+            .ctx
+            .dialer
+            .open_shared(addrs, &self.ctx.dial_share)
+            .await
+        {
             Ok(dial) => Ok(dial),
             Err(OpenError::Busy) => {
                 tracing::debug!("the proxy's pinned dials are all in use");
@@ -823,15 +855,28 @@ impl HttpHandler for FlowHandler {
         _hctx: &HttpContext,
         err: hyper_util::client::legacy::Error,
     ) -> Response<Body> {
-        let text = error_text(&err);
+        let (status, text, body) = match error_kind(&err) {
+            ErrorKind::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Too many server connections at once".to_string(),
+                "AndroidEmulator's proxy has too many server connections open; try again.\n",
+            ),
+            ErrorKind::Timeout => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "The server didn't answer within 60 seconds".to_string(),
+                "The server didn't answer AndroidEmulator's proxy in time.\n",
+            ),
+            ErrorKind::Other => (
+                StatusCode::BAD_GATEWAY,
+                error_text(&err),
+                "AndroidEmulator's proxy could not reach the server.\n",
+            ),
+        };
         if let Some((id, host)) = self.current.take() {
-            tracing::info!(host = %host, "the proxy could not reach a server");
+            tracing::info!(host = %host, status = status.as_u16(), "the proxy could not reach a server");
             self.ctx.store.finish(id, FlowState::Error(text));
         }
-        check::plain(
-            StatusCode::BAD_GATEWAY,
-            "AndroidEmulator's proxy could not reach the server.\n",
-        )
+        check::plain(status, body)
     }
 
     /// hudsucker read a tunnel's first bytes (this handler is the one that

@@ -30,13 +30,21 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_WAIT: Duration = Duration::from_secs(10);
 /// Dials open at once over the whole engine. Each holds at most three
 /// descriptors (its port or accepted socket, hudsucker's socket to it, and
-/// the socket to the server). With the engine's 256 relayed connections at
-/// three each (client, relay socket, hudsucker's end), the worst case is
-/// 256 × 3 + 512 × 3 = 2,304 descriptors, well under the 10,240 soft limit
-/// the app sets at start (`aemu_platform::raise_open_file_limit`).
+/// the socket to the server).
+///
+/// Worst case for the engine's descriptors: 256 relayed connections × 3
+/// (client, relay socket, hudsucker's end) + 512 dials × 3 + 1,024 server
+/// connections (`upstream::MAX_SERVER_CONNECTIONS`) = 3,328, under the
+/// 10,240 soft limit the app sets at start
+/// (`aemu_platform::raise_open_file_limit`). Connections made straight to
+/// a listener's inner port (by a local process, or by the guest through
+/// 10.0.2.2) are not in this bound: hudsucker accepts those itself.
 pub(crate) const MAX_DIALS: usize = 512;
-/// After one direction of a relay ends, the other gets this long.
-const HALF_CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// One listener's share of [`MAX_DIALS`].
+pub(crate) const MAX_DIALS_PER_LISTENER: usize = 256;
+/// After one direction of a relay ends, the other is cut once no byte has
+/// moved either way for this long.
+const HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
 /// Addresses tried per dial, and the time all attempts together may take.
 const MAX_ADDRESSES: usize = 4;
 const CONNECT_BUDGET: Duration = Duration::from_secs(20);
@@ -70,19 +78,31 @@ pub(crate) enum DialState {
 /// Why a dial couldn't be opened.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OpenError {
-    /// The engine-wide limit ([`MAX_DIALS`]) is reached.
+    /// The engine-wide limit ([`MAX_DIALS`]) or the listener's share is
+    /// reached.
     #[error("too many connections through the proxy at once")]
     Busy,
     #[error("{0}")]
     Io(#[from] io::Error),
 }
 
-/// Counts a live dial task.
-struct Live(Arc<AtomicUsize>);
+/// Counts a live dial task, engine-wide and in its listener's share.
+struct Live(Arc<AtomicUsize>, Arc<AtomicUsize>);
 
 impl Drop for Live {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+        self.1.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Takes one place under `limit` in `count`, or none.
+fn reserve(count: &AtomicUsize, limit: usize) -> bool {
+    if count.fetch_add(1, Ordering::SeqCst) >= limit {
+        count.fetch_sub(1, Ordering::SeqCst);
+        false
+    } else {
+        true
     }
 }
 
@@ -134,6 +154,7 @@ pub(crate) struct Dialer {
     policy: Arc<Policy>,
     live: Arc<AtomicUsize>,
     limit: AtomicUsize,
+    share: AtomicUsize,
     wait_ms: AtomicU64,
     grace_ms: AtomicU64,
 }
@@ -144,6 +165,7 @@ impl Dialer {
             policy,
             live: Arc::new(AtomicUsize::new(0)),
             limit: AtomicUsize::new(MAX_DIALS),
+            share: AtomicUsize::new(MAX_DIALS_PER_LISTENER),
             wait_ms: AtomicU64::new(millis(ACCEPT_WAIT)),
             grace_ms: AtomicU64::new(millis(HALF_CLOSE_GRACE)),
         }
@@ -162,6 +184,13 @@ impl Dialer {
     }
 
     #[cfg(test)]
+    /// The engine-wide limit and a listener's share.
+    pub fn set_limits(&self, limit: usize, share: usize) {
+        self.limit.store(limit, Ordering::SeqCst);
+        self.share.store(share, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
     /// How long a relay keeps one direction open after the other ended
     /// (default [`HALF_CLOSE_GRACE`]).
     pub fn set_grace(&self, grace: Duration) {
@@ -174,15 +203,29 @@ impl Dialer {
         self.live.load(Ordering::SeqCst)
     }
 
-    /// Opens the one-shot port for a connection to `addrs` (already checked
-    /// and in the order to try).
+    /// [`open_shared`](Self::open_shared) with a share of its own.
+    #[cfg(test)]
     pub async fn open(&self, addrs: Vec<SocketAddr>) -> Result<Dial, OpenError> {
+        self.open_shared(addrs, &Arc::new(AtomicUsize::new(0)))
+            .await
+    }
+
+    /// Opens the one-shot port for a connection to `addrs` (already checked
+    /// and in the order to try), counted in `share` (the listener's dials).
+    pub async fn open_shared(
+        &self,
+        addrs: Vec<SocketAddr>,
+        share: &Arc<AtomicUsize>,
+    ) -> Result<Dial, OpenError> {
         // Reserve a place first (released by `Live` on every path).
-        if self.live.fetch_add(1, Ordering::SeqCst) >= self.limit.load(Ordering::SeqCst) {
-            self.live.fetch_sub(1, Ordering::SeqCst);
+        if !reserve(share, self.share.load(Ordering::SeqCst)) {
             return Err(OpenError::Busy);
         }
-        let live = Live(Arc::clone(&self.live));
+        if !reserve(&self.live, self.limit.load(Ordering::SeqCst)) {
+            share.fetch_sub(1, Ordering::SeqCst);
+            return Err(OpenError::Busy);
+        }
+        let live = Live(Arc::clone(&self.live), Arc::clone(share));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         self.policy.add_own_port(addr.port());
@@ -313,8 +356,9 @@ impl Task {
     }
 }
 
-/// Copies both ways until one direction ends, then gives the other
-/// `grace` before cutting it; cut too when no byte moved for `idle`.
+/// Copies both ways until one direction ends; the other is then cut once
+/// no byte has moved either way for `grace`. Cut too when no byte moved
+/// for `idle`.
 async fn relay(client: TcpStream, server: TcpStream, grace: Duration, idle: Duration) {
     let start = tokio::time::Instant::now();
     let activity = AtomicU64::new(0);
@@ -329,15 +373,13 @@ async fn relay(client: TcpStream, server: TcpStream, grace: Duration, idle: Dura
         () = &mut up => {
             tokio::select! {
                 () = &mut down => {}
-                () = tokio::time::sleep(grace) => {}
-                () = &mut idle_cut => {}
+                () = idle_watch(&activity, start, grace) => {}
             }
         }
         () = &mut down => {
             tokio::select! {
                 () = &mut up => {}
-                () = tokio::time::sleep(grace) => {}
-                () = &mut idle_cut => {}
+                () = idle_watch(&activity, start, grace) => {}
             }
         }
         () = &mut idle_cut => {}
@@ -596,6 +638,64 @@ mod tests {
         tcp.shutdown().await.unwrap();
         settle_to(&dialer, 0).await;
         assert_eq!(dial.state(), DialState::Finished);
+    }
+
+    /// A server that answers slowly, a few bytes at a time, after the
+    /// client has shut down its sending side.
+    async fn trickler(chunks: usize, every: Duration) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut sink = Vec::new();
+                    let _ = tcp.read_to_end(&mut sink).await;
+                    for _ in 0..chunks {
+                        tokio::time::sleep(every).await;
+                        if tcp.write_all(b"x").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_slow_answer_after_shutdown_survives_the_grace() {
+        let policy = loopback_policy();
+        let dialer = Dialer::new(Arc::clone(&policy));
+        dialer.set_grace(Duration::from_millis(300));
+        // Six bytes 100 ms apart: 600 ms in all, longer than the grace, but
+        // never 300 ms without a byte.
+        let server = trickler(6, Duration::from_millis(100)).await;
+        let dial = dialer.open(vec![server]).await.unwrap();
+        let mut tcp = TcpStream::connect(dial.addr()).await.unwrap();
+        tcp.write_all(b"request").await.unwrap();
+        tcp.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut got)).await;
+        assert_eq!(got, b"xxxxxx");
+    }
+
+    #[tokio::test]
+    async fn a_listener_share_refuses_before_the_engine_limit() {
+        let policy = loopback_policy();
+        let dialer = Dialer::new(Arc::clone(&policy));
+        assert_eq!(MAX_DIALS_PER_LISTENER, 256);
+        dialer.set_limits(4, 2);
+        let up = echo().await;
+        let a = Arc::new(AtomicUsize::new(0));
+        let b = Arc::new(AtomicUsize::new(0));
+        let _a1 = dialer.open_shared(vec![up], &a).await.unwrap();
+        let _a2 = dialer.open_shared(vec![up], &a).await.unwrap();
+        assert!(dialer.open_shared(vec![up], &a).await.is_err(), "a's share");
+        let _b1 = dialer.open_shared(vec![up], &b).await.unwrap();
+        let _b2 = dialer.open_shared(vec![up], &b).await.unwrap();
+        assert!(dialer.open_shared(vec![up], &b).await.is_err(), "b's share");
+        assert_eq!(dialer.live(), 4);
+        assert_eq!(a.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
