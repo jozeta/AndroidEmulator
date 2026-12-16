@@ -127,6 +127,53 @@ pub fn redacted_url(s: &FlowSummary, is_secret: &dyn Fn(&str) -> bool) -> String
     .url(s)
 }
 
+/// Query parameter names that carry a token, key or session id (compared
+/// in lower case, with `-` read as `_`).
+const TOKEN_PARAMS: &[&str] = &[
+    "access_token",
+    "accesstoken",
+    "id_token",
+    "refresh_token",
+    "token",
+    "auth_token",
+    "authtoken",
+    "auth",
+    "authorization",
+    "bearer",
+    "jwt",
+    "api_key",
+    "apikey",
+    "client_secret",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "session",
+    "session_id",
+    "sessionid",
+    "sid",
+    "jsessionid",
+    "phpsessid",
+];
+
+/// Whether a (percent-decoded) query parameter name carries a token, key
+/// or session id by its name alone. Redact mode masks such a parameter's
+/// value at any length; the findings report it as a token in the URL.
+pub fn is_token_param(name: &str) -> bool {
+    let name = name.trim();
+    TOKEN_PARAMS.iter().any(|t| {
+        t.len() == name.len()
+            && t.bytes().zip(name.bytes()).all(|(t, n)| {
+                let n = if n == b'-' {
+                    b'_'
+                } else {
+                    n.to_ascii_lowercase()
+                };
+                t == n
+            })
+    })
+}
+
 /// Whether a body is stored compressed (a `Content-Encoding` other than
 /// `identity`): its raw bytes can't be checked for credentials.
 pub(crate) fn is_compressed(info: &BodyInfo) -> bool {
@@ -220,7 +267,8 @@ impl Redactor<'_> {
 
     /// How Redact mode treats a query or cookie pair (raw, as sent):
     /// `(mask the name, mask the value)`. A flagged name masks both; a
-    /// value flagged alone or as `name=value` masks the value.
+    /// value flagged alone or as `name=value`, or any non-empty value of a
+    /// token parameter ([`is_token_param`]), masks the value.
     fn pair_mask(&self, name: &str, value: Option<&str>) -> (bool, bool) {
         if !self.redacting() {
             return (false, false);
@@ -229,7 +277,8 @@ impl Redactor<'_> {
             return (true, true);
         }
         let value_flagged = value.is_some_and(|v| {
-            self.flags_either(v)
+            (!v.is_empty() && is_token_param(&percent_decode(name, true)))
+                || self.flags_either(v)
                 || self.flags(&format!("{name}={v}"))
                 || self.flags(&format!(
                     "{}={}",
@@ -436,6 +485,34 @@ pub(crate) mod tests {
         assert!(is_credential_header("set-cookie"));
         assert!(!is_credential_header("cookies"));
         assert!(!is_credential_header("x-authorization"));
+    }
+
+    #[test]
+    fn redacted_url_masks_session_ids_and_short_tokens() {
+        let never = |_: &str| false;
+        let d = detail(
+            "/cb?sid=abc&token=abc12&PHPSESSID=x9&Session-Id=7&page=2&jwt=q&empty=&sid=",
+            &[],
+            &[],
+        );
+        assert_eq!(
+            redacted_url(&d.summary, &never),
+            "https://api.example.com/cb?sid=[redacted]&token=[redacted]&PHPSESSID=[redacted]\
+             &Session-Id=[redacted]&page=2&jwt=[redacted]&empty=&sid="
+        );
+        for name in [
+            "access_token",
+            "Access-Token",
+            "api%5Fkey",
+            "JSESSIONID",
+            "auth",
+            "pwd",
+        ] {
+            assert!(is_token_param(&percent_decode(name, true)), "{name}");
+        }
+        for name in ["page", "q", "sidebar", "tokens_left"] {
+            assert!(!is_token_param(name), "{name}");
+        }
     }
 
     #[test]

@@ -182,6 +182,18 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
 }
 
 /// Cheap check: does any rule match the first 4 KiB of `text`? (See [`scan`]
+/// The id of every rule that matches anywhere in `text`, each once, in
+/// rule order. Unlike [`scan`] there is no length or hit cap: one pass of
+/// the compiled rule set, linear in the length of `text`.
+pub fn rule_ids_in(text: &str) -> Vec<&'static str> {
+    compiled()
+        .set
+        .matches(text)
+        .iter()
+        .filter_map(|i| SECRET_RULES.get(i).map(|r| r.id))
+        .collect()
+}
+
 /// for what lies beyond that.)
 pub fn has_secret(text: &str) -> bool {
     compiled().set.is_match(bounded(text))
@@ -335,6 +347,26 @@ mod tests {
         let hits = scan(&t);
         assert_eq!(hits.len(), MAX_HITS);
         assert!(hits.windows(2).all(|w| w[0].end <= w[1].start));
+    }
+
+    #[test]
+    fn key_after_many_emails_is_still_found() {
+        // More than MAX_HITS earlier hits in one window, and a key far
+        // beyond the first 4 KiB: every rule present is named once.
+        let t = format!(
+            "{}{} key AKIAQWERTYUIOPASDFGH token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2ln", // secret-scan:allow
+            "a@example.com ".repeat(40),
+            "x".repeat(20_000)
+        );
+        let mut ids = rule_ids_in(&t);
+        ids.sort_unstable();
+        assert_eq!(ids, ["aws-key", "email", "jwt", "password"]);
+        assert!(rule_ids_in("plain text").is_empty());
+        let big = "a@a".repeat(1 << 19);
+        has_secret("");
+        let t0 = Instant::now();
+        assert!(rule_ids_in(&big).is_empty());
+        assert!(t0.elapsed() < Duration::from_millis(100));
     }
 
     #[test]

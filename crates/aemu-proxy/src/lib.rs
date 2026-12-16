@@ -40,7 +40,7 @@ mod upstream;
 pub use body::BodySink;
 pub use check::CHECK_HOST;
 pub use credentials::{
-    CredentialMode, REDACTED, has_credentials, is_credential_header, redacted_url,
+    CredentialMode, REDACTED, has_credentials, is_credential_header, is_token_param, redacted_url,
 };
 pub use curl::{MAX_CURL_BODY, is_invisible_format, shell_quote, to_curl, to_curl_checked};
 pub use engine::{

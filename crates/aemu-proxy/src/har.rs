@@ -999,6 +999,37 @@ mod tests {
     }
 
     #[test]
+    fn har_redact_masks_token_params_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let id = begin(
+            &s,
+            "/a?sid=s9z8&token=tk7q&page=1",
+            Some(Protocol::Http1),
+            vec![],
+        );
+        s.respond(id, 200, vec![]);
+        s.finish(id, FlowState::Complete);
+        let never = |_: &str| false;
+        let mut out = Vec::new();
+        write_har_checked(&s, &[id], CredentialMode::Redact, &never, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let e = &v["log"]["entries"][0];
+        assert_eq!(
+            e["request"]["url"],
+            "https://api.example.com/a?sid=[redacted]&token=[redacted]&page=1"
+        );
+        assert_eq!(e["request"]["queryString"][0]["value"], "[redacted]");
+        assert_eq!(e["request"]["queryString"][1]["value"], "[redacted]");
+        assert_eq!(e["request"]["queryString"][2]["value"], "1");
+        assert!(!text.contains("s9z8") && !text.contains("tk7q"), "{text}");
+        let mut out = Vec::new();
+        write_har_checked(&s, &[id], CredentialMode::Keep, &never, &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("sid=s9z8"));
+    }
+
+    #[test]
     fn export_over_the_cap_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let s = store(&tmp, StoreLimits::default());

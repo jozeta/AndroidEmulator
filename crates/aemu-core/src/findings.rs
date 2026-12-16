@@ -9,11 +9,11 @@
 //! linear time on bounded input; malformed input is ignored, never a panic.
 
 use crate::analysis::AnalysisBody;
-use crate::secrets::{self, SCAN_LIMIT};
+use crate::secrets;
 use aemu_proxy::{FlowDetail, FlowSummary, Header, REDACTED, Side};
 use base64::Engine as _;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// At most this many findings are kept per flow (the most severe first).
@@ -127,8 +127,9 @@ impl FindingKind {
     pub fn advice(self) -> &'static str {
         match self {
             FindingKind::Secret => {
-                "A key, token, password or email address is sent in the clear text of the \
-                 traffic. Check whether it belongs there and whether it is hard-coded in the app."
+                "A key or credential is in the traffic. A provider or private key (High) is \
+                 often hard-coded in the app; a password, bearer token or JWT (Info) is expected \
+                 in logins. Check whether it belongs there."
             }
             FindingKind::Cleartext => {
                 "The request went over plain HTTP: anyone on the network can read and change it. \
@@ -167,16 +168,16 @@ impl FindingKind {
                  sent cross-site over plain HTTP. Add Secure."
             }
             FindingKind::CorsAnyWithCredentials => {
-                "Access-Control-Allow-Origin is * while credentials are allowed. Allow only \
-                 known origins."
+                "Browsers refuse this combination; the server is misconfigured."
             }
             FindingKind::CorsReflectedWithCredentials => {
-                "The server echoes the request's Origin and allows credentials. Check in the \
-                 Repeater whether any origin is accepted; allow only known origins."
+                "The server echoes another site's Origin and allows credentials, so that site \
+                 may read signed-in responses. Check in the Repeater whether any origin is \
+                 accepted; allow only known origins."
             }
             FindingKind::CorsNullOrigin => {
                 "Access-Control-Allow-Origin is null, which sandboxed pages and local files can \
-                 claim. Don't allow the null origin."
+                 claim (Medium when credentials are allowed too). Don't allow the null origin."
             }
             FindingKind::GraphqlIntrospection => {
                 "The GraphQL server answered an introspection query, so its whole schema is \
@@ -185,22 +186,25 @@ impl FindingKind {
         }
     }
 
-    /// How serious the kind is.
+    /// The highest severity a finding of this kind can have. A finding's
+    /// own severity ([`Finding::severity`]) can be lower: a generic secret
+    /// rule is Info, and a `null` origin without credentials is Low.
     pub fn severity(self) -> Severity {
         match self {
-            FindingKind::JwtAlgNone => Severity::High,
             FindingKind::Secret
-            | FindingKind::Cleartext
-            | FindingKind::TokenInUrl
-            | FindingKind::CorsAnyWithCredentials
-            | FindingKind::CorsNullOrigin => Severity::Medium,
+            | FindingKind::JwtAlgNone
+            | FindingKind::CorsReflectedWithCredentials => Severity::High,
+            FindingKind::Cleartext | FindingKind::TokenInUrl | FindingKind::CorsNullOrigin => {
+                Severity::Medium
+            }
             FindingKind::VerboseError
             | FindingKind::CookieNoSecure
             | FindingKind::CookieNoHttpOnly
             | FindingKind::CookieSameSiteNoneInsecure
-            | FindingKind::CorsReflectedWithCredentials
             | FindingKind::GraphqlIntrospection => Severity::Low,
-            FindingKind::JwtNoExpiry | FindingKind::ServerVersion => Severity::Info,
+            FindingKind::JwtNoExpiry
+            | FindingKind::ServerVersion
+            | FindingKind::CorsAnyWithCredentials => Severity::Info,
         }
     }
 }
@@ -226,6 +230,44 @@ pub struct Finding {
     pub rule: &'static str,
 }
 
+impl Finding {
+    /// How serious this finding is: a secret by its rule's class, a `null`
+    /// origin by whether credentials are allowed, otherwise its kind's.
+    pub fn severity(&self) -> Severity {
+        match (self.kind, self.rule) {
+            (FindingKind::Secret, rule) => secret_severity(rule).unwrap_or(Severity::High),
+            (FindingKind::CorsNullOrigin, NULL_ORIGIN) => Severity::Low,
+            (kind, _) => kind.severity(),
+        }
+    }
+}
+
+/// A secret rule's severity by its class: provider and private keys are
+/// High, generic credential patterns (expected in logins) Info, and email
+/// addresses are no finding (`None`). A rule not listed here counts as a
+/// key (High).
+fn secret_severity(rule: &str) -> Option<Severity> {
+    match rule {
+        "email" => None,
+        "password" | "bearer" | "jwt" => Some(Severity::Info),
+        _ => Some(Severity::High),
+    }
+}
+
+/// Whether a secret rule's hit is a finding at all.
+fn is_reported(rule: &str) -> bool {
+    secret_severity(rule).is_some()
+}
+
+/// The rule id of a `null` origin without credentials (Low).
+const NULL_ORIGIN: &str = "cors-null-origin";
+/// The rule id of a `null` origin with credentials (Medium).
+const NULL_ORIGIN_CREDENTIALS: &str = "cors-null-origin-credentials";
+
+/// At most this many findings of one kind are kept per flow, so one kind
+/// can't crowd the others out.
+const MAX_PER_KIND: usize = 8;
+
 /// The findings of one completed flow, the most severe first, at most
 /// [`MAX_FINDINGS_PER_FLOW`]. `req_body` and `res_body` are the bodies as
 /// the analysis reads them (`analysis::body_for_analysis`); an unsearchable
@@ -249,8 +291,8 @@ pub fn check_flow(
     ];
     let bodies = [(Side::Request, req_text), (Side::Response, res_text)];
 
-    // The most severe checks first (the collector's cap is far above
-    // MAX_FINDINGS_PER_FLOW, and the result is sorted anyway).
+    // The collector keeps at most MAX_PER_KIND of each kind; the result is
+    // sorted by severity and cut to MAX_FINDINGS_PER_FLOW.
     for (side, headers) in sides {
         for h in headers.iter().take(MAX_HEADERS) {
             let value = String::from_utf8_lossy(&h.value);
@@ -270,8 +312,10 @@ pub fn check_flow(
     }
     for (side, text) in bodies {
         if let Some(text) = text {
-            for rule in secret_rules_in(text) {
-                c.add(FindingKind::Secret, side, Where::Body, rule);
+            for rule in secrets::rule_ids_in(text) {
+                if is_reported(rule) {
+                    c.add(FindingKind::Secret, side, Where::Body, rule);
+                }
             }
         }
     }
@@ -287,8 +331,6 @@ pub fn check_flow(
 /// Header names, query parameter names and cookie names are cut to this
 /// many characters.
 const NAME_LIMIT: usize = 64;
-/// How far body windows overlap (every secret rule's start fits).
-const OVERLAP: usize = 1024;
 /// At most this many headers per side are checked.
 const MAX_HEADERS: usize = 256;
 /// At most this many query parameters are checked.
@@ -297,12 +339,13 @@ const MAX_PARAMS: usize = 1000;
 const MAX_ATTRS: usize = 64;
 /// At most this many JWTs are read per place (a header, the URL, a body).
 const MAX_JWTS: usize = 16;
+/// At most this many JWT-like matches are tried per place (most may not
+/// decode; only readable ones count toward [`MAX_JWTS`]).
+const MAX_JWT_TRIES: usize = 64;
 /// A JWT's header is read only when it decodes to at most this many bytes.
 const MAX_JWT_HEADER: usize = 4096;
 /// Its payload, likewise.
 const MAX_JWT_PAYLOAD: usize = 16 * 1024;
-/// At most this many findings are gathered before sorting and cutting.
-const MAX_COLLECTED: usize = 4096;
 /// Compiled-size limit per regex.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
@@ -355,35 +398,6 @@ const VERBOSE_ERRORS: &[(&str, &str)] = &[
     ("sql-error", r"(?i)warning: (mysql|mysqli|pg|sqlite)_"),
 ];
 
-/// Query parameter names that carry a token or key (compared in lower
-/// case, `-` read as `_`).
-const TOKEN_PARAMS: &[&str] = &[
-    "access_token",
-    "accesstoken",
-    "id_token",
-    "refresh_token",
-    "token",
-    "auth_token",
-    "authtoken",
-    "auth",
-    "authorization",
-    "bearer",
-    "jwt",
-    "api_key",
-    "apikey",
-    "client_secret",
-    "secret",
-    "password",
-    "passwd",
-    "pwd",
-    "session",
-    "session_id",
-    "sessionid",
-    "sid",
-    "jsessionid",
-    "phpsessid",
-];
-
 /// Response headers that may name a software version.
 const VERSION_HEADERS: &[&str] = &[
     "server",
@@ -419,11 +433,13 @@ fn compiled() -> &'static Compiled {
 struct Collector {
     out: Vec<Finding>,
     seen: HashSet<Finding>,
+    per_kind: HashMap<FindingKind, usize>,
 }
 
 impl Collector {
     fn add(&mut self, kind: FindingKind, side: Side, at: Where, rule: &'static str) {
-        if self.out.len() >= MAX_COLLECTED {
+        let count = self.per_kind.entry(kind).or_default();
+        if *count >= MAX_PER_KIND {
             return;
         }
         let f = Finding {
@@ -433,13 +449,13 @@ impl Collector {
             rule,
         };
         if self.seen.insert(f.clone()) {
+            *count += 1;
             self.out.push(f);
         }
     }
 
     fn finish(mut self) -> Vec<Finding> {
-        self.out
-            .sort_by_key(|f| std::cmp::Reverse(f.kind.severity()));
+        self.out.sort_by_key(|f| std::cmp::Reverse(f.severity()));
         self.out.truncate(MAX_FINDINGS_PER_FLOW);
         self.out
     }
@@ -448,11 +464,16 @@ impl Collector {
 /// A name for a [`Where`]: without control or invisible characters, cut
 /// to [`NAME_LIMIT`] characters; `[redacted]` when the secret rules flag it.
 fn plain_name(name: &str) -> String {
-    if crate::has_secret(name) {
+    let plain: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !crate::is_invisible_format(*c))
+        .collect();
+    // Both forms: a secret can hide behind an invisible character.
+    if crate::has_secret(name) || crate::has_secret(&plain) {
         return REDACTED.to_owned();
     }
-    name.chars()
-        .filter(|c| !c.is_control() && !crate::is_invisible_format(*c))
+    plain
+        .chars()
         .take(NAME_LIMIT)
         .collect::<String>()
         .trim()
@@ -483,44 +504,6 @@ fn percent_decode(text: &str, plus: bool) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-/// The largest char boundary of `text` at or below `i`.
-fn floor_boundary(text: &str, mut i: usize) -> usize {
-    i = i.min(text.len());
-    while !text.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// The smallest char boundary of `text` at or above `i`.
-fn ceil_boundary(text: &str, mut i: usize) -> usize {
-    i = i.min(text.len());
-    while !text.is_char_boundary(i) {
-        i += 1;
-    }
-    i
-}
-
-/// The ids of the secret rules that match anywhere in `text` (scanned in
-/// overlapping windows of [`SCAN_LIMIT`], so in linear time).
-fn secret_rules_in(text: &str) -> Vec<&'static str> {
-    let mut rules: Vec<&'static str> = Vec::new();
-    let mut start: usize = 0;
-    loop {
-        let end = floor_boundary(text, start.saturating_add(SCAN_LIMIT));
-        for hit in secrets::scan(text.get(start..end).unwrap_or("")) {
-            if !rules.contains(&hit.rule) {
-                rules.push(hit.rule);
-            }
-        }
-        if end >= text.len() || rules.len() == secrets::SECRET_RULES.len() {
-            return rules;
-        }
-        // Windows are at least SCAN_LIMIT - 3 long, so this moves forward.
-        start = ceil_boundary(text, end.saturating_sub(OVERLAP).max(start + 1));
-    }
 }
 
 /// What a readable JWT says: `(alg is none, has exp)`. `None` when the
@@ -561,25 +544,19 @@ fn jwt_checks(text: &str, side: Side, at: impl Fn() -> Where, c: &mut Collector)
     if !text.contains("eyJ") {
         return;
     }
-    for m in compiled().jwt.find_iter(text).take(MAX_JWTS) {
-        if let Some((alg_none, has_exp)) = read_jwt(m.as_str()) {
-            if alg_none {
-                c.add(FindingKind::JwtAlgNone, side, at(), "jwt-alg-none");
-            }
-            if !has_exp {
-                c.add(FindingKind::JwtNoExpiry, side, at(), "jwt-no-exp");
-            }
+    let readable = compiled()
+        .jwt
+        .find_iter(text)
+        .take(MAX_JWT_TRIES)
+        .filter_map(|m| read_jwt(m.as_str()))
+        .take(MAX_JWTS);
+    for (alg_none, has_exp) in readable {
+        if alg_none {
+            c.add(FindingKind::JwtAlgNone, side, at(), "jwt-alg-none");
         }
-    }
-}
-
-/// A secret rule's hit in the URL: an email address is a Secret, any
-/// other rule a token in the URL.
-fn url_kind(rule: &str) -> FindingKind {
-    if rule == "email" {
-        FindingKind::Secret
-    } else {
-        FindingKind::TokenInUrl
+        if !has_exp {
+            c.add(FindingKind::JwtNoExpiry, side, at(), "jwt-no-exp");
+        }
     }
 }
 
@@ -599,8 +576,10 @@ fn url_checks(s: &FlowSummary, c: &mut Collector) {
         plain.push('#');
         plain.push_str(&percent_decode(f, false));
     }
-    for rule in secret_rules_in(&plain) {
-        c.add(url_kind(rule), Side::Request, Where::Url, rule);
+    for rule in secrets::rule_ids_in(&plain) {
+        if is_reported(rule) {
+            c.add(FindingKind::TokenInUrl, Side::Request, Where::Url, rule);
+        }
     }
     jwt_checks(&plain, Side::Request, || Where::Url, c);
     let Some(query) = query else {
@@ -611,12 +590,13 @@ fn url_checks(s: &FlowSummary, c: &mut Collector) {
         let name = percent_decode(name, true);
         let value = percent_decode(value, true);
         let at = || Where::Query(plain_name(&name));
-        let key = name.trim().to_ascii_lowercase().replace('-', "_");
-        if TOKEN_PARAMS.contains(&key.as_str()) && !value.trim().is_empty() {
+        if aemu_proxy::is_token_param(&name) && !value.trim().is_empty() {
             c.add(FindingKind::TokenInUrl, Side::Request, at(), "token-param");
         } else {
-            for rule in secret_rules_in(&format!("{name}={value}")) {
-                c.add(url_kind(rule), Side::Request, at(), rule);
+            for rule in secrets::rule_ids_in(&format!("{name}={value}")) {
+                if is_reported(rule) {
+                    c.add(FindingKind::TokenInUrl, Side::Request, at(), rule);
+                }
             }
         }
         jwt_checks(&value, Side::Request, at, c);
@@ -652,7 +632,10 @@ fn header_secrets(headers: &[Header], side: Side, c: &mut Collector) {
             continue;
         }
         let text = format!("{}: {}", h.name, String::from_utf8_lossy(&h.value));
-        for rule in secret_rules_in(&text) {
+        for rule in secrets::rule_ids_in(&text)
+            .into_iter()
+            .filter(|r| is_reported(r))
+        {
             c.add(
                 FindingKind::Secret,
                 side,
@@ -793,12 +776,12 @@ fn cors(d: &FlowDetail, c: &mut Collector) {
             );
         }
     } else if allow.eq_ignore_ascii_case("null") {
-        c.add(
-            FindingKind::CorsNullOrigin,
-            Side::Response,
-            at(),
-            "cors-null-origin",
-        );
+        let rule = if credentials {
+            NULL_ORIGIN_CREDENTIALS
+        } else {
+            NULL_ORIGIN
+        };
+        c.add(FindingKind::CorsNullOrigin, Side::Response, at(), rule);
     } else if credentials {
         let reflected = header(&d.req_headers, "origin").is_some_and(|(_, origin)| {
             origin.eq_ignore_ascii_case(&allow)
@@ -937,7 +920,98 @@ mod tests {
         );
         let dbg = format!("{f:?}");
         assert!(!dbg.contains("AKIA") && !dbg.contains("QWERTY"), "{dbg}");
-        assert_eq!(FindingKind::Secret.severity(), Severity::Medium);
+    }
+
+    fn secret(f: &[Finding], side: Side, at: Where, rule: &str) -> Option<Severity> {
+        f.iter()
+            .find(|f| {
+                f.kind == FindingKind::Secret && f.side == side && f.at == at && f.rule == rule
+            })
+            .map(Finding::severity)
+    }
+
+    #[test]
+    fn login_body_password_is_info() {
+        let req = r#"{"username":"jane","password":"hunter2hunter2"}"#; // secret-scan:allow
+        let res = r#"{"access_token":"abcdef0123456789abcdef"}"#; // secret-scan:allow
+        let f = check(&https(&[], &[]), req, res);
+        assert_eq!(
+            secret(&f, Side::Request, Where::Body, "password"),
+            Some(Severity::Info),
+            "{f:?}"
+        );
+        assert_eq!(
+            secret(&f, Side::Response, Where::Body, "password"),
+            Some(Severity::Info),
+            "{f:?}"
+        );
+        assert!(f.iter().all(|f| f.severity() == Severity::Info), "{f:?}");
+    }
+
+    #[test]
+    fn email_in_a_response_is_not_a_finding() {
+        let res = r#"{"contacts":["jane.doe@example.com","joe@example.org"]}"#;
+        let d = flow("https", "/v1/users?email=jane.doe%40example.com", &[], &[]);
+        assert!(check(&d, "", res).is_empty());
+        let d = https(&[], &[("X-Contact", "jane.doe@example.com")]);
+        assert!(check(&d, "", "").is_empty());
+    }
+
+    #[test]
+    fn aws_key_in_a_response_is_high() {
+        let res = format!(
+            "{} {{\"k\":\"AKIAQWERTYUIOPASDFGH\"}}", // secret-scan:allow
+            "jane.doe@example.com ".repeat(40)
+        );
+        let f = check(&https(&[], &[]), "", &res);
+        assert_eq!(
+            secret(&f, Side::Response, Where::Body, "aws-key"),
+            Some(Severity::High),
+            "{f:?}"
+        );
+        assert_eq!(f[0].severity(), Severity::High);
+        assert_eq!(FindingKind::Secret.severity(), Severity::High);
+    }
+
+    #[test]
+    fn secrets_in_headers_skip_credential_headers() {
+        let d = https(
+            &[
+                ("Authorization", "Bearer abcdef0123456789abcdef"), // secret-scan:allow
+                ("Cookie", "api_key=abcdef0123456789"),             // secret-scan:allow
+                ("X-Api-Key", "AKIAQWERTYUIOPASDFGH"),              // secret-scan:allow
+            ],
+            &[],
+        );
+        let f = check(&d, "", "");
+        assert_eq!(
+            secret(
+                &f,
+                Side::Request,
+                Where::Header("X-Api-Key".into()),
+                "aws-key"
+            ),
+            Some(Severity::High),
+            "{f:?}"
+        );
+        assert!(
+            !f.iter().any(
+                |f| matches!(&f.at, Where::Header(n) if n == "Authorization" || n == "Cookie")
+            ),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn secret_rule_hit_on_an_unlisted_query_name_is_token_in_url() {
+        let d = flow("https", "/v1/items?k=AKIAQWERTYUIOPASDFGH", &[], &[]); // secret-scan:allow
+        let f = check(&d, "", "");
+        assert!(
+            f.iter().any(|f| f.kind == FindingKind::TokenInUrl
+                && f.at == Where::Query("k".into())
+                && f.rule == "aws-key"),
+            "{f:?}"
+        );
     }
 
     #[test]
@@ -1181,6 +1255,14 @@ mod tests {
             Side::Response,
             Where::Header(acao.into())
         ));
+        assert_eq!(
+            FindingKind::CorsAnyWithCredentials.severity(),
+            Severity::Info
+        );
+        assert_eq!(
+            FindingKind::CorsAnyWithCredentials.advice(),
+            "Browsers refuse this combination; the server is misconfigured."
+        );
         let d = https(&[], &[(acao, "*")]);
         assert!(check(&d, "", "").is_empty());
     }
@@ -1202,6 +1284,10 @@ mod tests {
             Side::Response,
             Where::Header(acao.into())
         ));
+        assert_eq!(
+            FindingKind::CorsReflectedWithCredentials.severity(),
+            Severity::High
+        );
         // The flow's own origin isn't cross-origin.
         let d = https(
             &[("Origin", "https://api.example.com")],
@@ -1230,6 +1316,15 @@ mod tests {
             Side::Response,
             Where::Header(acao.into())
         ));
+        assert_eq!(f[0].severity(), Severity::Low);
+        let d = https(
+            &[("Origin", "null")],
+            &[(acao, "null"), ("Access-Control-Allow-Credentials", "true")],
+        );
+        let f = check(&d, "", "");
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].kind, FindingKind::CorsNullOrigin);
+        assert_eq!(f[0].severity(), Severity::Medium);
         assert!(!kinds(&f).contains(&FindingKind::CorsReflectedWithCredentials));
     }
 
@@ -1265,20 +1360,33 @@ mod tests {
     #[test]
     fn no_more_than_32_findings_per_flow() {
         let cookies: Vec<String> = (0..60).map(|i| format!("c{i}=v; SameSite=None")).collect();
+        let keys: Vec<String> = (0..20).map(|i| format!("X-K{i}")).collect();
         let t = jwt(r#"{"alg":"none"}"#, r#"{"sub":"1","exp":1}"#);
         let auth = format!("Bearer {t}");
         let mut res: Vec<(&str, &str)> =
             cookies.iter().map(|c| ("Set-Cookie", c.as_str())).collect();
         res.push(("Server", "Apache/2.4.1"));
-        let d = https(&[("Authorization", auth.as_str())], &res);
+        let mut req: Vec<(&str, &str)> = keys
+            .iter()
+            .map(|k| (k.as_str(), "AKIAQWERTYUIOPASDFGH")) // secret-scan:allow
+            .collect();
+        req.push(("Authorization", auth.as_str()));
+        let query: Vec<String> = (0..20)
+            .map(|i| format!("sid{i}=AKIAQWERTYUIOPASDFGH")) // secret-scan:allow
+            .collect();
+        let path = format!("/v1?{}", query.join("&"));
+        let d = flow("https", &path, &req, &res);
         let f = check(&d, "", "");
         assert_eq!(f.len(), MAX_FINDINGS_PER_FLOW);
         // The most severe come first and are kept.
         assert_eq!(f[0].kind, FindingKind::JwtAlgNone);
-        assert!(
-            f.windows(2)
-                .all(|w| w[0].kind.severity() >= w[1].kind.severity())
-        );
+        assert!(f.windows(2).all(|w| w[0].severity() >= w[1].severity()));
+        // No kind crowds the others out.
+        for k in kinds(&f) {
+            assert!(kinds(&f).iter().filter(|x| **x == k).count() <= MAX_PER_KIND);
+        }
+        let d = https(&[], &res);
+        assert!(kinds(&check(&d, "", "")).contains(&FindingKind::ServerVersion));
     }
 
     #[test]
