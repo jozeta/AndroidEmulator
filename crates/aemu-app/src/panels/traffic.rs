@@ -1013,12 +1013,12 @@ impl TrafficView {
         self.intercept.body_arrived(id, full);
     }
 
-    /// The Intercept settings from the live settings.
     /// The saved Match & Replace rules from the live settings.
     pub fn set_rules_settings(&mut self, s: &MatchReplaceSettings) {
         self.rules.set_saved(&s.rules);
     }
 
+    /// The Intercept settings from the live settings.
     pub fn set_intercept_settings(&mut self, s: &InterceptSettings) {
         self.intercept.set_settings(s);
     }

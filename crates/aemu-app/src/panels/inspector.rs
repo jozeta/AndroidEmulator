@@ -929,8 +929,6 @@ impl Inspector {
         ui.add(Label::new(RichText::new(line.as_str()).monospace().strong()).truncate())
             .on_hover_text(line.as_str());
         edit_facts(ui, &d, self.auto_forward_secs, &p);
-        let has_original = original_of(&d, self.side).is_some();
-        let original = self.tab.sided() && has_original && self.original[side_index(self.side)];
         ui.horizontal_wrapped(|ui| {
             for tab in InspectTab::ALL {
                 if ui
@@ -950,7 +948,7 @@ impl Inspector {
                         self.side = side;
                     }
                 }
-                if has_original {
+                if original_of(&d, self.side).is_some() {
                     ui.separator();
                     let shown = &mut self.original[side_index(self.side)];
                     for (to, label, hover) in [
@@ -969,6 +967,11 @@ impl Inspector {
             }
         });
         ui.add_space(2.0);
+        // Read after the side and toggle buttons, so this pass draws what
+        // they say.
+        let original = self.tab.sided()
+            && original_of(&d, self.side).is_some()
+            && self.original[side_index(self.side)];
         if original {
             let key = (self.flow, d.summary.seq, self.side);
             if self.original_view.as_ref().is_none_or(|o| o.key != key) {
@@ -1523,42 +1526,10 @@ pub const EDITED: &str = "Edited";
 pub const ORIGINAL_BODY_SAME: &str =
     "The body wasn't kept separately: it went on as it came (see Edited)";
 
-/// Every reason body rules skip a body: their notes are notes, not names.
-const SKIPS: [BodySkip; 10] = [
-    BodySkip::Large,
-    BodySkip::Slow,
-    BodySkip::SlowUnsized,
-    BodySkip::Streaming,
-    BodySkip::StreamingRequest,
-    BodySkip::BufferFull,
-    BodySkip::Brotli,
-    BodySkip::Zstd,
-    BodySkip::Encoding,
-    BodySkip::Broken,
-];
-
-/// Fails to build when `BodySkip` gains a variant, so [`SKIPS`] is
-/// looked at again.
-#[allow(dead_code)]
-fn every_skip_is_listed(k: BodySkip) {
-    match k {
-        BodySkip::Large
-        | BodySkip::Slow
-        | BodySkip::SlowUnsized
-        | BodySkip::Streaming
-        | BodySkip::StreamingRequest
-        | BodySkip::BufferFull
-        | BodySkip::Brotli
-        | BodySkip::Zstd
-        | BodySkip::Encoding
-        | BodySkip::Broken => {}
-    }
-}
-
 /// Whether an entry of `rules_applied` is a note the proxy left (rules
 /// timed out, body rules skipped), not a rule's name.
 pub fn is_rule_note(entry: &str) -> bool {
-    entry == RULES_TIMED_OUT || SKIPS.iter().any(|k| k.note() == entry)
+    entry == RULES_TIMED_OUT || BodySkip::ALL.iter().any(|k| k.note() == entry)
 }
 
 /// The entries of `rules_applied` that are `note` (or not), plain, each

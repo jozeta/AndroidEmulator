@@ -431,6 +431,21 @@ pub enum BodySkip {
 }
 
 impl BodySkip {
+    /// Every reason, so a reader of `rules_applied` can tell notes from
+    /// rule names (`every_skip_is_in_all` keeps it whole).
+    pub const ALL: [BodySkip; 10] = [
+        BodySkip::Large,
+        BodySkip::Slow,
+        BodySkip::SlowUnsized,
+        BodySkip::Streaming,
+        BodySkip::StreamingRequest,
+        BodySkip::BufferFull,
+        BodySkip::Brotli,
+        BodySkip::Zstd,
+        BodySkip::Encoding,
+        BodySkip::Broken,
+    ];
+
     /// The note the flow shows.
     pub fn note(self) -> &'static str {
         match self {
@@ -1076,6 +1091,28 @@ mod tests {
             assert_eq!(m.body, before.body);
             assert_eq!(m.headers, before.headers);
         }
+    }
+
+    #[test]
+    fn every_skip_is_in_all() {
+        // A new variant fails to build here until it is listed in `ALL`.
+        let listed = |k: BodySkip| match k {
+            BodySkip::Large
+            | BodySkip::Slow
+            | BodySkip::SlowUnsized
+            | BodySkip::Streaming
+            | BodySkip::StreamingRequest
+            | BodySkip::BufferFull
+            | BodySkip::Brotli
+            | BodySkip::Zstd
+            | BodySkip::Encoding
+            | BodySkip::Broken => BodySkip::ALL.contains(&k),
+        };
+        assert!(BodySkip::ALL.into_iter().all(listed));
+        let mut notes: Vec<&str> = BodySkip::ALL.iter().map(|k| k.note()).collect();
+        notes.sort_unstable();
+        notes.dedup();
+        assert_eq!(notes.len(), BodySkip::ALL.len(), "each note is its own");
     }
 
     #[test]
