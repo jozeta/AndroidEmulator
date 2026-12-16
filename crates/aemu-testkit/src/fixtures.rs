@@ -307,6 +307,90 @@ pub fn backup_fixture(compressed: bool) -> Vec<u8> {
     backup_of(&backup_fixture_tar(), compressed)
 }
 
+/// `aemu-certs` `status.sh` output (marker already stripped) on an API 36
+/// device before injection: the Conscrypt store, nothing of ours.
+pub const CERT_STATUS_API36_FRESH: &str = "\
+tmpfs no
+system 00673b5b.0
+system 04f60c28.0
+end
+";
+
+/// `status.sh` on an API 36 device after `92fe6ff2.0` was injected: our
+/// tmpfs, our list, the same content in the Conscrypt store and in
+/// zygote's view.
+pub const CERT_STATUS_API36_INJECTED: &str = "\
+tmpfs yes
+ours 92fe6ff2.0
+system 00673b5b.0
+system 04f60c28.0
+system 92fe6ff2.0
+same 92fe6ff2.0
+zygote 92fe6ff2.0
+end
+";
+
+/// `status.sh` on an API 33 device (classic `/system/etc/security/cacerts`)
+/// after `92fe6ff2.0` was injected.
+pub const CERT_STATUS_API33_INJECTED: &str = "\
+tmpfs yes
+ours 92fe6ff2.0
+system 00673b5b.0
+system 04f60c28.0
+system 92fe6ff2.0
+same 92fe6ff2.0
+zygote 92fe6ff2.0
+end
+";
+
+/// `inject.sh` output (marker stripped) of a first injection on an API 36
+/// device (`rbind` mode, one zygote64).
+pub const INJECT_OUT_API36_OK: &str = "\
+ok check arguments
+ok check root
+ok check certificates
+ok check nsenter
+ok check conscrypt
+ok unmount stale copy
+ok copy system certificates
+ok mount tmpfs
+ok restore system certificates
+ok check tmpfs
+ok check free names
+ok update list
+ok remove old certificates
+ok copy certificates
+ok set labels
+ok write list
+ok bind shell
+ok bind zygote64
+ok find zygote
+ok bind apps
+done
+";
+
+/// `inject.sh` output when `nsenter` fails for zygote64.
+pub const INJECT_OUT_NSENTER_FAILED: &str = "\
+ok check arguments
+ok check root
+ok check certificates
+ok check nsenter
+ok check conscrypt
+ok unmount stale copy
+ok copy system certificates
+ok mount tmpfs
+ok restore system certificates
+ok check tmpfs
+ok check free names
+ok update list
+ok remove old certificates
+ok copy certificates
+ok set labels
+ok write list
+ok bind shell
+fail bind zygote64
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;

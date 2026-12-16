@@ -677,6 +677,53 @@ impl Adb {
         Ok(())
     }
 
+    /// Pushes `bytes` as the file `name` into `remote_dir`: the bytes are
+    /// written under their final name (owner-only) into a new private temp
+    /// folder, that file is `adb push`ed, and the folder is removed again,
+    /// also on failure. `name` must pass [`valid_entry_name`]. Meant for
+    /// small files (a certificate); the write is synchronous.
+    pub async fn push_bytes(
+        &self,
+        serial: &str,
+        name: &str,
+        bytes: &[u8],
+        remote_dir: &str,
+    ) -> Result<(), AdbError> {
+        if !valid_entry_name(name) {
+            return Err(AdbError::InvalidName);
+        }
+        validate_serial(serial)?;
+        validate_remote_path(remote_dir)?;
+        // Owner-only (0700 on Unix), removed on drop.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("aemu-push-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let folder = builder.tempdir()?;
+        let local = folder.path().join(name);
+        {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&local)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        let result = self.push(serial, &local, remote_dir).await;
+        let removed = folder.close();
+        result?;
+        removed?;
+        Ok(())
+    }
+
     /// List a directory (`ls -la`). A partly unreadable directory still
     /// returns what could be read.
     pub async fn list_dir(
@@ -1872,6 +1919,58 @@ mod tests {
         let (adb, log) = adb_with(tmp.path(), &[]);
         adb.clear_logcat(S).await.expect("clear");
         assert_eq!(argv(&log), ["-P", "5137", "-s", S, "logcat", "-c"]);
+    }
+
+    #[tokio::test]
+    async fn push_bytes_uses_the_final_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // The fake adb records the pushed file's content and permissions
+        // while it still exists.
+        let rules = [AdbRule::ok("*\" push \"*", "").then(
+            r#"for a; do l=$p; p=$a; done; cat "$l" > "$0.content"; ls -ld "$(dirname "$l")" | cut -c1-10 > "$0.mode""#,
+        )];
+        let (adb, log) = adb_with(tmp.path(), &rules);
+        adb.push_bytes(S, "92fe6ff2.0", b"PEM\n", "/data/local/tmp/aemu-ca/")
+            .await
+            .expect("push");
+        let args = argv(&log);
+        assert_eq!(args[..5], ["-P", "5137", "-s", S, "push"]);
+        assert_eq!(args.len(), 7, "{args:?}");
+        let local = Path::new(&args[5]);
+        assert_eq!(
+            local.file_name().and_then(|n| n.to_str()),
+            Some("92fe6ff2.0")
+        );
+        assert_eq!(args[6], "/data/local/tmp/aemu-ca/");
+        let bin = tmp.path().join("adb");
+        let content = std::fs::read(bin.with_extension("content")).expect("content");
+        assert_eq!(content, b"PEM\n");
+        let mode = std::fs::read_to_string(bin.with_extension("mode")).expect("mode");
+        assert_eq!(mode.trim(), "drwx------");
+        // The private folder is gone afterwards.
+        assert!(!local.parent().expect("folder").exists());
+    }
+
+    #[tokio::test]
+    async fn push_bytes_refuses_bad_names_and_removes_its_folder_on_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (adb, log) = adb_with(tmp.path(), &[]);
+        for bad in ["", "a/b", "..", "x\ny", "\u{202e}x"] {
+            assert!(matches!(
+                adb.push_bytes(S, bad, b"x", "/data/local/tmp/").await,
+                Err(AdbError::InvalidName)
+            ));
+        }
+        assert!(argv(&log).is_empty());
+        let rules = [AdbRule::ok("*\" push \"*", "").exit(1)];
+        let (adb, log) = adb_with(tmp.path(), &rules);
+        assert!(
+            adb.push_bytes(S, "a.0", b"x", "/data/local/tmp/")
+                .await
+                .is_err()
+        );
+        let args = argv(&log);
+        assert!(!Path::new(&args[5]).parent().expect("folder").exists());
     }
 
     #[tokio::test]

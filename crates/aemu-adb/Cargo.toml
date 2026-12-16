@@ -8,13 +8,13 @@ publish.workspace = true
 [dependencies]
 aemu-platform = { path = "../aemu-platform" }
 portable-pty = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 aemu-testkit = { path = "../aemu-testkit" }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

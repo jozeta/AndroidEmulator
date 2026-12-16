@@ -188,6 +188,7 @@ version = "0.3.0"
 dependencies = [
  "aemu-adb",
  "aemu-platform",
+ "aemu-testkit",
  "aws-lc-rs",
  "hex",
  "md-5",
