@@ -54,7 +54,7 @@ impl Action {
 }
 
 pub enum Dialog {
-    Settings(SettingsDraft),
+    Settings(Box<SettingsDraft>),
     About,
     Components,
     Clone {
@@ -246,6 +246,14 @@ impl App {
         if let Some(settings) = &self.state.settings {
             for window in self.windows.values() {
                 window.set_saved_filters(&settings.saved_filters);
+            }
+        }
+        // The flows shown (live or a saved session) and each device's proxy.
+        let flows = self.core.flows();
+        for (id, window) in &self.windows {
+            let info = self.state.traffic.get_mut(id);
+            if window.update_traffic(flows.clone(), info) {
+                ctx.request_repaint_of(window.viewport());
             }
         }
         let (repaint, orphans) = hand_off_window_events(
@@ -440,9 +448,9 @@ impl App {
             }
             if ui.link("Settings").clicked() {
                 let settings = self.state.settings.clone().unwrap_or_default();
-                actions.push(Action::dialog(Dialog::Settings(
+                actions.push(Action::dialog(Dialog::Settings(Box::new(
                     SettingsDraft::from_settings(&settings),
-                )));
+                ))));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tools = ui

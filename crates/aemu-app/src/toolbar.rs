@@ -39,6 +39,8 @@ pub enum Tool {
     Settings,
     Library,
     InstallApk,
+    /// Switches this device onto the traffic proxy, or off it.
+    Proxy,
     Tools,
 }
 
@@ -77,6 +79,7 @@ pub const TOOLBAR: &[ToolButton] = &[
         Slot::Top,
         1,
     ),
+    button(Tool::Proxy, "Proxy on/off", Slot::Top, 1),
     button(Tool::Tools, "Developer tools", Slot::Top, 1),
     button(Tool::Rotate, "Rotate (portrait/landscape)", Slot::Bottom, 2),
     button(
@@ -101,6 +104,15 @@ pub const NAV_BAR: &[ToolButton] = &[
 /// Tooltip of the Record button while a recording runs.
 pub const STOP_RECORDING: &str = "Stop recording";
 
+/// What a toolbar button does depends on: whether a screen recording runs
+/// (Record stops it) and whether the device is on the proxy (Proxy turns it
+/// off).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolState {
+    pub recording: bool,
+    pub proxy_on: bool,
+}
+
 /// What a click on a toolbar button does.
 #[derive(Debug, Clone)]
 pub enum ToolAction {
@@ -113,9 +125,9 @@ pub enum ToolAction {
     TogglePanel,
 }
 
-/// The action of `tool` for device `id`; `recording` is whether a screen
-/// recording is running (Record then stops it).
-pub fn action_for(tool: Tool, id: &str, recording: bool) -> ToolAction {
+/// The action of `tool` for device `id` in state `state`.
+pub fn action_for(tool: Tool, id: &str, state: ToolState) -> ToolAction {
+    let recording = state.recording;
     let id = id.to_string();
     let key = |key| {
         ToolAction::Send(Command::Key {
@@ -138,6 +150,9 @@ pub fn action_for(tool: Tool, id: &str, recording: bool) -> ToolAction {
         Tool::Settings => ToolAction::Send(Command::OpenAndroidSettings(id)),
         Tool::Library => ToolAction::ShowLibrary,
         Tool::InstallApk => ToolAction::PickApks,
+        Tool::Proxy => {
+            ToolAction::Send(crate::panels::traffic::proxy_command(&id, !state.proxy_on))
+        }
         Tool::Tools => ToolAction::TogglePanel,
     }
 }
@@ -275,8 +290,10 @@ fn arc(center: Pos2, radius: f32, a0: f32, a1: f32) -> Vec<Pos2> {
 }
 
 /// Draws the icon of `tool` centred in `rect` (an 18-point design grid).
-/// `recording` turns the Record icon into a red dot with "REC".
-pub fn paint_icon(painter: &Painter, rect: Rect, tool: Tool, color: Color32, recording: bool) {
+/// `active` turns the Record icon into a red dot with "REC" (a recording
+/// runs) and fills the Proxy icon (the device is on the proxy).
+pub fn paint_icon(painter: &Painter, rect: Rect, tool: Tool, color: Color32, active: bool) {
+    let recording = active;
     let c = rect.center();
     let s = rect.width().min(rect.height()) / 18.0;
     let p = |x: f32, y: f32| c + vec2(x, y) * s;
@@ -403,6 +420,26 @@ pub fn paint_icon(painter: &Painter, rect: Rect, tool: Tool, color: Color32, rec
                 stroke,
             ));
         }
+        Tool::Proxy => {
+            // A globe (the network) with a meridian and the equator; filled
+            // while the device is on the proxy.
+            let r = 7.5 * s;
+            if active {
+                painter.circle_filled(c, r, color.gamma_multiply(0.45));
+            }
+            painter.circle_stroke(c, r, stroke);
+            painter.line_segment([p(-7.5, 0.0), p(7.5, 0.0)], stroke);
+            let meridian = arc(c, r, -PI / 2.0, PI / 2.0)
+                .into_iter()
+                .map(|q| c + vec2((q.x - c.x) * 0.45, q.y - c.y))
+                .chain(
+                    arc(c, r, PI / 2.0, 1.5 * PI)
+                        .into_iter()
+                        .map(|q| c + vec2((q.x - c.x) * 0.45, q.y - c.y)),
+                )
+                .collect();
+            painter.add(Shape::closed_line(meridian, stroke));
+        }
         Tool::Tools => {
             // A window with a filled side panel on the right.
             let frame = Rect::from_min_max(p(-8.0, -7.0), p(8.0, 7.0));
@@ -449,19 +486,20 @@ mod tests {
             );
         }
         assert!(!STOP_RECORDING.is_empty());
-        // Library, Install APK, Developer tools and the six bottom buttons.
-        assert_eq!(TOOLBAR.len(), 9);
+        // Library, Install APK, Proxy, Developer tools and the six bottom
+        // buttons.
+        assert_eq!(TOOLBAR.len(), 10);
         assert_eq!(NAV_BAR.len(), 3);
     }
 
     #[test]
     fn install_and_tools_buttons_map_to_their_actions() {
         assert!(matches!(
-            action_for(Tool::InstallApk, "d", false),
+            action_for(Tool::InstallApk, "d", ToolState::default()),
             ToolAction::PickApks
         ));
         assert!(matches!(
-            action_for(Tool::Tools, "d", false),
+            action_for(Tool::Tools, "d", ToolState::default()),
             ToolAction::TogglePanel
         ));
         assert!(needs_running(Tool::InstallApk));
@@ -478,8 +516,8 @@ mod tests {
                 gap: GROUP_GAP
             }
         );
-        // 6 + 9 x 36 + 3 x 2 (inside groups) + 5 x 10 (group changes) + 6.
-        assert_eq!(toolbar_height(full), 392.0);
+        // 6 + 10 x 36 + 4 x 2 (inside groups) + 5 x 10 (group changes) + 6.
+        assert_eq!(toolbar_height(full), 430.0);
         // The device window is at least 320 points high.
         for h in 320..=500 {
             let h = h as f32;
@@ -488,9 +526,18 @@ mod tests {
             assert!(m.button >= MIN_BUTTON_SIZE && m.button <= BUTTON_SIZE);
             assert!(m.gap >= MIN_GROUP_GAP && m.gap <= GROUP_GAP);
         }
-        // A landscape phone (342-point screen + nav bar): full buttons,
-        // smaller gaps.
+        // A landscape phone (342-point screen + nav bar): since the Proxy
+        // button came, the smallest gaps and buttons two points smaller.
         let m = toolbar_metrics(382.0);
+        assert_eq!(
+            m,
+            ToolbarMetrics {
+                button: 34.0,
+                gap: MIN_GROUP_GAP
+            }
+        );
+        // A little taller and the buttons are full size again.
+        let m = toolbar_metrics(400.0);
         assert_eq!(m.button, BUTTON_SIZE);
         assert!(m.gap < GROUP_GAP, "{m:?}");
     }
@@ -536,7 +583,14 @@ mod tests {
             .filter(|b| b.slot == Slot::Top)
             .map(|b| b.tool)
             .collect();
-        assert_eq!(top, [Tool::Library, Tool::InstallApk, Tool::Tools]);
+        assert_eq!(
+            top,
+            [Tool::Library, Tool::InstallApk, Tool::Proxy, Tool::Tools]
+        );
+        // Install APK, Proxy and Developer tools are one group.
+        let group = |tool| TOOLBAR.iter().find(|b| b.tool == tool).map(|b| b.group);
+        assert_eq!(group(Tool::Proxy), group(Tool::InstallApk));
+        assert_eq!(group(Tool::Proxy), group(Tool::Tools));
         // The bottom stack, top to bottom; a new group number is a gap.
         let bottom: Vec<Vec<Tool>> = TOOLBAR
             .iter()
@@ -578,6 +632,30 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_proxy_toggle_maps_to_enable_and_disable() {
+        use aemu_core::ProxyCommand;
+        let b = TOOLBAR
+            .iter()
+            .find(|b| b.tool == Tool::Proxy)
+            .expect("proxy");
+        assert_eq!(b.tooltip, "Proxy on/off");
+        let off = ToolState::default();
+        let on = ToolState {
+            proxy_on: true,
+            ..off
+        };
+        assert!(matches!(
+            action_for(Tool::Proxy, "d", off),
+            ToolAction::Send(Command::Proxy(ProxyCommand::Enable(d))) if d == "d"
+        ));
+        assert!(matches!(
+            action_for(Tool::Proxy, "d", on),
+            ToolAction::Send(Command::Proxy(ProxyCommand::Disable(d))) if d == "d"
+        ));
+        assert!(needs_running(Tool::Proxy));
+    }
+
+    #[test]
     fn every_tool_appears_once_and_groups_are_contiguous() {
         let tools: Vec<Tool> = TOOLBAR.iter().chain(NAV_BAR).map(|b| b.tool).collect();
         for (i, t) in tools.iter().enumerate() {
@@ -588,7 +666,14 @@ mod tests {
 
     #[test]
     fn record_toggles_and_keys_map_to_the_right_presses() {
-        let cmd = |tool, recording| match action_for(tool, "d", recording) {
+        let cmd = |tool, recording| match action_for(
+            tool,
+            "d",
+            ToolState {
+                recording,
+                ..ToolState::default()
+            },
+        ) {
             ToolAction::Send(c) => format!("{c:?}"),
             other => format!("{other:?}"),
         };
@@ -599,11 +684,11 @@ mod tests {
         assert!(cmd(Tool::Rotate, false).starts_with("Rotate"));
         assert!(cmd(Tool::Settings, false).starts_with("OpenAndroidSettings"));
         assert!(matches!(
-            action_for(Tool::Snapshot, "d", false),
+            action_for(Tool::Snapshot, "d", ToolState::default()),
             ToolAction::ToggleSnapshots
         ));
         assert!(matches!(
-            action_for(Tool::Library, "d", false),
+            action_for(Tool::Library, "d", ToolState::default()),
             ToolAction::ShowLibrary
         ));
         assert!(!needs_running(Tool::Library));

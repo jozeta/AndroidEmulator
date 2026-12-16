@@ -286,7 +286,7 @@ impl LogcatView {
                 self.nav.focused = true;
             }
             None => {
-                self.nav.click(row);
+                self.nav.click(row, egui::Modifiers::NONE);
                 self.selected = BTreeSet::from([seq]);
                 self.anchor = Some(seq);
             }

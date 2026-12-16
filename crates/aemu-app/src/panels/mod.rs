@@ -1,5 +1,5 @@
 //! The developer tools panel on the right of a device window: one tab at a
-//! time (Apps, Logcat, Processes, Files, Shell, adb), a notice for the last tool
+//! time (Apps, Logcat, Traffic, Processes, Files, Shell, adb), a notice for the last tool
 //! result, and the rules for files dropped on the window.
 //!
 //! The panel's width is the window's width beyond the screen and the toolbar.
@@ -13,11 +13,6 @@ pub mod adb;
 pub mod adb_complete;
 pub mod app_detail;
 pub mod apps;
-// Until the Traffic tab places the Raw capture section.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the Traffic tab is not built yet")
-)]
 pub mod capture;
 pub mod clipboard;
 pub mod context;
@@ -35,6 +30,7 @@ pub mod shell;
 pub mod table;
 pub mod terminal;
 pub mod text;
+pub mod traffic;
 pub mod viewer;
 
 pub use adb::AdbView;
@@ -44,6 +40,7 @@ pub use files::FilesView;
 pub use logcat::LogcatView;
 pub use processes::ProcessesView;
 pub use shell::ShellView;
+pub use traffic::TrafficView;
 
 use crate::device_window::fit_window;
 use crate::pickers::Pick;
@@ -71,6 +68,7 @@ pub const ONLY_APKS: &str =
 pub enum PanelKind {
     Apps,
     Logcat,
+    Traffic,
     Processes,
     Files,
     Shell,
@@ -78,9 +76,10 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 6] = [
+    pub const ALL: [PanelKind; 7] = [
         PanelKind::Apps,
         PanelKind::Logcat,
+        PanelKind::Traffic,
         PanelKind::Processes,
         PanelKind::Files,
         PanelKind::Shell,
@@ -91,6 +90,7 @@ impl PanelKind {
         match self {
             PanelKind::Apps => "Apps",
             PanelKind::Logcat => "Logcat",
+            PanelKind::Traffic => "Traffic",
             PanelKind::Processes => "Processes",
             PanelKind::Files => "Files",
             PanelKind::Shell => "Shell",
@@ -227,6 +227,7 @@ pub struct Tools {
     pub files: FilesView,
     pub shell: ShellView,
     pub adb: AdbView,
+    pub traffic: TrafficView,
     /// The app the Logcat, Files and Processes tabs are scoped to.
     pub context: Option<AppContext>,
     /// The context changed since the tabs last looked (see
@@ -257,6 +258,7 @@ impl Default for Tools {
             files: FilesView::default(),
             shell: ShellView::default(),
             adb: AdbView::default(),
+            traffic: TrafficView::default(),
             context: None,
             context_changed: false,
             pick: None,
@@ -315,7 +317,8 @@ impl Tools {
             && (self.apps.nav.focused
                 || self.logcat.nav.focused
                 || self.processes.nav.focused
-                || self.files.nav.focused)
+                || self.files.nav.focused
+                || self.traffic.nav.focused)
     }
 
     /// Gives the keyboard back to the device screen.
@@ -324,6 +327,7 @@ impl Tools {
         self.logcat.nav.release();
         self.processes.nav.release();
         self.files.nav.release();
+        self.traffic.nav.release();
     }
 
     /// The saved log queries (the core's); the Logcat tab lists them.
@@ -539,6 +543,7 @@ impl Tools {
         self.files.device_stopped();
         self.shell.device_stopped();
         self.adb.device_stopped();
+        self.traffic.device_stopped();
     }
 
     pub fn dismiss_notice(&mut self) {
@@ -775,6 +780,7 @@ impl Tools {
             match kind {
                 PanelKind::Apps => self.apps.ui(ui, id, device, &busy, &mut self.pick, out),
                 PanelKind::Logcat => self.logcat.ui(ui, id, &busy, out),
+                PanelKind::Traffic => self.traffic.ui(ui, id, device, out),
                 PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
                 PanelKind::Files => self.files.ui(ui, id, device, &busy, &mut self.pick, out),
                 PanelKind::Shell => {
@@ -1350,7 +1356,7 @@ mod tests {
             package: "com.a.b".into(),
             apk_path: String::new(),
         }]);
-        t.apps.nav.click(0);
+        t.apps.nav.click(0, egui::Modifiers::NONE);
         let mut out = vec![];
         let run = |t: &mut Tools, events, out: &mut Vec<Command>| {
             let mut o = ctx.run_ui(
@@ -1416,7 +1422,15 @@ mod tests {
         let labels: Vec<&str> = PanelKind::ALL.iter().map(|k| k.label()).collect();
         assert_eq!(
             labels,
-            ["Apps", "Logcat", "Processes", "Files", "Shell", "adb"]
+            [
+                "Apps",
+                "Logcat",
+                "Traffic",
+                "Processes",
+                "Files",
+                "Shell",
+                "adb"
+            ]
         );
     }
 

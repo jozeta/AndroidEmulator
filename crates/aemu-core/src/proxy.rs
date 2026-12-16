@@ -117,7 +117,7 @@ const FLOWS_EVERY: Duration = Duration::from_millis(100);
 /// How long a stopping store may take to remove its spill folder.
 const STORE_SHUTDOWN: Duration = Duration::from_secs(3);
 /// The Decisions text for QUIC on a Play Store device.
-pub(crate) const QUIC_NEEDS_ROOT: &str = "Needs root. Apps that honour the proxy setting don't use QUIC through it; others may bypass the proxy.";
+pub const QUIC_NEEDS_ROOT: &str = "Needs root. Apps that honour the proxy setting don't use QUIC through it; others may bypass the proxy.";
 /// The largest page read from a stored body while decoding.
 const DECODE_PAGE: usize = 1024 * 1024;
 /// A loaded session's spill folder in `<data>/tmp`: this and random hex.

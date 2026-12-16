@@ -193,18 +193,22 @@ impl CaptureView {
     }
 
     /// The files, newest first.
+    #[cfg(test)]
     pub fn files(&self) -> &[CaptureFile] {
         &self.files
     }
 
+    #[cfg(test)]
     pub fn summary(&self) -> Option<&Summary> {
         self.summary.as_ref().map(|(_, s)| s)
     }
 
+    #[cfg(test)]
     pub fn summarizing(&self) -> Option<&Path> {
         self.summarizing.as_deref()
     }
 
+    #[cfg(test)]
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
@@ -263,14 +267,14 @@ impl CaptureView {
         out.push(Command::Capture(CaptureCommand::Cancel));
     }
 
-    /// The section: the files with their buttons, then the summary.
+    /// The section's contents (the Traffic tab draws its title): Refresh,
+    /// the files with their buttons, then the summary.
     pub fn ui(&mut self, ui: &mut Ui, device: &str, out: &mut Vec<Command>) {
         if !self.requested {
             self.requested = true;
             out.push(Command::Capture(CaptureCommand::List(device.to_string())));
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Raw capture").strong());
             if ui
                 .small_button("Refresh")
                 .on_hover_text("List this device's captures again")
@@ -397,6 +401,7 @@ impl CaptureView {
                 rows: s.conversations.len(),
                 keyboard: false,
                 scroll_top: false,
+                scroll_bottom: false,
             };
             let rows = &s.conversations;
             ui.allocate_ui(vec2(ui.available_width(), half), |ui| {
@@ -421,6 +426,7 @@ impl CaptureView {
                 rows: s.dns.len(),
                 keyboard: false,
                 scroll_top: false,
+                scroll_bottom: false,
             };
             let rows = &s.dns;
             ui.allocate_ui(vec2(ui.available_width(), half), |ui| {

@@ -5,7 +5,7 @@
 //! in as plain labels only.
 
 use super::listnav::ListNav;
-use egui::{Align, CornerRadius, Id, Layout, Margin, Rect, RichText, Sense, Stroke, Ui};
+use egui::{Align, CornerRadius, Id, Layout, Margin, Modifiers, Rect, RichText, Sense, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 
 /// One column of a table (titles are fixed text, or for a query result the
@@ -82,6 +82,8 @@ pub struct Spec<'a> {
     pub keyboard: bool,
     /// Scroll back to the first row (new contents).
     pub scroll_top: bool,
+    /// Scroll so that the last row is in view (a list that follows new rows).
+    pub scroll_bottom: bool,
 }
 
 /// What happened in a table this pass.
@@ -89,8 +91,8 @@ pub struct Spec<'a> {
 pub struct TableOut {
     /// A column title was clicked (index into the columns).
     pub header_clicked: Option<usize>,
-    /// A row was clicked, or double-clicked.
-    pub clicked: Option<usize>,
+    /// A row was clicked (with the modifiers held), or double-clicked.
+    pub clicked: Option<(usize, Modifiers)>,
     pub double_clicked: Option<usize>,
     /// The pointer is on the rows.
     pub hovered: bool,
@@ -228,7 +230,6 @@ pub fn show_with_hover(
 ) -> TableOut {
     let mut out = TableOut::default();
     let p = crate::theme::palette_of(ui);
-    let selected = nav.selected;
     let stride = row_stride(ui);
     let reveal = nav.reveal_offset(stride, nav.offset, nav.view);
     let visible = spec.fit.visible.clone();
@@ -271,6 +272,9 @@ pub fn show_with_hover(
             .cell_layout(Layout::left_to_right(Align::Center));
         if spec.scroll_top {
             builder = builder.vertical_scroll_offset(0.0);
+        } else if spec.scroll_bottom {
+            let end = (spec.rows as f32 * stride - nav.view).max(0.0);
+            builder = builder.vertical_scroll_offset(end);
         } else if let Some(y) = reveal {
             builder = builder.vertical_scroll_offset(y);
         }
@@ -341,7 +345,7 @@ pub fn show_with_hover(
         let scroll = table.body(|body| {
             body.rows(inner, spec.rows, |mut row| {
                 let i = row.index();
-                row.set_selected(selected == Some(i));
+                row.set_selected(nav.is_selected(i));
                 for (col, c) in visible.iter().map(|&i| (i, &spec.columns[i])) {
                     #[cfg(test)]
                     let cell_rect = std::cell::Cell::new(Rect::NOTHING);
@@ -380,7 +384,7 @@ pub fn show_with_hover(
                     out.double_clicked = Some(i);
                 }
                 if response.clicked() || response.double_clicked() {
-                    out.clicked = Some(i);
+                    out.clicked = Some((i, response.ctx.input(|input| input.modifiers)));
                 }
             });
         });

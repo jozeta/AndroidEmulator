@@ -3,15 +3,28 @@
 //! back on Escape, on a click on the device screen, or when the tab changes.
 //! While it has it: Up/Down move the selection, PageUp/PageDown/Home/End
 //! move further, Enter is the row's main action.
+//!
+//! Rows are chosen by click: a plain click selects one row, Shift-click the
+//! range from the anchor (the last row clicked without Shift), and
+//! Cmd-click (macOS) or Ctrl-click (Windows) adds or removes one row. Lists
+//! that act on one row only read `selected` (the row clicked or moved to);
+//! with one row chosen the highlight is exactly `selected`, so a list that
+//! sets `selected` itself keeps working as before.
 
 use egui::{InputState, Key, Modifiers};
+use std::collections::BTreeSet;
 
 #[derive(Debug, Default, Clone)]
 pub struct ListNav {
     /// The list has the keyboard (a row was clicked).
     pub focused: bool,
-    /// The selected row (an index into the rows shown).
+    /// The selected row (an index into the rows shown): the row clicked or
+    /// moved to last.
     pub selected: Option<usize>,
+    /// The rows chosen by clicks (see [`ListNav::click`]).
+    selection: BTreeSet<usize>,
+    /// Where a Shift-click range starts.
+    anchor: Option<usize>,
     /// The row to scroll into view, set when the selection moved by key.
     pub reveal: bool,
     /// The scroll offset and the height of the view the last time it was drawn.
@@ -27,10 +40,66 @@ pub struct NavKeys {
 }
 
 impl ListNav {
-    /// A row was clicked: select it and take the keyboard.
-    pub fn click(&mut self, row: usize) {
-        self.selected = Some(row);
+    /// A row was clicked with `mods` held: select it (or a range, or add or
+    /// remove it) and take the keyboard.
+    pub fn click(&mut self, row: usize, mods: Modifiers) {
         self.focused = true;
+        // A list that set `selected` itself has that as the only row.
+        if self.selection.len() <= 1 {
+            self.selection = self.selected.into_iter().collect();
+        }
+        if mods.shift {
+            let from = self.anchor.or(self.selected).unwrap_or(row);
+            let range = from.min(row)..=from.max(row);
+            self.selection = range.collect();
+            self.anchor = Some(from);
+            self.selected = Some(row);
+        } else if mods.command {
+            if self.selection.remove(&row) {
+                self.selected = self.selection.iter().next_back().copied();
+            } else {
+                self.selection.insert(row);
+                self.selected = Some(row);
+            }
+            self.anchor = Some(row);
+        } else {
+            self.selection = BTreeSet::from([row]);
+            self.anchor = Some(row);
+            self.selected = Some(row);
+        }
+    }
+
+    /// The rows chosen by clicks (one row after a plain click).
+    pub fn selection(&self) -> &BTreeSet<usize> {
+        &self.selection
+    }
+
+    /// Whether row `row` shows as selected: one of several rows chosen, or
+    /// else the selected row.
+    pub fn is_selected(&self, row: usize) -> bool {
+        if self.selection.len() > 1 {
+            self.selection.contains(&row)
+        } else {
+            self.selected == Some(row)
+        }
+    }
+
+    /// Where a Shift-click range starts.
+    pub fn anchor(&self) -> Option<usize> {
+        self.anchor
+    }
+
+    /// Sets the chosen rows, the selected row and the anchor (a list whose
+    /// rows move keeps its choice by item and puts it back each pass).
+    pub fn restore(
+        &mut self,
+        selection: BTreeSet<usize>,
+        selected: Option<usize>,
+        anchor: Option<usize>,
+    ) {
+        self.selection = selection;
+        self.selected = selected;
+        self.anchor = anchor;
     }
 
     /// Gives the keyboard back to the device screen.
@@ -78,6 +147,8 @@ impl ListNav {
         }
         if moved {
             self.selected = to;
+            self.selection = to.into_iter().collect();
+            self.anchor = to;
             self.reveal = true;
         }
         keys
@@ -229,5 +300,65 @@ mod tests {
         n.selected = Some(2);
         n.reveal = true;
         assert_eq!(n.reveal_offset(20.0, 180.0, 100.0), Some(40.0));
+    }
+
+    fn set(rows: &[usize]) -> BTreeSet<usize> {
+        rows.iter().copied().collect()
+    }
+
+    #[test]
+    fn click_shift_click_and_cmd_click_select() {
+        let shift = Modifiers::SHIFT;
+        let mut n = ListNav::default();
+        n.click(2, Modifiers::NONE);
+        assert_eq!((n.selection(), n.selected), (&set(&[2]), Some(2)));
+        assert!(n.focused);
+        // Shift-click: the range from the anchor, either way.
+        n.click(5, shift);
+        assert_eq!((n.selection(), n.selected), (&set(&[2, 3, 4, 5]), Some(5)));
+        n.click(0, shift);
+        assert_eq!(n.selection(), &set(&[0, 1, 2]), "the anchor stays at 2");
+        // Cmd (macOS) or Ctrl (Windows): add or remove one row.
+        n.click(7, Modifiers::COMMAND);
+        assert_eq!((n.selection(), n.selected), (&set(&[0, 1, 2, 7]), Some(7)));
+        n.click(1, Modifiers::COMMAND);
+        assert_eq!(n.selection(), &set(&[0, 2, 7]));
+        assert!(!n.is_selected(1) && n.is_selected(7) && n.is_selected(0));
+        // Cmd-click sets the anchor: Shift-click ranges from there.
+        n.click(9, shift);
+        assert_eq!(n.selection(), &set(&[1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        // A plain click starts over.
+        n.click(4, Modifiers::NONE);
+        assert_eq!(n.selection(), &set(&[4]));
+        // Removing the last row with Cmd leaves nothing selected.
+        n.click(4, Modifiers::COMMAND);
+        assert!(n.selection().is_empty());
+        assert_eq!(n.selected, None);
+        // A Shift-click with no anchor yet starts at the row selected.
+        let mut n = nav(Some(3), false);
+        n.click(1, shift);
+        assert_eq!(n.selection(), &set(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn existing_single_select_tables_unchanged() {
+        // A plain click is what the one-row lists (Processes, Files, Apps,
+        // Logcat) use; they read and write `selected` only.
+        let mut n = ListNav::default();
+        n.click(3, Modifiers::NONE);
+        assert_eq!(n.selected, Some(3));
+        assert!(n.focused);
+        assert!(n.is_selected(3));
+        // The list moves the selection itself (it follows its item):
+        // the highlight follows, nothing else stays lit.
+        n.selected = Some(6);
+        assert!(n.is_selected(6) && !n.is_selected(3));
+        // Keys move one row and the highlight with it.
+        with_keys(&[Key::ArrowDown], |i| n.take_keys(i, 10, 4));
+        assert_eq!(n.selected, Some(7));
+        assert!(n.is_selected(7) && !n.is_selected(6) && !n.is_selected(3));
+        assert_eq!(n.selection(), &set(&[7]));
+        n.selected = None;
+        assert!((0..10).all(|i| !n.is_selected(i)));
     }
 }

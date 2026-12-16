@@ -602,6 +602,7 @@ impl DbView {
             rows: result.rows.len(),
             keyboard: false,
             scroll_top: std::mem::take(&mut self.scroll_top),
+            scroll_bottom: false,
         };
         let rows = &result.rows;
         let muted_color = crate::theme::palette_of(ui).muted;
@@ -635,7 +636,7 @@ impl DbView {
                 )
             })
             .inner;
-        if let Some(row) = out.clicked {
+        if let Some((row, _)) = out.clicked {
             // Selects only: the device screen keeps the keyboard.
             nav.selected = Some(row);
         }

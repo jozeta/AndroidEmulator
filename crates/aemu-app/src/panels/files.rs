@@ -950,6 +950,7 @@ impl FilesView {
             rows: total,
             keyboard: self.nav.focused && !loading,
             scroll_top: std::mem::take(&mut self.scroll_top),
+            scroll_bottom: false,
         };
         let Some(listing) = &self.listing else {
             return;
@@ -981,8 +982,8 @@ impl FilesView {
         if let Some(i) = t.header_clicked {
             self.click_column(FileSort::ALL[i]);
         }
-        if let Some(row) = t.clicked {
-            self.nav.click(row);
+        if let Some((row, _)) = t.clicked {
+            self.nav.click(row, egui::Modifiers::NONE);
         }
         focus_ring(ui, t.rect, self.nav.focused && !loading);
         #[cfg(test)]
@@ -1834,7 +1835,7 @@ mod tests {
         v.click_column(FileSort::Modified);
         assert_eq!(v.shown_names(), ["Zeta", "alpha", "link", "a.log", "b.txt"]);
         // The selection stays on its entry when the order changes.
-        v.nav.click(3);
+        v.nav.click(3, egui::Modifiers::NONE);
         assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("a.log"));
         v.click_column(FileSort::Name);
         assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("a.log"));
@@ -1945,7 +1946,7 @@ mod tests {
     fn the_bar_shows_what_a_narrow_table_leaves_out() {
         let mut v = mixed_view();
         v.show_columns = true;
-        v.nav.click(3);
+        v.nav.click(3, egui::Modifiers::NONE);
         let entry = v.selected_entry().cloned().expect("b.txt");
         // Name, size and date shown: mode, owner, group and label in the bar.
         let text = dropped_text(&entry, &[0, 1, 2], true).expect("a line");
@@ -1988,7 +1989,7 @@ mod tests {
     #[test]
     fn the_same_folder_listed_again_keeps_the_selection() {
         let mut v = mixed_view();
-        v.nav.click(3);
+        v.nav.click(3, egui::Modifiers::NONE);
         assert_eq!(v.selected_entry().map(|e| e.name.as_str()), Some("b.txt"));
         // Read again with one more file in front of it.
         let mut again = mixed_view().listing.expect("listing");
@@ -2102,7 +2103,7 @@ mod tests {
     fn enter_and_double_click_open_the_row_on_show() {
         let mut v = mixed_view();
         let ctx = settled(&mut v);
-        v.nav.click(1);
+        v.nav.click(1, egui::Modifiers::NONE);
         let enter = egui::Event::Key {
             key: egui::Key::Enter,
             physical_key: None,

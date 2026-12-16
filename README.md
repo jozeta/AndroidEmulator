@@ -123,6 +123,10 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Remember command history, adb and Shell tabs (`remember_history`) | `false` | Keeps the adb tab's typed lines in `history/adb.txt` and the Shell tab's in `history/shell.txt` (owner-only; lines that look like secrets are never written) so they are there after a restart. Off: the histories live in memory only, and turning it off deletes both files. |
 | Saved log queries (`saved_filters`) | none | Named Logcat queries (at most 50; name up to 40 characters, query up to 500). Saved and deleted from the Logcat tab's **Saved** menu, not in the dialog; the file is readable only by you. |
 | Developer panel width (`panel_width`) | `440` | Set by dragging the window edge while the panel is open, not in the dialog. 320 to 1000 points, the same for all devices. |
+| Upstream proxy (`[proxy]` `upstream_host`, `upstream_port`) | none | Settings → Proxy. Where the app's proxy sends the traffic it records: **None** (straight to the servers), the presets **Burp Suite** and **mitmproxy** (both `127.0.0.1:8080`) and **HTTP Toolkit** (`127.0.0.1:8000`), or **Custom** (a host name or IP address and a port, 1 to 65535). A host that isn't this computer shows "Traffic will go to another computer". Applies at once to devices on the proxy. |
+| Upstream CA file (`[proxy]` `upstream_ca`) | none | Settings → Proxy. The path of a PEM file with extra CA certificates the proxy trusts for servers (for example your upstream proxy's own CA). At most 1 MiB; a file that can't be read or holds no PEM certificate can't be saved, and the reason is shown. |
+| Accept invalid upstream certificates (`[proxy]` `accept_invalid_upstream`) | `false` | Settings → Proxy. Accepts any server certificate. Switching it on asks first and shows a warning while on: anyone between this computer and a server could read and change the traffic. |
+| Block QUIC when the proxy goes on (`[proxy]` `block_quic`) | `true` | Settings → Proxy. Research devices only (it needs root): blocks UDP 443 while the proxy is on, so apps use HTTPS through the proxy instead of QUIC. Each device's Traffic tab can switch it too. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
@@ -157,8 +161,8 @@ Pictures folder can't be found, saving says so instead of writing somewhere else
 folders that an app killed during a pull left in `Downloads/AndroidEmulator` are removed at the
 next start once they are an hour old.
 
-**Planned for later milestones:** a proxy that listens on `127.0.0.1` only, with an optional upstream
-proxy (e.g. Burp).
+**Proxy:** each device on the proxy gets its own listener on `127.0.0.1` at a random port (shown in
+its Traffic tab); the device reaches it as `10.0.2.2:<port>`.
 
 ## How to
 
@@ -291,13 +295,60 @@ traffic from the first packet, but only when it starts. Choose **Start with capt
 device's **⋯** menu in the library, or under Start in a stopped device's window. The capture goes to
 `captures/<device>-<yyyymmdd-hhmmss>.pcap` in the data folder (the folder and the file are
 owner-only) and grows until the device stops. Restart starts without capture: a fresh capture needs
-Start with capture again. The Traffic tab's **Raw capture** section (part of the Traffic tab, which
-is still being built) lists the device's captures,
+Start with capture again. The **Raw capture** section at the bottom of the Traffic tab (click its
+title or triangle to open it) lists the device's captures, with **Refresh**,
 newest first (the one being written is marked Capturing), with **Summarize** (conversations with
 protocol, endpoints, packets, bytes and first and last time, UDP 443 shown as "QUIC (not
 decrypted)", and DNS queries with name, type, count and first answer; it runs in the background and
 can be cancelled), **Show in Finder** (Show in Explorer on Windows) and **Delete** (asks first; off
 while the device writes the file). Open a capture in Wireshark for the packets themselves.
+
+**See an app's traffic.** Open the developer panel's **Traffic** tab and switch **Proxy** on (or
+click the **Proxy** button in the toolbar, ⌘⇧P, Ctrl+Shift+P; it is filled while the device is on
+the proxy). The tab shows the listener's port ("On · 127.0.0.1:<port>"); Android's global proxy
+setting points at it, so apps that honour it send their HTTP and HTTPS traffic through the app. On a
+Research device the app's certificate is installed as a system CA first, so HTTPS is decrypted; on a
+Play Store device most HTTPS shows as TLS-rejected rows until the certificate is installed (the
+tab's Certificate section comes in a later version). Each request becomes a row: time, device,
+app, method, host, path, status, type, protocol, request and response size and duration. Click a
+column title to sort by it (again: the other way). The list follows new rows while it is scrolled to
+the bottom; scroll up and it stays where you are until you scroll back down. Click a row to select
+it, Shift-click for a range, ⌘-click (Ctrl-click on Windows) to add or remove one; the arrow keys
+move the selection once a row was clicked, and Escape gives the keyboard back to the device. The
+**App (inferred)** column is a best guess: on a Research device the app reads the device's connection
+table as root and matches each connection to the app that opened it, so `unknown` is normal when it
+can't tell; on a Play Store device every row says `unknown` ("App names need root (Research
+devices)"). To see one app, type `package:com.example.app` in the filter. The filter takes
+`host:`, `method:`, `status:404` or `status:4xx`, `device:`, `package:`, `type:`, `is:error`,
+`is:tls-rejected`, `-` to leave rows out, quotes for values with spaces, and bare words that match the
+URL; a token it can't use is named under the field in red and the rest still applies. **Errors** and
+**TLS rejected** add or remove their token, **×** clears the filter. The tab shows this device's
+traffic; tick **All devices** for every device's. A TLS-rejected row is a connection whose app refused
+the proxy's certificate: it says "Client rejected the certificate (pinning or untrusted CA)", or on
+Android 17 with the certificate trusted as a system CA "Likely blocked by Certificate Transparency
+(Android 17)". **Clear** (asks first) forgets the recorded traffic of every device; it is off while a
+saved session is shown ("This is a saved session; close it to clear live traffic"). A line under
+the switches says what the device's apps can reach on this computer (host isolation), and a notice
+appears when the device had a proxy set outside the app (left alone). Switch **Proxy** off to take
+the device off the proxy; stopping the device or closing its window does that too.
+
+**Send traffic to Burp, mitmproxy or HTTP Toolkit.** Open **Settings** in the library footer and, under
+**Proxy**, choose the tool as the upstream proxy (Burp Suite and mitmproxy listen on
+`127.0.0.1:8080`, HTTP Toolkit on `127.0.0.1:8000`; change the host and port for another setup, which
+makes it **Custom**). Save. The app keeps recording every request and passes it on to the tool,
+which sees the traffic as from an ordinary client. The tool re-encrypts with its own CA: to let the
+app trust it, set **Upstream CA file** to the tool's CA certificate as a PEM file (Burp exports DER:
+convert it with `openssl x509 -inform der -in cacert.der -out burp.pem`; mitmproxy:
+`~/.mitmproxy/mitmproxy-ca-cert.pem`; HTTP Toolkit: export its CA certificate). **Accept invalid
+upstream certificates** also works but accepts any server certificate; it asks first. Devices that
+are on the proxy switch to the new upstream at once.
+
+**Block QUIC.** Many apps (Chrome and Google's apps first) speak QUIC (HTTP/3 over UDP 443), which
+an HTTP proxy can't see. On a Research device, **Block QUIC** in the Traffic tab blocks UDP 443 while
+the proxy is on, so those apps fall back to HTTPS through the proxy; it is on by default (Settings →
+Proxy → **Block QUIC when the proxy goes on**) and goes away when the proxy is switched off or the
+device restarts. On a Play Store device it is off: "Needs root. Apps that honour the proxy setting
+don't use QUIC through it; others may bypass the proxy."
 
 **Snapshots.** In the device window, Snapshots saves the current state under a name and restores
 or deletes a saved one. A stopped device can also boot into a snapshot from the library. A loaded
@@ -318,8 +369,8 @@ trackpad and the mouse wheel scroll the device. Type to enter text; Backspace, E
 and the arrow keys are passed on. The window keeps the phone's size and can't be resized, so there
 are no black bars beside the screen.
 
-**Find the buttons.** The toolbar on the right has Library at the top, then Install APK and
-Developer tools; at the bottom, from top to bottom: Rotate; Screenshot and Record; Snapshots;
+**Find the buttons.** The toolbar on the right has Library at the top, then Install APK, Proxy
+(filled while the device is on the proxy) and Developer tools; at the bottom, from top to bottom: Rotate; Screenshot and Record; Snapshots;
 Android settings and Power (gaps separate the groups). In a short window (a phone turned to
 landscape) the gaps and buttons get a little smaller so every button fits. The bar under the screen
 has Back, Home and Recents. Volume up and down have no buttons, only shortcuts.
@@ -352,7 +403,7 @@ the panel closed, as a slim strip over the top of the screen that touches pass t
 closes it): "Installed <file>", or the error from Android.
 
 **Developer tools.** The **Developer tools** button (⌘D, Ctrl+D) opens a side panel right of the
-toolbar, with one tab at a time: Apps, Logcat, Processes, Files, Shell and adb. The window grows to
+toolbar, with one tab at a time: Apps, Logcat, Traffic, Processes, Files, Shell and adb. The window grows to
 the right by the panel's width and the phone stays where it is and keeps its size (if the wider window wouldn't fit
 90% of the monitor, the phone shrinks just enough); closing the panel restores the window. On macOS
 the system animates the window's width; elsewhere the window gets its new size at once and the panel's
@@ -734,6 +785,7 @@ the device screen to give the keyboard back.
 | Android settings | ⌘⇧A | Ctrl+Shift+A |
 | Library | ⌘L | Ctrl+L |
 | Install APK | ⌘I | Ctrl+I |
+| Proxy on/off | ⌘⇧P | Ctrl+Shift+P |
 | Developer tools | ⌘D | Ctrl+D |
 | Shortcuts | ⌘/ | Ctrl+/ |
 

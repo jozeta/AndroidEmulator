@@ -46,6 +46,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     tool(Tool::Settings, Key::A, true, "Android settings"),
     tool(Tool::Library, Key::L, false, "Library"),
     tool(Tool::InstallApk, Key::I, false, "Install APK"),
+    tool(Tool::Proxy, Key::P, true, "Proxy on/off"),
     tool(Tool::Tools, Key::D, false, "Developer tools"),
     Shortcut {
         action: ShortcutAction::ShowShortcuts,
@@ -348,6 +349,7 @@ mod tests {
             ("Android settings", "⌘⇧A"),
             ("Library", "⌘L"),
             ("Install APK", "⌘I"),
+            ("Proxy on/off", "⌘⇧P"),
             ("Developer tools", "⌘D"),
             ("Shortcuts", "⌘/"),
         ];

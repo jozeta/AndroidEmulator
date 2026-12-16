@@ -1011,6 +1011,7 @@ impl ProcessesView {
             rows: total,
             keyboard: self.nav.focused,
             scroll_top: false,
+            scroll_bottom: false,
         };
         let (list, shown) = (&self.list, &self.shown);
         let mut toggled = None;
@@ -1041,8 +1042,8 @@ impl ProcessesView {
         if let Some(i) = t.header_clicked {
             self.click_column(ProcSort::ALL[i]);
         }
-        if let Some(row) = t.clicked {
-            self.nav.click(row);
+        if let Some((row, _)) = t.clicked {
+            self.nav.click(row, egui::Modifiers::NONE);
             self.selected_pid = self.shown.get(row).map(|r| r.pid);
         }
         let open = if keys.activate {

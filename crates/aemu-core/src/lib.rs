@@ -43,8 +43,9 @@ pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 pub use aemu_platform::{AccelStatus, AppPaths};
 pub use aemu_proxy::{
     BodyForm, CHECK_HOST, CredentialMode, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary,
-    Header, MAX_CURL_BODY, Protocol, Side, flow_has_credentials, flows_have_credentials,
-    has_credentials, shell_quote, tls_rejected_label, to_curl, to_curl_checked,
+    Header, MAX_CURL_BODY, NewFlow, Protocol, Side, StoreLimits, Transport, flow_has_credentials,
+    flows_have_credentials, has_credentials, shell_quote, tls_rejected_label, to_curl,
+    to_curl_checked,
 };
 pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
@@ -63,13 +64,15 @@ pub use logquery::{
     IsKey, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError, TokenMeaning, parse_log_time_ms,
     query_tokens, token_meaning,
 };
-pub use proxy::{HostIsolation, ProxyCommand, is_our_proxy_value};
+pub use proxy::{HostIsolation, ProxyCommand, QUIC_NEEDS_ROOT, is_our_proxy_value};
 pub use secrets::*;
 pub use settings::{
     DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS, MIN_PANEL_WIDTH,
     ProxySettings, SavedFilter, Settings, clamp_panel_width,
 };
 pub use sweep::sweep_stale;
+/// Flow times (`FlowSummary::started`), for the UI and its tests.
+pub use time::OffsetDateTime;
 pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, BACKUP_CAP, BACKUP_KEY_PREFIX,
     CLEAR_LOG_KEY, CLIPBOARD_NOT_CONFIRMED, CLIPBOARD_TOO_LARGE, CLIPBOARD_UNAVAILABLE, ClipText,

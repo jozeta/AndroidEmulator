@@ -289,7 +289,7 @@ impl AppsView {
             self.open_detail(id, &package, out);
         }
         if let Some(i) = clicked {
-            self.nav.click(i);
+            self.nav.click(i, egui::Modifiers::NONE);
         }
         focus_ring(ui, list_rect, self.nav.focused);
         out.extend(commands.into_iter().map(tool));
@@ -593,7 +593,7 @@ mod tests {
         let mut v = fixture();
         let busy = Busy::default();
         assert!(v.enter(&busy).is_none(), "nothing selected");
-        v.nav.click(1);
+        v.nav.click(1, egui::Modifiers::NONE);
         let Some(ToolCommand::App { package, action }) = v.enter(&busy) else {
             panic!("expected a launch");
         };
@@ -665,7 +665,7 @@ mod tests {
         v.close_detail();
         assert!(v.detail.is_none());
         // The Enter key still launches (R13): the row's Enter is unchanged.
-        v.nav.click(0);
+        v.nav.click(0, egui::Modifiers::NONE);
         assert!(matches!(
             v.enter(&Busy::default()),
             Some(ToolCommand::App {

@@ -2,10 +2,11 @@
 //! rules (refresh result, quit, accel check, installs) are unit-tested.
 
 use crate::first_run::Progress;
-use crate::widgets::Message;
+use crate::panels::traffic::ProxyStatus;
+use crate::widgets::{Message, truncate};
 use aemu_core::{
-    AccelStatus, ComponentEvent, ComponentsView, DeviceSummary, Event, RunState, Settings,
-    ToolUpdate, UserError,
+    AccelStatus, CertStatus, ComponentEvent, ComponentsView, DeviceSummary, Event, HostIsolation,
+    RunState, Settings, ToolUpdate, TrustStore, UserError, sanitize_line,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -120,6 +121,25 @@ pub enum WindowEvent {
     StreamEnded(String),
     /// A developer tool's answer for this device.
     Tool(String, ToolUpdate),
+    /// For every window's Traffic tab: the flows changed, a saved session
+    /// is shown, or a capture list, summary or failure (each tab keeps
+    /// what is its own).
+    Traffic(Event),
+}
+
+/// What the core said about one device's proxy, kept for its window (which
+/// may open later).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeviceTraffic {
+    pub proxy: ProxyStatus,
+    /// Bumped by every `ProxyState`, so a window sees each answer (also one
+    /// equal to the last).
+    pub proxy_seq: u64,
+    pub isolation: Option<HostIsolation>,
+    /// A proxy notice not yet taken by the device's window (plain text).
+    pub notice: Option<String>,
+    /// The device trusts its certificate as a system CA.
+    pub system_trusted: bool,
 }
 
 pub struct ViewState {
@@ -141,6 +161,8 @@ pub struct ViewState {
     pub messages: Vec<Message>,
     /// Screen events for the device windows, in the order they arrived.
     pub window_events: Vec<WindowEvent>,
+    /// Each device's proxy, host isolation and certificate trust.
+    pub traffic: BTreeMap<String, DeviceTraffic>,
     /// Technical details of the error that made a device fail, by device
     /// id, while it is failed (the device window shows them).
     pub failure_details: BTreeMap<String, String>,
@@ -171,6 +193,7 @@ impl ViewState {
             device_answers: vec![],
             messages: vec![],
             window_events: vec![],
+            traffic: BTreeMap::new(),
             failure_details: BTreeMap::new(),
             last_error_details: None,
             tools_line: None,
@@ -316,25 +339,50 @@ impl ViewState {
                 }
                 self.push_error(e);
             }
-            // Shown by the certificate settings and the Traffic tab (later
-            // tasks).
-            // A good check settles the device's earlier failed checks (not
-            // its other certificate errors).
-            Event::DeviceCert { device, .. } => self.messages.retain(|m| {
-                m.device.as_deref() != Some(device.as_str())
-                    || !m.title.starts_with(aemu_core::CERT_CHECK_FAILED)
-            }),
-            Event::Identities(_)
-            | Event::ProxyState { .. }
-            | Event::BodyDecoded { .. }
-            | Event::FlowsChanged
+            // The Traffic tab labels TLS-rejected flows by it; a good check
+            // settles the device's earlier failed checks (not its other
+            // certificate errors).
+            Event::DeviceCert { device, status, .. } => {
+                self.traffic
+                    .entry(device.clone())
+                    .or_default()
+                    .system_trusted = status == CertStatus::Trusted(TrustStore::System);
+                self.messages.retain(|m| {
+                    m.device.as_deref() != Some(device.as_str())
+                        || !m.title.starts_with(aemu_core::CERT_CHECK_FAILED)
+                });
+            }
+            Event::ProxyState { .. } => {
+                if let Some((device, status)) = ProxyStatus::of_event(&event) {
+                    let t = self.traffic.entry(device.to_string()).or_default();
+                    t.proxy = status;
+                    t.proxy_seq += 1;
+                }
+            }
+            Event::HostIsolation { device, state } => {
+                self.traffic.entry(device).or_default().isolation = Some(state);
+            }
+            Event::ProxyNotice { device, message } => {
+                self.traffic.entry(device).or_default().notice =
+                    Some(sanitize_line(&truncate(&message, 500), false));
+            }
+            Event::FlowsChanged
             | Event::SessionLoaded { .. }
-            | Event::ProxyNotice { .. }
-            | Event::HostIsolation { .. }
-            // The Traffic tab's Raw capture section (`panels::capture`).
             | Event::Captures { .. }
             | Event::CaptureSummary { .. }
-            | Event::CaptureFailed { .. } => {}
+            | Event::CaptureFailed { .. } => {
+                // Several changes in a batch need one repaint.
+                let again = matches!(event, Event::FlowsChanged)
+                    && self
+                        .window_events
+                        .iter()
+                        .any(|w| matches!(w, WindowEvent::Traffic(Event::FlowsChanged)));
+                if !again {
+                    self.window_events.push(WindowEvent::Traffic(event));
+                }
+            }
+            // The certificate settings and the inspector (later tasks).
+            Event::Identities(_) | Event::BodyDecoded { .. } => {}
             Event::CertFailed { device, error } => match device {
                 Some(id) => self.push_message(Message::device_error(id, error)),
                 None => self.push_error(error),
@@ -922,5 +970,49 @@ mod tests {
         }]));
         assert_eq!(s.settings.as_ref().map(|x| x.saved_filters.len()), Some(1));
         assert!(s.messages.is_empty(), "no 'Settings saved.' for a filter");
+    }
+
+    #[test]
+    fn proxy_events_are_kept_per_device_for_its_window() {
+        use aemu_core::{CertCurrency, CertStatus, TrustStore};
+        let mut s = ViewState::new();
+        let state = |on| Event::ProxyState {
+            device: "d".into(),
+            on,
+            port: on.then_some(4000),
+            quic_blocked: None,
+            error: None,
+        };
+        s.apply(state(true));
+        s.apply(state(true));
+        let t = s.traffic.get("d").expect("kept");
+        assert!(t.proxy.on && t.proxy.port == Some(4000));
+        assert_eq!(t.proxy_seq, 2, "every answer counts, also an equal one");
+        s.apply(Event::ProxyNotice {
+            device: "d".into(),
+            message: "A proxy set outside the app was left alone".into(),
+        });
+        s.apply(Event::HostIsolation {
+            device: "d".into(),
+            state: HostIsolation::Blocked,
+        });
+        s.apply(Event::DeviceCert {
+            device: "d".into(),
+            status: CertStatus::Trusted(TrustStore::System),
+            currency: CertCurrency::Current,
+            identity: None,
+            detail: None,
+        });
+        let t = s.traffic.get("d").expect("kept");
+        assert!(t.notice.is_some() && t.system_trusted);
+        assert_eq!(t.isolation, Some(HostIsolation::Blocked));
+        // Flow changes go to every window, once per batch.
+        s.apply(Event::FlowsChanged);
+        s.apply(Event::FlowsChanged);
+        assert_eq!(s.window_events.len(), 1);
+        assert!(matches!(
+            s.window_events[0],
+            WindowEvent::Traffic(Event::FlowsChanged)
+        ));
     }
 }

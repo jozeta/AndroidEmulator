@@ -19,7 +19,7 @@ use crate::theme::{self, Palette};
 use crate::toolbar::{
     self, BUTTON_SIZE, NAV_BAR, NAV_BAR_HEIGHT, TOOLBAR_WIDTH, Tool, ToolAction, ToolButton,
 };
-use crate::view_state::WindowEvent;
+use crate::view_state::{DeviceTraffic, WindowEvent};
 use crate::widgets::{muted, primary_button, state_color, truncate};
 use aemu_core::{
     Command, DeviceSummary, Frame, KeyPress, RunState, ToolUpdate, map_view_to_device,
@@ -485,6 +485,12 @@ pub fn hand_off_window_events(
                     repaint.push(w.viewport());
                 }
             }
+            WindowEvent::Traffic(event) => {
+                for (id, w) in windows.iter().filter(|(_, w)| !w.is_closed()) {
+                    w.traffic_event(id, &event);
+                    repaint.push(w.viewport());
+                }
+            }
             WindowEvent::Tool(id, update) => match windows.get(&id) {
                 // A window that is closing is dropped on the app's next pass.
                 Some(w) if !w.is_closed() => {
@@ -547,6 +553,8 @@ pub struct WindowState {
     closed: bool,
     /// The developer tools panel and its tabs.
     tools: Tools,
+    /// The last `DeviceTraffic::proxy_seq` taken.
+    proxy_seq: u64,
     /// A file picker to show once the window's lock is released.
     pending_pick: Option<Pick>,
     /// A native window animation (the width change in points) to run once
@@ -692,6 +700,7 @@ impl DeviceWindow {
                 monitor,
                 closed: false,
                 tools: Tools::default(),
+                proxy_seq: 0,
                 pending_pick: None,
                 pending_animation: None,
                 native_ok: false,
@@ -779,6 +788,47 @@ impl DeviceWindow {
     /// A developer tool's answer for this device.
     pub fn apply_tool(&self, update: ToolUpdate) {
         lock(&self.state).tools.apply(update);
+    }
+
+    /// A traffic or capture event for the Traffic tab.
+    pub fn traffic_event(&self, id: &str, event: &aemu_core::Event) {
+        lock(&self.state).tools.traffic.on_event(id, event);
+    }
+
+    /// The flows to show (and their store's epoch) and what the core said
+    /// about this device's proxy; takes a waiting proxy notice. True if the
+    /// window must redraw.
+    pub fn update_traffic(
+        &self,
+        flows: (Arc<aemu_core::FlowStore>, u64),
+        info: Option<&mut DeviceTraffic>,
+    ) -> bool {
+        let mut st = lock(&self.state);
+        let st = &mut *st;
+        let t = &mut st.tools.traffic;
+        t.set_source(flows.0, flows.1);
+        let Some(info) = info else {
+            return false;
+        };
+        let mut changed = false;
+        if st.proxy_seq != info.proxy_seq {
+            st.proxy_seq = info.proxy_seq;
+            t.set_proxy(info.proxy.clone());
+            changed = true;
+        }
+        if t.isolation != info.isolation {
+            t.isolation.clone_from(&info.isolation);
+            changed = true;
+        }
+        if t.system_trusted != info.system_trusted {
+            t.system_trusted = info.system_trusted;
+            changed = true;
+        }
+        if let Some(notice) = info.notice.take() {
+            t.notice = Some(notice);
+            changed = true;
+        }
+        changed
     }
 
     /// Makes the panel slide (tests run without it unless they ask).
@@ -945,6 +995,8 @@ fn draw(ui: &mut Ui, id: &str, st: &mut WindowState, out: &mut Vec<Command>) {
     let pointer_blocked = popup_open || st.asking_close || notice_close_press(&ctx, st);
     upload_frame(&ctx, id, st, out);
 
+    st.tools.traffic.running = running;
+    st.tools.traffic.api = st.device.api_level.parse().unwrap_or(0);
     if !running {
         st.sizer.reset();
         st.wait.reset();
@@ -1182,7 +1234,17 @@ fn run_tool(
     from_key: bool,
     out: &mut Vec<Command>,
 ) {
-    match toolbar::action_for(tool, id, st.device.recording) {
+    let state = toolbar::ToolState {
+        recording: st.device.recording,
+        proxy_on: st.tools.traffic.proxy.on,
+    };
+    match toolbar::action_for(tool, id, state) {
+        // One switch at a time; the tab's switch shows it running.
+        ToolAction::Send(command) if tool == Tool::Proxy => {
+            if st.tools.traffic.begin_switch() {
+                out.push(command);
+            }
+        }
         ToolAction::Send(command) => out.push(command),
         ToolAction::ShowLibrary => {
             // Visible: closing the library may have hidden it.
@@ -1634,6 +1696,7 @@ fn tool_button(
     let running = st.device.state == RunState::Running;
     let enabled = running || !toolbar::needs_running(b.tool);
     let recording = b.tool == Tool::Record && st.device.recording;
+    let proxy_on = b.tool == Tool::Proxy && st.tools.traffic.proxy.on;
     let tooltip = toolbar::tooltip(
         b.tool,
         if recording {
@@ -1654,7 +1717,7 @@ fn tool_button(
         rect.shrink(size * 8.0 / BUTTON_SIZE),
         b.tool,
         color,
-        recording,
+        recording || proxy_on,
     );
     let response = if enabled {
         response.on_hover_text(tooltip)

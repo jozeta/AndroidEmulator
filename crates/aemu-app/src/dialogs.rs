@@ -8,6 +8,176 @@ use crate::widgets::{muted, primary_button};
 use aemu_core::{Channel, Command, ProxySettings, SavedFilter, Settings};
 use egui::{ComboBox, DragValue, Id, Modal, RichText, TextEdit, Ui};
 
+/// Shown under the upstream proxy when it isn't on this computer.
+pub const NON_LOOPBACK: &str = "Traffic will go to another computer";
+
+/// The upstream proxy presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamPreset {
+    None,
+    Burp,
+    Mitmproxy,
+    HttpToolkit,
+    Custom,
+}
+
+impl UpstreamPreset {
+    pub const ALL: [UpstreamPreset; 5] = [
+        UpstreamPreset::None,
+        UpstreamPreset::Burp,
+        UpstreamPreset::Mitmproxy,
+        UpstreamPreset::HttpToolkit,
+        UpstreamPreset::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UpstreamPreset::None => "None (connect directly)",
+            UpstreamPreset::Burp => "Burp Suite (127.0.0.1:8080)",
+            UpstreamPreset::Mitmproxy => "mitmproxy (127.0.0.1:8080)",
+            UpstreamPreset::HttpToolkit => "HTTP Toolkit (127.0.0.1:8000)",
+            UpstreamPreset::Custom => "Custom",
+        }
+    }
+
+    /// The host and port a preset fills in.
+    fn address(self) -> Option<(&'static str, u16)> {
+        match self {
+            UpstreamPreset::Burp | UpstreamPreset::Mitmproxy => Some(("127.0.0.1", 8080)),
+            UpstreamPreset::HttpToolkit => Some(("127.0.0.1", 8000)),
+            UpstreamPreset::None | UpstreamPreset::Custom => None,
+        }
+    }
+}
+
+/// What Settings → Proxy edits before Save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxySettingsDraft {
+    pub preset: UpstreamPreset,
+    pub host: String,
+    pub port: String,
+    /// The upstream CA file's path (empty: none).
+    pub ca: String,
+    pub accept_invalid: bool,
+    pub block_quic: bool,
+    /// "Accept invalid upstream certificates" was switched on and waits for
+    /// the confirmation.
+    pub confirm_accept_invalid: bool,
+}
+
+/// Shown while "Accept invalid upstream certificates" waits for its
+/// confirmation, and under it while on.
+pub const ACCEPT_INVALID_WARNING: &str = "The proxy will accept any server certificate, so anyone between this computer and a server can read and change the traffic. Use it only for a test server you trust.";
+
+impl ProxySettingsDraft {
+    pub fn from_settings(p: &ProxySettings) -> ProxySettingsDraft {
+        let host = p.upstream_host.clone().unwrap_or_default();
+        let port = p.upstream_port.map(|n| n.to_string()).unwrap_or_default();
+        // Burp and mitmproxy share an address; it shows as the first.
+        let preset = match (p.upstream_host.as_deref(), p.upstream_port) {
+            (None, None) => UpstreamPreset::None,
+            (Some(h), Some(n)) => UpstreamPreset::ALL
+                .into_iter()
+                .find(|preset| preset.address() == Some((h, n)))
+                .unwrap_or(UpstreamPreset::Custom),
+            _ => UpstreamPreset::Custom,
+        };
+        ProxySettingsDraft {
+            preset,
+            host,
+            port,
+            ca: p
+                .upstream_ca
+                .as_ref()
+                .map(|c| c.display().to_string())
+                .unwrap_or_default(),
+            accept_invalid: p.accept_invalid_upstream,
+            block_quic: p.block_quic,
+            confirm_accept_invalid: false,
+        }
+    }
+
+    /// The port field's number; `Err` when it isn't one.
+    fn port_number(&self) -> Result<Option<u16>, String> {
+        let t = self.port.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        t.parse::<u16>()
+            .map(Some)
+            .map_err(|_| "The upstream proxy port must be 1 to 65535".to_string())
+    }
+
+    pub fn to_settings(&self) -> ProxySettings {
+        let host = self.host.trim();
+        let ca = self.ca.trim();
+        ProxySettings {
+            upstream_host: (!host.is_empty()).then(|| host.to_string()),
+            // A port that isn't a number is refused by `problem` first.
+            upstream_port: self.port_number().ok().flatten(),
+            upstream_ca: (!ca.is_empty()).then(|| std::path::PathBuf::from(ca)),
+            accept_invalid_upstream: self.accept_invalid,
+            block_quic: self.block_quic,
+        }
+    }
+
+    /// What the core can't tell from the settings: a port that isn't a
+    /// number.
+    fn problem(&self) -> Option<String> {
+        self.port_number().err()
+    }
+
+    pub fn set_preset(&mut self, preset: UpstreamPreset) {
+        self.preset = preset;
+        match preset.address() {
+            Some((host, port)) => {
+                self.host = host.to_string();
+                self.port = port.to_string();
+            }
+            None if preset == UpstreamPreset::None => {
+                self.host.clear();
+                self.port.clear();
+            }
+            None => {}
+        }
+    }
+
+    /// Switching "Accept invalid upstream certificates" on asks first; off
+    /// is at once.
+    pub fn set_accept_invalid(&mut self, on: bool) {
+        if on && !self.accept_invalid {
+            self.confirm_accept_invalid = true;
+        } else if !on {
+            self.accept_invalid = false;
+            self.confirm_accept_invalid = false;
+        }
+    }
+
+    pub fn confirm_accept_invalid(&mut self, yes: bool) {
+        if self.confirm_accept_invalid {
+            self.accept_invalid = yes;
+        }
+        self.confirm_accept_invalid = false;
+    }
+
+    /// [`NON_LOOPBACK`] when the upstream proxy is on another computer.
+    pub fn warning(&self) -> Option<&'static str> {
+        let host = self.host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let local = bare.eq_ignore_ascii_case("localhost")
+            || bare
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        (!local).then_some(NON_LOOPBACK)
+    }
+}
+
 /// What Settings edits before Save.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsDraft {
@@ -22,9 +192,13 @@ pub struct SettingsDraft {
     /// draft is the whole settings.
     pub default_identity: Option<String>,
     pub device_identities: std::collections::BTreeMap<String, String>,
-    /// Not edited here yet (Settings → Proxy comes with the Traffic tab);
-    /// carried so a save keeps it.
-    pub proxy: ProxySettings,
+    pub proxy: ProxySettingsDraft,
+    /// The settings last checked and the answer (checking reads the
+    /// upstream CA file, so it runs only when the draft changed).
+    checked: Option<(Settings, Result<(), String>)>,
+    /// How many checks ran (tests).
+    #[cfg(test)]
+    checks: usize,
 }
 
 impl SettingsDraft {
@@ -38,8 +212,33 @@ impl SettingsDraft {
             remember_history: s.remember_history,
             default_identity: s.default_identity.clone(),
             device_identities: s.device_identities.clone(),
-            proxy: s.proxy.clone(),
+            proxy: ProxySettingsDraft::from_settings(&s.proxy),
+            checked: None,
+            #[cfg(test)]
+            checks: 0,
         }
+    }
+
+    /// Whether the draft can be saved, or why not (the core's
+    /// `Settings::validate` message). Checking reads the upstream CA file,
+    /// so the answer is kept until the draft changes.
+    pub fn check(&mut self) -> Result<(), String> {
+        if let Some(problem) = self.proxy.problem() {
+            return Err(problem);
+        }
+        let settings = self.to_settings();
+        if let Some((checked, answer)) = &self.checked
+            && *checked == settings
+        {
+            return answer.clone();
+        }
+        let answer = settings.validate();
+        #[cfg(test)]
+        {
+            self.checks += 1;
+        }
+        self.checked = Some((settings, answer.clone()));
+        answer
     }
 
     pub fn to_settings(&self) -> Settings {
@@ -52,7 +251,7 @@ impl SettingsDraft {
             remember_history: self.remember_history,
             default_identity: self.default_identity.clone(),
             device_identities: self.device_identities.clone(),
-            proxy: self.proxy.clone(),
+            proxy: self.proxy.to_settings(),
         }
     }
 }
@@ -142,11 +341,6 @@ fn settings(
             );
             ui.end_row();
         });
-    let check = draft.to_settings().validate();
-    if let Err(reason) = &check {
-        let p = theme::palette_of(ui);
-        ui.label(RichText::new(reason).color(p.bad_text));
-    }
     if restart_required {
         muted(
             ui,
@@ -170,6 +364,13 @@ fn settings(
         "Stable is the default. The channel applies at once; the adb port applies the next time the app starts.",
     );
     ui.add_space(8.0);
+    proxy_section(ui, &mut draft.proxy);
+    let check = draft.check();
+    if let Err(reason) = &check {
+        let p = theme::palette_of(ui);
+        ui.add(egui::Label::new(RichText::new(reason).color(p.bad_text)).wrap());
+    }
+    ui.add_space(8.0);
     let mut close = false;
     ui.horizontal(|ui| {
         if primary_button(ui, check.is_ok(), "Save").clicked() {
@@ -181,6 +382,96 @@ fn settings(
         }
     });
     close
+}
+
+/// Settings → Proxy: the upstream proxy (a preset or host and port), an
+/// extra CA file, accepting invalid upstream certificates (asked first) and
+/// the QUIC default.
+fn proxy_section(ui: &mut Ui, p: &mut ProxySettingsDraft) {
+    ui.label(RichText::new("Proxy").strong());
+    egui::Grid::new("proxy-grid")
+        .num_columns(2)
+        .spacing([16.0, 10.0])
+        .show(ui, |ui| {
+            ui.label("Upstream proxy");
+            let mut preset = p.preset;
+            ComboBox::from_id_salt("upstream-preset")
+                .width(240.0)
+                .selected_text(preset.label())
+                .show_ui(ui, |ui| {
+                    for choice in UpstreamPreset::ALL {
+                        ui.selectable_value(&mut preset, choice, choice.label());
+                    }
+                });
+            if preset != p.preset {
+                p.set_preset(preset);
+            }
+            ui.end_row();
+            if p.preset != UpstreamPreset::None {
+                ui.label("Host and port");
+                ui.horizontal(|ui| {
+                    let host = ui.add(
+                        TextEdit::singleline(&mut p.host)
+                            .hint_text("127.0.0.1")
+                            .char_limit(253)
+                            .desired_width(170.0),
+                    );
+                    let port = ui.add(
+                        TextEdit::singleline(&mut p.port)
+                            .hint_text("8080")
+                            .char_limit(5)
+                            .desired_width(60.0),
+                    );
+                    if host.changed() || port.changed() {
+                        p.preset = UpstreamPreset::Custom;
+                    }
+                });
+                ui.end_row();
+            }
+            ui.label("Upstream CA file");
+            ui.add(
+                TextEdit::singleline(&mut p.ca)
+                    .hint_text("Path to a PEM file (optional)")
+                    .char_limit(4096)
+                    .desired_width(240.0),
+            )
+            .on_hover_text(
+                "Extra CA certificates the proxy trusts for servers (PEM, at most 1 MiB)",
+            );
+            ui.end_row();
+        });
+    if let Some(warning) = p.warning() {
+        let color = theme::palette_of(ui).warn_text;
+        ui.label(RichText::new(warning).color(color));
+    }
+    let mut accept = p.accept_invalid || p.confirm_accept_invalid;
+    if ui
+        .checkbox(&mut accept, "Accept invalid upstream certificates")
+        .changed()
+    {
+        p.set_accept_invalid(accept);
+    }
+    if p.confirm_accept_invalid || p.accept_invalid {
+        let color = theme::palette_of(ui).warn_text;
+        ui.add(egui::Label::new(RichText::new(ACCEPT_INVALID_WARNING).color(color)).wrap());
+    }
+    if p.confirm_accept_invalid {
+        ui.horizontal(|ui| {
+            // The risky choice is not the accent button.
+            if ui.button("Accept invalid certificates").clicked() {
+                p.confirm_accept_invalid(true);
+            }
+            if primary_button(ui, true, "Cancel").clicked() {
+                p.confirm_accept_invalid(false);
+            }
+        });
+    }
+    ui.checkbox(&mut p.block_quic, "Block QUIC when the proxy goes on")
+        .on_hover_text("Research devices only (needs root)");
+    muted(
+        ui,
+        "Research devices only: blocking UDP 443 makes apps use HTTPS, which the proxy sees. Each device's Traffic tab can switch it too.",
+    );
 }
 
 fn channel_name(c: Channel) -> &'static str {
@@ -341,5 +632,97 @@ mod tests {
         assert_eq!(saved.proxy, s.proxy);
         assert_eq!(saved.panel_width, 700);
         assert!(!saved.stop_devices_on_quit);
+    }
+
+    /// The texts one pass of the Settings dialog draws.
+    fn settings_texts(draft: &mut SettingsDraft) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut texts = vec![];
+        for _ in 0..2 {
+            let mut actions = vec![];
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                settings(ui, draft, false, &mut actions);
+            });
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn settings_proxy_section_shows_core_validation_and_non_loopback_warning() {
+        let mut draft = SettingsDraft::from_settings(&Settings::default());
+        assert_eq!(draft.proxy.preset, UpstreamPreset::None);
+        assert_eq!(draft.check(), Ok(()));
+        // A bad host: the core's own message, shown in the dialog.
+        draft.proxy.preset = UpstreamPreset::Custom;
+        draft.proxy.host = "bad host".into();
+        draft.proxy.port = "8080".into();
+        let core = draft.to_settings().validate().expect_err("core refuses");
+        assert_eq!(draft.check(), Err(core.clone()));
+        assert!(settings_texts(&mut draft).contains(&core));
+        // A port that isn't a number is named too.
+        draft.proxy.host = "127.0.0.1".into();
+        draft.proxy.port = "80x".into();
+        assert!(draft.check().is_err());
+        // Another computer: allowed, with the warning.
+        draft.proxy.host = "192.168.1.20".into();
+        draft.proxy.port = "8080".into();
+        assert_eq!(draft.check(), Ok(()));
+        assert_eq!(draft.proxy.warning(), Some(NON_LOOPBACK));
+        assert!(settings_texts(&mut draft).iter().any(|t| t == NON_LOOPBACK));
+        // The presets are on this computer.
+        for (preset, port) in [
+            (UpstreamPreset::Burp, 8080),
+            (UpstreamPreset::Mitmproxy, 8080),
+            (UpstreamPreset::HttpToolkit, 8000),
+        ] {
+            draft.proxy.set_preset(preset);
+            let p = draft.to_settings().proxy;
+            assert_eq!(
+                (p.upstream_host.as_deref(), p.upstream_port),
+                (Some("127.0.0.1"), Some(port))
+            );
+            assert_eq!(draft.proxy.warning(), None);
+        }
+        draft.proxy.set_preset(UpstreamPreset::None);
+        let p = draft.to_settings().proxy;
+        assert_eq!((p.upstream_host, p.upstream_port), (None, None));
+        // The check reads the CA file: it runs only when the draft changed.
+        let dir = tempfile::tempdir().expect("dir");
+        let ca = dir.path().join("ca.pem");
+        std::fs::write(&ca, "not a certificate").expect("write");
+        draft.proxy.ca = ca.display().to_string();
+        let before = draft.checks;
+        let refused = draft.check();
+        assert!(refused.is_err(), "{refused:?}");
+        for _ in 0..5 {
+            assert_eq!(draft.check(), refused);
+        }
+        assert_eq!(draft.checks, before + 1);
+        draft.proxy.ca.clear();
+        assert_eq!(draft.check(), Ok(()));
+        assert_eq!(draft.checks, before + 2);
+        // Accepting invalid upstream certificates asks first; off is at once.
+        draft.proxy.set_accept_invalid(true);
+        assert!(!draft.proxy.accept_invalid && draft.proxy.confirm_accept_invalid);
+        draft.proxy.confirm_accept_invalid(false);
+        assert!(!draft.proxy.accept_invalid && !draft.proxy.confirm_accept_invalid);
+        draft.proxy.set_accept_invalid(true);
+        draft.proxy.confirm_accept_invalid(true);
+        assert!(draft.proxy.accept_invalid && !draft.proxy.confirm_accept_invalid);
+        assert!(draft.to_settings().proxy.accept_invalid_upstream);
+        draft.proxy.set_accept_invalid(false);
+        assert!(!draft.proxy.accept_invalid);
+        // Block QUIC is kept.
+        draft.proxy.block_quic = false;
+        assert!(!draft.to_settings().proxy.block_quic);
     }
 }
