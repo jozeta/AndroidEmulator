@@ -40,6 +40,10 @@ use crate::handler::{FlowHandler, ListenerCtx};
 use crate::handler::{SharedRules, StripHsts};
 use crate::intercept::InterceptHub;
 use crate::rules::RuleSet;
+use crate::sender::{
+    self, MAX_SEND_SERVER_CONNECTIONS, MAX_SENDS_IN_FLIGHT, SendClient, SendError, SendRequest,
+    SendResult,
+};
 use crate::store::FlowStore;
 use crate::upstream::{
     MAX_SERVER_CONNECTIONS, MAX_SERVER_PER_LISTENER, SERVER_WAIT, ServerSlots, Upstream,
@@ -187,6 +191,11 @@ struct EngineInner {
     servers: Mutex<Arc<Semaphore>>,
     server_share: AtomicUsize,
     server_wait_ms: AtomicU64,
+    /// Outbound sends in flight (see [`ProxyEngine::send`]).
+    sends: Arc<Semaphore>,
+    /// The senders' client, made on first use (its own share of server
+    /// connections and its own pool).
+    send_client: Mutex<Option<SendClient>>,
 }
 
 /// A listener started beside a device's current one
@@ -247,12 +256,32 @@ impl std::fmt::Debug for ProxyEngine {
 impl EngineInner {
     /// A new listener's server slots.
     fn server_slots(&self) -> ServerSlots {
+        self.server_slots_of(self.server_share.load(Ordering::SeqCst))
+    }
+
+    /// Server slots with a share of `share`, within the engine's total.
+    fn server_slots_of(&self, share: usize) -> ServerSlots {
         let total = Arc::clone(&self.servers.lock().unwrap_or_else(PoisonError::into_inner));
         ServerSlots::new(
             total,
-            self.server_share.load(Ordering::SeqCst),
+            share,
             Duration::from_millis(self.server_wait_ms.load(Ordering::SeqCst)),
         )
+    }
+
+    /// The senders' client: the proxy's own connector (destination policy,
+    /// upstream proxy, server verification), with its own server share.
+    fn send_client(&self) -> SendClient {
+        self.send_client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| {
+                client_builder().build(UpstreamConnector::new(
+                    Arc::clone(&self.upstream),
+                    self.server_slots_of(MAX_SEND_SERVER_CONNECTIONS),
+                ))
+            })
+            .clone()
     }
 
     fn lock_listeners(&self) -> MutexGuard<'_, HashMap<String, Running>> {
@@ -292,6 +321,8 @@ impl ProxyEngine {
                 servers: Mutex::new(Arc::new(Semaphore::new(MAX_SERVER_CONNECTIONS))),
                 server_share: AtomicUsize::new(MAX_SERVER_PER_LISTENER),
                 server_wait_ms: AtomicU64::new(millis(SERVER_WAIT)),
+                sends: Arc::new(Semaphore::new(MAX_SENDS_IN_FLIGHT)),
+                send_client: Mutex::new(None),
             }),
         };
         (engine, accept_rx)
@@ -555,6 +586,29 @@ impl ProxyEngine {
         self.inner.checks.register(nonce)
     }
 
+    /// Sends one request (Repeater, Intruder) the way a proxied request
+    /// goes out: through the engine's upstream connector, so a refused
+    /// destination, a failed lookup, the upstream proxy and the server's
+    /// certificate check behave exactly as for a device's request. Only
+    /// `req.target` names the server. At most [`MAX_SENDS_IN_FLIGHT`] run
+    /// at once over the engine; the slot is taken when this is called, so
+    /// one more call is [`SendError::Busy`] at once. With `record` the
+    /// exchange becomes a flow with `req.origin`.
+    pub fn send(
+        &self,
+        req: SendRequest,
+    ) -> impl Future<Output = Result<SendResult, SendError>> + Send + 'static + use<> {
+        let permit = Arc::clone(&self.inner.sends).try_acquire_owned().ok();
+        let client = permit.as_ref().map(|_| self.inner.send_client());
+        let store = Arc::clone(&self.inner.store);
+        async move {
+            let (Some(_permit), Some(client)) = (permit, client) else {
+                return Err(SendError::Busy);
+            };
+            sender::send(client, store, req).await
+        }
+    }
+
     /// Allows destinations on this computer's loopback (off by default;
     /// for tests and local development servers). The engine's own ports,
     /// the unspecified and the link-local addresses stay refused.
@@ -643,6 +697,12 @@ impl ProxyEngine {
         self.inner
             .server_wait_ms
             .store(millis(wait), Ordering::SeqCst);
+        // The senders' client takes the new limits when next made.
+        *self
+            .inner
+            .send_client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Test knob: how long a server may stay silent after the proxy last

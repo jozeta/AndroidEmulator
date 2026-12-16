@@ -484,7 +484,7 @@ impl Target {
     }
 }
 
-fn headers_of(map: &http::HeaderMap) -> Vec<Header> {
+pub(crate) fn headers_of(map: &http::HeaderMap) -> Vec<Header> {
     map.iter()
         .map(|(name, value)| Header {
             name: name.as_str().to_string(),
@@ -520,7 +520,7 @@ fn with_authority(uri: &http::Uri, authority: &str) -> Option<http::Uri> {
 }
 
 /// `host:port` for a URI authority (IPv6 in brackets).
-fn authority_text(host: &str, port: u16) -> String {
+pub(crate) fn authority_text(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
@@ -562,7 +562,7 @@ fn error_kind(err: &(dyn StdError + 'static)) -> ErrorKind {
 }
 
 /// An error and its causes, one line (no request data in it).
-fn error_text(err: &(dyn StdError + 'static)) -> String {
+pub(crate) fn error_text(err: &(dyn StdError + 'static)) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
     while let Some(e) = cur {
@@ -1940,7 +1940,7 @@ fn request_text(method: &str, path: &str, headers: &[Header], authority: Option<
 
 /// The reason phrase a response came with (the canonical one unless the
 /// server sent its own).
-fn reason_of(parts: &http::response::Parts) -> String {
+pub(crate) fn reason_of(parts: &http::response::Parts) -> String {
     match parts.extensions.get::<hyper::ext::ReasonPhrase>() {
         Some(r) => String::from_utf8_lossy(r.as_bytes()).into_owned(),
         None => parts.status.canonical_reason().unwrap_or("").to_string(),
@@ -1949,7 +1949,7 @@ fn reason_of(parts: &http::response::Parts) -> String {
 
 /// Drops the hop-by-hop headers and every header the `Connection` values
 /// name (RFC 9110 7.6.1).
-fn without_hop_by_hop(headers: Vec<Header>) -> Vec<Header> {
+pub(crate) fn without_hop_by_hop(headers: Vec<Header>) -> Vec<Header> {
     let named: Vec<String> = headers
         .iter()
         .filter(|h| h.name.eq_ignore_ascii_case("connection"))
@@ -2066,7 +2066,7 @@ fn keep_framing(original: &HeaderMap, headers: &mut Vec<Header>) {
 
 /// Headers checked by the edit parser, as a map (`None` if one isn't
 /// valid after all).
-fn header_map(headers: &[Header]) -> Option<HeaderMap> {
+pub(crate) fn header_map(headers: &[Header]) -> Option<HeaderMap> {
     let mut map = HeaderMap::with_capacity(headers.len());
     for h in headers {
         let name = HeaderName::from_bytes(h.name.as_bytes()).ok()?;
@@ -2086,7 +2086,7 @@ fn with_target(uri: &http::Uri, target: &str) -> Option<http::Uri> {
 
 /// The `Host` the client sends for `uri` (as hyper-util sets it: the port
 /// only when it isn't the scheme's default).
-fn sent_host(uri: &http::Uri) -> Option<String> {
+pub(crate) fn sent_host(uri: &http::Uri) -> Option<String> {
     let host = uri.host()?;
     let default = if uri.scheme_str() == Some("https") {
         443

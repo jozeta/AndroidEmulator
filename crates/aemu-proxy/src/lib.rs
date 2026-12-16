@@ -30,6 +30,7 @@ mod har;
 mod intercept;
 mod raw;
 mod rules;
+mod sender;
 mod session;
 mod spill;
 mod store;
@@ -70,6 +71,10 @@ pub use rules::{
     BODY_RULES_SKIPPED_STREAMING_REQUEST, BODY_RULES_SKIPPED_ZSTD, BodySkip, EditableMessage,
     MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME, MAX_RULE_OUTPUT, MAX_RULES, MatchMode,
     Rule, RuleError, RuleOutcome, RuleSet, RuleSide, RuleTarget, ScopeFn, presets, rule_body,
+};
+pub use sender::{
+    DEFAULT_SEND_TIMEOUT, MAX_SEND_TIMEOUT, MAX_SENDS_IN_FLIGHT, SendError, SendRequest,
+    SendResult, SendTarget,
 };
 pub use session::{
     FlowRecord, LoadReport, SESSION_FORMAT, SESSION_VERSION, SessionError, load_session,
