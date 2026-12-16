@@ -64,8 +64,8 @@ pub use raw::{
 };
 pub use rules::{
     EditableMessage, MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME, MAX_RULE_OUTPUT,
-    MAX_RULES, MatchMode, Rule, RuleError, RuleSet, RuleSide, RuleTarget, ScopeFn, presets,
-    rule_body,
+    MAX_RULES, MatchMode, Rule, RuleError, RuleOutcome, RuleSet, RuleSide, RuleTarget, ScopeFn,
+    presets, rule_body,
 };
 pub use session::{
     FlowRecord, LoadReport, SESSION_FORMAT, SESSION_VERSION, SessionError, load_session,

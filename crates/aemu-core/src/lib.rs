@@ -59,13 +59,13 @@ pub use aemu_proxy::{
     render_response_head, shell_quote, tls_rejected_label, to_curl, to_curl_checked,
     validate_headers,
 };
-/// Session files, for the UI's tests (a read-only store); the app itself
-/// saves and loads them through `ProxyCommand`.
 pub use aemu_proxy::{
     EditableMessage, MAX_PATTERN_CHARS, MAX_REPLACEMENT_CHARS, MAX_RULE_NAME, MAX_RULE_OUTPUT,
-    MAX_RULES, MatchMode, Rule, RuleError, RuleSet, RuleSide, RuleTarget, ScopeFn, presets,
-    rule_body,
+    MAX_RULES, MatchMode, Rule, RuleError, RuleOutcome, RuleSet, RuleSide, RuleTarget, ScopeFn,
+    presets, rule_body,
 };
+/// Session files, for the UI's tests (a read-only store); the app itself
+/// saves and loads them through `ProxyCommand`.
 pub use aemu_proxy::{LoadReport, SessionError, load_session, save_session};
 pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,

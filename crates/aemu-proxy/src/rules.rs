@@ -12,13 +12,14 @@
 use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::flow::{FlowSummary, Header};
 use crate::raw::{
-    HOP_BY_HOP, MAX_EDIT_BODY, fix_framing, fix_request_framing, parse_request_head,
+    HOP_BY_HOP, MAX_EDIT_BODY, fix_request_framing, fix_response_framing, parse_request_head,
     parse_response_head, validate_headers,
 };
 
@@ -32,6 +33,11 @@ pub const MAX_REPLACEMENT_CHARS: usize = 4096;
 pub const MAX_RULE_OUTPUT: usize = 2 * 1024 * 1024;
 /// The longest rule name, in characters.
 pub const MAX_RULE_NAME: usize = 60;
+
+/// Time one rule may spend on one message.
+const RULE_BUDGET: Duration = Duration::from_millis(100);
+/// Time all rules together may spend on one message.
+const TOTAL_BUDGET: Duration = Duration::from_millis(250);
 
 /// Compiled automaton size limit (also the lazy DFA's cache limit).
 const REGEX_LIMIT: usize = 1 << 20;
@@ -163,8 +169,13 @@ impl fmt::Debug for RuleSet {
     }
 }
 
-fn is_hop_by_hop(name: &str) -> bool {
-    HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
+/// Headers no rule may add, alter or remove: connection-level headers,
+/// framing (`Content-Length`, `Transfer-Encoding`) and the destination
+/// (`Host`).
+fn is_protected(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("host")
+        || HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
 }
 
 fn trim_blanks(bytes: &[u8]) -> &[u8] {
@@ -183,7 +194,7 @@ fn parse_header_line(line: &[u8]) -> Option<Header> {
     let colon = line.iter().position(|&b| b == b':')?;
     let name = std::str::from_utf8(line.get(..colon)?).ok()?;
     let value = trim_blanks(line.get(colon + 1..)?);
-    if is_hop_by_hop(name) {
+    if is_protected(name) {
         return None;
     }
     let h = Header {
@@ -214,8 +225,8 @@ fn compile_one(rule: &Rule) -> Result<Action, String> {
         return parse_header_line(rule.replace.as_bytes())
             .map(Action::Add)
             .ok_or_else(|| {
-                "the header must look like `Name: value` (a valid name and value, not a \
-                 connection-level header)"
+                "the header must look like `Name: value` (a valid name and value; not \
+                 Host, Content-Length, Transfer-Encoding or another connection-level header)"
                     .to_string()
             });
     }
@@ -284,38 +295,81 @@ impl RuleSet {
             .any(|r| r.side == side && r.target == RuleTarget::Body)
     }
 
-    /// Applies the enabled rules for `side`, in order; returns the indexes
-    /// of the rules that changed the message.
+    /// Applies the enabled rules for `side`, in order, within a time budget
+    /// (100 ms per rule, 250 ms in all). A rule over budget has its change
+    /// dropped and the remaining rules are not run (`timed_out`). When
+    /// anything changed and the body is known, framing is recomputed from
+    /// the final body (rules never set it themselves).
     pub fn apply(
         &self,
         side: RuleSide,
         flow: &FlowSummary,
         msg: &mut EditableMessage,
-    ) -> Vec<usize> {
-        let mut changed = Vec::new();
+    ) -> RuleOutcome {
+        let mut out = RuleOutcome::default();
+        let total = Instant::now() + TOTAL_BUDGET;
         for r in self.rules.iter().filter(|r| r.side == side) {
             if r.scoped && !(self.scope)(r.index, flow) {
                 continue;
             }
-            let did = match (&r.action, r.target) {
+            let now = Instant::now();
+            if now >= total {
+                out.timed_out = true;
+                break;
+            }
+            let deadline = (now + RULE_BUDGET).min(total);
+            let step = match (&r.action, r.target) {
                 (Action::Add(h), _) => add_header(msg, h),
                 (Action::Replace { re, with, expand }, RuleTarget::StartLine) => {
-                    start_line(side, msg, re, with, *expand)
+                    start_line(side, msg, re, with, *expand, deadline)
                 }
                 (Action::Replace { re, with, expand }, RuleTarget::HeaderLine) => {
-                    header_lines(msg, re, with, *expand)
+                    header_lines(msg, re, with, *expand, deadline)
                 }
                 (Action::Replace { re, with, expand }, RuleTarget::Body) => {
-                    body(side, msg, re, with, *expand)
+                    body(msg, re, with, *expand, deadline)
                 }
-                (Action::Replace { .. }, RuleTarget::AddHeader) => false,
+                (Action::Replace { .. }, RuleTarget::AddHeader) => Step::Same,
             };
-            if did {
-                changed.push(r.index);
+            match step {
+                Step::Same => {}
+                Step::Changed => out.changed.push(r.index),
+                Step::TimedOut => {
+                    out.timed_out = true;
+                    break;
+                }
             }
         }
-        changed
+        if !out.changed.is_empty() {
+            refresh_framing(side, msg);
+        }
+        out
     }
+}
+
+/// What `apply` did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleOutcome {
+    /// The rules (by index) that changed the message.
+    pub changed: Vec<usize>,
+    /// A rule went over its time budget: its change was dropped and the
+    /// rules after it were not run.
+    pub timed_out: bool,
+}
+
+/// One rule's result on a message.
+enum Step {
+    Same,
+    Changed,
+    TimedOut,
+}
+
+/// Why a replacement was abandoned.
+enum Stop {
+    /// The output would pass [`MAX_RULE_OUTPUT`].
+    Cap,
+    /// The deadline passed.
+    Time,
 }
 
 /// Appends within [`MAX_RULE_OUTPUT`]; `false` when it would pass the cap.
@@ -327,51 +381,85 @@ fn push_capped(out: &mut Vec<u8>, bytes: &[u8]) -> bool {
     true
 }
 
-/// Replaces every match. `None` when nothing matched or the output would
-/// pass [`MAX_RULE_OUTPUT`] (checked as it grows, so an empty pattern over a
-/// large body can't allocate beyond the cap).
-fn replace_all(re: &Regex, hay: &[u8], with: &[u8], expand: bool) -> Option<Vec<u8>> {
+/// Replaces every match. `Ok(None)` when nothing matched. The output is
+/// capped as it grows (an empty-matching pattern over a large body can't
+/// allocate beyond the cap) and the clock is checked between matches: one
+/// search is linear, but iterating all matches can be quadratic.
+fn replace_all(
+    re: &Regex,
+    hay: &[u8],
+    with: &[u8],
+    expand: bool,
+    deadline: Instant,
+) -> Result<Option<Vec<u8>>, Stop> {
     let mut out: Vec<u8> = Vec::new();
     let mut last = 0usize;
     let mut any = false;
+    let cap = |ok: bool| if ok { Ok(()) } else { Err(Stop::Cap) };
+    let gap = |from: usize, to: usize| hay.get(from..to).ok_or(Stop::Cap);
     if expand {
         let mut piece = Vec::new();
         for caps in re.captures_iter(hay) {
-            let m = caps.get(0)?;
-            any = true;
-            if !push_capped(&mut out, hay.get(last..m.start())?) {
-                return None;
+            if Instant::now() >= deadline {
+                return Err(Stop::Time);
             }
+            let Some(m) = caps.get(0) else { continue };
+            any = true;
+            cap(push_capped(&mut out, gap(last, m.start())?))?;
             piece.clear();
             caps.expand(with, &mut piece);
-            if !push_capped(&mut out, &piece) {
-                return None;
-            }
+            cap(push_capped(&mut out, &piece))?;
             last = m.end();
         }
     } else {
         for m in re.find_iter(hay) {
-            any = true;
-            if !push_capped(&mut out, hay.get(last..m.start())?) || !push_capped(&mut out, with) {
-                return None;
+            if Instant::now() >= deadline {
+                return Err(Stop::Time);
             }
+            any = true;
+            cap(push_capped(&mut out, gap(last, m.start())?))?;
+            cap(push_capped(&mut out, with))?;
             last = m.end();
         }
     }
-    if !any || !push_capped(&mut out, hay.get(last..)?) {
-        return None;
+    if !any {
+        return Ok(None);
     }
-    Some(out)
+    cap(push_capped(&mut out, gap(last, hay.len())?))?;
+    Ok(Some(out))
 }
 
-fn add_header(msg: &mut EditableMessage, h: &Header) -> bool {
+/// Maps an abandoned replacement to the rule's step (nothing applies).
+fn stopped(stop: Stop) -> Step {
+    match stop {
+        Stop::Cap => Step::Same,
+        Stop::Time => Step::TimedOut,
+    }
+}
+
+fn add_header(msg: &mut EditableMessage, h: &Header) -> Step {
     let mut headers = msg.headers.clone();
     headers.push(h.clone());
     if validate_headers(&headers).is_err() {
-        return false;
+        return Step::Same;
     }
     msg.headers = headers;
-    true
+    Step::Changed
+}
+
+/// The method of a request line, or the status of a status line.
+fn start_word(line: &str, index: usize) -> &str {
+    line.split(' ').nth(index).unwrap_or("")
+}
+
+/// Methods whose responses carry no body, or that open a tunnel.
+fn is_head_or_connect(method: &str) -> bool {
+    method.eq_ignore_ascii_case("HEAD") || method.eq_ignore_ascii_case("CONNECT")
+}
+
+/// Statuses that never have a body.
+fn is_bodyless_status(status: u16) -> bool {
+    status < 200 || status == 204 || status == 304
 }
 
 fn start_line(
@@ -380,29 +468,47 @@ fn start_line(
     re: &Regex,
     with: &[u8],
     expand: bool,
-) -> bool {
-    let Some(out) = replace_all(re, msg.start_line.as_bytes(), with, expand) else {
-        return false;
+    deadline: Instant,
+) -> Step {
+    let out = match replace_all(re, msg.start_line.as_bytes(), with, expand, deadline) {
+        Ok(Some(out)) => out,
+        Ok(None) => return Step::Same,
+        Err(stop) => return stopped(stop),
     };
     let Ok(text) = String::from_utf8(out) else {
-        return false;
+        return Step::Same;
     };
-    if text == msg.start_line {
-        return false;
+    // Exactly one line: no CR, LF, NUL or other control character, so a
+    // result can't carry header lines.
+    if text == msg.start_line || text.chars().any(char::is_control) {
+        return Step::Same;
     }
     let head = format!("{text}\r\n\r\n");
     let valid = match side {
-        RuleSide::Request => parse_request_head(&head).is_ok(),
-        RuleSide::Response => parse_response_head(&head).is_ok(),
+        RuleSide::Request => parse_request_head(&head).is_ok_and(|new| {
+            // Origin-form only (the parser refuses absolute targets); never
+            // turn a request into or out of HEAD or CONNECT.
+            is_head_or_connect(&new.method) == is_head_or_connect(start_word(&msg.start_line, 0))
+        }),
+        RuleSide::Response => parse_response_head(&head).is_ok_and(|new| {
+            let old: u16 = start_word(&msg.start_line, 1).parse().unwrap_or(200);
+            is_bodyless_status(new.status) == is_bodyless_status(old)
+        }),
     };
     if !valid {
-        return false;
+        return Step::Same;
     }
     msg.start_line = text;
-    true
+    Step::Changed
 }
 
-fn header_lines(msg: &mut EditableMessage, re: &Regex, with: &[u8], expand: bool) -> bool {
+fn header_lines(
+    msg: &mut EditableMessage,
+    re: &Regex,
+    with: &[u8],
+    expand: bool,
+    deadline: Instant,
+) -> Step {
     let mut next = Vec::with_capacity(msg.headers.len());
     let mut changed = false;
     for h in &msg.headers {
@@ -410,8 +516,13 @@ fn header_lines(msg: &mut EditableMessage, re: &Regex, with: &[u8], expand: bool
         line.extend_from_slice(h.name.as_bytes());
         line.extend_from_slice(b": ");
         line.extend_from_slice(&h.value);
-        match replace_all(re, &line, with, expand) {
-            Some(out) if out != line => {
+        match replace_all(re, &line, with, expand, deadline) {
+            Ok(Some(out)) if out != line => {
+                // Framing, the destination and connection headers are never
+                // altered or removed by a rule.
+                if is_protected(&h.name) {
+                    return Step::Same;
+                }
                 changed = true;
                 if out.is_empty() {
                     continue;
@@ -419,56 +530,79 @@ fn header_lines(msg: &mut EditableMessage, re: &Regex, with: &[u8], expand: bool
                 match parse_header_line(&out) {
                     Some(new) => next.push(new),
                     // One invalid result drops the whole rule's change.
-                    None => return false,
+                    None => return Step::Same,
                 }
             }
-            _ => next.push(h.clone()),
+            Ok(_) => next.push(h.clone()),
+            Err(stop) => return stopped(stop),
         }
     }
     if !changed || validate_headers(&next).is_err() {
-        return false;
+        return Step::Same;
     }
     msg.headers = next;
-    true
+    Step::Changed
 }
 
-fn body(side: RuleSide, msg: &mut EditableMessage, re: &Regex, with: &[u8], expand: bool) -> bool {
+fn body(
+    msg: &mut EditableMessage,
+    re: &Regex,
+    with: &[u8],
+    expand: bool,
+    deadline: Instant,
+) -> Step {
     let Some(raw) = msg.body.as_deref() else {
-        return false;
+        return Step::Same;
     };
-    let enc_header = msg
+    let mut encodings = msg
         .headers
         .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("content-encoding"));
+        .filter(|h| h.name.eq_ignore_ascii_case("content-encoding"));
+    let first = encodings.next();
+    // Two Content-Encoding headers are ambiguous: leave the body alone.
+    if encodings.next().is_some() {
+        return Step::Same;
+    }
     // A header that isn't UTF-8 can't name a known encoding.
-    let encoding = match enc_header {
+    let encoding = match first {
         Some(h) => match std::str::from_utf8(&h.value) {
             Ok(v) => Some(v),
-            Err(_) => return false,
+            Err(_) => return Step::Same,
         },
         None => None,
     };
     let Some(text) = rule_body(encoding, raw) else {
-        return false;
+        return Step::Same;
     };
-    let Some(out) = replace_all(re, &text, with, expand) else {
-        return false;
+    let out = match replace_all(re, &text, with, expand, deadline) {
+        Ok(Some(out)) if out != text => out,
+        Ok(_) => return Step::Same,
+        Err(stop) => return stopped(stop),
     };
-    if out == text {
-        return false;
-    }
-    // The changed body goes on identity-encoded with its own length.
+    // The changed body goes on identity-encoded (framing is refreshed once
+    // all rules ran).
     msg.headers
         .retain(|h| !h.name.eq_ignore_ascii_case("content-encoding"));
+    msg.body = Some(out);
+    Step::Changed
+}
+
+/// Recomputes framing from the final body: one `Content-Length`, no
+/// `Transfer-Encoding`. Without a buffered body framing stays as it was.
+fn refresh_framing(side: RuleSide, msg: &mut EditableMessage) {
+    let Some(len) = msg.body.as_ref().map(Vec::len) else {
+        return;
+    };
     match side {
-        RuleSide::Response => fix_framing(&mut msg.headers, out.len()),
+        RuleSide::Response => {
+            let status = start_word(&msg.start_line, 1).parse().unwrap_or(200);
+            fix_response_framing(status, &mut msg.headers, len);
+        }
         RuleSide::Request => {
-            let method = msg.start_line.split(' ').next().unwrap_or("");
-            fix_request_framing(method, &mut msg.headers, out.len());
+            let method = start_word(&msg.start_line, 0).to_string();
+            fix_request_framing(&method, &mut msg.headers, len);
         }
     }
-    msg.body = Some(out);
-    true
 }
 
 /// The body as bytes for rules: identity, gzip or deflate, decoded to at
@@ -478,8 +612,13 @@ pub fn rule_body(encoding: Option<&str>, raw: &[u8]) -> Option<Vec<u8>> {
     let enc = encoding.map_or("", str::trim).to_ascii_lowercase();
     let cap = MAX_EDIT_BODY as u64 + 1;
     let out = match enc.as_str() {
-        "" | "identity" => raw.to_vec(),
-        "gzip" | "x-gzip" => read_capped(flate2::read::GzDecoder::new(raw), cap)?,
+        "" | "identity" => {
+            if raw.len() > MAX_EDIT_BODY {
+                return None;
+            }
+            raw.to_vec()
+        }
+        "gzip" | "x-gzip" => read_capped(flate2::read::MultiGzDecoder::new(raw), cap)?,
         "deflate" => {
             // HTTP deflate is zlib-wrapped; some servers send a raw stream.
             read_capped(flate2::read::ZlibDecoder::new(raw), cap)
@@ -656,7 +795,7 @@ mod tests {
             "$1",
         )]);
         let mut m = req(vec![], Some(b"a.c abc a.c"));
-        let changed = set.apply(RuleSide::Request, &summary("x"), &mut m);
+        let changed = set.apply(RuleSide::Request, &summary("x"), &mut m).changed;
         assert_eq!(changed, vec![0]);
         assert_eq!(m.body.as_deref(), Some(&b"$1 abc $1"[..]));
     }
@@ -685,7 +824,7 @@ mod tests {
             "",
         )]);
         let mut m = req(vec![h("A", "1"), h("X-Drop", "yes"), h("B", "2")], None);
-        let changed = set.apply(RuleSide::Request, &summary("x"), &mut m);
+        let changed = set.apply(RuleSide::Request, &summary("x"), &mut m).changed;
         assert_eq!(changed, vec![0]);
         assert_eq!(m.headers, vec![h("A", "1"), h("B", "2")]);
     }
@@ -700,7 +839,7 @@ mod tests {
             "X-Test:  hello ",
         )]);
         let mut m = res(vec![h("A", "1")], None);
-        let changed = set.apply(RuleSide::Response, &summary("x"), &mut m);
+        let changed = set.apply(RuleSide::Response, &summary("x"), &mut m).changed;
         assert_eq!(changed, vec![0]);
         assert_eq!(value(&m, "x-test"), Some(&b"hello"[..]));
     }
@@ -716,7 +855,7 @@ mod tests {
                 repl,
             )]);
             let mut m = req(vec![h("A", "1")], None);
-            let changed = set.apply(RuleSide::Request, &summary("x"), &mut m);
+            let changed = set.apply(RuleSide::Request, &summary("x"), &mut m).changed;
             assert!(changed.is_empty(), "{repl:?}");
             assert_eq!(m.headers, vec![h("A", "1")]);
         }
@@ -732,7 +871,10 @@ mod tests {
             "PUT",
         )]);
         let mut m = req(vec![], None);
-        assert_eq!(ok.apply(RuleSide::Request, &summary("x"), &mut m), vec![0]);
+        assert_eq!(
+            ok.apply(RuleSide::Request, &summary("x"), &mut m).changed,
+            vec![0]
+        );
         assert_eq!(m.start_line, "PUT /a HTTP/1.1");
 
         let bad = compile(&[rule(
@@ -745,6 +887,7 @@ mod tests {
         let mut m = req(vec![], None);
         assert!(
             bad.apply(RuleSide::Request, &summary("x"), &mut m)
+                .changed
                 .is_empty()
         );
         assert_eq!(m.start_line, "POST /a HTTP/1.1");
@@ -758,7 +901,9 @@ mod tests {
         )]);
         let mut m = res(vec![], None);
         assert_eq!(
-            status.apply(RuleSide::Response, &summary("x"), &mut m),
+            status
+                .apply(RuleSide::Response, &summary("x"), &mut m)
+                .changed,
             vec![0]
         );
         assert_eq!(m.start_line, "HTTP/1.1 404 Not Found");
@@ -797,7 +942,7 @@ mod tests {
             ],
             Some(&gz(b"a secret here")),
         );
-        let changed = set.apply(RuleSide::Response, &summary("x"), &mut m);
+        let changed = set.apply(RuleSide::Response, &summary("x"), &mut m).changed;
         assert_eq!(changed, vec![0]);
         assert_eq!(m.body.as_deref(), Some(&b"a public here"[..]));
         assert!(value(&m, "content-encoding").is_none());
@@ -818,6 +963,7 @@ mod tests {
             let before = m.clone();
             assert!(
                 set.apply(RuleSide::Response, &summary("x"), &mut m)
+                    .changed
                     .is_empty()
             );
             assert_eq!(m.body, before.body);
@@ -903,6 +1049,7 @@ mod tests {
         let mut m = req(vec![], Some(&vec![b'a'; 600]));
         assert!(
             set.apply(RuleSide::Request, &summary("x"), &mut m)
+                .changed
                 .is_empty()
         );
         assert_eq!(m.body.as_deref(), Some(&vec![b'a'; 600][..]));
@@ -917,6 +1064,7 @@ mod tests {
         let mut m = req(vec![], Some(&vec![b'a'; 100_000]));
         assert!(
             set.apply(RuleSide::Request, &summary("x"), &mut m)
+                .changed
                 .is_empty()
         );
     }
@@ -936,6 +1084,7 @@ mod tests {
         let mut m = req(vec![], Some(b"a"));
         assert!(
             set.apply(RuleSide::Request, &summary("x"), &mut m)
+                .changed
                 .is_empty()
         );
         assert_eq!(m.body.as_deref(), Some(&b"a"[..]));
@@ -956,10 +1105,12 @@ mod tests {
         let mut m = req(vec![], Some(b"a"));
         assert!(
             set.apply(RuleSide::Request, &summary("other.com"), &mut m)
+                .changed
                 .is_empty()
         );
         assert_eq!(
-            set.apply(RuleSide::Request, &summary("api.example.com"), &mut m),
+            set.apply(RuleSide::Request, &summary("api.example.com"), &mut m)
+                .changed,
             vec![0]
         );
         assert_eq!(m.body.as_deref(), Some(&b"b"[..]));
@@ -994,7 +1145,7 @@ mod tests {
         ]);
         let mut m = req(vec![], Some(b"a"));
         assert_eq!(
-            set.apply(RuleSide::Request, &summary("x"), &mut m),
+            set.apply(RuleSide::Request, &summary("x"), &mut m).changed,
             vec![0, 1]
         );
         assert_eq!(m.body.as_deref(), Some(&b"c"[..]));
@@ -1080,5 +1231,254 @@ mod tests {
         let d = format!("{r:?}");
         assert!(!d.contains("SECRET"), "{d}");
         assert!(d.contains("10"), "{d}");
+    }
+
+    #[test]
+    fn start_line_rule_cannot_inject_headers() {
+        let set = compile(&[rule(
+            RuleSide::Request,
+            RuleTarget::StartLine,
+            MatchMode::Literal,
+            "POST /a HTTP/1.1",
+            "GET / HTTP/1.1\r\nTransfer-Encoding: chunked",
+        )]);
+        let mut m = req(vec![], None);
+        assert!(
+            set.apply(RuleSide::Request, &summary("x"), &mut m)
+                .changed
+                .is_empty()
+        );
+        assert_eq!(m.start_line, "POST /a HTTP/1.1");
+        for bad in ["200 OK\r\nContent-Length: 0", "200 OK\nX: y", "200 O\u{0}K"] {
+            let set = compile(&[rule(
+                RuleSide::Response,
+                RuleTarget::StartLine,
+                MatchMode::Literal,
+                "200 OK",
+                bad,
+            )]);
+            let mut m = res(vec![], None);
+            assert!(
+                set.apply(RuleSide::Response, &summary("x"), &mut m)
+                    .changed
+                    .is_empty()
+            );
+            assert_eq!(m.start_line, "HTTP/1.1 200 OK");
+        }
+    }
+
+    #[test]
+    fn header_rule_cannot_set_content_length_or_transfer_encoding() {
+        for (find, repl) in [
+            ("(?i)^content-length:.*$", "Content-Length: 5"),
+            ("(?i)^x-a:.*$", "Content-Length: 5"),
+            ("(?i)^x-a:.*$", "Transfer-Encoding: chunked"),
+            ("(?i)^content-length:.*$", ""),
+        ] {
+            let set = compile(&[rule(
+                RuleSide::Request,
+                RuleTarget::HeaderLine,
+                MatchMode::Regex,
+                find,
+                repl,
+            )]);
+            let mut m = req(vec![h("Content-Length", "3"), h("X-A", "1")], None);
+            assert!(
+                set.apply(RuleSide::Request, &summary("x"), &mut m)
+                    .changed
+                    .is_empty()
+            );
+            assert_eq!(m.headers, vec![h("Content-Length", "3"), h("X-A", "1")]);
+        }
+        for line in [
+            "Content-Length: 5",
+            "Transfer-Encoding: x",
+            "Connection: close",
+        ] {
+            assert!(
+                RuleSet::compile(
+                    &[rule(
+                        RuleSide::Request,
+                        RuleTarget::AddHeader,
+                        MatchMode::Literal,
+                        "",
+                        line
+                    )],
+                    all()
+                )
+                .is_err(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_header_host_is_refused_at_compile() {
+        let err = RuleSet::compile(
+            &[rule(
+                RuleSide::Request,
+                RuleTarget::AddHeader,
+                MatchMode::Literal,
+                "",
+                "host: evil.example",
+            )],
+            all(),
+        )
+        .expect_err("refused");
+        assert_eq!(err[0].index, 0);
+    }
+
+    #[test]
+    fn header_rule_cannot_remove_or_change_host() {
+        for repl in ["", "Host: evil.example"] {
+            let set = compile(&[rule(
+                RuleSide::Request,
+                RuleTarget::HeaderLine,
+                MatchMode::Regex,
+                "(?i)^host:.*$",
+                repl,
+            )]);
+            let mut m = req(vec![h("Host", "a.example"), h("X", "1")], None);
+            assert!(
+                set.apply(RuleSide::Request, &summary("x"), &mut m)
+                    .changed
+                    .is_empty()
+            );
+            assert_eq!(m.headers, vec![h("Host", "a.example"), h("X", "1")]);
+        }
+    }
+
+    #[test]
+    fn framing_is_recomputed_after_a_header_change() {
+        let set = compile(&[rule(
+            RuleSide::Request,
+            RuleTarget::HeaderLine,
+            MatchMode::Regex,
+            "(?i)^x:.*$",
+            "X: 2",
+        )]);
+        let mut m = req(
+            vec![
+                h("Content-Length", "999"),
+                h("Content-Length", "1"),
+                h("Transfer-Encoding", "chunked"),
+                h("X", "1"),
+            ],
+            Some(b"abc"),
+        );
+        assert_eq!(
+            set.apply(RuleSide::Request, &summary("x"), &mut m).changed,
+            vec![0]
+        );
+        let lengths: Vec<_> = m
+            .headers
+            .iter()
+            .filter(|x| x.name.eq_ignore_ascii_case("content-length"))
+            .collect();
+        assert_eq!(lengths.len(), 1);
+        assert_eq!(lengths[0].value, b"3");
+        assert!(value(&m, "transfer-encoding").is_none());
+        // Without a buffered body framing is left as it was.
+        let mut m = req(vec![h("Content-Length", "9"), h("X", "1")], None);
+        set.apply(RuleSide::Request, &summary("x"), &mut m);
+        assert_eq!(value(&m, "content-length"), Some(&b"9"[..]));
+    }
+
+    #[test]
+    fn start_line_rule_cannot_switch_to_head_or_304() {
+        let set = compile(&[rule(
+            RuleSide::Request,
+            RuleTarget::StartLine,
+            MatchMode::Literal,
+            "POST",
+            "HEAD",
+        )]);
+        let mut m = req(vec![], None);
+        assert!(
+            set.apply(RuleSide::Request, &summary("x"), &mut m)
+                .changed
+                .is_empty()
+        );
+        assert_eq!(m.start_line, "POST /a HTTP/1.1");
+        let set = compile(&[rule(
+            RuleSide::Request,
+            RuleTarget::StartLine,
+            MatchMode::Literal,
+            "/a",
+            "http://evil.example/a",
+        )]);
+        assert!(
+            set.apply(RuleSide::Request, &summary("x"), &mut m)
+                .changed
+                .is_empty()
+        );
+        for repl in ["304 Not Modified", "204 No Content"] {
+            let set = compile(&[rule(
+                RuleSide::Response,
+                RuleTarget::StartLine,
+                MatchMode::Literal,
+                "200 OK",
+                repl,
+            )]);
+            let mut m = res(vec![], None);
+            assert!(
+                set.apply(RuleSide::Response, &summary("x"), &mut m)
+                    .changed
+                    .is_empty()
+            );
+            assert_eq!(m.start_line, "HTTP/1.1 200 OK");
+        }
+    }
+
+    #[test]
+    fn quadratic_pattern_is_stopped_by_the_time_budget() {
+        let set = compile(&[rule(
+            RuleSide::Request,
+            RuleTarget::Body,
+            MatchMode::Regex,
+            "[a-z]*0|[a-z]",
+            "x",
+        )]);
+        let body = vec![b'a'; 1024 * 1024];
+        let mut m = req(vec![], Some(&body));
+        let t = Instant::now();
+        let out = set.apply(RuleSide::Request, &summary("x"), &mut m);
+        assert!(t.elapsed().as_millis() < 1000, "{:?}", t.elapsed());
+        assert!(out.timed_out);
+        assert!(out.changed.is_empty());
+        assert_eq!(m.body.as_deref(), Some(&body[..]));
+    }
+
+    #[test]
+    fn two_content_encoding_headers_skip_body_rules() {
+        let set = compile(&[rule(
+            RuleSide::Response,
+            RuleTarget::Body,
+            MatchMode::Literal,
+            "a",
+            "b",
+        )]);
+        let mut m = res(
+            vec![
+                h("Content-Encoding", "identity"),
+                h("Content-Encoding", "gzip"),
+            ],
+            Some(b"a"),
+        );
+        assert!(
+            set.apply(RuleSide::Response, &summary("x"), &mut m)
+                .changed
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn multi_member_gzip_is_decoded_whole() {
+        let mut two = gz(b"one ");
+        two.extend(gz(b"two"));
+        assert_eq!(
+            rule_body(Some("gzip"), &two).as_deref(),
+            Some(&b"one two"[..])
+        );
     }
 }

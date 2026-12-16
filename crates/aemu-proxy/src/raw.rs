@@ -348,6 +348,16 @@ pub fn fix_framing(headers: &mut Vec<Header>, body_len: usize) {
     });
 }
 
+/// Like [`fix_framing`] for a response: an empty body of a status that
+/// carries none (1xx, 204, 304) gets no `Content-Length`.
+pub fn fix_response_framing(status: u16, headers: &mut Vec<Header>, body_len: usize) {
+    if body_len == 0 && (status < 200 || status == 204 || status == 304) {
+        drop_framing(headers);
+    } else {
+        fix_framing(headers, body_len);
+    }
+}
+
 /// Like [`fix_framing`] for a request: a zero-length body of a method that
 /// carries none (GET, HEAD, DELETE, OPTIONS, TRACE, CONNECT) gets no
 /// `Content-Length`.
