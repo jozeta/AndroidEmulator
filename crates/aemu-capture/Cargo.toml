@@ -1,0 +1,13 @@
+[package]
+name = "aemu-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+pcap-parser = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
