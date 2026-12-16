@@ -55,14 +55,17 @@ pub const PROTOCOLS: [(&str, Option<&str>); 3] = [
 ];
 
 /// The scheme dropdown: label and the `scheme:` value (`None`: any).
-pub const SCHEMES: [(&str, Option<&str>); 3] = [
+pub const SCHEMES: [(&str, Option<&str>); 4] = [
     ("Any", None),
     ("http", Some("http")),
     ("https", Some("https")),
+    ("tunnel", Some("tunnel")),
 ];
 
-/// The token new tabs start with while CONNECT tunnels are hidden.
-pub const HIDE_CONNECT: &str = "-method:connect";
+/// The token new tabs start with while decrypted tunnels are hidden
+/// (their requests are rows of their own). Rejected, refused and raw
+/// CONNECT rows never match `is:tunnel`, so they stay visible.
+pub const HIDE_TUNNELS: &str = "-is:tunnel";
 
 /// The unit of a size field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,6 +140,8 @@ pub struct Filters {
     pub status_off: Vec<&'static str>,
     pub errors: bool,
     pub tls_rejected: bool,
+    /// `-is:tunnel` is in the query.
+    pub hide_tunnels: bool,
     pub host: String,
     pub path: String,
     pub device: String,
@@ -180,6 +185,30 @@ fn bound_parts(value: &str, end: End) -> Option<(&str, &str)> {
     (!n.is_empty()).then_some((n, unit))
 }
 
+/// A size range end as a field shows it, when it can (whole number, known
+/// unit).
+fn size_bound(value: &str, end: End) -> Option<Bound> {
+    let (n, unit) = bound_parts(value, end)?;
+    Some(Bound {
+        number: n.to_string(),
+        unit: Unit::of_suffix(unit)?,
+    })
+}
+
+/// A duration range end in whole ms, when the field can show it.
+fn duration_ms(value: &str, end: End) -> Option<String> {
+    let (n, unit) = bound_parts(value, end)?;
+    match unit.to_ascii_lowercase().as_str() {
+        "" | "ms" => Some(n.to_string()),
+        "s" => n
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1000)
+            .map(|v| v.to_string()),
+        _ => None,
+    }
+}
+
 /// Reads the panel's state from `query`.
 pub fn read(query: &str) -> Filters {
     let tokens = read_tokens(query);
@@ -213,6 +242,7 @@ pub fn read(query: &str) -> Filters {
         .unwrap_or_default();
     f.errors = listed(false, "is", "error");
     f.tls_rejected = listed(false, "is", "tls-rejected");
+    f.hide_tunnels = listed(true, "is", "tunnel");
     f.host = first(false, "host").unwrap_or_default();
     f.path = first(false, "path").unwrap_or_default();
     f.device = first(false, "device").unwrap_or_default();
@@ -221,13 +251,7 @@ pub fn read(query: &str) -> Filters {
             .iter()
             .filter(|(_, t)| is(t, false, key))
             .filter_map(|(_, t)| t.as_ref())
-            .find_map(|t| {
-                let (n, unit) = bound_parts(&t.value, end)?;
-                Some(Bound {
-                    number: n.to_string(),
-                    unit: Unit::of_suffix(unit)?,
-                })
-            })
+            .find_map(|t| size_bound(&t.value, end))
     };
     f.size = [bound("size", End::Min), bound("size", End::Max)];
     f.reqsize = [bound("reqsize", End::Min), bound("reqsize", End::Max)];
@@ -236,18 +260,7 @@ pub fn read(query: &str) -> Filters {
             .iter()
             .filter(|(_, t)| is(t, false, "duration"))
             .filter_map(|(_, t)| t.as_ref())
-            .find_map(|t| {
-                let (n, unit) = bound_parts(&t.value, end)?;
-                match unit.to_ascii_lowercase().as_str() {
-                    "" | "ms" => Some(n.to_string()),
-                    "s" => n
-                        .parse::<u64>()
-                        .ok()?
-                        .checked_mul(1000)
-                        .map(|v| v.to_string()),
-                    _ => None,
-                }
-            })
+            .find_map(|t| duration_ms(&t.value, end))
     };
     f.duration = [ms(End::Min), ms(End::Max)];
     f.proto = first(false, "proto").map(|v| v.to_ascii_lowercase());
@@ -277,11 +290,10 @@ pub fn set_listed(query: &str, key: &str, negated: bool, value: &str, present: b
     let mut found = false;
     let mut first_list: Option<usize> = None;
     for (raw, t) in tokens {
-        if !is(&t, negated, key) {
+        let Some(t) = t.filter(|t| t.negated == negated && t.key == key) else {
             out.push(raw);
             continue;
-        }
-        let Some(t) = t else { continue };
+        };
         let list: Vec<String> = items(&t.value).collect();
         let has = list.contains(&value);
         found |= has;
@@ -356,7 +368,8 @@ pub fn set_size(query: &str, key: &str, end: End, bound: Option<&Bound>) -> Stri
         .filter(|b| !b.number.is_empty())
         .map(|b| format!("{}{}{}", end.op(), b.number, b.unit.suffix()))
         .unwrap_or_default();
-    replace(query, key, &value, |t| t.value.starts_with(end.op()))
+    // Only the form the field shows; `size:>=1.5m` stays as typed.
+    replace(query, key, &value, |t| size_bound(&t.value, end).is_some())
 }
 
 /// Sets one end of the duration range in ms; empty removes it.
@@ -366,7 +379,9 @@ pub fn set_duration(query: &str, end: End, ms: &str) -> String {
     } else {
         format!("{}{ms}", end.op())
     };
-    replace(query, "duration", &value, |t| t.value.starts_with(end.op()))
+    replace(query, "duration", &value, |t| {
+        duration_ms(&t.value, end).is_some()
+    })
 }
 
 /// Turns the `is:<value>` token on or off.
@@ -384,6 +399,11 @@ pub fn set_is(query: &str, value: &str, on: bool) -> String {
         tokens.push(token(false, "is", value));
     }
     tokens.join(" ")
+}
+
+/// Turns the "Hide decrypted tunnels" checkbox on (`-is:tunnel`) or off.
+pub fn set_hide_tunnels(query: &str, hide: bool) -> String {
+    set_listed(query, "is", true, "tunnel", hide)
 }
 
 /// Turns a method checkbox on (no `-method:` for it) or off.
@@ -409,35 +429,36 @@ pub fn kind_chip_on(f: &Filters, values: &[&str]) -> bool {
 }
 
 /// The query a tab starts with, and Reset filters goes back to.
-pub fn default_query(show_connect: bool) -> &'static str {
-    if show_connect { "" } else { HIDE_CONNECT }
+pub fn default_query(show_tunnels: bool) -> &'static str {
+    if show_tunnels { "" } else { HIDE_TUNNELS }
 }
 
 /// Whether `query` is the one a tab starts with (Reset filters has
 /// nothing to do).
-pub fn is_default(query: &str, show_connect: bool) -> bool {
+pub fn is_default(query: &str, show_tunnels: bool) -> bool {
     let (a, b) = (
         query_tokens(query),
-        query_tokens(default_query(show_connect)),
+        query_tokens(default_query(show_tunnels)),
     );
     a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
-/// The number of filter tokens, not counting the token that hides CONNECT
-/// tunnels by default.
-pub fn active_count(query: &str, show_connect: bool) -> usize {
+/// The number of filter tokens, not counting the token that hides
+/// decrypted tunnels by default.
+pub fn active_count(query: &str, show_tunnels: bool) -> usize {
     query_tokens(query)
         .iter()
-        .filter(|t| show_connect || !t.eq_ignore_ascii_case(HIDE_CONNECT))
+        .filter(|t| show_tunnels || !t.eq_ignore_ascii_case(HIDE_TUNNELS))
         .count()
 }
 
-/// The line under the table while CONNECT tunnels are hidden.
-pub fn connect_hidden_line(n: usize) -> String {
+/// The line under the table while decrypted tunnels are hidden (a Show
+/// link follows it).
+pub fn tunnels_hidden_line(n: usize) -> String {
     if n == 1 {
-        "1 CONNECT tunnel hidden".to_string()
+        "1 decrypted tunnel hidden ·".to_string()
     } else {
-        format!("{n} CONNECT tunnels hidden")
+        format!("{n} decrypted tunnels hidden ·")
     }
 }
 
@@ -581,17 +602,55 @@ mod tests {
     }
 
     #[test]
-    fn connect_default_count_and_line() {
-        assert_eq!(default_query(false), "-method:connect");
+    fn tunnel_default_count_and_line() {
+        assert_eq!(default_query(false), "-is:tunnel");
         assert_eq!(default_query(true), "");
-        assert_eq!(active_count("-method:connect", false), 0);
-        assert_eq!(active_count("-method:connect", true), 1);
-        assert_eq!(active_count("-method:connect host:a kind:css", false), 2);
-        assert!(is_default(" -METHOD:connect ", false));
-        assert!(!is_default("-method:connect", true));
+        assert_eq!(active_count("-is:tunnel", false), 0);
+        assert_eq!(active_count("-is:tunnel", true), 1);
+        assert_eq!(active_count("-is:tunnel host:a kind:css", false), 2);
+        assert!(is_default(" -IS:tunnel ", false));
+        assert!(!is_default("-is:tunnel", true));
         assert!(is_default("", true));
-        assert!(!is_default("host:a -method:connect", false));
-        assert_eq!(connect_hidden_line(1), "1 CONNECT tunnel hidden");
-        assert_eq!(connect_hidden_line(3), "3 CONNECT tunnels hidden");
+        assert!(!is_default("host:a -is:tunnel", false));
+        assert_eq!(tunnels_hidden_line(1), "1 decrypted tunnel hidden ·");
+        assert_eq!(tunnels_hidden_line(3), "3 decrypted tunnels hidden ·");
+        // The checkbox has its own token; CONNECT is a method like the others.
+        let f = read("-is:tunnel");
+        assert!(f.hide_tunnels);
+        assert!(f.methods_off.is_empty(), "CONNECT is on by default");
+        assert!(!read("is:tunnel").hide_tunnels);
+        assert_eq!(set_hide_tunnels("host:a", true), "host:a -is:tunnel");
+        assert_eq!(set_hide_tunnels("-is:tunnel host:a", false), "host:a");
+        assert_eq!(set_hide_tunnels("-is:tunnel", true), "-is:tunnel");
+        // The TLS rejected checkbox keeps the tunnel token.
+        assert_eq!(
+            set_is("-is:tunnel", "tls-rejected", true),
+            "-is:tunnel is:tls-rejected"
+        );
+        assert_eq!(set_is("-is:tunnel is:error", "error", false), "-is:tunnel");
+    }
+
+    #[test]
+    fn range_fields_leave_forms_they_cant_show() {
+        let b = Bound {
+            number: "2".into(),
+            unit: Unit::Kb,
+        };
+        assert_eq!(
+            set_size("size:>=1.5m", "size", End::Min, Some(&b)),
+            "size:>=1.5m size:>=2k"
+        );
+        assert_eq!(
+            set_size("size:>=1.5m", "size", End::Min, None),
+            "size:>=1.5m"
+        );
+        assert_eq!(
+            set_duration("duration:>=2.5s", End::Min, "9"),
+            "duration:>=2.5s duration:>=9"
+        );
+        assert_eq!(
+            set_duration("duration:>=2s x", End::Min, "9"),
+            "duration:>=9 x"
+        );
     }
 }

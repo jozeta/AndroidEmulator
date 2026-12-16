@@ -93,7 +93,7 @@ crates/aemu-sqlite    read-only, capped SQLite access to a pulled database copy 
 crates/aemu-certs     certificate identities (M3a): `CertStore` (create, rename, rotate, revoke, remove, `issuer`), CA generation with `rcgen`, keys only in the `KeyStore` (`put_new`), `subject_hash_old`
 crates/aemu-capture   pcap and pcapng summaries (M3a): conversations and DNS queries (`summarize`, `parse_packet`, `parse_dns`); hostile input, capped, no indexing (`clippy::indexing_slicing` denied)
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
-crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer and researcher tabs (app detail, logcat and `logquery_bar.rs`, processes, files, `viewer.rs`, `find.rs`, `database.rs` the SQLite browser, shell and terminal, adb, `clipboard.rs`), `pickers.rs` file dialogs)
+crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer and researcher tabs (app detail, logcat and `logquery_bar.rs`, processes, files, `viewer.rs`, `find.rs`, `database.rs` the SQLite browser, shell and terminal, adb, `clipboard.rs`, traffic with `traffic_filters.rs` (the Filters panel's query edits) and `highlight.rs` (body syntax colours)), `pickers.rs` file dialogs)
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)
 docs/superpowers/     design specs and implementation plans
 ```

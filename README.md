@@ -346,11 +346,13 @@ PUT, PATCH, DELETE, HEAD, OPTIONS and CONNECT), `status:404`, `status:4xx` or `s
 response), `kind:` (`html`, `script`, `css`, `image`, `font`, `media`, `json`, `xml`, `doc`,
 `binary`, `other`, or a list such as `kind:html,css`), `size:` (response) and `reqsize:` (request)
 with `>`, `>=`, `<`, `<=` or `=` and `b`, `k`/`kb` or `m`/`mb` (`size:>100k`), `duration:` in `ms` or
-`s` (`duration:>500`; a request still waiting never matches), `scheme:http` or `https`, `proto:h1`,
-`h2` or `quic`, `device:`, `package:`, `type:`, `is:error`, `is:tls-rejected`, `-` to leave rows out,
+`s` (`duration:>500`; a request still waiting never matches), `scheme:http`, `https` or `tunnel` (a
+tunnel passed on without being inspected), `proto:h1`, `h2` or `quic`, `device:`, `package:`, `type:`,
+`is:error`, `is:tls-rejected`, `is:tunnel` (a CONNECT tunnel whose TLS was decrypted), `-` to leave rows out,
 quotes for values with spaces, and bare words that match the URL; a token it can't use is named under
 the field in red and the rest still applies. **Filters** under the field opens a panel that does the
-same with clicks: **Methods** checkboxes (unticking one adds `-method:<name>`), **Kind** chips (All,
+same with clicks: **Methods** checkboxes (unticking one adds `-method:<name>`) and **Hide decrypted
+tunnels**, **Kind** chips (All,
 HTML, Scripts, CSS, Images, Fonts, Media, JSON, XML, Other), **Status** checkboxes (1xx to 5xx and No
 response, plus Errors only and TLS rejected), **Host** and **Path** search boxes, the **App** list, a
 **Device** list (with All devices ticked), **Response size** and **Request size** from and to (B, KB
@@ -358,9 +360,12 @@ or MB), **Duration** from and to in ms, and **Protocol** and **Scheme** lists. E
 changes or removes its own tokens in the filter field and reads its state back from it, so typing
 and clicking always agree; tokens it can't show stay as typed. Its title counts the filter's tokens
 ("Filters (3)"); whether it is open is remembered; **Reset filters** goes back to the filter a new
-tab starts with. CONNECT tunnels (the setup of every HTTPS connection) are hidden by default: a new
-tab starts with `-method:connect`, a line under the table says "N CONNECT tunnels hidden" with
-**Show**, and ticking or unticking **CONNECT** is remembered for new tabs. **Errors** and **TLS
+tab starts with. Decrypted tunnels (the CONNECT row of an HTTPS connection whose requests the proxy
+decrypted and shows as rows of their own) are hidden by default: a new tab starts with `-is:tunnel`,
+a line under the table says "N decrypted tunnels hidden · Show", and ticking or unticking **Hide
+decrypted tunnels** is remembered for new tabs. Every other CONNECT row stays: one the app rejected
+(TLS rejected), one the proxy refused or couldn't connect, and a tunnel passed on without being
+inspected. **Errors** and **TLS
 rejected** add or remove their token, **×** clears the filter. The tab shows this device's
 traffic; tick **All devices** for every device's. A TLS-rejected row is a connection whose app refused
 the proxy's certificate: it says "Client rejected the certificate (pinning or untrusted CA)", or on

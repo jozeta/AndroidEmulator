@@ -143,9 +143,9 @@ pub struct TrafficPrefs {
     /// unknown ones are ignored there). `None` (the default): the app's
     /// default columns. Never empty; names are `a-z`, at most 24 long.
     pub columns: Option<Vec<String>>,
-    /// Show CONNECT tunnels (default off: new tabs start with
-    /// `-method:connect`).
-    pub show_connect: bool,
+    /// Show decrypted CONNECT tunnels (default off: new tabs start with
+    /// `-is:tunnel`). Rejected, refused and raw tunnels are always shown.
+    pub show_tunnels: bool,
     /// The Filters panel is open (default closed).
     pub filters_open: bool,
 }
@@ -271,6 +271,10 @@ struct SettingsFile {
 #[derive(Serialize, Deserialize, Default)]
 struct TrafficFile {
     columns: Option<Vec<String>>,
+    show_tunnels: Option<bool>,
+    /// Older versions: hide every CONNECT row (`false`, the default
+    /// then). Read only, to migrate: `true` becomes `show_tunnels`.
+    #[serde(skip_serializing)]
     show_connect: Option<bool>,
     filters_open: Option<bool>,
 }
@@ -457,7 +461,9 @@ impl Settings {
         if let Some(t) = file.traffic {
             settings.traffic = TrafficPrefs {
                 columns: TrafficPrefs::cleaned(t.columns, &mut warnings),
-                show_connect: t.show_connect.unwrap_or(false),
+                // The old default (hide every CONNECT) becomes the new one
+                // (hide decrypted tunnels only).
+                show_tunnels: t.show_tunnels.or(t.show_connect).unwrap_or(false),
                 filters_open: t.filters_open.unwrap_or(false),
             };
         }
@@ -534,7 +540,8 @@ impl Settings {
             }),
             traffic: Some(TrafficFile {
                 columns: self.traffic.columns.clone(),
-                show_connect: Some(self.traffic.show_connect),
+                show_tunnels: Some(self.traffic.show_tunnels),
+                show_connect: None,
                 filters_open: Some(self.traffic.filters_open),
             }),
         };
@@ -682,10 +689,35 @@ mod tests {
     }
 
     #[test]
+    fn the_old_connect_choice_is_migrated() {
+        // Older versions hid every CONNECT row by default
+        // (`show_connect = false`): that becomes the new default.
+        let (s, warning) = load_text("[traffic]\nshow_connect = false\n");
+        assert_eq!(s.traffic, TrafficPrefs::default());
+        assert_eq!(warning, None);
+        // Someone who chose to see CONNECT rows sees tunnels too.
+        assert!(
+            load_text("[traffic]\nshow_connect = true\n")
+                .0
+                .traffic
+                .show_tunnels
+        );
+        // The new key wins, and only it is written.
+        let (s, _) = load_text("[traffic]\nshow_connect = true\nshow_tunnels = false\n");
+        assert!(!s.traffic.show_tunnels);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        Settings::default().save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("show_tunnels = false"), "{text}");
+        assert!(!text.contains("show_connect"), "{text}");
+    }
+
+    #[test]
     fn traffic_prefs_default_roundtrip_and_bad_columns_are_dropped() {
         let d = Settings::default().traffic;
         assert_eq!(d.columns, None, "the app's default columns");
-        assert!(!d.show_connect, "CONNECT tunnels are hidden by default");
+        assert!(!d.show_tunnels, "decrypted tunnels are hidden by default");
         assert!(!d.filters_open);
         assert_eq!(load_text("").0.traffic, d);
         let dir = tempfile::tempdir().unwrap();
@@ -693,7 +725,7 @@ mod tests {
         let s = Settings {
             traffic: TrafficPrefs {
                 columns: Some(vec!["path".into(), "status".into(), "kind".into()]),
-                show_connect: true,
+                show_tunnels: true,
                 filters_open: true,
             },
             ..Settings::default()

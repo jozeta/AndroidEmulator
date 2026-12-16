@@ -9,7 +9,7 @@
 //!   not known), `type:x` (the content type): substring, ignoring case.
 //! - `path:x`: substring of the path (with its query), ignoring case.
 //! - `method:get` (exact, ignoring case), or a list `method:get,post`
-//!   (any of them); `method:other` is any method but the nine common ones
+//!   (any of them); `method:other` is any method but the eight common ones
 //!   ([`COMMON_METHODS`]).
 //! - `status:404`, a class `status:4xx`, or `status:none` (no response).
 //! - `kind:html` or a list `kind:html,css`: the file kind ([`flow_kind`]).
@@ -17,9 +17,12 @@
 //!   `>`, `>=`, `<`, `<=` or `=` (the default), units `b`, `k`/`kb`,
 //!   `m`/`mb` (1024-based). `duration:>500` in `ms` (the default) or `s`;
 //!   a flow without a duration never matches.
-//! - `scheme:http|https`; `proto:h1|h2|quic`.
+//! - `scheme:http|https|tunnel` (`tunnel`: a CONNECT tunnel that was
+//!   relayed without being inspected); `proto:h1|h2|quic`.
 //! - `is:error` (the exchange failed in the proxy or upstream),
-//!   `is:tls-rejected` (the app refused our certificate).
+//!   `is:tls-rejected` (the app refused our certificate), `is:tunnel` (a
+//!   CONNECT tunnel whose TLS was decrypted: its requests are rows of their
+//!   own, so a new tab hides it with `-is:tunnel`; see [`is_decrypted_tunnel`]).
 //! - A leading `-` negates any token; values may be quoted:
 //!   `type:"text/html"`.
 //!
@@ -276,6 +279,7 @@ enum Test {
     Proto(Proto),
     Error,
     TlsRejected,
+    Tunnel,
 }
 
 /// A comparison of `size:`, `reqsize:` and `duration:`.
@@ -315,7 +319,19 @@ const KEYS: [&str; 14] = [
 /// The keys the filter knows (for its help).
 pub const FLOW_QUERY_KEYS: [&str; 14] = KEYS;
 /// What `is:` takes.
-pub const FLOW_IS_VALUES: [&str; 2] = ["error", "tls-rejected"];
+pub const FLOW_IS_VALUES: [&str; 3] = ["error", "tls-rejected", "tunnel"];
+
+/// Whether `s` is a CONNECT tunnel whose TLS was decrypted: it ended
+/// normally and is not a raw (uninspected) tunnel. Its requests are rows of
+/// their own, so the row adds nothing. A rejected (`TlsRejected`), refused
+/// or failed (`Error`), still open (`Pending`) or raw (scheme `tunnel`)
+/// CONNECT is never one: those rows are the only record of what happened.
+pub fn is_decrypted_tunnel(s: &FlowSummary) -> bool {
+    s.method.eq_ignore_ascii_case("connect")
+        && s.state == FlowState::Complete
+        && s.transport == Transport::Tcp
+        && !s.scheme.eq_ignore_ascii_case("tunnel")
+}
 
 /// The filter's help, made from its keys: `(example, what it does)`, one
 /// pair per key, then plain words, negation and quotes.
@@ -350,7 +366,10 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                     "duration:>500  duration:<2s".into(),
                     "how long it took, in ms or s",
                 ),
-                "scheme" => ("scheme:http".into(), "http or https"),
+                "scheme" => (
+                    "scheme:http".into(),
+                    "http, https or tunnel (relayed without being inspected)",
+                ),
                 "proto" => ("proto:h2".into(), "h1 (HTTP/1.1), h2 (HTTP/2) or quic"),
                 "device" => ("device:Pixel".into(), "text in the device's name"),
                 "package" => (
@@ -364,7 +383,7 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                         .map(|v| format!("is:{v}"))
                         .collect::<Vec<_>>()
                         .join("  "),
-                    "failed in the proxy or upstream; the app refused the proxy's certificate",
+                    "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are their own rows; new tabs hide these with -is:tunnel)",
                 ),
                 other => (format!("{other}:"), "a key"),
             };
@@ -461,6 +480,7 @@ impl Test {
             },
             Test::Error => matches!(s.state, FlowState::Error(_)),
             Test::TlsRejected => s.state == FlowState::TlsRejected,
+            Test::Tunnel => is_decrypted_tunnel(s),
         }
     }
 }
@@ -533,7 +553,8 @@ fn kind_help() -> String {
     )
 }
 
-/// The largest number `size:` and `duration:` take, before the unit.
+/// The largest amount `size:` and `duration:` take (in bytes or ms, after
+/// the unit).
 const MAX_AMOUNT: f64 = 1e15;
 
 /// A comparison and an amount: `>=1.5m`. `units` maps a lower-case unit
@@ -561,7 +582,9 @@ fn parse_amount(value: &str, units: &[(&str, u64)], help: &str) -> Result<(Cmp, 
     let unit = unit.to_ascii_lowercase();
     let mult = units.iter().find(|(u, _)| *u == unit).map(|(_, m)| *m);
     match (ok_number, mult, number.parse::<f64>()) {
-        (true, Some(mult), Ok(n)) if n <= MAX_AMOUNT => Ok((cmp, (n * mult as f64).round() as u64)),
+        (true, Some(mult), Ok(n)) if n * mult as f64 <= MAX_AMOUNT => {
+            Ok((cmp, (n * mult as f64).round() as u64))
+        }
         _ => Err(help.to_string()),
     }
 }
@@ -619,8 +642,8 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
             Test::DurationMs(cmp, n)
         }
         "scheme" => match lower.as_str() {
-            "http" | "https" => Test::Scheme(lower),
-            _ => return Err("scheme is http or https".into()),
+            "http" | "https" | "tunnel" => Test::Scheme(lower),
+            _ => return Err("scheme is http, https or tunnel".into()),
         },
         "proto" => Test::Proto(match lower.as_str() {
             "h1" => Proto::H1,
@@ -631,6 +654,7 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
         "is" => match lower.as_str() {
             "error" => Test::Error,
             "tls-rejected" => Test::TlsRejected,
+            "tunnel" => Test::Tunnel,
             _ => return Err(format!("is: is one of {}", FLOW_IS_VALUES.join(", "))),
         },
         _ => return Err("unknown key".into()),
@@ -1124,6 +1148,59 @@ mod tests {
         assert!(!q("proto:h1").matches(&r));
         assert_eq!(errs("scheme:ftp").len(), 1);
         assert_eq!(errs("proto:h3").len(), 1);
+    }
+
+    /// A CONNECT row as the proxy records it (`scheme`, `state`).
+    fn connect_row(scheme: &str, state: FlowState) -> FlowSummary {
+        let mut r = row(1, "a.test", "CONNECT", None);
+        r.scheme = scheme.into();
+        r.path = String::new();
+        r.content_type = None;
+        r.state = state;
+        r.protocol = None;
+        r
+    }
+
+    #[test]
+    fn is_tunnel_is_only_a_decrypted_tunnel() {
+        let decrypted = connect_row("https", FlowState::Complete);
+        assert!(q("is:tunnel").matches(&decrypted));
+        assert!(!q("-is:tunnel").matches(&decrypted));
+        // Rows that must never be hidden by -is:tunnel.
+        for (what, r) in [
+            ("TLS rejected", connect_row("https", FlowState::TlsRejected)),
+            ("raw tunnel", connect_row("tunnel", FlowState::Complete)),
+            (
+                "raw tunnel, failed",
+                connect_row("tunnel", FlowState::Error("x".into())),
+            ),
+            (
+                "refused",
+                connect_row("https", FlowState::Error("no".into())),
+            ),
+            ("pending", connect_row("https", FlowState::Pending)),
+            ("a request", row(1, "a", "GET", Some(200))),
+        ] {
+            assert!(!q("is:tunnel").matches(&r), "{what}");
+            assert!(q("-is:tunnel").matches(&r), "{what}");
+        }
+        let mut quic = decrypted.clone();
+        quic.transport = Transport::Udp;
+        assert!(!q("is:tunnel").matches(&quic));
+        assert!(
+            flow_query_help()
+                .iter()
+                .any(|(k, _)| k.contains("is:tunnel"))
+        );
+    }
+
+    #[test]
+    fn scheme_tunnel_and_amount_bounds() {
+        let raw = connect_row("tunnel", FlowState::Complete);
+        assert!(q("scheme:tunnel").matches(&raw));
+        // The bound applies to the amount in bytes, not the number typed.
+        assert_eq!(errs("size:<999999999999999m").len(), 1);
+        assert!(errs("size:<999999m").is_empty());
     }
 
     #[test]

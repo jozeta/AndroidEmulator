@@ -139,7 +139,8 @@ pub(crate) async fn set_panel_width(core: SharedCore, width: u16) {
 }
 
 /// Saves the Traffic tab's choices without touching the other settings,
-/// then tells every window.
+/// then tells every window the choices in use: the new ones, or after a
+/// failed save the ones the core still holds.
 pub(crate) async fn set_traffic_prefs(core: SharedCore, prefs: crate::TrafficPrefs) {
     if let Some(problem) = prefs.problem() {
         tracing::warn!("refused Traffic preferences: {problem}");
@@ -147,7 +148,7 @@ pub(crate) async fn set_traffic_prefs(core: SharedCore, prefs: crate::TrafficPre
     }
     let _writing = core.settings_write.lock().await;
     let mut settings = core.settings();
-    settings.traffic = prefs.clone();
+    settings.traffic = prefs;
     if settings != core.settings() {
         let (path, to_save) = (core.paths.settings_file.clone(), settings.clone());
         match tokio::task::spawn_blocking(move || to_save.save(&path)).await {
@@ -158,7 +159,7 @@ pub(crate) async fn set_traffic_prefs(core: SharedCore, prefs: crate::TrafficPre
             Err(e) => tracing::warn!("could not save the Traffic preferences: {e}"),
         }
     }
-    core.emit(Event::TrafficPrefs(prefs));
+    core.emit(Event::TrafficPrefs(core.settings().traffic));
 }
 
 /// Changes the saved filters in the settings in use and on disk, then tells

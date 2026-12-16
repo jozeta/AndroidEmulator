@@ -875,7 +875,7 @@ mod unix {
         let file = h.paths.settings_file.clone();
         let prefs = TrafficPrefs {
             columns: Some(vec!["path".into(), "status".into()]),
-            show_connect: true,
+            show_tunnels: true,
             filters_open: true,
         };
         h.send(Command::SetTrafficPrefs(prefs.clone()));
