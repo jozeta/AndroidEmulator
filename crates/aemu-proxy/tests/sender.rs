@@ -327,3 +327,144 @@ async fn a_host_with_more_than_a_name_is_refused_before_sending() {
     ));
     assert_eq!(server.hits(), 0);
 }
+
+/// More hosts than the senders' 16 server connections, one after another:
+/// connections left over from earlier sends never hold the slots.
+#[tokio::test]
+async fn idle_connections_to_other_hosts_never_block_a_send() {
+    let rig = rig().await;
+    rig.engine
+        .set_server_limits(1024, 512, Duration::from_millis(300));
+    let mut servers = Vec::new();
+    for _ in 0..20 {
+        servers.push(support::http_server().await);
+    }
+    for server in &servers {
+        let res = rig.engine.send(get(server.port, "/hello")).await;
+        assert!(res.is_ok(), "port {}: {res:?}", server.port);
+    }
+}
+
+#[tokio::test]
+async fn busy_messages_name_the_limit() {
+    assert_eq!(
+        SendError::Busy.to_string(),
+        "Too many requests are being sent at once"
+    );
+    let rig = rig().await;
+    // One server connection over the whole engine, held by a silent server.
+    rig.engine
+        .set_server_limits(1, 1, Duration::from_millis(200));
+    let silent = support::silent_server().await;
+    let mut held = get(silent.port, "/");
+    held.timeout = Duration::from_secs(30);
+    let task = tokio::spawn(rig.engine.send(held));
+    support::eventually(5, || (silent.hits() == 1).then_some(())).await;
+    let server = support::http_server().await;
+    let err = rig
+        .engine
+        .send(get(server.port, "/hello"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "No free connection to the server; try again in a moment",
+        "{err:?}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn upstream_change_applies_to_the_next_send() {
+    let rig = rig().await;
+    let server = support::http_server().await;
+    assert!(rig.engine.send(get(server.port, "/hello")).await.is_ok());
+    let upstream = support::connect_proxy().await;
+    rig.engine.set_upstream(UpstreamConfig {
+        proxy: Some(("127.0.0.1".into(), upstream.port)),
+        ..trusted_upstream(&rig.server_ca)
+    });
+    assert!(rig.engine.send(get(server.port, "/hello")).await.is_ok());
+    assert_eq!(upstream.hits(), 1, "the next send used the upstream proxy");
+
+    let tls = support::https_server(&rig.server_ca).await;
+    let req = || request(target("https", "127.0.0.1", tls.port), "GET", "/hello");
+    rig.engine.set_upstream(UpstreamConfig {
+        accept_invalid: true,
+        ..UpstreamConfig::default()
+    });
+    assert!(rig.engine.send(req()).await.is_ok());
+    rig.engine.set_upstream(UpstreamConfig::default());
+    let err = rig.engine.send(req()).await.unwrap_err();
+    assert!(matches!(err, SendError::Failed(_)), "{err:?}");
+
+    // Loopback turned off: the next send to the same server is refused.
+    rig.engine.set_upstream(trusted_upstream(&rig.server_ca));
+    assert!(rig.engine.send(get(server.port, "/hello")).await.is_ok());
+    rig.engine.set_allow_loopback(false);
+    let err = rig
+        .engine
+        .send(get(server.port, "/hello"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SendError::Refused(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn refused_literals_never_reach_the_upstream_proxy() {
+    let rig = rig().await;
+    let upstream = support::connect_proxy().await;
+    rig.engine.set_allow_loopback(false);
+    rig.engine.set_upstream(UpstreamConfig {
+        proxy: Some(("127.0.0.1".into(), upstream.port)),
+        ..trusted_upstream(&rig.server_ca)
+    });
+    let hosts = [
+        "[::ffff:127.0.0.1]",
+        "::ffff:127.0.0.1",
+        "169.254.169.254",
+        "fe80::1",
+        "127.0.0.1",
+    ];
+    for host in hosts {
+        let req = request(target("http", host, 80), "GET", "/");
+        let err = rig.engine.send(req).await.unwrap_err();
+        assert!(matches!(err, SendError::Refused(_)), "{host}: {err:?}");
+    }
+    assert_eq!(upstream.hits(), 0);
+}
+
+/// An explicit `Host` goes out over h2 as a regular field beside
+/// `:authority` (from the target).
+#[tokio::test]
+async fn an_explicit_host_is_sent_over_h2() {
+    let rig = rig().await;
+    let server = support::https_server(&rig.server_ca).await;
+    let mut req = request(
+        target("https", "127.0.0.1", server.port),
+        "GET",
+        "/echo-all",
+    );
+    req.head.headers = vec![h("Host", "elsewhere.test")];
+    let res = rig.engine.send(req).await.unwrap();
+    assert_eq!(res.protocol, Protocol::Http2);
+    let text = String::from_utf8(res.body).unwrap();
+    assert_eq!(server.hits(), 1);
+    assert!(text.contains("host: elsewhere.test\n"), "{text}");
+}
+
+#[tokio::test]
+async fn keep_body_is_capped() {
+    let rig = rig().await;
+    let server = support::http_server().await;
+    let mut req = get(server.port, "/big");
+    req.keep_body = 1000;
+    let res = rig.engine.send(req).await.unwrap();
+    assert_eq!(res.body.len(), 1000);
+    let mut req = get(server.port, "/endless");
+    req.keep_body = usize::MAX;
+    req.timeout = Duration::from_secs(60);
+    let res = rig.engine.send(req).await.unwrap();
+    assert_eq!(res.body.len(), aemu_proxy::MAX_EDIT_BODY);
+    assert!(res.truncated);
+}

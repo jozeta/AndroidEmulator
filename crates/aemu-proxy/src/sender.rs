@@ -43,6 +43,11 @@ pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_SEND_TIMEOUT: Duration = Duration::from_secs(180);
 /// The senders' share of the engine's server connections.
 pub(crate) const MAX_SEND_SERVER_CONNECTIONS: usize = 16;
+/// The most response body bytes a send returns, whatever `keep_body` asks
+/// (the recorded flow keeps the body within the store's own caps).
+const MAX_KEEP_BODY: usize = MAX_EDIT_BODY;
+/// A send's text when its share of server connections stayed full.
+const NO_FREE_CONNECTION: &str = "No free connection to the server; try again in a moment";
 /// The longest method accepted (as in an edited head).
 const MAX_METHOD: usize = 64;
 /// The longest host name.
@@ -80,7 +85,8 @@ pub struct SendRequest {
     pub timeout: Duration,
     /// Record the exchange as a flow with `origin`.
     pub record: bool,
-    /// The most response body bytes returned in [`SendResult::body`].
+    /// The most response body bytes returned in [`SendResult::body`] (at
+    /// most [`MAX_EDIT_BODY`]).
     pub keep_body: usize,
 }
 
@@ -139,7 +145,8 @@ pub enum SendError {
     /// The destination policy refused the host, as for a proxied request.
     #[error("{0}")]
     Refused(String),
-    #[error("Too many requests are being sent at once; try again when one has finished")]
+    /// [`MAX_SENDS_IN_FLIGHT`] sends are running already.
+    #[error("Too many requests are being sent at once")]
     Busy,
     #[error("The server didn't answer in time")]
     Timeout,
@@ -254,7 +261,9 @@ fn prepare(req: &SendRequest) -> Result<Prepared, SendError> {
 }
 
 fn bad_host() -> SendError {
-    SendError::Failed("The host must be a name or an IP address".into())
+    SendError::Failed(
+        "The host must be a name or an IP address (a non-ASCII name in its xn-- form)".into(),
+    )
 }
 
 fn strip_brackets(host: &str) -> &str {
@@ -350,8 +359,9 @@ fn failure(err: &(dyn StdError + 'static)) -> Failure {
             };
         }
         if e.is::<ServerBusy>() {
+            // Not the in-flight budget: no server connection was free.
             return Failure {
-                error: SendError::Busy,
+                error: SendError::Failed(NO_FREE_CONNECTION.into()),
                 flow_text,
             };
         }
@@ -394,7 +404,7 @@ pub(crate) async fn send(
             prepared.request,
             &store,
             recorder.as_ref(),
-            req.keep_body,
+            req.keep_body.min(MAX_KEEP_BODY),
         ),
     )
     .await;

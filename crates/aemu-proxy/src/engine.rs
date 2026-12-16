@@ -276,12 +276,22 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert_with(|| {
-                client_builder().build(UpstreamConnector::new(
+                send_client_builder().build(UpstreamConnector::new(
                     Arc::clone(&self.upstream),
                     self.server_slots_of(MAX_SEND_SERVER_CONNECTIONS),
                 ))
             })
             .clone()
+    }
+
+    /// Drops the senders' client: the next send builds one with the
+    /// settings now in force (a connection made under the old ones is
+    /// never used for it).
+    fn reset_send_client(&self) {
+        *self
+            .send_client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn lock_listeners(&self) -> MutexGuard<'_, HashMap<String, Running>> {
@@ -578,6 +588,7 @@ impl ProxyEngine {
     /// used (a bad CA file) makes every request fail with the reason.
     pub fn set_upstream(&self, cfg: UpstreamConfig) {
         self.inner.upstream.set(cfg);
+        self.inner.reset_send_client();
     }
 
     /// Resolves when `https://check.androidemulator.invalid/<nonce>` is
@@ -614,6 +625,7 @@ impl ProxyEngine {
     /// the unspecified and the link-local addresses stay refused.
     pub fn set_allow_loopback(&self, allow: bool) {
         self.inner.policy.set_allow_loopback(allow);
+        self.inner.reset_send_client();
     }
 
     #[cfg(any(test, feature = "test-knobs"))]
@@ -648,6 +660,7 @@ impl ProxyEngine {
     #[doc(hidden)]
     pub fn set_os_trust(&self, on: bool) {
         self.inner.upstream.set_os_trust(on);
+        self.inner.reset_send_client();
     }
 
     #[cfg(any(test, feature = "test-knobs"))]
@@ -656,6 +669,7 @@ impl ProxyEngine {
     #[doc(hidden)]
     pub fn set_test_hosts(&self, hosts: Vec<(String, Vec<std::net::IpAddr>)>) {
         self.inner.policy.set_test_hosts(Some(hosts));
+        self.inner.reset_send_client();
     }
 
     #[cfg(any(test, feature = "test-knobs"))]
@@ -698,11 +712,7 @@ impl ProxyEngine {
             .server_wait_ms
             .store(millis(wait), Ordering::SeqCst);
         // The senders' client takes the new limits when next made.
-        *self
-            .inner
-            .send_client
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.inner.reset_send_client();
     }
 
     /// Test knob: how long a server may stay silent after the proxy last
@@ -711,6 +721,7 @@ impl ProxyEngine {
     #[doc(hidden)]
     pub fn set_response_timeout(&self, timeout: Duration) {
         self.inner.upstream.set_response_timeout(timeout);
+        self.inner.reset_send_client();
     }
 
     #[cfg(any(test, feature = "test-knobs"))]
@@ -784,6 +795,16 @@ fn client_builder() -> hyper_util::client::legacy::Builder {
         .pool_idle_timeout(POOL_IDLE)
         .pool_max_idle_per_host(MAX_IDLE_PER_HOST)
         .timer(TokioTimer::new());
+    b
+}
+
+/// The senders' client: no pooled connections (hyper-util's legacy pool
+/// can't give an idle connection's server slot back on demand), so each
+/// send opens its own connection, closed after the response, and a send
+/// never waits on another send's idle connection.
+fn send_client_builder() -> hyper_util::client::legacy::Builder {
+    let mut b = client_builder();
+    b.pool_max_idle_per_host(0);
     b
 }
 
