@@ -273,6 +273,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aemu-proxy"
+version = "0.3.0"
+dependencies = [
+ "aemu-platform",
+ "aws-lc-rs",
+ "hex",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tracing",
+]
+
+[[package]]
 name = "aemu-sdk"
 version = "0.3.0"
 dependencies = [

@@ -1,0 +1,364 @@
+//! Spill files: bodies too large for memory go to owner-only files in the
+//! store's private folder, written by one blocking writer thread per store.
+//!
+//! The proxy's async path never does file I/O: it hands chunks to the writer
+//! over a channel whose backlog is bounded (bytes and messages). When the
+//! backlog is full the chunk is refused and the caller cuts the body there,
+//! so a slow disk costs stored bytes, never a stalled connection. Control
+//! messages (open, close, remove) are tiny, one per body or per flow, and
+//! always queued, so a file is never left behind because the queue was full.
+//!
+//! File names are `<flow id>-req`, `<flow id>-res` and the same with
+//! `-decoded`; nothing in a name comes from traffic. The folder and its files
+//! are removed when the store is dropped.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::flow::Side;
+
+/// Backlog the writer may have: bytes not yet on disk.
+pub(crate) const QUEUE_BYTES: usize = 32 * 1024 * 1024;
+/// Backlog the writer may have: data messages not yet written.
+pub(crate) const QUEUE_MSGS: usize = 4096;
+
+/// One spill file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SpillKey {
+    pub id: u64,
+    pub side: Side,
+    pub decoded: bool,
+}
+
+impl SpillKey {
+    pub fn raw(id: u64, side: Side) -> SpillKey {
+        SpillKey {
+            id,
+            side,
+            decoded: false,
+        }
+    }
+
+    pub fn decoded(id: u64, side: Side) -> SpillKey {
+        SpillKey {
+            id,
+            side,
+            decoded: true,
+        }
+    }
+
+    pub fn file_name(self) -> String {
+        let side = match self.side {
+            Side::Request => "req",
+            Side::Response => "res",
+        };
+        let suffix = if self.decoded { "-decoded" } else { "" };
+        format!("{}-{side}{suffix}", self.id)
+    }
+}
+
+/// The flow id a spill file name starts with, if it is one of ours.
+fn id_of_file_name(name: &str) -> Option<u64> {
+    let (id, rest) = name.split_once('-')?;
+    matches!(rest, "req" | "res" | "req-decoded" | "res-decoded")
+        .then(|| id.parse().ok())
+        .flatten()
+}
+
+/// The writer's backlog caps (and, in tests, a slow disk).
+#[derive(Debug, Clone)]
+pub(crate) struct SpillConfig {
+    pub queue_bytes: usize,
+    pub queue_msgs: usize,
+    #[cfg(test)]
+    pub delay: std::time::Duration,
+}
+
+impl Default for SpillConfig {
+    fn default() -> Self {
+        SpillConfig {
+            queue_bytes: QUEUE_BYTES,
+            queue_msgs: QUEUE_MSGS,
+            #[cfg(test)]
+            delay: std::time::Duration::ZERO,
+        }
+    }
+}
+
+enum Msg {
+    Open(SpillKey),
+    Data(SpillKey, Vec<u8>),
+    Close(SpillKey),
+    Remove(SpillKey),
+    /// Remove every file of a flow below this id (the store was cleared).
+    RemoveBelow(u64),
+    Barrier(mpsc::SyncSender<()>),
+}
+
+#[derive(Default)]
+struct Backlog {
+    bytes: usize,
+    msgs: usize,
+}
+
+struct Shared {
+    cfg: SpillConfig,
+    backlog: Mutex<Backlog>,
+    /// Files the writer could not create or write in full: bytes on disk.
+    short: Mutex<HashMap<SpillKey, u64>>,
+}
+
+impl Shared {
+    fn release(&self, bytes: usize) {
+        let mut b = self.backlog.lock().unwrap_or_else(PoisonError::into_inner);
+        b.bytes = b.bytes.saturating_sub(bytes);
+        b.msgs = b.msgs.saturating_sub(1);
+    }
+
+    fn mark_short(&self, key: SpillKey, written: u64) {
+        self.short
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, written);
+    }
+}
+
+/// The store's spill folder and its writer thread. Without a usable folder
+/// (it could not be made private) nothing is spilled: bodies are cut at what
+/// fits in memory.
+pub(crate) struct Spill {
+    dir: PathBuf,
+    tx: Option<Sender<Msg>>,
+    shared: Arc<Shared>,
+}
+
+impl Spill {
+    pub fn start(dir: PathBuf, cfg: SpillConfig) -> Spill {
+        let shared = Arc::new(Shared {
+            cfg,
+            backlog: Mutex::new(Backlog::default()),
+            short: Mutex::new(HashMap::new()),
+        });
+        let tx = match aemu_platform::ensure_private_dir(&dir) {
+            Ok(()) => {
+                let (tx, rx) = mpsc::channel();
+                let thread_dir = dir.clone();
+                let thread_shared = Arc::clone(&shared);
+                let spawned = std::thread::Builder::new()
+                    .name("aemu-flow-spill".into())
+                    .spawn(move || writer(&thread_dir, &thread_shared, rx));
+                match spawned {
+                    Ok(_) => Some(tx),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "flow spill writer did not start; large bodies are cut");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "flow spill folder unusable; large bodies are cut");
+                None
+            }
+        };
+        Spill { dir, tx, shared }
+    }
+
+    pub fn usable(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    pub fn path(&self, key: SpillKey) -> PathBuf {
+        self.dir.join(key.file_name())
+    }
+
+    fn send(&self, msg: Msg) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(msg).is_ok())
+    }
+
+    /// Queues `bytes` for `key` (opening the file first when `open`), or
+    /// gives them back when the backlog is full or there is no writer.
+    /// Never blocks.
+    pub fn write(&self, key: SpillKey, bytes: Vec<u8>, open: bool) -> Result<(), Vec<u8>> {
+        let Some(tx) = &self.tx else {
+            return Err(bytes);
+        };
+        {
+            let mut b = self
+                .shared
+                .backlog
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let cfg = &self.shared.cfg;
+            if b.msgs >= cfg.queue_msgs || b.bytes.saturating_add(bytes.len()) > cfg.queue_bytes {
+                return Err(bytes);
+            }
+            b.msgs += 1;
+            b.bytes += bytes.len();
+        }
+        if open {
+            let _ = tx.send(Msg::Open(key));
+        }
+        match tx.send(Msg::Data(key, bytes)) {
+            Ok(()) => Ok(()),
+            // The writer is gone (it only stops with the store).
+            Err(mpsc::SendError(msg)) => {
+                let bytes = match msg {
+                    Msg::Data(_, bytes) => bytes,
+                    _ => Vec::new(),
+                };
+                self.shared.release(bytes.len());
+                Err(bytes)
+            }
+        }
+    }
+
+    pub fn close(&self, key: SpillKey) {
+        self.send(Msg::Close(key));
+    }
+
+    pub fn remove(&self, key: SpillKey) {
+        self.send(Msg::Remove(key));
+    }
+
+    pub fn remove_below(&self, id: u64) {
+        self.send(Msg::RemoveBelow(id));
+    }
+
+    /// Bytes on disk when the writer failed for this file.
+    pub fn short(&self, key: SpillKey) -> Option<u64> {
+        self.shared
+            .short
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .copied()
+    }
+
+    /// Blocks until everything queued so far has been handled.
+    pub fn sync(&self) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.send(Msg::Barrier(tx)) {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Reads up to `len` bytes at `offset` of a spill file.
+    pub fn read(&self, key: SpillKey, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut file = File::open(self.path(key))?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut out = Vec::with_capacity(len.min(1024 * 1024));
+        file.take(len as u64).read_to_end(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// The one blocking writer. Ends when the store drops its sender, then
+/// removes the folder.
+fn writer(dir: &Path, shared: &Shared, rx: Receiver<Msg>) {
+    let mut files: HashMap<SpillKey, (File, u64)> = HashMap::new();
+    for msg in rx {
+        match msg {
+            Msg::Open(key) => {
+                match aemu_platform::create_private_file(&dir.join(key.file_name())) {
+                    Ok(file) => {
+                        files.insert(key, (file, 0));
+                    }
+                    Err(e) => {
+                        tracing::warn!(file = %key.file_name(), error = %e, "could not create a flow spill file");
+                        shared.mark_short(key, 0);
+                    }
+                }
+            }
+            Msg::Data(key, bytes) => {
+                #[cfg(test)]
+                std::thread::sleep(shared.cfg.delay);
+                if let Some((file, written)) = files.get_mut(&key) {
+                    match file.write_all(&bytes) {
+                        Ok(()) => *written += bytes.len() as u64,
+                        Err(e) => {
+                            tracing::warn!(file = %key.file_name(), error = %e, "could not write a flow spill file");
+                            shared.mark_short(key, *written);
+                            files.remove(&key);
+                        }
+                    }
+                }
+                shared.release(bytes.len());
+            }
+            Msg::Close(key) => {
+                files.remove(&key);
+            }
+            Msg::Remove(key) => {
+                files.remove(&key);
+                remove_quietly(&dir.join(key.file_name()));
+                shared
+                    .short
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key);
+            }
+            Msg::RemoveBelow(below) => {
+                files.retain(|key, _| key.id >= below);
+                shared
+                    .short
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|key, _| key.id >= below);
+                remove_files_below(dir, below);
+            }
+            Msg::Barrier(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+    drop(files);
+    if let Err(e) = std::fs::remove_dir_all(dir)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %e, "could not remove the flow spill folder");
+    }
+}
+
+fn remove_quietly(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %e, "could not remove a flow spill file");
+    }
+}
+
+fn remove_files_below(dir: &Path, below: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(id_of_file_name)
+            && id < below
+        {
+            remove_quietly(&entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names_come_only_from_ids() {
+        assert_eq!(SpillKey::raw(7, Side::Request).file_name(), "7-req");
+        assert_eq!(SpillKey::raw(7, Side::Response).file_name(), "7-res");
+        assert_eq!(
+            SpillKey::decoded(12, Side::Response).file_name(),
+            "12-res-decoded"
+        );
+        assert_eq!(id_of_file_name("12-res-decoded"), Some(12));
+        assert_eq!(id_of_file_name("3-req"), Some(3));
+        assert_eq!(id_of_file_name("3-other"), None);
+        assert_eq!(id_of_file_name("x-req"), None);
+    }
+}

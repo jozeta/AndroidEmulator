@@ -106,6 +106,20 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Creates a new file that is owner-only (0600 on Unix) from the start. An
+/// existing file or a link under the name is an error (`create_new`), so the
+/// bytes never land in a file someone else prepared.
+pub fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +139,23 @@ mod tests {
         assert_eq!(p.captures, root.join("captures"));
         assert_eq!(p.tmp, root.join("tmp"));
         assert_eq!(p.root, root);
+    }
+
+    #[test]
+    fn private_file_is_new_and_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f");
+        drop(create_private_file(&path).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(
+            create_private_file(&path).is_err(),
+            "an existing file is refused"
+        );
     }
 
     // The only test that touches the process environment.

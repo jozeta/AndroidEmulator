@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-sqlite", "crates/aemu-certs", "crates/aemu-testkit", "crates/aemu-app"]
+members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-sqlite", "crates/aemu-certs", "crates/aemu-proxy", "crates/aemu-testkit", "crates/aemu-app"]
 # Everything but aemu-testkit: a plain `cargo build` or `cargo run` must not
 # unify its `test-fakes` feature (the fake gRPC server) into the app. Tests
 # still get it (`cargo test --workspace`, dev-dependencies). Release builds
 # use `-p aemu-app`; avoid `cargo build --workspace --release` for a binary
 # you ship.
-default-members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-sqlite", "crates/aemu-certs", "crates/aemu-app"]
+default-members = ["crates/aemu-platform", "crates/aemu-sdk", "crates/aemu-avd", "crates/aemu-emulator", "crates/aemu-adb", "crates/aemu-core", "crates/aemu-sqlite", "crates/aemu-certs", "crates/aemu-proxy", "crates/aemu-app"]
 
 [workspace.package]
 version = "0.3.0"
