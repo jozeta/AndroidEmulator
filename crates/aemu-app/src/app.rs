@@ -278,6 +278,7 @@ impl App {
         if let Some(settings) = &self.state.settings {
             for window in self.windows.values() {
                 window.set_saved_filters(&settings.saved_filters);
+                window.set_traffic_prefs(&settings.traffic);
             }
         }
         if std::mem::take(&mut self.state.want_identities) {

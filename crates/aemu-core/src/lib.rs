@@ -78,8 +78,8 @@ pub use proxy::{
 };
 pub use secrets::*;
 pub use settings::{
-    DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS, MIN_PANEL_WIDTH,
-    ProxySettings, SavedFilter, Settings, clamp_panel_width,
+    DEFAULT_ADB_PORT, DEFAULT_PANEL_WIDTH, MAX_PANEL_WIDTH, MAX_SAVED_FILTERS, MAX_TRAFFIC_COLUMNS,
+    MIN_PANEL_WIDTH, ProxySettings, SavedFilter, Settings, TrafficPrefs, clamp_panel_width,
 };
 pub use sweep::sweep_stale;
 /// Flow times (`FlowSummary::started`), for the UI and its tests.
@@ -185,6 +185,8 @@ pub enum Event {
     },
     /// The saved log filters after a `SaveFilter` or `DeleteFilter`.
     SavedFilters(Vec<SavedFilter>),
+    /// The Traffic tab's choices after a `SetTrafficPrefs` was saved.
+    TrafficPrefs(TrafficPrefs),
     ComponentProgress(ComponentEvent),
     /// `InstallComponent` was refused before it started (for example the
     /// package is already being installed). Nothing else follows for it.

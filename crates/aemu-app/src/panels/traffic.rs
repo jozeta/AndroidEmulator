@@ -13,17 +13,19 @@ use super::inspector::{
 };
 use super::listnav::ListNav;
 use super::table::{self, Col, Spec, mono};
+use super::traffic_filters::{self as filt, End, Unit};
 use super::{focus_ring, list_background};
 use crate::model::{Availability, format_bytes};
 use crate::pickers::Pick;
 use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
     BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
-    DeviceKind, Event, FlowId, FlowQuery, FlowState, FlowStore, FlowSummary, HAR_EXPORT_FAILED,
-    HarCredentials, HostIsolation, MAX_CURL_BODY, MAX_QUERY_CHARS, ProxyCommand, QUIC_NEEDS_ROOT,
-    QueryError, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED,
-    SESSION_SAVE_FAILED, Side, SortKey, Transport, UserError, flows_credential_check, has_secret,
-    sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
+    DeviceKind, Event, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary,
+    HAR_EXPORT_FAILED, HarCredentials, HostIsolation, MAX_CURL_BODY, MAX_QUERY_CHARS, ProxyCommand,
+    QUIC_NEEDS_ROOT, QueryError, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED,
+    SESSION_SAVE_FAILED, Side, SortKey, TrafficPrefs, Transport, UserError, flow_kind,
+    flows_credential_check, has_secret, sanitize_line, sort_flows, tls_rejected_label,
+    to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -201,10 +203,16 @@ fn saved_line(what: &str, path: &std::path::Path) -> String {
     sanitize_line(&truncate(&super::saved_text(what, path), 600), false)
 }
 
+/// The names the settings keep the columns under, in [`columns`] order.
+pub const COLUMN_NAMES: [&str; 13] = [
+    "time", "device", "app", "method", "host", "path", "status", "kind", "type", "proto", "req",
+    "res", "duration",
+];
+
 /// The traffic table's columns, in [`SORT_KEYS`] order. The highest
 /// priority number goes first when the panel is narrow: Device, Proto,
-/// Type, Req and Res before the rest.
-pub fn columns() -> [Col<'static>; 12] {
+/// Type, Req and Res before the rest. The user picks which are on.
+pub fn columns() -> [Col<'static>; 13] {
     [
         Col::new("Time", 92.0)
             .priority(3)
@@ -217,6 +225,9 @@ pub fn columns() -> [Col<'static>; 12] {
         Col::new("Host", 160.0).priority(1),
         Col::fill("Path"),
         Col::new("Status", 70.0).priority(1),
+        Col::new("Kind", 64.0)
+            .priority(4)
+            .hover("The kind of file: from the content type, else the path's extension"),
         Col::new("Type", 120.0)
             .priority(7)
             .hover("The response's content type"),
@@ -236,7 +247,7 @@ pub fn columns() -> [Col<'static>; 12] {
 }
 
 /// The sort key of each column (`None`: the column doesn't sort).
-pub const SORT_KEYS: [Option<SortKey>; 12] = [
+pub const SORT_KEYS: [Option<SortKey>; 13] = [
     Some(SortKey::Time),
     Some(SortKey::Device),
     Some(SortKey::Package),
@@ -244,6 +255,7 @@ pub const SORT_KEYS: [Option<SortKey>; 12] = [
     Some(SortKey::Host),
     Some(SortKey::Path),
     Some(SortKey::Status),
+    None,
     Some(SortKey::Type),
     None,
     Some(SortKey::ReqSize),
@@ -371,15 +383,16 @@ pub fn cell_text(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) ->
         4 => plain(&s.host),
         5 => plain(&s.path),
         6 => status_text(s, api, system_trusted),
-        7 => s.content_type.as_deref().map(plain).unwrap_or_default(),
-        8 if s.transport == Transport::Udp => QUIC_LABEL.to_string(),
-        8 => s
+        7 => kind_label(flow_kind(s)).to_string(),
+        8 => s.content_type.as_deref().map(plain).unwrap_or_default(),
+        9 if s.transport == Transport::Udp => QUIC_LABEL.to_string(),
+        9 => s
             .protocol
             .map(|p| p.label().to_string())
             .unwrap_or_default(),
-        9 => format_bytes(s.req_size),
-        10 => format_bytes(s.res_size),
-        11 => duration(s.duration_ms),
+        10 => format_bytes(s.req_size),
+        11 => format_bytes(s.res_size),
+        12 => duration(s.duration_ms),
         _ => String::new(),
     }
 }
@@ -399,9 +412,95 @@ fn cell_hover(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> Op
             FlowState::TlsRejected => Some(tls_rejected_label(api, system_trusted).to_string()),
             _ => None,
         },
-        7 => s.content_type.as_deref().map(long),
+        8 => s.content_type.as_deref().map(long),
         _ => None,
     }
+}
+
+/// A dropdown of `(label, value)` choices for the plain `key:` token
+/// (`None`: any).
+fn choice_combo(
+    ui: &mut Ui,
+    salt: (&str, &str),
+    choices: &[(&str, Option<&str>)],
+    current: Option<&str>,
+    key: &str,
+    q: &mut String,
+) {
+    let shown = choices.iter().find(|(_, v)| *v == current).map_or_else(
+        || {
+            current
+                .map(|c| sanitize_line(&truncate(c, 20), false))
+                .unwrap_or_default()
+        },
+        |(l, _)| (*l).to_string(),
+    );
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(shown)
+        .width(100.0)
+        .show_ui(ui, |ui| {
+            for (label, value) in choices {
+                if ui.selectable_label(*value == current, *label).clicked() {
+                    *q = filt::set_text(q, key, value.unwrap_or(""));
+                }
+            }
+        });
+}
+
+/// What the Kind column says.
+pub fn kind_label(kind: FlowKind) -> &'static str {
+    match kind {
+        FlowKind::Html => "HTML",
+        FlowKind::Script => "Script",
+        FlowKind::Css => "CSS",
+        FlowKind::Image => "Image",
+        FlowKind::Font => "Font",
+        FlowKind::Media => "Media",
+        FlowKind::Json => "JSON",
+        FlowKind::Xml => "XML",
+        FlowKind::Doc => "Text",
+        FlowKind::Binary => "Binary",
+        FlowKind::Other => "Other",
+    }
+}
+
+/// What the Columns menu asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColAction {
+    Set(usize, bool),
+    Reset,
+}
+
+/// The Columns menu (the toolbar's button and a right-click on a column
+/// title): a checkbox per column, then Reset columns. `on` are the columns
+/// that are on; the last one can't be turned off.
+fn columns_menu(ui: &mut Ui, on: &[usize]) -> Option<ColAction> {
+    let mut action = None;
+    for (i, c) in columns().iter().enumerate() {
+        let mut checked = on.contains(&i);
+        let last = checked && on.len() == 1;
+        let response = ui
+            .add_enabled(!last, egui::Checkbox::new(&mut checked, c.title))
+            .on_disabled_hover_text("At least one column stays on");
+        if response.changed() {
+            action = Some(ColAction::Set(i, checked));
+        }
+    }
+    ui.separator();
+    if ui.button("Reset columns").clicked() {
+        action = Some(ColAction::Reset);
+        ui.close();
+    }
+    action
+}
+
+/// The table's columns this pass: those that are on (`cols`), their
+/// indices into [`columns`] (`map`), what fits, and the sorted one.
+struct TableView<'a> {
+    cols: &'a [Col<'static>],
+    map: &'a [usize],
+    fit: &'a table::Fit,
+    sort_col: Option<usize>,
 }
 
 /// The table order cache: which rows, for which view of them.
@@ -462,8 +561,20 @@ pub struct TrafficView {
     new_rows: bool,
     /// The scroll offset of the last pass.
     last_offset: f32,
-    /// The rows in table order, and for which view.
-    shown: Option<(ShownKey, Vec<usize>)>,
+    /// The rows in table order and the CONNECT tunnels the filter hides,
+    /// and for which view.
+    shown: Option<(ShownKey, Vec<usize>, usize)>,
+    /// The Traffic choices in use (columns, CONNECT, Filters panel).
+    prefs: TrafficPrefs,
+    /// The settings' choices last taken in (taken in again only when they
+    /// change: the tab's own changes come back the same).
+    prefs_in: Option<TrafficPrefs>,
+    /// A Filters text field being typed in, and its text (kept as typed;
+    /// the query gets it trimmed).
+    editing: Option<(&'static str, String)>,
+    /// The unit of each empty size field: response min, max, request min,
+    /// max.
+    units: [Unit; 4],
     /// The flows the tab shows (live or a saved session) and their epoch.
     source: Option<(Arc<FlowStore>, u64)>,
     /// A proxy switch was asked for and not answered yet.
@@ -518,8 +629,8 @@ impl Default for TrafficView {
             next_seq: 0,
             store_epoch: 0,
             flow_epoch: 0,
-            query_text: String::new(),
-            query: FlowQuery::default(),
+            query_text: filt::default_query(false).to_string(),
+            query: FlowQuery::parse(filt::default_query(false)).0,
             errors: Vec::new(),
             sort: (SortKey::Time, false),
             all_devices: false,
@@ -532,6 +643,10 @@ impl Default for TrafficView {
             new_rows: false,
             last_offset: 0.0,
             shown: None,
+            prefs: TrafficPrefs::default(),
+            prefs_in: None,
+            editing: None,
+            units: [Unit::B; 4],
             source: None,
             pending: false,
             session: None,
@@ -675,14 +790,440 @@ impl TrafficView {
             all_devices: self.all_devices,
             device: device.to_string(),
         };
-        if let Some((k, rows)) = &self.shown
+        if let Some((k, rows, _)) = &self.shown
             && *k == key
         {
             return rows.clone();
         }
         let rows = self.visible(device);
-        self.shown = Some((key, rows.clone()));
+        let hidden = self.hidden_connect(device);
+        self.shown = Some((key, rows.clone(), hidden));
         rows
+    }
+
+    /// The CONNECT tunnels in scope that the filter leaves out, while its
+    /// CONNECT checkbox is off (0 otherwise).
+    pub fn hidden_connect(&self, device: &str) -> usize {
+        if !filt::read(&self.query_text)
+            .methods_off
+            .contains(&"connect")
+        {
+            return 0;
+        }
+        self.rows
+            .iter()
+            .filter(|r| {
+                (self.all_devices || r.device == device)
+                    && r.method.eq_ignore_ascii_case("connect")
+                    && !self.query.matches(r)
+            })
+            .count()
+    }
+
+    /// The hidden CONNECT count of the last [`Self::shown`].
+    fn shown_hidden(&self) -> usize {
+        self.shown.as_ref().map_or(0, |(_, _, n)| *n)
+    }
+
+    /// The settings' Traffic choices: taken in when they changed since
+    /// last time. A changed CONNECT choice adds or removes its token.
+    pub fn set_prefs(&mut self, prefs: &TrafficPrefs) {
+        if self.prefs_in.as_ref() == Some(prefs) {
+            return;
+        }
+        self.prefs_in = Some(prefs.clone());
+        if prefs.show_connect != self.prefs.show_connect {
+            let text = filt::set_method(&self.query_text, "connect", prefs.show_connect);
+            self.set_query(&text);
+        }
+        self.prefs = prefs.clone();
+    }
+
+    /// Whether the Filters panel is open.
+    pub fn filters_open(&self) -> bool {
+        self.prefs.filters_open
+    }
+
+    fn save_prefs(&self, out: &mut Vec<Command>) {
+        out.push(Command::SetTrafficPrefs(self.prefs.clone()));
+    }
+
+    /// Shows or hides CONNECT tunnels (the filter's token and the choice
+    /// new tabs start with).
+    pub fn set_show_connect(&mut self, show: bool, out: &mut Vec<Command>) {
+        let text = filt::set_method(&self.query_text, "connect", show);
+        self.set_query(&text);
+        self.prefs.show_connect = show;
+        self.save_prefs(out);
+    }
+
+    /// The columns that are on (indices into [`columns`], in order): the
+    /// settings' names that are known, or every column.
+    pub fn columns_on(&self) -> Vec<usize> {
+        let on: Vec<usize> = match &self.prefs.columns {
+            Some(names) => (0..COLUMN_NAMES.len())
+                .filter(|&i| names.iter().any(|n| n == COLUMN_NAMES[i]))
+                .collect(),
+            None => Vec::new(),
+        };
+        if on.is_empty() {
+            (0..COLUMN_NAMES.len()).collect()
+        } else {
+            on
+        }
+    }
+
+    /// Turns column `col` on or off; the last column on stays on.
+    pub fn set_column(&mut self, col: usize, on: bool, out: &mut Vec<Command>) {
+        let mut cols = self.columns_on();
+        if col >= COLUMN_NAMES.len() || cols.contains(&col) == on || (!on && cols.len() == 1) {
+            return;
+        }
+        if on {
+            cols.push(col);
+            cols.sort_unstable();
+        } else {
+            cols.retain(|&c| c != col);
+        }
+        self.prefs.columns = Some(cols.iter().map(|&i| COLUMN_NAMES[i].to_string()).collect());
+        self.save_prefs(out);
+    }
+
+    /// Every column on again.
+    pub fn reset_columns(&mut self, out: &mut Vec<Command>) {
+        self.prefs.columns = None;
+        self.save_prefs(out);
+    }
+
+    fn column_action(&mut self, action: Option<ColAction>, out: &mut Vec<Command>) {
+        match action {
+            Some(ColAction::Set(col, on)) => self.set_column(col, on, out),
+            Some(ColAction::Reset) => self.reset_columns(out),
+            None => {}
+        }
+    }
+
+    /// The devices of the rows, plain, sorted, at most [`MAX_APPS`].
+    fn device_choices(&self) -> Vec<String> {
+        let set: BTreeSet<String> = self
+            .rows
+            .iter()
+            .map(|r| sanitize_line(&truncate(&r.device, 120), false))
+            .collect();
+        set.into_iter().take(MAX_APPS).collect()
+    }
+
+    /// The Filters panel under the query: closed by default (remembered),
+    /// its title counting the filter's tokens. Its controls edit the query
+    /// and read their state back from it.
+    fn filters_panel(&mut self, ui: &mut Ui, id: &str, kind: DeviceKind, out: &mut Vec<Command>) {
+        let n = filt::active_count(&self.query_text, self.prefs.show_connect);
+        let title = if n > 0 {
+            format!("Filters ({n})")
+        } else {
+            "Filters".to_string()
+        };
+        let before = self.query_text.clone();
+        let mut q = before.clone();
+        let mut connect: Option<bool> = None;
+        let response = egui::CollapsingHeader::new(RichText::new(title).strong())
+            .id_salt(("traffic-filters", id))
+            .open(Some(self.filters_open()))
+            .show(ui, |ui| {
+                self.filter_controls(ui, id, kind, &mut q, &mut connect);
+            });
+        if response.header_response.clicked() {
+            self.prefs.filters_open = !self.prefs.filters_open;
+            self.save_prefs(out);
+        }
+        if q != before {
+            self.set_query(&q);
+        }
+        if let Some(show) = connect {
+            self.set_show_connect(show, out);
+        }
+    }
+
+    /// The Filters panel's grid. `q` is the query being edited; a CONNECT
+    /// change goes to `connect` (it is also remembered in the settings).
+    fn filter_controls(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        kind: DeviceKind,
+        q: &mut String,
+        connect: &mut Option<bool>,
+    ) {
+        let f = filt::read(q);
+        egui::Grid::new(("traffic-filters-grid", id))
+            .num_columns(2)
+            .spacing(vec2(12.0, 6.0))
+            .show(ui, |ui| {
+                ui.label("Methods");
+                ui.horizontal_wrapped(|ui| {
+                    for (label, value) in filt::METHODS {
+                        let mut on = !f.methods_off.contains(&value);
+                        let response = ui.checkbox(&mut on, label);
+                        let response = if value == "connect" {
+                            response.on_hover_text(
+                                "CONNECT tunnels: the setup of each HTTPS connection (remembered)",
+                            )
+                        } else if value == "other" {
+                            response.on_hover_text("Any other method")
+                        } else {
+                            response
+                        };
+                        if response.changed() {
+                            if value == "connect" {
+                                *connect = Some(on);
+                            } else {
+                                *q = filt::set_method(q, value, on);
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Kind");
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(Button::selectable(f.kinds.is_empty(), "All"))
+                        .on_hover_text("Every kind of file")
+                        .clicked()
+                    {
+                        *q = filt::clear_key(q, "kind");
+                    }
+                    for (label, values) in filt::KIND_CHIPS {
+                        let on = filt::kind_chip_on(&f, values);
+                        if ui.add(Button::selectable(on, label)).clicked() {
+                            *q = filt::set_kind_chip(q, values, !on);
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Status");
+                ui.horizontal_wrapped(|ui| {
+                    for (label, value) in filt::STATUSES {
+                        let mut on = !f.status_off.contains(&value);
+                        if ui.checkbox(&mut on, label).changed() {
+                            *q = filt::set_status(q, value, on);
+                        }
+                    }
+                    let mut errors = f.errors;
+                    if ui
+                        .checkbox(&mut errors, "Errors only")
+                        .on_hover_text("Flows that failed in the proxy or upstream")
+                        .changed()
+                    {
+                        *q = filt::set_is(q, "error", errors);
+                    }
+                    let mut rejected = f.tls_rejected;
+                    if ui
+                        .checkbox(&mut rejected, "TLS rejected")
+                        .on_hover_text("Connections whose app refused the proxy's certificate")
+                        .changed()
+                    {
+                        *q = filt::set_is(q, "tls-rejected", rejected);
+                    }
+                });
+                ui.end_row();
+
+                for (label, key, shown, hint) in [
+                    ("Host", "host", &f.host, "Text in the host"),
+                    ("Path", "path", &f.path, "Text in the path"),
+                ] {
+                    ui.label(label);
+                    self.text_field(ui, id, key, shown, hint, q);
+                    ui.end_row();
+                }
+
+                ui.label("App");
+                // The picker edits the query itself; the panel's copy
+                // follows.
+                let before_app = self.query_text.clone();
+                self.app_filter(ui, id, kind);
+                if self.query_text != before_app {
+                    *q = self.query_text.clone();
+                }
+                ui.end_row();
+
+                if self.all_devices {
+                    ui.label("Device");
+                    let devices = self.device_choices();
+                    let shown = if f.device.is_empty() {
+                        "Any device".to_string()
+                    } else {
+                        sanitize_line(&truncate(&f.device, 60), false)
+                    };
+                    egui::ComboBox::from_id_salt(("traffic-device", id))
+                        .selected_text(shown)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(f.device.is_empty(), "Any device")
+                                .clicked()
+                            {
+                                *q = filt::set_text(q, "device", "");
+                            }
+                            for d in &devices {
+                                if ui.selectable_label(f.device == *d, d.as_str()).clicked() {
+                                    *q = filt::set_text(q, "device", d);
+                                }
+                            }
+                        });
+                    ui.end_row();
+                }
+
+                for (label, key, bounds, unit_at) in [
+                    ("Response size", "size", &f.size, 0usize),
+                    ("Request size", "reqsize", &f.reqsize, 2),
+                ] {
+                    ui.label(label);
+                    ui.horizontal_wrapped(|ui| {
+                        for (n, end) in [End::Min, End::Max].into_iter().enumerate() {
+                            if n == 1 {
+                                ui.label("to");
+                            }
+                            self.size_field(ui, id, key, end, bounds[n].as_ref(), unit_at + n, q);
+                        }
+                    });
+                    ui.end_row();
+                }
+
+                ui.label("Duration");
+                ui.horizontal_wrapped(|ui| {
+                    for (n, end) in [End::Min, End::Max].into_iter().enumerate() {
+                        if n == 1 {
+                            ui.label("to");
+                        }
+                        let mut text = f.duration[n].clone().unwrap_or_default();
+                        let hint = if end == End::Min { "min" } else { "max" };
+                        let edited = ui
+                            .add(
+                                TextEdit::singleline(&mut text)
+                                    .id_salt(("traffic-duration", id, n))
+                                    .hint_text(hint)
+                                    .char_limit(12)
+                                    .desired_width(64.0),
+                            )
+                            .changed();
+                        if edited {
+                            let digits: String =
+                                text.chars().filter(char::is_ascii_digit).collect();
+                            *q = filt::set_duration(q, end, &digits);
+                        }
+                    }
+                    ui.label("ms");
+                });
+                ui.end_row();
+
+                ui.label("Protocol");
+                ui.horizontal_wrapped(|ui| {
+                    choice_combo(
+                        ui,
+                        ("traffic-proto", id),
+                        &filt::PROTOCOLS,
+                        f.proto.as_deref(),
+                        "proto",
+                        q,
+                    );
+                    ui.label("Scheme");
+                    choice_combo(
+                        ui,
+                        ("traffic-scheme", id),
+                        &filt::SCHEMES,
+                        f.scheme.as_deref(),
+                        "scheme",
+                        q,
+                    );
+                });
+                ui.end_row();
+            });
+        let default = filt::default_query(self.prefs.show_connect);
+        let at_default = filt::is_default(q, self.prefs.show_connect);
+        if ui
+            .add_enabled(!at_default, Button::new("Reset filters"))
+            .on_hover_text("Back to the filter a new tab starts with")
+            .on_disabled_hover_text("Nothing is filtered")
+            .clicked()
+        {
+            *q = default.to_string();
+            self.editing = None;
+        }
+    }
+
+    /// A Filters search box for `key:`, kept as typed while it has the
+    /// keyboard.
+    fn text_field(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        key: &'static str,
+        shown: &str,
+        hint: &str,
+        q: &mut String,
+    ) {
+        let mut text = match &self.editing {
+            Some((k, t)) if *k == key => t.clone(),
+            _ => sanitize_line(&truncate(shown, 200), false),
+        };
+        let response = ui.add(
+            TextEdit::singleline(&mut text)
+                .id_salt(("traffic-field", id, key))
+                .hint_text(hint)
+                .char_limit(200)
+                .desired_width(240.0),
+        );
+        if response.changed() {
+            *q = filt::set_text(q, key, text.trim());
+            self.editing = Some((key, text));
+        } else if response.lost_focus() && matches!(&self.editing, Some((k, _)) if *k == key) {
+            self.editing = None;
+        }
+    }
+
+    /// One end of a size range: a whole number and its unit.
+    #[allow(clippy::too_many_arguments)]
+    fn size_field(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        key: &str,
+        end: End,
+        bound: Option<&filt::Bound>,
+        unit_at: usize,
+        q: &mut String,
+    ) {
+        let mut b = bound.cloned().unwrap_or(filt::Bound {
+            number: String::new(),
+            unit: self.units[unit_at],
+        });
+        let hint = if end == End::Min { "min" } else { "max" };
+        let edited = ui
+            .add(
+                TextEdit::singleline(&mut b.number)
+                    .id_salt(("traffic-size", id, key, unit_at))
+                    .hint_text(hint)
+                    .char_limit(12)
+                    .desired_width(64.0),
+            )
+            .changed();
+        let mut unit = b.unit;
+        egui::ComboBox::from_id_salt(("traffic-unit", id, key, unit_at))
+            .selected_text(unit.label())
+            .width(56.0)
+            .show_ui(ui, |ui| {
+                for u in Unit::ALL {
+                    ui.selectable_value(&mut unit, u, u.label());
+                }
+            });
+        if edited || unit != b.unit {
+            b.number.retain(|c| c.is_ascii_digit());
+            b.unit = unit;
+            self.units[unit_at] = unit;
+            *q = filt::set_size(q, key, end, Some(&b));
+        }
     }
 
     pub fn set_query(&mut self, text: &str) {
@@ -1246,7 +1787,11 @@ impl TrafficView {
         let shown = self.shown(id);
         self.export_bar(ui, &shown);
         self.dialog_ui(ui);
-        let cols = columns();
+        // Only the columns that are on; a narrow panel leaves out some of
+        // those.
+        let all = columns();
+        let on = self.columns_on();
+        let cols: Vec<Col<'static>> = on.iter().map(|&i| all[i]).collect();
         let fit = table::fit(ui, &cols);
         let count = format!("{} of {} flows", shown.len(), self.rows.len());
         let count = if dropped > 0 {
@@ -1254,15 +1799,29 @@ impl TrafficView {
         } else {
             count
         };
-        let sort_col = SORT_KEYS
+        let sort_full = SORT_KEYS
             .iter()
             .position(|k| *k == Some(self.sort.0))
             .unwrap_or(0);
-        let count = match table::hidden_sort_hint(&cols, &fit.visible, sort_col) {
+        let sort_col = on.iter().position(|&i| i == sort_full);
+        let hint = match sort_col {
+            Some(c) => table::hidden_sort_hint(&cols, &fit.visible, c),
+            None => Some(format!("Sorted by {}", all[sort_full].title)),
+        };
+        let count = match hint {
             Some(hint) => format!("{count} · {hint}"),
             None => count,
         };
-        muted(ui, count);
+        let mut col_action = None;
+        ui.horizontal(|ui| {
+            muted(ui, count);
+            ui.menu_button("Columns", |ui| {
+                col_action = columns_menu(ui, &on);
+            })
+            .response
+            .on_hover_text("Choose the table's columns (or right-click a column title)");
+        });
+        self.column_action(col_action, out);
         ui.add_space(2.0);
         // The Certificate and Raw capture sections keep the bottom of the
         // tab.
@@ -1278,7 +1837,13 @@ impl TrafficView {
             } else {
                 header
             };
-        let room = (ui.available_height() - bottom).max(60.0);
+        let hidden = self.shown_hidden();
+        let hidden_line = if hidden > 0 {
+            ui.spacing().interact_size.y + ui.spacing().item_spacing.y
+        } else {
+            0.0
+        };
+        let room = (ui.available_height() - bottom - hidden_line).max(60.0);
         // The inspector takes the lower part, under a handle that moves
         // the split.
         let inspecting = !self.rows.is_empty() && source.is_some();
@@ -1306,7 +1871,25 @@ impl TrafficView {
                 ui.allocate_space(ui.available_size());
             });
         } else {
-            self.table(ui, id, &shown, &cols, &fit, sort_col, table_height);
+            let view = TableView {
+                cols: &cols,
+                map: &on,
+                fit: &fit,
+                sort_col,
+            };
+            self.table(ui, id, &shown, &view, table_height, out);
+        }
+        if hidden > 0 {
+            ui.horizontal(|ui| {
+                muted(ui, filt::connect_hidden_line(hidden));
+                if ui
+                    .link("Show")
+                    .on_hover_text("Show CONNECT tunnels (the setup of each HTTPS connection)")
+                    .clicked()
+                {
+                    self.set_show_connect(true, out);
+                }
+            });
         }
         if let Some((store, epoch)) = &source {
             if let Some(f) = self.focus
@@ -1594,7 +2177,6 @@ impl TrafficView {
         out: &mut Vec<Command>,
     ) {
         ui.horizontal(|ui| {
-            self.app_filter(ui, id, kind);
             let mut text = self.query_text.clone();
             let icon = super::logquery_bar::info_icon_width(ui);
             let edited = ui
@@ -1614,6 +2196,7 @@ impl TrafficView {
             let color = crate::theme::palette_of(ui).bad_text;
             ui.label(RichText::new(line).color(color).small());
         }
+        self.filters_panel(ui, id, kind, out);
         ui.horizontal_wrapped(|ui| {
             for (label, token, hover) in [
                 (
@@ -1673,17 +2256,23 @@ impl TrafficView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn table(
         &mut self,
         ui: &mut Ui,
         id: &str,
         shown: &[usize],
-        cols: &[Col<'static>; 12],
-        fit: &table::Fit,
-        sort_col: usize,
+        view: &TableView,
         height: f32,
+        out: &mut Vec<Command>,
     ) {
+        let TableView {
+            cols,
+            map,
+            fit,
+            sort_col,
+        } = *view;
+        // Column widths are kept per set of columns that are on.
+        let mask = map.iter().fold(0u64, |m, &i| m | (1 << i));
         let total = shown.len();
         self.restore_nav(shown);
         let before = (self.nav.selected, self.nav.selection().clone());
@@ -1692,10 +2281,10 @@ impl TrafficView {
             self.take_nav(shown);
         }
         let spec = Spec {
-            id: Id::unique(("traffic-table", id)),
+            id: Id::unique(("traffic-table", id, mask)),
             columns: cols,
             fit,
-            sort: Some((sort_col, self.sort.1)),
+            sort: sort_col.map(|c| (c, self.sort.1)),
             rows: total,
             keyboard: self.nav.focused,
             scroll_top: false,
@@ -1716,9 +2305,15 @@ impl TrafficView {
                 }
             }
         };
+        let mut col_action = None;
+        let mut header_menu = |ui: &mut Ui| {
+            if let Some(a) = columns_menu(ui, map) {
+                col_action = Some(a);
+            }
+        };
         let t = ui
             .allocate_ui(vec2(ui.available_width(), height), |ui| {
-                table::show_with_menu(
+                table::show_with_menus(
                     ui,
                     &spec,
                     &mut self.nav,
@@ -1726,9 +2321,12 @@ impl TrafficView {
                         let Some(s) = shown.get(row).map(|&i| &rows[i]) else {
                             return;
                         };
+                        let Some(&col) = map.get(col) else {
+                            return;
+                        };
                         let text = cell_text(s, col, api, trusted);
                         let rich = match col {
-                            0 | 9 | 10 | 11 => mono(text),
+                            0 | 10 | 11 | 12 => mono(text),
                             2 if s.package.as_deref().is_none_or(|p| p == "unknown") => {
                                 RichText::new(text).color(p.muted)
                             }
@@ -1744,9 +2342,10 @@ impl TrafficView {
                     },
                     |row, col| {
                         let s = shown.get(row).map(|&i| &rows[i])?;
-                        cell_hover(s, col, api, trusted)
+                        cell_hover(s, *map.get(col)?, api, trusted)
                     },
                     Some(&mut menu),
+                    Some(&mut header_menu),
                 )
             })
             .inner;
@@ -1767,8 +2366,9 @@ impl TrafficView {
                 }
             }
         }
+        self.column_action(col_action, out);
         if let Some(i) = t.header_clicked
-            && let Some(Some(key)) = SORT_KEYS.get(i)
+            && let Some(Some(key)) = map.get(i).and_then(|&i| SORT_KEYS.get(i))
         {
             self.click_sort(*key);
         }
@@ -2560,6 +3160,7 @@ mod tests {
                 "Host",
                 "Path",
                 "Status",
+                "Kind",
                 "Type",
                 "Proto",
                 "Req",
@@ -2567,21 +3168,186 @@ mod tests {
                 "Duration"
             ]
         );
+        assert_eq!(COLUMN_NAMES.len(), cols.len());
         let wide = table::fitting_columns(&cols, 5000.0, 10.0);
-        assert_eq!(wide.visible.len(), 12);
+        assert_eq!(wide.visible.len(), 13);
         // Narrower: Device, Type, Proto, Req and Res go before the others.
-        let first_five: BTreeSet<usize> = (0..12)
+        let first_five: BTreeSet<usize> = (0..13)
             .filter(|&i| {
                 let mut w = 5000.0;
                 loop {
                     let fit = table::fitting_columns(&cols, w, 10.0);
-                    if fit.visible.len() <= 7 {
+                    if fit.visible.len() <= 8 {
                         return !fit.visible.contains(&i);
                     }
                     w -= 10.0;
                 }
             })
             .collect();
-        assert_eq!(first_five, BTreeSet::from([1, 7, 8, 9, 10]));
+        assert_eq!(first_five, BTreeSet::from([1, 8, 9, 10, 11]));
+    }
+
+    fn begin_method(s: &FlowStore, host: &str, method: &str, secs: i64) -> FlowId {
+        s.begin(
+            NewFlow {
+                started: OffsetDateTime::from_unix_timestamp(1_800_000_000 + secs).expect("time"),
+                device: "d".into(),
+                conn: 1,
+                method: method.into(),
+                scheme: "https".into(),
+                host: host.into(),
+                path: "/x".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+            },
+            vec![],
+        )
+    }
+
+    fn saved_prefs(out: &[Command]) -> Option<TrafficPrefs> {
+        out.iter().rev().find_map(|c| match c {
+            Command::SetTrafficPrefs(p) => Some(p.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn connect_tunnels_are_hidden_by_default_with_a_line_to_show_them() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = Arc::new(store(&dir, 100));
+        begin_method(&s, "a.test", "CONNECT", 1);
+        begin_method(&s, "b.test", "CONNECT", 2);
+        begin(&s, "d", "c.test", 3);
+        let mut v = TrafficView::default();
+        assert_eq!(v.query_text, "-method:connect");
+        v.set_source(Arc::clone(&s), 1);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts.iter().any(|t| t == "2 CONNECT tunnels hidden"),
+            "{texts:?}"
+        );
+        assert_eq!(hosts(&v, "d"), ["c.test"]);
+        let out = click_text(&mut v, DeviceKind::Research, "Show");
+        assert_eq!(v.query_text, "");
+        assert_eq!(saved_prefs(&out).map(|p| p.show_connect), Some(true));
+        assert_eq!(hosts(&v, "d").len(), 3);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(!texts.iter().any(|t| t.contains("CONNECT tunnel")));
+    }
+
+    #[test]
+    fn settings_prefs_apply_once_and_keep_what_the_user_typed() {
+        let mut v = TrafficView::default();
+        let mut p = TrafficPrefs::default();
+        v.set_prefs(&p);
+        assert_eq!(v.query_text, "-method:connect");
+        p.show_connect = true;
+        v.set_prefs(&p);
+        assert_eq!(v.query_text, "");
+        v.set_query("host:a");
+        v.set_prefs(&p);
+        assert_eq!(
+            v.query_text, "host:a",
+            "the same prefs again change nothing"
+        );
+        p.show_connect = false;
+        v.set_prefs(&p);
+        assert_eq!(v.query_text, "host:a -method:connect");
+        p.filters_open = true;
+        v.set_prefs(&p);
+        assert!(v.filters_open());
+    }
+
+    #[test]
+    fn column_choice_keeps_one_on_and_is_saved() {
+        let mut v = TrafficView::default();
+        let mut out = vec![];
+        assert_eq!(v.columns_on().len(), 13, "every column by default");
+        v.set_column(4, false, &mut out);
+        assert!(!v.columns_on().contains(&4));
+        let saved = saved_prefs(&out).and_then(|p| p.columns).expect("saved");
+        assert!(!saved.iter().any(|c| c == "host"));
+        assert!(saved.iter().any(|c| c == "path"));
+        for i in 0..13 {
+            v.set_column(i, false, &mut out);
+        }
+        assert_eq!(v.columns_on().len(), 1, "the last one stays on");
+        v.reset_columns(&mut out);
+        assert_eq!(v.columns_on().len(), 13);
+        assert_eq!(saved_prefs(&out).map(|p| p.columns), Some(None));
+        // From the settings: unknown names are ignored; none known is the
+        // default.
+        v.set_prefs(&TrafficPrefs {
+            columns: Some(vec!["status".into(), "bogus".into(), "path".into()]),
+            ..TrafficPrefs::default()
+        });
+        assert_eq!(v.columns_on(), [5, 6]);
+        v.set_prefs(&TrafficPrefs {
+            columns: Some(vec!["bogus".into()]),
+            ..TrafficPrefs::default()
+        });
+        assert_eq!(v.columns_on().len(), 13);
+    }
+
+    #[test]
+    fn only_the_columns_on_are_drawn_and_the_kind_column_shows_the_kind() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = Arc::new(store(&dir, 100));
+        let a = begin(&s, "d", "a.test", 1);
+        s.respond(
+            a,
+            200,
+            vec![aemu_core::Header {
+                name: "Content-Type".into(),
+                value: b"image/png".to_vec(),
+            }],
+        );
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.set_prefs(&TrafficPrefs {
+            columns: Some(vec!["path".into(), "status".into(), "kind".into()]),
+            ..TrafficPrefs::default()
+        });
+        let texts = drawn(&mut v, DeviceKind::Research);
+        for t in ["Path", "Status", "Kind", "Image"] {
+            assert!(texts.iter().any(|x| x == t), "{t} in {texts:?}");
+        }
+        for t in ["Host", "Method", "Duration"] {
+            assert!(!texts.iter().any(|x| x == t), "{t} in {texts:?}");
+        }
+        let row = &v.rows()[0];
+        assert_eq!(cell_text(row, 7, 37, false), "Image");
+    }
+
+    #[test]
+    fn filters_panel_counts_tokens_and_its_controls_edit_the_query() {
+        let mut v = TrafficView::default();
+        v.set_query("-method:connect host:a");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == "Filters (1)"), "{texts:?}");
+        let out = click_text(&mut v, DeviceKind::Research, "Filters (1)");
+        assert!(v.filters_open());
+        assert_eq!(saved_prefs(&out).map(|p| p.filters_open), Some(true));
+        click_text(&mut v, DeviceKind::Research, "GET");
+        assert_eq!(v.query_text, "-method:connect host:a -method:get");
+        let out = click_text(&mut v, DeviceKind::Research, "CONNECT");
+        assert_eq!(v.query_text, "host:a -method:get");
+        assert_eq!(saved_prefs(&out).map(|p| p.show_connect), Some(true));
+        click_text(&mut v, DeviceKind::Research, "Images");
+        assert_eq!(v.query_text, "host:a -method:get kind:image");
+        click_text(&mut v, DeviceKind::Research, "4xx");
+        assert_eq!(v.query_text, "host:a -method:get kind:image -status:4xx");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == "Filters (4)"), "{texts:?}");
+        // The device dropdown only in all-devices mode.
+        assert!(!texts.iter().any(|t| t == "Device"), "{texts:?}");
+        v.set_all_devices(true);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == "Device"), "{texts:?}");
+        click_text(&mut v, DeviceKind::Research, "Reset filters");
+        assert_eq!(
+            v.query_text, "",
+            "CONNECT is shown now: the default is empty"
+        );
     }
 }

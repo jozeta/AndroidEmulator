@@ -138,6 +138,29 @@ pub(crate) async fn set_panel_width(core: SharedCore, width: u16) {
     }
 }
 
+/// Saves the Traffic tab's choices without touching the other settings,
+/// then tells every window.
+pub(crate) async fn set_traffic_prefs(core: SharedCore, prefs: crate::TrafficPrefs) {
+    if let Some(problem) = prefs.problem() {
+        tracing::warn!("refused Traffic preferences: {problem}");
+        return;
+    }
+    let _writing = core.settings_write.lock().await;
+    let mut settings = core.settings();
+    settings.traffic = prefs.clone();
+    if settings != core.settings() {
+        let (path, to_save) = (core.paths.settings_file.clone(), settings.clone());
+        match tokio::task::spawn_blocking(move || to_save.save(&path)).await {
+            Ok(Ok(())) => {
+                *core.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+            }
+            Ok(Err(e)) => tracing::warn!("could not save the Traffic preferences: {e}"),
+            Err(e) => tracing::warn!("could not save the Traffic preferences: {e}"),
+        }
+    }
+    core.emit(Event::TrafficPrefs(prefs));
+}
+
 /// Changes the saved filters in the settings in use and on disk, then tells
 /// the UI. `change` runs on the current settings; its refusal is reported.
 async fn change_filters(
@@ -201,6 +224,7 @@ pub(crate) async fn update_settings(
     let live = core.settings();
     settings.panel_width = live.panel_width;
     settings.saved_filters = live.saved_filters.clone();
+    settings.traffic = live.traffic.clone();
     settings.default_identity = live.default_identity.clone();
     settings.device_identities = live.device_identities.clone();
     // Reads the upstream CA file, if one is set: off the runtime.

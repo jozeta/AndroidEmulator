@@ -195,6 +195,9 @@ pub struct SettingsDraft {
     pub default_identity: Option<String>,
     pub device_identities: std::collections::BTreeMap<String, String>,
     pub proxy: ProxySettingsDraft,
+    /// Not edited here (changed from the Traffic tab); carried so the
+    /// draft is the whole settings.
+    pub traffic: aemu_core::TrafficPrefs,
     /// The settings last checked and the answer (checking reads the
     /// upstream CA file, so it runs only when the draft changed).
     checked: Option<(Settings, Result<(), String>)>,
@@ -215,6 +218,7 @@ impl SettingsDraft {
             default_identity: s.default_identity.clone(),
             device_identities: s.device_identities.clone(),
             proxy: ProxySettingsDraft::from_settings(&s.proxy),
+            traffic: s.traffic.clone(),
             checked: None,
             #[cfg(test)]
             checks: 0,
@@ -254,6 +258,7 @@ impl SettingsDraft {
             default_identity: self.default_identity.clone(),
             device_identities: self.device_identities.clone(),
             proxy: self.proxy.to_settings(),
+            traffic: self.traffic.clone(),
         }
     }
 }

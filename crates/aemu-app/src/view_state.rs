@@ -345,6 +345,11 @@ impl ViewState {
                     settings.saved_filters = filters;
                 }
             }
+            Event::TrafficPrefs(prefs) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.traffic = prefs;
+                }
+            }
             Event::ComponentProgress(ev) => self.on_component_event(ev),
             Event::InstallRejected { path, error } => {
                 self.finished_installs.push((path, false));
@@ -1128,6 +1133,23 @@ mod tests {
         }]));
         assert_eq!(s.settings.as_ref().map(|x| x.saved_filters.len()), Some(1));
         assert!(s.messages.is_empty(), "no 'Settings saved.' for a filter");
+    }
+
+    #[test]
+    fn traffic_prefs_update_the_settings_quietly() {
+        let mut s = ViewState::new();
+        s.apply(Event::Settings {
+            settings: Settings::default(),
+            restart_required: false,
+        });
+        let prefs = aemu_core::TrafficPrefs {
+            columns: Some(vec!["path".into()]),
+            show_connect: true,
+            filters_open: true,
+        };
+        s.apply(Event::TrafficPrefs(prefs.clone()));
+        assert_eq!(s.settings.as_ref().map(|x| x.traffic.clone()), Some(prefs));
+        assert!(s.messages.is_empty(), "no 'Settings saved.' for a column");
     }
 
     #[test]

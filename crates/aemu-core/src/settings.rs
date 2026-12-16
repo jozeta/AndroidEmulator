@@ -129,6 +129,64 @@ pub(crate) fn read_upstream_ca(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The most Traffic table columns kept in the settings.
+pub const MAX_TRAFFIC_COLUMNS: usize = 32;
+/// The longest column name kept.
+const MAX_COLUMN_CHARS: usize = 24;
+
+/// The Traffic tab's choices (`[traffic]`), the same for every device.
+/// Changed from the tab, not in the settings dialog: saved quietly through
+/// `Command::SetTrafficPrefs`, echoed as `Event::TrafficPrefs`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrafficPrefs {
+    /// The table's columns that are on, by name (the app knows the names;
+    /// unknown ones are ignored there). `None` (the default): the app's
+    /// default columns. Never empty; names are `a-z`, at most 24 long.
+    pub columns: Option<Vec<String>>,
+    /// Show CONNECT tunnels (default off: new tabs start with
+    /// `-method:connect`).
+    pub show_connect: bool,
+    /// The Filters panel is open (default closed).
+    pub filters_open: bool,
+}
+
+/// A column name as stored: `a-z`, 1 to 24 characters.
+fn valid_column(name: &str) -> bool {
+    (1..=MAX_COLUMN_CHARS).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+impl TrafficPrefs {
+    /// Why these can't be stored, if they can't.
+    pub fn problem(&self) -> Option<String> {
+        let cols = self.columns.as_ref()?;
+        if cols.is_empty() {
+            return Some("At least one Traffic column must stay on".into());
+        }
+        if cols.len() > MAX_TRAFFIC_COLUMNS || !cols.iter().all(|c| valid_column(c)) {
+            return Some("The Traffic columns can't be stored".into());
+        }
+        None
+    }
+
+    /// The columns of a hand-edited file: bad names and repeats dropped
+    /// (`warn` is told), at most [`MAX_TRAFFIC_COLUMNS`], none left means
+    /// the default.
+    fn cleaned(columns: Option<Vec<String>>, warn: &mut Vec<String>) -> Option<Vec<String>> {
+        let given = columns?;
+        let n = given.len();
+        let mut kept: Vec<String> = Vec::new();
+        for c in given {
+            if valid_column(&c) && !kept.contains(&c) && kept.len() < MAX_TRAFFIC_COLUMNS {
+                kept.push(c);
+            }
+        }
+        if kept.len() != n {
+            warn.push("ignored invalid Traffic columns".into());
+        }
+        (!kept.is_empty()).then_some(kept)
+    }
+}
+
 /// A named log query the user saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedFilter {
@@ -172,6 +230,8 @@ pub struct Settings {
     pub device_identities: BTreeMap<String, String>,
     /// The upstream proxy and the QUIC block.
     pub proxy: ProxySettings,
+    /// The Traffic tab's columns, CONNECT choice and Filters panel.
+    pub traffic: TrafficPrefs,
 }
 
 impl Default for Settings {
@@ -186,6 +246,7 @@ impl Default for Settings {
             default_identity: None,
             device_identities: BTreeMap::new(),
             proxy: ProxySettings::default(),
+            traffic: TrafficPrefs::default(),
         }
     }
 }
@@ -203,6 +264,15 @@ struct SettingsFile {
     default_identity: Option<String>,
     device_identities: Option<BTreeMap<String, String>>,
     proxy: Option<ProxyFile>,
+    traffic: Option<TrafficFile>,
+}
+
+/// On-disk form of [`TrafficPrefs`] (`[traffic]`); every key optional.
+#[derive(Serialize, Deserialize, Default)]
+struct TrafficFile {
+    columns: Option<Vec<String>>,
+    show_connect: Option<bool>,
+    filters_open: Option<bool>,
 }
 
 /// On-disk form of [`ProxySettings`] (`[proxy]`); every key optional.
@@ -260,6 +330,9 @@ impl Settings {
             return Err(problem);
         }
         if let Some(problem) = self.proxy.address_problem() {
+            return Err(problem);
+        }
+        if let Some(problem) = self.traffic.problem() {
             return Err(problem);
         }
         if let Some(path) = &self.proxy.upstream_ca {
@@ -379,7 +452,15 @@ impl Settings {
             default_identity: None,
             device_identities: BTreeMap::new(),
             proxy: ProxySettings::default(),
+            traffic: TrafficPrefs::default(),
         };
+        if let Some(t) = file.traffic {
+            settings.traffic = TrafficPrefs {
+                columns: TrafficPrefs::cleaned(t.columns, &mut warnings),
+                show_connect: t.show_connect.unwrap_or(false),
+                filters_open: t.filters_open.unwrap_or(false),
+            };
+        }
         if let Some(p) = file.proxy {
             let d = ProxySettings::default();
             let proxy = ProxySettings {
@@ -450,6 +531,11 @@ impl Settings {
                 upstream_ca: self.proxy.upstream_ca.clone(),
                 accept_invalid_upstream: Some(self.proxy.accept_invalid_upstream),
                 block_quic: Some(self.proxy.block_quic),
+            }),
+            traffic: Some(TrafficFile {
+                columns: self.traffic.columns.clone(),
+                show_connect: Some(self.traffic.show_connect),
+                filters_open: Some(self.traffic.filters_open),
             }),
         };
         let text = toml::to_string(&file).map_err(io::Error::other)?;
@@ -593,6 +679,64 @@ mod tests {
         let (s, warning) = Settings::load(&path);
         assert_eq!(s.panel_width, 440);
         assert!(warning.is_some());
+    }
+
+    #[test]
+    fn traffic_prefs_default_roundtrip_and_bad_columns_are_dropped() {
+        let d = Settings::default().traffic;
+        assert_eq!(d.columns, None, "the app's default columns");
+        assert!(!d.show_connect, "CONNECT tunnels are hidden by default");
+        assert!(!d.filters_open);
+        assert_eq!(load_text("").0.traffic, d);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let s = Settings {
+            traffic: TrafficPrefs {
+                columns: Some(vec!["path".into(), "status".into(), "kind".into()]),
+                show_connect: true,
+                filters_open: true,
+            },
+            ..Settings::default()
+        };
+        assert_eq!(s.validate(), Ok(()));
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), (s, None));
+        // Hand-edited columns: bad names and repeats are dropped with a
+        // warning; none left means the default.
+        let (s, warning) =
+            load_text("[traffic]\ncolumns = [\"path\", \"PATH\", \"x y\", \"path\", \"status\"]\n");
+        assert_eq!(
+            s.traffic.columns,
+            Some(vec!["path".to_string(), "status".to_string()])
+        );
+        assert!(warning.is_some());
+        let (s, _) = load_text("[traffic]\ncolumns = [\"\"]\n");
+        assert_eq!(s.traffic.columns, None);
+        let long: Vec<String> = (0..100u8)
+            .map(|i| format!("\"{}{}\"", (b'a' + i / 26) as char, (b'a' + i % 26) as char))
+            .collect();
+        let (s, _) = load_text(&format!("[traffic]\ncolumns = [{}]\n", long.join(",")));
+        assert_eq!(
+            s.traffic.columns.map(|c| c.len()),
+            Some(MAX_TRAFFIC_COLUMNS)
+        );
+        // validate() refuses what load would drop.
+        let bad = Settings {
+            traffic: TrafficPrefs {
+                columns: Some(vec!["no good".into()]),
+                ..TrafficPrefs::default()
+            },
+            ..Settings::default()
+        };
+        assert!(bad.validate().is_err());
+        let empty = Settings {
+            traffic: TrafficPrefs {
+                columns: Some(vec![]),
+                ..TrafficPrefs::default()
+            },
+            ..Settings::default()
+        };
+        assert!(empty.validate().is_err());
     }
 
     #[test]

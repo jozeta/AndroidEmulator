@@ -240,9 +240,26 @@ pub fn show_with_menu(
     ui: &mut Ui,
     spec: &Spec,
     nav: &mut ListNav,
+    cell: impl FnMut(&mut Ui, usize, usize),
+    hover: impl FnMut(usize, usize) -> Option<String>,
+    menu: Option<RowMenu<'_>>,
+) -> TableOut {
+    show_with_menus(ui, spec, nav, cell, hover, menu, None)
+}
+
+/// Fills the context menu of the column titles.
+pub type HeaderMenu<'a> = &'a mut dyn FnMut(&mut Ui);
+
+/// [`show_with_menu`], and `header_menu(ui)` fills the context menu of the
+/// column titles (a secondary click on a title).
+pub fn show_with_menus(
+    ui: &mut Ui,
+    spec: &Spec,
+    nav: &mut ListNav,
     mut cell: impl FnMut(&mut Ui, usize, usize),
     mut hover: impl FnMut(usize, usize) -> Option<String>,
     mut menu: Option<RowMenu<'_>>,
+    mut header_menu: Option<HeaderMenu<'_>>,
 ) -> TableOut {
     let mut out = TableOut::default();
     let p = crate::theme::palette_of(ui);
@@ -353,6 +370,9 @@ pub fn show_with_menu(
                     Some(h) => response.on_hover_text(format!("{h}\nClick to sort.")),
                     None => response.on_hover_text("Click to sort."),
                 };
+                if let Some(m) = header_menu.as_mut() {
+                    response.context_menu(|ui| m(ui));
+                }
                 if response.clicked() {
                     out.header_clicked = Some(i);
                 }

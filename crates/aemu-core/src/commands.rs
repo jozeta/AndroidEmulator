@@ -98,6 +98,11 @@ pub enum Command {
     /// Remember the developer panel's width (points; kept within its limits)
     /// for every device. Saved quietly: no answer, a failure is only logged.
     SetPanelWidth(u16),
+    /// Remember the Traffic tab's columns, CONNECT choice and Filters
+    /// panel for every device. Saved quietly and answered with
+    /// `Event::TrafficPrefs`; refused values (`TrafficPrefs::problem`) and
+    /// a failed save are only logged.
+    SetTrafficPrefs(crate::TrafficPrefs),
     /// Save a named log query (see `Settings::add_saved_filter` for what is
     /// refused). Answered with `Event::SavedFilters`, or an `Event::Error`.
     SaveFilter(crate::SavedFilter),
@@ -283,6 +288,9 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         }
         Command::SetPanelWidth(width) => {
             tokio::spawn(components::set_panel_width(core.clone(), width));
+        }
+        Command::SetTrafficPrefs(prefs) => {
+            tokio::spawn(components::set_traffic_prefs(core.clone(), prefs));
         }
         Command::CheckAccel => {
             tokio::spawn(components::check_accel(core.clone(), true));

@@ -790,6 +790,12 @@ impl DeviceWindow {
         lock(&self.state).tools.set_saved_filters(filters);
     }
 
+    /// The Traffic tab's choices from the settings (taken in when they
+    /// change).
+    pub fn set_traffic_prefs(&self, prefs: &aemu_core::TrafficPrefs) {
+        lock(&self.state).tools.traffic.set_prefs(prefs);
+    }
+
     /// A developer tool's answer for this device.
     pub fn apply_tool(&self, update: ToolUpdate) {
         lock(&self.state).tools.apply(update);

@@ -34,6 +34,7 @@ pub mod table;
 pub mod terminal;
 pub mod text;
 pub mod traffic;
+pub mod traffic_filters;
 pub mod viewer;
 
 pub use adb::AdbView;

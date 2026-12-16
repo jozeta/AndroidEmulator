@@ -869,6 +869,50 @@ mod unix {
     }
 
     #[test]
+    fn traffic_prefs_are_saved_quietly_echoed_and_kept_by_a_settings_save() {
+        let mut h = Harness::new();
+        h.start(h.options(RUN_FOREVER));
+        let file = h.paths.settings_file.clone();
+        let prefs = TrafficPrefs {
+            columns: Some(vec!["path".into(), "status".into()]),
+            show_connect: true,
+            filters_open: true,
+        };
+        h.send(Command::SetTrafficPrefs(prefs.clone()));
+        h.wait_for(
+            "traffic prefs",
+            |e| matches!(e, Event::TrafficPrefs(p) if *p == prefs),
+        );
+        assert_eq!(Settings::load(&file).0.traffic, prefs);
+        // A save from the settings dialog (which doesn't know them) leaves
+        // them alone.
+        h.send(Command::UpdateSettings(Settings {
+            channel: Channel::Beta,
+            ..base_settings(&h)
+        }));
+        h.wait_for(
+            "settings",
+            |e| matches!(e, Event::Settings { settings, .. } if settings.channel == Channel::Beta),
+        );
+        assert_eq!(Settings::load(&file).0.traffic, prefs);
+        // Columns that can't be stored are refused, not saved.
+        h.send(Command::SetTrafficPrefs(TrafficPrefs {
+            columns: Some(vec![]),
+            ..prefs.clone()
+        }));
+        h.send(Command::SetTrafficPrefs(TrafficPrefs {
+            filters_open: false,
+            ..prefs.clone()
+        }));
+        h.wait_for(
+            "traffic prefs",
+            |e| matches!(e, Event::TrafficPrefs(p) if !p.filters_open),
+        );
+        assert_eq!(Settings::load(&file).0.traffic.columns, prefs.columns);
+        h.quit(true);
+    }
+
+    #[test]
     fn overlapping_filter_saves_all_land_without_errors() {
         let mut h = Harness::new();
         h.start(h.options(RUN_FOREVER));
