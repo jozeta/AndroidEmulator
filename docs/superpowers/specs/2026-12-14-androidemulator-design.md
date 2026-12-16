@@ -190,12 +190,36 @@ conversations and DNS queries in a panel.
 Replay requests, modify and resend, breakpoints (pause a matching request/response, edit, continue),
 compare two flows (side-by-side diff), WebSocket messages, HTTP/2 detail view.
 
+Added by the owner on 2026-12-16, after feature research on ZProxy, Burp Suite, OWASP ZAP, HTTP
+Toolkit and mitmproxy:
+- **Intercept.** Pause requests, edit the method, URL, headers and body, then Forward or Drop. This
+  merges with the breakpoints above: "pause only when" rules on URL, method, body or app; requests
+  by default, responses opt-in; static file kinds skipped; a queue with Forward all; everything is
+  released when the proxy or intercept turns off.
+- **Body and header search** in the traffic filter (`body:`, `header:`, `req:`/`res:`), run on a
+  worker thread.
+- **Passive findings per app.** Read-only checks on each flow: secrets via `secrets.rs`, cleartext
+  HTTP, tokens in URLs, JWT `alg:none`, verbose errors, cookie flags, permissive CORS, GraphQL
+  introspection. Grouped by kind and app, with an `is:finding` filter and a Markdown report.
+- **Match & Replace.** Ordered header and body rules (literal or regex), with presets and a live
+  tester; the original and the edited version are both kept.
+- **Traffic and Logcat on one timeline.** "Show Logcat around this request" and "traffic before
+  this crash".
+- **Endpoint map per app.** Host → path (IDs folded to `{id}`) → method, with counts, statuses and
+  findings; exportable.
+- **Intruder-lite.** Marked positions, payload lists, low default concurrency and rate, and sorting
+  of results for anomalies. Explicit opt-in per run, naming the target hosts; the user's own targets
+  only.
+
 ### M4 App analysis and Frida (1.2)
 
 Manifest viewer, permission analysis (dangerous / signature / custom, exported components),
 package inspection, frida-server lifecycle (download the build matching the image's CPU and the
 bundled host Frida version, start/stop, health), certificate-pinning bypass script, API call
 recording per app (Frida-based traces, saved with the session). APK contents are untrusted input.
+Added by the owner on 2026-12-16: **from TLS rejection to unpinning**. TLS-rejected flows are grouped
+by app with the likely reason, and the user is offered "Unpin and restart this app"; the app then
+shows whether the next connection succeeds.
 
 ### M5 Assessment workspace (1.3)
 
