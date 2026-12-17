@@ -3,20 +3,25 @@
 //! it starts; its events (already plain and capped by `aemu-frida`) are kept
 //! in arrival order up to [`MAX_TRACE_EVENTS`] and [`MAX_TRACE_BYTES`], and
 //! the rest only counted, so pages stay stable while a run goes on. At most
-//! [`MAX_TRACES`] recorded traces are kept per device: the oldest goes
-//! first, an ended one before one whose run still records.
+//! [`MAX_TRACES`] traces are kept per device: the oldest goes first, an
+//! ended one before one whose run still records.
 //!
 //! The events are untrusted text from the app's process: shown as plain
 //! text only, searched only by plain substrings ([`trace_query`]).
 //!
 //! A traffic session (format 3) saves a device's traces as attachments
-//! ([`TraceStore::attachments`]); opening one adds them back as read-only
-//! "From <file>" traces ([`TraceStore::load_attachments`]). Those have their
-//! own limit of [`MAX_TRACES`] per device: a loaded trace replaces only an
-//! older loaded one, never a recorded one.
+//! ([`TraceStore::attachments`]). Opening one keeps its traces apart, as the
+//! open session's read-only "From <file>" traces
+//! ([`TraceStore::load_attachments`], [`TraceStore::loaded_traces`]): never
+//! on a device (the file's device id is display text only), at most
+//! [`MAX_TRACES`], replaced by the next session opened and freed when the
+//! session is closed ([`TraceStore::close_loaded`]).
 
 use aemu_frida::{Preset, RunId, TraceEvent, parse_trace_line, trace_line};
-use aemu_proxy::{Attachment, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_META, is_attachment_name};
+use aemu_proxy::{
+    Attachment, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_META, MAX_ATTACHMENTS, MAX_ATTACHMENTS_TOTAL,
+    is_attachment_name,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -26,10 +31,12 @@ use time::OffsetDateTime;
 pub const MAX_TRACE_EVENTS: usize = 20_000;
 /// Most bytes of events kept per trace (see [`event_bytes`]).
 pub const MAX_TRACE_BYTES: usize = 16 << 20;
-/// Most traces kept per device.
+/// Most traces kept per device, and in the open session.
 pub const MAX_TRACES: usize = 8;
 /// Longest trace name: a session's attachment names are `[a-z0-9-]{1,64}`.
 pub const TRACE_NAME_MAX: usize = 64;
+/// Longest origin kept from a file (see [`TraceMeta::origin`]), in chars.
+pub const ORIGIN_MAX: usize = 255;
 /// `-yyyymmdd-hhmmss`.
 const STAMP_LEN: usize = 16;
 /// Room for a `-N` that makes a name unique on its device.
@@ -39,8 +46,11 @@ const SUFFIX_ROOM: usize = 3;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraceMeta {
     /// `<package>-<preset ids>-<yyyymmdd-hhmmss>` (local time) in
-    /// `[a-z0-9-]`, at most [`TRACE_NAME_MAX`]; unique on its device.
+    /// `[a-z0-9-]`, at most [`TRACE_NAME_MAX`]; unique on its device (or
+    /// in the open session).
     pub name: String,
+    /// The AVD id it was recorded on. For a loaded trace this is text from
+    /// the file (a safe AVD id), shown only: it may name no device here.
     pub device: String,
     pub package: String,
     pub presets: Vec<Preset>,
@@ -55,6 +65,10 @@ pub struct TraceMeta {
     /// "From <file>"). A loaded trace is read-only. `None` for a trace
     /// recorded here.
     pub from_file: Option<String>,
+    /// For a loaded trace that was itself loaded from a session when it was
+    /// saved: that file's name, as the file says (plain text, at most
+    /// [`ORIGIN_MAX`] chars). `None` when it was recorded where it was saved.
+    pub origin: Option<String>,
 }
 
 struct Trace {
@@ -78,20 +92,36 @@ impl Trace {
     }
 }
 
-/// The traces of every device (see the module docs).
+/// The open session's traces: `session` is its store's epoch.
+struct Loaded {
+    session: u64,
+    traces: Vec<Trace>,
+}
+
+#[derive(Default)]
+struct State {
+    /// Recorded traces, per device.
+    devices: HashMap<String, VecDeque<Trace>>,
+    /// The open session's traces.
+    loaded: Option<Loaded>,
+}
+
+/// The traces of every device and of the open session (see the module
+/// docs).
 #[derive(Default)]
 pub struct TraceStore {
-    devices: Mutex<HashMap<String, VecDeque<Trace>>>,
+    state: Mutex<State>,
 }
 
 impl TraceStore {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, VecDeque<Trace>>> {
-        self.devices.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The traces of `device`, oldest first.
     pub fn traces(&self, device: &str) -> Vec<TraceMeta> {
         self.lock()
+            .devices
             .get(device)
             .map(|d| d.iter().map(|t| t.meta.clone()).collect())
             .unwrap_or_default()
@@ -101,9 +131,30 @@ impl TraceStore {
     /// the order they arrived; empty past the end or for an unknown trace.
     pub fn trace_page(&self, device: &str, name: &str, from: usize, n: usize) -> Vec<TraceEvent> {
         self.lock()
+            .devices
             .get(device)
             .and_then(|d| d.iter().find(|t| t.meta.name == name))
-            .map(|t| t.events.iter().skip(from).take(n).cloned().collect())
+            .map(|t| page(t, from, n))
+            .unwrap_or_default()
+    }
+
+    /// The open session's traces, in the file's order (none when no
+    /// session is open).
+    pub fn loaded_traces(&self) -> Vec<TraceMeta> {
+        self.lock()
+            .loaded
+            .as_ref()
+            .map(|l| l.traces.iter().map(|t| t.meta.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// [`trace_page`](Self::trace_page) for the open session's trace `name`.
+    pub fn loaded_trace_page(&self, name: &str, from: usize, n: usize) -> Vec<TraceEvent> {
+        self.lock()
+            .loaded
+            .as_ref()
+            .and_then(|l| l.traces.iter().find(|t| t.meta.name == name))
+            .map(|t| page(t, from, n))
             .unwrap_or_default()
     }
 
@@ -111,6 +162,7 @@ impl TraceStore {
     #[cfg(test)]
     fn bytes(&self, device: &str, name: &str) -> usize {
         self.lock()
+            .devices
             .get(device)
             .and_then(|d| d.iter().find(|t| t.meta.name == name))
             .map_or(0, |t| t.bytes)
@@ -138,27 +190,16 @@ impl TraceStore {
         started: OffsetDateTime,
         local: OffsetDateTime,
     ) -> String {
-        let mut devices = self.lock();
-        let d = devices.entry(device.to_owned()).or_default();
-        // Recorded traces have their own limit: a recording drops only
-        // recorded traces, never a loaded one.
-        while d.iter().filter(|t| t.run.is_some()).count() >= MAX_TRACES {
-            let oldest = d
-                .iter()
-                .position(|t| t.run.is_some() && !t.live)
-                .or_else(|| d.iter().position(|t| t.run.is_some()));
-            match oldest {
-                Some(i) => {
-                    d.remove(i);
-                }
-                None => break,
-            }
+        let mut state = self.lock();
+        let d = state.devices.entry(device.to_owned()).or_default();
+        while d.len() >= MAX_TRACES {
+            let oldest = d.iter().position(|t| !t.live).unwrap_or(0);
+            d.remove(oldest);
         }
         let base = trace_name(package, presets, local);
         let taken = |n: &str| d.iter().any(|t| t.meta.name == n);
-        // At most MAX_TRACES - 1 recorded and MAX_TRACES loaded others: one
-        // of 1..=2 * MAX_TRACES is free (`-16` fits SUFFIX_ROOM).
-        let name = (1..=2 * MAX_TRACES)
+        // At most MAX_TRACES - 1 others: one of 1..=MAX_TRACES is free.
+        let name = (1..=MAX_TRACES)
             .map(|n| {
                 if n == 1 {
                     base.clone()
@@ -178,6 +219,7 @@ impl TraceStore {
                 events: 0,
                 dropped: 0,
                 from_file: None,
+                origin: None,
             },
             run: Some(run),
             live: true,
@@ -193,6 +235,7 @@ impl TraceStore {
     fn with_trace(&self, device: &str, run: RunId, f: impl FnOnce(&mut Trace)) {
         if let Some(t) = self
             .lock()
+            .devices
             .get_mut(device)
             .and_then(|d| d.iter_mut().find(|t| t.run == Some(run)))
         {
@@ -229,97 +272,82 @@ impl TraceStore {
         self.with_trace(device, run, |t| t.live = false);
     }
 
-    /// The traces of `device` (oldest first, loaded ones too) as session
-    /// attachments: details as [`SavedTrace`] JSON, events one
-    /// [`trace_line`] each. Events that would pass
-    /// [`MAX_ATTACHMENT_BYTES`] are left out and counted as dropped. The
-    /// text is saved as recorded.
-    pub(crate) fn attachments(&self, device: &str) -> Vec<Attachment> {
-        let names: Vec<String> = self.traces(device).into_iter().map(|m| m.name).collect();
-        names
-            .into_iter()
-            .filter_map(|name| {
-                // One trace's events copied at a time, outside the lock
-                // while they are written out.
-                let (meta, events) = {
-                    let devices = self.lock();
-                    let t = devices.get(device)?.iter().find(|t| t.meta.name == name)?;
-                    (t.meta.clone(), t.events.clone())
-                };
-                let mut jsonl = Vec::new();
-                let mut cut = 0u64;
-                for e in &events {
-                    let line = trace_line(e);
-                    if cut > 0 || jsonl.len() + line.len() + 1 > MAX_ATTACHMENT_BYTES {
-                        cut += 1;
-                        continue;
-                    }
-                    jsonl.extend_from_slice(line.as_bytes());
-                    jsonl.push(b'\n');
-                }
-                let saved = SavedTrace {
-                    device: meta.device,
-                    package: meta.package,
-                    presets: meta.presets,
-                    started: meta.started,
-                    events: meta.events.saturating_sub(cut),
-                    dropped: meta.dropped.saturating_add(cut),
-                };
-                let meta = serde_json::to_vec(&saved).ok()?;
-                // A valid package and AVD id always fit; never a cut file.
-                (meta.len() <= MAX_ATTACHMENT_META).then_some(Attachment { name, meta, jsonl })
-            })
-            .collect()
+    /// The traces recorded on `device` (oldest first; never the open
+    /// session's) as session attachments, and how many were left out
+    /// because they didn't fit [`MAX_ATTACHMENTS_TOTAL`] (see
+    /// [`left_out_note`]). The save never fails over traces.
+    pub(crate) fn attachments(&self, device: &str) -> (Vec<Attachment>, usize) {
+        self.attachments_within(device, MAX_ATTACHMENTS_TOTAL)
     }
 
-    /// Adds the traces of a session file named `file` (the attachments a
-    /// load returned; untrusted) as read-only "From <file>" traces, each on
-    /// the device its details name. Left out: a name that isn't
-    /// `[a-z0-9-]{1,64}`, details that aren't valid (JSON, a safe AVD id, a
-    /// package name, known presets), and traces with no room on their
-    /// device. Loaded traces have their own limit of [`MAX_TRACES`] per
-    /// device, beside the recorded ones: a loaded trace replaces only the
-    /// oldest loaded trace of a full device, never a recorded one, and one
-    /// load adds at most `MAX_TRACES` per device (the first in the file's
-    /// order; a later one never replaces an earlier one of the same load).
-    /// A name already used on the device gets `-2`, `-3`, … Lines that
-    /// aren't events are skipped and counted; events past
-    /// [`MAX_TRACE_EVENTS`] or [`MAX_TRACE_BYTES`] are counted as dropped.
-    pub fn load_attachments(&self, file: &str, attachments: &[Attachment]) -> LoadedTraces {
+    /// [`attachments`](Self::attachments) within `cap` bytes.
+    pub(crate) fn attachments_within(&self, device: &str, cap: usize) -> (Vec<Attachment>, usize) {
+        let names: Vec<String> = self.traces(device).into_iter().map(|m| m.name).collect();
+        build_attachments(&names, cap, |name| {
+            let state = self.lock();
+            let t = state
+                .devices
+                .get(device)?
+                .iter()
+                .find(|t| t.meta.name == name)?;
+            Some((t.meta.clone(), t.events.clone()))
+        })
+    }
+
+    /// The open session's traces as attachments, with their origin, when
+    /// `session` (a store epoch) is the session they were loaded with;
+    /// none otherwise. As [`attachments`](Self::attachments) otherwise.
+    pub(crate) fn loaded_attachments(&self, session: u64) -> (Vec<Attachment>, usize) {
+        let names: Vec<String> = {
+            let state = self.lock();
+            match &state.loaded {
+                Some(l) if l.session == session => {
+                    l.traces.iter().map(|t| t.meta.name.clone()).collect()
+                }
+                _ => return (Vec::new(), 0),
+            }
+        };
+        build_attachments(&names, MAX_ATTACHMENTS_TOTAL, |name| {
+            let state = self.lock();
+            let l = state.loaded.as_ref().filter(|l| l.session == session)?;
+            let t = l.traces.iter().find(|t| t.meta.name == name)?;
+            Some((t.meta.clone(), t.events.clone()))
+        })
+    }
+
+    /// Makes the traces of the session file named `file` (the attachments
+    /// its load returned; untrusted), opened as the store with epoch
+    /// `session`, the open session's read-only "From <file>" traces,
+    /// replacing those of a session opened before. Left out: a name that
+    /// isn't `[a-z0-9-]{1,64}`, details that aren't valid (JSON, a safe AVD
+    /// id, a package name, known presets), and those past [`MAX_TRACES`]
+    /// (the first in the file's order are kept). The file's device id is
+    /// kept as display text only; no device's traces change. A name used
+    /// twice gets `-2`, `-3`, … Lines that aren't events are skipped and
+    /// counted; events past [`MAX_TRACE_EVENTS`] or [`MAX_TRACE_BYTES`] are
+    /// counted as dropped. Parses on the calling thread (blocking).
+    pub fn load_attachments(
+        &self,
+        session: u64,
+        file: &str,
+        attachments: &[Attachment],
+    ) -> LoadedTraces {
         let mut out = LoadedTraces::default();
-        let mut added: HashMap<String, usize> = HashMap::new();
+        let mut traces: Vec<Trace> = Vec::new();
         for a in attachments {
             let Some(saved) = parse_saved(a) else {
                 out.left_out += 1;
                 continue;
             };
-            let count = added.entry(saved.device.clone()).or_default();
-            if *count >= MAX_TRACES {
+            if traces.len() >= MAX_TRACES {
                 out.left_out += 1;
                 continue;
             }
             let (events, bytes, over_caps, skipped) = parse_events(&a.jsonl);
             out.lines_skipped += skipped;
-            let mut devices = self.lock();
-            let d = devices.entry(saved.device.clone()).or_default();
-            if d.iter().filter(|t| t.run.is_none()).count() >= MAX_TRACES {
-                // The oldest loaded one: from an earlier load, since this
-                // one has added fewer than MAX_TRACES.
-                match d.iter().position(|t| t.run.is_none()) {
-                    Some(oldest) => {
-                        d.remove(oldest);
-                    }
-                    None => {
-                        out.left_out += 1;
-                        continue;
-                    }
-                }
-            }
-            *count += 1;
-            out.traces += 1;
             let mut t = Trace {
                 meta: TraceMeta {
-                    name: unique_name(d, &a.name),
+                    name: unique_name(&traces, &a.name),
                     device: saved.device,
                     package: saved.package,
                     presets: chosen(&saved.presets),
@@ -327,6 +355,7 @@ impl TraceStore {
                     events: 0,
                     dropped: 0,
                     from_file: Some(file.to_owned()),
+                    origin: saved.from_file.map(|f| plain_text(&f, ORIGIN_MAX)),
                 },
                 run: None,
                 live: false,
@@ -336,13 +365,20 @@ impl TraceStore {
                 by_run: saved.dropped,
             };
             t.update_meta();
-            d.push_back(t);
+            traces.push(t);
         }
+        out.traces = traces.len();
+        self.lock().loaded = Some(Loaded { session, traces });
         out
+    }
+
+    /// The open session was closed: its traces go.
+    pub fn close_loaded(&self) {
+        self.lock().loaded = None;
     }
 }
 
-/// What [`TraceStore::load_attachments`] did: traces added, event lines
+/// What [`TraceStore::load_attachments`] did: traces kept, event lines
 /// skipped (not an event), traces left out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoadedTraces {
@@ -351,8 +387,16 @@ pub struct LoadedTraces {
     pub left_out: usize,
 }
 
+/// The note shown with a saved session when `n` traces didn't fit.
+pub fn left_out_note(n: usize) -> String {
+    let what = if n == 1 { "trace" } else { "traces" };
+    format!("{n} {what} left out of the save: too large")
+}
+
 /// A trace's details in a session (`traces/<name>.json`). Unknown fields
 /// are ignored; `events` is informational (the lines are counted on load).
+/// `from_file`: the session file the trace had been loaded from when it was
+/// saved (absent for a trace recorded there).
 #[derive(Serialize, Deserialize)]
 struct SavedTrace {
     device: String,
@@ -362,6 +406,79 @@ struct SavedTrace {
     started: OffsetDateTime,
     events: u64,
     dropped: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_file: Option<String>,
+}
+
+/// Up to `n` of `t`'s events from index `from`.
+fn page(t: &Trace, from: usize, n: usize) -> Vec<TraceEvent> {
+    t.events.iter().skip(from).take(n).cloned().collect()
+}
+
+/// The attachments of the traces `names` (oldest first), each read by
+/// `read` (a copy of its details and events, taken one trace at a time so
+/// the lock isn't held while they are written out), within `cap` bytes in
+/// all and [`MAX_ATTACHMENTS`]: the newest are kept, the oldest that don't
+/// fit are left out and counted, and so is a trace whose details don't fit
+/// [`MAX_ATTACHMENT_META`]. Events that would pass [`MAX_ATTACHMENT_BYTES`]
+/// are left out and counted as dropped. The text is saved as recorded.
+fn build_attachments(
+    names: &[String],
+    cap: usize,
+    read: impl Fn(&str) -> Option<(TraceMeta, Vec<TraceEvent>)>,
+) -> (Vec<Attachment>, usize) {
+    let mut kept = Vec::new();
+    let mut left_out = 0;
+    let mut total = 0usize;
+    for name in names.iter().rev() {
+        // Gone meanwhile (dropped by a newer trace): nothing to save.
+        let Some((meta, events)) = read(name) else {
+            continue;
+        };
+        let Some(a) = attachment_of(name, meta, &events) else {
+            left_out += 1;
+            continue;
+        };
+        let size = a.meta.len().saturating_add(a.jsonl.len());
+        if kept.len() >= MAX_ATTACHMENTS || total.saturating_add(size) > cap {
+            left_out += 1;
+            continue;
+        }
+        total += size;
+        kept.push(a);
+    }
+    kept.reverse();
+    (kept, left_out)
+}
+
+/// One trace as an attachment; `None` when its details don't fit.
+fn attachment_of(name: &str, meta: TraceMeta, events: &[TraceEvent]) -> Option<Attachment> {
+    let mut jsonl = Vec::new();
+    let mut cut = 0u64;
+    for e in events {
+        let line = trace_line(e);
+        if cut > 0 || jsonl.len() + line.len() + 1 > MAX_ATTACHMENT_BYTES {
+            cut += 1;
+            continue;
+        }
+        jsonl.extend_from_slice(line.as_bytes());
+        jsonl.push(b'\n');
+    }
+    let saved = SavedTrace {
+        device: meta.device,
+        package: meta.package,
+        presets: meta.presets,
+        started: meta.started,
+        events: meta.events.saturating_sub(cut),
+        dropped: meta.dropped.saturating_add(cut),
+        from_file: meta.from_file,
+    };
+    let meta = serde_json::to_vec(&saved).ok()?;
+    (meta.len() <= MAX_ATTACHMENT_META).then(|| Attachment {
+        name: name.to_owned(),
+        meta,
+        jsonl,
+    })
 }
 
 /// `a`'s details, when its name and details are valid.
@@ -372,6 +489,11 @@ fn parse_saved(a: &Attachment) -> Option<SavedTrace> {
     let saved: SavedTrace = serde_json::from_slice(&a.meta).ok()?;
     (aemu_avd::is_safe_id(&saved.device) && aemu_adb::valid_package_name(&saved.package))
         .then_some(saved)
+}
+
+/// `s` without control characters, at most `max` chars.
+fn plain_text(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
 /// The events of a session's `jsonl` within the trace caps: the events, the
@@ -402,16 +524,15 @@ fn parse_events(jsonl: &[u8]) -> (Vec<TraceEvent>, usize, u64, usize) {
     (events, bytes, over_caps, skipped)
 }
 
-/// `want`, or `want` cut to fit with `-2`, `-3`, … when a trace of `d`
+/// `want`, or `want` cut to fit with `-2`, `-3`, … when a trace of `traces`
 /// already has that name.
-fn unique_name(d: &VecDeque<Trace>, want: &str) -> String {
-    let taken = |n: &str| d.iter().any(|t| t.meta.name == n);
+fn unique_name(traces: &[Trace], want: &str) -> String {
+    let taken = |n: &str| traces.iter().any(|t| t.meta.name == n);
     if !taken(want) {
         return want.to_owned();
     }
-    // At most MAX_TRACES recorded and MAX_TRACES - 1 loaded others: one of
-    // these is free.
-    (2..=2 * MAX_TRACES + 1)
+    // At most MAX_TRACES - 1 others: one of these is free.
+    (2..=MAX_TRACES + 1)
         .map(|n| {
             let suffix = format!("-{n}");
             // ASCII only (a valid attachment name).
@@ -681,8 +802,8 @@ mod tests {
             at(0),
             at(1),
         );
-        let saved = store.attachments("dev");
-        assert_eq!(saved.len(), 1);
+        let (saved, left_out) = store.attachments("dev");
+        assert_eq!((saved.len(), left_out), (1, 0));
         assert_eq!(saved[0].name, name);
         assert!(saved[0].meta.len() <= aemu_proxy::MAX_ATTACHMENT_META);
 
@@ -709,34 +830,26 @@ mod tests {
             bad(&|a| a.meta = rewrite(&a.meta, "package", "com example".into())),
             bad(&|a| a.meta = rewrite(&a.meta, "presets", serde_json::json!(["nope"]))),
         ];
-        let mut all = vec![damaged];
+        // The same name twice in one load: the second gets `-2`.
+        let mut all = vec![damaged, saved[0].clone()];
         all.extend(others);
         let loaded = TraceStore::default();
-        // A local trace of the same name stays; the loaded one gets `-2`.
-        let local = loaded.begin_at(
-            "dev",
-            RunId(7),
-            "com.example.app",
-            &[Preset::Crypto],
-            at(0),
-            at(1),
-        );
-        assert_eq!(local, name);
-        let got = loaded.load_attachments("s.aemutraffic", &all);
+        let got = loaded.load_attachments(7, "s.aemutraffic", &all);
         assert_eq!(
             got,
             LoadedTraces {
-                traces: 1,
+                traces: 2,
                 lines_skipped: 3,
                 left_out: 5,
             }
         );
-        let metas = loaded.traces("dev");
+        let metas = loaded.loaded_traces();
         assert_eq!(metas.len(), 2);
-        let m = &metas[1];
-        assert_eq!(m.name, format!("{name}-2"));
+        let m = &metas[0];
+        assert_eq!(m.name, name);
+        assert_eq!(metas[1].name, format!("{name}-2"));
         assert_eq!(m.from_file.as_deref(), Some("s.aemutraffic"));
-        assert_eq!(metas[0].from_file, None);
+        assert_eq!(m.origin, None, "recorded where it was saved");
         assert_eq!(
             (m.device.as_str(), m.package.as_str()),
             ("dev", "com.example.app")
@@ -744,27 +857,32 @@ mod tests {
         assert_eq!(m.presets, vec![Preset::Crypto]);
         assert_eq!(m.started, at(0));
         assert_eq!((m.events, m.dropped), (5, 3));
-        assert_eq!(loaded.trace_page("dev", &m.name, 0, 10), events);
+        assert_eq!(loaded.loaded_trace_page(&m.name, 0, 10), events);
         // Read-only: no run's events reach it.
         loaded.push("dev", RunId(1), &events);
-        loaded.push("dev", RunId(7), &events);
-        let m2 = &loaded.traces("dev")[1];
-        assert_eq!(m2.events, 5);
+        assert_eq!(loaded.loaded_traces()[0].events, 5);
         // A long line from a session never parses.
         let long = format!("{}\n", "x".repeat(aemu_frida::MAX_LINE + 1));
         let mut a = saved[0].clone();
         a.jsonl = long.into_bytes();
-        let got = TraceStore::default().load_attachments("f", &[a]);
+        let got = TraceStore::default().load_attachments(1, "f", &[a]);
         assert_eq!((got.traces, got.lines_skipped), (1, 1));
     }
 
-    /// `n` attachments `<prefix>-<i>` of one saved trace of device "dev".
-    fn saved_copies(prefix: &str, n: usize) -> Vec<Attachment> {
+    /// `n` attachments `<prefix>-<i>` of one saved trace of device `device`.
+    fn saved_copies(device: &str, prefix: &str, n: usize) -> Vec<Attachment> {
         let store = TraceStore::default();
-        begin(&store, 1, "com.example.app");
-        store.push("dev", RunId(1), &[event(1)]);
-        store.end("dev", RunId(1));
-        let one = store.attachments("dev").remove(0);
+        store.begin_at(
+            device,
+            RunId(1),
+            "com.example.app",
+            &[Preset::Crypto],
+            at(0),
+            at(1),
+        );
+        store.push(device, RunId(1), &[event(1)]);
+        store.end(device, RunId(1));
+        let one = store.attachments(device).0.remove(0);
         (0..n)
             .map(|i| Attachment {
                 name: format!("{prefix}-{i}"),
@@ -777,6 +895,45 @@ mod tests {
         store.traces("dev").into_iter().map(|m| m.name).collect()
     }
 
+    fn loaded_names(store: &TraceStore) -> Vec<String> {
+        store.loaded_traces().into_iter().map(|m| m.name).collect()
+    }
+
+    #[test]
+    fn loaded_traces_never_land_on_a_device() {
+        let store = TraceStore::default();
+        let mine = begin(&store, 1, "com.example.mine");
+        store.end("dev", RunId(1));
+        // Traces naming a device that exists here, and made-up ones.
+        let mut files = saved_copies("dev", "d", 2);
+        files.extend(saved_copies("made-up-1", "m", 1));
+        files.extend(saved_copies("made-up-2", "n", 1));
+        let got = store.load_attachments(3, "s", &files);
+        assert_eq!((got.traces, got.left_out), (4, 0));
+        // No device's list changed, and no list was made for an id.
+        assert_eq!(names(&store), vec![mine]);
+        assert!(store.traces("made-up-1").is_empty());
+        assert!(store.traces("made-up-2").is_empty());
+        assert!(store.trace_page("dev", "d-0", 0, 10).is_empty());
+        // They are the open session's, whatever devices exist; the file's
+        // device id is display text only.
+        assert_eq!(loaded_names(&store), ["d-0", "d-1", "m-0", "n-0"]);
+        let devices: Vec<String> = store
+            .loaded_traces()
+            .into_iter()
+            .map(|m| m.device)
+            .collect();
+        assert_eq!(devices, ["dev", "dev", "made-up-1", "made-up-2"]);
+        assert_eq!(store.loaded_trace_page("m-0", 0, 10), vec![event(1)]);
+        // At most MAX_TRACES per session: the first in the file's order.
+        let got = store.load_attachments(4, "big", &saved_copies("dev", "t", MAX_TRACES + 2));
+        assert_eq!((got.traces, got.left_out), (MAX_TRACES, 2));
+        assert_eq!(
+            loaded_names(&store).first().map(String::as_str),
+            Some("t-0")
+        );
+    }
+
     #[test]
     fn loading_a_session_never_evicts_recorded_traces() {
         let store = TraceStore::default();
@@ -786,61 +943,109 @@ mod tests {
             recorded.push(begin(&store, run, &format!("com.example.app{run}")));
             store.end("dev", RunId(run));
         }
-        assert_eq!(names(&store), recorded);
-        // A session with more traces than the loaded limit: the first
-        // MAX_TRACES are added beside the recorded ones, the rest left out.
-        let got = store.load_attachments("s", &saved_copies("t", MAX_TRACES + 2));
+        let got = store.load_attachments(1, "s", &saved_copies("dev", "t", MAX_TRACES + 2));
         assert_eq!((got.traces, got.left_out), (MAX_TRACES, 2));
-        let now = names(&store);
-        for r in &recorded {
-            assert!(now.contains(r), "{r} evicted: {now:?}");
-        }
-        let loaded = store
-            .traces("dev")
-            .into_iter()
-            .filter(|m| m.from_file.is_some())
-            .count();
-        assert_eq!(loaded, MAX_TRACES);
-        assert_eq!(now.len(), 2 * MAX_TRACES, "each kind has its own limit");
-        // A new recording drops the oldest ended recorded trace, never a
-        // loaded one.
+        assert_eq!(names(&store), recorded);
+        assert_eq!(loaded_names(&store).len(), MAX_TRACES);
+        // A new recording drops the oldest ended recorded trace only.
         let next = begin(&store, 50, "com.example.next");
         let now = names(&store);
         assert!(!now.contains(&recorded[1]), "{now:?}");
         assert!(now.contains(&recorded[0]) && now.contains(&next));
-        assert!(now.contains(&"t-0".to_owned()), "{now:?}");
-        assert_eq!(now.len(), 2 * MAX_TRACES);
+        assert_eq!(loaded_names(&store).len(), MAX_TRACES);
     }
 
     #[test]
-    fn loaded_traces_evict_only_loaded_ones() {
+    fn opening_another_session_replaces_loaded_traces() {
+        let store = TraceStore::default();
+        store.load_attachments(1, "a", &saved_copies("dev", "a", 3));
+        assert_eq!(loaded_names(&store), ["a-0", "a-1", "a-2"]);
+        store.load_attachments(2, "b", &saved_copies("dev", "b", 1));
+        assert_eq!(loaded_names(&store), ["b-0"]);
+        assert!(store.loaded_trace_page("a-0", 0, 10).is_empty());
+        assert_eq!(store.loaded_traces()[0].from_file.as_deref(), Some("b"));
+        // A file with no traces leaves none.
+        store.load_attachments(3, "c", &[]);
+        assert!(store.loaded_traces().is_empty());
+    }
+
+    #[test]
+    fn close_session_frees_loaded_traces() {
+        let store = TraceStore::default();
+        let mine = begin(&store, 1, "com.example.mine");
+        store.load_attachments(1, "a", &saved_copies("dev", "a", 2));
+        store.close_loaded();
+        assert!(store.loaded_traces().is_empty());
+        assert!(store.loaded_trace_page("a-0", 0, 10).is_empty());
+        assert_eq!(store.loaded_attachments(1), (vec![], 0));
+        assert_eq!(names(&store), vec![mine]);
+    }
+
+    #[test]
+    fn device_save_never_includes_loaded_traces() {
         let store = TraceStore::default();
         let mine = begin(&store, 1, "com.example.mine");
         store.end("dev", RunId(1));
-        // A first session fills the loaded limit.
-        let got = store.load_attachments("a", &saved_copies("a", MAX_TRACES));
-        assert_eq!((got.traces, got.left_out), (MAX_TRACES, 0));
-        // A second one replaces the oldest loaded traces, one by one.
-        let got = store.load_attachments("b", &saved_copies("b", 3));
-        assert_eq!((got.traces, got.left_out), (3, 0));
-        let now = names(&store);
-        assert_eq!(now.len(), 1 + MAX_TRACES);
-        assert!(now.contains(&mine), "{now:?}");
-        for gone in ["a-0", "a-1", "a-2"] {
-            assert!(!now.contains(&gone.to_owned()), "{now:?}");
+        store.load_attachments(5, "a.aemutraffic", &saved_copies("dev", "a", 2));
+        let (device, _) = store.attachments("dev");
+        let names: Vec<&str> = device.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, [mine.as_str()]);
+        // Re-saving the open session saves its own traces, with their origin.
+        let (session, left_out) = store.loaded_attachments(5);
+        assert_eq!(left_out, 0);
+        let names: Vec<&str> = session.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["a-0", "a-1"]);
+        // Only for that session: another store gets none.
+        assert_eq!(store.loaded_attachments(6), (vec![], 0));
+        // Opened again elsewhere, the origin is kept as plain text.
+        let again = TraceStore::default();
+        again.load_attachments(1, "b.aemutraffic", &session);
+        let m = &again.loaded_traces()[0];
+        assert_eq!(m.from_file.as_deref(), Some("b.aemutraffic"));
+        assert_eq!(m.origin.as_deref(), Some("a.aemutraffic"));
+        // An origin from a file is plain text, capped.
+        let mut v: serde_json::Value = serde_json::from_slice(&session[0].meta).unwrap();
+        v["from_file"] = format!("x\u{1b}[31m\n{}", "y".repeat(400)).into();
+        let odd = Attachment {
+            meta: serde_json::to_vec(&v).unwrap(),
+            ..session[0].clone()
+        };
+        again.load_attachments(2, "c", &[odd]);
+        let origin = again.loaded_traces()[0].origin.clone().unwrap();
+        assert!(!origin.chars().any(char::is_control), "{origin:?}");
+        assert!(origin.chars().count() <= ORIGIN_MAX, "{}", origin.len());
+    }
+
+    #[test]
+    fn oversize_traces_are_left_out_and_the_save_succeeds() {
+        let store = TraceStore::default();
+        let mut made = Vec::new();
+        for run in 1..=4u64 {
+            made.push(begin(&store, run, &format!("com.example.app{run}")));
+            let batch: Vec<TraceEvent> = (0..50).map(event).collect();
+            store.push("dev", RunId(run), &batch);
+            store.end("dev", RunId(run));
         }
-        for kept in ["a-3", "b-0", "b-2"] {
-            assert!(now.contains(&kept.to_owned()), "{now:?}");
-        }
-        // Within one load, a later trace never pushes out an earlier one.
-        let got = store.load_attachments("c", &saved_copies("c", MAX_TRACES + 1));
-        assert_eq!((got.traces, got.left_out), (MAX_TRACES, 1));
-        let now = names(&store);
-        assert!(
-            now.contains(&"c-0".to_owned()) && now.contains(&mine),
-            "{now:?}"
+        let (all, none) = store.attachments("dev");
+        assert_eq!(none, 0);
+        let one = all[0].meta.len() + all[0].jsonl.len();
+        // Room for two and a half: the newest two are kept, oldest first.
+        let (kept, left_out) = store.attachments_within("dev", one * 5 / 2);
+        assert_eq!(left_out, 2);
+        let names: Vec<&str> = kept.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, [made[2].as_str(), made[3].as_str()]);
+        // The save with what fits succeeds, flows included.
+        let tmp = tempfile::tempdir().unwrap();
+        let flows = aemu_proxy::FlowStore::new(
+            tmp.path().join("spill"),
+            aemu_proxy::StoreLimits::default(),
         );
-        assert!(!now.contains(&format!("c-{MAX_TRACES}")), "{now:?}");
+        let dest = tmp.path().join("s.aemutraffic");
+        aemu_proxy::save_session_with(&flows, &flows.ids(), &dest, "1.2.0", &kept).unwrap();
+        let (_, report) = aemu_proxy::load_session(&dest, tmp.path().join("l")).unwrap();
+        assert_eq!(report.attachments.len(), 2);
+        assert_eq!(left_out_note(2), "2 traces left out of the save: too large");
+        assert_eq!(left_out_note(1), "1 trace left out of the save: too large");
     }
 
     #[test]

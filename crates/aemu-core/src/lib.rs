@@ -205,8 +205,8 @@ pub use tools::{
     valid_package_name, valid_permission,
 };
 pub use traces::{
-    LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, TRACE_NAME_MAX, TraceMeta,
-    TraceStore, trace_query,
+    LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, ORIGIN_MAX, TRACE_NAME_MAX,
+    TraceMeta, TraceStore, left_out_note, trace_query,
 };
 pub use ui_state::{
     AppsUi, DeviceUiState, FilesUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,

@@ -63,6 +63,8 @@ pub const MAX_ATTACHMENT_META: usize = 4 * 1024;
 pub const MAX_ATTACHMENT_BYTES: usize = 16 << 20;
 /// Longest line of an events entry; a longer one is left out on load.
 pub const MAX_ATTACHMENT_LINE: usize = 64 * 1024;
+/// Most bytes of all attachments together (they are kept in memory).
+pub const MAX_ATTACHMENTS_TOTAL: usize = 256 << 20;
 /// Longest attachment name.
 const ATTACHMENT_NAME_MAX: usize = 64;
 const TRACES_DIR: &str = "traces/";
@@ -296,6 +298,8 @@ pub enum SessionError {
     Corrupt(String),
     #[error("couldn't read or write the file: {0}")]
     Io(String),
+    #[error("a trace's name isn't valid or is used twice")]
+    BadTraceName,
 }
 
 /// The caps on a session file. `Default` is the design's values.
@@ -351,7 +355,7 @@ impl Default for Caps {
             attachment_meta: MAX_ATTACHMENT_META as u64,
             attachment: MAX_ATTACHMENT_BYTES as u64,
             attachment_line: MAX_ATTACHMENT_LINE,
-            attachments_total: 256 * 1024 * 1024,
+            attachments_total: MAX_ATTACHMENTS_TOTAL as u64,
             total: 4 * 1024 * 1024 * 1024,
             // The total, the central directory's budget and some slack.
             file: 4 * 1024 * 1024 * 1024 + 32 * 1024 * 1024 + FILE_SLACK,
@@ -414,9 +418,7 @@ fn check_attachments(attachments: &[Attachment], caps: &Caps) -> Result<(), Sess
     let mut total = 0u64;
     for a in attachments {
         if !is_attachment_name(&a.name) || !names.insert(a.name.as_str()) {
-            return Err(SessionError::Io(
-                "a trace's name isn't valid or is used twice".into(),
-            ));
+            return Err(SessionError::BadTraceName);
         }
         if a.meta.len() as u64 > caps.attachment_meta {
             return Err(SessionError::TooLarge("a trace's details"));
@@ -901,6 +903,10 @@ fn load_from<R: Read + Seek>(
     budget.set(u64::MAX);
     if archive.len() > caps.entries {
         return Err(SessionError::TooLarge("the number of entries"));
+    }
+    // Two entries of one name: zip tools could disagree on which is meant.
+    if archive.has_duplicate_names() {
+        return Err(corrupt("an entry name is used twice"));
     }
     let mut reads = Reads { left: caps.total };
 
@@ -3108,7 +3114,7 @@ mod tests {
             let dest = tmp.path().join("bad.aemutraffic");
             let err = save_session_with(&live, &ids, &dest, "1.2.0", &[attachment(bad, &[])])
                 .unwrap_err();
-            assert!(matches!(err, SessionError::Io(_)), "{bad}: {err:?}");
+            assert!(matches!(err, SessionError::BadTraceName), "{bad}: {err:?}");
             assert!(!dest.exists(), "{bad}");
         }
         // And the same name twice.
@@ -3116,6 +3122,27 @@ mod tests {
         let twice = [attachment("a", &[]), attachment("a", &[])];
         assert!(save_session_with(&live, &ids, &dest, "1.2.0", &twice).is_err());
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn duplicate_entry_names_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = manifest(3);
+        let flows = line(&record(1));
+        for twice in ["traces/a.json", FLOWS, "bodies/1-res"] {
+            let mut entries = vec![
+                e(MANIFEST, m.as_bytes()),
+                e(FLOWS, flows.as_bytes()),
+                e("bodies/1-res", b"hello"),
+                e("traces/a.json", b"{}"),
+            ];
+            entries.push(e(twice, b"{\"other\":1}"));
+            let path = write_file(tmp.path(), "twice.aemutraffic", &raw_zip(&entries));
+            let spill = tmp.path().join("s");
+            let err = load_session(&path, spill.clone()).unwrap_err();
+            assert!(matches!(err, SessionError::Corrupt(_)), "{twice}: {err:?}");
+            assert!(!spill.exists(), "{twice}");
+        }
     }
 
     #[test]
