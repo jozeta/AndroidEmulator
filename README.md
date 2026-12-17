@@ -628,9 +628,11 @@ works as a rule). Hold the pointer on it to see which side and who ("Request cha
 "Response changed by a rule (Match & Replace or Remove HSTS)"); the column can be hidden in
 **Columns** and sorts hand edits first. The inspector's Overview has a **Changed** row ("By you in
 Intercept (request, response)" or "By rules or Remove HSTS (response)"). On an edited side, the
-Headers and Body tabs highlight each change with a tint and an underline: a changed header (matched
-by name) or body line, an added one, and a removed one as a thin bar where it stood; the request
-line at the top is highlighted when its method or path changed. Hold the pointer on a highlight to
+Headers and Body tabs put a red background behind the text that changed, and only that: in a
+changed header (matched by name), body line or request line, the changed words (a line over 4 KiB
+is marked whole); an added header or line is red throughout; a removed one, which has no text left
+to colour, is a thin red bar in the gutter where it stood. The request line at the top is marked
+when its method or path changed. Hold the pointer on a highlight to
 see **Original:** and **Now:** (plain text, at most 2 KiB each, "… (cut)" beyond); the box goes when
 the pointer leaves the highlight. A body is highlighted only when the edit changed its bytes (an
 edit of the head alone, such as Remove HSTS, leaves it unmarked); when it isn't text, or its original

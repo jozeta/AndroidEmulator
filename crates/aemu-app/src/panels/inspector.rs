@@ -1286,7 +1286,7 @@ impl Inspector {
             }
             let text = RichText::new(line.as_str()).monospace().strong();
             match request_change(&d) {
-                Some(c) => marked_label(ui, text, &c, &p),
+                Some((c, spans)) => marked_label(ui, text, &c, Some(&spans), &p),
                 None => {
                     ui.add(Label::new(text).truncate())
                         .on_hover_text(line.as_str());
@@ -1387,20 +1387,7 @@ impl Inspector {
                     Side::Request => (&d.req_headers, "request"),
                     Side::Response => (&d.res_headers, "response"),
                 };
-                let lines: Vec<(String, Vec<Hit>)> = headers
-                    .iter()
-                    .map(|h| {
-                        let line = sanitize_line(
-                            &truncate(
-                                &format!("{}: {}", h.name, String::from_utf8_lossy(&h.value)),
-                                ROW_CHARS,
-                            ),
-                            false,
-                        );
-                        let hits = hits_of(&line);
-                        (line, hits)
-                    })
-                    .collect();
+                let lines: Vec<(String, Vec<Hit>)> = headers.iter().map(header_line).collect();
                 let marks = self.changes_for().map(|c| Arc::clone(&c.headers));
                 if lines.is_empty() {
                     muted(ui, format!("No {side} headers"));
@@ -1561,7 +1548,7 @@ impl Inspector {
         }
         let body_marks = self.changes_for().map(|c| Arc::clone(&c.body));
         if let Some(c) = body_marks.as_ref().and_then(|m| m.whole.as_ref()) {
-            marked_label(ui, RichText::new("Body changed"), c, p);
+            marked_label(ui, RichText::new("Body changed"), c, None, p);
         }
         let rest = ui.available_height().max(40.0);
         match view {
@@ -1789,9 +1776,10 @@ fn text_lines(
     text_lines_marked(ui, salt, lines, colors, None, height, p);
 }
 
-/// [`text_lines`], with the lines `marks` names highlighted (a tint and an
-/// underline) and the removed ones as a thin bar; each says what it was
-/// and is on hover.
+/// [`text_lines`], with the changed text of the lines `marks` names on a
+/// red background (only the changed words; an added line whole) and the
+/// removed ones as a thin red bar in the gutter; each says what it was and
+/// is on hover.
 fn text_lines_marked(
     ui: &mut Ui,
     salt: (&str, &str),
@@ -1814,11 +1802,14 @@ fn text_lines_marked(
             for (n, (text, hits)) in lines[range].iter().enumerate() {
                 fixed_row(ui, row, Layout::left_to_right(egui::Align::Center), |ui| {
                     let i = first + n;
-                    let bars = marks.map(|m| mark_row(ui, m, i, i == last, p));
-                    let job = match colors.get(i) {
+                    let bars = marks.map(|m| removed_bars(ui, m, i, i == last, p));
+                    let mut job = match colors.get(i) {
                         Some(c) if !c.is_empty() => line_job(text, c, hits, &font, color, p),
                         _ => message_job(text, hits, &font, color, p),
                     };
+                    if let Some(spans) = marks.and_then(|m| m.spans_of(i, text)) {
+                        paint_spans(&mut job, &spans, change_bg(p));
+                    }
                     let response = ui.add(Label::new(job).extend());
                     let secret = (!hits.is_empty()).then(|| {
                         let mut labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
@@ -1853,11 +1844,11 @@ fn text_lines_marked(
         });
 }
 
-/// Paints line `i`'s change marks in the row `ui` is in (a tint and an
-/// underline for a changed line, a thin bar for a removed one) and returns
-/// the bars' hover areas with their changes. `last`: removed lines after
-/// the end go at its bottom.
-fn mark_row<'a>(
+/// Paints the thin red bars, in the gutter of the row `ui` is in, of the
+/// lines removed before line `i` (they have no text to colour) and returns
+/// their hover areas with their changes. `last`: removed lines after the
+/// end go at its bottom.
+fn removed_bars<'a>(
     ui: &mut Ui,
     marks: &'a changes::Marks,
     i: usize,
@@ -1865,15 +1856,6 @@ fn mark_row<'a>(
     p: &theme::Palette,
 ) -> Vec<(egui::Rect, &'a changes::Change)> {
     let rect = ui.max_rect();
-    if marks.line(i).is_some() {
-        ui.painter()
-            .rect_filled(rect, 0.0, p.accent.gamma_multiply(0.18));
-        ui.painter().hline(
-            rect.x_range(),
-            rect.bottom() - 1.0,
-            egui::Stroke::new(1.0, p.accent),
-        );
-    }
     let mut bars = Vec::new();
     for (at, c) in &marks.removed {
         let y = if *at == i {
@@ -1887,7 +1869,7 @@ fn mark_row<'a>(
             egui::pos2(rect.left(), y - 1.0),
             egui::pos2(rect.left() + 48.0, y + 1.0),
         );
-        ui.painter().rect_filled(bar, 0.0, p.bad_text);
+        ui.painter().rect_filled(bar, 0.0, p.bad);
         bars.push((bar.expand2(vec2(0.0, 2.0)), c));
     }
     bars
@@ -1913,21 +1895,71 @@ fn change_tip(ui: &mut Ui, c: &changes::Change) {
 }
 
 /// A one-line view marked as changed (the request line, a whole body):
-/// tinted under the text and underlined, its change on hover.
-fn marked_label(ui: &mut Ui, text: RichText, c: &changes::Change, p: &theme::Palette) {
-    let tint = ui.painter().add(egui::Shape::Noop);
-    let response = ui.add(Label::new(text).truncate());
-    let rect = response.rect;
-    ui.painter().set(
-        tint,
-        egui::Shape::rect_filled(rect, 2.0, p.accent.gamma_multiply(0.18)),
+/// the changed `spans` of its text (all of it without) on a red
+/// background, its change on hover.
+fn marked_label(
+    ui: &mut Ui,
+    text: RichText,
+    c: &changes::Change,
+    spans: Option<&[std::ops::Range<usize>]>,
+    p: &theme::Palette,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    text.append_to(
+        &mut job,
+        ui.style(),
+        egui::FontSelection::Default,
+        egui::Align::Center,
     );
-    ui.painter().hline(
-        rect.x_range(),
-        rect.bottom(),
-        egui::Stroke::new(1.0, p.accent),
-    );
-    response.on_hover_ui(|ui| change_tip(ui, c));
+    let whole = 0..job.text.len();
+    let spans = spans.unwrap_or(std::slice::from_ref(&whole));
+    paint_spans(&mut job, spans, change_bg(p));
+    ui.add(Label::new(job).truncate())
+        .on_hover_ui(|ui| change_tip(ui, c));
+}
+
+/// The background behind changed text: red, light enough in the dark
+/// theme and soft enough in the light one for the text on it to read.
+pub fn change_bg(p: &theme::Palette) -> egui::Color32 {
+    p.bg.lerp_to_gamma(p.bad, 0.42)
+}
+
+/// Puts `bg` behind the bytes of `job` in `spans` (ranges of its text),
+/// cutting its sections where a span starts or ends.
+fn paint_spans(
+    job: &mut egui::text::LayoutJob,
+    spans: &[std::ops::Range<usize>],
+    bg: egui::Color32,
+) {
+    if spans.is_empty() {
+        return;
+    }
+    let text = &job.text;
+    let mut out = Vec::with_capacity(job.sections.len() + 2 * spans.len());
+    for s in &job.sections {
+        let r = s.byte_range.start.0..s.byte_range.end.0;
+        let mut cuts = vec![r.start, r.end];
+        for b in spans.iter().flat_map(|x| [x.start, x.end]) {
+            if b > r.start && b < r.end && text.is_char_boundary(b) {
+                cuts.push(b);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let (from, to) = (w[0], w[1]);
+            let mut part = s.clone();
+            part.byte_range = egui::text::ByteIndex(from)..egui::text::ByteIndex(to);
+            if from > r.start {
+                part.leading_space = 0.0;
+            }
+            if spans.iter().any(|x| x.start <= from && to <= x.end) {
+                part.format.background = bg;
+            }
+            out.push(part);
+        }
+    }
+    job.sections = out;
 }
 
 /// One body as [`body_changes`] compares it: its view, its lines and its
@@ -2056,6 +2088,101 @@ fn binary_facts(
 mod changes {
     use aemu_core::{Diff, DiffOp, Header, line_diff, sanitize_line};
     use std::collections::BTreeMap;
+    use std::ops::Range;
+
+    /// Lines longer than this (either side) are marked whole, not word by
+    /// word.
+    pub const SPAN_CAP: usize = 4096;
+
+    /// At most this many word pairs are compared in one line; more: the
+    /// line is marked whole.
+    const SPAN_WORK: usize = 250_000;
+
+    /// The words of `text` (runs of letters, digits and `_`, or one other
+    /// character each) as byte ranges.
+    fn words(text: &str) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        let mut start: Option<usize> = None;
+        for (i, c) in text.char_indices() {
+            let word = c.is_alphanumeric() || c == '_';
+            match (word, start) {
+                (true, None) => start = Some(i),
+                (true, Some(_)) => {}
+                (false, s) => {
+                    if let Some(s) = s {
+                        out.push(s..i);
+                    }
+                    start = None;
+                    out.push(i..i + c.len_utf8());
+                }
+            }
+        }
+        if let Some(s) = start {
+            out.push(s..text.len());
+        }
+        out
+    }
+
+    /// The bytes of `now` that differ from `was`, word by word (a longest
+    /// common run of words is kept; the words of `now` outside it are
+    /// changed), merged where they touch. Empty when only words were
+    /// removed. Past [`SPAN_CAP`] or [`SPAN_WORK`]: all of `now`.
+    pub fn changed_spans(was: &str, now: &str) -> Vec<Range<usize>> {
+        let all: Vec<Range<usize>> = std::iter::once(0..now.len()).collect();
+        if was.len() > SPAN_CAP || now.len() > SPAN_CAP {
+            return all;
+        }
+        let (a, b) = (words(was), words(now));
+        let word = |t: &str, r: &Range<usize>| t.get(r.clone()).unwrap_or_default().to_string();
+        let a: Vec<String> = a.iter().map(|r| word(was, r)).collect();
+        let bw: Vec<String> = b.iter().map(|r| word(now, r)).collect();
+        // The same words at both ends need no table.
+        let pre = a.iter().zip(&bw).take_while(|(x, y)| x == y).count();
+        let post = a[pre..]
+            .iter()
+            .rev()
+            .zip(bw[pre..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let (am, bm) = (&a[pre..a.len() - post], &bw[pre..bw.len() - post]);
+        if am.len().saturating_mul(bm.len()) > SPAN_WORK {
+            return all;
+        }
+        // Longest common subsequence of the middle words.
+        let (n, m) = (am.len(), bm.len());
+        let mut t = vec![0u32; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                t[i * (m + 1) + j] = if am[i] == bm[j] {
+                    t[(i + 1) * (m + 1) + j + 1] + 1
+                } else {
+                    t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1])
+                };
+            }
+        }
+        let mut changed = vec![false; m];
+        let (mut i, mut j) = (0, 0);
+        while j < m {
+            if i < n && am[i] == bm[j] {
+                i += 1;
+                j += 1;
+            } else if i < n && t[(i + 1) * (m + 1) + j] >= t[i * (m + 1) + j + 1] {
+                i += 1;
+            } else {
+                changed[j] = true;
+                j += 1;
+            }
+        }
+        let mut out: Vec<Range<usize>> = Vec::new();
+        for (k, _) in changed.iter().enumerate().filter(|(_, c)| **c) {
+            let r = b[pre + k].clone();
+            match out.last_mut() {
+                Some(last) if last.end == r.start => last.end = r.end,
+                _ => out.push(r),
+            }
+        }
+        out
+    }
 
     /// Bytes of a value a hover shows at most.
     pub const HOVER_CAP: usize = 2048;
@@ -2120,11 +2247,30 @@ mod changes {
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct Marks {
         pub lines: BTreeMap<usize, Change>,
+        /// The changed bytes of a changed line as shown (a line without:
+        /// all of it, as an added one).
+        pub spans: BTreeMap<usize, Vec<Range<usize>>>,
         pub removed: Vec<(usize, Change)>,
         pub whole: Option<Change>,
     }
 
     impl Marks {
+        /// The bytes of line `i` (shown as `text`) to mark: its changed
+        /// spans, all of it when it was added or the whole view changed,
+        /// `None` when it didn't change.
+        pub fn spans_of(&self, i: usize, text: &str) -> Option<Vec<Range<usize>>> {
+            self.line(i)?;
+            let all = || std::iter::once(0..text.len()).collect::<Vec<_>>();
+            Some(match self.spans.get(&i) {
+                Some(s) => {
+                    let s: Vec<Range<usize>> =
+                        s.iter().filter(|r| r.end <= text.len()).cloned().collect();
+                    if s.is_empty() { all() } else { s }
+                }
+                None => all(),
+            })
+        }
+
         /// Line `i`'s change (the whole view's when it is marked whole).
         pub fn line(&self, i: usize) -> Option<&Change> {
             self.lines.get(&i).or(self.whole.as_ref())
@@ -2223,6 +2369,11 @@ mod changes {
                     marks
                         .lines
                         .insert(n.at, Change::new(Some(&a[j].line()), Some(&n.line())));
+                    if let (Some(was), Some(is)) = (original.get(a[j].at), now.get(n.at)) {
+                        let spans =
+                            changed_spans(&super::header_line(was).0, &super::header_line(is).0);
+                        marks.spans.insert(n.at, spans);
+                    }
                 }
                 None => {
                     marks.lines.insert(n.at, Change::new(None, Some(&n.line())));
@@ -2273,7 +2424,11 @@ mod changes {
             let next = lines[k..].iter().find_map(|l| l.b).unwrap_or(now.len());
             for (i, &b) in added.iter().enumerate() {
                 let was = removed.get(i).and_then(|&a| original.get(a)).copied();
-                marks.lines.insert(b, Change::new(was, now.get(b).copied()));
+                let is = now.get(b).copied();
+                marks.lines.insert(b, Change::new(was, is));
+                if let (Some(was), Some(is)) = (was, is) {
+                    marks.spans.insert(b, changed_spans(was, is));
+                }
             }
             for &a in removed.iter().skip(added.len()) {
                 marks.removed.push((
@@ -2309,8 +2464,9 @@ pub fn is_http_request(s: &aemu_core::FlowSummary) -> bool {
 }
 
 /// The request line's change against the original request (method or
-/// target), `None` when the request kept them.
-fn request_change(d: &FlowDetail) -> Option<changes::Change> {
+/// target) and its changed bytes in the line shown, `None` when the
+/// request kept them.
+fn request_change(d: &FlowDetail) -> Option<(changes::Change, Vec<std::ops::Range<usize>>)> {
     let o = d.req_original.as_ref()?;
     let first = o
         .head
@@ -2329,9 +2485,16 @@ fn request_change(d: &FlowDetail) -> Option<changes::Change> {
     if method == s.method && target == s.path {
         return None;
     }
-    Some(changes::Change::new(
-        Some(&format!("{method} {target}")),
-        Some(&format!("{} {}", s.method, s.path)),
+    let mut was = s.clone();
+    was.method = method.to_string();
+    was.path = target.to_string();
+    let spans = changes::changed_spans(&request_line(&was), &request_line(s));
+    Some((
+        changes::Change::new(
+            Some(&format!("{method} {target}")),
+            Some(&format!("{} {}", s.method, s.path)),
+        ),
+        spans,
     ))
 }
 
@@ -4448,7 +4611,7 @@ mod tests {
             assert!(on.iter().any(|t| t == want), "{want} in {on:?}");
         }
         assert!(on.iter().filter(|t| *t == wire).count() >= 2, "{on:?}");
-        // Marked: the tint and the underline under the line.
+        // Marked: the changed value's words in red, with its change.
         let marks = changes::header_marks(
             &[h("User-Agent", "device")],
             &[h("User-Agent", "AndroidEmulator-test")],
@@ -4524,7 +4687,229 @@ mod tests {
         let thin = |r: &[egui::Rect]| r.iter().filter(|r| r.height() <= 2.5).count();
         let tall = |r: &[egui::Rect]| r.iter().filter(|r| r.height() > 10.0).count();
         assert_eq!(thin(&marked) - thin(&plain), 1, "one removed header");
-        assert_eq!(tall(&marked) - tall(&plain), 2, "two changed lines");
+        assert_eq!(tall(&marked), tall(&plain), "no row tint");
+        // The changed value and the added header are red.
+        let red: Vec<String> = red_of(&draw_marked(&lines, &marks))
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(red, ["a", "9", "C: 1"], "{red:?}");
+    }
+
+    /// The shapes of `lines` drawn with `marks` (after a pass that lays
+    /// them out), with the pointer at `pointer`.
+    fn draw_marked_at(
+        lines: &[(String, Vec<Hit>)],
+        marks: &changes::Marks,
+        pointer: Option<egui::Pos2>,
+    ) -> (Vec<egui::Shape>, egui::Color32) {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut shapes = vec![];
+        let mut bg = egui::Color32::TRANSPARENT;
+        for _ in 0..4 {
+            let events = pointer.map(egui::Event::PointerMoved).into_iter().collect();
+            let input = table::testing::input((600.0, 400.0), events);
+            let mut output = ctx.run_ui(input, |ui| {
+                let p = theme::palette_of(ui);
+                bg = change_bg(&p);
+                text_lines_marked(ui, ("t", "t"), lines, &[], Some(marks), 300.0, &p);
+            });
+            output.textures_delta.clear();
+            shapes = output.shapes.into_iter().map(|c| c.shape).collect();
+        }
+        (shapes, bg)
+    }
+
+    fn draw_marked(
+        lines: &[(String, Vec<Hit>)],
+        marks: &changes::Marks,
+    ) -> (Vec<egui::Shape>, egui::Color32) {
+        draw_marked_at(lines, marks, None)
+    }
+
+    /// The texts drawn on the change background, each with a point on its
+    /// first character.
+    fn red_of((shapes, bg): &(Vec<egui::Shape>, egui::Color32)) -> Vec<(String, egui::Pos2)> {
+        let mut out = vec![];
+        fn texts<'a>(s: &'a egui::Shape, out: &mut Vec<&'a egui::epaint::TextShape>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let mut all = vec![];
+        shapes.iter().for_each(|s| texts(s, &mut all));
+        for t in all {
+            let job = &t.galley.job;
+            for sec in job.sections.iter().filter(|x| x.format.background == *bg) {
+                let (from, to) = (sec.byte_range.start.0, sec.byte_range.end.0);
+                let text = job.text[from..to].to_string();
+                let k = job.text[..from].chars().count();
+                let row = &t.galley.rows[0];
+                let g = &row.row.glyphs[k];
+                let at = t.pos
+                    + row.pos.to_vec2()
+                    + g.pos.to_vec2()
+                    + egui::vec2(g.advance_width / 2.0, -g.font_ascent / 3.0);
+                out.push((text, at));
+            }
+        }
+        out
+    }
+
+    fn plain_lines(texts: &[&str]) -> Vec<(String, Vec<Hit>)> {
+        texts.iter().map(|t| (t.to_string(), vec![])).collect()
+    }
+
+    #[test]
+    fn only_changed_span_is_highlighted_in_a_header_value() {
+        let marks = changes::header_marks(
+            &[h("User-Agent", "Mozilla/5.0 device build/1")],
+            &[h("User-Agent", "Mozilla/5.0 mine build/1")],
+        );
+        let line = "User-Agent: Mozilla/5.0 mine build/1";
+        let spans = marks.spans_of(0, line).expect("changed");
+        let parts: Vec<&str> = spans.iter().map(|r| &line[r.clone()]).collect();
+        assert_eq!(parts, ["mine"]);
+        let red = red_of(&draw_marked(&plain_lines(&[line]), &marks));
+        assert_eq!(
+            red.into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
+            ["mine"]
+        );
+        // Past the cap the whole value is marked.
+        let long = "x".repeat(changes::SPAN_CAP + 1);
+        let one: Vec<std::ops::Range<usize>> = std::iter::once(0..1).collect();
+        assert_eq!(changes::changed_spans(&long, "y"), one);
+    }
+
+    #[test]
+    fn body_line_highlights_changed_words_only() {
+        let was = ["{", "  \"a\": 1, \"name\": \"device\", \"b\": 2", "}"];
+        let now = ["{", "  \"a\": 9, \"name\": \"device\", \"b\": 3", "}"];
+        let marks = changes::text_marks(&was, &now).expect("compared");
+        let red = red_of(&draw_marked(&plain_lines(&now), &marks));
+        assert_eq!(
+            red.into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
+            ["9", "3"]
+        );
+    }
+
+    #[test]
+    fn inserted_line_is_wholly_highlighted() {
+        let now = ["a", "a new line", "b"];
+        let marks = changes::text_marks(&["a", "b"], &now).expect("compared");
+        let all: Vec<std::ops::Range<usize>> = std::iter::once(0..now[1].len()).collect();
+        assert_eq!(marks.spans_of(1, now[1]), Some(all));
+        let red = red_of(&draw_marked(&plain_lines(&now), &marks));
+        assert_eq!(
+            red.into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
+            ["a new line"]
+        );
+    }
+
+    #[test]
+    fn no_underline_is_drawn() {
+        let now = ["a", "b 2", "c"];
+        let marks = changes::text_marks(&["a", "b 1", "x", "c"], &now).expect("compared");
+        assert_eq!(marks.removed.len(), 1);
+        let (shapes, _) = draw_marked(&plain_lines(&now), &marks);
+        fn flat<'a>(s: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| flat(s, out)),
+                s => out.push(s),
+            }
+        }
+        let mut all = vec![];
+        shapes.iter().for_each(|s| flat(s, &mut all));
+        assert!(
+            !all.iter()
+                .any(|s| matches!(s, egui::Shape::LineSegment { .. } | egui::Shape::Path(_))),
+            "no underline"
+        );
+        let rects: Vec<egui::Rect> = all
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        // Only the removed line's thin gutter bar.
+        assert_eq!(
+            rects.iter().filter(|r| r.height() <= 2.5).count(),
+            1,
+            "{rects:?}"
+        );
+        let plain = draw_marked(&plain_lines(&now), &changes::Marks::default()).0;
+        let mut plain_all = vec![];
+        plain.iter().for_each(|s| flat(s, &mut plain_all));
+        let tall = |v: &[&egui::Shape]| {
+            v.iter()
+                .filter(|s| matches!(s, egui::Shape::Rect(r) if r.rect.height() > 2.5))
+                .count()
+        };
+        assert_eq!(tall(&all), tall(&plain_all), "no row tint");
+        // The changed line requests a background in its text only.
+        let red = red_of(&draw_marked(&plain_lines(&now), &marks));
+        assert_eq!(red.into_iter().map(|(t, _)| t).collect::<Vec<_>>(), ["2"]);
+        // The request line and a whole body: red text, no underline either.
+        let ctx = egui::Context::default();
+        let input = table::testing::input((600.0, 400.0), vec![]);
+        let c = changes::Change::new(Some("GET /a"), Some("GET /b"));
+        let mut output = ctx.run_ui(input, |ui| {
+            let p = theme::palette_of(ui);
+            marked_label(
+                ui,
+                RichText::new("GET /b").monospace(),
+                &c,
+                Some(std::slice::from_ref(&(5..6))),
+                &p,
+            );
+        });
+        output.textures_delta.clear();
+        let segs = output
+            .shapes
+            .iter()
+            .filter(|c| matches!(c.shape, egui::Shape::LineSegment { .. }))
+            .count();
+        assert_eq!(segs, 0);
+    }
+
+    #[test]
+    fn hover_over_red_span_shows_original_and_now() {
+        let marks = changes::header_marks(
+            &[h("User-Agent", "Mozilla/5.0 device build/1")],
+            &[h("User-Agent", "Mozilla/5.0 mine build/1")],
+        );
+        let lines = plain_lines(&["User-Agent: Mozilla/5.0 mine build/1"]);
+        let red = red_of(&draw_marked(&lines, &marks));
+        let (_, at) = red.first().expect("a red span").clone();
+        let texts_of = |shapes: &[egui::Shape]| {
+            let mut out = vec![];
+            fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            shapes.iter().for_each(|s| walk(s, &mut out));
+            out
+        };
+        let on = texts_of(&draw_marked_at(&lines, &marks, Some(at)).0);
+        for want in [
+            "Original:",
+            "User-Agent: Mozilla/5.0 device build/1",
+            "Now:",
+        ] {
+            assert!(on.iter().any(|t| t == want), "{want} in {on:?}");
+        }
+        let off = texts_of(&draw_marked_at(&lines, &marks, Some(egui::pos2(590.0, 390.0))).0);
+        assert!(!off.iter().any(|t| t == "Original:"), "{off:?}");
     }
 
     #[test]
@@ -4942,8 +5327,13 @@ mod tests {
             None,
             &[],
         );
-        let c = request_change(&s.detail(id).expect("flow")).expect("marked");
+        let d = s.detail(id).expect("flow");
+        let (c, spans) = request_change(&d).expect("marked");
         assert_eq!(c.original.text(), Some("GET /x?q=1"));
         assert_eq!(c.now.text(), Some("POST /y"));
+        // Only the method and the changed path are red in the line shown.
+        let line = request_line(&d.summary);
+        let red: Vec<&str> = spans.iter().map(|r| &line[r.clone()]).collect();
+        assert_eq!(red, ["POST", "y"], "{line}");
     }
 }
