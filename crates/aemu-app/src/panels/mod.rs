@@ -45,6 +45,7 @@ pub mod timeline;
 pub mod traffic;
 pub mod traffic_filters;
 pub mod viewer;
+pub mod wsview;
 
 pub use adb::AdbView;
 pub use apps::AppsView;

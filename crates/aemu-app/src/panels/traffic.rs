@@ -36,7 +36,7 @@ use aemu_core::{
     QUIC_NEEDS_ROOT, QueryError, SAVED_ENDPOINTS, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT,
     SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, SearchSnapshot, Side, SortKey,
     TrafficPrefs, Transport, UserError, flow_kind, flow_token, flows_credential_check, has_secret,
-    query_tokens, sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
+    is_websocket, query_tokens, sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -451,6 +451,9 @@ pub fn path_marks(s: &FlowSummary, flagged: bool) -> String {
     if flagged {
         marks.push_str("⚑ ");
     }
+    if is_websocket(s) {
+        marks.push_str("⇄ ");
+    }
     marks
 }
 
@@ -463,6 +466,9 @@ fn mark_meaning(s: &FlowSummary, findings: &[FindingTag]) -> Option<String> {
     }
     if s.origin != Origin::Device {
         parts.push("↻ Sent by you".to_string());
+    }
+    if is_websocket(s) {
+        parts.push("⇄ WebSocket (the Messages tab shows its messages)".to_string());
     }
     if !findings.is_empty() {
         let titles: Vec<&str> = findings
@@ -2677,7 +2683,8 @@ impl TrafficView {
                     if self.focus.is_none() {
                         muted(ui, SELECT_A_REQUEST);
                     } else {
-                        self.inspector.ui(ui, id, store, api, trusted, out);
+                        self.inspector
+                            .ui(ui, id, store, api, trusted, &self.rows, out);
                     }
                     ui.allocate_space(ui.available_size());
                 });
@@ -4876,6 +4883,11 @@ mod tests {
         let mut both = sent.clone();
         both.req_edit.hand = true;
         assert_eq!(cell_text(&both, 5, 34, false), "✎ ↻ /x");
+        let mut ws = plain.clone();
+        ws.scheme = "wss".into();
+        assert_eq!(cell_text(&ws, 5, 34, false), "⇄ /x");
+        let hover = cell_hover(&ws, 5, 34, false, &[]).expect("hover");
+        assert!(hover.contains("WebSocket"), "{hover}");
         // The hover says what the marks mean (they are in none of egui's
         // own fonts; eframe's system fonts draw them, as the shortcuts'
         // arrows).

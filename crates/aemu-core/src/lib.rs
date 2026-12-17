@@ -23,6 +23,7 @@ mod findings;
 mod flowquery;
 mod flowsearch;
 mod frames;
+mod h2view;
 mod history;
 mod hsts;
 mod intercept;
@@ -113,6 +114,9 @@ pub use flowquery::{
 };
 pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
+pub use h2view::{
+    MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
+};
 pub use history::{History, HistoryKind, HistoryOp};
 pub use hsts::{CHROME_HSTS_FORGOTTEN, CHROME_HSTS_NEEDS_ROOT, CHROME_HSTS_NONE};
 pub use intercept::InterceptCommand;

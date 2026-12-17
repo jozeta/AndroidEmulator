@@ -24,13 +24,15 @@ use super::imagepreview::PreviewJob;
 use super::lines::fixed_row;
 use super::logbuffer::{Hit, hits_of};
 use super::logcat::message_job;
+use super::wsview::WsView;
 use crate::model::format_bytes;
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    BodyForm, BodyInfo, BodySkip, Command, FlowDetail, FlowId, FlowState, FlowStore, Header,
-    HoldOutcome, ProxyCommand, RULES_TIMED_OUT, Side, Transport, hex_rows, pretty_json, pretty_xml,
-    rule_body, sanitize_line, sha256_hex, tls_rejected_label,
+    BodyForm, BodyInfo, BodySkip, Command, FlowDetail, FlowId, FlowState, FlowStore, FlowSummary,
+    Header, HoldOutcome, Protocol, ProxyCommand, RULES_TIMED_OUT, Side, StreamRow, Transport,
+    connection_streams, grpc_status, hex_rows, is_websocket, peak_concurrency, pretty_json,
+    pretty_xml, pseudo_headers, rule_body, sanitize_line, sha256_hex, tls_rejected_label,
 };
 use egui::{Button, Label, Layout, RichText, ScrollArea, Ui, vec2};
 use std::sync::Arc;
@@ -63,7 +65,19 @@ pub enum InspectTab {
     Cookies,
     Body,
     Raw,
+    /// A WebSocket flow's messages.
+    Messages,
+    /// An HTTP/2 flow's pseudo-headers, trailers and connection.
+    Http2,
 }
+
+/// What the HTTP/2 tab can't show (Decision 21).
+pub const FRAME_NOTE: &str =
+    "Frame details (SETTINGS, flow control, priorities) aren't visible through the proxy.";
+/// Streams drawn in the "Same connection" list.
+const MAX_STREAM_LINES: usize = 500;
+/// Width of a stream's text timing bar.
+const BAR_CELLS: usize = 24;
 
 impl InspectTab {
     pub const ALL: [InspectTab; 6] = [
@@ -75,6 +89,19 @@ impl InspectTab {
         InspectTab::Raw,
     ];
 
+    /// The tabs shown for flow `s`: the common ones, plus Messages for a
+    /// WebSocket and HTTP/2 for an h2 flow.
+    pub fn tabs_for(s: &FlowSummary) -> Vec<InspectTab> {
+        let mut tabs = Self::ALL.to_vec();
+        if is_websocket(s) {
+            tabs.push(InspectTab::Messages);
+        }
+        if s.protocol == Some(Protocol::Http2) {
+            tabs.push(InspectTab::Http2);
+        }
+        tabs
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             InspectTab::Overview => "Overview",
@@ -83,6 +110,8 @@ impl InspectTab {
             InspectTab::Cookies => "Cookies",
             InspectTab::Body => "Body",
             InspectTab::Raw => "Raw",
+            InspectTab::Messages => "Messages",
+            InspectTab::Http2 => "HTTP/2",
         }
     }
 
@@ -369,6 +398,123 @@ pub(super) fn plain_body(text: &str) -> String {
     out
 }
 
+/// The HTTP/2 tab's lines (all plain): pseudo-headers, trailers and the
+/// gRPC status, the other streams on the same connection with a text timing
+/// bar and the peak of concurrent streams, and what the proxy can't show.
+/// `rows` are the table's flows (the connection's other streams are found
+/// in them).
+pub fn h2_lines(d: &FlowDetail, rows: &[FlowSummary]) -> Vec<String> {
+    let line = |t: &str| sanitize_line(&truncate(t, ROW_CHARS), false);
+    let mut out = vec!["Pseudo-headers".to_string()];
+    out.extend(
+        pseudo_headers(&d.summary, d)
+            .iter()
+            .map(|(k, v)| line(&format!("{k}: {v}"))),
+    );
+    out.push(String::new());
+    out.push("Trailers".to_string());
+    if d.trailers.is_empty() {
+        out.push("No trailers".to_string());
+    }
+    for t in &d.trailers {
+        out.push(line(&format!(
+            "{}: {}",
+            t.name,
+            String::from_utf8_lossy(&t.value)
+        )));
+    }
+    if let Some((code, message)) = grpc_status(&d.trailers) {
+        let mut text = format!("gRPC status: {code} {}", grpc_code_name(code));
+        if !message.is_empty() {
+            text.push_str(&format!(" · {message}"));
+        }
+        out.push(line(text.trim_end()));
+    }
+    out.push(String::new());
+    let streams = connection_streams(rows, &d.summary);
+    out.push(format!("Same connection ({} streams)", streams.len()));
+    out.push(format!(
+        "Peak of concurrent streams: {}",
+        peak_concurrency(&streams)
+    ));
+    let first = streams.iter().map(|s| s.start_ms).min().unwrap_or(0);
+    let last = streams
+        .iter()
+        .map(|s| {
+            s.start_ms
+                .saturating_add(i64::try_from(s.duration_ms.unwrap_or(0)).unwrap_or(0))
+        })
+        .max()
+        .unwrap_or(first);
+    let span = u64::try_from(last - first).unwrap_or(0).max(1);
+    for s in streams.iter().take(MAX_STREAM_LINES) {
+        let mark = if s.id == d.summary.id { "▶" } else { " " };
+        out.push(line(&stream_line(mark, s, first, span)));
+    }
+    out.push(String::new());
+    out.push(FRAME_NOTE.to_string());
+    out
+}
+
+/// One stream of the connection: a mark for the flow shown, its request,
+/// status, time and a text bar placed on the connection's time span.
+fn stream_line(mark: &str, s: &StreamRow, first: i64, span: u64) -> String {
+    let at = u64::try_from(s.start_ms - first).unwrap_or(0);
+    let from = usize::try_from(at * BAR_CELLS as u64 / span)
+        .unwrap_or(0)
+        .min(BAR_CELLS - 1);
+    let width = match s.duration_ms {
+        Some(d) => usize::try_from(d * BAR_CELLS as u64 / span).unwrap_or(BAR_CELLS),
+        None => BAR_CELLS,
+    }
+    .clamp(1, BAR_CELLS - from);
+    let bar: String = (0..BAR_CELLS)
+        .map(|i| {
+            if (from..from + width).contains(&i) {
+                '█'
+            } else {
+                '·'
+            }
+        })
+        .collect();
+    let status = s
+        .status
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "-".into());
+    let time = match s.duration_ms {
+        Some(ms) => format!("{ms} ms"),
+        None => "open".into(),
+    };
+    format!(
+        "{mark} {} {} · {status} · +{at} ms · {time} {bar}",
+        s.method, s.path
+    )
+}
+
+/// The name of a gRPC status code (the standard ones).
+fn grpc_code_name(code: u32) -> &'static str {
+    match code {
+        0 => "OK",
+        1 => "CANCELLED",
+        2 => "UNKNOWN",
+        3 => "INVALID_ARGUMENT",
+        4 => "DEADLINE_EXCEEDED",
+        5 => "NOT_FOUND",
+        6 => "ALREADY_EXISTS",
+        7 => "PERMISSION_DENIED",
+        8 => "RESOURCE_EXHAUSTED",
+        9 => "FAILED_PRECONDITION",
+        10 => "ABORTED",
+        11 => "OUT_OF_RANGE",
+        12 => "UNIMPLEMENTED",
+        13 => "INTERNAL",
+        14 => "UNAVAILABLE",
+        15 => "DATA_LOSS",
+        16 => "UNAUTHENTICATED",
+        _ => "(not a standard code)",
+    }
+}
+
 /// A hex dump of the first [`HEX_PREVIEW`] bytes.
 fn hex_preview(bytes: &[u8]) -> String {
     let head = &bytes[..bytes.len().min(HEX_PREVIEW)];
@@ -589,6 +735,8 @@ pub struct Inspector {
     pub auto_forward_secs: u16,
     /// "Send to Repeater" was clicked for this flow.
     send_to_repeater: Option<FlowId>,
+    /// The Messages tab's page and selection.
+    ws: WsView,
     /// What was read and built (tests).
     #[cfg(test)]
     pub work: Work,
@@ -624,6 +772,7 @@ impl Default for Inspector {
             original_view: None,
             auto_forward_secs: aemu_core::InterceptSettings::default().auto_forward_secs,
             send_to_repeater: None,
+            ws: WsView::default(),
             #[cfg(test)]
             work: Work::default(),
         }
@@ -686,6 +835,10 @@ impl Inspector {
         if focus != self.flow {
             // Another flow starts on what was sent.
             self.original = [false; 2];
+        }
+        if key.0 != self.key.0 {
+            // Another store (a session was opened): its flows are others.
+            self.ws.reset();
         }
         if key != self.key || focus != self.flow {
             self.drop_cache();
@@ -906,6 +1059,7 @@ impl Inspector {
         store: &Arc<FlowStore>,
         api: u32,
         system_trusted: bool,
+        rows: &[FlowSummary],
         out: &mut Vec<Command>,
     ) {
         if let Preview::Decoding(job) = &mut self.preview
@@ -950,8 +1104,13 @@ impl Inspector {
                 .on_hover_text(line.as_str());
         });
         edit_facts(ui, &d, self.auto_forward_secs, &p);
+        let tabs = InspectTab::tabs_for(&d.summary);
+        if !tabs.contains(&self.tab) {
+            // The flow shown has no such tab (another kind of flow).
+            self.tab = InspectTab::Overview;
+        }
         ui.horizontal_wrapped(|ui| {
-            for tab in InspectTab::ALL {
+            for tab in tabs {
                 if ui
                     .add(Button::selectable(self.tab == tab, tab.label()))
                     .clicked()
@@ -1087,6 +1246,19 @@ impl Inspector {
             }
             InspectTab::Body => self.body_tab(ui, salt, store, height, &p, out),
             InspectTab::Raw => self.raw_tab(ui, salt, &d, height, &p),
+            InspectTab::Messages => {
+                if let Some(id) = self.flow {
+                    self.ws.sync(store, id, d.summary.ws_messages);
+                    self.ws.ui(ui, salt, height);
+                }
+            }
+            InspectTab::Http2 => {
+                let lines: Vec<(String, Vec<Hit>)> = h2_lines(&d, rows)
+                    .into_iter()
+                    .map(|l| (l, Vec::new()))
+                    .collect();
+                text_lines(ui, ("inspector-h2", salt), &lines, &[], height, &p);
+            }
         }
     }
 
@@ -1896,7 +2068,8 @@ impl OriginalView {
                     p,
                 );
             }
-            InspectTab::Overview | InspectTab::Query => {}
+            InspectTab::Overview | InspectTab::Query | InspectTab::Messages | InspectTab::Http2 => {
+            }
         }
     }
 }
@@ -2992,5 +3165,71 @@ mod tests {
         ] {
             assert!(texts.iter().any(|t| t == want), "{want} in {texts:?}");
         }
+    }
+
+    // The Messages and HTTP/2 tabs.
+
+    fn summary_of(s: &FlowStore, id: FlowId) -> aemu_core::FlowSummary {
+        s.detail(id).expect("flow").summary
+    }
+
+    #[test]
+    fn messages_tab_only_for_websocket_flows() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "a.test", vec![]);
+        let plain = summary_of(&s, id);
+        assert_eq!(InspectTab::tabs_for(&plain), InspectTab::ALL);
+        let mut ws = plain.clone();
+        ws.scheme = "wss".into();
+        let tabs = InspectTab::tabs_for(&ws);
+        assert_eq!(tabs.last(), Some(&InspectTab::Messages));
+        assert_eq!(InspectTab::Messages.label(), "Messages");
+        assert!(!tabs.contains(&InspectTab::Http2));
+        // A flow that carried messages is one, whatever its scheme says.
+        let mut counted = plain;
+        counted.ws_messages = 3;
+        assert!(InspectTab::tabs_for(&counted).contains(&InspectTab::Messages));
+    }
+
+    #[test]
+    fn h2_tab_only_for_h2_flows() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "a.test", vec![]);
+        let mut flow = summary_of(&s, id);
+        assert!(!InspectTab::tabs_for(&flow).contains(&InspectTab::Http2));
+        flow.protocol = Some(Protocol::Http2);
+        let tabs = InspectTab::tabs_for(&flow);
+        assert_eq!(tabs.last(), Some(&InspectTab::Http2));
+        assert_eq!(InspectTab::Http2.label(), "HTTP/2");
+        assert!(!tabs.contains(&InspectTab::Messages));
+    }
+
+    #[test]
+    fn frame_note_is_shown() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = begin(&s, "a.test", vec![]);
+        let mut d = s.detail(id).expect("flow");
+        d.summary.protocol = Some(Protocol::Http2);
+        d.trailers = vec![h("grpc-status", "5"), h("grpc-message", "not%20found")];
+        let rows = vec![d.summary.clone()];
+        let lines = h2_lines(&d, &rows);
+        assert!(
+            lines.contains(
+                &"Frame details (SETTINGS, flow control, priorities) aren't visible through the proxy."
+                    .to_string()
+            ),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.starts_with(":method")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("5") && l.contains("not found")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("Peak")), "{lines:?}");
     }
 }

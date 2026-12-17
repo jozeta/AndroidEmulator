@@ -468,7 +468,29 @@ list the messages under `_webSocketMessages` (in Redact mode a message holding c
 one that isn't text, is left out with a note), and saved sessions keep them. Messages are relayed
 as they are: Intercept and Match & Replace don't apply to them, and compression
 (`permessage-deflate`) is not negotiated through the proxy. WebSockets over HTTP/2 aren't offered,
-so apps use HTTP/1.1 for them.
+so apps use HTTP/1.1 for them. A WebSocket's Path cell starts with **⇄**.
+
+**WebSocket messages.** Select a WebSocket row (its Path cell starts with **⇄**) and open the
+inspector's **Messages** tab. Each message is a row: its direction as an arrow and a word (**↑ Sent**
+to the server, **↓ Received** from it), the time, the kind (text, binary, ping, pong, or close with
+its code) and its size. The filter box above the list keeps the messages whose direction, kind or
+text (of a text message or a close reason) contains what you type, ignoring case; binary data is
+matched by its kind only. Select a message to read it below: text is shown as plain text
+(control characters as pictures, invisible direction marks removed, never rendered), and **Hex**
+shows a hex dump instead; a binary, ping or pong message is always a hex dump. At most the first
+64 KiB of a message is kept, and the view says when a message was cut. The list shows 500 messages
+at a time (**Previous 500** and **Next 500**), says how many messages the socket carried and how
+many of the oldest weren't kept (10,000 are kept per request), and reads the store again only when
+a new message arrives.
+
+**HTTP/2 details.** For a request that went over HTTP/2 (the Protocol column says `h2`) the
+inspector has an **HTTP/2** tab: the pseudo-headers (`:method`, `:scheme`, `:authority`, `:path` and
+`:status`), the response trailers, and for a gRPC call the decoded status (`grpc-status` with its
+name, and `grpc-message` with its percent-escapes decoded and made plain). **Same connection**
+lists the other HTTP/2 requests that shared the connection (up to 500, oldest first, the one shown
+marked **▶**), each with its status, start offset, duration and a bar on the connection's time
+line, and the **peak of concurrent streams**. The proxy's HTTP library doesn't expose frames, so
+SETTINGS, flow control, priorities and stream ids aren't shown, and the tab says so.
 
 **Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
 **Flows** (the table), **Intercept** (with the number waiting, such as "Intercept · 3") and
@@ -1299,9 +1321,11 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **The app behind a connection is a guess.** On Research devices it is matched by time and port
   from the device's connection table; `unknown` is normal when that isn't certain.
 - **Brotli and zstd bodies are not decoded**; they show as encoded binary.
-- **WebSocket messages and HTTP/2 detail aren't shown in the inspector yet.** WebSocket messages
-  are recorded and exported (HAR, sessions); the Messages view and the HTTP/2 view come later in
-  M3b. WebSocket messages can't be paused or edited.
+- **HTTP/2 frame details aren't visible.** The proxy's HTTP library doesn't expose SETTINGS, flow
+  control, priorities or stream ids, so the HTTP/2 tab shows the pseudo-headers, trailers and the
+  streams on the same connection only.
+- **WebSocket messages can't be paused or edited.** Intercept and Match & Replace skip them; the
+  Messages tab only shows what was relayed.
 - **Snapshots from before 1.0.** Research devices now start with `-feature -WiFiPacketStream` (see
   What a capture holds). Named snapshots of a Research device saved before 1.0 were saved with the
   other network and can't be saved again under it: loading one may need a cold boot (the emulator
