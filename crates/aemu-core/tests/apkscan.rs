@@ -247,6 +247,29 @@ fn temporary_folder_removed_after_success_and_failure() {
 }
 
 #[test]
+fn temporary_folder_removed_after_a_partial_pull() {
+    let mut h = Harness::new();
+    let good = write_apk(h.tmp.path(), "good.apk", &axml("com.example.notes"));
+    let (mut r, _) = rules(&h, &good, 42);
+    r[1] = AdbRule::ok(
+        "*\"'pm' 'path'\"*",
+        "package:/data/app/x/base.apk\npackage:/data/app/x/split_a.apk\n",
+    );
+    // The base copies; the split's pull fails partway.
+    r[2] = AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "").then(&format!(
+        "case \"$*\" in *split_a.apk*) printf 'PK'; exit 1;; esac; for a; do :; done; cat '{}'; printf %s \"$a\"",
+        good.display()
+    ));
+    h.with_adb(&r);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into(), 1));
+    failed(h.wait_tool(&id, any_update));
+    assert_eq!(pulls(&h), 2);
+    assert_eq!(apk_folders(&h), Vec::<String>::new());
+    h.quit(true);
+}
+
+#[test]
 fn bad_package_name_is_refused() {
     let mut h = Harness::new();
     h.with_adb(&[]);
@@ -452,17 +475,23 @@ fn system_ext_app_is_allowed() {
 }
 
 #[test]
-fn third_concurrent_analysis_is_refused() {
+fn third_analysis_waits_for_a_slot() {
     let mut h = Harness::new();
     let apk = write_apk(h.tmp.path(), "dev.apk", &axml("com.example.notes"));
     let (mut r, _) = rules(&h, &apk, 42);
     let dump = h.tmp.path().join("dump");
-    // The dump names whichever package was asked for; every pull stalls.
+    // The dump names whichever package was asked for; the first two pulls
+    // stall and then fail, the third copies the APK.
     r[0] = AdbRule::ok("*exec-out*\"'dumpsys' 'package'\"*", "").then(&format!(
         "for a; do :; done; sed \"s/com.example.notes/$a/g\" '{}'",
         dump.display()
     ));
-    r[2] = AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "").then("sleep 4");
+    let gate = h.tmp.path().join("gate");
+    r[2] = AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "").then(&format!(
+        "if mkdir '{g}1' 2>/dev/null || mkdir '{g}2' 2>/dev/null; then sleep 3; exit 1; fi; for a; do :; done; cat '{apk}'; printf %s \"$a\"",
+        g = gate.display(),
+        apk = apk.display()
+    ));
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
     for (n, pkg) in ["com.example.notes", "com.example.notes2"]
@@ -488,13 +517,16 @@ fn third_concurrent_analysis_is_refused() {
         &id,
         ToolCommand::AnalyzeApp("com.example.notes3".into(), 13),
     );
-    let u = h.wait_tool(&id, any_update);
-    // The refusal is keyed: it belongs to request 13 only.
-    assert!(
-        matches!(&u, ToolUpdate::AppReportFailed { id: 13, .. }),
-        "{u:?}"
-    );
-    let e = failed(u);
-    assert_eq!(e.title, "An analysis is still finishing");
+    // The third isn't refused: it waits until a slot frees, then runs.
+    let u = h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::AppReport { id: 13, .. } | ToolUpdate::AppReportFailed { id: 13, .. }
+        )
+    });
+    let (package, _) = report(u);
+    assert_eq!(package.as_deref(), Some("com.example.notes3"));
+    assert_eq!(pulls(&h), 3);
+    assert_eq!(apk_folders(&h), Vec::<String>::new());
     h.quit(true);
 }

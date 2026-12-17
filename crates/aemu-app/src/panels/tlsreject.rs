@@ -58,6 +58,8 @@ pub const EMPTY_LINE: &str =
 pub const REBUILD_EVERY: Duration = Duration::from_secs(1);
 /// How long a clicked Unpin waits for its run to be listed.
 pub const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long after a failed (or busy) facts reply the app is asked again.
+pub const FACTS_RETRY: Duration = Duration::from_secs(10);
 /// The outcome line of an Unpin whose device stopped.
 pub const DEVICE_STOPPED: &str = "The device stopped";
 /// The start of the outcome line of an Unpin that never started.
@@ -138,6 +140,9 @@ struct Facts {
     rules: HashMap<String, (bool, bool)>,
     /// The app couldn't be analysed: why (plain, cut).
     error: Option<String>,
+    /// When that answer came (asked again [`TlsRejectView::facts_retry`]
+    /// later).
+    failed_at: Option<Instant>,
 }
 
 /// An Unpin started from a card.
@@ -223,6 +228,9 @@ pub struct TlsRejectView {
     pub every: Duration,
     /// How long a clicked Unpin waits for its run (tests shorten it).
     pub start_timeout: Duration,
+    /// How long after a failed facts reply the app is asked again (tests
+    /// shorten it).
+    pub facts_retry: Duration,
     /// The store the facts are of.
     facts_epoch: u64,
     /// The live traffic of a running device was shown in the last pass.
@@ -244,6 +252,7 @@ impl Default for TlsRejectView {
             built: None,
             every: REBUILD_EVERY,
             start_timeout: START_TIMEOUT,
+            facts_retry: FACTS_RETRY,
             facts_epoch: 0,
             was_live: false,
             facts: HashMap::new(),
@@ -323,6 +332,7 @@ impl TlsRejectView {
         };
         f.pending = false;
         f.error = None;
+        f.failed_at = None;
         for (host, trusts_user, has_pins) in rules {
             if f.rules.len() < MAX_RULES || f.rules.contains_key(&host) {
                 f.rules.insert(host, (trusts_user, has_pins));
@@ -343,13 +353,28 @@ impl TlsRejectView {
         self.facts.get(package).and_then(|f| f.error.clone())
     }
 
-    /// The facts of `package` couldn't be read: its reason stays unknown,
-    /// with the error, and it isn't asked for again for this store.
+    /// The facts of `package` couldn't be read (the analyses were busy, or
+    /// it failed): its reason stays unknown, with the error, until it is
+    /// asked again [`Self::facts_retry`] later (or for a new store).
     pub fn facts_failed(&mut self, package: &str, error: &UserError) {
         if let Some(f) = self.facts.get_mut(package) {
             f.pending = false;
             f.error = Some(plain(&error.title, ERROR_CHARS));
+            f.failed_at = Some(Instant::now());
         }
+    }
+
+    /// The time left until the next failed app is asked again, if one is
+    /// waiting.
+    fn next_retry(&self, now: Instant) -> Option<Duration> {
+        self.facts
+            .values()
+            .filter_map(|f| f.failed_at)
+            .map(|at| {
+                self.facts_retry
+                    .saturating_sub(now.saturating_duration_since(at))
+            })
+            .min()
     }
 
     /// Builds the groups again when the rows or the scope changed (new
@@ -364,6 +389,7 @@ impl TlsRejectView {
             // the pull) may not hold any more; such apps are asked again.
             for f in self.facts.values_mut() {
                 if f.error.take().is_some() {
+                    f.failed_at = None;
                     f.asked.clear();
                 }
             }
@@ -413,9 +439,16 @@ impl TlsRejectView {
     }
 
     /// Asks for the app's facts of `g` (its card shows): once per app, and
-    /// again when a host shows up that wasn't asked about. Never after a
-    /// failure, nor while an answer is awaited.
-    fn ask_facts(&mut self, cx: &TlsContext<'_>, g: &RejectGroup, out: &mut Vec<Command>) {
+    /// again when a host shows up that wasn't asked about, or
+    /// [`Self::facts_retry`] after a failure. Never while an answer is
+    /// awaited (one request per app at a time).
+    fn ask_facts(
+        &mut self,
+        cx: &TlsContext<'_>,
+        g: &RejectGroup,
+        now: Instant,
+        out: &mut Vec<Command>,
+    ) {
         let base = cx.base_facts(g);
         if !cx.can_ask(g) || !needs_facts(&base, likely_reason(&base)) {
             return;
@@ -423,10 +456,19 @@ impl TlsRejectView {
         let Some(package) = &g.package else {
             return;
         };
+        let retry = self.facts_retry;
         let f = self.facts.entry(package.clone()).or_default();
-        if f.pending || f.error.is_some() || g.hosts.iter().all(|(h, _)| f.asked.contains(h)) {
+        if f.pending {
             return;
         }
+        match f.failed_at {
+            Some(at) if now.saturating_duration_since(at) < retry => return,
+            Some(_) => {}
+            None if g.hosts.iter().all(|(h, _)| f.asked.contains(h)) => return,
+            None => {}
+        }
+        f.failed_at = None;
+        f.error = None;
         f.pending = true;
         f.asked = g.hosts.iter().map(|(h, _)| h.clone()).collect();
         out.push(Command::Tool {
@@ -609,12 +651,15 @@ impl TlsRejectView {
                         .scope(|ui| self.card(ui, &cx, g, now, &mut pass))
                         .response;
                     if ui.is_rect_visible(shown.rect) {
-                        self.ask_facts(&cx, g, out);
+                        self.ask_facts(&cx, g, Instant::now(), out);
                     }
                     ui.add_space(6.0);
                 }
             });
         self.groups = groups;
+        if let Some(wait) = self.next_retry(Instant::now()) {
+            ui.ctx().request_repaint_after(wait);
+        }
         if waiting {
             // "No new connection yet" comes by time alone.
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -1389,6 +1434,38 @@ mod tests {
             facts_asked(&draw(&mut v, DeviceKind::Research).0),
             ["com.a"]
         );
+    }
+
+    #[test]
+    fn tls_facts_retry_after_busy() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        v.tls.facts_retry = Duration::from_millis(100);
+        assert_eq!(
+            facts_asked(&draw(&mut v, DeviceKind::Research).0),
+            ["com.a"]
+        );
+        v.tls.facts_failed(
+            "com.a",
+            &UserError {
+                title: "An analysis is still finishing".into(),
+                next_step: String::new(),
+                details: String::new(),
+            },
+        );
+        // Not at once...
+        assert!(facts_asked(&draw(&mut v, DeviceKind::Research).0).is_empty());
+        // ...but once the wait has passed, and only one at a time.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            facts_asked(&draw(&mut v, DeviceKind::Research).0),
+            ["com.a"]
+        );
+        assert!(facts_asked(&draw(&mut v, DeviceKind::Research).0).is_empty());
+        v.tls
+            .facts_answered("com.a", vec![("a.test".into(), true, false)]);
+        assert!(v.tls.facts_error("com.a").is_none());
     }
 
     #[test]

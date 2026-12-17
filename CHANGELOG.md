@@ -56,6 +56,8 @@ done, so screenshots of the new views are not in the README yet.
 - The manifest, permissions, exported components and package facts of an app: **App analysis** in the Apps tab's detail view, and **Analyze an APK file...** for an APK on this computer. Incomplete reports and unchecked network security configs are said in words; the manifest opens as text with Find.
 - A clearer HTTP/2 tab: a connection timeline you can click, and gRPC status at a glance.
 - A clearer Map view: one aligned row per endpoint with a method tag, its path (ids greyed), a count bar, status chips such as "200 ×118", and errors and findings in words. Click a row, or press Enter, to see its flows; **Find a path** narrows the rows.
+- App analysis of an app whose configuration splits carry their own resources says the report is incomplete ("This app has configuration splits with their own resources; values that depend on them were not checked."), and its TLS reasons read the network security config as the most permissive, since a split can change values Android reads.
+- App analysis waits for a free slot (up to a minute) while two analyses run, instead of failing with "An analysis is still finishing". A TLS rejections card whose app couldn't be checked asks again after 10 seconds.
 
 ## 1.1.0 (2026-12-17), milestone M3b: traffic power tools
 

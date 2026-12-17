@@ -19,8 +19,8 @@ use aemu_sdk::UserError;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Prefix of a run's temporary folder (`apk-<hex>`) in `<data>/tmp`.
 pub(crate) const APK_DIR_PREFIX: &str = "apk-";
@@ -37,6 +37,8 @@ const MARKER_SLACK: u64 = 16;
 /// The most analyses running at once, counting those that timed out but
 /// whose thread hasn't ended yet.
 const MAX_RUNNING: usize = 2;
+/// The longest a new analysis waits for a slot.
+const SLOT_WAIT: Duration = Duration::from_secs(60);
 /// Where an app's own APK files can be on a device: the user's apps, the
 /// partitions Android scans for apps (`system`, `system_ext`, `product`,
 /// `vendor`, `odm`, `oem`: the partitions page of source.android.com lists
@@ -75,30 +77,34 @@ fn cache_key(device: &str, info: &aemu_adb::AppInfo) -> Option<Key> {
     })
 }
 
-/// One of the at most [`MAX_RUNNING`] analyses; released when dropped (the
-/// blocking thread drops it, so a timed-out analysis still counts).
-pub(crate) struct RunSlot(Arc<AtomicUsize>);
+/// The analysis slots: at most [`MAX_RUNNING`] analyses at once.
+pub(crate) type RunSlots = Arc<Semaphore>;
 
-impl RunSlot {
-    fn take(running: &Arc<AtomicUsize>) -> Result<RunSlot, UserError> {
-        running
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_RUNNING).then_some(n + 1)
-            })
-            .map(|_| RunSlot(Arc::clone(running)))
-            .map_err(|_| {
-                uerr(
-                    "An analysis is still finishing",
-                    "Try again in a moment.",
-                    "",
-                )
-            })
-    }
+/// New slots for [`MAX_RUNNING`] analyses.
+pub(crate) fn run_slots() -> RunSlots {
+    Arc::new(Semaphore::new(MAX_RUNNING))
 }
 
-impl Drop for RunSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+/// One of the at most [`MAX_RUNNING`] analyses; released when dropped (the
+/// blocking thread drops it, so a timed-out analysis still counts).
+pub(crate) struct RunSlot {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl RunSlot {
+    /// Waits for a free slot, at most `wait`: a caller queues behind the
+    /// running analyses instead of being refused, and is told the analyses
+    /// are busy only when none ended in time.
+    async fn take_within(slots: &RunSlots, wait: Duration) -> Result<RunSlot, UserError> {
+        match tokio::time::timeout(wait, Arc::clone(slots).acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(RunSlot { _permit: permit }),
+            // Waited too long (the semaphore is never closed).
+            _ => Err(uerr(
+                "An analysis is still finishing",
+                "Try again in a moment.",
+                "",
+            )),
+        }
     }
 }
 
@@ -240,8 +246,24 @@ async fn analyze(
     slot: RunSlot,
     limit: Duration,
 ) -> Result<Arc<AppReport>, UserError> {
+    analyze_with(
+        move || aemu_apk::analyze_apks(&base, &splits),
+        folder,
+        slot,
+        limit,
+    )
+    .await
+}
+
+/// [`analyze`] with the analysis itself as `job`.
+async fn analyze_with(
+    job: impl FnOnce() -> Result<AppReport, ApkError> + Send + 'static,
+    folder: Option<RemoveOnDrop>,
+    slot: RunSlot,
+    limit: Duration,
+) -> Result<Arc<AppReport>, UserError> {
     let result = blocking_with_limit(limit, move || {
-        let result = aemu_apk::analyze_apks(&base, &splits);
+        let result = job();
         drop(folder);
         drop(slot);
         result
@@ -269,7 +291,7 @@ pub(crate) async fn analyze_file(
     if meta.len() > MAX_APK_BYTES {
         return Err(too_big());
     }
-    let slot = RunSlot::take(&core.apk_running)?;
+    let slot = RunSlot::take_within(&core.apk_running, SLOT_WAIT).await?;
     let report = analyze(path, Vec::new(), None, slot, ANALYZE_LIMIT).await?;
     Ok(ToolUpdate::AppReport {
         id: request,
@@ -345,7 +367,7 @@ pub(crate) async fn report_for(
     if let Some(hit) = key.as_ref().and_then(|k| cache(core).get(k)) {
         return Ok(hit);
     }
-    let slot = RunSlot::take(&core.apk_running)?;
+    let slot = RunSlot::take_within(&core.apk_running, SLOT_WAIT).await?;
 
     let remote = t.adb.apk_paths(&t.serial, package).await.map_err(|e| {
         uerr(
@@ -383,27 +405,7 @@ pub(crate) async fn report_for(
     .map_err(|e| temp_error(&e))?;
     let folder = RemoveOnDrop::new(&run);
 
-    let mut files = Vec::new();
-    let mut total = 0u64;
-    for (n, path) in remote.iter().enumerate() {
-        let left = MAX_PULLED_BYTES.saturating_sub(total);
-        let limits = TransferLimits {
-            max_bytes: left.saturating_add(MARKER_SLACK),
-            ..TransferLimits::DEFAULT
-        };
-        let name = format!("part-{n}.apk");
-        let local = pull_private_with(&t, path, &run, &name, limits, &|e| match e {
-            AdbError::TooLarge { .. } => too_big(),
-            other => pull_error("the app", other),
-        })
-        .await?;
-        let size = std::fs::metadata(&local).map_err(|e| temp_error(&e))?.len();
-        total = total.saturating_add(size);
-        if total > MAX_PULLED_BYTES {
-            return Err(too_big());
-        }
-        files.push((path.as_str(), local));
-    }
+    let mut files = pull_all(&t, &remote, &run, MAX_PULLED_BYTES).await?;
     // The base APK is named `base.apk`; without one, the first file is it.
     let at = files
         .iter()
@@ -417,6 +419,40 @@ pub(crate) async fn report_for(
         cache(core).put(key, Arc::clone(&report));
     }
     Ok(report)
+}
+
+/// Pulls each of `remote` into `run` (as `part-<n>.apk`), at most
+/// `max_total` bytes over all of them: each pull is capped at what is left,
+/// and the total is checked again after each file. Returns each remote path
+/// with its local copy.
+async fn pull_all<'a>(
+    t: &crate::tools::Target,
+    remote: &'a [String],
+    run: &std::path::Path,
+    max_total: u64,
+) -> Result<Vec<(&'a str, PathBuf)>, UserError> {
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    for (n, path) in remote.iter().enumerate() {
+        let left = max_total.saturating_sub(total);
+        let limits = TransferLimits {
+            max_bytes: left.saturating_add(MARKER_SLACK),
+            ..TransferLimits::DEFAULT
+        };
+        let name = format!("part-{n}.apk");
+        let local = pull_private_with(t, path, run, &name, limits, &|e| match e {
+            AdbError::TooLarge { .. } => too_big(),
+            other => pull_error("the app", other),
+        })
+        .await?;
+        let size = std::fs::metadata(&local).map_err(|e| temp_error(&e))?.len();
+        total = total.saturating_add(size);
+        if total > max_total {
+            return Err(too_big());
+        }
+        files.push((path.as_str(), local));
+    }
+    Ok(files)
 }
 
 fn cache(core: &SharedCore) -> std::sync::MutexGuard<'_, ApkCache> {
@@ -671,19 +707,105 @@ mod tests {
         assert_eq!(e.title, "The analysis took too long");
     }
 
-    #[test]
-    fn run_slots_are_capped_and_released() {
-        let n = Arc::new(AtomicUsize::new(0));
-        let a = RunSlot::take(&n).unwrap();
-        let b = RunSlot::take(&n).unwrap();
+    #[tokio::test]
+    async fn run_slots_wait_capped_and_are_released() {
+        let s = run_slots();
+        let long = Duration::from_secs(10);
+        let a = RunSlot::take_within(&s, long).await.unwrap();
+        let b = RunSlot::take_within(&s, long).await.unwrap();
+        // A third waits for a slot instead of being refused...
+        let waiting = tokio::spawn({
+            let s = Arc::clone(&s);
+            async move { RunSlot::take_within(&s, long).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        drop(a);
+        let c = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        // ...but only for a bounded time.
         assert_eq!(
-            RunSlot::take(&n).err().map(|e| e.title),
+            RunSlot::take_within(&s, Duration::from_millis(20))
+                .await
+                .err()
+                .map(|e| e.title),
             Some("An analysis is still finishing".to_string())
         );
-        drop(a);
-        let c = RunSlot::take(&n).unwrap();
         drop((b, c));
-        assert_eq!(n.load(Ordering::Acquire), 0);
+        assert_eq!(s.available_permits(), MAX_RUNNING);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_analysis_still_removes_its_folder_and_frees_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = new_private_dir(dir.path(), "apk-test").unwrap();
+        std::fs::write(run.join("part-0.apk"), b"PK").unwrap();
+        let s = run_slots();
+        let slot = RunSlot::take_within(&s, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let e = analyze_with(
+            || {
+                std::thread::sleep(Duration::from_millis(300));
+                Err(ApkError::NotAnApk)
+            },
+            Some(RemoveOnDrop::new(&run)),
+            slot,
+            Duration::from_millis(20),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(e.title, "The analysis took too long");
+        // The slot still counts until the job ends; then both go.
+        assert_eq!(s.available_permits(), MAX_RUNNING - 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (run.exists() || s.available_permits() < MAX_RUNNING)
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!run.exists());
+        assert_eq!(s.available_permits(), MAX_RUNNING);
+    }
+
+    #[tokio::test]
+    async fn the_byte_cap_holds_during_the_pulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let apk = dir.path().join("big.apk");
+        std::fs::write(&apk, vec![b'x'; 600]).unwrap();
+        let (bin, _log) = aemu_testkit::scripts::scripted_adb(
+            dir.path(),
+            &[
+                aemu_testkit::scripts::AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "").then(
+                    &format!(
+                        "for a; do :; done; cat '{}'; printf %s \"$a\"",
+                        apk.display()
+                    ),
+                ),
+            ],
+        );
+        let t = crate::tools::Target {
+            adb: aemu_adb::Adb::new(bin, 5137, vec![]),
+            serial: "emulator-5554".into(),
+            kind: aemu_avd::DeviceKind::Research,
+            root: true,
+            generation: 0,
+            progress: Default::default(),
+        };
+        let run = new_private_dir(dir.path(), "apk-cap").unwrap();
+        let remote = vec![
+            "/data/app/x/base.apk".to_string(),
+            "/data/app/x/split_a.apk".to_string(),
+        ];
+        // Each file fits alone, the two together don't.
+        let e = pull_all(&t, &remote, &run, 1000).await.err().unwrap();
+        assert_eq!(e.title, too_big().title);
+        let ok = pull_all(&t, &remote[..1], &run, 1000).await.unwrap();
+        assert_eq!(ok.len(), 1);
     }
 
     fn info(update: &str, path: &str, tampered: bool) -> aemu_adb::AppInfo {

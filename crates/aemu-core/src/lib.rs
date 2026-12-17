@@ -803,7 +803,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         chrome_fix: chrome_fix::ChromeFixState::default(),
         clocks: timeline::ClockCache::default(),
         apk_cache: Mutex::default(),
-        apk_running: Arc::default(),
+        apk_running: apkscan::run_slots(),
         proxy,
         capture_job: Mutex::default(),
         frida: frida::Frida::default(),

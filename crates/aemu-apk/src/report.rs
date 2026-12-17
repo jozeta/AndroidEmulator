@@ -697,16 +697,25 @@ fn declares_components(root: &XmlElement) -> bool {
     false
 }
 
-/// A split's facts, and its manifest's tree (or why it can't be read).
-type SplitRead = (PackageFacts, Result<XmlElement, ApkError>);
+/// A split's facts, its manifest's tree (or why it can't be read), and
+/// whether it carries its own `resources.arsc`.
+type SplitRead = (PackageFacts, Result<XmlElement, ApkError>, bool);
+
+/// Shown when a split carries its own `resources.arsc`. Android resolves
+/// the manifest and the network security config with the splits'
+/// resources loaded too; this report reads the base's only, so it marks
+/// the manifest model and the config incomplete (trust is then read as the
+/// most permissive).
+pub const NOTE_SPLIT_RESOURCES: &str = "This app has configuration splits with their own resources; values that depend on them were not checked.";
 
 fn read_split(path: &Path) -> Result<SplitRead, ApkError> {
     let mut apk = open_apk(path)?;
     let facts = package_facts(&apk, path)?;
+    let has_resources = apk.entries().iter().any(|e| e.name == "resources.arsc");
     let root = apk
         .read_entry("AndroidManifest.xml", MAX_MANIFEST_BYTES)
         .and_then(|b| parse_axml(&b));
-    Ok((facts, root))
+    Ok((facts, root, has_resources))
 }
 
 /// Builds the report for the base APK at `base` and its `splits`: the
@@ -715,8 +724,10 @@ fn read_split(path: &Path) -> Result<SplitRead, ApkError> {
 /// each at most `MAX_XML_RES_BYTES`; one that can't be read is a note, not
 /// an error), and the splits' package facts (at most `MAX_SPLITS`; a split
 /// that can't be read, or one declaring components, which this report
-/// doesn't include, is a note and makes the report incomplete). Errors come
-/// only from the base APK and its manifest.
+/// doesn't include, is a note and makes the report incomplete; a split
+/// with its own `resources.arsc` makes the manifest model and the network
+/// security config incomplete, `NOTE_SPLIT_RESOURCES`). Errors come only
+/// from the base APK and its manifest.
 pub fn analyze_apks(base: &Path, splits: &[PathBuf]) -> Result<AppReport, ApkError> {
     analyze_at(base, splits, today())
 }
@@ -737,9 +748,60 @@ fn analyze_at(base: &Path, splits: &[PathBuf], today: Date) -> Result<AppReport,
             None
         }
     };
-    let manifest = manifest_from_xml(&root, res.as_ref())?;
+    let mut manifest = manifest_from_xml(&root, res.as_ref())?;
     drop(res);
     let (manifest_text, manifest_cut) = render_xml(&root, MAX_MANIFEST_TEXT);
+
+    let mut complete = true;
+    let mut split_resources = false;
+    let mut split_facts = Vec::new();
+    let mut split_notes = Vec::new();
+    if splits.len() > MAX_SPLITS {
+        complete = false;
+        split_notes.push(warn(format!(
+            "Not every split was checked (more than {MAX_SPLITS})"
+        )));
+    }
+    for path in splits.iter().take(MAX_SPLITS) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = quoted(&name);
+        match read_split(path) {
+            Ok((facts, root, has_resources)) => {
+                split_facts.push(facts);
+                split_resources |= has_resources;
+                match root {
+                    Ok(root) if declares_components(&root) => {
+                        complete = false;
+                        split_notes.push(warn(format!(
+                            "{name}: declares components this report doesn't include"
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        complete = false;
+                        split_notes.push(warn(format!(
+                            "{name}: couldn't read the split's manifest ({e})"
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                complete = false;
+                split_notes.push(warn(format!("{name}: couldn't read the split ({e})")));
+            }
+        }
+    }
+    if split_resources {
+        // Android resolves manifest values and the network security config
+        // with every split's resources loaded; only the base's were read.
+        manifest.complete = false;
+        manifest.app.nsc_complete = false;
+        split_notes.push(warn(NOTE_SPLIT_RESOURCES.to_string()));
+    }
+    let complete = complete && manifest.complete;
 
     let mut candidates: Vec<&Option<String>> = Vec::new();
     for c in &manifest.app.nsc_candidates {
@@ -770,47 +832,6 @@ fn analyze_at(base: &Path, splits: &[PathBuf], today: Date) -> Result<AppReport,
         }
         file
     };
-
-    let mut complete = manifest.complete;
-    let mut split_facts = Vec::new();
-    let mut split_notes = Vec::new();
-    if splits.len() > MAX_SPLITS {
-        complete = false;
-        split_notes.push(warn(format!(
-            "Not every split was checked (more than {MAX_SPLITS})"
-        )));
-    }
-    for path in splits.iter().take(MAX_SPLITS) {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let name = quoted(&name);
-        match read_split(path) {
-            Ok((facts, root)) => {
-                split_facts.push(facts);
-                match root {
-                    Ok(root) if declares_components(&root) => {
-                        complete = false;
-                        split_notes.push(warn(format!(
-                            "{name}: declares components this report doesn't include"
-                        )));
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        complete = false;
-                        split_notes.push(warn(format!(
-                            "{name}: couldn't read the split's manifest ({e})"
-                        )));
-                    }
-                }
-            }
-            Err(e) => {
-                complete = false;
-                split_notes.push(warn(format!("{name}: couldn't read the split ({e})")));
-            }
-        }
-    }
 
     extra.extend(split_notes);
     let a = assess_with(
@@ -1785,5 +1806,58 @@ mod tests {
             "{t:?}"
         );
         assert_eq!(r.notes[0].text, NOTE_INCOMPLETE);
+    }
+
+    #[test]
+    fn split_with_resources_marks_report_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let arsc = string_table(0x05, &[(0, vec![Some("res/xml/nsc.xml")])]);
+        let base = write(
+            dir.path(),
+            "base.apk",
+            &[
+                ("AndroidManifest.xml", axml(&app_manifest())),
+                ("resources.arsc", arsc.clone()),
+                ("res/xml/nsc.xml", nsc_file()),
+            ],
+        );
+        // A language split: its own resources.arsc can add a configuration
+        // for the base's config id that this report doesn't read.
+        let fr = write(
+            dir.path(),
+            "split_config.fr.apk",
+            &[
+                (
+                    "AndroidManifest.xml",
+                    axml(
+                        &TestEl::new("manifest")
+                            .attr("package", s("com.example.app"))
+                            .attr("split", s("config.fr"))
+                            .child(TestEl::new("application")),
+                    ),
+                ),
+                ("resources.arsc", arsc),
+            ],
+        );
+        let alone = analyze_apks(&base, &[]).unwrap();
+        assert!(alone.complete && alone.nsc_effective.complete);
+        assert_eq!(alone.nsc_effective.pinned_domains(), 1);
+
+        let r = analyze_apks(&base, &[fr]).unwrap();
+        assert!(!r.complete);
+        assert!(!r.manifest.complete);
+        assert!(!r.manifest.app.nsc_complete);
+        // Trust is read as the most permissive: no pin holds.
+        assert!(!r.nsc_effective.complete);
+        assert_eq!(r.nsc_effective.pinned_domains(), 0);
+        assert!(r.nsc_effective.base.trusts_user && r.nsc_effective.base.cleartext);
+        let t = texts(&r.notes);
+        assert!(
+            t.contains(
+                &"This app has configuration splits with their own resources; values that depend on them were not checked."
+            ),
+            "{t:?}"
+        );
+        assert!(t.contains(&NOTE_NSC_INCOMPLETE), "{t:?}");
     }
 }
