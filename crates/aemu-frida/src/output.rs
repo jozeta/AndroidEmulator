@@ -3,12 +3,16 @@
 //! a script error as `{"type":"error","description":…,…}`.
 //!
 //! Only a send whose payload is an object with `"aemu": 1` and a known
-//! `kind` is an event; everything else is a log line, so text that merely
-//! looks like an event (from `console.log`, or an app string the script
-//! printed) never becomes one. A line longer than [`MAX_LINE`] is not
-//! parsed at all.
+//! `kind` is an event; everything else is a log line. A bare payload without
+//! the send envelope is only text. But a `console.log` of a whole envelope
+//! line is byte for byte the same as a real send on stdout, and the target
+//! app shares its address space with the agent anyway: events are untrusted
+//! display data, never commands. Our scripts never `console.log` text the app
+//! controls; app values go only inside `send` fields. A line longer than
+//! [`MAX_LINE`] is not parsed at all. Every string returned is made plain
+//! (control and direction characters neutralised) and capped.
 
-use crate::text::{cut_bytes, cut_chars};
+use crate::text::{plain_bytes, plain_chars};
 use crate::trace::{Preset, TraceEvent};
 use serde_json::{Map, Value};
 
@@ -58,7 +62,7 @@ pub enum ScriptEvent {
 /// Reads one output line (a trailing `\r` or `\n` is ignored). Never panics.
 pub fn parse_inject_line(line: &str) -> InjectLine {
     let line = line.trim_end_matches(['\r', '\n']);
-    let log = || InjectLine::Log(cut_bytes(line, LOG_MAX_BYTES).to_owned());
+    let log = || InjectLine::Log(plain_bytes(line, LOG_MAX_BYTES));
     if line.len() > MAX_LINE || !line.starts_with('{') {
         return log();
     }
@@ -78,7 +82,7 @@ pub fn parse_inject_line(line: &str) -> InjectLine {
                 .and_then(Value::as_str)
                 .filter(|d| !d.is_empty())
                 .unwrap_or(ERROR_WITHOUT_TEXT);
-            InjectLine::Error(cut_bytes(text, ERROR_MAX_BYTES).to_owned())
+            InjectLine::Error(plain_bytes(text, ERROR_MAX_BYTES))
         }
         _ => log(),
     }
@@ -96,10 +100,10 @@ fn event(payload: &Value) -> Option<ScriptEvent> {
             missing: names(p.get("missing")?)?,
         }),
         "hit" => Some(ScriptEvent::Hit {
-            what: cut_chars(p.get("what")?.as_str()?, NAME_MAX_CHARS),
+            what: plain_chars(p.get("what")?.as_str()?, NAME_MAX_CHARS),
             host: match p.get("host") {
                 None | Some(Value::Null) => None,
-                Some(h) => Some(cut_chars(h.as_str()?, HOST_MAX_CHARS)),
+                Some(h) => Some(plain_chars(h.as_str()?, HOST_MAX_CHARS)),
             },
         }),
         "dropped" => Some(ScriptEvent::Dropped(p.get("n")?.as_u64()?)),
@@ -115,7 +119,7 @@ fn names(v: &Value) -> Option<Vec<String>> {
     for item in items {
         let s = item.as_str()?;
         if out.len() < LIST_MAX {
-            out.push(cut_chars(s, NAME_MAX_CHARS));
+            out.push(plain_chars(s, NAME_MAX_CHARS));
         }
     }
     Some(out)
@@ -125,8 +129,8 @@ fn names(v: &Value) -> Option<Vec<String>> {
 /// as compact JSON; cut later by `TraceEvent::capped`.
 fn value_text(v: &Value) -> String {
     match v {
-        Value::String(s) => cut_chars(s, crate::trace::ARG_MAX_CHARS),
-        other => cut_chars(&other.to_string(), crate::trace::ARG_MAX_CHARS),
+        Value::String(s) => plain_chars(s, crate::trace::ARG_MAX_CHARS),
+        other => plain_chars(&other.to_string(), crate::trace::ARG_MAX_CHARS),
     }
 }
 

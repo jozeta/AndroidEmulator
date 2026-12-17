@@ -6,7 +6,7 @@
 //! their values.
 
 use crate::output::MAX_LINE;
-use crate::text::cut_chars;
+use crate::text::plain_chars;
 use serde::{Deserialize, Serialize};
 
 /// Longest API name kept, in chars.
@@ -88,12 +88,12 @@ pub struct TraceEvent {
 impl TraceEvent {
     /// The event with every field within its cap.
     pub(crate) fn capped(mut self) -> TraceEvent {
-        self.api = cut_chars(&self.api, API_MAX_CHARS);
+        self.api = plain_chars(&self.api, API_MAX_CHARS);
         self.args.truncate(MAX_ARGS);
         for arg in &mut self.args {
-            *arg = cut_chars(arg, ARG_MAX_CHARS);
+            *arg = plain_chars(arg, ARG_MAX_CHARS);
         }
-        self.ret = self.ret.map(|r| cut_chars(&r, ARG_MAX_CHARS));
+        self.ret = self.ret.map(|r| plain_chars(&r, ARG_MAX_CHARS));
         self
     }
 }
@@ -124,7 +124,7 @@ mod tests {
             at_ms: 1_734_400_000_123,
             preset: Preset::WebView,
             api: "android.webkit.WebView.loadUrl".into(),
-            args: vec!["https://example.com/\n\"x\"".into(), "é".into()],
+            args: vec!["https://example.com/\"x\"?a=1&b=<2>".into(), "é".into()],
             ret: None,
             thread: Some(4242),
         }

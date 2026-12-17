@@ -25,8 +25,8 @@ use zeroize::Zeroize;
 /// The app's folder on the device; every script works only under it.
 pub const DEVICE_ROOT: &str = "/data/local/tmp/aemu-frida";
 
-/// Starts `aemu-fs` (`$1` version, `$2` port, `$3` token); prints
-/// `started <pid>`.
+/// Starts `aemu-fs` (`$1` version, `$2` port; the token is the first line
+/// of stdin); see [`parse_start`].
 pub const SERVER_START_SH: &str = include_str!("../scripts/server_start.sh");
 /// Stops our server, any version (no values); see [`parse_stop`].
 pub const SERVER_STOP_SH: &str = include_str!("../scripts/server_stop.sh");
@@ -130,11 +130,42 @@ fn script_args(script: &str, values: &[&str]) -> Vec<String> {
 }
 
 /// The `adb shell` arguments that start the server:
-/// `["sh", "-c", SERVER_START_SH, "sh", <version>, <port>, <token>]`.
-/// Holds the token: never log the list.
+/// `["sh", "-c", SERVER_START_SH, "sh", <version>, <port>]`. The token is
+/// not among them: the core runs this with stdin piped (`spawn_lines(…,
+/// true)`) and sends [`server_start_stdin`] as the first line, so the token
+/// never appears in the host's `adb` command line (which other processes of
+/// the user can read). On the device the token ends up on frida-server's own
+/// command line (`--token`), which is unavoidable and accepted: apps can't
+/// read other processes' `/proc/<pid>/cmdline` (hidepid), root and the shell
+/// user can.
 pub fn server_start_args(version: &str, plan: &ServerPlan) -> Vec<String> {
     let port = plan.port.to_string();
-    script_args(SERVER_START_SH, &[version, &port, plan.token.expose()])
+    script_args(SERVER_START_SH, &[version, &port])
+}
+
+/// The one line to write to [`SERVER_START_SH`]'s stdin: the token.
+pub fn server_start_stdin(plan: &ServerPlan) -> &str {
+    plan.token.expose()
+}
+
+/// Reads [`SERVER_START_SH`]'s output: the server's pid, or our own reason
+/// (never device text) when it refused or printed something unexpected.
+pub fn parse_start(out: &str) -> Result<u32, String> {
+    let mut it = lines(out);
+    let first = it.next().unwrap_or_default();
+    let reason = match first {
+        "error arguments" => "The start command's arguments were refused",
+        "error root" => "The device doesn't give root to Frida",
+        "error folder" => "Frida's folder on the device is unusable",
+        "error missing" => "The Frida server isn't installed on the device",
+        "error running" => "A Frida server of this app is already running",
+        "error pid" => "The server's pid file could not be written",
+        _ => match first.strip_prefix("started ").and_then(number::<u32>) {
+            Some(pid) if pid > 0 && it.next().is_none() => return Ok(pid),
+            _ => "The start command printed something unexpected",
+        },
+    };
+    Err(reason.to_owned())
 }
 
 /// The `adb shell` arguments that stop our server.
@@ -286,7 +317,7 @@ pub fn parse_health(out: &str, expect_port: Option<u16>) -> ServerHealth {
         }
         (_, Some(got)) => got,
     };
-    if parse_listening_ports(&tcp).contains(&port) {
+    if listening_ports(&tcp, true).contains(&port) {
         ServerHealth::Running { pid, port }
     } else {
         ServerHealth::Unhealthy(format!("Nothing listens on 127.0.0.1:{port}"))
@@ -328,6 +359,13 @@ fn is_loopback(bytes: &[u8]) -> bool {
 /// `::ffff:127/104`) in `/proc/net/tcp` and `/proc/net/tcp6` text, sorted,
 /// each once. Lines in any other form are skipped.
 pub fn parse_listening_ports(proc_net_tcp: &str) -> Vec<u16> {
+    listening_ports(proc_net_tcp, false)
+}
+
+/// [`parse_listening_ports`]; with `root_only`, only sockets owned by uid 0
+/// (the `uid` column), so an app squatting the port doesn't count as our
+/// server.
+fn listening_ports(proc_net_tcp: &str, root_only: bool) -> Vec<u16> {
     let mut ports: Vec<u16> = lines(proc_net_tcp)
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -339,6 +377,13 @@ pub fn parse_listening_ports(proc_net_tcp: &str) -> Vec<u16> {
             let _remote = fields.next()?;
             if fields.next()? != "0A" {
                 return None;
+            }
+            if root_only {
+                // tx_queue:rx_queue, tr:tm->when, retrnsmt, then uid.
+                let uid = fields.nth(3)?;
+                if uid != "0" {
+                    return None;
+                }
             }
             let (addr, port) = local.split_once(':')?;
             if port.len() != 4 {
@@ -402,7 +447,12 @@ pub fn run_stop_args(run: RunId) -> Vec<String> {
 pub enum StopOutcome {
     /// No pid file, or its process had already ended.
     NotRunning,
-    /// The pid file named another program: left alone.
+    /// The pid file names another program: it was left alone, and so was
+    /// the pid file (and a run's script). Nothing was stopped, so a later
+    /// stop can retry. For a run, the wrapper shell before its `exec` and
+    /// `aemu-fi` with this run's script both count as ours, so `Foreign`
+    /// means the pid now belongs to someone else (the run ended and the pid
+    /// was reused) or the pid file was tampered with.
     Foreign,
     /// Ended after `kill`.
     Stopped,

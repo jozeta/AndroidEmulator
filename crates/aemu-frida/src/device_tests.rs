@@ -82,9 +82,12 @@ fn start_args_pass_values_after_placeholder() {
             "sh".to_owned(),
             V.to_owned(),
             "41234".to_owned(),
-            plan.token.expose().to_owned(),
         ]
     );
+    // The token goes on stdin, never into the adb command line.
+    assert!(args.iter().all(|a| !a.contains(plan.token.expose())));
+    assert_eq!(server_start_stdin(&plan), plan.token.expose());
+    assert!(SERVER_START_SH.contains("head -n 1 | tr -cd 0-9a-f"));
     assert!(!SERVER_START_SH.contains(plan.token.expose()));
     assert!(!SERVER_START_SH.contains("41234"));
     assert_eq!(
@@ -371,5 +374,273 @@ fn stop_output_is_parsed() {
     assert_eq!(parse_stop("killed\r\nend\r\n"), Some(StopOutcome::Killed));
     for bad in ["", "stopped\n", "error root\n", "end\n", "nonsense\nend\n"] {
         assert_eq!(parse_stop(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn start_output_is_parsed() {
+    assert_eq!(parse_start("started 4321\n"), Ok(4321));
+    for bad in [
+        "",
+        "started 0\n",
+        "started x\n",
+        "started 1\nstarted 2\n",
+        "error running\n",
+        "error root\n",
+        "\u{1b}[31mstarted 5\n",
+    ] {
+        match parse_start(bad) {
+            Err(reason) => assert!(!reason.contains('\u{1b}') && !reason.is_empty()),
+            Ok(p) => panic!("{bad:?} gave {p}"),
+        }
+    }
+}
+
+#[test]
+fn health_needs_a_root_owned_listener() {
+    // The same loopback port, but the socket belongs to an app (uid 10123).
+    let tcp = "   0: 0100007F:A112 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10123        0 12345 1 0000000000000000 100 0 0 10 0\n";
+    let out = format!("pid 4321\nstate ours\nlisten 127.0.0.1:41234\ntcp\n{tcp}end\n");
+    assert!(matches!(
+        parse_health(&out, Some(41234)),
+        ServerHealth::Unhealthy(_)
+    ));
+    // parse_listening_ports itself still lists it.
+    assert_eq!(parse_listening_ports(tcp), vec![41234]);
+}
+
+#[test]
+fn run_stop_removes_the_pid_file_only_when_nothing_of_ours_runs() {
+    // The removal sits in the `then` branch of the stop, which succeeds only
+    // for no pid, a dead pid, stopped or killed; foreign exits non-zero.
+    let lines: Vec<&str> = RUN_STOP_SH.lines().collect();
+    let rm: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains("rm -f"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(rm.len(), 1, "one removal");
+    let at = rm.first().copied().unwrap_or(0);
+    assert!(at > 0 && lines.get(at - 1).is_some_and(|l| l.ends_with("; then")));
+    assert!(lines.get(at + 1) == Some(&"fi"));
+    assert!(RUN_STOP_SH.contains("echo \"state foreign\"; exit 3;"));
+    assert!(SERVER_STOP_SH.contains("echo \"state foreign\"; exit 3;"));
+    // Every other outcome of the inner script exits 0.
+    for outcome in [
+        "echo \"pid none\"; exit 0;",
+        "echo \"state dead\"; exit 0;",
+        "echo stopped; exit 0;",
+    ] {
+        assert!(RUN_STOP_SH.contains(outcome), "{outcome}");
+    }
+    // The wrapper carries the marker run_stop looks for, as a line of its own.
+    assert!(
+        INJECT_RUN_SH
+            .lines()
+            .any(|l| l == "# aemu-frida inject wrapper")
+    );
+    assert!(
+        !RUN_STOP_SH
+            .lines()
+            .any(|l| l == "# aemu-frida inject wrapper")
+    );
+}
+
+/// Runs `run_stop.sh` on the host with shims: `id` says root, `head` serves
+/// the pid file and `/proc/<pid>/cmdline` from the test, `rm` only records.
+/// `kill` is the shell's own, so the pid is a real detached `sleep`.
+#[cfg(unix)]
+mod run_stop_on_host {
+    use super::*;
+    use std::path::Path;
+    use std::process::Command;
+
+    struct Run {
+        out: String,
+        removed: String,
+    }
+
+    fn write(path: &Path, text: &[u8]) {
+        if let Err(e) = std::fs::write(path, text) {
+            panic!("write {}: {e}", path.display());
+        }
+    }
+
+    fn shim(dir: &Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        write(&path, format!("#!/bin/sh\n{body}").as_bytes());
+        let ok = Command::new("chmod")
+            .arg("755")
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "chmod {name}");
+    }
+
+    fn sh_out(args: &[&str]) -> String {
+        match Command::new("sh").args(args).output() {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+            Err(e) => panic!("sh: {e}"),
+        }
+    }
+
+    /// A `sleep` whose parent has exited, so it is reaped when killed.
+    fn detached_sleep() -> String {
+        sh_out(&["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
+    }
+
+    fn alive(pid: &str) -> bool {
+        Command::new("sh")
+            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn run_stop(run: u32, pid: &str, cmdline: &[u8]) -> Run {
+        let dir = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(e) => panic!("tempdir: {e}"),
+        };
+        let bin = dir.path().join("bin");
+        if let Err(e) = std::fs::create_dir(&bin) {
+            panic!("mkdir: {e}");
+        }
+        let cmdline_file = dir.path().join("cmdline");
+        write(&cmdline_file, cmdline);
+        let log = dir.path().join("rm.log");
+        write(&log, b"");
+        let real_head = sh_out(&["-c", "command -v head"]);
+        shim(&bin, "id", "echo 0\n");
+        shim(&bin, "rm", "echo \"rm $*\" >> \"$RM_LOG\"\n");
+        shim(
+            &bin,
+            "head",
+            "for a in \"$@\"; do last=\"$a\"; done\ncase \"$last\" in\n  /data/local/tmp/aemu-frida/run/*.pid) printf '%s' \"$FAKE_PID\" ;;\n  /proc/*/cmdline) cat \"$FAKE_CMDLINE\" ;;\n  *) exec \"$REAL_HEAD\" \"$@\" ;;\nesac\n",
+        );
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let id = run.to_string();
+        let out = Command::new("sh")
+            .args(["-c", RUN_STOP_SH, "sh", &id])
+            .env("PATH", path)
+            .env("FAKE_PID", pid)
+            .env("FAKE_CMDLINE", &cmdline_file)
+            .env("RM_LOG", &log)
+            .env("REAL_HEAD", real_head)
+            .output();
+        let out = match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+            Err(e) => panic!("sh: {e}"),
+        };
+        let removed = std::fs::read_to_string(&log).unwrap_or_default();
+        Run { out, removed }
+    }
+
+    fn nul_joined(args: &[&str]) -> Vec<u8> {
+        let mut c = Vec::new();
+        for arg in args {
+            c.extend_from_slice(arg.as_bytes());
+            c.push(0);
+        }
+        c
+    }
+
+    fn wrapper_cmdline(run: u32) -> Vec<u8> {
+        let id = run.to_string();
+        nul_joined(&[
+            "sh",
+            "-c",
+            INJECT_RUN_SH,
+            "sh",
+            V,
+            &id,
+            "-f",
+            "com.example.app",
+        ])
+    }
+
+    fn fi_cmdline(run: u32) -> Vec<u8> {
+        let script = format!("/data/local/tmp/aemu-frida/run/{run}.js");
+        nul_joined(&[
+            "/data/local/tmp/aemu-frida/17.32.1/aemu-fi",
+            "-f",
+            "com.example.app",
+            "-s",
+            &script,
+            "-R",
+            "qjs",
+        ])
+    }
+
+    fn force_kill(pid: &str) {
+        let _ = Command::new("kill").args(["-9", pid]).status();
+    }
+
+    #[test]
+    fn foreign_keeps_the_pid_file() {
+        let pid = detached_sleep();
+        let cases = [
+            nul_joined(&["/system/bin/app_process64"]),
+            // Our wrapper, but another run's.
+            wrapper_cmdline(6),
+            // aemu-fi, but with another run's script.
+            fi_cmdline(6),
+            // A shell without the wrapper's marker.
+            nul_joined(&[
+                "sh",
+                "-c",
+                "sleep 30",
+                "sh",
+                V,
+                "5",
+                "-f",
+                "com.example.app",
+            ]),
+        ];
+        for cmdline in cases {
+            let run = run_stop(5, &pid, &cmdline);
+            assert_eq!(run.out, "state foreign\nend\n");
+            assert_eq!(run.removed, "", "the pid file stays");
+            assert!(alive(&pid), "a foreign process is left alone");
+        }
+        force_kill(&pid);
+    }
+
+    #[test]
+    fn wrapper_shell_and_aemu_fi_are_stopped_and_cleaned_up() {
+        for cmdline in [wrapper_cmdline(5), fi_cmdline(5)] {
+            let pid = detached_sleep();
+            let run = run_stop(5, &pid, &cmdline);
+            assert!(
+                run.out == "stopped\nend\n" || run.out == "killed\nend\n",
+                "{}",
+                run.out
+            );
+            assert!(run.removed.contains("/data/local/tmp/aemu-frida/run/5.pid"));
+            assert!(run.removed.contains("/data/local/tmp/aemu-frida/run/5.js"));
+            force_kill(&pid);
+        }
+    }
+
+    #[test]
+    fn dead_or_missing_pid_cleans_up() {
+        let pid = detached_sleep();
+        force_kill(&pid);
+        for _ in 0..50 {
+            if !alive(&pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let run = run_stop(5, &pid, b"");
+        assert_eq!(run.out, "state dead\nend\n");
+        assert!(run.removed.contains("run/5.pid"));
+        let run = run_stop(5, "", b"");
+        assert_eq!(run.out, "pid none\nend\n");
+        assert!(run.removed.contains("run/5.pid"));
     }
 }

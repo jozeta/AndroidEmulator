@@ -24,8 +24,9 @@ pub use device::{
     DEVICE_ROOT, INJECT_RUN_SH, INSTALL_CHECK_SH, InjectTarget, InstalledFile, PlanError,
     RUN_STOP_SH, RunId, SERVER_HEALTH_SH, SERVER_START_SH, SERVER_STOP_SH, ServerHealth,
     ServerPlan, ServerToken, StopOutcome, inject_args, install_check_args, parse_health,
-    parse_install_check, parse_listening_ports, parse_stop, run_script_path, run_stop_args,
-    server_health_args, server_start_args, server_stop_args, version_dir,
+    parse_install_check, parse_listening_ports, parse_start, parse_stop, run_script_path,
+    run_stop_args, server_health_args, server_start_args, server_start_stdin, server_stop_args,
+    version_dir,
 };
 pub use output::{
     ERROR_MAX_BYTES, InjectLine, LOG_MAX_BYTES, MAX_LINE, ScriptEvent, parse_inject_line,

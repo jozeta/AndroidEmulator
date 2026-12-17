@@ -217,7 +217,7 @@ fn invalid_json_is_ignored() {
     match parse_inject_line(&huge) {
         InjectLine::Log(l) => {
             assert!(l.len() <= LOG_MAX_BYTES);
-            assert!(huge.starts_with(&l));
+            assert!(huge.starts_with(l.trim_end_matches('…')));
         }
         other => panic!("{other:?}"),
     }
@@ -328,5 +328,83 @@ fn random_lines_never_panic() {
         let _ = crate::parse_listening_ports(&line);
         let _ = crate::parse_stop(&line);
         let _ = crate::parse_install_check(&line);
+    }
+}
+
+/// No control character (ESC, NUL, …) and no direction override or other
+/// invisible format character.
+fn is_plain(s: &str) -> bool {
+    !s.chars()
+        .any(|c| c.is_control() || aemu_adb::is_invisible_format(c))
+}
+
+#[test]
+fn device_strings_are_sanitized() {
+    // JSON escapes of a right-to-left override, ESC and NUL.
+    const BAD: &str = "a\\u202eb\\u001b[31mc\\u0000d";
+    let raw = "a\u{202e}b\u{1b}[31mc\u{0}d\te";
+
+    match parse_inject_line(raw) {
+        InjectLine::Log(l) => assert!(is_plain(&l) && l.contains('a') && l.contains('e'), "{l:?}"),
+        other => panic!("{other:?}"),
+    }
+    // A JSON-looking line that isn't an event: the log line is plain too.
+    match parse_inject_line(&format!(r#"{{"type":"x","y":"{raw}"}}"#)) {
+        InjectLine::Log(l) => assert!(is_plain(&l), "{l:?}"),
+        other => panic!("{other:?}"),
+    }
+    match parse_inject_line(&format!(r#"{{"type":"error","description":"{BAD}"}}"#)) {
+        InjectLine::Error(e) => assert!(is_plain(&e) && e.starts_with('a'), "{e:?}"),
+        other => panic!("{other:?}"),
+    }
+    let unpin = send(&format!(
+        r#"{{"aemu":1,"kind":"unpin","hooked":["{BAD}"],"missing":["{BAD}"]}}"#
+    ));
+    match parse_inject_line(&unpin) {
+        InjectLine::Event(ScriptEvent::UnpinReady { hooked, missing }) => {
+            assert!(hooked.iter().chain(&missing).all(|n| is_plain(n)));
+            assert_eq!(hooked.len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    let hit = send(&format!(
+        r#"{{"aemu":1,"kind":"hit","what":"{BAD}","host":"{BAD}"}}"#
+    ));
+    match parse_inject_line(&hit) {
+        InjectLine::Event(ScriptEvent::Hit { what, host }) => {
+            assert!(is_plain(&what));
+            assert!(host.as_deref().is_some_and(is_plain));
+        }
+        other => panic!("{other:?}"),
+    }
+    let trace = send(&format!(
+        r#"{{"aemu":1,"kind":"trace","p":"file","api":"{BAD}","args":["{BAD}",{{"k":"{BAD}"}}],"ret":"{BAD}","ts":1}}"#
+    ));
+    let check = |t: &TraceEvent| {
+        assert!(is_plain(&t.api));
+        assert_eq!(t.args.len(), 2);
+        assert!(t.args.iter().all(|a| is_plain(a)), "{:?}", t.args);
+        assert!(t.ret.as_deref().is_some_and(is_plain));
+    };
+    match parse_inject_line(&trace) {
+        InjectLine::Event(ScriptEvent::Trace(t)) => check(&t),
+        other => panic!("{other:?}"),
+    }
+    // Saved lines are checked the same way.
+    let saved = format!(
+        r#"{{"at_ms":1,"preset":"file","api":"{BAD}","args":["{BAD}"],"ret":"{BAD}","thread":null}}"#
+    );
+    match crate::parse_trace_line(&saved) {
+        Some(t) => {
+            assert!(is_plain(&t.api) && t.args.iter().all(|a| is_plain(a)));
+            assert!(t.ret.as_deref().is_some_and(is_plain));
+        }
+        None => panic!("not parsed"),
+    }
+    // Health reasons are our own text: device text never reaches them.
+    let health = format!("pid 1\nstate {raw}\ntcp\nend\n");
+    match crate::parse_health(&health, Some(1)) {
+        crate::ServerHealth::Unhealthy(r) => assert!(is_plain(&r) && !r.contains("31m")),
+        other => panic!("{other:?}"),
     }
 }

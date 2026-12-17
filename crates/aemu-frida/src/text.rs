@@ -20,6 +20,19 @@ pub(crate) fn cut_bytes(s: &str, max: usize) -> &str {
     s.get(..end).unwrap_or_default()
 }
 
+/// Device text made plain (`aemu_adb::sanitize_line`: control characters
+/// become their visible pictures, direction overrides and other invisible
+/// format characters are dropped), at most `max` chars.
+pub(crate) fn plain_chars(s: &str, max: usize) -> String {
+    aemu_adb::sanitize_line(&cut_chars(s, max), false)
+}
+
+/// Device text made plain, at most `max` bytes.
+pub(crate) fn plain_bytes(s: &str, max: usize) -> String {
+    let plain = aemu_adb::sanitize_line(cut_bytes(s, max), false);
+    cut_bytes(&plain, max).to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
