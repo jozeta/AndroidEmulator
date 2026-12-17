@@ -3,7 +3,7 @@
 // and length, never itself.
 
 import Java from 'frida-java-bridge';
-import { cls, hookWhenLoaded, name, traced } from './common.js';
+import { bool, cls, hookWhenLoaded, name, traced } from './common.js';
 
 const P = 'prefs';
 const PREFS = 'android.app.SharedPreferencesImpl';
@@ -41,14 +41,14 @@ export default function install () {
     for (const getter of ['getString', 'getStringSet', 'getInt', 'getLong', 'getFloat', 'getBoolean']) {
       specs.push(traced(P, PREFS, getter, keyAndValue, shape));
     }
-    specs.push(traced(P, PREFS, 'contains', keyOnly, shape));
+    specs.push(traced(P, PREFS, 'contains', keyOnly, bool));
     specs.push(traced(P, PREFS, 'getAll', none, shape));
     for (const put of ['putString', 'putStringSet', 'putInt', 'putLong', 'putFloat', 'putBoolean']) {
       specs.push(traced(P, EDITOR, put, keyAndValue));
     }
     specs.push(traced(P, EDITOR, 'remove', keyOnly));
     specs.push(traced(P, EDITOR, 'clear', none));
-    specs.push(traced(P, EDITOR, 'commit', none, shape));
+    specs.push(traced(P, EDITOR, 'commit', none, bool));
     specs.push(traced(P, EDITOR, 'apply', none));
     hookWhenLoaded(specs);
   });

@@ -21,6 +21,13 @@ function extraKeys (intent) {
   return cut('extras: ' + keys.join(', '));
 }
 
+// The data URI as scheme://host, or only its scheme when it has no host
+// (tel:, mailto: and other opaque URIs).
+function dataText (data) {
+  const host = data.getHost();
+  return (host === null) ? text(data.getScheme()) : text(data.getScheme() + '://' + host);
+}
+
 // The first Intent among the arguments, described; [null] without one.
 function intentArgs (a, sig) {
   const i = sig.indexOf('android.content.Intent');
@@ -32,7 +39,7 @@ function intentArgs (a, sig) {
   const c = intent.getComponent();
   out.push(c === null ? null : text(c.getPackageName() + '/' + c.getClassName()));
   const data = intent.getData();
-  out.push(data === null ? null : text(data.getScheme() + '://' + data.getHost()));
+  out.push(data === null ? null : dataText(data));
   try {
     out.push(extraKeys(intent));
   } catch (e) {

@@ -20,11 +20,13 @@ let windowStart = 0;
 let sentInWindow = 0;
 let dropped = 0;
 
-// Sends one event, at most RATE_PER_SECOND a second; the rest are counted
-// and reported as one `dropped` event a second.
+// Sends one event, at most RATE_PER_SECOND in each fixed one-second window;
+// the rest are counted and reported as one `dropped` event a second. The
+// window is fixed, not sliding: up to twice the rate can pass in a second
+// that spans a window boundary. A clock that steps back starts a new window.
 export function sendEvent (event) {
   const now = Date.now();
-  if (now - windowStart >= 1000) {
+  if (now < windowStart || now - windowStart >= 1000) {
     windowStart = now;
     sentInWindow = 0;
   }
@@ -49,18 +51,40 @@ setInterval(() => {
   }
 }, 1000);
 
-// `s` cut to `max` UTF-16 units, never ending in half a surrogate pair (the
-// host's JSON parser refuses a lone surrogate).
+// `s` with every unpaired surrogate replaced by U+FFFD (the host's JSON
+// parser refuses a lone surrogate escape), cut to `max` UTF-16 units and
+// never ending in half a pair.
 export function cut (s, max = TEXT_MAX) {
-  if (s.length <= max) {
-    return s;
+  let out = '';
+  for (let i = 0; i < s.length && out.length < max; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const d = (i + 1 < s.length) ? s.charCodeAt(i + 1) : 0;
+      if (d >= 0xdc00 && d <= 0xdfff) {
+        if (out.length + 2 > max) {
+          break;
+        }
+        out += s[i] + s[i + 1];
+        i++;
+      } else {
+        out += '\ufffd';
+      }
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      out += '\ufffd';
+    } else {
+      out += s[i];
+    }
   }
-  let end = max;
-  const last = s.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) {
-    end--;
+  return out;
+}
+
+// A URL path without path parameters: each segment is cut at its first `;`
+// (so `;jsessionid=…` never leaves the app).
+export function pathOnly (path) {
+  if (typeof path !== 'string') {
+    return '';
   }
-  return s.substring(0, end);
+  return path.split('/').map((segment) => segment.split(';')[0]).join('/');
 }
 
 // A string argument as text (cut); anything else as its class name.

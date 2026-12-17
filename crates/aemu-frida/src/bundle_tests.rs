@@ -209,12 +209,50 @@ fn strip_comments(src: &str) -> String {
     }
     out.push_str(rest);
     out.lines()
-        .map(|l| match l.find("//") {
+        .map(|l| match line_comment_start(l) {
             Some(i) => l.get(..i).unwrap_or_default(),
             None => l,
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Where a `//` comment starts in `line`, outside '…', "…" and `…` strings.
+fn line_comment_start(line: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev = '\0';
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '/' && prev == '/' {
+                    return Some(i - 1);
+                }
+                if matches!(c, '\'' | '"' | '`') {
+                    quote = Some(c);
+                }
+            }
+        }
+        prev = if quote.is_some() { '\0' } else { c };
+    }
+    None
+}
+
+#[test]
+fn strip_comments_keeps_slashes_inside_strings() {
+    assert_eq!(
+        strip_comments("a + '://' + b; // note\n// all\nc"),
+        "a + '://' + b; \n\nc"
+    );
 }
 
 /// Where each `a[` (the hooked call's arguments) occurs in `src`: the text
@@ -651,4 +689,118 @@ fn script_events_parse_on_the_host() {
             p.id()
         );
     }
+}
+
+#[test]
+fn a_lone_surrogate_escape_still_parses_as_an_event() {
+    // QuickJS's well-formed JSON.stringify writes an unpaired surrogate as
+    // an escape, which a strict JSON parser refuses. Our `cut` replaces them,
+    // but a line holding one must still be an event, not a log line.
+    for (escaped, want) in [
+        (r"a\ud800b", "a\u{fffd}b"),
+        (r"\udc00", "\u{fffd}"),
+        (r"x\ud83d", "x\u{fffd}"),
+        (r"😀", "😀"),
+        (r"\ud83dA", "\u{fffd}A"),
+        (r"\\ud800", r"\ud800"),
+    ] {
+        let line = sent(&format!(
+            r#"{{"aemu":1,"kind":"trace","p":"prefs","api":"p.getString","args":["{escaped}"],"ret":null,"tid":1,"ts":2}}"#
+        ));
+        let InjectLine::Event(ScriptEvent::Trace(t)) = parse_inject_line(&line) else {
+            panic!("{escaped}: not an event")
+        };
+        assert_eq!(t.args, [want], "{escaped}");
+    }
+    let hit = sent(r#"{"aemu":1,"kind":"hit","what":"w","host":"h\udbff"}"#);
+    assert!(matches!(
+        parse_inject_line(&hit),
+        InjectLine::Event(ScriptEvent::Hit { host: Some(h), .. }) if h == "h\u{fffd}"
+    ));
+}
+
+#[test]
+fn common_cut_replaces_unpaired_surrogates() {
+    let common = strip_comments(&script("trace/common.js"));
+    let body = common
+        .split("export function cut")
+        .nth(1)
+        .and_then(|r| r.split("\nexport function").next())
+        .unwrap_or_default();
+    assert!(
+        body.contains("'\\ufffd'"),
+        "cut doesn't replace lone surrogates"
+    );
+    assert!(body.contains("0xdc00") && body.contains("0xdbff"));
+}
+
+#[test]
+fn traced_urls_drop_path_parameters_and_user_info() {
+    // `pathOnly` cuts every segment at `;`: a path such as
+    // "/app;jsessionid=ABC/x;v=1" becomes "/app/x".
+    let common = strip_comments(&script("trace/common.js"));
+    let rule = "path.split('/').map((segment) => segment.split(';')[0]).join('/')";
+    assert!(
+        common.contains(rule),
+        "pathOnly must cut each segment at ';'"
+    );
+    let sample = "/app;jsessionid=ABC/x;v=1";
+    let stripped: Vec<&str> = sample
+        .split('/')
+        .map(|s| s.split(';').next().unwrap_or_default())
+        .collect();
+    assert_eq!(stripped.join("/"), "/app/x");
+
+    // Every path accessor goes through pathOnly.
+    let network = strip_comments(&script("trace/network.js"));
+    let webview = strip_comments(&script("trace/webview.js"));
+    for (name, src, accessors) in [
+        (
+            "network.js",
+            &network,
+            &["u.getPath()", "u.encodedPath()"][..],
+        ),
+        ("webview.js", &webview, &["uri.getPath()"][..]),
+    ] {
+        for acc in accessors {
+            assert!(src.contains(acc), "{name} lacks {acc}");
+            for (i, _) in src.match_indices(acc) {
+                let before = src.get(..i).unwrap_or_default();
+                assert!(
+                    before.ends_with("pathOnly("),
+                    "{name}: {acc} without pathOnly"
+                );
+            }
+        }
+    }
+    // WebView URLs are rebuilt from android.net.Uri, never sliced from the
+    // text (where user:password@ forms vary), and fall back to the scheme.
+    assert!(webview.contains("Java.use('android.net.Uri').parse(v)"));
+    for bad in [
+        "getUserInfo",
+        "getEncodedAuthority",
+        "getAuthority",
+        "getQuery",
+        "getFragment",
+        ".split(/[?#]/)",
+    ] {
+        assert!(!webview.contains(bad), "webview.js uses {bad}");
+    }
+    assert!(webview.contains("return scheme;"));
+    // Opaque data URIs (tel:, mailto:) send only their scheme.
+    let intents = strip_comments(&script("trace/intents.js"));
+    assert!(intents.contains("(host === null) ? text(data.getScheme())"));
+}
+
+#[test]
+fn prefs_booleans_stay_booleans() {
+    let prefs = strip_comments(&script("trace/prefs.js"));
+    assert!(prefs.contains("traced(P, PREFS, 'contains', keyOnly, bool)"));
+    assert!(prefs.contains("traced(P, EDITOR, 'commit', none, bool)"));
+}
+
+#[test]
+fn rate_window_restarts_when_the_clock_steps_back() {
+    let common = strip_comments(&script("trace/common.js"));
+    assert!(common.contains("if (now < windowStart || now - windowStart >= 1000) {"));
 }

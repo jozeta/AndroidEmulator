@@ -14,7 +14,7 @@ Every file here but this one is listed below with its SHA-256; a test
 (`bundle::tests::bridge_files_match_version_manifest`) checks them.
 
 sha256:
-6de3f0d5e7018d01657efb8a75cc0787f6cd3930744911ca0c9475170b93d304  LICENSE
+bdd099a8fbf05b9163dbcc18ad7b938877eff8cd0186fb1394fe3057d7924a9b  LICENSE
 115466d8ffd9cbab3639573e213bb873460cad3858aef352a88877b69dd28c9b  index.js
 2fc60092ac05b28f694737ca25ba6182e0dd5862a12273154a97bcf74a41a3f1  package.json
 6e075106d5fdcf8f214d19c0853d4189058fe84a8f125a42e12a14702411f842  lib/alloc.js

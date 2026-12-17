@@ -1,17 +1,20 @@
 // WebView preset: what the app loads into WebViews, which JavaScript
 // bridges it adds and which risky settings it turns on. URLs keep scheme,
-// host and path (no query or fragment); other content only its length;
+// host, port and path (no user info, path parameters, query or fragment);
+// other content only its length;
 // never request headers.
 
 import Java from 'frida-java-bridge';
-import { bool, cls, cut, hookWhenLoaded, len, text, traced } from './common.js';
+import { bool, cls, cut, hookWhenLoaded, len, pathOnly, text, traced } from './common.js';
 
 const P = 'webview';
 // WebSettings is abstract; Chromium's implementation lives in the WebView
 // provider's class loader, found once the app creates a WebView.
 const SETTINGS = ['android.webkit.WebSettings', 'com.android.webview.chromium.ContentSettingsAdapter'];
 
-// http(s) URLs as scheme://host/path; anything else (javascript:, data:,
+// http(s) URLs rebuilt from android.net.Uri as scheme://host[:port]/path
+// (no user info, path parameters, query or fragment), or only the scheme
+// when they don't parse with a host; anything else (javascript:, data:,
 // file:, …) as its scheme and length.
 function urlText (v) {
   if (typeof v !== 'string') {
@@ -22,12 +25,20 @@ function urlText (v) {
     return 'text (' + v.length + ' chars)';
   }
   const scheme = m[1].toLowerCase();
-  if (scheme === 'http' || scheme === 'https') {
-    // Without query, fragment or user info (user:password@).
-    const rest = v.split(/[?#]/)[0].slice(m[0].length).replace(/^\/\/[^/]*@/, '//');
-    return cut(scheme + ':' + rest);
+  if (scheme !== 'http' && scheme !== 'https') {
+    return cut(scheme) + ': (' + v.length + ' chars)';
   }
-  return cut(scheme) + ': (' + v.length + ' chars)';
+  try {
+    const uri = Java.use('android.net.Uri').parse(v);
+    const host = uri.getHost();
+    if (host === null || host.length === 0) {
+      return scheme;
+    }
+    const port = uri.getPort();
+    return text(scheme + '://' + host + (port === -1 ? '' : ':' + port) + pathOnly(uri.getPath()));
+  } catch (e) {
+    return scheme;
+  }
 }
 
 function sizeOf (what, v) {

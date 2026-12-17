@@ -68,7 +68,15 @@ pub fn parse_inject_line(line: &str) -> InjectLine {
     }
     // serde_json refuses nesting deeper than 128, so hostile input can't
     // exhaust the stack.
-    let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(line) else {
+    let parsed = serde_json::from_str::<Value>(line).or_else(|e| {
+        // A lone surrogate escape (an app string the script didn't repair)
+        // makes serde_json refuse the whole line: read it with U+FFFD.
+        match repair_lone_surrogates(line) {
+            Some(fixed) => serde_json::from_str::<Value>(&fixed),
+            None => Err(e),
+        }
+    });
+    let Ok(Value::Object(msg)) = parsed else {
         return log();
     };
     match msg.get("type").and_then(Value::as_str) {
@@ -86,6 +94,55 @@ pub fn parse_inject_line(line: &str) -> InjectLine {
         }
         _ => log(),
     }
+}
+
+/// The 4 hex digits of a `\uXXXX` escape starting at byte `at` of `s`.
+fn escape_at(s: &str, at: usize) -> Option<u16> {
+    let hex = s.get(at..)?.strip_prefix("\\u")?.get(..4)?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+/// `line` with every unpaired `\uD800`–`\uDFFF` escape replaced by
+/// `�`; `None` when there is none. Other escapes (including `\\`) are
+/// copied as they are.
+fn repair_lone_surrogates(line: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len());
+    let mut changed = false;
+    let mut i = 0;
+    while let Some(rest) = line.get(i..) {
+        let Some(pos) = rest.find('\\') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(rest.get(..pos)?);
+        i += pos;
+        match escape_at(line, i) {
+            Some(0xD800..=0xDBFF) => match escape_at(line, i + 6) {
+                Some(0xDC00..=0xDFFF) => {
+                    out.push_str(line.get(i..i + 12)?);
+                    i += 12;
+                }
+                _ => {
+                    out.push_str("\\uFFFD");
+                    changed = true;
+                    i += 6;
+                }
+            },
+            Some(0xDC00..=0xDFFF) => {
+                out.push_str("\\uFFFD");
+                changed = true;
+                i += 6;
+            }
+            _ => {
+                // Any other escape: the backslash and the next char as they
+                // are (so `\\u…` stays an escaped backslash).
+                let next = line.get(i + 1..)?.chars().next().map_or(0, char::len_utf8);
+                out.push_str(line.get(i..i + 1 + next)?);
+                i += 1 + next;
+            }
+        }
+    }
+    changed.then_some(out)
 }
 
 /// A send payload as one of our events.

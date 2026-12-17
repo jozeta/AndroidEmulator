@@ -7,6 +7,11 @@ vendored unchanged as crates/aemu-sdk/src/frida/COPYING). That licence builds
 on the GNU Library General Public Licence version 2, whose full text must
 ship with the third-party notices.
 
+frida-java-bridge's copyright holders are its authors, the Frida project
+(Ole André Vadla Ravnås and the frida-java-bridge contributors). The
+copyright line in the licence text below is that of the licence document
+itself, not of frida-java-bridge.
+
 ------------------------------------------------------------------------------
 
               wxWindows Library Licence, Version 3.1

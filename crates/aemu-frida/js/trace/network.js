@@ -1,15 +1,15 @@
 // Network preset: where the app connects (scheme, host, port and path).
-// Never the query, fragment, headers or bodies.
+// Never path parameters, the query, fragment, headers or bodies.
 
 import Java from 'frida-java-bridge';
-import { cls, hookWhenLoaded, num, text, traced } from './common.js';
+import { cls, hookWhenLoaded, num, pathOnly, text, traced } from './common.js';
 
 const P = 'network';
 
-// A java.net.URL as scheme://host[:port]/path.
+// A java.net.URL as scheme://host[:port]/path, without path parameters.
 function urlText (u) {
   const port = u.getPort();
-  return text(u.getProtocol() + '://' + u.getHost() + (port === -1 ? '' : ':' + port) + u.getPath());
+  return text(u.getProtocol() + '://' + u.getHost() + (port === -1 ? '' : ':' + port) + pathOnly(u.getPath()));
 }
 
 // An InetSocketAddress as host:port; another address as its class name.
@@ -21,10 +21,11 @@ function addressText (v) {
   }
 }
 
-// An okhttp3 Request as its method and scheme://host:port/path.
+// An okhttp3 Request as its method and scheme://host:port/path, without
+// path parameters.
 function requestText (r) {
   const u = r.url();
-  return [text(r.method()), text(u.scheme() + '://' + u.host() + ':' + u.port() + u.encodedPath())];
+  return [text(r.method()), text(u.scheme() + '://' + u.host() + ':' + u.port() + pathOnly(u.encodedPath()))];
 }
 
 export default function install () {
