@@ -20,6 +20,10 @@ pub enum SdkError {
     NoArchiveForHost(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("too large: {0}")]
+    TooLarge(String),
+    #[error("unexpected binary: {0}")]
+    UnexpectedBinary(String),
     #[error("cancelled")]
     Cancelled,
     #[error(transparent)]

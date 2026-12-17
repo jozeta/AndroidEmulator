@@ -1,4 +1,4 @@
-//! Safe zip unpacking and atomic component installation.
+//! Safe zip and xz unpacking and atomic component installation.
 
 use std::ffi::OsString;
 use std::fs;
@@ -8,10 +8,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::SdkError;
 use crate::inventory::{InstalledComponent, MARKER_FILE, Marker};
-use crate::repo::RemotePackage;
+use crate::repo::{ArchiveFormat, Checksum, RemotePackage};
 
 /// Zip-bomb guard: refuse archives that unpack to more than this many bytes.
 const MAX_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// The most an xz archive may unpack to when installed (a Frida server is far smaller).
+pub const MAX_XZ_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+/// The xz decoder's memory limit in KiB (64 MiB: enough for any preset's dictionary).
+const XZ_MEM_LIMIT_KIB: u32 = 65_536;
 /// Symlink targets are short paths; anything longer is not a real link.
 const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
 const S_IFMT: u32 = 0o170_000;
@@ -191,6 +195,62 @@ pub fn unpack_zip(zip: &Path, staging: &Path) -> Result<(), SdkError> {
     Ok(())
 }
 
+/// Unpack the single-file xz archive `src` to `dest_dir/file_name` and return the bytes
+/// written. `file_name` must be one plain path segment (no separators, no `..`, no Windows
+/// device names). The output is created new (never overwriting or following an existing
+/// file), owner-only and executable on unix (0700). Output past `max` bytes is refused with
+/// [`SdkError::TooLarge`]; corrupt input is an error. On any error the output is removed.
+pub fn unpack_xz(src: &Path, dest_dir: &Path, file_name: &str, max: u64) -> Result<u64, SdkError> {
+    if bad_segment(file_name) {
+        return Err(unsafe_path(file_name));
+    }
+    let input = io::BufReader::new(fs::File::open(src)?);
+    fs::create_dir_all(dest_dir)?;
+    let dest = dest_dir.join(file_name);
+    let mut out = create_new_executable(&dest)?;
+    let result = copy_xz(input, &mut out, max);
+    drop(out);
+    if result.is_err() {
+        let _ = fs::remove_file(&dest);
+    }
+    result
+}
+
+fn copy_xz(input: impl Read, out: &mut fs::File, max: u64) -> Result<u64, SdkError> {
+    let reader = lzma_rust2::XzReader::new_mem_limit(input, false, XZ_MEM_LIMIT_KIB);
+    // One byte past the cap tells "exactly max" from "more than max".
+    let written = io::copy(&mut reader.take(max.saturating_add(1)), out)?;
+    if written > max {
+        return Err(SdkError::TooLarge(format!(
+            "xz archive unpacks to more than {max} bytes"
+        )));
+    }
+    out.sync_all()?;
+    Ok(written)
+}
+
+#[cfg(unix)]
+fn create_new_executable(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(path)?;
+    // The umask may have cleared bits of 0700; set it exactly.
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn create_new_executable(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
 #[cfg(unix)]
 fn set_file_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -240,14 +300,19 @@ fn rfc3339_utc(secs: u64) -> String {
     )
 }
 
-fn write_marker(dir: &Path, pkg: &RemotePackage, sha1: &str) -> Result<(), SdkError> {
+fn write_marker(dir: &Path, pkg: &RemotePackage, checksum: &Checksum) -> Result<(), SdkError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    let (sha1, sha256) = match checksum {
+        Checksum::Sha1(h) => (h.clone(), String::new()),
+        Checksum::Sha256(h) => (String::new(), h.clone()),
+    };
     let marker = Marker {
         path: pkg.path.clone(),
         revision: pkg.revision.to_string(),
-        sha1: sha1.to_string(),
+        sha1,
+        sha256,
         installed_at: rfc3339_utc(now),
     };
     let text = toml::to_string(&marker).map_err(|e| invalid_data(&e.to_string()))?;
@@ -311,13 +376,15 @@ fn swap_with(
     Ok(())
 }
 
-/// Install `pkg` from `zip` (whose SHA-1 is `sha1`, already verified) into `sdk_root`.
-/// The old version, if any, stays usable until the new one is fully in place.
+/// Install `pkg` from the downloaded archive `src` (whose `checksum` is already verified)
+/// into `sdk_root`, unpacking it as `format` says. The old version, if any, stays usable
+/// until the new one is fully in place.
 pub fn install_atomically(
-    zip: &Path,
+    src: &Path,
     sdk_root: &Path,
     pkg: &RemotePackage,
-    sha1: &str,
+    checksum: &Checksum,
+    format: &ArchiveFormat,
 ) -> Result<InstalledComponent, SdkError> {
     let target = install_dir(sdk_root, &pkg.path)?;
     recover_previous(&target)?;
@@ -328,8 +395,14 @@ pub fn install_atomically(
         .map_or(0, |d| d.subsec_nanos());
     let staging = staging_root.join(format!("{}-{nanos}", std::process::id()));
 
-    let result = unpack_zip(zip, &staging)
-        .and_then(|()| write_marker(&staging, pkg, sha1))
+    let unpacked = match format {
+        ArchiveFormat::Zip => unpack_zip(src, &staging),
+        ArchiveFormat::Xz { file_name } => {
+            unpack_xz(src, &staging, file_name, MAX_XZ_UNPACKED_BYTES).map(|_| ())
+        }
+    };
+    let result = unpacked
+        .and_then(|()| write_marker(&staging, pkg, checksum))
         .and_then(|()| swap_into_place(&staging, &target));
 
     if staging.exists()

@@ -1,4 +1,4 @@
-use aemu_sdk::{Archive, DownloadProgress, SdkError, download_verified};
+use aemu_sdk::{Archive, ArchiveFormat, Checksum, DownloadProgress, SdkError, download_verified};
 use sha1::{Digest, Sha1};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header_exists, method, path};
@@ -13,7 +13,8 @@ fn archive(server: &MockServer, body: &[u8]) -> Archive {
         host_os: None,
         host_arch: None,
         size: body.len() as u64,
-        sha1: hex::encode(Sha1::digest(body)),
+        checksum: Checksum::Sha1(hex::encode(Sha1::digest(body))),
+        format: ArchiveFormat::Zip,
         url: format!("{}/file.zip", server.uri()),
     }
 }
@@ -85,7 +86,7 @@ async fn checksum_mismatch_deletes_part_file() {
     let body = data();
     let server = serve_ok(body.clone()).await;
     let mut a = archive(&server, &body);
-    a.sha1 = "0".repeat(40);
+    a.checksum = Checksum::Sha1("0".repeat(40));
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("file.zip");
     let err = download_verified(&client(), &a, &dest, &noop, &CancellationToken::new())
@@ -94,6 +95,158 @@ async fn checksum_mismatch_deletes_part_file() {
     assert!(matches!(err, SdkError::ChecksumMismatch { .. }), "{err:?}");
     assert!(!dest.exists());
     assert!(!dir.path().join("file.zip.part").exists());
+}
+
+fn sha256_archive(server: &MockServer, body: &[u8]) -> Archive {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body);
+    Archive {
+        checksum: Checksum::Sha256(hex::encode(digest.as_ref())),
+        ..archive(server, body)
+    }
+}
+
+#[tokio::test]
+async fn sha256_download_verifies() {
+    let body = data();
+    let server = serve_ok(body.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("file.xz");
+    download_verified(
+        &client(),
+        &sha256_archive(&server, &body),
+        &dest,
+        &noop,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+}
+
+#[tokio::test]
+async fn sha256_mismatch_deletes_part() {
+    let body = data();
+    let server = serve_ok(body.clone()).await;
+    let mut a = sha256_archive(&server, &body);
+    a.checksum = Checksum::Sha256("0".repeat(64));
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("file.xz");
+    let err = download_verified(&client(), &a, &dest, &noop, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::ChecksumMismatch { .. }), "{err:?}");
+    assert!(!dest.exists());
+    assert!(!dir.path().join("file.xz.part").exists());
+}
+
+#[tokio::test]
+async fn resumed_sha256_download_rehashes() {
+    let body = data();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(header_exists("range"))
+        .respond_with(RangeResponder(body.clone()))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("file.xz");
+    std::fs::write(dir.path().join("file.xz.part"), &body[..5_000]).unwrap();
+    download_verified(
+        &client(),
+        &sha256_archive(&server, &body),
+        &dest,
+        &noop,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+
+    // A tampered prefix in the `.part` file is caught by the rehash.
+    let dest2 = dir.path().join("file2.xz");
+    let mut bad = body[..5_000].to_vec();
+    bad[0] ^= 0xff;
+    std::fs::write(dir.path().join("file2.xz.part"), &bad).unwrap();
+    let err = download_verified(
+        &client(),
+        &sha256_archive(&server, &body),
+        &dest2,
+        &noop,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, SdkError::ChecksumMismatch { .. }), "{err:?}");
+    assert!(!dest2.exists());
+    assert!(!dir.path().join("file2.xz.part").exists());
+}
+
+#[tokio::test]
+async fn invalid_checksum_is_refused_before_any_request() {
+    let body = data();
+    let server = serve_ok(body.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    for bad in [
+        Checksum::Sha256("a".repeat(40)),
+        Checksum::Sha1("a".repeat(64)),
+        Checksum::Sha256("A".repeat(64)),
+        Checksum::Sha256("../".repeat(21) + "a"),
+    ] {
+        let a = Archive {
+            checksum: bad,
+            ..archive(&server, &body)
+        };
+        let err = download_verified(
+            &client(),
+            &a,
+            &dir.path().join("f"),
+            &noop,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SdkError::Xml(_)), "{err:?}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn redirect_off_the_allowlist_fails_the_download() {
+    let body = data();
+    let server = MockServer::start().await;
+    for (from, to) in [
+        ("/file.zip", "https://example.com/file.zip"),
+        (
+            "/plain.zip",
+            "http://release-assets.githubusercontent.com/x",
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(from))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", to))
+            .mount(&server)
+            .await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let client = aemu_sdk::http_client().unwrap();
+    for file in ["file.zip", "plain.zip"] {
+        let a = Archive {
+            url: format!("{}/{file}", server.uri()),
+            ..archive(&server, &body)
+        };
+        let err = download_verified(
+            &client,
+            &a,
+            &dir.path().join(file),
+            &noop,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SdkError::Network(_)), "{err:?}");
+        assert!(!dir.path().join(file).exists());
+    }
 }
 
 #[tokio::test]

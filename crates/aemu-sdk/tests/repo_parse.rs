@@ -1,5 +1,8 @@
 use aemu_platform::{Host, HostArch, HostOs};
-use aemu_sdk::{Channel, REPO_BASE, Repository, Revision, SdkError, parse_repository, sys_img_url};
+use aemu_sdk::{
+    ArchiveFormat, Channel, Checksum, REPO_BASE, Repository, Revision, SdkError, parse_repository,
+    sys_img_url,
+};
 
 const MAIN: &str = include_str!("fixtures/repository2-3.xml");
 const PLAYSTORE: &str = include_str!("fixtures/sys-img-google_apis_playstore.xml");
@@ -13,8 +16,8 @@ fn host(os: HostOs, arch: HostArch) -> Host {
     Host { os, arch }
 }
 
-fn is_sha1(s: &str) -> bool {
-    s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())
+fn is_sha1(c: &Checksum) -> bool {
+    matches!(c, Checksum::Sha1(s) if s.len() == 40 && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')))
 }
 
 #[test]
@@ -31,7 +34,7 @@ fn parses_stable_emulator_for_both_hosts() {
         .expect("mac archive");
     assert!(mac.url.starts_with(REPO_BASE), "{}", mac.url);
     assert!(mac.url.ends_with(".zip"), "{}", mac.url);
-    assert!(is_sha1(&mac.sha1), "{}", mac.sha1);
+    assert!(is_sha1(&mac.checksum), "{:?}", mac.checksum);
     assert!(mac.size > 0);
     let win = emu
         .archive_for(&host(HostOs::Windows, HostArch::X64))
@@ -90,7 +93,7 @@ fn parses_sys_img_details() {
     assert!(!p.dependencies.is_empty());
     let a = &p.archives[0];
     assert!(a.url.starts_with(base), "{}", a.url);
-    assert!(is_sha1(&a.sha1));
+    assert!(is_sha1(&a.checksum));
 }
 
 #[test]
@@ -174,5 +177,25 @@ fn rejects_unsafe_archive_urls_and_bad_checksums() {
     }
     let ok = one_archive_xml("x.zip", &sha.to_uppercase(), "5");
     let repo = parse_repository(&ok, REPO_BASE).expect("valid");
-    assert_eq!(repo.packages[0].archives[0].sha1, sha);
+    assert_eq!(repo.packages[0].archives[0].checksum, Checksum::Sha1(sha));
+}
+
+#[test]
+fn repository_archives_are_zip_and_sha1() {
+    let sys_base = "https://dl.google.com/android/repository/sys-img/";
+    let repos = [
+        main_repo(),
+        parse_repository(PLAYSTORE, &format!("{sys_base}google_apis_playstore/")).unwrap(),
+        parse_repository(GOOGLE_APIS, &format!("{sys_base}google_apis/")).unwrap(),
+    ];
+    let mut seen = 0;
+    for repo in &repos {
+        for a in repo.packages.iter().flat_map(|p| &p.archives) {
+            assert_eq!(a.format, ArchiveFormat::Zip, "{}", a.url);
+            assert!(is_sha1(&a.checksum), "{:?}", a.checksum);
+            assert_eq!(a.checksum.hex().len(), 40);
+            seen += 1;
+        }
+    }
+    assert!(seen > 10, "{seen}");
 }

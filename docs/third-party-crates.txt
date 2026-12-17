@@ -242,6 +242,7 @@ litrs v1.1.0 | MIT OR Apache-2.0
 lock_api v0.4.14 | MIT OR Apache-2.0
 log v0.4.35 | MIT OR Apache-2.0
 loom v0.7.3 | MIT
+lzma-rust2 v0.26.1 | Apache-2.0
 matchers v0.2.0 | MIT
 matchit v0.8.4 | MIT AND BSD-3-Clause
 md-5 v0.11.0 | MIT OR Apache-2.0

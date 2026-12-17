@@ -1,6 +1,6 @@
 //! Verified, resumable downloads of SDK archives.
 
-use crate::{Archive, SdkError};
+use crate::{Archive, Checksum, SdkError};
 use futures::StreamExt;
 use reqwest::{StatusCode, header, redirect};
 use sha1::{Digest, Sha1};
@@ -9,8 +9,17 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-/// The only host a redirect may lead to.
+/// The only host a redirect from Google's repository (or any origin other than Frida's
+/// releases) may lead to.
 const ALLOWED_REDIRECT_HOST: &str = "dl.google.com";
+/// Frida's release downloads: `https://github.com/frida/frida/releases/download/...`.
+const GITHUB_HOST: &str = "github.com";
+const FRIDA_RELEASES_PATH: &str = "/frida/frida/releases/download/";
+/// Where GitHub sends release downloads; the only hosts a Frida download may be redirected to.
+const GITHUB_ASSET_HOSTS: [&str; 2] = [
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
 const MAX_REDIRECTS: usize = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A connection that sends nothing for this long is given up (the download
@@ -23,21 +32,40 @@ pub struct DownloadProgress {
     pub total: u64,
 }
 
-/// Whether a redirect to `url` may be followed. `previous_hops` is the number of URLs already
-/// visited (the original request plus earlier redirects), so the 5th redirect has 5 and the
-/// 6th has 6. Only plain https://dl.google.com/android/repository/... is accepted.
-fn redirect_allowed(url: &reqwest::Url, previous_hops: usize) -> bool {
-    previous_hops <= MAX_REDIRECTS
-        && url.scheme() == "https"
-        && url.host_str() == Some(ALLOWED_REDIRECT_HOST)
+/// `url` is plain https to exactly `host`: no port, no user info.
+fn plain_https(url: &reqwest::Url, host: &str) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(host)
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.path().starts_with("/android/repository/")
+}
+
+fn is_frida_release(url: &reqwest::Url) -> bool {
+    plain_https(url, GITHUB_HOST) && url.path().starts_with(FRIDA_RELEASES_PATH)
+}
+
+/// Whether a redirect to `url` may be followed, for a request that started at `first`.
+/// `previous_hops` is the number of URLs already visited (the original request plus earlier
+/// redirects), so the 5th redirect has 5 and the 6th has 6.
+///
+/// From Frida's GitHub releases only plain https to GitHub's release asset hosts is accepted;
+/// from anywhere else only plain https://dl.google.com/android/repository/... is.
+fn redirect_allowed(first: &reqwest::Url, url: &reqwest::Url, previous_hops: usize) -> bool {
+    if previous_hops > MAX_REDIRECTS {
+        return false;
+    }
+    if is_frida_release(first) {
+        GITHUB_ASSET_HOSTS.iter().any(|h| plain_https(url, h))
+    } else {
+        plain_https(url, ALLOWED_REDIRECT_HOST) && url.path().starts_with("/android/repository/")
+    }
 }
 
 /// HTTP client for SDK downloads: rustls, `AndroidEmulator/<version>` user agent, 30 s connect
-/// timeout, 60 s read timeout (no data for that long fails the request), and redirects only to https://dl.google.com/android/repository/ (at most 5).
+/// timeout, 60 s read timeout (no data for that long fails the request), and at most 5
+/// redirects, each allowed by [`redirect_allowed`]: to https://dl.google.com/android/repository/,
+/// or from Frida's GitHub releases to GitHub's release asset hosts.
 /// Fails rather than falling back to a client without the redirect policy.
 pub fn http_client() -> Result<reqwest::Client, SdkError> {
     http_client_with_read_timeout(READ_TIMEOUT)
@@ -46,7 +74,11 @@ pub fn http_client() -> Result<reqwest::Client, SdkError> {
 /// [`http_client`] with another read timeout (tests use a short one).
 pub fn http_client_with_read_timeout(read_timeout: Duration) -> Result<reqwest::Client, SdkError> {
     let policy = redirect::Policy::custom(|attempt| {
-        if redirect_allowed(attempt.url(), attempt.previous().len()) {
+        let previous = attempt.previous();
+        let allowed = previous
+            .first()
+            .is_some_and(|first| redirect_allowed(first, attempt.url(), previous.len()));
+        if allowed {
             attempt.follow()
         } else {
             attempt.error("redirect not allowed")
@@ -71,10 +103,41 @@ fn net(e: impl std::fmt::Display) -> SdkError {
     SdkError::Network(e.to_string())
 }
 
+/// The running digest of a download, in the archive's algorithm.
+enum Hasher {
+    Sha1(Sha1),
+    Sha256(aws_lc_rs::digest::Context),
+}
+
+impl Hasher {
+    fn new(checksum: &Checksum) -> Self {
+        match checksum {
+            Checksum::Sha1(_) => Hasher::Sha1(Sha1::new()),
+            Checksum::Sha256(_) => {
+                Hasher::Sha256(aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256))
+            }
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Hasher::Sha1(h) => h.update(data),
+            Hasher::Sha256(h) => h.update(data),
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        match self {
+            Hasher::Sha1(h) => hex::encode(h.finalize()),
+            Hasher::Sha256(h) => hex::encode(h.finish().as_ref()),
+        }
+    }
+}
+
 /// Hash the bytes already in the `.part` file so a resumed download can still be verified.
 async fn rehash(
     part: &Path,
-    hasher: &mut Sha1,
+    hasher: &mut Hasher,
     cancel: &CancellationToken,
 ) -> Result<(), SdkError> {
     let mut file = tokio::fs::File::open(part).await?;
@@ -91,7 +154,9 @@ async fn rehash(
     }
 }
 
-/// Downloads `archive.url` to `dest`, verifying size and SHA-1.
+/// Downloads `archive.url` to `dest`, verifying size and the archive's checksum (SHA-1 or
+/// SHA-256). A checksum that is not valid lowercase hex of the right length is refused
+/// before any request.
 ///
 /// Data goes to `<dest>.part` first. An existing `.part` is resumed with a `Range` request when
 /// the server answers 206, and restarted when it answers 200. On a size or checksum mismatch the
@@ -108,6 +173,13 @@ pub async fn download_verified(
     on_progress: &(dyn Fn(DownloadProgress) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<(), SdkError> {
+    if !archive.checksum.is_valid() {
+        return Err(SdkError::Xml(format!(
+            "invalid {} checksum for {}",
+            archive.checksum.algorithm(),
+            archive.url
+        )));
+    }
     let part = part_path(dest);
     let total = archive.size;
     if let Some(dir) = dest.parent() {
@@ -126,7 +198,7 @@ pub async fn download_verified(
         existing = 0;
     }
 
-    let mut hasher = Sha1::new();
+    let mut hasher = Hasher::new(&archive.checksum);
     let mut done: u64;
 
     if existing < total {
@@ -222,11 +294,11 @@ pub async fn download_verified(
             actual: done,
         });
     }
-    let actual = hex::encode(hasher.finalize());
-    if !actual.eq_ignore_ascii_case(&archive.sha1) {
+    let actual = hasher.finish_hex();
+    if actual != archive.checksum.hex() {
         let _ = tokio::fs::remove_file(&part).await;
         return Err(SdkError::ChecksumMismatch {
-            expected: archive.sha1.clone(),
+            expected: archive.checksum.hex().to_string(),
             actual,
         });
     }
@@ -238,12 +310,77 @@ pub async fn download_verified(
 mod tests {
     use super::*;
 
-    fn allowed(url: &str, hops: usize) -> bool {
-        redirect_allowed(&reqwest::Url::parse(url).unwrap(), hops)
+    const GOOGLE: &str = "https://dl.google.com/android/repository/emulator.zip";
+    const GITHUB: &str = "https://github.com/frida/frida/releases/download/17.0.0/frida-server-17.0.0-android-arm64.xz";
+
+    fn url(u: &str) -> reqwest::Url {
+        reqwest::Url::parse(u).unwrap()
+    }
+
+    fn allowed(u: &str, hops: usize) -> bool {
+        redirect_allowed(&url(GOOGLE), &url(u), hops)
+    }
+
+    fn from_github(u: &str, hops: usize) -> bool {
+        redirect_allowed(&url(GITHUB), &url(u), hops)
     }
 
     #[test]
-    fn redirect_policy() {
+    fn redirect_to_another_host_is_refused() {
+        for bad in [
+            "https://example.com/x",
+            "http://release-assets.githubusercontent.com/x",
+            "http://objects.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com:8443/x",
+            "https://u@release-assets.githubusercontent.com/x",
+            "https://u:p@objects.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com.evil.com/x",
+            "https://evil.release-assets.githubusercontent.com/x",
+            "https://raw.githubusercontent.com/x",
+            "https://github.com/frida/frida/releases/download/17.0.0/other.xz",
+            "https://dl.google.com/android/repository/x.zip",
+        ] {
+            assert!(!from_github(bad, 1), "{bad}");
+        }
+    }
+
+    #[test]
+    fn google_origin_cannot_redirect_to_github_assets() {
+        for bad in [
+            "https://release-assets.githubusercontent.com/x",
+            "https://objects.githubusercontent.com/x",
+            "https://github.com/frida/frida/releases/download/1/x.xz",
+        ] {
+            assert!(!allowed(bad, 1), "{bad}");
+        }
+        // An origin that only looks like Frida's releases gets Google's rule.
+        for origin in [
+            "http://github.com/frida/frida/releases/download/1/x.xz",
+            "https://github.com:444/frida/frida/releases/download/1/x.xz",
+            "https://u@github.com/frida/frida/releases/download/1/x.xz",
+            "https://github.com/evil/frida/releases/download/1/x.xz",
+            "https://github.com/frida/frida/releases/latest",
+            "https://evil.com/frida/frida/releases/download/1/x.xz",
+        ] {
+            let to = url("https://release-assets.githubusercontent.com/x");
+            assert!(!redirect_allowed(&url(origin), &to, 1), "{origin}");
+        }
+    }
+
+    #[test]
+    fn github_origin_may_redirect_to_release_assets() {
+        let ok = "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r&sig=x";
+        assert!(from_github(ok, 1));
+        assert!(from_github(ok, 5));
+        assert!(!from_github(ok, 6));
+        assert!(from_github(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1",
+            1
+        ));
+    }
+
+    #[test]
+    fn google_redirect_policy() {
         let ok = "https://dl.google.com/android/repository/x.zip";
         assert!(allowed(ok, 1));
         assert!(allowed(ok, 5));

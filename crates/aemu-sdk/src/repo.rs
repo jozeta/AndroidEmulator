@@ -63,12 +63,76 @@ impl fmt::Display for Revision {
     }
 }
 
+/// The expected digest of a download, as lowercase hex. The constructors lowercase
+/// and check the length; a value built directly is checked by [`Checksum::is_valid`]
+/// before any download or install uses it (the hex also names the download file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checksum {
+    /// Google's repository archives.
+    Sha1(String),
+    /// Frida release assets.
+    Sha256(String),
+}
+
+impl Checksum {
+    pub fn sha1(hex: &str) -> Result<Self, SdkError> {
+        Self::checked(Checksum::Sha1(hex.trim().to_ascii_lowercase()))
+    }
+
+    pub fn sha256(hex: &str) -> Result<Self, SdkError> {
+        Self::checked(Checksum::Sha256(hex.trim().to_ascii_lowercase()))
+    }
+
+    fn checked(c: Self) -> Result<Self, SdkError> {
+        if c.is_valid() {
+            Ok(c)
+        } else {
+            Err(SdkError::Xml(format!("invalid {} checksum", c.algorithm())))
+        }
+    }
+
+    /// The digest as hex.
+    pub fn hex(&self) -> &str {
+        match self {
+            Checksum::Sha1(h) | Checksum::Sha256(h) => h,
+        }
+    }
+
+    /// `"sha1"` or `"sha256"`.
+    pub fn algorithm(&self) -> &'static str {
+        match self {
+            Checksum::Sha1(_) => "sha1",
+            Checksum::Sha256(_) => "sha256",
+        }
+    }
+
+    /// Hex digits the algorithm's digest length (40 or 64), lowercase only.
+    pub fn is_valid(&self) -> bool {
+        let len = match self {
+            Checksum::Sha1(_) => 40,
+            Checksum::Sha256(_) => 64,
+        };
+        let h = self.hex();
+        h.len() == len && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
+/// How a verified download becomes an installed component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    /// A zip whose single top folder is stripped (Google's archives).
+    Zip,
+    /// One xz-compressed file, unpacked to `file_name` (one plain path segment).
+    Xz { file_name: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Archive {
     pub host_os: Option<String>,
     pub host_arch: Option<String>,
     pub size: u64,
-    pub sha1: String,
+    pub checksum: Checksum,
+    pub format: ArchiveFormat,
     /// Absolute URL.
     pub url: String,
 }
@@ -180,7 +244,7 @@ fn resolve_url(base_url: &str, url: &str) -> Result<String, SdkError> {
 }
 
 fn validate_archive(a: &Archive) -> Result<(), SdkError> {
-    if a.sha1.len() != 40 || !a.sha1.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !matches!(a.checksum, Checksum::Sha1(_)) || !a.checksum.is_valid() {
         return Err(SdkError::Xml(format!("invalid sha1 for {}", a.url)));
     }
     if a.size == 0 {
@@ -247,7 +311,8 @@ fn new_archive() -> Archive {
         host_os: None,
         host_arch: None,
         size: 0,
-        sha1: String::new(),
+        checksum: Checksum::Sha1(String::new()),
+        format: ArchiveFormat::Zip,
         url: String::new(),
     }
 }
@@ -361,7 +426,9 @@ impl Parser<'_> {
                     ("host-os", "archive") => b.archive.host_os = Some(t.to_string()),
                     ("host-arch", "archive") => b.archive.host_arch = Some(t.to_string()),
                     ("size", "complete") => b.archive.size = parse_num(t, "size")?,
-                    ("checksum", "complete") => b.archive.sha1 = t.to_ascii_lowercase(),
+                    ("checksum", "complete") => {
+                        b.archive.checksum = Checksum::Sha1(t.to_ascii_lowercase());
+                    }
                     ("url", "complete") => b.archive.url = resolve_url(self.base_url, t)?,
                     ("archive", "archives") => {
                         let a = std::mem::replace(&mut b.archive, new_archive());
@@ -473,21 +540,22 @@ mod tests {
             host_os: None,
             host_arch: None,
             size: 1,
-            sha1: "a".repeat(40),
+            checksum: Checksum::Sha1("a".repeat(40)),
+            format: ArchiveFormat::Zip,
             url: "u".into(),
         };
         assert!(validate_archive(&ok).is_ok());
         for bad in [
             Archive {
-                sha1: String::new(),
+                checksum: Checksum::Sha1(String::new()),
                 ..ok.clone()
             },
             Archive {
-                sha1: "g".repeat(40),
+                checksum: Checksum::Sha1("g".repeat(40)),
                 ..ok.clone()
             },
             Archive {
-                sha1: "a".repeat(39),
+                checksum: Checksum::Sha1("a".repeat(39)),
                 ..ok.clone()
             },
             Archive {

@@ -6,7 +6,7 @@ use crate::error::SdkError;
 use crate::install::install_atomically;
 use crate::inventory::{InstalledComponent, scan_installed};
 use crate::license::LicenseStore;
-use crate::repo::{Archive, Channel, License, RemotePackage, Revision};
+use crate::repo::{Archive, ArchiveFormat, Channel, License, RemotePackage, Revision};
 use crate::source::ComponentSource;
 use crate::user_error::UserError;
 use aemu_platform::{AppPaths, Host};
@@ -152,10 +152,6 @@ fn api_key(api: &str) -> (u32, u32) {
     let major = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     let minor = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     (major, minor)
-}
-
-fn valid_sha1(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl ComponentManager {
@@ -464,7 +460,7 @@ impl InstallJob {
             .archive_for(&self.host)
             .ok_or_else(|| SdkError::NoArchiveForHost(pkg.path.clone()))?;
         // The checksum names the download file, so it must be plain hex.
-        if !valid_sha1(&archive.sha1) {
+        if !archive.checksum.is_valid() {
             return Err(SdkError::Xml(format!("invalid checksum for {}", pkg.path)));
         }
         let needed = space_needed(archive);
@@ -474,11 +470,15 @@ impl InstallJob {
         }
 
         let client = http_client()?;
-        let zip = self
+        let ext = match archive.format {
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::Xz { .. } => "xz",
+        };
+        let download = self
             .paths
             .sdk
             .join(".downloads")
-            .join(format!("{}.zip", archive.sha1.to_ascii_lowercase()));
+            .join(format!("{}.{ext}", archive.checksum.hex()));
         let progress = |phase: Phase, done: u64, total: u64| ComponentEvent::Progress {
             path: pkg.path.clone(),
             phase,
@@ -489,9 +489,9 @@ impl InstallJob {
             // Progress is best effort: drop it if the receiver is behind.
             let _ = events.try_send(progress(Phase::Downloading, p.done, p.total));
         };
-        download_verified(&client, archive, &zip, &on_progress, cancel).await?;
+        download_verified(&client, archive, &download, &on_progress, cancel).await?;
         // The verified archive is removed on every exit path from here on.
-        let _zip_guard = RemoveOnDrop(zip.clone());
+        let _download_guard = RemoveOnDrop(download.clone());
 
         let send = |phase: Phase| events.send(progress(phase, archive.size, archive.size));
         let _ = send(Phase::Verifying).await;
@@ -500,11 +500,13 @@ impl InstallJob {
         }
         let _ = send(Phase::Unpacking).await;
         let sdk = self.paths.sdk.clone();
-        let (zip2, pkg2, sha1) = (zip.clone(), pkg.clone(), archive.sha1.clone());
-        let installed =
-            tokio::task::spawn_blocking(move || install_atomically(&zip2, &sdk, &pkg2, &sha1))
-                .await
-                .map_err(|e| SdkError::Io(io::Error::other(e.to_string())))??;
+        let (download2, pkg2) = (download.clone(), pkg.clone());
+        let (checksum, format) = (archive.checksum.clone(), archive.format.clone());
+        let installed = tokio::task::spawn_blocking(move || {
+            install_atomically(&download2, &sdk, &pkg2, &checksum, &format)
+        })
+        .await
+        .map_err(|e| SdkError::Io(io::Error::other(e.to_string())))??;
         let _ = send(Phase::Finalizing).await;
         Ok(installed)
     }

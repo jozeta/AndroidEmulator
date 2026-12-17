@@ -3,7 +3,8 @@ use std::path::Path;
 
 use aemu_platform::{AppPaths, Host, HostArch, HostOs};
 use aemu_sdk::repo::{
-    Archive, Channel, License, RemotePackage, Repository, Revision, SysImgDetails,
+    Archive, ArchiveFormat, Channel, Checksum, License, RemotePackage, Repository, Revision,
+    SysImgDetails,
 };
 use aemu_sdk::{
     ComponentEvent, ComponentManager, ComponentSource, LicenseStore, Phase, SdkError, UserError,
@@ -77,7 +78,8 @@ fn pkg(p: &str, major: u32, channel: Channel) -> RemotePackage {
             host_os: None,
             host_arch: None,
             size: 100,
-            sha1: "0".repeat(40),
+            checksum: Checksum::Sha1("0".repeat(40)),
+            format: ArchiveFormat::Zip,
             url: "https://example.invalid/x.zip".to_string(),
         }],
         sys_img: None,
@@ -143,7 +145,8 @@ async fn served(
         host_os: None,
         host_arch: None,
         size: body.len() as u64,
-        sha1: hex::encode(Sha1::digest(&body)),
+        checksum: Checksum::Sha1(hex::encode(Sha1::digest(&body))),
+        format: ArchiveFormat::Zip,
         url: format!("{}/{file}.zip", server.uri()),
     };
     r.dependencies = deps.iter().map(|d| (d.to_string(), None)).collect();
@@ -368,6 +371,54 @@ async fn install_pulls_dependencies_first() {
 }
 
 #[tokio::test]
+async fn installs_a_sha256_xz_package() {
+    let server = MockServer::start().await;
+    let (_d, paths) = temp_paths();
+    let sdk = paths.sdk.clone();
+    let mut body = Vec::new();
+    {
+        let mut w =
+            lzma_rust2::XzWriter::new(&mut body, lzma_rust2::XzOptions::with_preset(6)).unwrap();
+        w.write_all(b"server binary").unwrap();
+        w.finish().unwrap();
+    }
+    Mock::given(method("GET"))
+        .and(path("/frida-server.xz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+        .mount(&server)
+        .await;
+    let sha = hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body).as_ref());
+    let mut p = pkg("frida;17.0.0;arm64", 17, Channel::Stable);
+    p.archives[0] = Archive {
+        host_os: None,
+        host_arch: None,
+        size: body.len() as u64,
+        checksum: Checksum::Sha256(sha.clone()),
+        format: ArchiveFormat::Xz {
+            file_name: "frida-server".into(),
+        },
+        url: format!("{}/frida-server.xz", server.uri()),
+    };
+    let mut m = ComponentManager::new(paths, host(), vec![source("a", repo(vec![p]))])
+        .with_free_space_fn(Box::new(big_free));
+    m.refresh().await.unwrap();
+    let (tx, rx) = mpsc::channel(256);
+    let c = m
+        .install("frida;17.0.0;arm64", tx, CancellationToken::new())
+        .await
+        .unwrap();
+    drop(drain(rx).await);
+    assert_eq!(
+        std::fs::read(c.dir.join("frida-server")).unwrap(),
+        b"server binary"
+    );
+    let marker = std::fs::read_to_string(c.dir.join("aemu-package.toml")).unwrap();
+    assert!(marker.contains(&format!("sha256 = \"{sha}\"")), "{marker}");
+    // The verified download is gone once installed.
+    assert!(!sdk.join(".downloads").join(format!("{sha}.xz")).exists());
+}
+
+#[tokio::test]
 async fn install_reports_progress_phases_in_order() {
     let server = MockServer::start().await;
     let (_d, paths) = temp_paths();
@@ -480,7 +531,7 @@ async fn cancel_reports_and_keeps_part_file() {
     let (_d, paths) = temp_paths();
     let sdk = paths.sdk.clone();
     let mut p = pkg("emulator", 1, Channel::Stable);
-    p.archives[0].sha1 = "ab".repeat(20);
+    p.archives[0].checksum = Checksum::Sha1("ab".repeat(20));
     let part = sdk
         .join(".downloads")
         .join(format!("{}.zip.part", "ab".repeat(20)));

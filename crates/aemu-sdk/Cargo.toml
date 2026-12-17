@@ -7,8 +7,10 @@ publish.workspace = true
 
 [dependencies]
 aemu-platform = { path = "../aemu-platform" }
+aws-lc-rs = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+lzma-rust2 = { workspace = true }
 quick-xml = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -24,5 +26,7 @@ zip = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+# The encoder only in tests: a small xz of many zeros for the output cap.
+lzma-rust2 = { workspace = true, features = ["encoder"] }
 tempfile = { workspace = true }
 wiremock = { workspace = true }

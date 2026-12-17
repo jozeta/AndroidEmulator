@@ -24,8 +24,10 @@ pub struct InstalledComponent {
 pub(crate) struct Marker {
     pub path: String,
     pub revision: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha1: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
     #[serde(default)]
     pub installed_at: String,
 }
