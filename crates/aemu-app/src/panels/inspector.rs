@@ -3361,6 +3361,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_hidden_by_the_filter_is_shown_when_clicked() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let a = begin_h2(&s, "/first", 0);
+        let b = begin_h2(&s, "/second", 20);
+        let mut v = view(&s, 1);
+        v.set_query("path:/first");
+        let ids = |v: &mut TrafficView| -> Vec<FlowId> {
+            let rows = v.rows().to_vec();
+            v.visible("d").iter().map(|&i| rows[i].id).collect()
+        };
+        assert_eq!(ids(&mut v), [a]);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Http2;
+        drawn(&mut v);
+        click(&mut v, "/second");
+        // The filter that hid it went, and it is the one chosen.
+        assert_eq!(v.selected_ids().iter().copied().collect::<Vec<_>>(), [b]);
+        assert!(ids(&mut v).contains(&b), "{:?}", ids(&mut v));
+        let texts = drawn(&mut v);
+        assert!(
+            texts.iter().any(|t| t.contains("api.example.com/second")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
     fn copy_as_text_copies_the_h2_lines() {
         let dir = tempfile::tempdir().expect("dir");
         let s = store(&dir);

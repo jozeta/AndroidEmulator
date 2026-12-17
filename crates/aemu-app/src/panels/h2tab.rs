@@ -245,24 +245,30 @@ pub fn format_ms(ms: u64, span_ms: u64) -> String {
 }
 
 /// The left and right edge of a stream's bar between `left` and `right`:
-/// placed on the connection's span, at least [`MIN_BAR`] wide, and running
-/// to `right` while the stream has no end.
+/// placed on the connection's span, at least [`MIN_BAR`] wide (or the
+/// whole track when that is narrower), running to `right` while the stream
+/// has no end, and never outside the track.
 pub fn bar_x(s: &Stream, span_ms: u64, left: f32, right: f32) -> (f32, f32) {
-    let width = (right - left).max(MIN_BAR);
+    let right = right.max(left);
+    let width = right - left;
+    let min = MIN_BAR.min(width);
     let span = span_ms.max(1) as f64;
     let at = |ms: u64| left + ((ms as f64 / span).clamp(0.0, 1.0) as f32) * width;
-    let x0 = at(s.at_ms).min(left + width - MIN_BAR);
+    let x0 = at(s.at_ms).min(right - min);
     let x1 = match s.duration_ms {
         Some(d) => at(s.at_ms.saturating_add(d)),
-        None => left + width,
+        None => right,
     };
-    (x0, x1.max(x0 + MIN_BAR))
+    (x0, x1.max(x0 + min).min(right))
 }
 
 /// Width of the muted label column of the top section.
 const LABEL_W: f32 = 76.0;
-/// Height of one stream row.
+/// Below this panel width the top section's labels go above their values.
+const STACK_LABELS_BELOW: f32 = 320.0;
+/// Height of one stream row, side by side and stacked.
 const ROW_H: f32 = 24.0;
+const ROW_H_STACKED: f32 = 40.0;
 /// Height of the time axis under the rows.
 const AXIS_H: f32 = 26.0;
 /// The timeline's columns: the mark gutter, status, method, duration.
@@ -270,6 +276,115 @@ const GUTTER_W: f32 = 18.0;
 const STATUS_W: f32 = 40.0;
 const METHOD_W: f32 = 64.0;
 const DURATION_W: f32 = 84.0;
+/// Space between the path and the bar track.
+const TRACK_GAP: f32 = 12.0;
+/// The bar track is never narrower than this beside the text.
+pub const MIN_TRACK: f32 = 80.0;
+/// The narrowest path column before the rows stack.
+const MIN_PATH: f32 = 40.0;
+/// Below this panel width the rows always stack.
+pub const STACK_BELOW: f32 = 240.0;
+/// Space kept between two axis labels.
+const LABEL_GAP: f32 = 8.0;
+
+/// Where a timeline row's parts go in a panel `width` wide from `left`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Columns {
+    /// Text on one line and the bar under it (a narrow panel).
+    pub stacked: bool,
+    pub row_h: f32,
+    pub status_x: f32,
+    pub method_x: f32,
+    pub method_w: f32,
+    pub path_x: f32,
+    pub path_w: f32,
+    pub bar_left: f32,
+    pub bar_right: f32,
+    /// The duration column is shown (at the right edge).
+    pub duration: bool,
+}
+
+/// The timeline's columns for a panel `width` wide. As it narrows, the
+/// duration column goes first, then the path column shrinks (the bar track
+/// keeps [`MIN_TRACK`]), and then the rows stack.
+pub fn columns(left: f32, width: f32) -> Columns {
+    let width = width.max(0.0);
+    let right = left + width;
+    let status_x = left + GUTTER_W;
+    let method_x = status_x + STATUS_W;
+    let path_x = method_x + METHOD_W;
+    let side = |path_w: f32, duration: bool| Columns {
+        stacked: false,
+        row_h: ROW_H,
+        status_x,
+        method_x,
+        method_w: METHOD_W - 6.0,
+        path_x,
+        path_w,
+        bar_left: path_x + path_w + TRACK_GAP,
+        bar_right: right - if duration { DURATION_W + 8.0 } else { 4.0 },
+        duration,
+    };
+    if width >= STACK_BELOW {
+        let path_w = (width * 0.28).clamp(90.0, 320.0);
+        for duration in [true, false] {
+            let c = side(path_w, duration);
+            if c.bar_right - c.bar_left >= MIN_TRACK {
+                return c;
+            }
+        }
+        let path_w = right - 4.0 - MIN_TRACK - TRACK_GAP - path_x;
+        if path_w >= MIN_PATH {
+            return side(path_w, false);
+        }
+    }
+    let end = (right - 4.0).max(left);
+    let method_x = method_x.min(end);
+    let path_x = path_x.min(end);
+    Columns {
+        stacked: true,
+        row_h: ROW_H_STACKED,
+        status_x: status_x.min(end),
+        method_x,
+        method_w: (METHOD_W - 6.0).min(end - method_x),
+        path_x,
+        path_w: end - path_x,
+        bar_left: status_x.min(end),
+        bar_right: end,
+        duration: false,
+    }
+}
+
+/// The axis labels of a track from `left` to `right` spanning `span_ms`:
+/// `(text, left edge, right edge)`, measured with `width_of`. 0 always, then
+/// the end and the middle only where they don't come near another label.
+pub fn axis_labels(
+    left: f32,
+    right: f32,
+    span_ms: u64,
+    width_of: impl Fn(&str) -> f32,
+) -> Vec<(String, f32, f32)> {
+    let label = |ms: u64| format_ms(ms, span_ms);
+    let first = label(0);
+    let w = width_of(&first);
+    let first = (first, left, left + w);
+    let end = label(span_ms);
+    let w = width_of(&end);
+    let end = (end, right - w, right);
+    let end = (end.1 >= first.2 + LABEL_GAP).then_some(end);
+    let mid = label(span_ms / 2);
+    let w = width_of(&mid);
+    let c = (left + right) / 2.0;
+    let mid = (mid, c - w / 2.0, c + w / 2.0);
+    let mid_fits =
+        mid.1 >= first.2 + LABEL_GAP && end.as_ref().is_some_and(|e| mid.2 + LABEL_GAP <= e.1);
+    let mut out = vec![first];
+    if mid_fits {
+        out.push(mid);
+    }
+    out.extend(end);
+    out
+}
 
 /// Draws the tab; what a click asked for.
 pub fn ui(ui: &mut Ui, view: &H2View, p: &Palette) -> Option<H2Action> {
@@ -277,9 +392,12 @@ pub fn ui(ui: &mut Ui, view: &H2View, p: &Palette) -> Option<H2Action> {
     top_section(ui, view, p);
     ui.add_space(4.0);
     ui.separator();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(view.summary()).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    // The button keeps its place on the right; the summary wraps beside it.
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        vec2(width, 0.0),
+        egui::Layout::right_to_left(egui::Align::TOP),
+        |ui| {
             if ui
                 .small_button(COPY_AS_TEXT)
                 .on_hover_text("Copy this tab as plain text")
@@ -287,8 +405,11 @@ pub fn ui(ui: &mut Ui, view: &H2View, p: &Palette) -> Option<H2Action> {
             {
                 action = Some(H2Action::Copy);
             }
-        });
-    });
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
+                ui.add(egui::Label::new(RichText::new(view.summary()).strong()).wrap());
+            });
+        },
+    );
     if let Some(id) = timeline(ui, view, p) {
         action = Some(H2Action::Select(id));
     }
@@ -302,7 +423,13 @@ pub fn ui(ui: &mut Ui, view: &H2View, p: &Palette) -> Option<H2Action> {
 }
 
 /// One row of the top section: a muted label, then `add` on the right.
+/// In a panel narrower than [`STACK_LABELS_BELOW`] the label goes above.
 fn labelled(ui: &mut Ui, label: &str, p: &Palette, add: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < STACK_LABELS_BELOW {
+        ui.label(RichText::new(label).color(p.muted));
+        ui.vertical(add);
+        return;
+    }
     ui.horizontal_top(|ui| {
         let font = egui::TextStyle::Body.resolve(ui.style());
         let (rect, _) = ui.allocate_exact_size(
@@ -449,32 +576,34 @@ fn timeline(ui: &mut Ui, view: &H2View, p: &Palette) -> Option<FlowId> {
     if view.streams.is_empty() {
         return None;
     }
-    let width = ui.available_width().max(360.0);
-    let rows_h = ROW_H * view.streams.len() as f32;
+    let width = ui.available_width().max(0.0);
+    let left = ui.cursor().left();
+    let c = columns(left, width);
+    let rows_h = c.row_h * view.streams.len() as f32;
     let height = rows_h + if view.has_axis() { AXIS_H } else { 2.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let mono = egui::TextStyle::Monospace.resolve(ui.style());
     let small = egui::TextStyle::Small.resolve(ui.style());
-    let path_w = (width * 0.28).clamp(90.0, 320.0);
-    let status_x = rect.left() + GUTTER_W;
-    let method_x = status_x + STATUS_W;
-    let path_x = method_x + METHOD_W;
-    let bar_left = path_x + path_w + 12.0;
-    let bar_right = (rect.right() - DURATION_W - 8.0).max(bar_left + 40.0);
+    let hover = p.elevated.lerp_to_gamma(p.accent, 0.14);
     let mut chosen = None;
     for (i, s) in view.streams.iter().enumerate() {
         let row = Rect::from_min_size(
-            pos2(rect.left(), rect.top() + ROW_H * i as f32),
-            vec2(width, ROW_H),
+            pos2(rect.left(), rect.top() + c.row_h * i as f32),
+            vec2(width, c.row_h),
         );
-        let response = ui.interact(row, ui.scope_id().with(("h2-stream", i)), Sense::click());
+        // Keyed by the flow, so focus stays on the same stream across rebuilds.
+        let response = ui.interact(row, ui.scope_id().with(("h2-stream", s.id)), Sense::click());
         response.widget_info(|| {
+            let this = if s.this { "This request: " } else { "" };
             egui::WidgetInfo::labeled(
                 egui::Role::Button,
                 true,
-                format!("{} {} {}", s.status_text(), s.method, s.path),
+                format!("{this}{} {} {}", s.status_text(), s.method, s.path),
             )
         });
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
         if response.clicked() {
             // Keyboard use goes on from the row chosen.
             response.request_focus();
@@ -483,13 +612,26 @@ fn timeline(ui: &mut Ui, view: &H2View, p: &Palette) -> Option<FlowId> {
         if !ui.is_rect_visible(row) {
             continue;
         }
-        let response = response.on_hover_text("Show this request");
-        let mid = row.center().y;
+        let time = match s.duration_ms {
+            Some(ms) => format_ms(ms, view.span_ms),
+            None => WAITING.to_string(),
+        };
+        let tip = if s.this {
+            format!("{THIS_REQUEST} ({time})")
+        } else {
+            format!("Show this request ({time})")
+        };
+        let response = response.on_hover_text(tip);
+        let (text_mid, bar_mid) = if c.stacked {
+            (row.top() + 12.0, row.top() + 30.0)
+        } else {
+            (row.center().y, row.center().y)
+        };
         let painter = ui.painter();
         if s.this {
             painter.rect_filled(row, theme::control_radius(), p.accent.gamma_multiply(0.10));
         } else if response.hovered() {
-            painter.rect_filled(row, theme::control_radius(), p.elevated);
+            painter.rect_filled(row, theme::control_radius(), hover);
         }
         if response.has_focus() {
             painter.rect_stroke(
@@ -501,26 +643,30 @@ fn timeline(ui: &mut Ui, view: &H2View, p: &Palette) -> Option<FlowId> {
         }
         if s.this {
             // The gutter's mark, painted (no font glyph needed).
-            let x = rect.left() + 5.0;
+            let (x, m) = (rect.left() + 5.0, text_mid);
             painter.add(egui::Shape::convex_polygon(
-                vec![pos2(x, mid - 5.0), pos2(x + 8.0, mid), pos2(x, mid + 5.0)],
+                vec![pos2(x, m - 5.0), pos2(x + 8.0, m), pos2(x, m + 5.0)],
                 p.accent,
                 Stroke::NONE,
             ));
         }
         let status_color = if s.bad() { p.bad_text } else { p.text };
+        let status_w = (STATUS_W - 4.0).min(c.method_x - c.status_x);
+        let status = s.status_text();
         text_at(
             ui,
-            status_x,
-            mid,
-            &s.status_text(),
+            c.status_x,
+            text_mid,
+            &status,
             &mono,
             status_color,
-            STATUS_W - 4.0,
+            status_w,
         );
-        text_at(ui, method_x, mid, &s.method, &mono, p.text, METHOD_W - 6.0);
-        text_at(ui, path_x, mid, &s.path, &mono, p.text, path_w);
-        let (x0, x1) = bar_x(s, view.span_ms, bar_left, bar_right);
+        text_at(
+            ui, c.method_x, text_mid, &s.method, &mono, p.text, c.method_w,
+        );
+        text_at(ui, c.path_x, text_mid, &s.path, &mono, p.text, c.path_w);
+        let (x0, x1) = bar_x(s, view.span_ms, c.bar_left, c.bar_right);
         let tone = if s.this {
             p.accent
         } else if s.bad() {
@@ -529,66 +675,66 @@ fn timeline(ui: &mut Ui, view: &H2View, p: &Palette) -> Option<FlowId> {
             p.muted.gamma_multiply(0.75)
         };
         let painter = ui.painter();
+        let m = bar_mid;
         if s.pending() {
-            // Open-ended: a lighter bar to the right edge, an arrowhead at its end.
+            // Open-ended: an outlined, lighter bar to the right edge, an
+            // arrowhead at its end.
             let tip = (x1 - 7.0).max(x0);
-            let body = Rect::from_min_max(pos2(x0, mid - 4.0), pos2(tip, mid + 4.0));
-            painter.rect_filled(body, 2.0, tone.gamma_multiply(0.55));
+            let body = Rect::from_min_max(pos2(x0, m - 4.0), pos2(tip, m + 4.0));
+            painter.rect_filled(body, 2.0, tone.gamma_multiply(0.45));
+            painter.rect_stroke(body, 2.0, Stroke::new(1.0, tone), egui::StrokeKind::Inside);
             painter.add(egui::Shape::convex_polygon(
-                vec![pos2(tip, mid - 6.0), pos2(x1, mid), pos2(tip, mid + 6.0)],
+                vec![pos2(tip, m - 6.0), pos2(x1, m), pos2(tip, m + 6.0)],
                 tone,
                 Stroke::NONE,
             ));
         } else {
-            let bar = Rect::from_min_max(pos2(x0, mid - 5.0), pos2(x1, mid + 5.0));
+            let bar = Rect::from_min_max(pos2(x0, m - 5.0), pos2(x1, m + 5.0));
             painter.rect_filled(bar, 3.0, tone);
         }
         if s.this {
-            // Beside the bar where there is room, else as a tag on it.
+            // Beside the bar where there is room, else as a tag on it (the
+            // row's tooltip and accessible label say it too).
             let size = one_line(ui, THIS_REQUEST, &small, p.accent, 140.0).size();
-            let (w, y) = (size.x, mid - size.y / 2.0);
-            if x1 + 6.0 + w <= bar_right {
-                text_at(ui, x1 + 6.0, mid, THIS_REQUEST, &small, p.accent, 140.0);
-            } else if x0 - 6.0 - w >= bar_left {
-                text_at(ui, x0 - 6.0 - w, mid, THIS_REQUEST, &small, p.accent, 140.0);
+            let (w, y) = (size.x, m - size.y / 2.0);
+            if x1 + 6.0 + w <= c.bar_right {
+                text_at(ui, x1 + 6.0, m, THIS_REQUEST, &small, p.accent, 140.0);
+            } else if x0 - 6.0 - w >= c.bar_left {
+                text_at(ui, x0 - 6.0 - w, m, THIS_REQUEST, &small, p.accent, 140.0);
             } else if x1 - x0 >= w + 16.0 {
                 let tag = Rect::from_min_size(pos2(x0 + 4.0, y - 1.0), vec2(w + 8.0, size.y + 2.0));
                 ui.painter().rect_filled(tag, 3.0, p.accent);
-                text_at(ui, x0 + 8.0, mid, THIS_REQUEST, &small, p.on_accent, 140.0);
+                text_at(ui, x0 + 8.0, m, THIS_REQUEST, &small, p.on_accent, 140.0);
             }
         }
-        let (time, color) = match s.duration_ms {
-            Some(ms) => (format_ms(ms, view.span_ms), p.text),
-            None => (WAITING.to_string(), p.muted),
-        };
-        let g = one_line(ui, &time, &mono, color, DURATION_W);
-        let y = mid - g.size().y / 2.0;
-        ui.painter()
-            .galley(pos2(rect.right() - g.size().x - 4.0, y), g, color);
+        if c.duration {
+            let color = if s.pending() { p.muted } else { p.text };
+            let g = one_line(ui, &time, &mono, color, DURATION_W);
+            let y = text_mid - g.size().y / 2.0;
+            ui.painter()
+                .galley(pos2(rect.right() - g.size().x - 4.0, y), g, color);
+        }
     }
     if view.has_axis() {
         let top = rect.top() + rows_h + 3.0;
-        let painter = ui.painter();
         let line = Stroke::new(1.0, p.border);
-        painter.line_segment([pos2(bar_left, top), pos2(bar_right, top)], line);
-        let ticks = [
-            (bar_left, 0, egui::Align2::LEFT_TOP),
-            (
-                (bar_left + bar_right) / 2.0,
-                view.span_ms / 2,
-                egui::Align2::CENTER_TOP,
-            ),
-            (bar_right, view.span_ms, egui::Align2::RIGHT_TOP),
-        ];
-        for (x, ms, align) in ticks {
-            painter.line_segment([pos2(x, top), pos2(x, top + 4.0)], line);
-            painter.text(
-                pos2(x, top + 6.0),
-                align,
-                format_ms(ms, view.span_ms),
-                small.clone(),
-                p.muted,
-            );
+        ui.painter()
+            .line_segment([pos2(c.bar_left, top), pos2(c.bar_right, top)], line);
+        let labels = axis_labels(c.bar_left, c.bar_right, view.span_ms, |t| {
+            one_line(ui, t, &small, p.muted, f32::INFINITY).size().x
+        });
+        for x in [c.bar_left, c.bar_right] {
+            ui.painter()
+                .line_segment([pos2(x, top), pos2(x, top + 4.0)], line);
+        }
+        for (i, (text, x0, x1)) in labels.into_iter().enumerate() {
+            if i > 0 && x1 < c.bar_right {
+                // The middle tick.
+                let x = (x0 + x1) / 2.0;
+                ui.painter()
+                    .line_segment([pos2(x, top), pos2(x, top + 4.0)], line);
+            }
+            text_at(ui, x0, top + 12.0, &text, &small, p.muted, f32::INFINITY);
         }
     }
     chosen
@@ -665,8 +811,17 @@ mod tests {
         view: &H2View,
         events: Vec<egui::Event>,
     ) -> (Option<H2Action>, Vec<(String, egui::Rect)>) {
+        pass_sized(ctx, view, events, (1000.0, 800.0))
+    }
+
+    fn pass_sized(
+        ctx: &egui::Context,
+        view: &H2View,
+        events: Vec<egui::Event>,
+        size: (f32, f32),
+    ) -> (Option<H2Action>, Vec<(String, egui::Rect)>) {
         let mut action = None;
-        let input = table::testing::input((1000.0, 800.0), events);
+        let input = table::testing::input(size, events);
         let mut output = ctx.run_ui(input, |ui| {
             let p = theme::palette_of(ui);
             action = super::ui(ui, view, &p);
@@ -919,5 +1074,170 @@ mod tests {
         let mut view = fonts.with_pixels_per_point(1.0);
         assert!(view.has_glyphs(&egui::FontId::monospace(12.0), "…"));
         assert!(view.has_glyphs(&egui::FontId::proportional(12.0), "…"));
+        assert!(view.has_glyphs(&egui::FontId::proportional(12.0), "\u{201c}\u{201d}"));
+    }
+
+    #[test]
+    fn bar_x_stays_inside_its_track() {
+        // Span 1 (a connection with no time), a stream past the span.
+        let late = stream(1, 50, Some(10));
+        let (x0, x1) = bar_x(&late, 1, 0.0, 100.0);
+        assert!((0.0..=100.0).contains(&x0) && x1 <= 100.0 && x1 - x0 >= MIN_BAR);
+        // A huge duration ends at the right edge.
+        let huge = stream(2, 0, Some(u64::MAX));
+        assert_eq!(bar_x(&huge, 400, 10.0, 90.0), (10.0, 90.0));
+        let huge_late = stream(3, u64::MAX, Some(u64::MAX));
+        let (x0, x1) = bar_x(&huge_late, 400, 10.0, 90.0);
+        assert!(x0 >= 10.0 && x1 <= 90.0 && x1 - x0 >= MIN_BAR, "{x0} {x1}");
+        // A track narrower than the minimum bar: the bar fills it, no more.
+        let (x0, x1) = bar_x(&stream(4, 0, Some(1)), 400, 10.0, 12.0);
+        assert_eq!((x0, x1), (10.0, 12.0));
+        // An inverted track never gives an inverted bar.
+        let (x0, x1) = bar_x(&stream(5, 0, None), 400, 10.0, 5.0);
+        assert!(x0 <= x1, "{x0} {x1}");
+        // Pending at the very end: still visible, still inside.
+        let (x0, x1) = bar_x(&stream(6, 400, None), 400, 0.0, 200.0);
+        assert!(x1 == 200.0 && x1 - x0 >= MIN_BAR, "{x0} {x1}");
+        // Span 0 through build: a single stream with no time at all.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let a = begin_h2(&s, "GET", "/a", 0);
+        let d = s.detail(a).expect("flow");
+        assert_eq!(H2View::build(&d, &rows(&s, &[a])).span_ms, 1);
+    }
+
+    #[test]
+    fn columns_give_way_as_the_panel_narrows() {
+        let wide = columns(0.0, 1000.0);
+        assert!(!wide.stacked && wide.duration);
+        assert!(wide.bar_right - wide.bar_left >= MIN_TRACK);
+        // The duration column goes first.
+        let mid = columns(0.0, 300.0);
+        assert!(!mid.stacked && !mid.duration, "{mid:?}");
+        assert!(mid.bar_right - mid.bar_left >= MIN_TRACK, "{mid:?}");
+        assert!(mid.bar_right <= 300.0);
+        // Then the row stacks: text on one line, the bar under it.
+        let narrow = columns(0.0, 200.0);
+        assert!(narrow.stacked && !narrow.duration, "{narrow:?}");
+        assert!(narrow.bar_right <= 200.0 && narrow.bar_left < narrow.bar_right);
+        // Every width from tiny to wide: nothing past the right edge.
+        for w in (40..1400).step_by(7) {
+            let w = w as f32;
+            let c = columns(0.0, w);
+            assert!(c.bar_left <= c.bar_right && c.bar_right <= w, "{w} {c:?}");
+            assert!(c.path_x + c.path_w <= w, "{w} {c:?}");
+            assert!(
+                c.stacked || c.bar_right - c.bar_left >= MIN_TRACK,
+                "{w} {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn axis_labels_never_overlap() {
+        let width = |t: &str| t.chars().count() as f32 * 7.0;
+        let all = axis_labels(0.0, 600.0, 420, width);
+        let names: Vec<&str> = all.iter().map(|(t, _, _)| t.as_str()).collect();
+        assert_eq!(names, ["0 ms", "210 ms", "420 ms"]);
+        // A narrow track gives up the middle tick, then the end one.
+        let some = axis_labels(0.0, 120.0, 10_000, width);
+        let names: Vec<&str> = some.iter().map(|(t, _, _)| t.as_str()).collect();
+        assert_eq!(names, ["0 ms", "10000 ms"]);
+        let one = axis_labels(0.0, 40.0, 10_000, width);
+        assert_eq!(one.len(), 1);
+        for track in [20.0, 60.0, 80.0, 100.0, 140.0, 200.0, 400.0] {
+            let l = axis_labels(0.0, track, 9_999, width);
+            for w in l.windows(2) {
+                assert!(w[0].2 + 4.0 <= w[1].1, "{track} {l:?}");
+            }
+        }
+    }
+
+    /// A view of `n` streams on one connection, the second one shown.
+    fn many(n: u64) -> H2View {
+        let streams: Vec<Stream> = (0..n)
+            .map(|i| Stream {
+                this: i == 1,
+                status: Some(if i % 7 == 3 { 503 } else { 200 }),
+                path: format!("/v1/items/{i}/with/a/rather/long/path"),
+                ..stream(i + 1, i * 13, if i % 5 == 4 { None } else { Some(40 + i) })
+            })
+            .collect();
+        H2View {
+            pseudo: vec![
+                (":method".into(), "POST".into()),
+                (":authority".into(), "api.example.com".into()),
+                (":path".into(), "/v1/items.Get".into()),
+            ],
+            trailers: vec![("grpc-status".into(), "4".into())],
+            grpc: Some(Grpc {
+                code: 4,
+                message: "slow".into(),
+                kind: GrpcKind::Warn,
+            }),
+            total: streams.len(),
+            peak: 3,
+            span_ms: n * 13 + 600,
+            cut: n >= 500,
+            streams,
+            text: String::new(),
+        }
+    }
+
+    /// The texts of a settled pass at `size`, in the `light` theme or not.
+    fn render(view: &H2View, size: (f32, f32), light: bool) -> Vec<(String, egui::Rect)> {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.set_theme(if light {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
+        });
+        pass_sized(&ctx, view, vec![], size);
+        pass_sized(&ctx, view, vec![], size).1
+    }
+
+    /// Nothing drawn past the right edge, and no two texts on top of each
+    /// other (the axis labels among them).
+    fn fits(texts: &[(String, egui::Rect)], width: f32) {
+        for (t, r) in texts {
+            assert!(r.right() <= width + 0.5, "{t:?} at {r:?} past {width}");
+        }
+        for (i, (a, ra)) in texts.iter().enumerate() {
+            for (b, rb) in texts.iter().skip(i + 1) {
+                let overlap = ra.shrink(1.0).intersects(rb.shrink(1.0));
+                assert!(!overlap, "{a:?} {ra:?} overlaps {b:?} {rb:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tab_fits_narrow_panels_in_both_themes() {
+        let view = many(6);
+        for width in [200.0, 300.0, 1000.0] {
+            for light in [false, true] {
+                let texts = render(&view, (width, 900.0), light);
+                fits(&texts, width);
+                let has = |s: &str| texts.iter().any(|(t, _)| t == s);
+                assert!(has("0 ms"), "{width} {texts:?}");
+                assert!(has(THIS_REQUEST) || width < 300.0, "{width} {texts:?}");
+                assert!(has("Deadline exceeded (4)"), "{texts:?}");
+                // The duration column only where there is room for it.
+                assert_eq!(has(WAITING), width >= 1000.0, "{width} {texts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn five_hundred_rows_paint_only_what_shows() {
+        let view = many(500);
+        assert!(view.summary().ends_with("the first 500 shown"));
+        for width in [200.0, 300.0, 1000.0] {
+            let texts = render(&view, (width, 800.0), true);
+            fits(&texts, width);
+            // Rows past the window aren't painted.
+            assert!(texts.len() < 250, "{width}: {} texts", texts.len());
+            assert!(!texts.iter().any(|(t, _)| t.contains("/499/")));
+        }
     }
 }
