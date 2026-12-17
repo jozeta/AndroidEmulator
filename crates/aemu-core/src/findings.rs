@@ -18,6 +18,7 @@ use crate::analysis::{AnalysisBody, body_with_info};
 use crate::flowquery::FindingTag;
 use crate::proxy::Shown;
 use crate::secrets;
+use crate::technology::{self, TechCategory};
 use aemu_proxy::{FlowDetail, FlowId, FlowState, FlowStore, FlowSummary, Header, REDACTED, Side};
 use base64::Engine as _;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
@@ -68,6 +69,7 @@ pub enum FindingKind {
     JwtLongLived,
     VerboseError,
     ServerVersion,
+    Technology,
     InternalIpDisclosure,
     BucketListing,
     FirebaseOpenDatabase,
@@ -91,7 +93,7 @@ impl FindingKind {
     /// theme: credentials and personal data in requests, tokens, what the
     /// server reveals, cookies and caching, cross-origin rules and
     /// redirects, HTML pages, GraphQL.
-    pub const ALL: [FindingKind; 27] = [
+    pub const ALL: [FindingKind; 28] = [
         FindingKind::Secret,
         FindingKind::Cleartext,
         FindingKind::TokenInUrl,
@@ -103,6 +105,7 @@ impl FindingKind {
         FindingKind::JwtLongLived,
         FindingKind::VerboseError,
         FindingKind::ServerVersion,
+        FindingKind::Technology,
         FindingKind::InternalIpDisclosure,
         FindingKind::BucketListing,
         FindingKind::FirebaseOpenDatabase,
@@ -135,6 +138,7 @@ impl FindingKind {
             FindingKind::JwtLongLived => "jwt-long-lived",
             FindingKind::VerboseError => "verbose-error",
             FindingKind::ServerVersion => "server-version",
+            FindingKind::Technology => "technology",
             FindingKind::InternalIpDisclosure => "internal-ip-disclosure",
             FindingKind::BucketListing => "bucket-listing",
             FindingKind::FirebaseOpenDatabase => "firebase-open-database",
@@ -173,6 +177,7 @@ impl FindingKind {
             FindingKind::JwtLongLived => "Long-lived JWT",
             FindingKind::VerboseError => "Verbose error",
             FindingKind::ServerVersion => "Server version revealed",
+            FindingKind::Technology => "Technology detected",
             FindingKind::InternalIpDisclosure => "Internal IP address revealed",
             FindingKind::BucketListing => "Storage bucket listing",
             FindingKind::FirebaseOpenDatabase => "Firebase database readable without auth",
@@ -239,6 +244,11 @@ impl FindingKind {
             FindingKind::ServerVersion => {
                 "A Server or X-Powered-By header names a software version, which helps match \
                  known vulnerabilities. Leave the version out."
+            }
+            FindingKind::Technology => {
+                "The traffic shows which server, edge, framework, backend or SDK is in use. Not a \
+                 flaw by itself: check versions against known vulnerabilities, and list the SDKs \
+                 in the privacy policy."
             }
             FindingKind::InternalIpDisclosure => {
                 "A response names a private network address, which maps the server's internal \
@@ -336,6 +346,7 @@ impl FindingKind {
             | FindingKind::GraphqlFieldSuggestions => Severity::Low,
             FindingKind::JwtNoExpiry
             | FindingKind::ServerVersion
+            | FindingKind::Technology
             | FindingKind::CorsAnyWithCredentials
             | FindingKind::LocationSent
             | FindingKind::MissingHsts
@@ -357,6 +368,14 @@ pub enum Where {
     Missing(String),
     /// A field of a JSON or form body, by its key.
     Field(String),
+    /// A technology (its name is the finding's rule): its category, the
+    /// version when one was seen (plain, at most 32 characters) and the
+    /// evidence, a fixed text naming a header, cookie, marker, host or path.
+    Tech {
+        category: TechCategory,
+        version: Option<String>,
+        evidence: &'static str,
+    },
 }
 
 /// One finding on a flow. Holds no matched text.
@@ -370,6 +389,24 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// A technology finding in words: "nginx 1.25.3 · Web server · Server
+    /// header". `None` for other kinds.
+    pub fn detail(&self) -> Option<String> {
+        let Where::Tech {
+            category,
+            version,
+            evidence,
+        } = &self.at
+        else {
+            return None;
+        };
+        let name = match version {
+            Some(v) => format!("{} {v}", self.rule),
+            None => self.rule.to_owned(),
+        };
+        Some(format!("{name} · {} · {evidence}", category.label()))
+    }
+
     /// How serious this finding is: a secret by its rule's class, a `null`
     /// origin by whether credentials are allowed, otherwise its kind's.
     pub fn severity(&self) -> Severity {
@@ -477,6 +514,14 @@ pub fn check_flow(
     cacheable(d, &mut c);
     open_redirect(d, &mut c);
     html_headers(d, &mut c);
+    for hit in technology::detect(d, &bare_host(&s.host), res_text) {
+        let at = Where::Tech {
+            category: hit.category,
+            version: hit.version,
+            evidence: hit.evidence,
+        };
+        c.add(FindingKind::Technology, hit.side, at, hit.name);
+    }
     c.finish()
 }
 
@@ -1974,6 +2019,9 @@ struct Work {
     /// Flows to check, oldest first (taken from the end).
     queue: Vec<FlowId>,
     by_flow: HashMap<FlowId, Vec<Finding>>,
+    /// Each (host, technology) reported, and the flow that carries it: a
+    /// technology is a finding once per host.
+    tech_seen: HashMap<(String, &'static str), FlowId>,
     /// The store's oldest flow at the last pull.
     oldest: FlowId,
     /// Something to publish since the last step.
@@ -1997,6 +2045,7 @@ impl Work {
             seen: HashSet::new(),
             queue: Vec::new(),
             by_flow: HashMap::new(),
+            tech_seen: HashMap::new(),
             oldest: FlowId(0),
             changed: true,
             #[cfg(test)]
@@ -2026,6 +2075,7 @@ impl Work {
                     self.seen.clear();
                     self.queue.clear();
                     self.by_flow.clear();
+                    self.tech_seen.clear();
                     self.oldest = FlowId(0);
                     self.changed = true;
                     pull = self.store.summaries_since(0, PULL);
@@ -2046,6 +2096,8 @@ impl Work {
                 self.oldest = oldest;
                 let before = self.by_flow.len();
                 self.by_flow.retain(|id, _| *id >= oldest);
+                // A host whose reporting flow is gone may be reported again.
+                self.tech_seen.retain(|_, id| *id >= oldest);
                 self.seen.retain(|id| *id >= oldest);
                 self.changed |= self.by_flow.len() != before;
             }
@@ -2090,12 +2142,89 @@ impl Work {
         };
         let req = body_with_info(&self.store, id, Side::Request, &d.req_body);
         let res = body_with_info(&self.store, id, Side::Response, &d.res_body);
-        let found = check_flow(&d, &req, &res);
+        let mut found = check_flow(&d, &req, &res);
+        once_per_host(&mut self.tech_seen, id, &d.summary.host, &mut found);
         if !found.is_empty() {
             self.by_flow.insert(id, found);
         }
     }
 }
+
+/// Keeps a technology finding only on the first flow of its host
+/// (`seen` remembers which); other findings are kept.
+fn once_per_host(
+    seen: &mut HashMap<(String, &'static str), FlowId>,
+    id: FlowId,
+    host: &str,
+    found: &mut Vec<Finding>,
+) {
+    let host = bare_host(host);
+    found.retain(|f| {
+        if f.kind != FindingKind::Technology {
+            return true;
+        }
+        let owner = *seen.entry((host.clone(), f.rule)).or_insert(id);
+        owner == id
+    });
+}
+
+/// One technology on one host of one app, for the Technologies tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TechRow {
+    /// The app's package label (`unknown` when not known), as recorded.
+    pub package: String,
+    /// The host, lower case, without user info or port (as recorded: make
+    /// it plain before drawing).
+    pub host: String,
+    pub name: &'static str,
+    pub category: TechCategory,
+    pub version: Option<String>,
+    pub evidence: &'static str,
+}
+
+/// The technologies of `snap` on `rows`, once per app, host and
+/// technology (the first version seen kept), ordered by app, host,
+/// category and name.
+pub fn technology_rows<'a>(
+    snap: &FindingsSnapshot,
+    rows: impl IntoIterator<Item = &'a FlowSummary>,
+) -> Vec<TechRow> {
+    let mut out: BTreeMap<(String, String, TechCategory, &'static str), TechRow> = BTreeMap::new();
+    for r in rows {
+        let Some(list) = snap.by_flow.get(&r.id) else {
+            continue;
+        };
+        for f in list {
+            let Where::Tech {
+                category,
+                version,
+                evidence,
+            } = &f.at
+            else {
+                continue;
+            };
+            let host = bare_host(&r.host);
+            let package = r.package_label().to_owned();
+            let row = out
+                .entry((package.clone(), host.clone(), *category, f.rule))
+                .or_insert_with(|| TechRow {
+                    package,
+                    host,
+                    name: f.rule,
+                    category: *category,
+                    version: None,
+                    evidence,
+                });
+            if row.version.is_none() {
+                row.version.clone_from(version);
+            }
+        }
+    }
+    out.into_values().collect()
+}
+
+/// Rows of the report's Technologies table at most; the rest are counted.
+const REPORT_TECH_ROWS: usize = 500;
 
 /// Flows listed per kind and app in the report; the rest are counted.
 pub const REPORT_GROUP_FLOWS: usize = 50;
@@ -2155,6 +2284,7 @@ fn where_words(f: &Finding) -> String {
         Where::Body => format!("{side} body"),
         Where::Missing(n) => format!("missing {side} header {}", md_code(n, NAME_LIMIT)),
         Where::Field(n) => format!("{side} body field {}", md_code(n, NAME_LIMIT)),
+        Where::Tech { evidence, .. } => (*evidence).to_owned(),
     }
 }
 
@@ -2285,6 +2415,10 @@ pub fn findings_report(
         ));
     }
     for (kind, lo, hi) in &kinds {
+        // Technologies are listed per host in their own table below.
+        if *kind == FindingKind::Technology {
+            continue;
+        }
         let Some(apps) = groups.get(kind) else {
             continue;
         };
@@ -2331,6 +2465,29 @@ pub fn findings_report(
                     flows.len() - REPORT_GROUP_FLOWS
                 ));
             }
+        }
+    }
+    let techs = technology_rows(snap, rows.iter().copied());
+    if !techs.is_empty() {
+        md.push_str(&format!(
+            "\n## Technologies\n\n{}\n\n| App | Host | Technology | Version | Category | Evidence |\n| --- | --- | --- | --- | --- | --- |\n",
+            FindingKind::Technology.advice()
+        ));
+        for t in techs.iter().take(REPORT_TECH_ROWS) {
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} |\n",
+                md_code(&t.package, 128),
+                md_code(&t.host, 128),
+                t.name,
+                t.version
+                    .as_deref()
+                    .map_or_else(String::new, |v| md_code(v, 32)),
+                t.category.label(),
+                t.evidence
+            ));
+        }
+        if techs.len() > REPORT_TECH_ROWS {
+            md.push_str(&format!("\nand {} more\n", techs.len() - REPORT_TECH_ROWS));
         }
     }
     md
@@ -2729,7 +2886,8 @@ mod tests {
         ));
         assert_eq!(FindingKind::ServerVersion.severity(), Severity::Info);
         let d = https(&[], &[("Server", "nginx"), ("X-Powered-By", "Express")]);
-        assert!(check(&d, "", "").is_empty());
+        let f = check(&d, "", "");
+        assert!(!kinds(&f).contains(&FindingKind::ServerVersion), "{f:?}");
     }
 
     #[test]
@@ -2961,15 +3119,15 @@ mod tests {
             ],
         );
         let f = check(&d, r#"{"page":2}"#, r#"{"items":[1,2,3],"next":null}"#);
-        assert!(f.is_empty(), "{f:?}");
-        assert!(
-            check_flow(
-                &d,
-                &AnalysisBody::Unsearchable("x"),
-                &AnalysisBody::Bytes(vec![0, 159, 146, 150])
-            )
-            .is_empty()
+        // Only the server's name, as a technology.
+        assert_eq!(techs(&f), ["nginx · Web server · Server header"], "{f:?}");
+        assert_eq!(f.len(), 1, "{f:?}");
+        let unreadable = check_flow(
+            &d,
+            &AnalysisBody::Unsearchable("x"),
+            &AnalysisBody::Bytes(vec![0, 159, 146, 150]),
         );
+        assert_eq!(unreadable, f);
     }
 
     #[test]
@@ -4339,5 +4497,159 @@ mod tests {
             md.contains("| Cleartext HTTP | Medium | 60 | `com.example.app` |"),
             "{md}"
         );
+    }
+
+    // ---- Technologies ----
+
+    fn techs(f: &[Finding]) -> Vec<String> {
+        f.iter().filter_map(Finding::detail).collect()
+    }
+
+    #[test]
+    fn technology_names_category_version_and_evidence() {
+        let d = https(
+            &[],
+            &[("Server", "nginx/1.25.3"), ("X-Powered-By", "PHP/8.2.1")],
+        );
+        let f = check(&d, "", "");
+        assert_eq!(
+            techs(&f),
+            [
+                "nginx 1.25.3 · Web server · Server header",
+                "PHP 8.2.1 · Language or framework · X-Powered-By header"
+            ]
+        );
+        // The exposed version is also a Server version finding.
+        assert!(kinds(&f).contains(&FindingKind::ServerVersion));
+        let t = f
+            .iter()
+            .find(|x| x.kind == FindingKind::Technology)
+            .unwrap();
+        assert_eq!(
+            (t.rule, t.side, t.severity()),
+            ("nginx", Side::Response, Severity::Info)
+        );
+        assert_eq!(where_words(t), "Server header");
+        // A lookalike header is nothing.
+        let d = https(&[], &[("X-Powered-By-Something", "Express")]);
+        assert!(!kinds(&check(&d, "", "")).contains(&FindingKind::Technology));
+        // Other kinds have no detail.
+        assert_eq!(
+            finding(FindingKind::Cleartext, Side::Request, Where::Url).detail(),
+            None
+        );
+    }
+
+    #[test]
+    fn technology_reported_once_per_host() {
+        let mut seen = HashMap::new();
+        let nginx = || {
+            check(
+                &https(
+                    &[],
+                    &[
+                        ("Server", "nginx/1.25.3"),
+                        ("Set-Cookie", "a=1; Secure; HttpOnly"),
+                    ],
+                ),
+                "",
+                "",
+            )
+        };
+        let count = |f: &[Finding]| {
+            f.iter()
+                .filter(|x| x.kind == FindingKind::Technology)
+                .count()
+        };
+        let mut first = nginx();
+        once_per_host(&mut seen, FlowId(1), "api.example.com", &mut first);
+        assert_eq!(count(&first), 1);
+        // Another flow to the host (also with a port or user info): none.
+        for host in [
+            "api.example.com",
+            "API.example.com:443",
+            "u@api.example.com",
+        ] {
+            let mut again = nginx();
+            once_per_host(&mut seen, FlowId(2), host, &mut again);
+            assert_eq!(count(&again), 0, "{host}");
+            assert!(
+                kinds(&again).contains(&FindingKind::ServerVersion),
+                "others kept"
+            );
+        }
+        // The same flow checked again keeps it; another host has its own.
+        let mut same = nginx();
+        once_per_host(&mut seen, FlowId(1), "api.example.com", &mut same);
+        assert_eq!(count(&same), 1);
+        let mut other = nginx();
+        once_per_host(&mut seen, FlowId(3), "cdn.example.com", &mut other);
+        assert_eq!(count(&other), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_reports_a_technology_once_per_host() {
+        let rig = Rig::new();
+        let a1 = leaky(&rig.store, "a.test");
+        let a2 = leaky(&rig.store, "a.test");
+        let b1 = leaky(&rig.store, "b.test");
+        rig.start();
+        let snap = rig.until(|s| settled(s, &[a1, a2, b1])).await;
+        let has_tech = |id: FlowId| {
+            snap.by_flow[&id]
+                .iter()
+                .any(|f| f.kind == FindingKind::Technology)
+        };
+        assert_eq!(
+            [a1, a2].iter().filter(|id| has_tech(**id)).count(),
+            1,
+            "{snap:?}"
+        );
+        assert!(has_tech(b1));
+        let rows: Vec<FlowSummary> = rig.store.summaries_since(0, 10).rows;
+        let t = technology_rows(&snap, &rows);
+        let hosts: Vec<(&str, &str, Option<&str>)> = t
+            .iter()
+            .map(|r| (r.host.as_str(), r.name, r.version.as_deref()))
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                ("a.test", "nginx", Some("1.18.0")),
+                ("b.test", "nginx", Some("1.18.0"))
+            ]
+        );
+        rig.findings.quit().await;
+    }
+
+    #[test]
+    fn report_lists_technologies_without_values() {
+        let mut d = flow(
+            "https",
+            "/v1",
+            &[("Cookie", "PHPSESSID=SESSVALUE42")], // secret-scan:allow
+            &[("Server", "nginx/1.25.3")],
+        );
+        d.summary.package = Some("com.example.app".into());
+        let found = check(&d, "", "");
+        let md = findings_report(
+            &snap_of(&[(&d, found)]),
+            std::slice::from_ref(&d.summary),
+            None,
+            "1.0.0",
+        );
+        assert!(md.contains("## Technologies"), "{md}");
+        assert!(
+            md.contains("| `com.example.app` | `api.example.com` | nginx | `1.25.3` | Web server | Server header |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| PHP |  | Language or framework | PHPSESSID cookie |"),
+            "{md}"
+        );
+        assert!(!md.contains("SESSVALUE42"), "{md}");
+        // No per-flow section for them; the summary counts them.
+        assert!(!md.contains("## Technology detected"), "{md}");
+        assert!(md.contains("| Technology detected | Info |"), "{md}");
     }
 }

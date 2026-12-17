@@ -2,14 +2,19 @@
 //! shown, grouped by kind and then by app, with counts and the severity as
 //! a word (and a colour). Clicking an app shows its flows of that kind in
 //! the Flows view (`finding:<kind> package:<app>`); "Save report…" writes
-//! the Markdown report (`ProxyCommand::ExportFindings`).
+//! the Markdown report (`ProxyCommand::ExportFindings`). Under the kinds,
+//! a Technologies table lists each app's hosts with the technologies seen
+//! (name, version, category), sorted by host or by category; clicking a
+//! host shows its flows (`host:<host> package:<app>`).
 //!
 //! Findings hold no matched text: the view shows kinds, apps and counts
 //! only. App names came from the device and are drawn cut and made plain.
 
 use super::traffic_filters as filt;
 use crate::widgets::{muted, truncate};
-use aemu_core::{FindingKind, FindingsSnapshot, FlowSummary, Severity, sanitize_line};
+use aemu_core::{
+    FindingKind, FindingsSnapshot, FlowSummary, Severity, TechRow, sanitize_line, technology_rows,
+};
 use egui::{Button, CollapsingHeader, Label, RichText, Ui};
 use std::collections::BTreeMap;
 
@@ -142,6 +147,68 @@ pub fn filter_query(kind: FindingKind, package: &str) -> String {
     )
 }
 
+/// The Flows filter for an app's flows to `host`.
+pub fn tech_filter_query(host: &str, package: &str) -> String {
+    format!(
+        "{} {}",
+        filt::token(false, "host", host),
+        filt::token(false, "package", package)
+    )
+}
+
+/// The Technologies section's heading.
+pub const TECHNOLOGIES: &str = "Technologies";
+/// What clicking a host does.
+pub const TECH_HINT: &str = "Click a host to see its flows in the Flows view.";
+/// Characters of a host shown at most.
+const HOST_CHARS: usize = 120;
+
+/// One app's technology rows, in the order shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TechApp {
+    /// The app, plain text.
+    pub app: String,
+    /// Its package label as the filter takes it (as recorded).
+    pub package: String,
+    pub rows: Vec<TechRow>,
+}
+
+/// `rows` grouped by app (in app order), each app's rows by host (then
+/// category and name) or, with `by_category`, by category (then host and
+/// name).
+pub fn tech_by_app(rows: &[TechRow], by_category: bool) -> Vec<TechApp> {
+    let mut apps: BTreeMap<&str, Vec<TechRow>> = BTreeMap::new();
+    for r in rows {
+        apps.entry(r.package.as_str()).or_default().push(r.clone());
+    }
+    apps.into_iter()
+        .map(|(package, mut rows)| {
+            if by_category {
+                rows.sort_by(|a, b| {
+                    (a.category, &a.host, a.name).cmp(&(b.category, &b.host, b.name))
+                });
+            } else {
+                rows.sort_by(|a, b| {
+                    (&a.host, a.category, a.name).cmp(&(&b.host, b.category, b.name))
+                });
+            }
+            TechApp {
+                app: sanitize_line(&truncate(package, APP_CHARS), false),
+                package: package.to_owned(),
+                rows,
+            }
+        })
+        .collect()
+}
+
+/// A row's technology in words: its name and the version when seen.
+pub fn tech_label(r: &TechRow) -> String {
+    match &r.version {
+        Some(v) => sanitize_line(&format!("{} {v}", r.name), false),
+        None => r.name.to_owned(),
+    }
+}
+
 /// The severity in words: one word, or "Info to High".
 pub fn severity_text(lo: Severity, hi: Severity) -> String {
     if lo == hi {
@@ -209,6 +276,10 @@ type GroupsKey = (u64, u64, u64, bool, u64);
 #[derive(Debug, Default)]
 pub struct FindingsView {
     cache: Option<(GroupsKey, (Vec<KindCount>, usize))>,
+    /// The technologies of the same flows as the cached groups.
+    tech: Vec<TechRow>,
+    /// The Technologies table is sorted by category (else by host).
+    tech_by_category: bool,
 }
 
 impl FindingsView {
@@ -244,6 +315,7 @@ impl FindingsView {
             .filter(|r| keep(r))
             .filter(|r| snap.by_flow.get(&r.id).is_some_and(|l| !l.is_empty()))
             .count();
+        self.tech = technology_rows(snap, rows.iter().filter(|r| keep(r)));
         self.cache = Some((key, (groups.clone(), with)));
         (groups, with)
     }
@@ -282,6 +354,8 @@ impl FindingsView {
         }
         note(ui, CLICK_HINT);
         ui.add_space(4.0);
+        let tech = &self.tech;
+        let by_category = &mut self.tech_by_category;
         egui::ScrollArea::vertical()
             .id_salt(("findings-view", id))
             .auto_shrink([false, false])
@@ -333,9 +407,72 @@ impl FindingsView {
                             }
                         });
                 }
+                if !tech.is_empty()
+                    && let Some(a) = technologies_ui(ui, id, tech, by_category)
+                {
+                    action = Some(a);
+                }
             });
         action
     }
+}
+
+/// The Technologies section: per app, a table of host, technology and
+/// category; a host click filters the Flows view to it.
+fn technologies_ui(
+    ui: &mut Ui,
+    id: &str,
+    tech: &[TechRow],
+    by_category: &mut bool,
+) -> Option<FindingsAction> {
+    let mut action = None;
+    let hosts = tech
+        .iter()
+        .map(|r| (&r.package, &r.host))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let title = format!(
+        "{TECHNOLOGIES} · {hosts} {}",
+        if hosts == 1 { "host" } else { "hosts" }
+    );
+    ui.add_space(6.0);
+    CollapsingHeader::new(title)
+        .id_salt(("findings-tech", id))
+        .default_open(true)
+        .show(ui, |ui| {
+            note(ui, TECH_HINT);
+            ui.horizontal_wrapped(|ui| {
+                muted(ui, "Sort by".to_owned());
+                ui.selectable_value(by_category, false, "Host");
+                ui.selectable_value(by_category, true, "Category");
+            });
+            for app in tech_by_app(tech, *by_category) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&app.app).strong());
+                egui::Grid::new(("findings-tech-grid", id, &app.package))
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for r in &app.rows {
+                            let host = sanitize_line(&truncate(&r.host, HOST_CHARS), false);
+                            if ui
+                                .button(host)
+                                .on_hover_text("Show this host's flows in the Flows view")
+                                .clicked()
+                            {
+                                action = Some(FindingsAction::Filter(tech_filter_query(
+                                    &r.host,
+                                    &app.package,
+                                )));
+                            }
+                            ui.label(tech_label(r)).on_hover_text(r.evidence);
+                            muted(ui, r.category.label().to_owned());
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+    action
 }
 
 #[cfg(test)]
@@ -346,7 +483,7 @@ mod tests {
     use crate::pickers::Pick;
     use aemu_core::{
         Command, DeviceKind, Finding, FlowId, FlowStore, NewFlow, OffsetDateTime, Protocol,
-        ProxyCommand, Side, StoreLimits, Transport, Where,
+        ProxyCommand, Side, StoreLimits, TechCategory, Transport, Where,
     };
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -670,6 +807,101 @@ mod tests {
         v.set_findings(Arc::new(other));
         let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
         assert!(texts.iter().any(|t| t == EMPTY_LINE), "{texts:?}");
+    }
+
+    fn tech(name: &'static str, category: TechCategory, version: Option<&str>) -> Finding {
+        Finding {
+            kind: FindingKind::Technology,
+            side: Side::Response,
+            at: Where::Tech {
+                category,
+                version: version.map(Into::into),
+                evidence: "Server header",
+            },
+            rule: name,
+        }
+    }
+
+    #[test]
+    fn technologies_section_rows_filter_flows() {
+        let mut f = fixture();
+        let id_of = |host: &str| f.rows.iter().find(|r| r.host == host).expect("row").id;
+        let (a1, b1) = (id_of("a1.test"), id_of("b1.test"));
+        let list = f.snap.by_flow.get_mut(&a1).expect("a1");
+        list.push(tech("nginx", TechCategory::WebServer, Some("1.25.3")));
+        list.push(tech("Cloudflare", TechCategory::Edge, None));
+        let list = f.snap.by_flow.get_mut(&b1).expect("b1");
+        list.push(tech("Express", TechCategory::Framework, None));
+        let mut v = tab(&f);
+        let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
+        let at = |t: &str| {
+            texts
+                .iter()
+                .position(|x| x == t)
+                .unwrap_or_else(|| panic!("{t} in {texts:?}"))
+        };
+        assert!(
+            texts.iter().any(|t| t == "Technologies · 2 hosts"),
+            "{texts:?}"
+        );
+        // Grouped by app; by host, the web server before the edge.
+        assert!(at("com.a") < at("nginx 1.25.3"));
+        assert!(at("nginx 1.25.3") < at("Cloudflare"));
+        assert!(at("Cloudflare") < at("com.b"));
+        assert!(at("com.b") < at("Express"));
+        for t in [
+            "Web server",
+            "CDN, WAF or edge",
+            "Language or framework",
+            TECH_HINT,
+        ] {
+            at(t);
+        }
+        // A host row filters the Flows view to that host and app.
+        let (out, pick) = click(&mut v, "a1.test");
+        assert!(out.is_empty() && pick.is_none(), "{out:?}");
+        assert_eq!(v.mode(), TrafficMode::Flows);
+        assert_eq!(v.query_text(), "host:a1.test package:com.a");
+        assert_eq!(v.visible("d").len(), 1);
+        assert_eq!(
+            tech_filter_query("a b.test", "com.example app"),
+            "host:\"a b.test\" package:\"com.example app\""
+        );
+        // The table follows the Flows filter.
+        let mut v = tab(&f);
+        v.set_query("host:b1.test");
+        let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
+        assert!(texts.iter().any(|t| t == "Express"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "nginx 1.25.3"), "{texts:?}");
+    }
+
+    #[test]
+    fn technologies_sort_by_host_or_category() {
+        let row = |host: &str, name: &'static str, category| TechRow {
+            package: "com.a".into(),
+            host: host.into(),
+            name,
+            category,
+            version: None,
+            evidence: "Server header",
+        };
+        let rows = [
+            row("a.test", "Cloudflare", TechCategory::Edge),
+            row("b.test", "nginx", TechCategory::WebServer),
+        ];
+        let names = |by_category| -> Vec<&str> {
+            tech_by_app(&rows, by_category)[0]
+                .rows
+                .iter()
+                .map(|r| r.name)
+                .collect()
+        };
+        assert_eq!(names(false), ["Cloudflare", "nginx"]);
+        assert_eq!(names(true), ["nginx", "Cloudflare"]);
+        // Versions and names are drawn plain.
+        let mut r = row("a.test", "nginx", TechCategory::WebServer);
+        r.version = Some("1.2\u{202e}".into());
+        assert!(!tech_label(&r).contains('\u{202e}'));
     }
 
     /// The texts the view draws (after a first pass that lays it out).

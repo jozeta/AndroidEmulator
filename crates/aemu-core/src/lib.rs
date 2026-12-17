@@ -40,6 +40,7 @@ mod settings;
 mod state;
 mod supervisor;
 mod sweep;
+mod technology;
 mod timeline;
 mod tools;
 mod uidmap;
@@ -126,7 +127,7 @@ pub use endpoints::{
 };
 pub use findings::{
     Finding, FindingKind, FindingsSnapshot, MAX_FINDINGS_PER_FLOW, REPORT_GROUP_FLOWS, Severity,
-    Where, findings_report,
+    TechRow, Where, findings_report, technology_rows,
 };
 pub use flowquery::{
     BodyText, COMMON_METHODS, ContentQuery, FLOW_IS_VALUES, FLOW_QUERY_KEYS, FindingTag,
@@ -174,6 +175,7 @@ pub use settings::{
     clamp_panel_width,
 };
 pub use sweep::sweep_stale;
+pub use technology::{TECH_SIGNATURES, TechCategory};
 /// Flow times (`FlowSummary::started`), for the UI and its tests.
 pub use time::OffsetDateTime;
 pub use timeline::{
