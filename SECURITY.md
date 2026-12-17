@@ -365,6 +365,62 @@ with leaf certificates signed by the device's CA.
   debug level. hudsucker's own events and spans hold full URIs, so the app's log filter turns the
   `hudsucker` target off at every level.
 
+### Traffic power tools (1.1.0)
+
+Intercept, Match & Replace, the Repeater, Intruder-lite, search, findings and the WebSocket relay
+add ways to hold, change and send traffic. The rules below hold for all of them.
+
+- **Held traffic and how it leaves.** Intercept is per device, off at every start and never saved
+  on. A held request or response (after the destination policy has passed it, never a CONNECT, a
+  check host or a raw tunnel) leaves in one of four ways: your **Forward** (with your edits),
+  **Forward all**, **Drop** (the device gets a 502), or by itself unchanged after 1 to 4 minutes
+  (default 2). Turning the proxy off, closing the device window, stopping the device and quitting
+  the app each forward everything held unchanged first, so a device never keeps waiting on a held
+  item. At most 64 items are held per device; beyond that requests go on without pausing and are
+  counted. A body is buffered only up to 1 MiB: a larger one is held head-only and the rest streams
+  through unchanged, and a body that takes longer than 30 seconds to arrive is not held.
+- **Edited heads are untrusted input.** What you type in Intercept or the Repeater is parsed
+  strictly before anything is sent: a CR, LF or NUL in a value, an invalid header or start line,
+  or an absolute target in Intercept is refused with the line named; `Content-Length` is
+  recomputed and `Transfer-Encoding` dropped. In Intercept an edited `Host` header never changes
+  where the request goes.
+- **Match & Replace** runs rules in order before Intercept, on request and response start lines,
+  header lines and text bodies. Patterns use the `regex` crate (linear time, no look-around or
+  back-references); a literal is an escaped pattern. Limits: 100 rules, a pattern of 1,000 and a
+  replacement of 4,096 characters, 1 MiB of compiled size per pattern, a body of 1 MiB, one rule's
+  output 2 MiB, 100 ms per rule and 250 ms per message. A change past a limit, or one that would
+  give an invalid head, is dropped and the message goes on as it came. gzip and deflate bodies are
+  decoded within the cap; `br` and `zstd` bodies are left alone. The switch is never saved on, and
+  an edited flow keeps the original and names the rules that changed it.
+- **Outbound sends** (Repeater and Intruder-lite) go only through the proxy engine's own
+  connector: the same destination policy as a proxied request (this computer, link-local
+  addresses and the app's own ports are refused), names resolved and checked once and connected
+  to the checked addresses, or the configured upstream proxy. The target is named only in the
+  Target field, never in the head or a payload. At most 8 sends are in flight in the engine, a
+  Repeater tab has one at a time and a window waits 250 ms between sends, and a response body is
+  read up to 64 MiB. Intruder sends are not recorded as flows, and no send goes to a
+  third party.
+- **Intruder-lite consent.** Every run asks in a dialog that names the target `host:port`, the
+  request count and the rate, with "I own this system or have permission to test it"; nothing is
+  remembered. A payload file is counted when picked and again at Start, and the core refuses a run
+  whose confirmed host isn't exactly the target or whose confirmed count differs from the plan
+  (also if the file changed). Limits: 10,000 payloads and requests, 2 requests a second by default
+  (at most 10), 1 request at once by default (at most 4), one run per device window and two in the
+  app, and a run stops after 20 errors in a row.
+- **WebSocket relay.** The proxy answers a valid HTTP/1.1 upgrade itself, resolves and checks the
+  server and connects to the checked addresses (also in upstream mode), removes
+  `Sec-WebSocket-Extensions`, and refuses WebSockets over HTTP/2. Messages are recorded up to
+  10,000 and 16 MiB kept per flow, 64 KiB per message kept; frames and messages are capped at
+  16 MiB. They are never held or rewritten.
+- **Findings and reports hold no secret values.** A finding names the kind, severity, side and
+  where (URL, parameter, header or cookie name, body), never the matched text; at most 32 per flow.
+  The Markdown report masks URLs with the HAR redaction rules and quotes no value. Findings are
+  read-only and change no traffic.
+- **Search, compare and the map are bounded.** `body:`, `header:`, `req:` and `res:` read the first
+  1 MiB of a body (gzip and deflate decoded in memory, never written back) on a worker thread, and
+  an unreadable body never matches. Compare reads at most 20,000 lines per side; the endpoint map
+  keeps 2,000 hosts and 20,000 path templates. All of it is shown as plain text.
+
 ### What the app changes inside a device
 
 Research devices only (Play Store devices have no root and are never changed this way):

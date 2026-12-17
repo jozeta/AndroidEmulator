@@ -10,12 +10,14 @@ toolbox for developers and security researchers. The approved design is
 `docs/superpowers/specs/2026-12-14-androidemulator-design.md`; read it before planning any work.
 The research behind it is in `reports/Android emulator wrapper research.md` (local, gitignored).
 
-Status: milestone M3a (traffic and certificates, version 1.0.0) is implemented on branch
-`m3a-traffic-certs`, on top of M2b (researcher tools, 0.3.0, branch `m2b-researcher-tools`) and M2
+Status: milestone M3b (traffic power tools, version 1.1.0) is implemented on branch
+`m3b-traffic-power-tools`, on top of M3a (traffic and certificates, 1.0.0, branch
+`m3a-traffic-certs`), M2b (researcher tools, 0.3.0, branch `m2b-researcher-tools`) and M2
 (developer tools, 0.2.0, branch `m2-developer-tools`), and was reviewed per task; the live run of
-M2, M2b and M3a on macOS (Research and Play Store devices, panels, proxy, certificate injection,
-captures, new screenshots; the owner's live checks are listed at the end of
-`docs/superpowers/plans/2026-12-16-m3a-traffic-certs.md` Task 18) is still pending. Not pushed or merged yet. Milestone M1 (emulator manager) is merged and passed
+M2, M2b, M3a and M3b on macOS (Research and Play Store devices, panels, proxy, certificate injection,
+captures, Intercept, Repeater and the other M3b views, new screenshots; the owner's live checks are
+listed at the end of `docs/superpowers/plans/2026-12-16-m3a-traffic-certs.md` Task 18 and
+`docs/superpowers/plans/2026-12-16-m3b-traffic-power-tools.md`) is still pending. Not pushed or merged yet. Milestone M1 (emulator manager) is merged and passed
 a live end-to-end run on macOS 2026-12-15 (emulator 37.3.10, Android 16 Research image: boot
 ~40 s, stream, touch, rotate, keys, snapshots, screenshot, recording, stop, quit; gRPC/console/adb
 on loopback only; `~/.android` untouched). Windows is untested. Automating the egui UI with macOS
@@ -26,9 +28,9 @@ build the notices file from the generated crate list `docs/third-party-crates.tx
 from `cargo tree -p aemu-app -e normal --target all`, command in its header; regenerate it, never
 hand-edit it; it includes hudsucker, tokio-tungstenite/tungstenite, moka, rcgen, time, x509-parser,
 p12-keystore and its RustCrypto stack, pcap-parser with nom/circular, md-5, image/zune-jpeg,
-serde_json, base64, aws-lc-rs, rusqlite) plus the egui fonts (OFL-1.1, Ubuntu-font-1.0) and bundled
+serde_json, base64, aws-lc-rs, rusqlite; M3b added one new direct dependency, `tokio-tungstenite` (already in the list through hudsucker; the upgrade uses hyper's own, so `hyper-tungstenite` is not a dependency), and made `regex`, `futures`, `flate2` and `tokio-rustls` direct in `aemu-proxy`, all already listed: the 1.1.0 list is the same 584 crates) plus the egui fonts (OFL-1.1, Ubuntu-font-1.0) and bundled
 SQLite (public domain), and link it from About. (2) Windows is untested. (3) Legal read of SDK
-license §3.1 before the first public release. Version 1.0.0 is set locally; no release is published.
+license §3.1 before the first public release. Version 1.1.0 is set locally; no release is published.
 
 ## Decisions (don't reopen without the owner)
 
@@ -78,6 +80,16 @@ license §3.1 before the first public release. Version 1.0.0 is set locally; no 
   `aemu.toml` has `ca_installed`.
 - Device commands go to adb as **one quoted line** after `shell`/`exec-out` (`aemu-adb`
   `device_argv`): adb 37 re-quotes `exec-out` arguments after the first, so never pass several.
+- M3b (traffic power tools): **one hold-and-rewrite path** in `FlowHandler` (capped body buffer, then
+  Match & Replace rules, then the Intercept hold, then forward; on responses the same after the
+  server answers). **Sends (Repeater, Intruder-lite) go only through the engine's own connector**
+  (`ProxyEngine::send`: the destination policy, checked addresses, the upstream proxy; no other
+  resolver, no `reqwest`). **Repeater tabs live in memory only.** **Intercept and the Match &
+  Replace switch start off every run** and Intercept releases everything held (unchanged) on every
+  way out: proxy off, window close, device stop, quit. Editable bodies are capped at 1 MiB;
+  Intercept never changes the destination; WebSocket messages are relayed, never held or edited;
+  every Intruder run asks for consent and names `host:port`, the count and the rate. Chrome
+  trusts the CA through the user store.
 - Milestones: M1 emulator manager · M2 developer tools · M3a traffic + certificates (= v1.0) ·
   M3b traffic power tools (1.1) · M4 app analysis + Frida (1.2) · M5 assessment workspace (1.3).
 
@@ -114,13 +126,13 @@ crates/aemu-sdk       component manager: repository XML, licenses, download, ver
 crates/aemu-avd       device profiles, AVD .ini files, snapshots, clone/delete; per-device `aemu.toml` (`update_meta`: `ca_installed` the user's CA choice, `chrome_fix`)
 crates/aemu-emulator  launch, lifecycle, discovery files, gRPC client (tonic), logs; feature `test-fakes`
 crates/aemu-adb       private adb server (CLI wrapper around the downloaded adb), shell PTY session (`pty.rs`), install, logcat/adb streams, packages, processes, files; `tests/live_adb.rs` (ignored live check)
-crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `logquery` (Logcat query language), `logevents` (process and crash markers), `secrets` (shared secret rules), `history` (command history store), `backup_format` (backup header and inflation), `chrome_fix` (Chrome's command line without Vulkan on Research devices, after each boot); `hsts` (Remove HSTS per device, never saved, and Forget HSTS in Chrome on Research devices); `certs` (certificate commands, device trust status, installs the CA again after boot only where `ca_installed`), `proxy` (per-device proxy toggle, stale-proxy cleanup, QUIC block, listener lifecycle, exports), `uidmap` (connection to app, Research devices), `flowquery` (traffic filter language), `capture` and `capture_record` (pcap list, summary, Record via the console), `sweep` (leftover temporary folders at start); `tools/` (apps, `backup`, logcat, processes, files, `dbcopy` private database copies, `search`, `access`, `clipboard`, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it), `sqlite` re-exports for the UI
+crates/aemu-core      orchestration API the UI calls (commands + events), settings, media files; `logquery` (Logcat query language), `logevents` (process and crash markers), `secrets` (shared secret rules), `history` (command history store), `backup_format` (backup header and inflation), `chrome_fix` (Chrome's command line without Vulkan on Research devices, after each boot); `hsts` (Remove HSTS per device, never saved, and Forget HSTS in Chrome on Research devices); `certs` (certificate commands, device trust status, installs the CA again after boot only where `ca_installed`), `proxy` (per-device proxy toggle, stale-proxy cleanup, QUIC block, listener lifecycle, exports), `uidmap` (connection to app, Research devices), `flowquery` (traffic filter language), `capture` and `capture_record` (pcap list, summary, Record via the console), `sweep` (leftover temporary folders at start); M3b: `intercept` (Intercept per device, built from `InterceptSettings`, released on every way out), `rules` (Match & Replace: saved rules, master switch, tester), `repeater` (one edited request per tab through `ProxyEngine::send`), `flowsearch` and `analysis` (body and header search, bodies read for search and findings), `findings` (passive checks and the Markdown report), `endpoints` (the endpoint map), `timeline` (device clock, Traffic and Logcat conversions), `diff` (line diff and the text form of a flow), `h2view` (the HTTP/2 tab's data), `intruder` (Intruder-lite plans, consent, rates); `tools/` (apps, `backup`, logcat, processes, files, `dbcopy` private database copies, `search`, `access`, `clipboard`, shell, adb tab: `adbline` checks the typed line, `adbcmd` runs it), `sqlite` re-exports for the UI
 crates/aemu-sqlite    read-only, capped SQLite access to a pulled database copy (`Database`, `DbWorker` thread, CSV export)
 crates/aemu-certs     certificate identities (M3a): `CertStore` (create, rename, rotate, revoke, remove, `issuer`), CA generation with `rcgen`, keys only in the `KeyStore` (`put_new`), `subject_hash_old`, PEM/DER/PKCS#12 export, device install and status scripts (`scripts/`)
-crates/aemu-proxy     the proxy (M3a): hudsucker engine with one loopback listener per device, flow model and bounded `FlowStore` with spill files, HAR, cURL, credentials check, `.aemutraffic` sessions, upstream proxy and TLS; `ws.rs` WebSocket relay (M3b: the proxy answers upgrades itself, connects to checked addresses, records messages within per-flow caps)
+crates/aemu-proxy     the proxy (M3a): hudsucker engine with one loopback listener per device, flow model and bounded `FlowStore` with spill files, HAR, cURL, credentials check, `.aemutraffic` sessions, upstream proxy and TLS; `ws.rs` WebSocket relay (M3b: the proxy answers upgrades itself, connects to checked addresses, records messages within per-flow caps); M3b: `raw.rs` (editable text form of a head, with injection refusal), `collect.rs` (a body collected up to a cap without losing the rest), `intercept.rs` (the hold hub), `rules.rs` (the Match & Replace engine, `regex` crate), `sender.rs` (outbound sends for the Repeater and Intruder through the engine's own connector)
 crates/aemu-capture   pcap and pcapng summaries (M3a): conversations and DNS queries (`summarize`, `parse_packet`, `parse_dns`); hostile input, capped, no indexing (`clippy::indexing_slicing` denied)
 crates/aemu-testkit   dev-only fake emulator/adb helpers for tests (never shipped)
-crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer and researcher tabs (app detail, logcat and `logquery_bar.rs`, processes, files, `viewer.rs`, `find.rs`, `database.rs` the SQLite browser, shell and terminal, adb, `clipboard.rs`, traffic with `traffic_filters.rs` (the Filters panel's query edits) and `highlight.rs` (body syntax colours), `intercept.rs` (the Intercept view; held items pulled light, the open one's body by id) and `rawedit.rs` (the raw head and body editor)), `timeline.rs` (the Timeline view, the Traffic and Logcat jumps and the log year rule), `pickers.rs` file dialogs)
+crates/aemu-app       egui UI (first run, library, wizard, device window, toolbar, shortcuts, dialogs, `panels/` developer and researcher tabs (app detail, logcat and `logquery_bar.rs`, processes, files, `viewer.rs`, `find.rs`, `database.rs` the SQLite browser, shell and terminal, adb, `clipboard.rs`, traffic with `traffic_filters.rs` (the Filters panel's query edits) and `highlight.rs` (body syntax colours), `intercept.rs` (the Intercept view; held items pulled light, the open one's body by id) and `rawedit.rs` (the raw head and body editor), `rules.rs` (the Match & Replace section), `repeater.rs` (the Repeater view and its tabs), `intruder.rs` (a Repeater tab's attack mode and consent dialog), `findings.rs` (the Findings view and report), `endpoints.rs` (the Map view), `compare.rs` (the Compare view), `wsview.rs` (the inspector's Messages tab), `timeline.rs` (the Timeline view, the Traffic and Logcat jumps and the log year rule)), `pickers.rs` file dialogs)
 proto/                emulator_controller.proto (Apache-2.0, vendored with its license)
 docs/superpowers/     design specs and implementation plans
 ```
@@ -151,7 +163,7 @@ In M1 adb is a plain CLI wrapper around Google's `adb` binary (no `adb_client` c
 - Run `/security-review` on changes to certificates, proxy, downloads or parsers.
 - Keep CI (`.github/workflows/ci.yml`) green; record user-visible changes under "Unreleased" in
   `CHANGELOG.md`.
-- Version 1.0.0 (in `VERSION`). Show it in the app (library footer and About window, read from that
+- Version 1.1.0 (in `VERSION`). Show it in the app (library footer and About window, read from that
   file). Bump it on every push that changes the app (patch: fixes, minor: features, major: breaking
   changes), and in the same commit move "Unreleased" under the new version and update the README's
   version and "What's new". Also keep `version` in `[package.metadata.packager]` of

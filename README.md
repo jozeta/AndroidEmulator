@@ -6,48 +6,43 @@ Android Studio, no Java), creates phone and tablet devices with or without Googl
 security toolbox: HTTPS interception with certificate management, a traffic inspector, packet
 capture, root shell, Frida and API call recording.
 
-**Version:** 1.0.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
-(researcher tools) and M3a (traffic and certificates) are implemented; the rest of the security
-toolbox (traffic power tools, Frida, assessment workspace) comes in later milestones. Started
+**Version:** 1.1.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
+(researcher tools), M3a (traffic and certificates) and M3b (traffic power tools) are implemented; the
+rest of the security toolbox (Frida, assessment workspace) comes in later milestones. Started
 2026-12-14.
 
 > M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); the live
-> run of M2, M2b and M3a on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
+> run of M2, M2b, M3a and M3b on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
 
-### 1.0.0 (2026-12-16, milestone M3a: traffic and certificates)
+### 1.1.0 (2026-12-17, milestone M3b: traffic power tools)
 
-- **Traffic tab** with a **Proxy** switch per device (and a toolbar button, ⌘⇧P, dimmed while off):
-  every HTTP and HTTPS request as a row (time, device, app (inferred), method, host, path, status,
-  kind, type, protocol, sizes, duration), sorting, multi-select, a **Columns** menu, and the
-  **inspector** under the table in a split you can drag (Overview, Headers, Query, Cookies, Body,
-  Raw; coloured HTML, XML and JSON; gzip and deflate decoding; PNG and JPEG preview on request).
-- **Filters:** a filter field with an **ⓘ** help (`host:`, `path:`, `method:`, `status:`,
-  `kind:`, `size:`, `reqsize:`, `duration:`, `scheme:`, `proto:`, `package:`, `is:tunnel` and more),
-  a **Filters** panel that edits the same text with clicks, and an **All apps** picker.
-- **Exports:** Copy URL, Copy as cURL, HAR export (chosen rows or all shown), and saved sessions
-  (`.aemutraffic`) you can open again read-only; credentials are found and left out unless you
-  include them, checked again when the file is written.
-- **Certificates:** identities (local CAs) whose private keys stay in files only your user can read
-  in the app's data folder, managed in **Settings → Certificates** (new, rename, default, rotate, revoke,
-  remove, export PEM/DER, PKCS#12 behind a warning). On Research devices the certificate is
-  installed as a system CA for apps and as a user CA for Chrome, and again after every boot once
-  you chose it (**Stop trusting on this device** takes that back); Play Store devices get a guided
-  user-CA install and **Verify**.
-- **Upstream proxy** (Burp Suite, mitmproxy, HTTP Toolkit or custom), **Block QUIC** on Research
-  devices, and **host isolation** that keeps a device's apps off this computer's private services.
-- **Raw capture:** **Start with capture** (from boot) or **Record** on a running device into a pcap
-  file, with a summary of conversations and DNS queries.
-- **Logcat:** quick filters (**Errors**, **Warnings**, **Crashes**, **Secrets**, **×** to clear) and
-  the **ⓘ** query help; lists now fill to the bottom of the window.
-- **Chrome graphics fix** on Research devices (on by default): turns off Chrome's Vulkan path, which
-  draws corrupted blocks on emulator 37 with Android 17 on Apple Silicon.
-- **Fixed:** with platform-tools 37 every device script failed ("the device didn't run the
-  script"); device commands now reach adb as one quoted line.
+- **Intercept:** hold requests (and, if you choose, responses) before they leave or reach the
+  device, edit the head and a text body, then **Forward**, **Drop** or **Forward all**. A "Pause only
+  when" filter, static files skipped, and anything left waiting goes on by itself after 2 minutes.
+  Intercept is off at every start and releases everything when the proxy, the device or the app stops.
+- **Match & Replace:** ordered rules on request and response start lines, headers and text bodies
+  (literal or regex), five presets, a live tester on the selected flow, and an off switch that
+  starts off every time.
+- **Repeater and Intruder-lite:** send a flow again, edit and resend, compare with the previous
+  send; mark positions with **§** and send payloads (a list, numbers or a file) at 2 requests a
+  second, after a consent that names the target. Sends are refused for hosts the proxy refuses and
+  are not recorded as flows.
+- **Search and findings:** the filter's `body:`, `header:`, `req:` and `res:` keys search messages
+  in the background; passive **Findings** per app (secrets, cleartext, tokens in URLs, JWT
+  `alg: none`, verbose errors, cookie flags, CORS, GraphQL introspection) with a Markdown report
+  that holds no secret values.
+- **Endpoint map, Timeline and Compare:** endpoints grouped with `{id}` folding, Traffic and Logcat
+  jumps in both directions around a request or a crash, and a line-by-line comparison of two flows.
+- **WebSockets and HTTP/2:** `ws://` and `wss://` work through the proxy with a **Messages** tab;
+  the inspector shows an HTTP/2 tab (pseudo-headers, trailers, same-connection requests).
+- **Changed:** Chrome on Research devices now trusts the proxy through the user store; `scheme:https`
+  no longer matches WebSocket flows (use `scheme:wss`).
 
-Known limits of this version are listed under [Known limits](#known-limits). Screenshots of the
-Traffic tab, the inspector, certificate settings and capture summaries follow after the live run.
+Known limits of this version are listed under [Known limits](#known-limits). Screenshots of the new
+views (Intercept, Repeater, Findings, Map, Compare and Messages) follow after the owner's live run
+on macOS; none are in this README yet.
 
 Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
@@ -66,7 +61,7 @@ Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 | **M2 Developer tools** | 0.2.0 | APK install by drag and drop, app launch/stop, Logcat with filters, process viewer, file browser, shell on every device (root on Research), export APK and app data |
 | **M2b Researcher tools** | 0.3.0 | Logcat query bar with crash and secret detection, app details with permissions, app ops and backups, file viewer, secret search, SQLite browser, process details, Shell sessions with search, adb history and clipboard |
 | **M3a Traffic and certificates** | 1.0 | Built-in HTTPS proxy, CA identities (generate, install, verify, export, rotate, revoke), traffic list and request/response inspectors, filters, HAR and cURL export, packet capture |
-| **M3b Traffic power tools** | 1.1 | Replay, modify and resend, breakpoints, compare flows, WebSockets, HTTP/2 detail |
+| **M3b Traffic power tools** | 1.1.0 (done) | Intercept, Match & Replace, Repeater and Intruder-lite, body search, findings, endpoint map, timeline, compare flows, WebSockets, HTTP/2 detail |
 | **M4 App analysis and Frida** | 1.2 | Manifest and permission analysis, package inspection, frida-server management, pinning bypass, API call recording |
 | **M5 Assessment workspace** | 1.3 | Saved test sessions: device, snapshot, certificate, proxy, scripts, traffic, traces and notes |
 
@@ -129,6 +124,8 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Saved log queries (`saved_filters`) | none | Named Logcat queries (at most 50; name up to 40 characters, query up to 500). Saved and deleted from the Logcat tab's **Saved** menu, not in the dialog; the file is readable only by you. |
 | Default certificate identity (`default_identity`) | none | Settings → Certificates → **Set as default**. The identity the proxy signs with for every device that didn't choose its own. The first identity made becomes the default. |
 | Per-device identity (`device_identities`) | none | The **Identity** choice in a device's Traffic tab → Certificate section. **Default** follows the default identity. |
+| Intercept (`[intercept]`: `auto_forward_secs`, `responses`, `requests`, `skip_static`, `pause_when`) | `120`, `false`, `true`, `true`, empty | Set from the Intercept view of the Traffic tab, not the dialog; see **Pause and edit requests**. Whether Intercept is on is never saved: it starts off every run. |
+| Match & Replace (`[match_replace]` `rules`) | none | Edited in the Match & Replace row of the Traffic tab (at most 100 rules; see **Rewrite traffic**). Each rule is read on its own. Whether the rules apply is never saved: it starts off every run. |
 | Developer panel width (`panel_width`) | `440` | Set by dragging the window edge while the panel is open, not in the dialog. 320 to 1000 points, the same for all devices. |
 | Upstream proxy (`[proxy]` `upstream_host`, `upstream_port`) | none | Settings → Proxy. Where the app's proxy sends the traffic it records: **None** (straight to the servers), the presets **Burp Suite** and **mitmproxy** (both `127.0.0.1:8080`) and **HTTP Toolkit** (`127.0.0.1:8000`), or **Custom** (a host name or IP address and a port, 1 to 65535). A host that isn't this computer shows "Traffic will go to another computer". Applies at once to devices on the proxy. |
 | Upstream CA file (`[proxy]` `upstream_ca`) | none | Settings → Proxy. The path of a PEM file with extra CA certificates the proxy trusts for servers (for example your upstream proxy's own CA). At most 1 MiB; a file that can't be read or holds no PEM certificate can't be saved, and the reason is shown. |
@@ -635,7 +632,7 @@ has #, Payload, Status (or Error, Not sent), Length, ms and Anomaly; click a tit
 sorted when they arrive or the sort changes). Anomaly is shown as dots and a number ("●●○ 2"): +2 for a
 status unlike most, +1 for a length off the median by more than 10 % (at least 64 bytes), +1 for a
 time over three times the median, +1 for an error. Click a row to see its first 4 KiB as plain text
-(with the whole body's SHA-256), and **Send to Repeater** (or the row's menu) opens its
+(with the SHA-256 of the whole body, read up to 64 MiB), and **Send to Repeater** (or the row's menu) opens its
 request, with its payload filled in, in a new Repeater tab. A payload with a line break or another
 control character in the head is never sent ("Not sent: invalid header").
 
@@ -1357,12 +1354,14 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   Chrome accepts but most apps ignore. Use a Research device for them.
 - **The app behind a connection is a guess.** On Research devices it is matched by time and port
   from the device's connection table; `unknown` is normal when that isn't certain.
-- **Brotli and zstd bodies are not decoded**; they show as encoded binary.
+- **Brotli and zstd bodies are not decoded**; they show as encoded binary, aren't searched by
+  `body:` and aren't rewritten by Match & Replace.
 - **HTTP/2 frame details aren't visible.** The proxy's HTTP library doesn't expose SETTINGS, flow
   control, priorities or stream ids, so the HTTP/2 tab shows the pseudo-headers, trailers and the
   streams on the same connection only.
 - **WebSocket messages can't be paused or edited.** Intercept and Match & Replace skip them; the
   Messages tab only shows what was relayed.
+- **WebSockets over HTTP/2 are refused.** Only HTTP/1.1 upgrades are relayed.
 - **Snapshots from before 1.0.** Research devices now start with `-feature -WiFiPacketStream` (see
   What a capture holds). Named snapshots of a Research device saved before 1.0 were saved with the
   other network and can't be saved again under it: loading one may need a cold boot (the emulator
@@ -1371,7 +1370,13 @@ fix needs root and is off; use a Research device for Chrome there, or another br
   back to HTTPS) and shows only as "QUIC (not decrypted)" in captures.
 - **Wi-Fi on Play Store devices isn't captured** unless the device is started with **Start with
   capture** (see What a capture holds).
-- **Screenshots** in this README predate 1.0.0; the new tabs are shown after the live run.
+- **Screenshots** in this README predate 1.0.0; the new tabs and views (including Intercept,
+  Repeater, Findings, Map, Compare and Messages) are shown after the live run.
+- **Package conditions are inferred.** "Pause only when" and Match & Replace rules with
+  `package:` rely on the app guess above, which on a Research device can lag behind a connection's first
+  request; on a Play Store device the app is always `unknown`.
+- **Intruder-lite isn't a scanner.** It sends the payloads you give it and sorts the answers; it
+  doesn't judge them, crawl or test for vulnerabilities.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
 
 ## Development
@@ -1410,7 +1415,7 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
 
 Screenshots of the developer and researcher tools (Apps, Logcat, Processes, Files, Shell, adb) and
 of the Traffic tab, the inspector, certificate settings and capture summaries follow after the live
-run of 0.2.0, 0.3.0 and 1.0.0.
+run of 0.2.0, 0.3.0, 1.0.0 and 1.1.0 (for 1.1.0: Intercept, Repeater, Findings, Map, Compare and Messages).
 
 ## Security
 

@@ -3,7 +3,7 @@
 # Regenerate with:
 #   cargo tree -p aemu-app -e normal --target all --prefix none --format '{p} | {l}' \
 #     | sed 's/ (\*)$//' | sort -u | grep -v '^aemu-'
-# (the workspace's own aemu-* crates, MIT, are left out). Generated for 1.0.0 on 2026-12-16.
+# (the workspace's own aemu-* crates, MIT, are left out). Generated for 1.1.0 on 2026-12-17.
 # Notice texts still needed beyond the crate licenses: the egui font files (OFL-1.1 and
 # Ubuntu-font-1.0, in epaint_default_fonts) and SQLite (public domain, bundled by libsqlite3-sys).
 ab_glyph v0.2.33 | Apache-2.0
