@@ -458,7 +458,8 @@ export, copy or save did, or why it failed, shows right under these buttons.
 
 **Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
 **Flows** (the table), **Intercept** (with the number waiting, such as "Intercept · 3") and
-**Repeater**, **Findings**, **Map** and **Timeline** (see below). In the
+**Repeater**, **Findings**, **Map** and **Timeline**, plus **Compare** while a comparison is open
+(see below). In the
 Intercept view switch **Intercept** on (the device must be running, and only traffic through the
 proxy can be paused): matching requests then wait in the queue instead of going on, each row saying
 what it is, the app and when it goes on by itself ("→ GET host/path · app · forwards in 1:32", a
@@ -571,6 +572,31 @@ at most 4 at once per window and at least 250 ms between a window's sends ("Wait
 sends"), request bodies up to 1 MiB, responses kept up to 4 MiB (older bodies in a tab's history are let
 go past 8 MiB; the flow keeps them). Tabs live in memory only: they are gone when the window closes or
 the app quits, which also cancels their sends.
+
+**Compare two requests.** In the Flows table choose exactly two rows (⌘/Ctrl-click the second),
+right-click one of them and choose **Compare**; in a Repeater tab, **Compare with previous** (next
+to **Copy as cURL**) compares the response of the send shown with the one before it (both must have
+been answered). **Compare** then appears in the strip at the top of the Traffic tab while the
+comparison is open. Each side is compared as text: for a flow its request line (method and URL) and
+headers, its body, the status and response headers and its body (the first 1 MiB of each body, gzip
+and deflate decoded); for a Repeater send its status line, headers and the body as shown. A binary
+body is one line, "[binary body: N bytes, sha256 …]", so two binary bodies compare equal only when
+their hashes do; a body that can't be read says so. Everything is made plain first (control
+characters become visible symbols). The older flow (or the earlier send) is the first side, marked
+**−**, the other the second, marked **+**; lines only in the first start with **−** and lines only
+in the second with **+** (red and green repeat it), with the line numbers of each side.
+
+| Option | Default | What it does |
+|---|---|---|
+| Pretty JSON | on | Indents a body that starts with `{` or `[` before comparing, so a change in one field shows as one line. Turning it off compares the bodies as sent |
+| ◀ ▶ | — | Walk the changes ("Change 2 of 5"); the list scrolls to the one shown |
+| Back | — | Closes the comparison and returns to Flows or the Repeater |
+
+From 640 points of panel width the two sides show side by side (removed lines next to the added
+lines that replace them, the two columns scrolling together, each also sideways); a narrower panel
+shows one unified list. The comparison runs in the background, so the window never waits; at most
+20,000 lines a side and 5,000 changed lines are compared ("Too different to compare line by line"
+beyond, with both sizes).
 
 **Find weak spots in an app's traffic (Findings).** Every completed flow of the traffic shown (live
 or an opened session) is checked once in the background by passive checks: they only read the URL,

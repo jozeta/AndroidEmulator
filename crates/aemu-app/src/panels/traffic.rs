@@ -9,6 +9,7 @@
 
 use super::capture::CaptureView;
 use super::certs::{CertSection, DeviceFacts};
+use super::compare::{CompareAction, CompareSource, CompareView};
 use super::endpoints::{EndpointsAction, EndpointsView};
 use super::findings::{FindingsAction, FindingsView};
 use super::inspector::{
@@ -56,6 +57,8 @@ pub const NOTHING_TO_CLEAR: &str = "No traffic recorded";
 pub const NOT_RUNNING: &str = "Start the device to use the proxy";
 /// The flow row menu entry that opens Logcat around a request.
 pub const LOGCAT_AROUND: &str = "Show Logcat around this";
+/// The row menu entry that compares the two flows chosen.
+pub const COMPARE: &str = "Compare";
 /// The proxy switch while a switch is under way.
 pub const PROXY_WAIT: &str = "Switching the proxy…";
 /// The QUIC switch while the proxy is off.
@@ -619,10 +622,9 @@ fn columns_menu(ui: &mut Ui, on: &[usize]) -> Option<ColAction> {
     action
 }
 
-/// The views of the Traffic tab (the strip at its top). Only those in
-/// [`TrafficMode::SHOWN`] are offered; the others come with their tasks.
+/// The views of the Traffic tab (the strip at its top): those in
+/// [`TrafficMode::SHOWN`], and Compare while a comparison is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Compare comes with its task.
 pub enum TrafficMode {
     #[default]
     Flows,
@@ -669,7 +671,7 @@ impl TrafficMode {
             TrafficMode::Timeline => {
                 "One app's requests and its app events from Logcat, in time order"
             }
-            _ => "",
+            TrafficMode::Compare => "Two requests or responses compared, line by line",
         }
     }
 }
@@ -752,6 +754,7 @@ enum RowAction {
     PauseLike,
     SendToRepeater,
     LogcatAround,
+    Compare,
 }
 
 #[derive(Debug)]
@@ -895,6 +898,10 @@ pub struct TrafficView {
     timeline_request: Option<TimelineAction>,
     /// "Show Logcat around this" was picked on this flow (the panel does it).
     logcat_around: Option<FlowSummary>,
+    /// The comparison open (Compare is in the strip while there is one).
+    compare: Option<CompareView>,
+    /// The view Back returns to from Compare.
+    compare_back: TrafficMode,
 }
 
 /// What the table knows from the core: the body search (a row whose
@@ -1054,6 +1061,8 @@ impl Default for TrafficView {
             timeline: TimelineView::default(),
             timeline_request: None,
             logcat_around: None,
+            compare: None,
+            compare_back: TrafficMode::Flows,
         }
     }
 }
@@ -1064,9 +1073,72 @@ impl TrafficView {
         self.mode
     }
 
-    /// Shows view `m`.
+    /// Shows view `m` (Compare only while a comparison is open).
     pub fn set_mode(&mut self, m: TrafficMode) {
+        if m == TrafficMode::Compare && self.compare.is_none() {
+            return;
+        }
         self.mode = m;
+    }
+
+    /// The views the strip offers now.
+    pub fn strip_modes(&self) -> Vec<TrafficMode> {
+        let mut modes = TrafficMode::SHOWN.to_vec();
+        if self.compare.is_some() {
+            modes.push(TrafficMode::Compare);
+        }
+        modes
+    }
+
+    /// The two flows chosen, the older first, when exactly two are (both
+    /// rows of the store shown).
+    pub fn compare_pair(&self) -> Option<(FlowId, FlowId)> {
+        let mut ids = self.selected.iter().copied();
+        match (ids.next(), ids.next(), ids.next()) {
+            (Some(a), Some(b), None) if self.row_of(a).is_some() && self.row_of(b).is_some() => {
+                Some((a.min(b), a.max(b)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The row of flow `id`, if it is shown.
+    fn row_of(&self, id: FlowId) -> Option<&FlowSummary> {
+        self.rows.iter().find(|r| r.id == id)
+    }
+
+    /// Compare: the two flows chosen open in the Compare view; `false`
+    /// unless exactly two are chosen.
+    pub fn compare_selected(&mut self) -> bool {
+        let (Some((a, b)), Some((store, _))) = (self.compare_pair(), self.source.clone()) else {
+            return false;
+        };
+        let title = |v: &TrafficView, id: FlowId| {
+            v.row_of(id).map_or_else(String::new, |r| {
+                format!("Flow {}: {} {}", id.0, r.method, r.url())
+            })
+        };
+        let titles = [title(self, a), title(self, b)];
+        self.open_compare(
+            CompareView::new(titles, CompareSource::Flows { store, a, b }),
+            TrafficMode::Flows,
+        );
+        true
+    }
+
+    /// Opens `view` in Compare (replacing one open); Back returns to `back`.
+    pub fn open_compare(&mut self, view: CompareView, back: TrafficMode) {
+        self.compare = Some(view);
+        self.compare_back = back;
+        self.set_mode(TrafficMode::Compare);
+    }
+
+    /// Back: the comparison closes and the view it came from shows.
+    pub fn close_compare(&mut self) {
+        self.compare = None;
+        if self.mode == TrafficMode::Compare {
+            self.mode = self.compare_back;
+        }
     }
 
     /// Whether the Intercept view is on screen (drawn lately).
@@ -2414,6 +2486,20 @@ impl TrafficView {
                 Some(Err(why)) => self.say(false, &why),
                 None => {}
             }
+            if let Some(view) = self.repeater.take_compare() {
+                self.open_compare(view, TrafficMode::Repeater);
+            }
+            self.hand_off(ui, pick);
+            return;
+        }
+        if self.mode == TrafficMode::Compare {
+            let back = self
+                .compare
+                .as_mut()
+                .is_none_or(|c| c.ui(ui) == Some(CompareAction::Back));
+            if back {
+                self.close_compare();
+            }
             self.hand_off(ui, pick);
             return;
         }
@@ -2747,7 +2833,7 @@ impl TrafficView {
     /// The view strip at the top: Flows · Intercept (with what waits).
     fn strip(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            for m in TrafficMode::SHOWN {
+            for m in self.strip_modes() {
                 let label = match (m, self.intercept.waiting()) {
                     (TrafficMode::Intercept, n) if n > 0 => format!("{} · {n}", m.label()),
                     _ => m.label().to_string(),
@@ -3212,6 +3298,7 @@ impl TrafficView {
         let mut picked: Option<(RowAction, usize)> = None;
         // A saved session's rows aren't this device's live traffic.
         let live = self.source.as_ref().is_none_or(|(s, _)| !s.read_only());
+        let pair = self.compare_pair();
         let mut menu = |ui: &mut Ui, row: usize| {
             for (action, label) in [
                 (RowAction::CopyUrl, "Copy URL"),
@@ -3220,7 +3307,18 @@ impl TrafficView {
                 (RowAction::PauseLike, "Pause requests like this"),
                 (RowAction::SendToRepeater, SEND_TO_REPEATER),
                 (RowAction::LogcatAround, LOGCAT_AROUND),
+                (RowAction::Compare, COMPARE),
             ] {
+                // Compare: on one of exactly two rows chosen.
+                if action == RowAction::Compare
+                    && !pair.is_some_and(|(a, b)| {
+                        shown
+                            .get(row)
+                            .is_some_and(|&i| rows[i].id == a || rows[i].id == b)
+                    })
+                {
+                    continue;
+                }
                 if action == RowAction::PauseLike && !live {
                     continue;
                 }
@@ -3307,6 +3405,9 @@ impl TrafficView {
                 }
                 RowAction::SendToRepeater => self.send_to_repeater(flow),
                 RowAction::LogcatAround => self.logcat_around = Some(self.rows[i].clone()),
+                RowAction::Compare => {
+                    self.compare_selected();
+                }
             }
         }
         self.column_action(col_action, out);
@@ -4687,6 +4788,47 @@ mod tests {
             assert!(help.contains(&format!("is:{v}")), "is:{v} in {help}");
         }
         assert!(help.contains("-host:google.com"));
+    }
+
+    #[test]
+    fn compare_needs_exactly_two_selected() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = Arc::new(store(&dir, 100));
+        let a = begin(&s, "d", "a.test", 1);
+        s.respond(a, 200, vec![]);
+        let b = begin(&s, "d", "b.test", 2);
+        s.respond(b, 404, vec![]);
+        begin(&s, "d", "c.test", 3);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        let shown = v.visible("d");
+        assert_eq!(v.compare_pair(), None);
+        v.click_row(&shown, 0, Modifiers::NONE);
+        assert_eq!(v.compare_pair(), None, "one row");
+        assert!(!v.compare_selected());
+        assert_eq!(v.mode(), TrafficMode::Flows);
+        v.click_row(&shown, 1, Modifiers::COMMAND);
+        v.click_row(&shown, 2, Modifiers::COMMAND);
+        assert_eq!(v.compare_pair(), None, "three rows");
+        v.click_row(&shown, 2, Modifiers::COMMAND);
+        let pair = v.compare_pair().expect("two rows");
+        // The older flow is the first side.
+        assert!(pair.0 < pair.1);
+        assert!(!v.strip_modes().contains(&TrafficMode::Compare));
+        assert!(v.compare_selected());
+        assert_eq!(v.mode(), TrafficMode::Compare);
+        // Compare is in the strip while it is open.
+        assert!(v.strip_modes().contains(&TrafficMode::Compare));
+        let c = v.compare.as_mut().expect("open");
+        c.wait();
+        assert!(c.changes() >= 1);
+        v.close_compare();
+        assert_eq!(v.mode(), TrafficMode::Flows);
+        assert!(!v.strip_modes().contains(&TrafficMode::Compare));
+        // Without a comparison open, Compare can't be shown.
+        v.set_mode(TrafficMode::Compare);
+        assert_eq!(v.mode(), TrafficMode::Flows);
     }
 
     #[test]

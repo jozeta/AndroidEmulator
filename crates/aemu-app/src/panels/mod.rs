@@ -16,6 +16,7 @@ pub mod apps;
 pub mod capture;
 pub mod certs;
 pub mod clipboard;
+pub mod compare;
 pub mod context;
 pub mod database;
 pub mod endpoints;

@@ -12,6 +12,7 @@
 //! binary body shows only its size. The request fields hold the user's own
 //! text, shown only inside their text fields.
 
+use super::compare::{CompareSource, CompareView, ResponseCopy};
 use super::inspector::{is_http_request, is_text, plain_body};
 use super::intercept::{invisible_count, invisible_note};
 use super::rawedit::RawEditor;
@@ -26,6 +27,7 @@ use aemu_core::{
 };
 use egui::{Button, Id, Key, Label, Modifiers, RichText, ScrollArea, TextEdit, Ui, vec2};
 use std::fmt;
+use std::sync::Arc;
 
 /// Tabs per window at most.
 pub const MAX_TABS: usize = 20;
@@ -45,6 +47,8 @@ pub const NOT_SENT: &str = "Send the request to see the server's response here."
 pub const WAITING: &str = "Waiting for the server…";
 /// A send cancelled by the user.
 pub const CANCELLED: &str = "Cancelled (the server may have received it)";
+/// The button that compares the send shown with the one before.
+pub const COMPARE_PREVIOUS: &str = "Compare with previous";
 /// The Target field's hint.
 pub const TARGET_HINT: &str = "https://api.example.com";
 /// The head of a new tab.
@@ -146,6 +150,8 @@ pub struct RepeaterTab {
     /// The request as the tab opened (closing an unchanged, never-sent
     /// tab doesn't ask).
     opened: RepeaterRequest,
+    /// "Compare with previous" was clicked (the view opens it).
+    compare_asked: bool,
 }
 
 /// Lengths only: the request may hold credentials.
@@ -200,6 +206,7 @@ impl RepeaterTab {
             history: Vec::new(),
             at: None,
             view: None,
+            compare_asked: false,
             opened: RepeaterRequest {
                 target: String::new(),
                 head: String::new(),
@@ -399,6 +406,40 @@ impl RepeaterTab {
                 s.body_dropped = true;
             }
         }
+    }
+
+    /// Compare with previous: the response of the send shown against the
+    /// one before, when both were answered.
+    pub fn compare_previous(&self) -> Option<CompareView> {
+        let at = self.at?;
+        let before = at.checked_sub(1)?;
+        let side = |i: usize| -> Option<(String, Arc<ResponseCopy>)> {
+            let sent = self.history.get(i)?;
+            let Outcome::Answered(r) = &sent.outcome else {
+                return None;
+            };
+            // The body as shown: decoded when it was; an older body let go
+            // is said in the title.
+            let body = match &r.decoded {
+                _ if sent.body_dropped => Vec::new(),
+                BodyDecoding::Decoded { body, .. } => body.clone(),
+                _ => r.body.clone(),
+            };
+            let mut title = format!("{} · send {}", self.name, i + 1);
+            if sent.body_dropped {
+                title.push_str(" (body not kept)");
+            }
+            let copy = ResponseCopy {
+                head: r.head.clone(),
+                body,
+            };
+            Some((title, Arc::new(copy)))
+        };
+        let ((ta, a), (tb, b)) = (side(before)?, side(at)?);
+        Some(CompareView::new(
+            [ta, tb],
+            CompareSource::Responses { a, b },
+        ))
     }
 
     /// Uses a text body instead of the stored one.
@@ -607,6 +648,9 @@ pub struct RepeaterView {
     curl: Option<CurlParts>,
     /// The tab whose close waits for an answer.
     closing: Option<u64>,
+    /// "Compare with previous" made this comparison (the Traffic tab
+    /// opens it).
+    compare: Option<CompareView>,
     /// The last send's token (each send has its own).
     sends: u64,
 }
@@ -625,6 +669,11 @@ impl RepeaterView {
     #[cfg(test)]
     pub fn open_tab_mut(&mut self) -> Option<&mut RepeaterTab> {
         self.tabs.get_mut(self.open)
+    }
+
+    /// The comparison "Compare with previous" made (once).
+    pub fn take_compare(&mut self) -> Option<CompareView> {
+        self.compare.take()
     }
 
     /// The request whose "Copy as cURL" was clicked (once): built from
@@ -784,6 +833,9 @@ impl RepeaterView {
         };
         if let Some(parts) = tab_ui(ui, window, t, &mut self.sends, out) {
             self.curl = Some(parts);
+        }
+        if std::mem::take(&mut t.compare_asked) {
+            self.compare = t.compare_previous();
         }
     }
 
@@ -1066,6 +1118,20 @@ fn response_ui(ui: &mut Ui, window: &str, t: &mut RepeaterTab) -> Option<CurlPar
                 .clicked()
         {
             curl = Some(curl_parts(&sent.request, sent.stored_len));
+        }
+        let answered = |i: usize| {
+            t.history
+                .get(i)
+                .is_some_and(|s| matches!(s.outcome, Outcome::Answered(_)))
+        };
+        let can_compare = !t.busy && at > 0 && answered(at) && answered(at - 1);
+        if ui
+            .add_enabled(can_compare, Button::new(COMPARE_PREVIOUS))
+            .on_hover_text("Compare this response with the one of the send before")
+            .on_disabled_hover_text("Needs this send and the one before it answered")
+            .clicked()
+        {
+            t.compare_asked = true;
         }
     });
     match step {
@@ -1592,6 +1658,30 @@ mod tests {
             shown.iter().any(|s| s.contains("didn't answer in time")),
             "{shown:?}"
         );
+    }
+
+    #[test]
+    fn compare_with_previous_uses_the_send_shown_and_the_one_before() {
+        let mut v = RepeaterView::default();
+        v.new_tab().unwrap();
+        v.open_tab_mut().unwrap().target = "https://api.test".into();
+        send_and_answer(&mut v, Ok(response("HTTP/1.1 200 OK", b"{\"n\":1}")));
+        // One send: nothing to compare with.
+        assert!(v.open_tab().unwrap().compare_previous().is_none());
+        let shown = texts(&mut v);
+        assert!(shown.contains(&COMPARE_PREVIOUS.to_owned()), "{shown:?}");
+        send_and_answer(&mut v, Ok(response("HTTP/1.1 500 Oops", b"{\"n\":2}")));
+        let mut c = v.open_tab().unwrap().compare_previous().expect("two sends");
+        c.wait();
+        assert_eq!(c.changes(), 2, "the status line and the body");
+        // The button asks the Traffic tab to open it.
+        let ctx = egui::Context::default();
+        pass(&ctx, &mut v);
+        assert!(v.take_compare().is_none(), "not clicked");
+        v.open_tab_mut().unwrap().compare_asked = true;
+        pass(&ctx, &mut v);
+        assert!(v.take_compare().is_some());
+        assert!(v.take_compare().is_none(), "once");
     }
 
     #[test]

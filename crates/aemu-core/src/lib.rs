@@ -17,6 +17,7 @@ mod commands;
 mod components;
 mod content;
 mod devices;
+mod diff;
 mod endpoints;
 mod findings;
 mod flowquery;
@@ -79,7 +80,7 @@ pub use aemu_sdk::{
     Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
     UserError,
 };
-pub use analysis::ANALYSIS_BODY;
+pub use analysis::{ANALYSIS_BODY, AnalysisBody};
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
 pub use capture::{CaptureCommand, CaptureFile, capture_path};
 pub use capture_record::PcapRecording;
@@ -87,6 +88,10 @@ pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use chrome_fix::{CHROME_FIX_FOREIGN, CHROME_FIX_NEEDS_ROOT, CHROME_FIX_RESTART};
 pub use commands::Command;
 pub use content::Content;
+pub use diff::{
+    Diff, DiffLine, DiffOp, MAX_DIFF_EDITS, MAX_DIFF_LINES, flow_text, line_diff, response_text,
+    stored_flow_text,
+};
 pub use endpoints::{
     AppNode, EndpointMap, HostNode, MAX_HOSTS, MAX_TEMPLATES, MethodNode, PathNode, build_map,
     build_map_where, is_id_segment, map_list, map_markdown, method_facts, template_path,

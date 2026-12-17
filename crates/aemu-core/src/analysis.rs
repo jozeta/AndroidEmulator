@@ -22,7 +22,7 @@ pub(crate) const NOT_STORED: &str = "no longer stored";
 
 /// A body as analysis sees it: at most [`ANALYSIS_BODY`] bytes, decoded.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum AnalysisBody {
+pub enum AnalysisBody {
     /// No body.
     Empty,
     /// Valid UTF-8.
