@@ -18,7 +18,10 @@ pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 
 /// Most strings one string pool may hold.
 pub const MAX_STRINGS: usize = 500_000;
-/// Longest string kept, in characters; longer ones are cut.
+/// Longest string kept; longer ones are cut. Counted in characters for UTF-8
+/// pools and in UTF-16 code units for UTF-16 pools (a surrogate pair split
+/// by the cut ends in U+FFFD), so a kept string has at most this many
+/// characters.
 pub const MAX_STRING_CHARS: usize = 65_536;
 /// Most elements one binary XML document may hold.
 pub const MAX_ELEMENTS: usize = 200_000;

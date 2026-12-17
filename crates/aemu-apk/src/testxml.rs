@@ -238,7 +238,7 @@ fn node(out: &mut Vec<u8>, kind: u16, ext: &[u32]) {
     node_raw(out, kind, &bytes);
 }
 
-fn node_raw(out: &mut Vec<u8>, kind: u16, ext: &[u8]) {
+pub(crate) fn node_raw(out: &mut Vec<u8>, kind: u16, ext: &[u8]) {
     out.extend_from_slice(&kind.to_le_bytes());
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(&((16 + ext.len()) as u32).to_le_bytes());
