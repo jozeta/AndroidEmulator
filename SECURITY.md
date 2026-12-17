@@ -38,6 +38,12 @@ Only the latest version on the `main` branch receives security fixes.
   Clone never copies `console_out/`. The same holds for screen recordings written there.
 - The proxy notes under `proxy/` (owner-only): the `http_proxy` value the app set on each device,
   so a crash can be cleaned up without touching a proxy the user set.
+- Frida's server token (1.2.0): whoever holds it, and can reach the device's loopback, can inject
+  code as root into every app on that device. It lives in memory only (a fresh one per server
+  start) and leaves the app only through **Use with my tools** (see below).
+- Frida traces (1.2.0): the API calls recorded from an app, in memory and, when the user chooses,
+  in saved sessions. They hold no secret values by design (see below), but their arguments (file
+  paths, URLs, preference keys, intent actions) can still be personal data.
 
 ### Private keys in the key folder
 
@@ -130,7 +136,12 @@ name (kept within 64 characters); the full name stays in the list.
 - Everything the proxy sees: requests from the device's apps and responses from servers (headers,
   bodies, URLs, TLS handshakes), and the upstream servers and upstream proxy themselves.
 - Pcap and pcapng files (`aemu-capture` reads them as hostile: capped, no indexing).
-- Traffic session files (`.aemutraffic`) a user opens, which may come from anyone.
+- Traffic session files (`.aemutraffic`) a user opens, which may come from anyone, including
+  their `traces/` attachments (1.2.0).
+- APKs pulled from a device or picked on this computer for **App analysis** (1.2.0): the zip, its
+  signing block, the binary XML manifest, `resources.arsc` and network security config files.
+- Frida downloads from GitHub's release hosts (1.2.0), and everything `frida-inject` prints: the
+  traced app controls the arguments and return values, and can print anything to the console.
 
 Streamed output (Logcat, shell) is flow-controlled: above 20,000 lines waiting for the window, new lines are dropped and counted.
 Device strings (process names, file names, link targets, log text, error details) are made plain when they arrive: control characters become visible symbols, and invisible direction marks, zero-width characters, soft hyphens, tag characters and the Unicode line and paragraph separators are dropped. Folder listings are requested with `ls -lab`, which escapes line breaks in names.
@@ -177,12 +188,23 @@ Bounded buffers (every untrusted stream or result has a cap; past it the data is
 - Parsers: `dumpsys package` 2 MiB; file viewer 4 MiB read, JSON 16 MiB in, 128 deep, 32 MiB out; secret search 2,000 findings, 1 MiB output, 60 seconds; processes 500 open files and 200 ports per detail, 5000 tree rows, 64 levels.
 - SQLite: a copy of at most 256 MiB, 30 seconds without data, a 5-second statement limit, 100 rows a page, row and cell caps.
 - Text and history: transcripts 16 MiB; saved text 64 MiB; command history 500 lines of 4 KiB, 256 KiB in all; Shell search 5000 matches and 50 million comparisons.
+- App analysis (1.2.0): an APK 1 GiB, at most 32 APK files and 1 GiB together per app, 2 analyses at once, 120 seconds each; a zip directory 16 MiB and 100,000 entries; the manifest 8 MiB, `resources.arsc` 64 MiB, a network security config 1 MiB; 500,000 strings of at most 65,536 characters, 200,000 elements, 64 levels, 256 attributes per element; 2,000 uses-permissions, 500 defined permissions, 10,000 components, 64 intent-filters per component, 500 domain configs; the manifest text 2 MiB; 32 cached reports.
+- Frida (1.2.0): a download's size and SHA-256 pinned, an unpacked binary 256 MiB (the xz decoder limited to 64 MiB of memory); output lines 64 KiB, 500 lines a second per run on the host, 200 events a second from the script; trace arguments 256 characters, 8 per call; 20,000 calls and 16 MiB per trace, 8 traces per device; 4 runs per device; error texts 1 KiB, log lines 4 KiB.
+- Sessions with traces (1.2.0): 32 attachments, 16 MiB each, 256 MiB together, lines 64 KiB, metadata 4 KiB.
 
 ### Trust boundaries
 
 - Device and app: whatever runs inside the emulated device can produce any output, so the app
   never trusts it.
-- Google's host and app: only Google's SDK host is contacted; its files are verified before use.
+- Google's host and app: only Google's SDK host is contacted for Google's components; its files
+  are verified before use.
+- GitHub and app (1.2.0): Frida's two device binaries come from
+  `https://github.com/frida/frida/releases/download/<pinned version>/`, redirected only to
+  `release-assets.githubusercontent.com` or `objects.githubusercontent.com`. The app trusts the
+  SHA-256 pinned in its own code, not GitHub: a changed file is refused. The app never calls
+  `api.github.com`.
+- Apps on a Research device and Frida's server: every app on the device can reach the device's own
+  127.0.0.1, so the server always needs the token (see below).
 - Proxy listeners and other local users: each listener is on 127.0.0.1, but on a shared computer
   any other local user can connect to it while it runs, and it is then an **open forward proxy**
   for them (it fetches any public address and records the flow in this user's store). This is an
@@ -373,7 +395,9 @@ add ways to hold, change and send traffic. The rules below hold for all of them.
 - **Held traffic and how it leaves.** Intercept is per device, off at every start and never saved
   on. A held request or response (after the destination policy has passed it, never a CONNECT, a
   check host or a raw tunnel) leaves in one of four ways: your **Forward** (with your edits),
-  **Forward all**, **Drop** (the device gets a 502), or by itself unchanged after 1 to 4 minutes
+  **Forward all** or switching Intercept off (from 1.2.0 each item with the edits made to it,
+  checked as Forward checks them; one that fails the check goes on unchanged and is counted),
+  **Drop** (the device gets a 502), or by itself unchanged after 1 to 4 minutes
   (default 2). Turning the proxy off, closing the device window, stopping the device and quitting
   the app each forward everything held unchanged first, so a device never keeps waiting on a held
   item. At most 64 items are held per device; beyond that requests go on without pausing and are
@@ -420,6 +444,99 @@ add ways to hold, change and send traffic. The rules below hold for all of them.
   1 MiB of a body (gzip and deflate decoded in memory, never written back) on a worker thread, and
   an unreadable body never matches. Compare reads at most 20,000 lines per side; the endpoint map
   keeps 2,000 hosts and 20,000 path templates. All of it is shown as plain text.
+
+### App analysis and Frida (1.2.0)
+
+**APKs are hostile input.** `aemu-apk` reads the zip, the signing block, the binary XML, the
+resource table and network security configs itself, with `#![forbid(unsafe_code)]` and
+`clippy::indexing_slicing` denied: every offset and count is checked against the bytes left before
+anything is allocated, the element tree is built with an explicit stack (no recursion over input),
+and the caps under "Bounded buffers" hold. Its zip reader follows Android's own rules (an entry
+Android would inflate is inflated, CRC and sizes checked, duplicate names refused, the local header
+must match the directory), so the report reads the file Android installs; odd names are counted,
+never used as paths. Tests feed seeded random bytes, every truncation of a valid file and random
+element trees to the parsers, and none may panic. The report errs toward exposure: when a cap, an
+unresolvable reference or a damaged part leaves something unchecked, it says **Incomplete** and
+shows the most exposed reading (a value that differs by device configuration shows its most
+exposed form; a network security config that can't be read fully counts as trusting user
+certificates, allowing cleartext and pinning nothing). APKs from a device are pulled (paths from
+`pm path` must lie under the known app and system folders) into `<data>/tmp/apk-<random>/` (0700),
+parsed on a worker and removed afterwards, also after a time-out; leftovers are swept at the next
+start. Everything shown is plain text with control and direction characters made visible; a copied
+name is the made-plain form.
+
+**Frida downloads.** Frida is offered only from the Frida tab, after the user has read and accepted
+its license (wxWindows Library Licence 3.1, shown in full). The version, each file's size and its
+SHA-256 are pinned in code (`aemu-sdk` `frida.rs`; Frida publishes no checksums or signatures, so
+the digests were copied from GitHub's release metadata when the version was pinned). The download
+is HTTPS only, from the pinned release folder, with redirects only to GitHub's two asset hosts
+(plain HTTPS, no port or user info, at most 5); the SHA-256 of the `.xz` is checked before it is
+unpacked, the output name is fixed by the app, the decoder's memory and output are capped, and the
+result must be a 64-bit little-endian ELF executable for the device's CPU (AArch64 or x86-64)
+before it reaches the SDK folder. A Frida package path can come only from the app's own Frida
+source, compared without regard to case. Nothing from Frida is bundled.
+
+**Root processes on the device.** Research devices only. The binaries go to
+`/data/local/tmp/aemu-frida/<version>/` as `aemu-fs` (frida-server) and `aemu-fi` (frida-inject),
+names apps don't commonly look for. Before every use a fixed script refuses links, makes the
+folders root's own with mode 0700 and checks owner and mode with `stat`; after a push the file's
+SHA-256 on the device must match the host's (pushed once more, then refused). Every value reaches
+the device scripts as an argument after a placeholder `$0`, never inside the script text. Each run
+of our scripts pushes its script to `run/<id>.js`, makes it root's own with mode 0600 and checks it
+(`run_secure.sh`) before `frida-inject` reads it, and removes it when the run ends (`run_unlink.sh`
+when the run's pid file names another process; the pid file then stays for the next clean-up).
+Residual risk: `/data/local/tmp` itself belongs to the shell user, who could rename our root-owned
+folder and put one of their own in its place between our check and a later script's use; the
+scripts check for links at use time, not ownership again. Only the device's shell user (adb shell)
+can do this, not apps. Every Frida process ends with its device: the server's switch, **Stop** on a
+run, closing the window, stopping, restarting or losing the device and quitting the app each kill
+the device-side pid (`kill`, then `kill -9` after 3 seconds; at quit bounded to 3 seconds per
+device), and a start that a window close overtakes stops its own server. After a crash of the app,
+the next start of a Research device with Frida installed reads the stale pid files and stops our
+server and runs. Nothing restarts by itself. **Unpin and restart** and **Start the app** force-stop
+the app first; both are explicit clicks.
+
+**The server token.** Every app on the device can reach its 127.0.0.1, so a server without a token
+would let any app inject code as root. The server always runs with `--token` (32 hex digits from
+the OS's cryptographic generator, new for every start) on a random port of the device's
+127.0.0.1, and the app forwards nothing to the computer. The token goes to the device on adb's
+standard input, never on the computer's adb command line; on the device it is on frida-server's own
+command line (it takes it nowhere else), which root and the shell user can read but apps can't
+(`/proc` is mounted `hidepid` for apps). It is held in a redacting, zeroizing type and is never
+shown on screen, in an event's `Debug` output or in a log (a test searches every event and the
+captured log for it). It leaves the app only through **Use with my tools…**: after a confirmation
+("Anyone with this token and access to this device can control every app on it.") the `adb
+forward` command and the token are copied to the clipboard. From there any program of the user's
+can read them, as with any clipboard text.
+
+**What injected scripts may send.** The scripts are the app's own (`aemu-frida/js/`), packed into
+Frida's bundle format by our code with the vendored, unmodified `frida-java-bridge` 7.1.0 (its files
+are checked against a SHA-256 list); nothing is downloaded or `eval`'d, and no script registers
+classes. They send names, sizes and shapes, never secret values: Crypto sends algorithms, modes and
+lengths, never key, IV or data bytes; Prefs sends keys and the type and length of values; Intents
+send the action, component, data scheme and host and the extra keys, never extra values; the
+bypass reports which check it bypassed and the host. Other string arguments are cut to 256
+characters. Static tests check that `crypto.js` sends only names and lengths and that no script
+uses `registerClass`, `eval(` or `Function(`. The traced app still controls what it passes, so an
+argument can hold a secret or personal data it chose to put there (a file path, a URL with a
+token). Only a JSON `send` object carrying our marker is an event; anything printed to the console
+is a log line, even when it looks like an event. Lines are capped and rate-limited, the drops
+counted, and everything is shown as plain text.
+
+**Traces in session files.** Traces are saved in a session (`.aemutraffic` format 3, `traces/`)
+only when **Include Frida traces** is ticked, and they are saved as recorded: there is no "without
+credentials" mode for sessions (only HAR exports have one). Treat a session file with traces as
+sensitive, like the flows in it. Opening a session reads its traces as hostile input: entry names
+must be `[a-z0-9-]` of at most 64 characters, the caps under "Bounded buffers" hold (an attachment
+over a cap is refused, a long or damaged line is skipped and counted), and they are shown read-only
+under **From <file>** until the session is closed. Formats 1 and 2 still open; format 4 and later
+are refused with the version named. A session without traces is still written as format 2.
+
+**TLS rejections' likely reason.** The reason is a guess from the device's trust status and the
+app's manifest, and it never claims a safer reading than Android enforces: it is read from the
+merged, most exposed network security config with Android's targetSdk defaults, and an incomplete
+report counts as trusting user certificates and pinning nothing. Unpinning changes the app on the
+device only while its run lasts.
 
 ### What the app changes inside a device
 
@@ -483,6 +600,12 @@ Research devices only (Play Store devices have no root and are never changed thi
   when its real path is exactly that path, then removes the two files by relative name: when any
   part of the way is a link (Chrome's own user owns the folders) nothing is removed, and nothing
   is removed through a link.
+- **Frida's files and processes** (1.2.0, only after the user downloads Frida and uses it on that
+  device): `/data/local/tmp/aemu-frida/` (root-owned, 0700) with the binaries, the server's working
+  folder `srv/` and `run/` (pid files and each run's script, 0600, removed when the run ends). The
+  binaries stay in the device's data (they survive reboots and snapshots keep them) until the
+  device is deleted or wiped; the server and runs never outlive the device's run (see App analysis
+  and Frida above).
 
 ### Network path and captures
 
@@ -512,3 +635,6 @@ are wiped on drop.
   shared computer. The emulator's gRPC always needs a token; adb and the proxy have none.
 - A CA private key leaving its file (a PKCS#12 export, a backup of the data folder, or any program
   running as the user).
+- Frida's server on a device: root code injection for whoever has the token and reaches the
+  device's loopback; the token stays off screen and out of logs, and the server runs only while the
+  user keeps it on.

@@ -6,60 +6,46 @@ Android Studio, no Java), creates phone and tablet devices with or without Googl
 security toolbox: HTTPS interception with certificate management, a traffic inspector, packet
 capture, root shell, Frida and API call recording.
 
-**Version:** 1.1.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
-(researcher tools), M3a (traffic and certificates) and M3b (traffic power tools) are implemented; the
-rest of the security toolbox (Frida, assessment workspace) comes in later milestones. Started
+**Version:** 1.2.0 · **Status:** milestones M1 (emulator manager), M2 (developer tools), M2b
+(researcher tools), M3a (traffic and certificates), M3b (traffic power tools) and M4 (app analysis
+and Frida) are implemented; the assessment workspace (M5) comes in a later milestone. Started
 2026-12-14.
 
 > M1 passed a live end-to-end run on macOS (Apple Silicon, Android 16 Research device); the live
-> run of M2, M2b, M3a and M3b on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
+> run of M2, M2b, M3a, M3b and M4 on macOS is still to be done. Windows is untested and there are no installers yet. Design: [docs/superpowers/specs/2026-12-14-androidemulator-design.md](docs/superpowers/specs/2026-12-14-androidemulator-design.md).
 
 ## What's new
 
-### Unreleased (milestone M4: app analysis)
+### 1.2.0 (2026-12-17, milestone M4: app analysis and Frida)
 
-- The Apps tab reads an app's APK: **App analysis** in the detail view shows the manifest, permissions
-  by class, exported components and package facts, and **Analyze an APK file...** does the same for a
-  file on this computer. See "Read an app's manifest and permissions" under How to.
-- A **Frida** tab on Research devices: download Frida 17.32.1 after accepting its license, run its
-  server (with "Use with my tools" for your own Frida), **Unpin and restart** an app to bypass
-  certificate pinning, and **Trace…** its Crypto, File, Network, Intents, Prefs and WebView calls into
-  a filterable trace view that can be saved with a traffic session. See "Download Frida", "Bypass
-  certificate pinning" and "Trace an app's API calls" under How to.
+- **App analysis:** the Apps tab reads an app's APK. **App analysis** in the detail view shows the
+  manifest, permissions by class (dangerous, signature, normal, custom, another app's), exported
+  components (marked **Unprotected** where nothing guards them) and package facts, and **Analyze an
+  APK file...** does the same for a file on this computer. See "Read an app's manifest and
+  permissions" under How to.
+- **Frida** (Research devices): download the pinned Frida 17.32.1 after accepting its license, run
+  its server with a token (and "Use with my tools" for your own Frida), **Unpin and restart** an app
+  to bypass certificate pinning, and **Trace…** its Crypto, File, Network, Intents, Prefs and WebView
+  calls into a filterable trace view that can be saved with a traffic session. See "Download Frida",
+  "Bypass certificate pinning" and "Trace an app's API calls" under How to.
 - **TLS rejections** in the Traffic tab: the apps that refuse the proxy's certificate, grouped by
   app with the likely reason (certificate not installed, user certificates not trusted, likely
   pinning), **Show flows**, and **Unpin and restart this app**, after which the card says whether
   the app's next connection works. See "From a TLS rejection to unpinning" under How to.
-
-### 1.1.0 (2026-12-17, milestone M3b: traffic power tools)
-
-- **Intercept:** hold requests (and, if you choose, responses) before they leave or reach the
-  device, edit the head and a text body, then **Forward**, **Drop** or **Forward all**. A "Pause only
-  when" filter, static files skipped, and anything left waiting goes on by itself after 2 minutes.
-  Intercept is off at every start and releases everything when the proxy, the device or the app stops.
-- **Match & Replace:** ordered rules on request and response start lines, headers and text bodies
-  (literal or regex), five presets, a live tester on the selected flow, and an off switch that
-  starts off every time.
-- **Repeater and Intruder-lite:** send a flow again, edit and resend, compare with the previous
-  send; mark positions with **§** and send payloads (a list, numbers or a file) at 2 requests a
-  second, after a consent that names the target. Sends are refused for hosts the proxy refuses.
-  Repeater sends are recorded as flows (↻, `is:sent`); Intruder requests are not.
-- **Search and findings:** the filter's `body:`, `header:`, `req:` and `res:` keys search messages
-  in the background; passive **Findings** per app (secrets, cleartext, tokens and credentials in
-  URLs, JWTs, verbose errors, cookie flags, CORS, cacheable sensitive answers, open bucket listings
-  and Firebase databases, open redirects, internal addresses, HTML security headers, mixed content,
-  GraphQL) and the **technologies** seen (web servers, CDNs, frameworks, backends, CMSs, SDKs) with
-  a Markdown report that holds no secret values.
-- **Endpoint map, Timeline and Compare:** endpoints grouped with `{id}` folding, Traffic and Logcat
-  jumps in both directions around a request or a crash, and a line-by-line comparison of two flows.
-- **WebSockets and HTTP/2:** `ws://` and `wss://` work through the proxy with a **Messages** tab;
-  the inspector shows an HTTP/2 tab (pseudo-headers, trailers, same-connection requests).
-- **Changed:** Chrome on Research devices now trusts the proxy through the user store; `scheme:https`
-  no longer matches WebSocket flows (use `scheme:wss`).
+- **Traffic tab improvements:** a **⚑** Findings column with an explanation on hover and a count
+  badge on the Findings tab; thirteen more passive checks and the **technologies** seen (servers,
+  CDNs, frameworks, SDKs); an **✎** Edited column, with the changed text marked in red in the
+  inspector; each device window remembers its view settings, and plain CONNECT tunnels are hidden
+  by default; **Auto scroll** to the newest flow; **Forward all** and switching Intercept off now
+  send your edits; a **Filters and tools** panel; the Flows filter also narrows Findings, Map and
+  Timeline; clearer HTTP/2 and Map views.
+- **Changed:** a traffic session saved with Frida traces is format 3, which 1.1.0 can't open (it
+  says so); sessions without traces stay format 2.
 
 Known limits of this version are listed under [Known limits](#known-limits). Screenshots of the new
-views (Intercept, Repeater, Findings, Map, Compare and Messages) follow after the owner's live run
-on macOS; none are in this README yet.
+views (App analysis, the Frida tab, a trace, TLS rejections, and 1.1.0's Intercept, Repeater,
+Findings, Map, Compare and Messages) follow after the owner's live run on macOS; none are in this
+README yet.
 
 Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 
@@ -79,7 +65,7 @@ Older versions are listed in [CHANGELOG.md](CHANGELOG.md).
 | **M2b Researcher tools** | 0.3.0 | Logcat query bar with crash and secret detection, app details with permissions, app ops and backups, file viewer, secret search, SQLite browser, process details, Shell sessions with search, adb history and clipboard |
 | **M3a Traffic and certificates** | 1.0 | Built-in HTTPS proxy, CA identities (generate, install, verify, export, rotate, revoke), traffic list and request/response inspectors, filters, HAR and cURL export, packet capture |
 | **M3b Traffic power tools** | 1.1.0 (done) | Intercept, Match & Replace, Repeater and Intruder-lite, body search, findings, endpoint map, timeline, compare flows, WebSockets, HTTP/2 detail |
-| **M4 App analysis and Frida** | 1.2 | Manifest and permission analysis, package inspection, frida-server management, pinning bypass, API call recording |
+| **M4 App analysis and Frida** | 1.2.0 (done) | Manifest and permission analysis, package inspection, frida-server management, pinning bypass, API call recording |
 | **M5 Assessment workspace** | 1.3 | Saved test sessions: device, snapshot, certificate, proxy, scripts, traffic, traces and notes |
 
 ### Two kinds of device
@@ -150,10 +136,14 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Block QUIC when the proxy goes on (`[proxy]` `block_quic`) | `true` | Settings → Proxy. Research devices only (it needs root): blocks UDP 443 while the proxy is on, so apps use HTTPS through the proxy instead of QUIC. Each device's Traffic tab can switch it too. |
 | Traffic columns (`[traffic]` `columns`) | all columns | **Columns** in the Traffic tab's **Filters and tools** section (or a right-click on a column title). Saved as the columns you hid (`no` and the name, such as `nokind`), so a column added in a later version shows by default; a list from an earlier version (the columns that were on) still works, with the new columns on. This is the shared choice, which every device follows until you change the columns in its own window (then they are that device's, see below). At least one stays on. **Reset columns** goes back to all; **Reset this device's view** forgets the device's own view settings. |
 | Traffic Filters and tools open (`[traffic]` `filters_open`) | `false` | Whether the Traffic tab's **Filters and tools** section is open; remembered from the tab. |
-| Per-device view settings (`ui/<device>.json`) | none | Not in the dialog: each device window remembers what you changed in it, also after a restart or a reboot of the computer. Only what you changed is saved: opening a window writes nothing, and everything you never touched follows the shared settings and the tabs' defaults. Kept once changed: the open tab; in Traffic the view (Flows, Intercept, Repeater, Findings, Map, Timeline, TLS rejections), the filter, **Filters and tools** open or shut, the columns you hid, the sort, **All devices**, the list and inspector split, **Auto scroll**, the inspector's tab and side, the Technologies sort, the Map's **Find a path** and the Timeline's app; in Logcat the query, level, wrap and buffers; in Apps the filter and **Show system apps**; in Processes the filter, sort, Tree and This app only; in Files the folder (checked again when used; if it is gone the tab starts in `/sdcard`), the sort and Columns. Written a second after a change, and at once when the window closes or the app quits (owner-only, written whole or not at all). The columns and **Filters and tools** open or shut follow `[traffic]` until you change them in that device's window; from then on they are the device's own (the change also becomes the shared choice for devices that have none). **Reset this device's view**, in the **Columns** menu, deletes the device's file and makes its columns and Filters panel follow `[traffic]` again; the rest stays as it is on screen for this run. A save that keeps failing is logged once. **Never saved:** whether Intercept or the Match & Replace rules are on (both start off every run), Remove HSTS, the Repeater tabs, flows, bodies, selections, device output or anything secret; Shell and adb only keep the command history above. Block QUIC is not a view setting (it is `[proxy]` `block_quic` and the device's live state). A damaged file or one over 256 KiB loads as the defaults and is kept as `<device>.json.bad`; deleting a device deletes its file, and cloning copies it. Column widths are not kept (egui keeps them only for the session). |
+| Per-device view settings (`ui/<device>.json`) | none | Not in the dialog: each device window remembers what you changed in it, also after a restart or a reboot of the computer. Only what you changed is saved: opening a window writes nothing, and everything you never touched follows the shared settings and the tabs' defaults. Kept once changed: the open tab; in Traffic the view (Flows, Intercept, Repeater, Findings, Map, Timeline, TLS rejections), the filter, **Filters and tools** open or shut, the columns you hid, the sort, **All devices**, the list and inspector split, **Auto scroll**, the inspector's tab and side, the Technologies sort, the Map's **Find a path** and the Timeline's app; in Logcat the query, level, wrap and buffers; in Apps the filter and **Show system apps**; in Processes the filter, sort, Tree and This app only; in Files the folder (checked again when used; if it is gone the tab starts in `/sdcard`), the sort and Columns; in Frida the trace filter, the presets and Start the app or Attach to it. Written a second after a change, and at once when the window closes or the app quits (owner-only, written whole or not at all). The columns and **Filters and tools** open or shut follow `[traffic]` until you change them in that device's window; from then on they are the device's own (the change also becomes the shared choice for devices that have none). **Reset this device's view**, in the **Columns** menu, deletes the device's file and makes its columns and Filters panel follow `[traffic]` again; the rest stays as it is on screen for this run. A save that keeps failing is logged once. **Never saved:** whether Intercept or the Match & Replace rules are on (both start off every run), Remove HSTS, the Repeater tabs, flows, bodies, selections, device output or anything secret; Shell and adb only keep the command history above. Block QUIC is not a view setting (it is `[proxy]` `block_quic` and the device's live state). A damaged file or one over 256 KiB loads as the defaults and is kept as `<device>.json.bad`; deleting a device deletes its file, and cloning copies it. Column widths are not kept (egui keeps them only for the session). |
 | Trust the proxy certificate after boot (`ca_installed` in the device's `aemu.toml`) | `false` | Set by **Install certificate**, **Re-apply** or turning the proxy on for a Research device; cleared by **Stop trusting on this device** and by revoking the identity it used. While set, the certificate is installed again after every boot of that device. Not copied by Clone. |
 | Where CA private keys are kept | the `keys/` folder | Not a setting: every private key is a file only your user can read (0600 in a 0700 folder on macOS; on Windows an access list that allows only your user, wherever the data folder is) in the data folder's `keys/` folder, so no Keychain password prompt appears. Version 1.0.0 kept them in the macOS Keychain or Windows Credential Manager: the first time such a key is needed the app moves it into `keys/` and deletes it from the Keychain (macOS may ask for your password that one last time: click **Allow** or **Always Allow**; if you deny it, nothing changes and the app asks again next time). Nothing is written to the Keychain any more. See [SECURITY.md](SECURITY.md). |
 | Chrome graphics fix (`chrome_fix` in the device's `aemu.toml`) | on (Research devices) | The library's **⋯** menu → **Chrome graphics fix (turn off Vulkan in Chrome)**, per device, also while it runs. Writes Chrome's command line `_ --disable-features=Vulkan` after every boot; off removes it again if unchanged. Play Store devices: off, "Needs root (Research devices)". See Troubleshooting. |
+| Frida version | 17.32.1, pinned | Not a setting: the app offers exactly this Frida release, with the size and SHA-256 of each file fixed in the app, and refuses anything else. A later version of the app may pin a newer one, which then shows as an update in Components. Downloaded only from the Frida tab after you accept its license; kept in the app's own SDK folder (`sdk/frida/…`) and copied to a device (root-owned, under `/data/local/tmp/aemu-frida/`) only when you use it. |
+| Frida's server | off | Not saved: **Run the server** in the Frida tab starts it for that device run only, on a random port of the device's own 127.0.0.1 with a fresh token. It stops with the switch, the window, the device or the app, and never starts by itself. Its health is checked every 10 seconds while it runs and the tab shows. |
+| Frida runs and traces | at most 4 runs per device, one per app | Not settings. A trace keeps at most 20,000 calls and 16 MiB; each device keeps its last 8 traces until the app quits (the oldest ended one goes first). Arguments are cut to 256 characters, at most 8 per call. Lines over the rate (500 a second from the device) or too long are dropped and counted. **Save session…** can include them (all attachments together at most 256 MiB). |
+| Unpinning outcome window (TLS rejections) | 60 seconds | Not a setting: after **Unpin and restart this app**, the card waits up to 60 seconds for the app's next connection before saying "No new connection yet. Use the app to make one."; "Unpinning didn't start" shows when no run appears within 10 seconds. |
 
 **Data folder:** `~/Library/Application Support/AndroidEmulator` (macOS),
 `%LOCALAPPDATA%\AndroidEmulator` (Windows); set the environment variable `AEMU_DATA_DIR` to use
@@ -1586,12 +1576,28 @@ fix needs root and is off; use a Research device for Chrome there, or another br
 - **Wi-Fi on Play Store devices isn't captured** unless the device is started with **Start with
   capture** (see What a capture holds).
 - **Screenshots** in this README predate 1.0.0; the new tabs and views (including Intercept,
-  Repeater, Findings, Map, Compare and Messages) are shown after the live run.
+  Repeater, Findings, Map, Compare and Messages, and 1.2.0's App analysis, Frida tab, trace view
+  and TLS rejections) are shown after the live run.
 - **Package conditions are inferred.** "Pause only when" and Match & Replace rules with
   `package:` rely on the app guess above, which on a Research device can lag behind a connection's first
   request; on a Play Store device the app is always `unknown`.
 - **Intruder-lite isn't a scanner.** It sends the payloads you give it and sorts the answers; it
   doesn't judge them, crawl or test for vulnerabilities.
+- **Unpinning covers Java-level checks only.** Flutter and other native TLS (BoringSSL inside the
+  app, as in `libflutter.so`), Cronet's native pinning and custom native checks are not unpinned;
+  such an app's card then says "Still rejected: <host>. The app may pin in native code."
+- **Traces are Java-level only.** The presets hook Java APIs; calls made in native code don't show.
+- **Frida on x86_64 images** (the usual Windows images) hooks Java code, but not the native code of
+  arm64-only apps that run there under translation. Not yet checked live.
+- **Which app a TLS rejection belongs to is known on Research devices only.** On a Play Store
+  device each host gets its own card under **App unknown** (and unpinning needs a Research device
+  anyway).
+- **The manifest of an obfuscated or unusual APK may be read only in part.** When a list cap, a
+  resource that can't be resolved or a damaged part leaves something unchecked, the report says
+  **Incomplete** and shows the most exposed reading.
+- **Not yet checked live:** Frida's server, unpinning and traces on a real device (only the pinned
+  download has been tried), and whether Frida's server and an injected script can run at the same
+  time.
 - **Windows is untested.** The code builds and is type-checked for Windows, but has not run there yet.
 
 ## Development
@@ -1630,16 +1636,21 @@ See [CLAUDE.md](CLAUDE.md) for the layout and working rules.
 
 Screenshots of the developer and researcher tools (Apps, Logcat, Processes, Files, Shell, adb) and
 of the Traffic tab, the inspector, certificate settings and capture summaries follow after the live
-run of 0.2.0, 0.3.0, 1.0.0 and 1.1.0 (for 1.1.0: Intercept, Repeater, Findings, Map, Compare and Messages).
+run of 0.2.0, 0.3.0, 1.0.0, 1.1.0 and 1.2.0 (for 1.1.0: Intercept, Repeater, Findings, Map, Compare
+and Messages; for 1.2.0: the App analysis report, the Frida tab, a trace and TLS rejections). The
+live run of 1.2.0 hasn't happened yet, so none of its screenshots are here.
 
 ## Security
 
 See [SECURITY.md](SECURITY.md) for the threat model. In short: private CA keys stay in owner-only
 files in the data folder's `keys/` folder and never appear in logs, settings or session files (only an explicit PKCS#12 export with a
 password takes one out); all local services, the proxy included, listen on `127.0.0.1` only;
-downloads are checksum-verified; everything from devices and traffic is shown as plain, size-limited
-text. Changes the app makes inside a Research device (certificate, iptables rules, Chrome's command
-line) are listed there too.
+downloads are checksum-verified (Frida's against a SHA-256 pinned in the app, and checked to be a
+binary for the device's CPU); APKs, Frida's output and trace lines are parsed as hostile input;
+Frida's server runs only on your click, with a token that is never shown or logged, and every Frida
+process ends with its device, window or the app; everything from devices and traffic is shown as
+plain, size-limited text. Changes the app makes inside a Research device (certificate, iptables
+rules, Chrome's command line, Frida's files) are listed there too.
 
 ## License
 

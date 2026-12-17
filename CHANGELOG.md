@@ -4,6 +4,22 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+## 1.2.0 (2026-12-17), milestone M4: app analysis and Frida
+
+App analysis and Frida: an app's manifest, permissions by class, exported components and package
+facts read from its APK (from the device or a file on this computer, parsed as hostile input); a
+Frida tab on Research devices that downloads the pinned Frida 17.32.1 after you accept its license,
+runs its server with a token, unpins an app's certificate checks and traces its Java API calls into a
+filterable view; and TLS rejections grouped by app with the likely reason and **Unpin and restart
+this app**, after which the card says whether the next connection works. The Traffic tab also got
+the requests made while M4 was built: a **⚑** Findings column and a count badge on the Findings
+tab, thirteen more passive checks and the technologies seen, an **✎** Edited column with the
+changed text marked in red, per-device view settings (plain CONNECT tunnels hidden by default),
+**Auto scroll**, **Forward all** and Intercept off sending your edits, and the **Filters and tools**
+panel. **Session files are now format 3** when they hold Frida traces: 1.1.0 can't open those
+(it names the version); sessions without traces stay format 2. The live run on macOS is still to be
+done, so screenshots of the new views are not in the README yet.
+
 - A **Frida** tab (after Traffic) on Research devices. **Download Frida 17.32.1…** shows Frida's license in full; only **Accept and download** records it and downloads the pinned, hash-checked server and inject tool, with the progress in the tab. A Play Store device's tab says why Frida isn't available and offers no buttons.
 - **Run the server** switch with its health ("Running on the device's 127.0.0.1:<port>", "Not responding: <reason>" with **Restart**), and **Use with my tools…**, which asks first and then copies the `adb forward` command and the token to the clipboard only (never on screen or in a log).
 - **Unpin and restart** for the chosen app (pinning bypass), and **Trace…** with preset boxes and Start the app or Attach to it. Each run has a row: state, hits or calls, dropped (with lines too long), script errors (the latest on hover and in the details), hooked and not-found hooks, and **Stop**.
