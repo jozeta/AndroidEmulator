@@ -139,7 +139,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Upstream CA file (`[proxy]` `upstream_ca`) | none | Settings → Proxy. The path of a PEM file with extra CA certificates the proxy trusts for servers (for example your upstream proxy's own CA). At most 1 MiB; a file that can't be read or holds no PEM certificate can't be saved, and the reason is shown. |
 | Accept invalid upstream certificates (`[proxy]` `accept_invalid_upstream`) | `false` | Settings → Proxy. Accepts any server certificate. Switching it on asks first and shows a warning while on: anyone between this computer and a server could read and change the traffic. |
 | Block QUIC when the proxy goes on (`[proxy]` `block_quic`) | `true` | Settings → Proxy. Research devices only (it needs root): blocks UDP 443 while the proxy is on, so apps use HTTPS through the proxy instead of QUIC. Each device's Traffic tab can switch it too. |
-| Traffic columns (`[traffic]` `columns`) | all columns | **Columns** in the Traffic tab's **Filters and tools** section (or a right-click on a column title). The columns that are on, the same for every device; at least one stays on. **Reset columns** goes back to all. |
+| Traffic columns (`[traffic]` `columns`) | all columns | **Columns** in the Traffic tab's **Filters and tools** section (or a right-click on a column title). Saved as the columns you hid (`no` and the name, such as `nokind`), the same for every device, so a column added in a later version shows by default; a list from an earlier version (the columns that were on) still works, with the new columns on. At least one stays on. **Reset columns** goes back to all. |
 | Traffic Filters and tools open (`[traffic]` `filters_open`) | `false` | Whether the Traffic tab's **Filters and tools** section is open; remembered from the tab. |
 | Trust the proxy certificate after boot (`ca_installed` in the device's `aemu.toml`) | `false` | Set by **Install certificate**, **Re-apply** or turning the proxy on for a Research device; cleared by **Stop trusting on this device** and by revoking the identity it used. While set, the certificate is installed again after every boot of that device. Not copied by Clone. |
 | Where CA private keys are kept | the `keys/` folder | Not a setting: every private key is a file only your user can read (0600 in a 0700 folder on macOS; on Windows an access list that allows only your user, wherever the data folder is) in the data folder's `keys/` folder, so no Keychain password prompt appears. Version 1.0.0 kept them in the macOS Keychain or Windows Credential Manager: the first time such a key is needed the app moves it into `keys/` and deletes it from the Keychain (macOS may ask for your password that one last time: click **Allow** or **Always Allow**; if you deny it, nothing changes and the app asks again next time). Nothing is written to the Keychain any more. See [SECURITY.md](SECURITY.md). |
@@ -607,11 +607,19 @@ rule may take 100 ms, all rules 250 ms per message. A change past a limit is dro
 goes on as it came: "Rules took too long; forwarded unchanged", or "Body rules skipped: …" with the
 reason (larger than 1 MiB, took too long, streaming, buffer full, br- or zstd-encoded, unsupported
 encoding, couldn't be decoded), shown as a note in the inspector. A changed flow is marked **✎** at
-the start of its Path cell (**↻** marks one you sent yourself) and `is:edited` finds it. Its Method
-cell carries a tag after the method: **Edited** (on the accent colour) when you changed it in
-Intercept, or a quieter **Rule** when only rules did; a column too narrow for the tag shows a dot
-before the method instead. The inspector's Overview has a **Changed** row ("By you in Intercept
-(request, response)" or "By rules (response)"), and its
+the start of its Path cell (**↻** marks one you sent yourself) and `is:edited` finds it. The Flows
+table's narrow **✎** column (after **⚑**) shows a pencil: filled in the accent colour when you changed
+the flow in Intercept, outlined and muted when only rules did (Match & Replace, or Remove HSTS, which
+works as a rule). Hold the pointer on it to see which side and who ("Request changed in Intercept",
+"Response changed by a rule (Match & Replace or Remove HSTS)"); the column can be hidden in
+**Columns** and sorts hand edits first. The inspector's Overview has a **Changed** row ("By you in
+Intercept (request, response)" or "By rules or Remove HSTS (response)"). On an edited side, the
+Headers and Body tabs highlight each change with a tint and an underline: a changed header (matched
+by name) or body line, an added one, and a removed one as a thin bar where it stood; the request
+line at the top is highlighted when its method or path changed. Hold the pointer on a highlight to
+see **Original:** and **Now:** (plain text, at most 2 KiB each, "… (cut)" beyond); the box goes when
+the pointer leaves the highlight. A body whose original wasn't kept in full (over 1 MiB) or isn't
+text is highlighted as a whole ("Body changed", and the hover says why). Its
 inspector says "Edited by rules: <names>" or "Edited by you" (an Intercept edit), what happened at
 a pause ("Request auto-forwarded after 2 min"), and on the Headers, Cookies, Body and Raw tabs an
 **Original** / **Edited** switch per side shows what the device or server sent and what went on.

@@ -1053,6 +1053,8 @@ pub enum SortKey {
     /// The most severe finding. Summaries don't hold findings: the caller
     /// sorts by them, and here every flow compares equal.
     Findings,
+    /// Changed in Intercept: unedited, by rules only, by hand.
+    Edited,
 }
 
 /// Compares text ignoring case, without allocating.
@@ -1084,6 +1086,19 @@ fn cmp_by(key: SortKey, a: &FlowSummary, b: &FlowSummary) -> Ordering {
         SortKey::ResSize => a.res_size.cmp(&b.res_size),
         SortKey::Duration => a.duration_ms.cmp(&b.duration_ms),
         SortKey::Findings => Ordering::Equal,
+        SortKey::Edited => edit_rank(a).cmp(&edit_rank(b)),
+    }
+}
+
+/// How a flow was changed, for sorting: 0 unedited, 1 by rules only, 2 by
+/// hand.
+fn edit_rank(s: &FlowSummary) -> u8 {
+    if s.req_edit.hand || s.res_edit.hand {
+        2
+    } else if s.req_edit.rules || s.res_edit.rules {
+        1
+    } else {
+        0
     }
 }
 

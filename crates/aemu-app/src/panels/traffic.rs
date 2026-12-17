@@ -235,15 +235,32 @@ fn saved_line(what: &str, path: &std::path::Path) -> String {
 }
 
 /// The names the settings keep the columns under, in [`columns`] order.
-pub const COLUMN_NAMES: [&str; 14] = [
-    "time", "device", "app", "method", "host", "findings", "path", "status", "kind", "type",
-    "proto", "req", "res", "duration",
+pub const COLUMN_NAMES: [&str; 15] = [
+    "time", "device", "app", "method", "host", "findings", "edited", "path", "status", "kind",
+    "type", "proto", "req", "res", "duration",
 ];
+
+/// The columns of the builds that saved the columns that are on (a list
+/// without a hidden entry): a column added since shows by default.
+const LEGACY_COLUMNS: [&str; 13] = [
+    "time", "device", "app", "method", "host", "path", "status", "kind", "type", "proto", "req",
+    "res", "duration",
+];
+
+/// A hidden column is saved as this prefix and its name (`nokind`): the
+/// settings keep plain `a-z` names, and a column added later, being in no
+/// saved list, shows by default.
+const HIDDEN_PREFIX: &str = "no";
 
 /// The Findings column (in [`columns`] order).
 pub const FINDINGS_COL: usize = 5;
+/// The Edited column.
+pub const EDITED_COL: usize = 6;
 /// The Path column.
-pub const PATH_COL: usize = 6;
+pub const PATH_COL: usize = 7;
+
+/// The Edited column's title hover.
+pub const EDITED_COL_HOVER: &str = "Changed in Intercept: a filled pencil when you edited a side by hand, an outlined one when only a rule changed it (Match & Replace, or Remove HSTS). Hover the pencil to see which side; the inspector highlights each change.";
 
 /// The Findings column's title hover.
 pub const FINDINGS_COL_HOVER: &str = "Findings: ⚑ a finding of Low severity or above, ○ Info findings only. Hover the mark to see why; the inspector's Overview lists them too.";
@@ -251,7 +268,7 @@ pub const FINDINGS_COL_HOVER: &str = "Findings: ⚑ a finding of Low severity or
 /// The traffic table's columns, in [`SORT_KEYS`] order. The highest
 /// priority number goes first when the panel is narrow: Device, Proto,
 /// Type, Req and Res before the rest. The user picks which are on.
-pub fn columns() -> [Col<'static>; 14] {
+pub fn columns() -> [Col<'static>; 15] {
     [
         Col::new("Time", 92.0)
             .priority(3)
@@ -263,6 +280,7 @@ pub fn columns() -> [Col<'static>; 14] {
         Col::new("Method", 64.0).priority(1),
         Col::new("Host", 160.0).priority(1),
         Col::new("⚑", 28.0).priority(1).hover(FINDINGS_COL_HOVER),
+        Col::new("✎", 28.0).priority(1).hover(EDITED_COL_HOVER),
         Col::fill("Path"),
         Col::new("Status", 70.0).priority(1),
         Col::new("Kind", 64.0)
@@ -287,13 +305,14 @@ pub fn columns() -> [Col<'static>; 14] {
 }
 
 /// The sort key of each column (`None`: the column doesn't sort).
-pub const SORT_KEYS: [Option<SortKey>; 14] = [
+pub const SORT_KEYS: [Option<SortKey>; 15] = [
     Some(SortKey::Time),
     Some(SortKey::Device),
     Some(SortKey::Package),
     Some(SortKey::Method),
     Some(SortKey::Host),
     Some(SortKey::Findings),
+    Some(SortKey::Edited),
     Some(SortKey::Path),
     Some(SortKey::Status),
     None,
@@ -468,12 +487,12 @@ pub fn path_marks(s: &FlowSummary) -> String {
     marks
 }
 
-/// Who changed a flow, as its Method cell's tag says it.
+/// Who changed a flow, as its Edited cell's pencil says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditTag {
     /// The owner changed a side in Intercept.
     Hand,
-    /// Only Match & Replace rules changed it.
+    /// Only rules changed it (Match & Replace, or Remove HSTS).
     Rule,
 }
 
@@ -488,61 +507,75 @@ impl EditTag {
             None
         }
     }
+}
 
-    /// The tag's word (the meaning never rests on its colour).
-    pub fn word(self) -> &'static str {
-        match self {
-            EditTag::Hand => "Edited",
-            EditTag::Rule => "Rule",
+/// What the Edited cell's pencil says, side by side: "Request changed in
+/// Intercept", "Response changed by a rule (Match & Replace or Remove
+/// HSTS)", one line each; `None` unedited.
+pub fn edit_hover(s: &FlowSummary) -> Option<String> {
+    let lines: Vec<String> = [("Request", s.req_edit), ("Response", s.res_edit)]
+        .into_iter()
+        .filter_map(|(side, mark)| match (mark.hand, mark.rules) {
+            (true, true) => Some(format!("{side} changed in Intercept and by a rule")),
+            (true, false) => Some(format!("{side} changed in Intercept")),
+            (false, true) => Some(format!(
+                "{side} changed by a rule (Match & Replace or Remove HSTS)"
+            )),
+            (false, false) => None,
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The pencil of the Edited cell, painted (no font glyph): filled in the
+/// accent for an edit by hand, outlined and muted when only rules changed
+/// it (the shape differs, not only the colour).
+fn edited_cell(ui: &mut Ui, tag: Option<EditTag>, p: &crate::theme::Palette) {
+    let Some(tag) = tag else {
+        return;
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+    let name = match tag {
+        EditTag::Hand => "Edited in Intercept",
+        EditTag::Rule => "Changed by a rule",
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
+    let (body, tip) = pencil(rect.center());
+    let painter = ui.painter();
+    match tag {
+        EditTag::Hand => {
+            let stroke = egui::Stroke::new(1.0, p.accent);
+            painter.add(egui::Shape::convex_polygon(body.to_vec(), p.accent, stroke));
+            painter.add(egui::Shape::convex_polygon(tip.to_vec(), p.accent, stroke));
+        }
+        EditTag::Rule => {
+            let stroke = egui::Stroke::new(1.2, p.muted);
+            painter.add(egui::Shape::convex_polygon(
+                body.to_vec(),
+                egui::Color32::TRANSPARENT,
+                stroke,
+            ));
+            painter.add(egui::Shape::convex_polygon(
+                tip.to_vec(),
+                egui::Color32::TRANSPARENT,
+                stroke,
+            ));
         }
     }
 }
 
-/// The Method cell of an edited flow: the method and a painted tag ("Edited"
-/// on the accent, "Rule" quieter), or, where the column is too narrow for
-/// the tag, a painted dot before the method.
-fn method_cell(ui: &mut Ui, method: String, tag: EditTag, p: &crate::theme::Palette) {
-    let font = egui::TextStyle::Small.resolve(ui.style());
-    let (fill, stroke, ink) = match tag {
-        EditTag::Hand => (p.accent, p.accent, p.on_accent),
-        EditTag::Rule => (p.elevated, p.border, p.muted),
-    };
-    let word = ui
-        .painter()
-        .layout_no_wrap(tag.word().to_string(), font, ink);
-    let body = egui::TextStyle::Body.resolve(ui.style());
-    let method_w = ui
-        .painter()
-        .layout_no_wrap(method.clone(), body, p.text)
-        .size()
-        .x;
-    let pad = 4.0;
-    let tag_size = vec2(word.size().x + 2.0 * pad, word.size().y + 2.0);
-    let gap = 6.0;
-    if ui.available_width() >= method_w + gap + tag_size.x {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.add(Label::new(method));
-            let (rect, _) = ui.allocate_exact_size(tag_size, egui::Sense::hover());
-            ui.painter().rect(
-                rect,
-                crate::theme::control_radius(),
-                fill,
-                egui::Stroke::new(1.0, stroke),
-                egui::StrokeKind::Inside,
-            );
-            let at = rect.center() - word.size() / 2.0;
-            ui.painter().galley(at, word, ink);
-        });
-    } else {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            let (rect, _) = ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::hover());
-            ui.painter()
-                .circle(rect.center(), 3.0, fill, egui::Stroke::new(1.0, stroke));
-            ui.add(Label::new(method).truncate());
-        });
-    }
+/// A pencil around `c`, pointing down-left: its body (four corners) and its
+/// tip (three).
+fn pencil(c: egui::Pos2) -> ([egui::Pos2; 4], [egui::Pos2; 3]) {
+    let dir = vec2(1.0, -1.0).normalized();
+    let n = vec2(1.0, 1.0).normalized() * 2.0;
+    let point = c - dir * 6.0;
+    let neck = point + dir * 4.0;
+    let end = c + dir * 6.0;
+    (
+        [neck + n, end + n, end - n, neck - n],
+        [point, neck - n, neck + n],
+    )
 }
 
 /// The Findings cell: `⚑` for a finding of Low severity or above, a small
@@ -661,19 +694,19 @@ pub fn cell_text_marked(
         3 => plain(&s.method),
         4 => plain(&s.host),
         FINDINGS_COL if mark == FindingMark::Flagged => "⚑".to_owned(),
-        FINDINGS_COL => String::new(),
+        FINDINGS_COL | EDITED_COL => String::new(),
         PATH_COL => format!("{}{}", path_marks(s), plain(&s.path)),
-        7 => status_text(s, api, system_trusted),
-        8 => kind_label(flow_kind(s)).to_string(),
-        9 => s.content_type.as_deref().map(plain).unwrap_or_default(),
-        10 if s.transport == Transport::Udp => QUIC_LABEL.to_string(),
-        10 => s
+        8 => status_text(s, api, system_trusted),
+        9 => kind_label(flow_kind(s)).to_string(),
+        10 => s.content_type.as_deref().map(plain).unwrap_or_default(),
+        11 if s.transport == Transport::Udp => QUIC_LABEL.to_string(),
+        11 => s
             .protocol
             .map(|p| p.label().to_string())
             .unwrap_or_default(),
-        11 => format_bytes(s.req_size),
-        12 => format_bytes(s.res_size),
-        13 => duration(s.duration_ms),
+        12 => format_bytes(s.req_size),
+        13 => format_bytes(s.res_size),
+        14 => duration(s.duration_ms),
         _ => String::new(),
     }
 }
@@ -688,16 +721,17 @@ fn cell_hover(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> Op
             long(s.package_label())
         )),
         4 => Some(long(&s.host)),
+        EDITED_COL => edit_hover(s),
         PATH_COL => Some(match mark_meaning(s) {
             Some(meaning) => format!("{}\n{meaning}", long(&s.url())),
             None => long(&s.url()),
         }),
-        7 => match &s.state {
+        8 => match &s.state {
             FlowState::Error(e) => Some(long(e)),
             FlowState::TlsRejected => Some(tls_rejected_label(api, system_trusted).to_string()),
             _ => None,
         },
-        9 => s.content_type.as_deref().map(long),
+        10 => s.content_type.as_deref().map(long),
         _ => None,
     }
 }
@@ -1744,20 +1778,36 @@ impl TrafficView {
         out.push(Command::SetTrafficPrefs(self.prefs.clone()));
     }
 
-    /// The columns that are on (indices into [`columns`], in order): the
-    /// settings' names that are known, or every column.
+    /// The columns that are on (indices into [`columns`], in order). The
+    /// settings name the hidden ones (`no` + name); an older list of the
+    /// columns that were on hides only the [`LEGACY_COLUMNS`] it leaves
+    /// out. A column added since shows either way; nothing known is every
+    /// column.
     pub fn columns_on(&self) -> Vec<usize> {
-        let on: Vec<usize> = match &self.prefs.columns {
-            Some(names) => (0..COLUMN_NAMES.len())
-                .filter(|&i| names.iter().any(|n| n == COLUMN_NAMES[i]))
-                .collect(),
-            None => Vec::new(),
+        let all = || (0..COLUMN_NAMES.len()).collect::<Vec<usize>>();
+        let Some(names) = &self.prefs.columns else {
+            return all();
         };
-        if on.is_empty() {
-            (0..COLUMN_NAMES.len()).collect()
+        let hidden: Vec<&str> = names
+            .iter()
+            .filter_map(|n| n.strip_prefix(HIDDEN_PREFIX))
+            .filter(|n| COLUMN_NAMES.contains(n))
+            .collect();
+        let on: Vec<usize> = if !hidden.is_empty() {
+            (0..COLUMN_NAMES.len())
+                .filter(|&i| !hidden.contains(&COLUMN_NAMES[i]))
+                .collect()
+        } else if names.iter().any(|n| LEGACY_COLUMNS.contains(&n.as_str())) {
+            (0..COLUMN_NAMES.len())
+                .filter(|&i| {
+                    let name = COLUMN_NAMES[i];
+                    !LEGACY_COLUMNS.contains(&name) || names.iter().any(|n| n == name)
+                })
+                .collect()
         } else {
-            on
-        }
+            Vec::new()
+        };
+        if on.is_empty() { all() } else { on }
     }
 
     /// Turns column `col` on or off; the last column on stays on.
@@ -1772,7 +1822,11 @@ impl TrafficView {
         } else {
             cols.retain(|&c| c != col);
         }
-        self.prefs.columns = Some(cols.iter().map(|&i| COLUMN_NAMES[i].to_string()).collect());
+        let hidden: Vec<String> = (0..COLUMN_NAMES.len())
+            .filter(|i| !cols.contains(i))
+            .map(|i| format!("{HIDDEN_PREFIX}{}", COLUMN_NAMES[i]))
+            .collect();
+        self.prefs.columns = (!hidden.is_empty()).then_some(hidden);
         self.save_prefs(out);
     }
 
@@ -4035,21 +4089,19 @@ impl TrafficView {
                             findings_cell(ui, mark, &p);
                             return;
                         }
-                        if col == 3
-                            && let Some(tag) = EditTag::of(s)
-                        {
-                            method_cell(ui, text, tag, &p);
+                        if col == EDITED_COL {
+                            edited_cell(ui, EditTag::of(s), &p);
                             return;
                         }
                         let rich = match col {
-                            0 | 11 | 12 | 13 => mono(text),
+                            0 | 12 | 13 | 14 => mono(text),
                             2 if s.package.as_deref().is_none_or(|p| p == "unknown") => {
                                 RichText::new(text).color(p.muted)
                             }
-                            7 if matches!(s.state, FlowState::Error(_)) => {
+                            8 if matches!(s.state, FlowState::Error(_)) => {
                                 RichText::new(text).color(p.bad_text)
                             }
-                            7 if s.state == FlowState::TlsRejected => {
+                            8 if s.state == FlowState::TlsRejected => {
                                 RichText::new(text).color(p.warn_text)
                             }
                             _ => RichText::new(text),
@@ -5606,6 +5658,7 @@ mod tests {
                 "Method",
                 "Host",
                 "⚑",
+                "✎",
                 "Path",
                 "Status",
                 "Kind",
@@ -5618,21 +5671,21 @@ mod tests {
         );
         assert_eq!(COLUMN_NAMES.len(), cols.len());
         let wide = table::fitting_columns(&cols, 5000.0, 10.0);
-        assert_eq!(wide.visible.len(), 14);
+        assert_eq!(wide.visible.len(), 15);
         // Narrower: Device, Type, Proto, Req and Res go before the others.
-        let first_five: BTreeSet<usize> = (0..14)
+        let first_five: BTreeSet<usize> = (0..15)
             .filter(|&i| {
                 let mut w = 5000.0;
                 loop {
                     let fit = table::fitting_columns(&cols, w, 10.0);
-                    if fit.visible.len() <= 9 {
+                    if fit.visible.len() <= 10 {
                         return !fit.visible.contains(&i);
                     }
                     w -= 10.0;
                 }
             })
             .collect();
-        assert_eq!(first_five, BTreeSet::from([1, 9, 10, 11, 12]));
+        assert_eq!(first_five, BTreeSet::from([1, 10, 11, 12, 13]));
     }
 
     fn saved_prefs(out: &[Command]) -> Option<TrafficPrefs> {
@@ -5752,18 +5805,17 @@ mod tests {
     fn column_choice_keeps_one_on_and_is_saved() {
         let mut v = TrafficView::default();
         let mut out = vec![];
-        assert_eq!(v.columns_on().len(), 14, "every column by default");
+        assert_eq!(v.columns_on().len(), 15, "every column by default");
         v.set_column(4, false, &mut out);
         assert!(!v.columns_on().contains(&4));
         let saved = saved_prefs(&out).and_then(|p| p.columns).expect("saved");
-        assert!(!saved.iter().any(|c| c == "host"));
-        assert!(saved.iter().any(|c| c == "path"));
-        for i in 0..14 {
+        assert_eq!(saved, ["nohost"]);
+        for i in 0..15 {
             v.set_column(i, false, &mut out);
         }
         assert_eq!(v.columns_on().len(), 1, "the last one stays on");
         v.reset_columns(&mut out);
-        assert_eq!(v.columns_on().len(), 14);
+        assert_eq!(v.columns_on().len(), 15);
         assert_eq!(saved_prefs(&out).map(|p| p.columns), Some(None));
         // From the settings: unknown names are ignored; none known is the
         // default.
@@ -5771,12 +5823,16 @@ mod tests {
             columns: Some(vec!["status".into(), "bogus".into(), "path".into()]),
             ..TrafficPrefs::default()
         });
-        assert_eq!(v.columns_on(), [PATH_COL, PATH_COL + 1]);
+        assert_eq!(
+            v.columns_on(),
+            [FINDINGS_COL, EDITED_COL, PATH_COL, PATH_COL + 1],
+            "and the columns added since"
+        );
         v.set_prefs(&TrafficPrefs {
             columns: Some(vec!["bogus".into()]),
             ..TrafficPrefs::default()
         });
-        assert_eq!(v.columns_on().len(), 14);
+        assert_eq!(v.columns_on().len(), 15);
     }
 
     #[test]
@@ -5806,7 +5862,7 @@ mod tests {
             assert!(!texts.iter().any(|x| x == t), "{t} in {texts:?}");
         }
         let row = &v.rows()[0];
-        assert_eq!(cell_text(row, 8, 37, false), "Image");
+        assert_eq!(cell_text(row, 9, 37, false), "Image");
     }
 
     #[test]
@@ -6179,142 +6235,150 @@ mod tests {
         assert!(!has_banner(&drawn(&mut v, DeviceKind::Research)));
     }
 
-    /// The shapes `method_cell` draws for `tag` in a cell `width` wide.
-    fn method_shapes(tag: EditTag, width: f32, dark: bool) -> Vec<egui::Shape> {
+    /// The painted shapes of the Edited cell for `tag` (dark theme).
+    fn pencil_shapes(tag: EditTag) -> Vec<egui::epaint::PathShape> {
         let ctx = egui::Context::default();
-        ctx.set_visuals(if dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        });
+        ctx.set_visuals(egui::Visuals::dark());
         let mut shapes = vec![];
         for _ in 0..2 {
-            let input = table::testing::input((600.0, 200.0), vec![]);
+            let input = table::testing::input((200.0, 100.0), vec![]);
             let mut output = ctx.run_ui(input, |ui| {
                 let p = crate::theme::palette_of(ui);
-                ui.allocate_ui(vec2(width, 20.0), |ui| {
-                    ui.set_max_width(width);
-                    method_cell(ui, "GET".into(), tag, &p);
-                });
+                edited_cell(ui, Some(tag), &p);
             });
             output.textures_delta.clear();
-            shapes = output.shapes.into_iter().map(|c| c.shape).collect();
+            shapes = output
+                .shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    egui::Shape::Path(path) => Some(path),
+                    _ => None,
+                })
+                .collect();
         }
         shapes
     }
 
-    fn shape_texts(shapes: &[egui::Shape]) -> Vec<(String, egui::Color32)> {
-        shapes
-            .iter()
-            .filter_map(|s| match s {
-                egui::Shape::Text(t) => {
-                    let color = t
-                        .galley
-                        .job
-                        .sections
-                        .first()
-                        .map_or(t.fallback_color, |s| s.format.color);
-                    Some((t.galley.text().to_string(), color))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn rect_fills(shapes: &[egui::Shape]) -> Vec<egui::Color32> {
-        shapes
-            .iter()
-            .filter_map(|s| match s {
-                egui::Shape::Rect(r) => Some(r.fill),
-                _ => None,
-            })
-            .collect()
-    }
-
     #[test]
-    fn hand_edit_tags_the_method_cell() {
+    fn edited_column_shows_icon_for_hand_and_rule_edits() {
         let dir = tempfile::tempdir().expect("dir");
         let mut v = filter_tab(&dir);
         v.rows[0].req_edit.hand = true;
-        v.version += 1;
-        assert_eq!(EditTag::of(&v.rows[0]), Some(EditTag::Hand));
-        let texts = drawn(&mut v, DeviceKind::Research);
-        assert_eq!(
-            texts.iter().filter(|t| *t == "Edited").count(),
-            1,
-            "{texts:?}"
-        );
-        assert!(!texts.iter().any(|t| t == "Rule"), "{texts:?}");
-        // By hand wins over rules; a response edited by hand counts too.
-        v.rows[0].res_edit.rules = true;
-        assert_eq!(EditTag::of(&v.rows[0]), Some(EditTag::Hand));
-        v.rows[0].req_edit.hand = false;
-        v.rows[0].res_edit.hand = true;
-        assert_eq!(EditTag::of(&v.rows[0]), Some(EditTag::Hand));
-        // The tag is the word on the accent, with the method beside it.
-        let shapes = method_shapes(EditTag::Hand, 200.0, true);
-        let texts = shape_texts(&shapes);
-        let p = crate::theme::DARK;
-        assert!(texts.iter().any(|(t, _)| t == "GET"), "{texts:?}");
-        assert!(
-            texts.contains(&("Edited".to_string(), p.on_accent)),
-            "{texts:?}"
-        );
-        assert!(rect_fills(&shapes).contains(&p.accent));
-    }
-
-    #[test]
-    fn rule_edit_shows_a_quieter_tag() {
-        let dir = tempfile::tempdir().expect("dir");
-        let mut v = filter_tab(&dir);
         v.rows[1].res_edit.rules = true;
         v.version += 1;
+        assert_eq!(EditTag::of(&v.rows[0]), Some(EditTag::Hand));
         assert_eq!(EditTag::of(&v.rows[1]), Some(EditTag::Rule));
-        let texts = drawn(&mut v, DeviceKind::Research);
-        assert_eq!(
-            texts.iter().filter(|t| *t == "Rule").count(),
-            1,
-            "{texts:?}"
-        );
-        assert!(!texts.iter().any(|t| t == "Edited"), "{texts:?}");
-        let shapes = method_shapes(EditTag::Rule, 200.0, false);
-        let p = crate::theme::LIGHT;
-        assert!(shape_texts(&shapes).contains(&("Rule".to_string(), p.muted)));
-        let fills = rect_fills(&shapes);
+        // By hand wins over rules.
+        let mut both = v.rows[1].clone();
+        both.req_edit.hand = true;
+        assert_eq!(EditTag::of(&both), Some(EditTag::Hand));
+        // Filled in the accent by hand; outlined and muted by a rule.
+        let p = crate::theme::DARK;
+        let hand = pencil_shapes(EditTag::Hand);
+        assert_eq!(hand.len(), 2, "body and tip");
+        assert!(hand.iter().all(|s| s.fill == p.accent), "{hand:?}");
+        let rule = pencil_shapes(EditTag::Rule);
+        assert_eq!(rule.len(), 2);
         assert!(
-            fills.contains(&p.elevated) && !fills.contains(&p.accent),
-            "{fills:?}"
+            rule.iter().all(|s| s.fill == egui::Color32::TRANSPARENT
+                && s.stroke.color == egui::epaint::ColorMode::Solid(p.muted)),
+            "{rule:?}"
         );
+        // The hover names the side and who.
+        assert_eq!(
+            edit_hover(&v.rows[0]).as_deref(),
+            Some("Request changed in Intercept")
+        );
+        assert_eq!(
+            edit_hover(&v.rows[1]).as_deref(),
+            Some("Response changed by a rule (Match & Replace or Remove HSTS)")
+        );
+        assert_eq!(
+            cell_hover(&both, EDITED_COL, 34, false).as_deref(),
+            Some(
+                "Request changed in Intercept\nResponse changed by a rule (Match & Replace or Remove HSTS)"
+            )
+        );
+        let mut plain = v.rows[0].clone();
+        plain.req_edit = Default::default();
+        assert_eq!(edit_hover(&plain), None);
+        // Drawn in the table: two pencils (four paths), on the rows edited.
+        let ctx = egui::Context::default();
+        let mut paths = 0;
+        for _ in 0..2 {
+            let input = table::testing::input((1400.0, 900.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                v.ui(ui, "d", DeviceKind::Research, &mut None, &mut vec![]);
+            });
+            output.textures_delta.clear();
+            paths = output
+                .shapes
+                .iter()
+                .filter(|c| matches!(&c.shape, egui::Shape::Path(path) if path.points.len() <= 4 && path.closed))
+                .count();
+        }
+        assert!(paths >= 4, "{paths}");
+        // Hidden and sorted like the others.
+        assert_eq!(columns()[EDITED_COL].hover, Some(EDITED_COL_HOVER));
+        assert_eq!(SORT_KEYS[EDITED_COL], Some(SortKey::Edited));
+        v.click_sort(SortKey::Edited);
+        v.click_sort(SortKey::Edited);
+        let first: Vec<FlowId> = v.visible("d").iter().map(|&k| v.rows[k].id).collect();
+        assert_eq!(first[0], v.rows[0].id, "by hand first");
+        assert_eq!(first[1], v.rows[1].id, "then by rules");
+        let mut out = vec![];
+        v.set_column(EDITED_COL, false, &mut out);
+        assert!(!v.columns_on().contains(&EDITED_COL));
     }
 
     #[test]
-    fn unedited_flow_has_no_tag() {
+    fn method_cell_no_longer_shows_edited_tag() {
         let dir = tempfile::tempdir().expect("dir");
         let mut v = filter_tab(&dir);
-        assert_eq!(EditTag::of(&v.rows[0]), None);
+        v.rows[0].req_edit.hand = true;
+        v.rows[1].res_edit.rules = true;
+        v.version += 1;
         let texts = drawn(&mut v, DeviceKind::Research);
         assert!(texts.iter().any(|t| t == "GET"), "{texts:?}");
         assert!(
             !texts.iter().any(|t| t == "Edited" || t == "Rule"),
             "{texts:?}"
         );
+        assert_eq!(cell_text(&v.rows[0], 3, 34, false), "GET");
     }
 
     #[test]
-    fn narrow_method_cell_keeps_a_dot() {
-        for tag in [EditTag::Hand, EditTag::Rule] {
-            let shapes = method_shapes(tag, 36.0, true);
-            let texts = shape_texts(&shapes);
-            assert!(!texts.iter().any(|(t, _)| t == tag.word()), "{texts:?}");
-            assert!(
-                texts.iter().any(|(t, _)| t == "GET" || t.starts_with('G')),
-                "{texts:?}"
-            );
-            assert!(
-                shapes.iter().any(|s| matches!(s, egui::Shape::Circle(_))),
-                "a dot"
-            );
-        }
+    fn new_columns_show_for_users_with_a_saved_list() {
+        let mut v = TrafficView::default();
+        // A list saved by an earlier build: the columns that were on.
+        v.set_prefs(&TrafficPrefs {
+            columns: Some(vec!["time".into(), "host".into(), "path".into()]),
+            ..TrafficPrefs::default()
+        });
+        assert_eq!(v.columns_on(), [0, 4, FINDINGS_COL, EDITED_COL, PATH_COL]);
+        // Saved now: the hidden ones, so a column added later shows too.
+        let mut out = vec![];
+        v.set_column(FINDINGS_COL, false, &mut out);
+        let saved = saved_prefs(&out).and_then(|p| p.columns).expect("saved");
+        assert!(saved.contains(&"nofindings".to_string()), "{saved:?}");
+        assert!(saved.contains(&"nodevice".to_string()), "{saved:?}");
+        assert!(!saved.iter().any(|c| c == "noedited" || c == "nopath"));
+        assert!(saved.iter().all(|c| {
+            aemu_core::TrafficPrefs {
+                columns: Some(vec![c.clone()]),
+                ..TrafficPrefs::default()
+            }
+            .problem()
+            .is_none()
+        }));
+        v.set_prefs(&TrafficPrefs {
+            columns: Some(saved),
+            ..TrafficPrefs::default()
+        });
+        assert_eq!(v.columns_on(), [0, 4, EDITED_COL, PATH_COL]);
+        // Every column on again: nothing saved.
+        v.reset_columns(&mut out);
+        assert_eq!(saved_prefs(&out).map(|p| p.columns), Some(None));
     }
 
     #[test]

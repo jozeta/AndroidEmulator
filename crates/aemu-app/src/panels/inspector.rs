@@ -749,6 +749,9 @@ pub struct Inspector {
     original: [bool; 2],
     /// The original of the side shown, ready to draw.
     original_view: Option<OriginalView>,
+    /// What changed on the side shown against its original, marked on its
+    /// views (made again when the flow, side or body page changes).
+    changes: Option<ChangeCache>,
     /// The Intercept auto-forward time, for "Auto-forwarded after N min".
     pub auto_forward_secs: u16,
     /// The findings of the flow shown (set by the tab each pass), explained
@@ -802,6 +805,7 @@ impl Default for Inspector {
             decode_error: None,
             original: [false; 2],
             original_view: None,
+            changes: None,
             auto_forward_secs: aemu_core::InterceptSettings::default().auto_forward_secs,
             findings: Vec::new(),
             technologies: Vec::new(),
@@ -945,6 +949,35 @@ impl Inspector {
     fn lose(&mut self) {
         self.drop_cache();
         self.gone = true;
+    }
+
+    /// What changed on the side shown against its original (`None`: the
+    /// side wasn't changed, so it has no original). Made again when the
+    /// flow, its version, the side or the body lines read change.
+    fn changes_for(&mut self, d: &FlowDetail) -> Option<&ChangeCache> {
+        original_of(d, self.side)?;
+        let body = self.body.as_ref().filter(|b| b.side == self.side);
+        let key = (
+            self.flow,
+            d.summary.seq,
+            self.side,
+            body.map_or(0, |b| b.lines.len()),
+        );
+        if self.changes.as_ref().is_none_or(|c| c.key != key) {
+            let original = OriginalView::of(d, self.side, (self.flow, d.summary.seq, self.side))?;
+            let now = match self.side {
+                Side::Request => &d.req_headers,
+                Side::Response => &d.res_headers,
+            };
+            let headers = changes::header_marks(&original.headers, now);
+            let info = match self.side {
+                Side::Request => &d.req_body,
+                Side::Response => &d.res_body,
+            };
+            let body = body_changes(original.body.as_ref(), body, info);
+            self.changes = Some(ChangeCache { key, headers, body });
+        }
+        self.changes.as_ref()
     }
 
     fn info(&self, side: Side) -> Option<&BodyInfo> {
@@ -1172,8 +1205,14 @@ impl Inspector {
             {
                 self.send_to_repeater = self.flow;
             }
-            ui.add(Label::new(RichText::new(line.as_str()).monospace().strong()).truncate())
-                .on_hover_text(line.as_str());
+            let text = RichText::new(line.as_str()).monospace().strong();
+            match request_change(&d) {
+                Some(c) => marked_label(ui, text, &c, &p),
+                None => {
+                    ui.add(Label::new(text).truncate())
+                        .on_hover_text(line.as_str());
+                }
+            }
         });
         edit_facts(ui, &d, self.auto_forward_secs, &p);
         let tabs = InspectTab::tabs_for(&d.summary);
@@ -1283,10 +1322,19 @@ impl Inspector {
                         (line, hits)
                     })
                     .collect();
-                if lines.is_empty() {
+                let marks = self.changes_for(&d).map(|c| c.headers.clone());
+                if lines.is_empty() && marks.as_ref().is_none_or(|m| m.removed.is_empty()) {
                     muted(ui, format!("No {side} headers"));
                 } else {
-                    text_lines(ui, ("inspector-headers", salt), &lines, &[], height, &p);
+                    text_lines_marked(
+                        ui,
+                        ("inspector-headers", salt),
+                        &lines,
+                        &[],
+                        marks.as_ref().filter(|m| !m.is_empty()),
+                        height,
+                        &p,
+                    );
                 }
                 if d.headers_truncated {
                     muted(ui, "Some headers weren't kept (too many or too large)");
@@ -1429,6 +1477,13 @@ impl Inspector {
             text_lines(ui, ("inspector-form", salt), lines, &[], h, p);
             ui.add_space(4.0);
         }
+        let body_marks = self
+            .detail
+            .clone()
+            .and_then(|d| self.changes_for(&d).map(|c| c.body.clone()));
+        if let Some(c) = body_marks.as_ref().and_then(|m| m.whole.as_ref()) {
+            marked_label(ui, RichText::new("Body changed"), c, p);
+        }
         let rest = ui.available_height().max(40.0);
         match view {
             BodyView::Text(_) | BodyView::Json(_) | BodyView::Xml(_) | BodyView::Html(_) => {
@@ -1436,7 +1491,15 @@ impl Inspector {
                     muted(ui, "HTML is shown as text; it is never rendered.");
                 }
                 if let Some(b) = self.body.as_ref() {
-                    text_lines(ui, ("inspector-body", salt), &b.lines, &b.colors, rest, p);
+                    text_lines_marked(
+                        ui,
+                        ("inspector-body", salt),
+                        &b.lines,
+                        &b.colors,
+                        body_marks.as_ref().filter(|m| !m.is_empty()),
+                        rest,
+                        p,
+                    );
                 }
             }
             BodyView::Encoded { encoding } => {
@@ -1644,6 +1707,21 @@ fn text_lines(
     height: f32,
     p: &theme::Palette,
 ) {
+    text_lines_marked(ui, salt, lines, colors, None, height, p);
+}
+
+/// [`text_lines`], with the lines `marks` names highlighted (a tint and an
+/// underline) and the removed ones as a thin bar; each says what it was
+/// and is on hover.
+fn text_lines_marked(
+    ui: &mut Ui,
+    salt: (&str, &str),
+    lines: &[(String, Vec<Hit>)],
+    colors: &[Vec<Span>],
+    marks: Option<&changes::Marks>,
+    height: f32,
+    p: &theme::Palette,
+) {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let row = ui.fonts_mut(|f| f.row_height(&font));
     let color = ui.visuals().text_color();
@@ -1653,22 +1731,161 @@ fn text_lines(
         .auto_shrink([false, true])
         .show_rows(ui, row, lines.len(), |ui, range| {
             let first = range.start;
+            let last = lines.len().saturating_sub(1);
             for (n, (text, hits)) in lines[range].iter().enumerate() {
                 fixed_row(ui, row, Layout::left_to_right(egui::Align::Center), |ui| {
-                    let job = match colors.get(first + n) {
+                    let i = first + n;
+                    let bars = marks.map(|m| mark_row(ui, m, i, i == last, p));
+                    let job = match colors.get(i) {
                         Some(c) if !c.is_empty() => line_job(text, c, hits, &font, color, p),
                         _ => message_job(text, hits, &font, color, p),
                     };
                     let response = ui.add(Label::new(job).extend());
-                    if !hits.is_empty() {
+                    let secret = (!hits.is_empty()).then(|| {
                         let mut labels: Vec<&str> = hits.iter().map(|h| h.label).collect();
                         labels.dedup();
-                        response
-                            .on_hover_text(format!("Looks like a secret: {}", labels.join(", ")));
+                        format!("Looks like a secret: {}", labels.join(", "))
+                    });
+                    // The hover goes on the line itself (the top widget),
+                    // so it shows only while the pointer is on it.
+                    match (marks.and_then(|m| m.line(i)), secret) {
+                        (Some(c), secret) => {
+                            response.on_hover_ui(|ui| {
+                                change_tip(ui, c);
+                                if let Some(secret) = secret {
+                                    ui.label(secret);
+                                }
+                            });
+                        }
+                        (None, Some(secret)) => {
+                            response.on_hover_text(secret);
+                        }
+                        (None, None) => {}
+                    }
+                    // Removed lines: the bars, after the line so they are
+                    // on top of it.
+                    for (k, (bar, c)) in bars.into_iter().flatten().enumerate() {
+                        let id = ui.scope_id().with(("removed", i, k));
+                        ui.interact(bar, id, egui::Sense::hover())
+                            .on_hover_ui(|ui| change_tip(ui, c));
                     }
                 });
             }
         });
+}
+
+/// Paints line `i`'s change marks in the row `ui` is in (a tint and an
+/// underline for a changed line, a thin bar for a removed one) and returns
+/// the bars' hover areas with their changes. `last`: removed lines after
+/// the end go at its bottom.
+fn mark_row<'a>(
+    ui: &mut Ui,
+    marks: &'a changes::Marks,
+    i: usize,
+    last: bool,
+    p: &theme::Palette,
+) -> Vec<(egui::Rect, &'a changes::Change)> {
+    let rect = ui.max_rect();
+    if marks.line(i).is_some() {
+        ui.painter()
+            .rect_filled(rect, 0.0, p.accent.gamma_multiply(0.18));
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom() - 1.0,
+            egui::Stroke::new(1.0, p.accent),
+        );
+    }
+    let mut bars = Vec::new();
+    for (at, c) in &marks.removed {
+        let y = if *at == i {
+            rect.top()
+        } else if last && *at > i {
+            rect.bottom()
+        } else {
+            continue;
+        };
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), y - 1.0),
+            egui::pos2(rect.left() + 48.0, y + 1.0),
+        );
+        ui.painter().rect_filled(bar, 0.0, p.bad_text);
+        bars.push((bar.expand2(vec2(0.0, 2.0)), c));
+    }
+    bars
+}
+
+/// The hover of a change: "Original:" and "Now:" with the values, plain
+/// and capped, in monospace.
+fn change_tip(ui: &mut Ui, c: &changes::Change) {
+    ui.set_max_width(520.0);
+    for (title, value, none) in [
+        ("Original:", &c.original, "(not there)"),
+        ("Now:", &c.now, "(removed)"),
+    ] {
+        ui.label(RichText::new(title).strong());
+        match value {
+            Some(v) => ui.add(Label::new(RichText::new(v.as_str()).monospace()).wrap()),
+            None => ui.label(RichText::new(none).italics()),
+        };
+    }
+}
+
+/// A one-line view marked as changed (the request line, a whole body):
+/// tinted and underlined, its change on hover.
+fn marked_label(ui: &mut Ui, text: RichText, c: &changes::Change, p: &theme::Palette) {
+    let response = ui.add(Label::new(text).truncate());
+    let rect = response.rect;
+    ui.painter()
+        .rect_filled(rect, 2.0, p.accent.gamma_multiply(0.18));
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        egui::Stroke::new(1.0, p.accent),
+    );
+    response.on_hover_ui(|ui| change_tip(ui, c));
+}
+
+/// A body's changes against its original: line by line when both are text,
+/// else the whole body when it differs, or when its original wasn't kept
+/// in full (a body over the edit cap).
+fn body_changes(
+    original: Option<&OriginalBody>,
+    now: Option<&LoadedBody>,
+    info: &BodyInfo,
+) -> changes::Marks {
+    let text = |v: &BodyView| {
+        matches!(
+            v,
+            BodyView::Text(_) | BodyView::Json(_) | BodyView::Xml(_) | BodyView::Html(_)
+        )
+    };
+    match (original, now) {
+        (None, _) if info.len > aemu_core::MAX_EDIT_BODY as u64 => changes::whole(format!(
+            "Original body not kept in full: {} bytes",
+            info.len
+        )),
+        (None, _) | (_, None) => changes::Marks::default(),
+        (Some(o), Some(n)) if text(&o.view) && text(&n.view) => {
+            let a: Vec<&str> = o.lines.iter().map(|(t, _)| t.as_str()).collect();
+            let b: Vec<&str> = n.lines.iter().map(|(t, _)| t.as_str()).collect();
+            changes::text_marks(&a, &b)
+        }
+        (Some(o), Some(n)) if o.bytes != n.bytes => changes::whole(format!(
+            "Original body not shown as text: {} bytes (now {})",
+            o.bytes.len(),
+            n.bytes.len()
+        )),
+        _ => changes::Marks::default(),
+    }
+}
+
+/// What changed on one side of the flow shown, worked out once.
+#[derive(Debug)]
+struct ChangeCache {
+    /// The flow, its version, the side and the body lines it was made for.
+    key: (Option<FlowId>, u64, Side, usize),
+    headers: changes::Marks,
+    body: changes::Marks,
 }
 
 /// A binary body's type, size, SHA-256 and a hex preview.
@@ -1702,6 +1919,171 @@ fn binary_facts(
     text_lines(ui, ("inspector-hex", salt), &lines, &[], height, p);
 }
 
+/// What an edit changed against the original, as the inspector marks it.
+/// Values are network data: made plain and capped before they are kept.
+mod changes {
+    use aemu_core::{Diff, DiffOp, Header, line_diff, sanitize_line};
+    use std::collections::BTreeMap;
+
+    /// Bytes of a value a hover shows at most.
+    pub const HOVER_CAP: usize = 2048;
+
+    /// One change: the value before (`None`: it wasn't there) and now
+    /// (`None`: removed).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Change {
+        pub original: Option<String>,
+        pub now: Option<String>,
+    }
+
+    impl Change {
+        pub fn new(original: Option<&str>, now: Option<&str>) -> Change {
+            Change {
+                original: original.map(capped),
+                now: now.map(capped),
+            }
+        }
+    }
+
+    /// The changed lines of a view (by line), the removed ones (before the
+    /// line they stood before; the line count: after the end), or one
+    /// change for the whole view.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Marks {
+        pub lines: BTreeMap<usize, Change>,
+        pub removed: Vec<(usize, Change)>,
+        pub whole: Option<Change>,
+    }
+
+    impl Marks {
+        /// Line `i`'s change (the whole view's when it is marked whole).
+        pub fn line(&self, i: usize) -> Option<&Change> {
+            self.lines.get(&i).or(self.whole.as_ref())
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.lines.is_empty() && self.removed.is_empty() && self.whole.is_none()
+        }
+    }
+
+    /// `text` plain on one line, at most [`HOVER_CAP`] bytes, then
+    /// "… (cut)".
+    pub fn capped(text: &str) -> String {
+        let plain = sanitize_line(text, false);
+        if plain.len() <= HOVER_CAP {
+            return plain;
+        }
+        let mut end = HOVER_CAP;
+        while !plain.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}… (cut)", &plain[..end])
+    }
+
+    fn line(h: &Header) -> String {
+        format!("{}: {}", h.name, String::from_utf8_lossy(&h.value))
+    }
+
+    /// The headers `now` against `original`, by name (case ignored, the
+    /// n-th of a name against the n-th): changed values, added headers,
+    /// and the removed ones before the header that took their place.
+    pub fn header_marks(original: &[Header], now: &[Header]) -> Marks {
+        let key = |list: &[Header], i: usize| {
+            let name = list[i].name.to_ascii_lowercase();
+            let nth = list[..i]
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case(&name))
+                .count();
+            (name, nth)
+        };
+        let orig: Vec<(String, usize)> = (0..original.len()).map(|i| key(original, i)).collect();
+        let mut marks = Marks::default();
+        let mut matched = vec![false; original.len()];
+        for i in 0..now.len() {
+            let k = key(now, i);
+            match orig.iter().position(|o| *o == k) {
+                Some(j) => {
+                    matched[j] = true;
+                    if original[j].value != now[i].value {
+                        marks.lines.insert(
+                            i,
+                            Change::new(Some(&line(&original[j])), Some(&line(&now[i]))),
+                        );
+                    }
+                }
+                None => {
+                    marks
+                        .lines
+                        .insert(i, Change::new(None, Some(&line(&now[i]))));
+                }
+            }
+        }
+        for (j, h) in original.iter().enumerate() {
+            if !matched[j] {
+                marks
+                    .removed
+                    .push((j.min(now.len()), Change::new(Some(&line(h)), None)));
+            }
+        }
+        marks
+    }
+
+    /// The text lines `now` against `original` (a line diff): a removed
+    /// line followed by an added one is a change, an added line alone an
+    /// addition, a removed line alone a bar before the next line. Too many
+    /// changes to compare marks the whole view.
+    pub fn text_marks(original: &[&str], now: &[&str]) -> Marks {
+        let mut marks = Marks::default();
+        if original == now {
+            return marks;
+        }
+        let lines = match line_diff(&original.join("\n"), &now.join("\n")) {
+            Diff::Lines(lines) => lines,
+            Diff::TooDifferent { .. } => {
+                marks.whole = Some(Change {
+                    original: Some("Too many changes to mark line by line".into()),
+                    now: None,
+                });
+                return marks;
+            }
+        };
+        for run in lines.split(|l| l.op == DiffOp::Same) {
+            let removed: Vec<usize> = run.iter().filter_map(|l| l.a).collect();
+            let added: Vec<usize> = run.iter().filter_map(|l| l.b).collect();
+            // Where a run's removed lines stood in `now`: before the line
+            // after the run.
+            let next = run
+                .last()
+                .and_then(|l| lines.iter().position(|x| x == l))
+                .and_then(|at| lines[at + 1..].iter().find_map(|l| l.b))
+                .unwrap_or(now.len());
+            for (k, &b) in added.iter().enumerate() {
+                let was = removed.get(k).and_then(|&a| original.get(a)).copied();
+                marks.lines.insert(b, Change::new(was, now.get(b).copied()));
+            }
+            for &a in removed.iter().skip(added.len()) {
+                marks.removed.push((
+                    added.first().copied().unwrap_or(next),
+                    Change::new(original.get(a).copied(), None),
+                ));
+            }
+        }
+        marks
+    }
+
+    /// The whole body marked: its original wasn't kept in full (`len`
+    /// bytes now) or isn't text.
+    pub fn whole(why: String) -> Marks {
+        Marks {
+            whole: Some(Change {
+                original: Some(capped(&why)),
+                now: None,
+            }),
+            ..Marks::default()
+        }
+    }
+}
+
 /// The Overview tab: the flow's facts as label and value rows.
 /// The HTTP version a flow used, as a request line says it (`None` for a
 /// QUIC flow, which is never decrypted).
@@ -1722,6 +2104,33 @@ pub const SEND_TO_REPEATER: &str = "Send to Repeater";
 /// tunnel).
 pub fn is_http_request(s: &aemu_core::FlowSummary) -> bool {
     !s.method.eq_ignore_ascii_case("CONNECT") && (s.path.starts_with('/') || s.path == "*")
+}
+
+/// The request line's change against the original request (method or
+/// target), `None` when the request kept them.
+fn request_change(d: &FlowDetail) -> Option<changes::Change> {
+    let o = d.req_original.as_ref()?;
+    let first = o
+        .head
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+    let mut parts = first.split(' ');
+    let (method, target) = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
+    let s = &d.summary;
+    let origin = format!("{}://{}", s.scheme, s.host);
+    let target = target.strip_prefix(origin.as_str()).unwrap_or(target);
+    if method == s.method && target == s.path {
+        return None;
+    }
+    Some(changes::Change::new(
+        Some(first),
+        Some(&format!("{} {} HTTP/1.1", s.method, s.path)),
+    ))
 }
 
 /// The request line: method, full URL and HTTP version (plain, cut).
@@ -1912,8 +2321,9 @@ pub fn edit_chips(d: &FlowDetail) -> Vec<String> {
 }
 
 /// Who changed a flow and which sides, for the Overview's "Changed" row:
-/// "By you in Intercept (request, response)", "By rules (response)", both
-/// joined by "; "; `None` when nothing changed it.
+/// "By you in Intercept (request, response)", "By rules or Remove HSTS
+/// (response)" (Remove HSTS works as a rule), both joined by "; "; `None`
+/// when nothing changed it.
 pub fn changed_text(s: &FlowSummary) -> Option<String> {
     let sides = |req: bool, res: bool| match (req, res) {
         (true, true) => "request, response",
@@ -1929,7 +2339,7 @@ pub fn changed_text(s: &FlowSummary) -> Option<String> {
     }
     if s.req_edit.rules || s.res_edit.rules {
         parts.push(format!(
-            "By rules ({})",
+            "By rules or Remove HSTS ({})",
             sides(s.req_edit.rules, s.res_edit.rules)
         ));
     }
@@ -3569,11 +3979,14 @@ mod tests {
         row.req_edit.hand = false;
         row.res_edit.hand = false;
         row.res_edit.rules = true;
-        assert_eq!(changed_text(&row).as_deref(), Some("By rules (response)"));
+        assert_eq!(
+            changed_text(&row).as_deref(),
+            Some("By rules or Remove HSTS (response)")
+        );
         row.req_edit.hand = true;
         assert_eq!(
             changed_text(&row).as_deref(),
-            Some("By you in Intercept (request); By rules (response)")
+            Some("By you in Intercept (request); By rules or Remove HSTS (response)")
         );
         // The Overview shows it as a row.
         let ctx = egui::Context::default();
@@ -3600,7 +4013,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t == "By you in Intercept (request); By rules (response)"),
+                .any(|t| t == "By you in Intercept (request); By rules or Remove HSTS (response)"),
             "{texts:?}"
         );
     }
@@ -3773,5 +4186,233 @@ mod tests {
             texts.iter().any(|t| t == "Technologies: nginx, Cloudflare"),
             "{texts:?}"
         );
+    }
+
+    /// The texts drawn while the pointer rests on the last text `label`
+    /// drawn, and then at `away`, with the Headers tab of the request of
+    /// `v`'s first flow shown.
+    fn hover_then_away(
+        v: &mut TrafficView,
+        label: &str,
+        away: egui::Pos2,
+    ) -> (Vec<String>, Vec<String>) {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        pass(&ctx, v, vec![]);
+        let (_, _, texts) = pass(&ctx, v, vec![]);
+        let at = texts
+            .iter()
+            .rev()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+            .1
+            .center();
+        let mut on = vec![];
+        for _ in 0..4 {
+            on = pass(&ctx, v, vec![egui::Event::PointerMoved(at)]).2;
+        }
+        let mut off = vec![];
+        for _ in 0..3 {
+            off = pass(&ctx, v, vec![egui::Event::PointerMoved(away)]).2;
+        }
+        let plain = |t: Vec<(String, egui::Rect)>| t.into_iter().map(|(t, _)| t).collect();
+        (plain(on), plain(off))
+    }
+
+    fn edited_headers_view(s: &Arc<FlowStore>) -> TrafficView {
+        edited(s);
+        let mut v = view(s, 1);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Headers;
+        v.inspector.side = Side::Request;
+        v
+    }
+
+    #[test]
+    fn changed_header_is_highlighted_with_original_and_new_in_hover() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let mut v = edited_headers_view(&s);
+        let wire = "User-Agent: AndroidEmulator-test";
+        let (on, _) = hover_then_away(&mut v, wire, egui::pos2(5.0, 5.0));
+        for want in ["Original:", "User-Agent: device", "Now:"] {
+            assert!(on.iter().any(|t| t == want), "{want} in {on:?}");
+        }
+        assert!(on.iter().filter(|t| *t == wire).count() >= 2, "{on:?}");
+        // Marked: the tint and the underline under the line.
+        let marks = changes::header_marks(
+            &[h("User-Agent", "device")],
+            &[h("User-Agent", "AndroidEmulator-test")],
+        );
+        assert_eq!(
+            marks.line(0),
+            Some(&changes::Change::new(
+                Some("User-Agent: device"),
+                Some(wire)
+            ))
+        );
+        // Shown as it went on (the Original toggle off) only.
+        assert!(v.inspector.changes.is_some());
+    }
+
+    #[test]
+    fn added_and_removed_headers_are_marked() {
+        let marks = changes::header_marks(
+            &[h("A", "1"), h("B", "2"), h("b", "3")],
+            &[h("a", "9"), h("C", "1"), h("B", "2")],
+        );
+        assert_eq!(
+            marks.lines.get(&0),
+            Some(&changes::Change::new(Some("A: 1"), Some("a: 9")))
+        );
+        assert_eq!(
+            marks.lines.get(&1),
+            Some(&changes::Change::new(None, Some("C: 1")))
+        );
+        assert_eq!(marks.lines.get(&2), None, "B: 2 kept");
+        assert_eq!(
+            marks.removed,
+            [(2, changes::Change::new(Some("b: 3"), None))]
+        );
+        // Drawn: the removed one is a thin bar, the others tinted.
+        let lines: Vec<(String, Vec<Hit>)> = ["a: 9", "C: 1", "B: 2"]
+            .iter()
+            .map(|t| (t.to_string(), vec![]))
+            .collect();
+        let rects = |marks: Option<&changes::Marks>| {
+            let ctx = egui::Context::default();
+            let mut rects = vec![];
+            for _ in 0..2 {
+                let input = table::testing::input((600.0, 400.0), vec![]);
+                let mut output = ctx.run_ui(input, |ui| {
+                    let p = theme::palette_of(ui);
+                    text_lines_marked(ui, ("t", "t"), &lines, &[], marks, 300.0, &p);
+                });
+                output.textures_delta.clear();
+                rects = output
+                    .shapes
+                    .iter()
+                    .filter_map(|c| match &c.shape {
+                        egui::Shape::Rect(r) => Some(r.rect),
+                        _ => None,
+                    })
+                    .collect::<Vec<egui::Rect>>();
+            }
+            rects
+        };
+        let (plain, marked) = (rects(None), rects(Some(&marks)));
+        let thin = |r: &[egui::Rect]| r.iter().filter(|r| r.height() <= 2.5).count();
+        let tall = |r: &[egui::Rect]| r.iter().filter(|r| r.height() > 10.0).count();
+        assert_eq!(thin(&marked) - thin(&plain), 1, "one removed header");
+        assert_eq!(tall(&marked) - tall(&plain), 2, "two changed lines");
+    }
+
+    #[test]
+    fn body_line_change_is_highlighted() {
+        let marks = changes::text_marks(&["{", "  \"a\": 1", "}"], &["{", "  \"a\": 2", "}", "x"]);
+        assert_eq!(
+            marks.lines.get(&1),
+            Some(&changes::Change::new(
+                Some("  \"a\": 1"),
+                Some("  \"a\": 2")
+            ))
+        );
+        assert_eq!(
+            marks.lines.get(&3),
+            Some(&changes::Change::new(None, Some("x")))
+        );
+        assert_eq!(marks.lines.len(), 2);
+        assert!(marks.removed.is_empty());
+        let gone = changes::text_marks(&["a", "b", "c"], &["a", "c"]);
+        assert!(gone.lines.is_empty());
+        assert_eq!(gone.removed, [(1, changes::Change::new(Some("b"), None))]);
+        assert!(changes::text_marks(&["a"], &["a"]).is_empty());
+    }
+
+    #[test]
+    fn hover_box_hides_when_pointer_leaves_highlight() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let mut v = edited_headers_view(&s);
+        let (on, off) = hover_then_away(
+            &mut v,
+            "User-Agent: AndroidEmulator-test",
+            egui::pos2(5.0, 5.0),
+        );
+        assert!(on.iter().any(|t| t == "Original:"), "{on:?}");
+        assert!(!off.iter().any(|t| t == "Original:"), "{off:?}");
+        assert!(!off.iter().any(|t| t == "User-Agent: device"), "{off:?}");
+    }
+
+    #[test]
+    fn capped_original_says_so() {
+        let info = BodyInfo {
+            len: aemu_core::MAX_EDIT_BODY as u64 + 1,
+            truncated: false,
+            encoding: None,
+            sha256: None,
+            decoded: None,
+        };
+        let marks = body_changes(None, None, &info);
+        let why = format!(
+            "Original body not kept in full: {} bytes",
+            aemu_core::MAX_EDIT_BODY + 1
+        );
+        assert_eq!(marks.line(0), Some(&changes::Change::new(Some(&why), None)));
+        assert_eq!(marks.line(99), marks.line(0), "the whole body");
+        // A small body without its original went on as it came.
+        let small = BodyInfo { len: 10, ..info };
+        assert!(body_changes(None, None, &small).is_empty());
+    }
+
+    #[test]
+    fn hover_values_are_sanitized_and_capped() {
+        let long = format!("a\u{1b}[31m\u{202e}b{}", "x".repeat(5000));
+        let c = changes::capped(&long);
+        assert!(!c.contains('\u{1b}') && !c.contains('\u{202e}'), "{c}");
+        assert!(c.ends_with("… (cut)"));
+        assert!(c.len() <= changes::HOVER_CAP + "… (cut)".len());
+        let ch = changes::Change::new(Some(&long), Some("ok\nnext"));
+        assert!(
+            ch.original
+                .as_deref()
+                .is_some_and(|o| o.ends_with("… (cut)"))
+        );
+        assert!(!ch.now.as_deref().unwrap_or_default().contains('\n'));
+        // Multi-byte characters are never split.
+        let wide = "é".repeat(3000);
+        assert!(changes::capped(&wide).ends_with("… (cut)"));
+    }
+
+    #[test]
+    fn request_line_change_is_marked() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        // Only a header changed: the request line isn't marked.
+        let id = edited(&s);
+        assert_eq!(request_change(&s.detail(id).expect("flow")), None);
+        // The method and path changed by hand.
+        let head = aemu_core::RequestHead {
+            method: "POST".into(),
+            target: "/y".into(),
+            headers: vec![h("User-Agent", "mine")],
+        };
+        s.edit_request(
+            id,
+            &head,
+            aemu_core::EditMark {
+                rules: false,
+                hand: true,
+            },
+            None,
+            &[],
+        );
+        let c = request_change(&s.detail(id).expect("flow")).expect("marked");
+        assert_eq!(c.original.as_deref(), Some("GET /x?q=1 HTTP/1.1"));
+        assert_eq!(c.now.as_deref(), Some("POST /y HTTP/1.1"));
     }
 }
