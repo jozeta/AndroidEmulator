@@ -871,7 +871,14 @@ pub(crate) async fn export_endpoints(
                 }
             },
         );
-        let md = crate::endpoints::map_markdown(&map);
+        let mut md = crate::endpoints::map_markdown(&map);
+        if !current {
+            md = md.replacen(
+                "# Endpoint map\n",
+                "# Endpoint map\n\nFindings counts unavailable.\n",
+                1,
+            );
+        }
         write_replacing(&dest, |out| {
             std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
         })

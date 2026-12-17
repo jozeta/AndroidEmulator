@@ -51,12 +51,15 @@ pub fn filter_query(
     method: Option<&str>,
     template: Option<&str>,
 ) -> String {
-    let mut parts = vec![filt::token(false, "package", package)];
-    if let Some(h) = host {
-        parts.push(filt::token(false, "host", h));
-    }
-    if let Some(m) = method {
-        parts.push(filt::token(false, "method", m));
+    let mut parts = Vec::new();
+    for (key, value) in [
+        ("package", Some(package)),
+        ("host", host),
+        ("method", method),
+    ] {
+        if let Some(v) = value.filter(|v| !v.is_empty()) {
+            parts.push(filt::token(false, key, v));
+        }
     }
     if let Some(p) = template.and_then(path_prefix) {
         parts.push(filt::token(false, "path", p));
@@ -472,6 +475,16 @@ mod tests {
         assert_eq!(path_prefix("/a/b"), Some("/a/b"));
         assert_eq!(path_prefix("/a/{id}/c"), Some("/a/"));
         assert_eq!(path_prefix("/{id}"), None);
+    }
+
+    #[test]
+    fn empty_names_add_no_filter_token() {
+        assert_eq!(
+            filter_query("", Some(""), Some(""), Some("/a/{id}")),
+            "path:/a/"
+        );
+        assert_eq!(filter_query("com.a", Some(""), None, None), "package:com.a");
+        assert_eq!(filter_query("", None, None, None), "");
     }
 
     #[test]

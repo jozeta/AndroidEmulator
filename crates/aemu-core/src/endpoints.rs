@@ -3,7 +3,7 @@
 //!
 //! A path segment that looks like an id (all digits, a UUID, hex of 16 or
 //! more characters, or a token of 20 or more characters that mixes letters
-//! and digits) becomes `{id}`; the query is dropped. Names come from the
+//! and digits) becomes `{id}`; the query and matrix parameters are dropped, and a segment that may hold a secret becomes `{redacted}`. Names come from the
 //! device and the network: they are made plain and cut when the map is
 //! built, and exports write them as Markdown code spans only, so a hostile
 //! host or path can't inject a link, an image or HTML. The map is built in
@@ -27,6 +27,8 @@ const SCHEME_CHARS: usize = 16;
 const TEMPLATE_CHARS: usize = 300;
 /// What an id segment becomes.
 pub const ID_SEGMENT: &str = "{id}";
+/// What a segment that may hold a secret becomes.
+pub const REDACTED_SEGMENT: &str = "{redacted}";
 
 /// Whether `seg` looks like an id: all digits, a UUID, hex of 16 or more
 /// characters, or a token of 20 or more characters mixing letters and
@@ -62,7 +64,20 @@ fn is_uuid(b: &[u8]) -> bool {
         })
 }
 
-/// `path` without its query and fragment, each id segment as `{id}`. An
+/// Three base64url parts separated by dots (a JWT).
+fn is_jwt_shaped(seg: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    let parts: Vec<&str> = seg.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| part(p))
+}
+
+/// `path` without its query and fragment, matrix parameters (`;...`) and
+/// anything that may hold a secret (`{redacted}`), each id segment as
+/// `{id}`. An
 /// empty path is `/`; a path that doesn't start with `/` gets one.
 pub fn template_path(path: &str) -> String {
     let path = path.split(['?', '#']).next().unwrap_or_default();
@@ -77,7 +92,15 @@ pub fn template_path(path: &str) -> String {
         if i > 0 {
             out.push('/');
         }
-        if is_id_segment(seg) {
+        // Matrix parameters (`;jsessionid=...`) are dropped.
+        let seg = seg.split(';').next().unwrap_or_default();
+        if is_jwt_shaped(seg) {
+            out.push_str(ID_SEGMENT);
+        } else if seg.contains('=') || crate::secrets::has_secret(seg) {
+            // Any `name=value` (which covers token parameters) or what the
+            // secret rules flag, before the id rule can take it.
+            out.push_str(REDACTED_SEGMENT);
+        } else if is_id_segment(seg) {
             out.push_str(ID_SEGMENT);
         } else {
             out.push_str(seg);
@@ -670,6 +693,43 @@ mod tests {
         assert_eq!(map.apps.len(), 20);
     }
 
+    #[test]
+    fn jwt_segment_folds_to_id() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl";
+        assert_eq!(template_path(&format!("/v1/{jwt}/x")), "/v1/{id}/x");
+        assert_eq!(template_path("/a.b/c.d.e.f"), "/a.b/c.d.e.f");
+    }
+
+    #[test]
+    fn matrix_params_are_dropped() {
+        assert_eq!(template_path("/app;jsessionid=ABC123/x"), "/app/x");
+        assert_eq!(template_path("/a/b;v=1"), "/a/b");
+        assert_eq!(template_path("/;x"), "/");
+    }
+
+    #[test]
+    fn secret_looking_segment_is_redacted_in_exports() {
+        assert_eq!(template_path("/u/user=bob/x"), "/u/{redacted}/x");
+        assert_eq!(
+            template_path("/u/AKIAIOSFODNN7EXAMPLE/x"),
+            "/u/{redacted}/x"
+        );
+        let rows = vec![row(
+            1,
+            Some("com.a"),
+            "GET",
+            "h.test",
+            "/s;jsessionid=SECRETVALUE/password=hunter2/AKIAIOSFODNN7EXAMPLE",
+        )];
+        let map = build_map(&rows, &none);
+        for text in [map_markdown(&map), map_list(&map)] {
+            assert!(!text.contains("SECRETVALUE"), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(!text.contains("AKIAIOSFODNN7EXAMPLE"), "{text}");
+            assert!(text.contains("/s/{redacted}/{redacted}"), "{text}");
+        }
+    }
+
     #[tokio::test]
     async fn export_endpoints_writes_the_map_of_the_store_shown() {
         use crate::findings::{Finding, FindingKind, FindingsSnapshot, Where};
@@ -739,5 +799,17 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, crate::TRAFFIC_CHANGED_SAVE);
         assert!(!other.exists());
+        // Findings of another store: no counts, and the file says so.
+        let stale = Arc::new(FindingsSnapshot {
+            epoch: 9,
+            ..FindingsSnapshot::default()
+        });
+        let shown: crate::proxy::Shown = Arc::new(Mutex::new((Arc::clone(&store), 3)));
+        let dest2 = dir.path().join("map2.md");
+        crate::proxy::export_endpoints(shown, stale, 3, None, dest2.clone())
+            .await
+            .unwrap();
+        let md = std::fs::read_to_string(&dest2).unwrap();
+        assert!(md.contains("Findings counts unavailable"), "{md}");
     }
 }

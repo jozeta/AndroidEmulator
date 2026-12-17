@@ -2644,6 +2644,9 @@ impl TrafficView {
             ui.ctx()
                 .request_repaint_after(self.endpoints_view.wait(now));
         }
+        if snap.is_none() {
+            muted(ui, "Findings counts unavailable");
+        }
         let mut every = self.all_devices;
         let action = self.endpoints_view.ui(ui, id, &map, &mut every);
         self.all_devices = every;
