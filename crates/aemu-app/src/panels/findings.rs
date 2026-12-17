@@ -83,6 +83,10 @@ pub fn group_where(
             continue;
         };
         for kind in FindingKind::ALL {
+            // Technologies have their own section, never a kind group.
+            if kind == FindingKind::Technology {
+                continue;
+            }
             let Some(worst) = list
                 .iter()
                 .filter(|f| f.kind == kind)
@@ -551,6 +555,7 @@ mod tests {
                 (b1, vec![info_secret]),
                 (e1, vec![cleartext]),
             ]),
+            tech: HashMap::new(),
             pending: 2,
         };
         Fixture {
@@ -827,11 +832,26 @@ mod tests {
         let mut f = fixture();
         let id_of = |host: &str| f.rows.iter().find(|r| r.host == host).expect("row").id;
         let (a1, b1) = (id_of("a1.test"), id_of("b1.test"));
-        let list = f.snap.by_flow.get_mut(&a1).expect("a1");
-        list.push(tech("nginx", TechCategory::WebServer, Some("1.25.3")));
-        list.push(tech("Cloudflare", TechCategory::Edge, None));
-        let list = f.snap.by_flow.get_mut(&b1).expect("b1");
-        list.push(tech("Express", TechCategory::Framework, None));
+        let before = group(&f.snap, &f.rows, None);
+        f.snap.tech.insert(
+            a1,
+            vec![
+                tech("nginx", TechCategory::WebServer, Some("1.25.3")),
+                tech("Cloudflare", TechCategory::Edge, None),
+            ],
+        );
+        f.snap
+            .tech
+            .insert(b1, vec![tech("Express", TechCategory::Framework, None)]);
+        // No kind group for them, and the counts don't change.
+        assert_eq!(group(&f.snap, &f.rows, None), before);
+        // Even when a list carries one, it has no group.
+        let mut odd = f.snap.clone();
+        odd.by_flow
+            .entry(a1)
+            .or_default()
+            .push(tech("nginx", TechCategory::WebServer, None));
+        assert_eq!(group(&odd, &f.rows, None), before);
         let mut v = tab(&f);
         let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
         let at = |t: &str| {

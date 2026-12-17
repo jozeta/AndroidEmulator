@@ -390,9 +390,14 @@ pub trait FlowFacts {
         None
     }
     /// The kinds of finding the flow has (each once); `None` when it has
-    /// none or wasn't checked (yet).
+    /// none or wasn't checked (yet). Never `technology`.
     fn findings(&self, _id: FlowId) -> Option<&[FindingTag]> {
         None
+    }
+    /// Whether the flow shows a technology (`finding:technology`; it never
+    /// counts for `is:finding`).
+    fn technology(&self, _id: FlowId) -> bool {
+        false
     }
 }
 
@@ -767,6 +772,7 @@ impl Test {
                 let tags = facts.findings(s.id).unwrap_or_default();
                 match kind {
                     None => !tags.is_empty(),
+                    Some(k) if *k == FindingKind::Technology.id() => facts.technology(s.id),
                     Some(k) => tags.iter().any(|t| t.0 == *k),
                 }
             }

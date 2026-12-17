@@ -804,6 +804,7 @@ mod tests {
                     rule: "cleartext",
                 }],
             )]),
+            tech: HashMap::new(),
             pending: 0,
         });
         let dest = dir.path().join("map.md");

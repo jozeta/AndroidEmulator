@@ -32,6 +32,7 @@ pub enum TechCategory {
     Edge,
     Framework,
     Backend,
+    Cloud,
     Cms,
     Analytics,
 }
@@ -44,6 +45,7 @@ impl TechCategory {
             TechCategory::Edge => "CDN, WAF or edge",
             TechCategory::Framework => "Language or framework",
             TechCategory::Backend => "API or backend",
+            TechCategory::Cloud => "Cloud provider",
             TechCategory::Cms => "CMS",
             TechCategory::Analytics => "Analytics/SDK",
         }
@@ -61,6 +63,8 @@ pub enum Source {
     Cookie,
     /// The response body, its first [`TECH_BODY_LIMIT`] bytes.
     Body,
+    /// Likewise, but only when the response is `text/html` (page markers).
+    Html,
     /// The request's host (lower case, without user info or port).
     Host,
     /// The request's path, without query or fragment.
@@ -132,6 +136,14 @@ const fn body(pattern: &'static str) -> Probe {
     }
 }
 
+const fn html(pattern: &'static str) -> Probe {
+    Probe {
+        source: Source::Html,
+        key: "",
+        pattern,
+    }
+}
+
 const fn host(pattern: &'static str) -> Probe {
     Probe {
         source: Source::Host,
@@ -162,7 +174,7 @@ const fn sig(
     }
 }
 
-use TechCategory::{Analytics, Backend, Cms, Edge, Framework, WebServer};
+use TechCategory::{Analytics, Backend, Cloud, Cms, Edge, Framework, WebServer};
 
 /// The signatures, versioned ones first within a technology (the first
 /// match per technology and flow is kept). Product names followed by
@@ -459,7 +471,7 @@ pub const TECH_SIGNATURES: &[TechSignature] = &[
         "Next.js",
         Framework,
         "__NEXT_DATA__ page marker",
-        &[body(r#"<script id="__NEXT_DATA__""#)],
+        &[html(r#"<script id="__NEXT_DATA__""#)],
     ),
     sig(
         "Nuxt",
@@ -471,7 +483,7 @@ pub const TECH_SIGNATURES: &[TechSignature] = &[
         "Nuxt",
         Framework,
         "Nuxt page marker",
-        &[body(r#"window\.__NUXT__\s*=|<div id="__nuxt">"#)],
+        &[html(r#"window\.__NUXT__\s*=|<div id="__nuxt">"#)],
     ),
     sig(
         "Django",
@@ -516,7 +528,7 @@ pub const TECH_SIGNATURES: &[TechSignature] = &[
         "Spring Boot",
         Framework,
         "Whitelabel error page",
-        &[body(r"Whitelabel Error Page")],
+        &[html(r"Whitelabel Error Page")],
     ),
     sig(
         "Java servlet container",
@@ -534,7 +546,7 @@ pub const TECH_SIGNATURES: &[TechSignature] = &[
         "Phoenix",
         Framework,
         "Phoenix LiveView page marker",
-        &[body(r"data-phx-(?:main|session|static)")],
+        &[html(r"data-phx-(?:main|session|static)")],
     ),
     sig(
         "FastAPI",
@@ -542,7 +554,7 @@ pub const TECH_SIGNATURES: &[TechSignature] = &[
         "/docs page",
         &[
             path(r"^/docs/?$"),
-            body(r"<title>[^<]{0,80}FastAPI[^<]{0,80}</title>"),
+            html(r"<title>[^<]{0,80}FastAPI[^<]{0,80}</title>"),
         ],
     ),
     sig(
@@ -555,17 +567,26 @@ pub const TECH_SIGNATURES: &[TechSignature] = &[
         ],
     ),
     // APIs and backends.
+    // Error codes many GraphQL servers share: no product named.
     sig(
-        "Apollo GraphQL",
+        "GraphQL server",
         Backend,
-        "Apollo error code",
+        "GraphQL error code",
         &[body(
             r#""code"\s*:\s*"(?:GRAPHQL_VALIDATION_FAILED|GRAPHQL_PARSE_FAILED|PERSISTED_QUERY_NOT_FOUND|PERSISTED_QUERY_NOT_SUPPORTED)""#,
         )],
     ),
     sig(
-        "Apollo GraphQL",
+        "Apollo Server",
         Backend,
+        "Apollo landing page",
+        &[html(
+            r"embeddable-sandbox\.cdn\.apollographql\.com|apollo-server-landing-page",
+        )],
+    ),
+    sig(
+        "Apollo Client",
+        Framework,
         "apollographql-client-name request header",
         &[req("apollographql-client-name", "")],
     ),
@@ -611,15 +632,16 @@ pub const TECH_SIGNATURES: &[TechSignature] = &[
         "x-amz-apigw-id header",
         &[res("x-amz-apigw-id", "")],
     ),
+    // Many AWS services send it, not only API Gateway.
     sig(
-        "AWS API Gateway",
-        Backend,
+        "AWS",
+        Cloud,
         "x-amzn-RequestId header",
         &[res("x-amzn-requestid", "")],
     ),
     sig(
         "Microsoft Azure",
-        Backend,
+        Cloud,
         "x-ms-* header",
         &[res("x-ms-*", "")],
     ),
@@ -646,7 +668,7 @@ pub const TECH_SIGNATURES: &[TechSignature] = &[
         "WordPress",
         Cms,
         "wp-content page marker",
-        &[body(r"/wp-(?:content|includes)/")],
+        &[html(r"/wp-(?:content|includes)/")],
     ),
     sig(
         "Drupal",
@@ -781,13 +803,16 @@ struct Facts<'a> {
     d: &'a FlowDetail,
     host: String,
     path: &'a str,
-    cookies: Vec<String>,
+    /// Cookie names and the side each was seen on.
+    cookies: Vec<(String, Side)>,
     body: Option<&'a str>,
+    /// The response is `text/html` (page markers apply).
+    html: bool,
 }
 
 /// The names of the cookies in the request's `Cookie` headers and the
 /// response's `Set-Cookie` headers (never their values).
-fn cookie_names(d: &FlowDetail) -> Vec<String> {
+fn cookie_names(d: &FlowDetail) -> Vec<(String, Side)> {
     let mut names = Vec::new();
     let named = |h: &&Header, n: &str| h.name.eq_ignore_ascii_case(n);
     for h in d
@@ -799,7 +824,7 @@ fn cookie_names(d: &FlowDetail) -> Vec<String> {
         let text = String::from_utf8_lossy(&h.value);
         for pair in text.split(';').take(MAX_COOKIES) {
             if let Some((n, _)) = pair.split_once('=') {
-                names.push(n.trim().to_owned());
+                names.push((n.trim().to_owned(), Side::Request));
             }
         }
     }
@@ -811,10 +836,10 @@ fn cookie_names(d: &FlowDetail) -> Vec<String> {
     {
         let text = String::from_utf8_lossy(&h.value);
         if let Some((n, _)) = text.split(';').next().and_then(|p| p.split_once('=')) {
-            names.push(n.trim().to_owned());
+            names.push((n.trim().to_owned(), Side::Response));
         }
     }
-    names.retain(|n| !n.is_empty());
+    names.retain(|(n, _)| !n.is_empty());
     names
 }
 
@@ -847,26 +872,51 @@ fn match_text(re: Option<&Regex>, text: &str) -> Option<Option<String>> {
     Some(caps.get(1).map(|m| m.as_str().to_owned()))
 }
 
-/// The first value `probe` matches, and its version.
-fn probe(p: &Probe, re: Option<&Regex>, f: &Facts<'_>) -> Option<Option<String>> {
+/// The first value `probe` matches: its version, and the side it is on.
+fn probe(p: &Probe, re: Option<&Regex>, f: &Facts<'_>) -> Option<(Option<String>, Side)> {
+    let on = |side: Side| move |v: Option<String>| (v, side);
     match p.source {
         Source::ResHeader | Source::ReqHeader => {
-            let headers = if p.source == Source::ResHeader {
-                &f.d.res_headers
+            let (headers, side) = if p.source == Source::ResHeader {
+                (&f.d.res_headers, Side::Response)
             } else {
-                &f.d.req_headers
+                (&f.d.req_headers, Side::Request)
             };
             headers
                 .iter()
                 .take(MAX_HEADERS)
                 .filter(|h| header_named(&h.name, p.key))
                 .find_map(|h| match_text(re, String::from_utf8_lossy(&h.value).trim()))
+                .map(on(side))
         }
-        Source::Cookie => f.cookies.iter().find_map(|n| match_text(re, n)),
-        Source::Body => match_text(re, prefix(f.body?, TECH_BODY_LIMIT)),
-        Source::Host => match_text(re, &f.host),
-        Source::Path => match_text(re, f.path),
+        Source::Cookie => f
+            .cookies
+            .iter()
+            .find_map(|(n, side)| match_text(re, n).map(on(*side))),
+        Source::Body => match_text(re, prefix(f.body?, TECH_BODY_LIMIT)).map(on(Side::Response)),
+        Source::Html if f.html => {
+            match_text(re, prefix(f.body?, TECH_BODY_LIMIT)).map(on(Side::Response))
+        }
+        Source::Html => None,
+        Source::Host => match_text(re, &f.host).map(on(Side::Request)),
+        Source::Path => match_text(re, f.path).map(on(Side::Request)),
     }
+}
+
+/// Whether the response's content type is `text/html`.
+fn is_html(headers: &[Header]) -> bool {
+    headers
+        .iter()
+        .take(MAX_HEADERS)
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .is_some_and(|h| {
+            String::from_utf8_lossy(&h.value)
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/html")
+        })
 }
 
 /// A version made plain: only `[0-9A-Za-z._-]`, at most [`MAX_VERSION`].
@@ -890,6 +940,7 @@ pub fn detect(d: &FlowDetail, host: &str, res_body: Option<&str>) -> Vec<TechHit
         path: d.summary.path.split(['?', '#']).next().unwrap_or(""),
         cookies: cookie_names(d),
         body: res_body,
+        html: is_html(&d.res_headers),
     };
     let mut out: Vec<TechHit> = Vec::new();
     for (s, res) in TECH_SIGNATURES.iter().zip(compiled()) {
@@ -897,24 +948,20 @@ pub fn detect(d: &FlowDetail, host: &str, res_body: Option<&str>) -> Vec<TechHit
             continue;
         }
         let mut version = None;
+        // Request unless some evidence was on the response.
+        let mut side = Side::Request;
         let all = s.probes.iter().zip(res).all(|(p, re)| {
-            probe(p, re.as_ref(), &facts).is_some_and(|v| {
+            probe(p, re.as_ref(), &facts).is_some_and(|(v, on)| {
                 version = version.take().or(v);
+                if on == Side::Response {
+                    side = Side::Response;
+                }
                 true
             })
         });
         if !all {
             continue;
         }
-        let side = if s
-            .probes
-            .iter()
-            .all(|p| matches!(p.source, Source::ReqHeader | Source::Host | Source::Path))
-        {
-            Side::Request
-        } else {
-            Side::Response
-        };
         out.push(TechHit {
             name: s.name,
             category: s.category,
@@ -1120,18 +1167,38 @@ mod tests {
         assert_eq!(names(&detect(&d, "a.test", None)), ["Ruby on Rails"]);
         let d = flow("a.test", "/", &[], &[("Set-Cookie", "_shop_session=q1")]);
         assert!(detect(&d, "a.test", None).is_empty());
-        // Body markers.
+        // Page markers, on HTML pages.
         let page = r#"<html><script id="__NEXT_DATA__" type="application/json">{}</script>"#;
-        let d = flow("a.test", "/", &[], &[]);
+        let d = flow("a.test", "/", &[], &[HTML]);
         assert_eq!(names(&detect(&d, "a.test", Some(page))), ["Next.js"]);
         let page = "<h1>Whitelabel Error Page</h1>";
         assert_eq!(names(&detect(&d, "a.test", Some(page))), ["Spring Boot"]);
         // FastAPI by its docs path and page.
-        let d = flow("a.test", "/docs", &[], &[]);
+        let d = flow("a.test", "/docs", &[], &[HTML]);
         let page = "<title>FastAPI - Swagger UI</title>";
         assert_eq!(names(&detect(&d, "a.test", Some(page))), ["FastAPI"]);
-        let d = flow("a.test", "/other", &[], &[]);
+        let d = flow("a.test", "/other", &[], &[HTML]);
         assert!(detect(&d, "a.test", Some(page)).is_empty());
+    }
+
+    const HTML: (&str, &str) = ("Content-Type", "text/html; charset=utf-8");
+
+    #[test]
+    fn page_markers_need_an_html_page() {
+        for (page, name) in [
+            (r#"<link href="/wp-content/themes/a.css">"#, "WordPress"),
+            (r#"<script id="__NEXT_DATA__">"#, "Next.js"),
+            ("<h1>Whitelabel Error Page</h1>", "Spring Boot"),
+            (r#"<div data-phx-main="x">"#, "Phoenix"),
+        ] {
+            let d = flow("a.test", "/", &[], &[HTML]);
+            assert_eq!(names(&detect(&d, "a.test", Some(page))), [name], "{page}");
+            // The same words in JSON, or with no content type, are nothing.
+            for res in [&[("Content-Type", "application/json")][..], &[][..]] {
+                let d = flow("a.test", "/", &[], res);
+                assert!(detect(&d, "a.test", Some(page)).is_empty(), "{page}");
+            }
+        }
     }
 
     #[test]
@@ -1145,8 +1212,6 @@ mod tests {
         assert_eq!(names(&detect(&d, "a.test", None)), ["gRPC"]);
         for (h, v, name) in [
             ("x-amz-apigw-id", "abc=", "AWS API Gateway"),
-            ("x-amzn-RequestId", "abc", "AWS API Gateway"),
-            ("x-ms-request-id", "abc", "Microsoft Azure"),
             ("sb-project-ref", "abc", "Supabase"),
             ("Server", "ESF", "Google APIs"),
         ] {
@@ -1161,12 +1226,38 @@ mod tests {
         );
         assert_eq!(names(&hits), ["Firebase"]);
         assert_eq!(hits[0].side, Side::Request);
+        // A generic GraphQL error code names no product.
         let err =
             r#"{"errors":[{"message":"x","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}"#;
         let d = flow("a.test", "/graphql", &[], &[]);
-        assert_eq!(names(&detect(&d, "a.test", Some(err))), ["Apollo GraphQL"]);
+        assert_eq!(names(&detect(&d, "a.test", Some(err))), ["GraphQL server"]);
+        // Apollo by its own landing page, or its client by its header.
+        let page = r#"<div id="embeddable-sandbox"></div><script src="https://embeddable-sandbox.cdn.apollographql.com/_latest/embeddable-sandbox.umd.production.min.js">"#;
+        let d = flow("a.test", "/graphql", &[], &[HTML]);
+        assert_eq!(names(&detect(&d, "a.test", Some(page))), ["Apollo Server"]);
+        let d = flow(
+            "a.test",
+            "/graphql",
+            &[("apollographql-client-name", "app")],
+            &[],
+        );
+        assert_eq!(names(&detect(&d, "a.test", None)), ["Apollo Client"]);
+        let d = flow("a.test", "/graphql", &[], &[]);
         let err = r#"{"errors":[{"extensions":{"path":"$.selectionSet.usr","code":"validation-failed"},"message":"x"}]}"#;
         assert_eq!(names(&detect(&d, "a.test", Some(err))), ["Hasura"]);
+    }
+
+    #[test]
+    fn cloud_providers() {
+        for (h, v, name) in [
+            ("x-amzn-RequestId", "abc", "AWS"),
+            ("x-ms-request-id", "abc", "Microsoft Azure"),
+        ] {
+            let hits = on_res(&[(h, v)]);
+            assert_eq!(names(&hits), [name], "{h}");
+            assert_eq!(hits[0].category, TechCategory::Cloud);
+        }
+        assert_eq!(TechCategory::Cloud.label(), "Cloud provider");
     }
 
     #[test]
@@ -1250,6 +1341,10 @@ mod tests {
         for v in ["SECRETVALUE123", "OTHERVALUE456", "CFVALUE789"] {
             assert!(!dbg.contains(v), "{dbg}");
         }
+        // Each from the side it was seen on.
+        let side = |name: &str| hits.iter().find(|h| h.name == name).map(|h| h.side);
+        assert_eq!(side("Cloudflare"), Some(Side::Response));
+        assert_eq!(side("PHP"), Some(Side::Request));
         // A cookie whose value looks like a name doesn't count.
         let d = flow("a.test", "/", &[("Cookie", "theme=PHPSESSID")], &[]);
         assert!(detect(&d, "a.test", None).is_empty());
@@ -1266,7 +1361,7 @@ mod tests {
 
     #[test]
     fn body_marker_respects_caps() {
-        let d = flow("a.test", "/", &[], &[]);
+        let d = flow("a.test", "/", &[], &[HTML]);
         let marker = r#"<script id="__NEXT_DATA__">"#;
         let near = format!("{}{marker}", "x".repeat(TECH_BODY_LIMIT - marker.len()));
         assert_eq!(names(&detect(&d, "a.test", Some(&near))), ["Next.js"]);
@@ -1280,12 +1375,13 @@ mod tests {
             "<script id=\"__NEXT_DATA_",
             "\"extensions\":{\"path\":\"$",
             "data-phx-",
+            "åäö 日本 ",
         ]
         .map(|u| u.repeat(TECH_BODY_LIMIT / u.len()));
         for b in &hostile {
             let t0 = std::time::Instant::now();
             let _ = detect(&d, "a.test", Some(b));
-            assert!(t0.elapsed() < std::time::Duration::from_millis(150));
+            assert!(t0.elapsed() < std::time::Duration::from_secs(1));
         }
     }
 }

@@ -127,8 +127,21 @@ pub fn redacted_url(s: &FlowSummary, is_secret: &dyn Fn(&str) -> bool) -> String
     .url(s)
 }
 
+/// Query parameter names that carry a password or client secret (compared
+/// in lower case, with `-` read as `_`). The one list: Redact mode masks
+/// their values (they are token parameters too), and the findings report
+/// them as credentials in the URL.
+pub const PASSWORD_PARAMS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "secret",
+    "client_secret",
+];
+
 /// Query parameter names that carry a token, key or session id (compared
-/// in lower case, with `-` read as `_`).
+/// in lower case, with `-` read as `_`); [`PASSWORD_PARAMS`] count too.
 const TOKEN_PARAMS: &[&str] = &[
     "access_token",
     "accesstoken",
@@ -143,11 +156,6 @@ const TOKEN_PARAMS: &[&str] = &[
     "jwt",
     "api_key",
     "apikey",
-    "client_secret",
-    "secret",
-    "password",
-    "passwd",
-    "pwd",
     "session",
     "session_id",
     "sessionid",
@@ -160,8 +168,19 @@ const TOKEN_PARAMS: &[&str] = &[
 /// or session id by its name alone. Redact mode masks such a parameter's
 /// value at any length; the findings report it as a token in the URL.
 pub fn is_token_param(name: &str) -> bool {
+    is_password_param(name) || in_list(TOKEN_PARAMS, name)
+}
+
+/// Whether a (percent-decoded) query parameter name carries a password
+/// ([`PASSWORD_PARAMS`]).
+pub fn is_password_param(name: &str) -> bool {
+    in_list(PASSWORD_PARAMS, name)
+}
+
+/// Whether `name` is in `list` (lower case, `-` read as `_`).
+fn in_list(list: &[&str], name: &str) -> bool {
     let name = name.trim();
-    TOKEN_PARAMS.iter().any(|t| {
+    list.iter().any(|t| {
         t.len() == name.len()
             && t.bytes().zip(name.bytes()).all(|(t, n)| {
                 let n = if n == b'-' {
@@ -301,7 +320,8 @@ impl Redactor<'_> {
         (name.to_owned(), REDACTED.to_owned())
     }
 
-    /// The flow's URL; in Redact mode every path segment, query value and
+    /// The flow's URL; in Redact mode without user info before the host, and
+    /// every path segment, query value and
     /// fragment that `is_secret` flags (raw or percent-decoded; a query
     /// value alone or as `name=value`) is `[redacted]`, and a query pair
     /// whose name is flagged becomes `[redacted]=[redacted]`.
@@ -341,8 +361,11 @@ impl Redactor<'_> {
             out.push('#');
             out.push_str(&mask(f));
         }
+        // User info before the host (a loaded session may keep it) goes.
+        let host = s.host.rsplit_once('@').map_or(s.host.as_str(), |(_, h)| h);
         let summary = FlowSummary {
             path: out,
+            host: host.to_owned(),
             ..s.clone()
         };
         summary.url()

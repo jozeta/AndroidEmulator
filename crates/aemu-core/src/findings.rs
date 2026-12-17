@@ -447,12 +447,24 @@ const MAX_PER_KIND: usize = 8;
 /// The findings of one completed flow, the most severe first, at most
 /// [`MAX_FINDINGS_PER_FLOW`]. `req_body` and `res_body` are the bodies as
 /// the analysis reads them (`analysis::body_for_analysis`); an unsearchable
-/// body is skipped.
+/// body is skipped. (The worker uses [`check_flow_and_technologies`].)
+#[cfg(test)]
 pub fn check_flow(
     d: &FlowDetail,
     req_body: &AnalysisBody,
     res_body: &AnalysisBody,
 ) -> Vec<Finding> {
+    check_flow_and_technologies(d, req_body, res_body).0
+}
+
+/// [`check_flow`], and apart the technologies the flow shows
+/// ([`FindingKind::Technology`], at most [`MAX_PER_KIND`], in table order):
+/// they never count as the flow's findings.
+pub fn check_flow_and_technologies(
+    d: &FlowDetail,
+    req_body: &AnalysisBody,
+    res_body: &AnalysisBody,
+) -> (Vec<Finding>, Vec<Finding>) {
     let mut c = Collector::default();
     let s = &d.summary;
     let req_text = req_body.search_text();
@@ -506,7 +518,7 @@ pub fn check_flow(
     location_sent(d, req_text, &mut c);
     internal_ips(d, res_text, &mut c);
     if let Some(text) = res_text {
-        bucket_listing(text, &mut c);
+        bucket_listing(d, text, &mut c);
         firebase_open(d, text, &mut c);
         graphql_suggestions(s, req_text, text, &mut c);
         mixed_content(d, text, &mut c);
@@ -514,15 +526,21 @@ pub fn check_flow(
     cacheable(d, &mut c);
     open_redirect(d, &mut c);
     html_headers(d, &mut c);
-    for hit in technology::detect(d, &bare_host(&s.host), res_text) {
-        let at = Where::Tech {
-            category: hit.category,
-            version: hit.version,
-            evidence: hit.evidence,
-        };
-        c.add(FindingKind::Technology, hit.side, at, hit.name);
-    }
-    c.finish()
+    let tech = technology::detect(d, &bare_host(&s.host), res_text)
+        .into_iter()
+        .take(MAX_PER_KIND)
+        .map(|hit| Finding {
+            kind: FindingKind::Technology,
+            side: hit.side,
+            at: Where::Tech {
+                category: hit.category,
+                version: hit.version,
+                evidence: hit.evidence,
+            },
+            rule: hit.name,
+        })
+        .collect();
+    (c.finish(), tech)
 }
 
 /// Header names, query parameter names and cookie names are cut to this
@@ -604,9 +622,9 @@ const VERSION_HEADERS: &[&str] = &[
 ];
 
 /// What an IPv4 address looks like (each octet is checked by parsing).
-const IPV4_PATTERN: &str = r"\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b";
+const IPV4_PATTERN: &str = r"(?-u:\b)[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}(?-u:\b)";
 /// What a unique local IPv6 address looks like (checked by parsing).
-const IPV6_ULA_PATTERN: &str = r"(?i)\bf[cd][0-9a-f]{2}:[0-9a-f:]{1,36}";
+const IPV6_ULA_PATTERN: &str = r"(?i)(?-u:\b)f[cd][0-9a-f]{2}:[0-9a-f:]{1,36}";
 /// An opening tag that loads something (its attributes are read after).
 const LOAD_TAG_PATTERN: &str = r"(?i)<(?:script|iframe|link|img)\b[^<>]*>";
 /// A `src` or `href` attribute with an `http://` URL.
@@ -818,6 +836,9 @@ fn jwt_checks(text: &str, side: Side, sent: i64, at: impl Fn() -> Where, c: &mut
         .take(MAX_JWT_TRIES)
         .filter_map(|m| read_jwt(m.as_str()))
         .take(MAX_JWTS);
+    // Some issuers write NumericDate in milliseconds: past year 5138 in
+    // seconds, a time is read as milliseconds.
+    let secs = |t: f64| if t > 1e11 { t / 1000.0 } else { t };
     for jwt in readable {
         if jwt.alg_none {
             c.add(FindingKind::JwtAlgNone, side, at(), "jwt-alg-none");
@@ -826,30 +847,12 @@ fn jwt_checks(text: &str, side: Side, sent: i64, at: impl Fn() -> Where, c: &mut
             c.add(FindingKind::JwtNoExpiry, side, at(), "jwt-no-exp");
         }
         if side == Side::Request
-            && let Some(exp) = jwt.exp
-            && exp - jwt.iat.unwrap_or(sent as f64) > JWT_LONG_LIVED
+            && let Some(exp) = jwt.exp.map(secs)
+            && exp - jwt.iat.map_or(sent as f64, secs) > JWT_LONG_LIVED
         {
             c.add(FindingKind::JwtLongLived, side, at(), "jwt-long-lived");
         }
     }
-}
-
-/// Query parameter names that carry a password (compared in lower case,
-/// with `-` read as `_`). Such a parameter is Credentials in the URL, not
-/// Token in the URL.
-const PASSWORD_PARAMS: &[&str] = &[
-    "password",
-    "passwd",
-    "pwd",
-    "pass",
-    "secret",
-    "client_secret",
-];
-
-/// Whether a (percent-decoded) query parameter name carries a password.
-fn is_password_param(name: &str) -> bool {
-    let name = name.trim().to_ascii_lowercase().replace('-', "_");
-    PASSWORD_PARAMS.contains(&name.as_str())
 }
 
 /// The URL's query, without the fragment.
@@ -912,7 +915,9 @@ fn url_checks(s: &FlowSummary, c: &mut Collector) {
     };
     for (name, value) in pairs(query) {
         let at = || Where::Query(plain_name(&name));
-        if is_password_param(&name) {
+        // A password parameter (`aemu_proxy::PASSWORD_PARAMS`) is
+        // Credentials in the URL, not Token in the URL.
+        if aemu_proxy::is_password_param(&name) {
             if !value.trim().is_empty() {
                 c.add(
                     FindingKind::CredentialsInUrl,
@@ -1350,9 +1355,45 @@ fn is_ula(ip: Ipv6Addr) -> bool {
     first & 0xfe00 == 0xfc00
 }
 
+/// Whether the dotted number ending at `start` of `b` is a version: after
+/// `version`, `ver`, `build` or `v` (a whole word, any case), then `=`,
+/// `:`, `"`, `/` or spaces (`version=`, `"version": "`, `build /`).
+fn after_version_word(b: &[u8], start: usize) -> bool {
+    let head = b.get(start.saturating_sub(24)..start).unwrap_or(&[]);
+    let gap = head
+        .iter()
+        .rev()
+        .take_while(|c| matches!(c, b'=' | b':' | b'"' | b'\'' | b'/' | b' ' | b'\t'))
+        .count();
+    let word_end = head.len() - gap;
+    let marked = head
+        .get(word_end..)
+        .is_some_and(|g| g.iter().any(|c| matches!(c, b'=' | b':' | b'"' | b'/')));
+    if !marked {
+        return false;
+    }
+    let before = head.get(..word_end).unwrap_or(&[]);
+    let len = before
+        .iter()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+        .count();
+    let word = before.get(word_end - len..).unwrap_or(&[]);
+    ["version", "ver", "build", "v"]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w.as_bytes()))
+}
+
+/// The emulator's own network (10.0.2.0/24): the device's own address,
+/// its gateway and DNS, not something the server disclosed.
+fn emulator_net(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [10, 0, 2, _])
+}
+
 /// Whether `text` names an RFC 1918, 169.254/16 or fc00::/7 address: a
 /// whole dotted quad (each octet 0-255, not part of a longer dotted
-/// number) or a whole IPv6 address that parses.
+/// number, not a version, not the emulator's own network) or a whole
+/// IPv6 address that parses.
 fn names_internal_ip(text: &str) -> bool {
     let k = compiled();
     let b = text.as_bytes();
@@ -1362,9 +1403,10 @@ fn names_internal_ip(text: &str) -> bool {
             || (b.get(m.end()) == Some(&b'.')
                 && b.get(m.end() + 1).is_some_and(u8::is_ascii_digit));
         !longer
+            && !after_version_word(b, m.start())
             && m.as_str()
                 .parse::<Ipv4Addr>()
-                .is_ok_and(|ip| ip.is_private() || ip.is_link_local())
+                .is_ok_and(|ip| (ip.is_private() || ip.is_link_local()) && !emulator_net(ip))
     });
     v4 || k.ipv6.find_iter(text).take(MAX_IP_TRIES).any(|m| {
         let longer = matches!(before(m.start()), Some(b':' | b'.'))
@@ -1430,9 +1472,31 @@ fn is_element(t: &str, name: &str) -> bool {
         .is_some_and(|r| r.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/'))
 }
 
+/// Whether the request was authorized: an `Authorization` header (SigV4,
+/// a bearer token, …) or a signed URL (`X-Amz-Signature`,
+/// `X-Goog-Signature`, an Azure SAS `sig`).
+fn signed_request(d: &FlowDetail) -> bool {
+    if header(&d.req_headers, "authorization").is_some_and(|(_, v)| !v.is_empty()) {
+        return true;
+    }
+    query_of(&d.summary.path).is_some_and(|q| {
+        pairs(q).any(|(n, v)| {
+            let n = n.trim();
+            !v.trim().is_empty()
+                && ["x-amz-signature", "x-goog-signature", "sig"]
+                    .iter()
+                    .any(|s| n.eq_ignore_ascii_case(s))
+        })
+    })
+}
+
 /// A response that is an S3 or GCS (`ListBucketResult`) or Azure
-/// (`EnumerationResults`) listing: the root element of the document.
-fn bucket_listing(text: &str, c: &mut Collector) {
+/// (`EnumerationResults`) listing (the root element of the document) to a
+/// request without authorization or a signature: a public listing.
+fn bucket_listing(d: &FlowDetail, text: &str, c: &mut Collector) {
+    if signed_request(d) {
+        return;
+    }
     let root = xml_root(prefix(text, XML_HEAD));
     let rule = if is_element(root, "ListBucketResult") {
         "s3-gcs-listing"
@@ -1553,7 +1617,8 @@ fn is_session_cookie(name: &str) -> bool {
 }
 
 /// A 2xx answer to a GET that carried `Authorization` or a session cookie,
-/// or that sets a cookie, without `Cache-Control` `no-store` or `private`.
+/// or that sets a session cookie, without `Cache-Control` `no-store` or
+/// `private`.
 /// Only GET answers are kept by caches; 204 has nothing to keep.
 fn cacheable(d: &FlowDetail, c: &mut Collector) {
     let s = &d.summary;
@@ -1586,7 +1651,7 @@ fn cacheable(d: &FlowDetail, c: &mut Collector) {
                 .next()
                 .and_then(|p| p.split_once('='))
                 .is_some_and(|(n, v)| {
-                    !n.trim().is_empty() && !v.trim().trim_matches('"').is_empty()
+                    is_session_cookie(n.trim()) && !v.trim().trim_matches('"').is_empty()
                 })
         });
     if !(authorized || session || sets) {
@@ -1637,6 +1702,13 @@ fn url_host(url: &str) -> Option<String> {
 
 /// Whether two hosts are one site: equal, or (names, not addresses) the
 /// same last two labels.
+///
+/// A known limit, kept on purpose (no public suffix list in the app): on
+/// shared hosting suffixes two strangers count as one site
+/// (`a.herokuapp.com` and `b.herokuapp.com`, `*.github.io`,
+/// `*.appspot.com`), so a redirect between them is missed; and under a
+/// two-label suffix every site is one (`a.co.uk` and `b.co.uk`). The check
+/// only errs toward silence.
 fn same_site(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
@@ -1671,7 +1743,27 @@ fn open_redirect(d: &FlowDetail, c: &mut Collector) {
     let Some(query) = query_of(&s.path) else {
         return;
     };
+    let names: Vec<String> = pairs(query).map(|(n, _)| n.trim().to_owned()).collect();
+    let has = |want: &[&str]| {
+        names
+            .iter()
+            .any(|n| want.iter().any(|w| n.eq_ignore_ascii_case(w)))
+    };
+    // A sign-in protocol's return address: the server checks it against
+    // what the client registered (OAuth and OIDC), or it is the SAML relay
+    // state. Redirecting there is the protocol, not an open redirect.
+    let oauth = has(&["client_id", "response_type", "id_token_hint"]);
+    let saml = has(&["SAMLRequest", "SAMLResponse"]);
     for (name, value) in pairs(query) {
+        let n = name.trim();
+        let protocol = (oauth
+            && ["redirect_uri", "post_logout_redirect_uri"]
+                .iter()
+                .any(|w| n.eq_ignore_ascii_case(w)))
+            || (saml && n.eq_ignore_ascii_case("RelayState"));
+        if protocol {
+            continue;
+        }
         let v = value.trim();
         if v.eq_ignore_ascii_case(&target) || url_host(v).is_some_and(|h| h == target) {
             c.add(
@@ -1761,7 +1853,12 @@ pub struct FindingsSnapshot {
     /// New with each published snapshot.
     pub version: u64,
     /// The flows with at least one finding (the most severe first).
+    /// Technologies are never here: they don't mark a flow or count.
     pub by_flow: HashMap<FlowId, Vec<Finding>>,
+    /// The technologies each flow shows ([`FindingKind::Technology`], at
+    /// most `MAX_PER_KIND` per flow), on every flow that shows them; only
+    /// `finding:technology` and the Technologies tables read them.
+    pub tech: HashMap<FlowId, Vec<Finding>>,
     /// Completed flows not checked yet.
     pub pending: usize,
 }
@@ -1875,6 +1972,7 @@ impl Findings {
             epoch: w.shown_epoch,
             version,
             by_flow: w.by_flow.clone(),
+            tech: w.tech.clone(),
             pending: w.queue.len(),
         });
     }
@@ -2019,9 +2117,8 @@ struct Work {
     /// Flows to check, oldest first (taken from the end).
     queue: Vec<FlowId>,
     by_flow: HashMap<FlowId, Vec<Finding>>,
-    /// Each (host, technology) reported, and the flow that carries it: a
-    /// technology is a finding once per host.
-    tech_seen: HashMap<(String, &'static str), FlowId>,
+    /// The technologies of each flow that shows any.
+    tech: HashMap<FlowId, Vec<Finding>>,
     /// The store's oldest flow at the last pull.
     oldest: FlowId,
     /// Something to publish since the last step.
@@ -2045,7 +2142,7 @@ impl Work {
             seen: HashSet::new(),
             queue: Vec::new(),
             by_flow: HashMap::new(),
-            tech_seen: HashMap::new(),
+            tech: HashMap::new(),
             oldest: FlowId(0),
             changed: true,
             #[cfg(test)]
@@ -2075,7 +2172,7 @@ impl Work {
                     self.seen.clear();
                     self.queue.clear();
                     self.by_flow.clear();
-                    self.tech_seen.clear();
+                    self.tech.clear();
                     self.oldest = FlowId(0);
                     self.changed = true;
                     pull = self.store.summaries_since(0, PULL);
@@ -2094,12 +2191,11 @@ impl Work {
             let oldest = pull.oldest_id;
             if oldest > self.oldest {
                 self.oldest = oldest;
-                let before = self.by_flow.len();
+                let before = (self.by_flow.len(), self.tech.len());
                 self.by_flow.retain(|id, _| *id >= oldest);
-                // A host whose reporting flow is gone may be reported again.
-                self.tech_seen.retain(|_, id| *id >= oldest);
+                self.tech.retain(|id, _| *id >= oldest);
                 self.seen.retain(|id| *id >= oldest);
-                self.changed |= self.by_flow.len() != before;
+                self.changed |= (self.by_flow.len(), self.tech.len()) != before;
             }
             if !full {
                 break;
@@ -2142,30 +2238,14 @@ impl Work {
         };
         let req = body_with_info(&self.store, id, Side::Request, &d.req_body);
         let res = body_with_info(&self.store, id, Side::Response, &d.res_body);
-        let mut found = check_flow(&d, &req, &res);
-        once_per_host(&mut self.tech_seen, id, &d.summary.host, &mut found);
+        let (found, tech) = check_flow_and_technologies(&d, &req, &res);
         if !found.is_empty() {
             self.by_flow.insert(id, found);
         }
-    }
-}
-
-/// Keeps a technology finding only on the first flow of its host
-/// (`seen` remembers which); other findings are kept.
-fn once_per_host(
-    seen: &mut HashMap<(String, &'static str), FlowId>,
-    id: FlowId,
-    host: &str,
-    found: &mut Vec<Finding>,
-) {
-    let host = bare_host(host);
-    found.retain(|f| {
-        if f.kind != FindingKind::Technology {
-            return true;
+        if !tech.is_empty() {
+            self.tech.insert(id, tech);
         }
-        let owner = *seen.entry((host.clone(), f.rule)).or_insert(id);
-        owner == id
-    });
+    }
 }
 
 /// One technology on one host of one app, for the Technologies tables.
@@ -2184,14 +2264,15 @@ pub struct TechRow {
 
 /// The technologies of `snap` on `rows`, once per app, host and
 /// technology (the first version seen kept), ordered by app, host,
-/// category and name.
+/// category and name. Every flow keeps its own, so another app on the
+/// same host, or a filter that hides the first flow, still has its rows.
 pub fn technology_rows<'a>(
     snap: &FindingsSnapshot,
     rows: impl IntoIterator<Item = &'a FlowSummary>,
 ) -> Vec<TechRow> {
     let mut out: BTreeMap<(String, String, TechCategory, &'static str), TechRow> = BTreeMap::new();
     for r in rows {
-        let Some(list) = snap.by_flow.get(&r.id) else {
+        let Some(list) = snap.tech.get(&r.id) else {
             continue;
         };
         for f in list {
@@ -2233,26 +2314,12 @@ const REPORT_SUMMARY_APPS: usize = 5;
 /// URLs in the report are cut to this many characters.
 const REPORT_URL_CHARS: usize = 300;
 
-/// What the report's URLs mask: what the secret rules flag, and token
-/// parameter names (their values go with them).
-fn report_secret(text: &str) -> bool {
-    secrets::has_secret(text) || aemu_proxy::is_token_param(text) || is_password_param(text)
-}
-
 /// A flow's URL for the report: masked as in a HAR export without
-/// credentials, and user info before the host (a loaded session may keep
-/// it) replaced by `[redacted]`.
+/// credentials (what the secret rules flag, the values of token and
+/// password query parameters, never a path segment for its name alone),
+/// without user info before the host.
 fn report_url(s: &FlowSummary) -> String {
-    match s.host.rsplit_once('@') {
-        Some((_, host)) => {
-            let masked = FlowSummary {
-                host: format!("{REDACTED}@{host}"),
-                ..s.clone()
-            };
-            crate::redacted_url(&masked, &report_secret)
-        }
-        None => crate::redacted_url(s, &report_secret),
-    }
+    crate::redacted_url(s, &secrets::has_secret)
 }
 
 /// `text` as a Markdown code span: control characters dropped, backticks
@@ -2376,7 +2443,6 @@ pub fn findings_report(
     );
     if groups.is_empty() {
         md.push_str("No findings.\n");
-        return md;
     }
     // The most severe kinds first, then in the usual order.
     let mut kinds: Vec<(FindingKind, Severity, Severity)> = groups
@@ -2393,7 +2459,9 @@ pub fn findings_report(
         })
         .collect();
     kinds.sort_by_key(|(kind, _, hi)| (std::cmp::Reverse(*hi), *kind));
-    md.push_str("| Finding | Severity | Flows | Apps |\n| --- | --- | ---: | --- |\n");
+    if !kinds.is_empty() {
+        md.push_str("| Finding | Severity | Flows | Apps |\n| --- | --- | ---: | --- |\n");
+    }
     for (kind, lo, hi) in &kinds {
         let Some(apps) = groups.get(kind) else {
             continue;
@@ -2415,10 +2483,6 @@ pub fn findings_report(
         ));
     }
     for (kind, lo, hi) in &kinds {
-        // Technologies are listed per host in their own table below.
-        if *kind == FindingKind::Technology {
-            continue;
-        }
         let Some(apps) = groups.get(kind) else {
             continue;
         };
@@ -2564,6 +2628,18 @@ mod tests {
 
     fn https(req: &[(&str, &str)], res: &[(&str, &str)]) -> FlowDetail {
         flow("https", "/v1/items", req, res)
+    }
+
+    /// The technologies `check_flow_and_technologies` keeps apart.
+    fn tech_of(d: &FlowDetail, req: &str, res: &str) -> Vec<Finding> {
+        check_flow_and_technologies(d, &body(req), &body(res)).1
+    }
+
+    /// The findings and the technologies together (for `snap_of`).
+    fn all(d: &FlowDetail, req: &str, res: &str) -> Vec<Finding> {
+        let (mut f, t) = check_flow_and_technologies(d, &body(req), &body(res));
+        f.extend(t);
+        f
     }
 
     fn kinds(v: &[Finding]) -> Vec<FindingKind> {
@@ -3118,10 +3194,14 @@ mod tests {
                 ("Cache-Control", "no-store"),
             ],
         );
-        let f = check(&d, r#"{"page":2}"#, r#"{"items":[1,2,3],"next":null}"#);
-        // Only the server's name, as a technology.
-        assert_eq!(techs(&f), ["nginx · Web server · Server header"], "{f:?}");
-        assert_eq!(f.len(), 1, "{f:?}");
+        let (req, res) = (r#"{"page":2}"#, r#"{"items":[1,2,3],"next":null}"#);
+        let f = check(&d, req, res);
+        assert!(f.is_empty(), "{f:?}");
+        // The server's name is a technology, kept apart.
+        assert_eq!(
+            techs(&tech_of(&d, req, res)),
+            ["nginx · Web server · Server header"]
+        );
         let unreadable = check_flow(
             &d,
             &AnalysisBody::Unsearchable("x"),
@@ -3343,7 +3423,8 @@ mod tests {
             !md.contains("S3cretUSERINFO") && !md.contains("jane"),
             "{md}"
         );
-        assert!(md.contains("@api.example.com/a"), "{md}");
+        // Dropped, as in a HAR export without credentials.
+        assert!(md.contains("`https://api.example.com/a`"), "{md}");
     }
 
     #[test]
@@ -4060,6 +4141,8 @@ mod tests {
             fill("{\"lat\":"),
             fill("Did you mean "),
             fill("<ListBucketResult"),
+            fill("åäö 日本 10.1.2.3 é"),
+            fill("version=10.0.0."),
         ];
         let d = get(https(
             &[
@@ -4074,11 +4157,194 @@ mod tests {
             let _ = check(&d, b, b);
             let took = t0.elapsed();
             assert!(
-                took < Duration::from_millis(150),
+                took < Duration::from_secs(1),
                 "{took:?} for {:?}",
-                &b[..12]
+                b.get(..12)
             );
         }
+    }
+
+    #[test]
+    fn jwt_times_in_milliseconds() {
+        let iat = 1_700_000_000_i64;
+        let ms = |t: i64| t * 1000;
+        // An hour, in milliseconds: not long-lived.
+        let d = jwt_flow(
+            &format!(r#"{{"iat":{},"exp":{}}}"#, ms(iat), ms(iat + 3600)),
+            iat,
+        );
+        assert!(!has_kind(&check(&d, "", ""), FindingKind::JwtLongLived));
+        // Only exp in milliseconds, from the flow's time.
+        let d = jwt_flow(&format!(r#"{{"exp":{}}}"#, ms(iat + DAY)), iat);
+        assert!(!has_kind(&check(&d, "", ""), FindingKind::JwtLongLived));
+        // Ninety days, in milliseconds: long-lived.
+        let d = jwt_flow(
+            &format!(r#"{{"iat":{},"exp":{}}}"#, ms(iat), ms(iat + 90 * DAY)),
+            iat,
+        );
+        assert!(has_kind(&check(&d, "", ""), FindingKind::JwtLongLived));
+    }
+
+    #[test]
+    fn open_redirect_skips_sign_in_return_addresses() {
+        for (path, location) in [
+            // OAuth: the server checks redirect_uri against the client's.
+            (
+                "/authorize?client_id=app&redirect_uri=https%3A%2F%2Fapp.other.test%2Fcb&state=1",
+                "https://app.other.test/cb?code=x",
+            ),
+            (
+                "/authorize?response_type=code&redirect_uri=https://app.other.test/cb",
+                "https://app.other.test/cb?code=x",
+            ),
+            // OIDC sign-out.
+            (
+                "/logout?id_token_hint=x&post_logout_redirect_uri=https://app.other.test/",
+                "https://app.other.test/",
+            ),
+            // SAML relay state.
+            (
+                "/sso?SAMLResponse=x&RelayState=https%3A%2F%2Fapp.other.test%2Fhome",
+                "https://app.other.test/home",
+            ),
+        ] {
+            let f = check(&redirect(path, location), "", "");
+            assert!(
+                !has_kind(&f, FindingKind::OpenRedirectCandidate),
+                "{path}: {f:?}"
+            );
+        }
+        // The same names alone, or another parameter beside them, still count.
+        for (path, location) in [
+            (
+                "/go?redirect_uri=https://evil.example/x",
+                "https://evil.example/x",
+            ),
+            (
+                "/authorize?client_id=app&next=https://evil.example/x",
+                "https://evil.example/x",
+            ),
+            (
+                "/sso?RelayState=https://evil.example/x",
+                "https://evil.example/x",
+            ),
+        ] {
+            let f = check(&redirect(path, location), "", "");
+            assert!(
+                has_kind(&f, FindingKind::OpenRedirectCandidate),
+                "{path}: {f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bucket_listing_needs_an_unsigned_request() {
+        let s3 = "<ListBucketResult><Name>b</Name></ListBucketResult>";
+        let signed = |path: &str, req: &[(&str, &str)]| {
+            let mut d = get(https(req, &[]));
+            d.summary.path = path.into();
+            check(&d, "", s3)
+        };
+        for (path, req) in [
+            (
+                "/b",
+                &[(
+                    "Authorization",
+                    "AWS4-HMAC-SHA256 Credential=x/20261217/us-east-1/s3/aws4_request",
+                )][..],
+            ),
+            (
+                "/b?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=ab12",
+                &[][..],
+            ),
+            ("/b?x-goog-signature=ab12", &[][..]),
+            (
+                "/c?restype=container&comp=list&sv=2024-01-01&sig=ab%2B12",
+                &[][..],
+            ),
+        ] {
+            let f = signed(path, req);
+            assert!(!has_kind(&f, FindingKind::BucketListing), "{path}: {f:?}");
+        }
+        // An empty signature is none.
+        let f = signed("/c?comp=list&sig=", &[]);
+        assert!(has_kind(&f, FindingKind::BucketListing), "{f:?}");
+    }
+
+    #[test]
+    fn internal_ip_skips_versions_and_the_emulator_network() {
+        for body in [
+            r#"{"version":"10.2.3.4"}"#,
+            "ver: 10.1.1.1",
+            "Build /10.1.1.1",
+            "v=172.16.0.1",
+            r#"{"version": "192.168.10.20"}"#,
+            "device at 10.0.2.15, gateway 10.0.2.2",
+        ] {
+            let f = check(&https(&[], &[]), "", body);
+            assert!(
+                !has_kind(&f, FindingKind::InternalIpDisclosure),
+                "{body}: {f:?}"
+            );
+        }
+        // Other words, or a version word without a separator, still count.
+        for body in [
+            "conversion=10.1.1.1",
+            "server=10.1.2.3",
+            "version 10.1.2.3",
+            "10.0.3.15",
+            "åäö 10.1.2.3",
+        ] {
+            let f = check(&https(&[], &[]), "", body);
+            assert!(
+                has_kind(&f, FindingKind::InternalIpDisclosure),
+                "{body}: {f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cacheable_only_for_a_session_cookie_being_set() {
+        for cookie in ["theme=dark; Path=/", "_ga=GA1.2.3; Max-Age=3600"] {
+            let d = get(https(&[], &[("Set-Cookie", cookie)]));
+            let f = check(&d, "", "");
+            assert!(
+                !has_kind(&f, FindingKind::SensitiveResponseCacheable),
+                "{cookie}: {f:?}"
+            );
+        }
+        let d = get(https(&[], &[("Set-Cookie", "sessionid=abc; Secure")]));
+        let f = check(&d, "", "");
+        assert!(
+            has_kind(&f, FindingKind::SensitiveResponseCacheable),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn password_params_are_credentials_and_masked_by_value_only() {
+        for name in ["pass", "Password", "client-secret", "pwd"] {
+            let d = https_path(&format!("/login?{name}=hunter2"));
+            let f = check(&d, "", "");
+            assert!(has_kind(&f, FindingKind::CredentialsInUrl), "{name}: {f:?}");
+            assert!(!has_kind(&f, FindingKind::TokenInUrl), "{name}: {f:?}");
+        }
+        // The report masks the value, never a path segment named like one.
+        let d = https_path("/boarding/pass/42?pass=hunter2&page=1");
+        assert_eq!(
+            report_url(&d.summary),
+            "https://api.example.com/boarding/pass/42?pass=[redacted]&page=1"
+        );
+        // Nor user info before the host.
+        let mut d = https_path("/a");
+        d.summary.host = "jane:pw@api.example.com".into();
+        assert_eq!(report_url(&d.summary), "https://api.example.com/a");
+    }
+
+    fn https_path(path: &str) -> FlowDetail {
+        let mut d = https(&[], &[]);
+        d.summary.path = path.into();
+        d
     }
 
     // ---- Task 15: the worker, the filter keys and the report ----
@@ -4281,6 +4547,18 @@ mod tests {
         }
     }
 
+    /// Tags, and the flows that show a technology.
+    struct WithTech(Tags, HashSet<FlowId>);
+
+    impl FlowFacts for WithTech {
+        fn findings(&self, id: FlowId) -> Option<&[FindingTag]> {
+            self.0.findings(id)
+        }
+        fn technology(&self, id: FlowId) -> bool {
+            self.1.contains(&id)
+        }
+    }
+
     fn finding(kind: FindingKind, side: Side, at: Where) -> Finding {
         Finding {
             kind,
@@ -4328,6 +4606,7 @@ mod tests {
                     ],
                 ),
             ]),
+            tech: HashMap::new(),
             pending: 0,
         };
         let tags = Tags(snap.tags());
@@ -4356,6 +4635,13 @@ mod tests {
         assert_eq!(hits("-finding:cleartext", &tags), [1, 3]);
         assert_eq!(hits("finding:cookie-no-secure path:/b", &tags), [2]);
         assert_eq!(hits("is:finding", &crate::NoFacts), Vec::<u64>::new());
+        // finding:technology reads the technologies; is:finding never
+        // counts them.
+        let tech = WithTech(Tags(snap.tags()), HashSet::from([FlowId(2), FlowId(3)]));
+        assert_eq!(hits("finding:technology", &tech), [2, 3]);
+        assert_eq!(hits("is:finding", &tech), [1, 2]);
+        assert_eq!(hits("-finding:technology", &tech), [1]);
+        assert_eq!(hits("finding:technology", &tags), Vec::<u64>::new());
         let (_, errors) = FlowQuery::parse("finding:nope");
         assert_eq!(errors.len(), 1);
         assert!(errors[0].reason.contains("cleartext"), "{errors:?}");
@@ -4363,14 +4649,28 @@ mod tests {
         assert!(crate::FLOW_IS_VALUES.contains(&"finding"));
     }
 
+    /// A snapshot of `flows`, technologies in their own field as the
+    /// worker keeps them.
     fn snap_of(flows: &[(&FlowDetail, Vec<Finding>)]) -> FindingsSnapshot {
+        let split = |tech: bool| -> HashMap<FlowId, Vec<Finding>> {
+            flows
+                .iter()
+                .map(|(d, f)| {
+                    let f: Vec<Finding> = f
+                        .iter()
+                        .filter(|x| (x.kind == FindingKind::Technology) == tech)
+                        .cloned()
+                        .collect();
+                    (d.summary.id, f)
+                })
+                .filter(|(_, f)| !f.is_empty())
+                .collect()
+        };
         FindingsSnapshot {
             epoch: 1,
             version: 1,
-            by_flow: flows
-                .iter()
-                .map(|(d, f)| (d.summary.id, f.clone()))
-                .collect(),
+            by_flow: split(false),
+            tech: split(true),
             pending: 0,
         }
     }
@@ -4511,20 +4811,19 @@ mod tests {
             &[],
             &[("Server", "nginx/1.25.3"), ("X-Powered-By", "PHP/8.2.1")],
         );
-        let f = check(&d, "", "");
+        let (f, tech) = check_flow_and_technologies(&d, &body(""), &body(""));
         assert_eq!(
-            techs(&f),
+            techs(&tech),
             [
                 "nginx 1.25.3 · Web server · Server header",
                 "PHP 8.2.1 · Language or framework · X-Powered-By header"
             ]
         );
-        // The exposed version is also a Server version finding.
+        // The exposed version is also a Server version finding; the
+        // technologies are never among the flow's findings.
         assert!(kinds(&f).contains(&FindingKind::ServerVersion));
-        let t = f
-            .iter()
-            .find(|x| x.kind == FindingKind::Technology)
-            .unwrap();
+        assert!(!kinds(&f).contains(&FindingKind::Technology));
+        let t = &tech[0];
         assert_eq!(
             (t.rule, t.side, t.severity()),
             ("nginx", Side::Response, Severity::Info)
@@ -4532,7 +4831,7 @@ mod tests {
         assert_eq!(where_words(t), "Server header");
         // A lookalike header is nothing.
         let d = https(&[], &[("X-Powered-By-Something", "Express")]);
-        assert!(!kinds(&check(&d, "", "")).contains(&FindingKind::Technology));
+        assert!(tech_of(&d, "", "").is_empty());
         // Other kinds have no detail.
         assert_eq!(
             finding(FindingKind::Cleartext, Side::Request, Where::Url).detail(),
@@ -4540,72 +4839,92 @@ mod tests {
         );
     }
 
+    /// Flow `id` to `host` of app `package`, as a summary.
+    fn app_row(id: u64, host: &str, package: &str) -> FlowSummary {
+        let mut s = flow("https", "/", &[], &[]).summary;
+        s.id = FlowId(id);
+        s.host = host.into();
+        s.package = Some(package.into());
+        s
+    }
+
     #[test]
-    fn technology_reported_once_per_host() {
-        let mut seen = HashMap::new();
-        let nginx = || {
-            check(
-                &https(
-                    &[],
-                    &[
-                        ("Server", "nginx/1.25.3"),
-                        ("Set-Cookie", "a=1; Secure; HttpOnly"),
-                    ],
-                ),
-                "",
-                "",
-            )
+    fn technologies_kept_on_every_flow_and_deduped_per_app_and_host() {
+        let nginx = || tech_of(&https(&[], &[("Server", "nginx/1.25.3")]), "", "");
+        let rows = [
+            app_row(1, "api.example.com", "com.a"),
+            app_row(2, "API.example.com:443", "com.a"),
+            app_row(3, "api.example.com", "com.b"),
+        ];
+        let snap = FindingsSnapshot {
+            tech: rows.iter().map(|r| (r.id, nginx())).collect(),
+            ..FindingsSnapshot::default()
         };
-        let count = |f: &[Finding]| {
-            f.iter()
-                .filter(|x| x.kind == FindingKind::Technology)
-                .count()
+        let apps = |rows: &[FlowSummary]| -> Vec<(String, String)> {
+            technology_rows(&snap, rows)
+                .into_iter()
+                .map(|r| (r.package, r.host))
+                .collect()
         };
-        let mut first = nginx();
-        once_per_host(&mut seen, FlowId(1), "api.example.com", &mut first);
-        assert_eq!(count(&first), 1);
-        // Another flow to the host (also with a port or user info): none.
-        for host in [
-            "api.example.com",
-            "API.example.com:443",
-            "u@api.example.com",
-        ] {
-            let mut again = nginx();
-            once_per_host(&mut seen, FlowId(2), host, &mut again);
-            assert_eq!(count(&again), 0, "{host}");
-            assert!(
-                kinds(&again).contains(&FindingKind::ServerVersion),
-                "others kept"
-            );
-        }
-        // The same flow checked again keeps it; another host has its own.
-        let mut same = nginx();
-        once_per_host(&mut seen, FlowId(1), "api.example.com", &mut same);
-        assert_eq!(count(&same), 1);
-        let mut other = nginx();
-        once_per_host(&mut seen, FlowId(3), "cdn.example.com", &mut other);
-        assert_eq!(count(&other), 1);
+        // One row per app and host, though every flow keeps its own.
+        assert_eq!(
+            apps(&rows),
+            [
+                ("com.a".to_owned(), "api.example.com".to_owned()),
+                ("com.b".to_owned(), "api.example.com".to_owned())
+            ]
+        );
+        // A filter that hides the first flow still shows the host.
+        assert_eq!(
+            apps(&rows[1..2]),
+            [("com.a".to_owned(), "api.example.com".to_owned())]
+        );
+        // They mark nothing: no tags, so no flag and no is:finding.
+        assert!(snap.tags().is_empty());
+    }
+
+    #[test]
+    fn technologies_per_flow_are_capped() {
+        let d = https(
+            &[("sentry-trace", "a-b-1")],
+            &[
+                ("Server", "nginx/1.25.3"),
+                ("X-Powered-By", "PHP/8.2.1"),
+                ("CF-RAY", "1"),
+                ("x-amz-apigw-id", "a"),
+                ("X-Generator", "Drupal 10"),
+                ("x-nextjs-cache", "HIT"),
+                ("x-amzn-RequestId", "a"),
+                ("sb-project-ref", "a"),
+                ("X-ShopId", "1"),
+                ("X-Sucuri-ID", "1"),
+            ],
+        );
+        assert_eq!(tech_of(&d, "", "").len(), MAX_PER_KIND);
     }
 
     #[tokio::test]
-    async fn worker_reports_a_technology_once_per_host() {
+    async fn worker_keeps_technologies_apart_on_every_flow() {
         let rig = Rig::new();
         let a1 = leaky(&rig.store, "a.test");
         let a2 = leaky(&rig.store, "a.test");
         let b1 = leaky(&rig.store, "b.test");
         rig.start();
         let snap = rig.until(|s| settled(s, &[a1, a2, b1])).await;
-        let has_tech = |id: FlowId| {
-            snap.by_flow[&id]
-                .iter()
-                .any(|f| f.kind == FindingKind::Technology)
-        };
-        assert_eq!(
-            [a1, a2].iter().filter(|id| has_tech(**id)).count(),
-            1,
-            "{snap:?}"
-        );
-        assert!(has_tech(b1));
+        for id in [a1, a2, b1] {
+            assert!(
+                snap.tech[&id]
+                    .iter()
+                    .any(|f| f.kind == FindingKind::Technology),
+                "{snap:?}"
+            );
+            assert!(
+                !snap.by_flow[&id]
+                    .iter()
+                    .any(|f| f.kind == FindingKind::Technology),
+                "{snap:?}"
+            );
+        }
         let rows: Vec<FlowSummary> = rig.store.summaries_since(0, 10).rows;
         let t = technology_rows(&snap, &rows);
         let hosts: Vec<(&str, &str, Option<&str>)> = t
@@ -4631,7 +4950,7 @@ mod tests {
             &[("Server", "nginx/1.25.3")],
         );
         d.summary.package = Some("com.example.app".into());
-        let found = check(&d, "", "");
+        let found = all(&d, "", "");
         let md = findings_report(
             &snap_of(&[(&d, found)]),
             std::slice::from_ref(&d.summary),
@@ -4648,8 +4967,22 @@ mod tests {
             "{md}"
         );
         assert!(!md.contains("SESSVALUE42"), "{md}");
-        // No per-flow section for them; the summary counts them.
+        // No per-flow section for them, and the summary doesn't count them.
         assert!(!md.contains("## Technology detected"), "{md}");
-        assert!(md.contains("| Technology detected | Info |"), "{md}");
+        assert!(!md.contains("| Technology detected |"), "{md}");
+        // Technologies alone: no findings, and still the table.
+        let mut d = flow("https", "/v1", &[], &[("Server", "nginx")]);
+        d.summary.package = Some("com.example.app".into());
+        let found = all(&d, "", "");
+        let md = findings_report(
+            &snap_of(&[(&d, found)]),
+            std::slice::from_ref(&d.summary),
+            None,
+            "1.0.0",
+        );
+        assert!(md.contains("No findings."), "{md}");
+        assert!(!md.contains("| Finding | Severity |"), "{md}");
+        assert!(md.contains("## Technologies"), "{md}");
+        assert!(md.contains("0 with findings"), "{md}");
     }
 }

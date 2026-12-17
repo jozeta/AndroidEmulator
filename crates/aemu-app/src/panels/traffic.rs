@@ -1170,6 +1170,8 @@ pub struct TrafficView {
 struct TableFacts<'a> {
     search: Option<&'a SearchSnapshot>,
     findings: Option<&'a HashMap<FlowId, Vec<FindingTag>>>,
+    /// The technologies of each flow (`finding:technology` only).
+    tech: Option<&'a HashMap<FlowId, Vec<aemu_core::Finding>>>,
 }
 
 impl FlowFacts for TableFacts<'_> {
@@ -1181,6 +1183,10 @@ impl FlowFacts for TableFacts<'_> {
 
     fn findings(&self, id: FlowId) -> Option<&[FindingTag]> {
         self.findings?.get(&id).map(Vec::as_slice)
+    }
+
+    fn technology(&self, id: FlowId) -> bool {
+        self.tech.is_some_and(|t| t.contains_key(&id))
     }
 }
 
@@ -1599,6 +1605,7 @@ impl TrafficView {
         let facts = TableFacts {
             search: self.current_search(),
             findings: self.current_tags(),
+            tech: self.current_findings().map(|s| &s.tech),
         };
         let picked: Vec<usize> = (0..self.rows.len())
             .filter(|&i| {
@@ -2208,6 +2215,7 @@ impl TrafficView {
         let facts = TableFacts {
             search: self.current_search(),
             findings: self.current_tags(),
+            tech: self.current_findings().map(|s| &s.tech),
         };
         self.query.matches_with(r, &facts)
     }
@@ -6572,6 +6580,7 @@ mod tests {
             epoch: 1,
             version: 1,
             by_flow: HashMap::from([(id, list.clone())]),
+            tech: HashMap::new(),
             pending: 0,
         }));
         let texts = drawn(&mut v, DeviceKind::Research);
@@ -6657,7 +6666,6 @@ mod tests {
                         f(FindingKind::Cleartext, "cleartext"),
                         f(FindingKind::CookieNoSecure, "cookie-no-secure"),
                         f(FindingKind::ServerVersion, "server-version"),
-                        f(FindingKind::Technology, "nginx"),
                     ],
                 ),
                 (
@@ -6665,6 +6673,12 @@ mod tests {
                     vec![f(FindingKind::CookieNoHttpOnly, "cookie-no-httponly")],
                 ),
                 (e, vec![f(FindingKind::Secret, "aws-access-key")]),
+            ]),
+            // A technology on every flow, b.test's alone.
+            tech: HashMap::from([
+                (a, vec![f(FindingKind::Technology, "nginx")]),
+                (b, vec![f(FindingKind::Technology, "nginx")]),
+                (e, vec![f(FindingKind::Technology, "nginx")]),
             ]),
             pending: 0,
         }));
@@ -6719,6 +6733,45 @@ mod tests {
             }
         }
         assert!(names.iter().any(|n| n == "Findings, 4"), "{names:?}");
+    }
+
+    #[test]
+    fn technologies_filter_only_through_finding_technology() {
+        use aemu_core::Where;
+        let dir = tempfile::tempdir().expect("dir");
+        let s = Arc::new(store(&dir, 100));
+        let x = begin(&s, "d", "x.test", 1);
+        let y = begin(&s, "d", "y.test", 2);
+        begin(&s, "d", "z.test", 3);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        let f = |kind, rule| finding(kind, Side::Response, Where::Body, rule);
+        v.set_findings(Arc::new(FindingsSnapshot {
+            epoch: 1,
+            version: 1,
+            by_flow: HashMap::from([(x, vec![f(FindingKind::Cleartext, "cleartext")])]),
+            tech: HashMap::from([
+                (x, vec![f(FindingKind::Technology, "nginx")]),
+                (y, vec![f(FindingKind::Technology, "nginx")]),
+            ]),
+            pending: 0,
+        }));
+        let mut hosts = |q: &str| -> Vec<String> {
+            v.set_query(q);
+            v.visible("d")
+                .into_iter()
+                .map(|i| v.rows()[i].host.clone())
+                .collect()
+        };
+        assert_eq!(hosts("finding:technology"), ["x.test", "y.test"]);
+        assert_eq!(hosts("is:finding"), ["x.test"]);
+        assert_eq!(hosts("-finding:technology"), ["z.test"]);
+        // A flow with only a technology is not marked.
+        assert!(!v.finding_tags.contains_key(&y));
+        // Nor counted on the Findings tab.
+        v.set_query("");
+        assert_eq!(v.findings_badge("d").total(), 1);
     }
 
     #[test]

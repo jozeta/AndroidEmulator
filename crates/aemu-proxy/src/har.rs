@@ -1117,6 +1117,76 @@ mod tests {
     }
 
     #[test]
+    fn har_without_credentials_masks_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let id = begin(
+            &s,
+            "/login?user=jane&pass=PwVALUE77&boarding=pass",
+            Some(Protocol::Http1),
+            vec![],
+        );
+        s.respond(id, 200, vec![]);
+        s.finish(id, FlowState::Complete);
+        let never = |_: &str| false;
+        let mut out = Vec::new();
+        write_har_checked(&s, &[id], CredentialMode::Redact, &never, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["log"]["entries"][0]["request"]["url"],
+            "https://api.example.com/login?user=jane&pass=[redacted]&boarding=pass"
+        );
+        assert!(!text.contains("PwVALUE77"), "{text}");
+        assert!(crate::is_token_param("Pass") && crate::is_password_param("client-secret"));
+        assert!(!crate::is_password_param("passport") && !crate::is_password_param("token"));
+    }
+
+    #[test]
+    fn export_strips_userinfo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp, StoreLimits::default());
+        let id = s.begin(
+            NewFlow {
+                started: OffsetDateTime::UNIX_EPOCH,
+                device: "Phone".into(),
+                conn: 7,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "jane:UiVALUE88@api.example.com".into(),
+                path: "/a".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+                origin: Origin::Device,
+            },
+            vec![],
+        );
+        s.respond(id, 200, vec![]);
+        s.finish(id, FlowState::Complete);
+        let never = |_: &str| false;
+        let mut out = Vec::new();
+        write_har_checked(&s, &[id], CredentialMode::Redact, &never, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            v["log"]["entries"][0]["request"]["url"],
+            "https://api.example.com/a"
+        );
+        assert!(
+            !text.contains("UiVALUE88") && !text.contains("jane"),
+            "{text}"
+        );
+        // So does Copy as cURL without credentials.
+        let d = s.detail(id).unwrap();
+        let curl = crate::to_curl(&d, None, CredentialMode::Redact);
+        assert!(!format!("{curl:?}").contains("UiVALUE88"), "{curl:?}");
+        // Keep mode keeps the URL as recorded.
+        let mut out = Vec::new();
+        write_har_checked(&s, &[id], CredentialMode::Keep, &never, &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("jane:UiVALUE88@"));
+    }
+
+    #[test]
     fn export_over_the_cap_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let s = store(&tmp, StoreLimits::default());
