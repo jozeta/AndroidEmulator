@@ -2699,6 +2699,12 @@ impl TrafficView {
         if let Some(flow) = self.inspector.take_send_to_repeater() {
             self.send_to_repeater(flow);
         }
+        if let Some(flow) = self.inspector.take_select_flow() {
+            self.show_flow(id, flow);
+        }
+        if let Some(text) = self.inspector.take_copy_text() {
+            self.copy = Some(text);
+        }
         let mut footer = ui.new_child(egui::UiBuilder::new().max_rect(footer_rect));
         self.footer(&mut footer, id, facts, kind, body, out);
         ui.advance_cursor_after_rect(full);

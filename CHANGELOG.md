@@ -4,6 +4,8 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- A clearer HTTP/2 tab: a connection timeline you can click, and gRPC status at a glance.
+
 ## 1.1.0 (2026-12-17), milestone M3b: traffic power tools
 
 Traffic power tools: Intercept (hold, edit, forward or drop requests and responses), Match & Replace

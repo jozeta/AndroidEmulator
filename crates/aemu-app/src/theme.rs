@@ -83,6 +83,11 @@ pub fn palette_of(ui: &egui::Ui) -> Palette {
     if ui.visuals().dark_mode { DARK } else { LIGHT }
 }
 
+/// The radius of controls and chips (`--lg-radius-control`).
+pub fn control_radius() -> CornerRadius {
+    CornerRadius::same(CONTROL_RADIUS)
+}
+
 pub fn card_radius() -> CornerRadius {
     CornerRadius::same(CARD_RADIUS)
 }

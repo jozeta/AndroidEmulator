@@ -23,6 +23,7 @@ pub mod endpoints;
 pub mod files;
 pub mod find;
 pub mod findings;
+pub mod h2tab;
 pub mod highlight;
 pub mod imagepreview;
 pub mod inspector;

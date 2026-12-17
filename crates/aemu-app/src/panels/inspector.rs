@@ -19,6 +19,7 @@
 //! shown as notes, never as names), what happened at a pause, and per side
 //! an Original / Edited toggle for the side's kept original.
 
+use super::h2tab::{H2Action, H2View};
 use super::highlight::{Lang, Span, by_line, line_job, spans};
 use super::imagepreview::PreviewJob;
 use super::lines::fixed_row;
@@ -71,24 +72,24 @@ pub enum InspectTab {
     Http2,
 }
 
-/// The HTTP/2 tab's built lines.
+/// The HTTP/2 tab's built view.
 #[derive(Debug)]
 struct H2Cache {
     /// The flow, the store `(epoch, version)` and the table's row count.
     key: (Option<FlowId>, (u64, u64), usize),
     built: std::time::Instant,
-    lines: Vec<(String, Vec<Hit>)>,
+    view: H2View,
 }
 
-/// The HTTP/2 lines are rebuilt for the same flow at most this often.
+/// The HTTP/2 view is rebuilt for the same flow at most this often.
 const H2_REBUILD: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// What the HTTP/2 tab can't show (Decision 21).
 pub const FRAME_NOTE: &str =
     "Frame details (SETTINGS, flow control, priorities) aren't visible through the proxy.";
 /// Streams drawn in the "Same connection" list.
-const MAX_STREAM_LINES: usize = 500;
-/// Width of a stream's text timing bar.
+pub(crate) const MAX_STREAM_LINES: usize = 500;
+/// Width of a stream's text timing bar (the text copy).
 const BAR_CELLS: usize = 24;
 
 impl InspectTab {
@@ -752,9 +753,13 @@ pub struct Inspector {
     pub auto_forward_secs: u16,
     /// "Send to Repeater" was clicked for this flow.
     send_to_repeater: Option<FlowId>,
+    /// A stream on the HTTP/2 tab was chosen: show that flow.
+    select_flow: Option<FlowId>,
+    /// Text the HTTP/2 tab's "Copy as text" asked to copy.
+    copy_text: Option<String>,
     /// The Messages tab's page and selection.
     ws: WsView,
-    /// The HTTP/2 tab's lines, with what they were built for and when.
+    /// The HTTP/2 tab's view, with what it was built for and when.
     h2: Option<H2Cache>,
     /// What was read and built (tests).
     #[cfg(test)]
@@ -793,6 +798,8 @@ impl Default for Inspector {
             original_view: None,
             auto_forward_secs: aemu_core::InterceptSettings::default().auto_forward_secs,
             send_to_repeater: None,
+            select_flow: None,
+            copy_text: None,
             ws: WsView::default(),
             h2: None,
             #[cfg(test)]
@@ -807,7 +814,17 @@ impl Inspector {
         self.send_to_repeater.take()
     }
 
-    /// Makes the HTTP/2 lines current: built when the flow, the store or the
+    /// The flow a stream row of the HTTP/2 tab asked to show (once).
+    pub fn take_select_flow(&mut self) -> Option<FlowId> {
+        self.select_flow.take()
+    }
+
+    /// The text "Copy as text" asked to copy (once).
+    pub fn take_copy_text(&mut self) -> Option<String> {
+        self.copy_text.take()
+    }
+
+    /// Makes the HTTP/2 view current: built when the flow, the store or the
     /// table's rows changed, another flow at once, the same flow at most once
     /// a second. `true` while a change is waiting for that second.
     fn h2_cached(&mut self, d: &FlowDetail, rows: &[FlowSummary], now: std::time::Instant) -> bool {
@@ -824,14 +841,10 @@ impl Inspector {
         {
             self.work.h2_builds += 1;
         }
-        let lines = h2_lines(d, rows)
-            .into_iter()
-            .map(|l| (l, Vec::new()))
-            .collect();
         self.h2 = Some(H2Cache {
             key,
             built: now,
-            lines,
+            view: H2View::build(d, rows),
         });
         false
     }
@@ -1308,8 +1321,21 @@ impl Inspector {
                 if self.h2_cached(&d, rows, now) {
                     ui.ctx().request_repaint_after(H2_REBUILD);
                 }
-                if let Some(c) = &self.h2 {
-                    text_lines(ui, ("inspector-h2", salt), &c.lines, &[], height, &p);
+                let Some(c) = &self.h2 else {
+                    return;
+                };
+                let action = ScrollArea::vertical()
+                    .id_salt(("inspector-h2", salt))
+                    .auto_shrink([false, false])
+                    .max_height(height)
+                    .show(ui, |ui| super::h2tab::ui(ui, &c.view, &p))
+                    .inner;
+                match action {
+                    Some(H2Action::Copy) => self.copy_text = Some(c.view.text.clone()),
+                    Some(H2Action::Select(id)) if Some(id) != self.flow => {
+                        self.select_flow = Some(id);
+                    }
+                    Some(H2Action::Select(_)) | None => {}
                 }
             }
         }
@@ -3284,6 +3310,69 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l.contains("Peak")), "{lines:?}");
+    }
+
+    /// An HTTP/2 flow on connection 1 of device "d", `at_ms` after a fixed
+    /// time.
+    fn begin_h2(s: &FlowStore, path: &str, at_ms: u64) -> FlowId {
+        s.begin(
+            NewFlow {
+                started: OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time")
+                    + std::time::Duration::from_millis(at_ms),
+                device: "d".into(),
+                conn: 1,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: "api.example.com".into(),
+                path: path.into(),
+                protocol: Some(Protocol::Http2),
+                transport: Transport::Tcp,
+                origin: aemu_core::Origin::Device,
+            },
+            vec![],
+        )
+    }
+
+    #[test]
+    fn clicking_a_stream_selects_its_flow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let a = begin_h2(&s, "/first", 0);
+        let b = begin_h2(&s, "/second", 20);
+        let mut v = view(&s, 1);
+        let shown = v.visible("d");
+        let row = shown
+            .iter()
+            .position(|&i| v.rows()[i].id == a)
+            .expect("row");
+        v.click_row(&shown, row, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Http2;
+        let texts = drawn(&mut v);
+        assert!(texts.iter().any(|t| t == "This request"), "{texts:?}");
+        assert_eq!(v.selected_ids().iter().copied().collect::<Vec<_>>(), [a]);
+        click(&mut v, "/second");
+        assert_eq!(v.selected_ids().iter().copied().collect::<Vec<_>>(), [b]);
+        // The inspector follows: the other stream is now "This request".
+        let texts = drawn(&mut v);
+        assert!(
+            texts.iter().any(|t| t.contains("api.example.com/second")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn copy_as_text_copies_the_h2_lines() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let a = begin_h2(&s, "/first", 0);
+        let mut v = view(&s, 1);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Http2;
+        click(&mut v, "Copy as text");
+        let d = s.detail(a).expect("flow");
+        let rows = vec![d.summary.clone()];
+        assert_eq!(v.take_copy(), Some(h2_lines(&d, &rows).join("\n")));
     }
 
     #[test]
