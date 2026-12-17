@@ -192,6 +192,10 @@ pub mod keys {
     pub fn analyze(package: &str) -> String {
         format!("analyze:{package}")
     }
+    /// The facts of `package`'s TLS rejections (`RejectionFacts`).
+    pub fn rejection_facts(package: &str) -> String {
+        format!("rejection-facts:{package}")
+    }
     /// A pull of the file or folder `path`.
     pub fn pull(path: &str) -> String {
         format!("pull:{path}")
@@ -295,6 +299,13 @@ pub enum ToolCommand {
     /// Analyses an APK file on this computer (no device is used); answers
     /// `AppReport` with no package.
     AnalyzeApkFile(PathBuf, u64),
+    /// What the TLS rejections view judges `package`'s likely reason from:
+    /// its report (from the cache or made now, like `AnalyzeApp`) read for
+    /// each host the live traffic shows it rejecting on this device.
+    /// Answers `RejectionFacts`, or `RejectionFactsFailed`.
+    RejectionFacts {
+        package: String,
+    },
     /// Grants or revokes a runtime permission, then reads the card again.
     SetPermission {
         package: String,
@@ -439,6 +450,7 @@ impl ToolCommand {
             ToolCommand::BackupApp(p) => backup_key(p),
             ToolCommand::AnalyzeApp(p, _) => keys::analyze(p),
             ToolCommand::AnalyzeApkFile(..) => keys::analyze_file(),
+            ToolCommand::RejectionFacts { package } => keys::rejection_facts(package),
             ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => keys::pull(path),
             ToolCommand::Push { .. } => PUSH_KEY.to_string(),
             ToolCommand::RecentFiles { .. } => FIND_RECENT_KEY.to_string(),
@@ -522,6 +534,23 @@ pub enum ToolUpdate {
     AppReportFailed {
         id: u64,
         reason: UserError,
+    },
+    /// The answer of `RejectionFacts`: the app's targetSdk as Android
+    /// applies its defaults (`exposure_target_sdk`), and per rejected host
+    /// `(host, trusts_user, has_pins)`, read as `report_host_rules` reads
+    /// them (an incomplete report: trusted, no pins). At most
+    /// `MAX_GROUP_HOSTS` hosts; a host not listed was rejected afterwards
+    /// (ask again).
+    RejectionFacts {
+        package: String,
+        target_sdk: Option<u32>,
+        rules: Vec<(String, bool, bool)>,
+    },
+    /// `RejectionFacts` of `package` failed (the app couldn't be analysed):
+    /// the reason is then unknown.
+    RejectionFactsFailed {
+        package: String,
+        error: UserError,
     },
     /// The backup of `package` started: the device shows its confirmation,
     /// which the user answers on the device screen.
@@ -1134,6 +1163,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
         ToolCommand::AppDetail(package) => Some(package.clone()),
         _ => None,
     };
+    let facts_of = match &cmd {
+        ToolCommand::RejectionFacts { package } => Some(package.clone()),
+        _ => None,
+    };
     let analysis = match &cmd {
         ToolCommand::AnalyzeApp(_, rid) | ToolCommand::AnalyzeApkFile(_, rid) => Some(*rid),
         _ => None,
@@ -1266,6 +1299,10 @@ pub(crate) fn handle(core: &SharedCore, id: String, cmd: ToolCommand) {
                     package: detail_of.unwrap_or_default(),
                     error: e,
                 }],
+                Err(error) if facts_of.is_some() => vec![ToolUpdate::RejectionFactsFailed {
+                    package: facts_of.unwrap_or_default(),
+                    error,
+                }],
                 Err(e) if starts_logcat => vec![ToolUpdate::LogcatFailed(e)],
                 Err(e) if lists_processes => vec![ToolUpdate::ProcessesFailed(e)],
                 Err(error) if detail_pid.is_some() => vec![ToolUpdate::ProcessDetailFailed {
@@ -1387,6 +1424,9 @@ async fn run(
         }
         ToolCommand::AnalyzeApkFile(path, rid) => {
             one(crate::apkscan::analyze_file(core, path, rid).await)
+        }
+        ToolCommand::RejectionFacts { package } => {
+            one(crate::apkscan::rejection_facts(core, id, &package).await)
         }
         ToolCommand::SetPermission {
             package,

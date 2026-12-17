@@ -293,6 +293,33 @@ pub(crate) async fn analyze_app(
     })
 }
 
+/// `RejectionFacts`: `package`'s report (cached or made now) read for each
+/// host the live traffic shows it rejecting on `device`.
+pub(crate) async fn rejection_facts(
+    core: &SharedCore,
+    device: &str,
+    package: &str,
+) -> Result<ToolUpdate, UserError> {
+    let report = report_for(core, device, package).await?;
+    let hosts = crate::tlsreject::rejected_hosts(&core.proxy.live_store(), device, package);
+    Ok(ToolUpdate::RejectionFacts {
+        package: package.to_owned(),
+        target_sdk: Some(report.manifest.exposure_target_sdk),
+        rules: facts_rules(&report, hosts),
+    })
+}
+
+/// `(host, trusts_user, has_pins)` for each of `hosts`.
+fn facts_rules(report: &AppReport, hosts: Vec<String>) -> Vec<(String, bool, bool)> {
+    hosts
+        .into_iter()
+        .map(|h| {
+            let (trusts_user, has_pins) = crate::tlsreject::report_host_rules(report, &h);
+            (h, trusts_user, has_pins)
+        })
+        .collect()
+}
+
 /// The report of installed app `package` on `device`: the cache first (keyed
 /// by the version code `dumpsys` names, so a hit needs no pull); otherwise
 /// the APK files are pulled into `<data>/tmp/apk-<run>/` (removed when this
@@ -526,6 +553,51 @@ mod tests {
         let len = out.len() as u32;
         out[4..8].copy_from_slice(&len.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn rejection_rules_of_an_incomplete_report_are_most_permissive() {
+        let mut r = sample();
+        r.manifest.exposure_target_sdk = 30;
+        r.nsc_effective = aemu_apk::EffectiveNsc {
+            base: aemu_apk::EffectiveRules {
+                cleartext: false,
+                trusts_user: false,
+            },
+            domains: vec![aemu_apk::EffectiveDomain {
+                domain: "pinned.test".into(),
+                include_subdomains: true,
+                rules: aemu_apk::EffectiveRules {
+                    cleartext: false,
+                    trusts_user: false,
+                },
+                pinned: true,
+            }],
+            candidates: 1,
+            complete: true,
+        };
+        let hosts = || vec!["api.pinned.test".to_string(), "other.test".to_string()];
+        assert_eq!(
+            facts_rules(&r, hosts()),
+            [
+                ("api.pinned.test".to_string(), false, true),
+                ("other.test".to_string(), false, false)
+            ]
+        );
+        let open = [
+            ("api.pinned.test".to_string(), true, false),
+            ("other.test".to_string(), true, false),
+        ];
+        for incomplete in [
+            |r: &mut AppReport| r.complete = false,
+            |r: &mut AppReport| r.manifest.complete = false,
+            |r: &mut AppReport| r.manifest.app.nsc_complete = false,
+            |r: &mut AppReport| r.nsc_effective.complete = false,
+        ] {
+            let mut r = r.clone();
+            incomplete(&mut r);
+            assert_eq!(facts_rules(&r, hosts()), open);
+        }
     }
 
     #[test]

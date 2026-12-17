@@ -593,6 +593,8 @@ impl Tools {
             ToolUpdate::AppDetail(detail) => self.apps.set_detail(*detail),
             ToolUpdate::AppReport { id, report, .. } => self.apps.set_report(id, report),
             ToolUpdate::AppReportFailed { id, reason } => self.apps.report_failed(id, reason),
+            // Read by the TLS rejections view (not built yet).
+            ToolUpdate::RejectionFacts { .. } | ToolUpdate::RejectionFactsFailed { .. } => {}
             ToolUpdate::BackupWaiting { package } => self.apps.backup_asked = Some(package),
             ToolUpdate::AppDetailFailed { package, error } => {
                 self.apps.detail_failed(&package, error);

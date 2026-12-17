@@ -353,7 +353,6 @@ fn reserve(
 }
 
 /// The active Unpin run of `package` on `device`: its id and start time.
-#[expect(dead_code, reason = "read by the app's views in T17")]
 pub(crate) fn unpin_started(
     core: &SharedCore,
     device: &str,
@@ -840,6 +839,19 @@ pub(super) async fn stop_run_on_device(t: &Target, device: &str, run: RunId) {
 
 /// Marks `run` ended with `text` (in the state, if still there) and says so.
 async fn finish(core: &SharedCore, device: &str, run: RunId, text: String) {
+    // An Unpin's outcome goes into the log while the run is still active.
+    let mut unpin = None;
+    with_run(core, device, run, |r| {
+        if r.view.kind == RunKind::Unpin {
+            unpin = Some(r.view.package.clone());
+        }
+    });
+    if let Some(package) = unpin
+        && let Some((id, since)) = unpin_started(core, device, &package)
+        && id == run
+    {
+        crate::tlsreject::log_unpin_end(core, device, &package, run, since);
+    }
     with_run(core, device, run, |r| {
         r.view.state = RunState::Ended(text.clone());
         r.stop = None;

@@ -43,6 +43,7 @@ mod supervisor;
 mod sweep;
 mod technology;
 mod timeline;
+mod tlsreject;
 mod tools;
 mod traces;
 mod ui_state;
@@ -192,6 +193,11 @@ pub use time::OffsetDateTime;
 pub use timeline::{
     AFTER_CRASH, AROUND, BEFORE_CRASH, DeviceClock, MAX_TIMELINE, TimelineItem, host_time_of,
     log_time_of, merge_timeline, parse_device_clock, query_time,
+};
+pub use tlsreject::{
+    MAX_GROUP_FLOWS, MAX_GROUP_HOSTS, MAX_GROUPS, OUTCOME_WINDOW, ReasonFacts, RejectGroup,
+    RejectReason, UnpinOutcome, group_rejections, host_rules, likely_reason, report_host_rules,
+    unpin_outcome,
 };
 pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, BACKUP_CAP, BACKUP_KEY_PREFIX,
