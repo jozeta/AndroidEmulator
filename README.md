@@ -546,8 +546,12 @@ what it is, the app and when it goes on by itself ("→ GET host/path · app · 
 response "← 200 host/path · forwards in 1:32"). The oldest opens in the editor: its head (start
 line and headers) and, for a text body, the body, as plain text you can change. **Forward**
 (⌘/Ctrl+Enter) sends it on, with your changes if you made any; **Drop** doesn't send it (the device
-gets a 502, no question asked); **Forward all** sends everything waiting on unchanged. If an edit
-can't be sent the reason shows under the editor and the item stays held. Changing the Host header
+gets a 502, no question asked); **Forward all** sends everything waiting on, each with the edits you
+made to it, and so does switching **Intercept** off. An edit is kept per item while you look at
+another one in the queue. If an edit can't be sent the reason shows under the editor and the item
+stays held; with Forward all or the switch it goes on unchanged instead, and a note says so ("1 edit
+couldn't be applied: <reason>"). Closing the window, stopping the device, turning the proxy off or
+quitting sends what is held on unchanged. Changing the Host header
 doesn't change where the request goes ("Host follows the destination; to send elsewhere, use the
 Repeater."). A binary body says "Binary body, N bytes, kept" and one over 1 MiB "Body larger than
 1 MiB: forwarded unchanged; only the head can be edited": only the head can be changed then.

@@ -85,8 +85,11 @@ license §3.1 before the first public release. Version 1.1.0 is set locally; no 
   server answers). **Sends (Repeater, Intruder-lite) go only through the engine's own connector**
   (`ProxyEngine::send`: the destination policy, checked addresses, the upstream proxy; no other
   resolver, no `reqwest`). **Repeater tabs live in memory only.** **Intercept and the Match &
-  Replace switch start off every run** and Intercept releases everything held (unchanged) on every
-  way out: proxy off, window close, device stop, quit. Editable bodies are capped at 1 MiB;
+  Replace switch start off every run**. **Forward all** and switching Intercept off send each held
+  item with the edits the user made to it (each checked as Forward checks it: the head-injection
+  refusal and the 1 MiB cap; a refused one goes on unchanged and a note counts it), owner decision
+  2026-12-17; every other way out releases everything held unchanged: proxy off, window close,
+  device stop, quit. Editable bodies are capped at 1 MiB;
   Intercept never changes the destination; WebSocket messages are relayed, never held or edited;
   every Intruder run asks for consent and names `host:port`, the count and the rate. Chrome
   trusts the CA through the user store.

@@ -2019,6 +2019,56 @@ mod intercept {
     }
 
     #[test]
+    fn a_refused_edit_then_forward_all_goes_unchanged() {
+        // Forward all sends the user's edits first: one that is refused
+        // stays held and goes on unchanged with the rest.
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let _client = request(port, "/bulk");
+        let items = held(&r, 1);
+        let item = &items[0];
+        send(
+            &r,
+            InterceptCommand::ForwardEdited {
+                device: r.id.clone(),
+                id: item.id,
+                head: "GET /bulk HTTP/1.1\r\nHost: 192.0.2.1\r\nX-A: 1\rX-B: 2\r\n".into(),
+                body: None,
+            },
+        );
+        send(&r, InterceptCommand::ForwardAll(r.id.clone()));
+        let id = r.id.clone();
+        r.h.wait_for(
+            "the refusal",
+            |e| matches!(e, Event::InterceptRefused { device, .. } if *device == id),
+        );
+        let store = r.h.handle().flows().0;
+        eventually("forwarded", || {
+            outcome(&store, item.flow) == Some(HoldOutcome::Forwarded)
+        });
+        let d = store.detail(item.flow).unwrap();
+        assert!(d.req_original.is_none() && !d.summary.req_edit.is_edited());
+    }
+
+    #[test]
+    fn window_close_still_releases_unchanged() {
+        // Only Forward all and the switch send the user's edits; a closed
+        // window releases what is held as it came.
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let _client = request(port, "/closing");
+        let items = held(&r, 1);
+        r.h.send(Command::CloseStream(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+        let store = r.h.handle().flows().0;
+        released(&store, &items);
+        let d = store.detail(items[0].flow).unwrap();
+        assert!(d.req_original.is_none() && !d.summary.req_edit.is_edited());
+    }
+
+    #[test]
     fn forward_edited_with_crlf_answers_refused() {
         let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
         let port = r.enable();

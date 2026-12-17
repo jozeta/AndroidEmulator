@@ -15,6 +15,7 @@ use aemu_core::{
     MAX_QUERY_CHARS, is_invisible_format, sanitize_line,
 };
 use egui::{Button, Id, Key, Label, Modifiers, RichText, TextEdit, Ui, vec2};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,7 +24,8 @@ use std::time::{Duration, Instant};
 pub const INTERCEPT_LABEL: &str = "Intercept";
 pub const INTERCEPT_HOVER_OFF: &str =
     "Pause matching requests so you can edit, forward or drop them";
-pub const INTERCEPT_HOVER_ON: &str = "Stop pausing; what is waiting goes on unchanged";
+pub const INTERCEPT_HOVER_ON: &str =
+    "Stop pausing; what is waiting goes on, with the edits you made to it";
 pub const PAUSE_HINT: &str = "Pause only when… (empty: every request)";
 pub const REQUESTS: &str = "Requests";
 pub const RESPONSES: &str = "Responses";
@@ -185,6 +187,21 @@ struct Editing {
 }
 
 impl Editing {
+    /// A copy of the edit (what `forward` reads).
+    fn clone_of(e: &Editing) -> Editing {
+        Editing {
+            id: e.id,
+            kind: e.kind,
+            editor: e.editor.clone(),
+            head0: Arc::clone(&e.head0),
+            body0: e.body0.clone(),
+            loading: e.loading,
+            invisible: e.invisible,
+            title: e.title.clone(),
+            forwards_in: e.forwards_in,
+        }
+    }
+
     fn of(h: &HeldView) -> Self {
         let editor = editor_for(h);
         let mut e = Editing {
@@ -205,6 +222,11 @@ impl Editing {
     fn count_invisible(&mut self) {
         self.invisible = invisible_count(&self.editor.head)
             + self.editor.body.as_deref().map_or(0, invisible_count);
+    }
+
+    /// Whether the user changed the head or the body.
+    fn changed(&self) -> bool {
+        *self.editor.head != *self.head0 || self.editor.body.as_deref() != self.body0.as_deref()
     }
 
     /// Forward, or ForwardEdited with what changed (`body: None` keeps the
@@ -292,6 +314,15 @@ pub struct InterceptView {
     gone: bool,
     /// A verdict was sent for this item; its answer is awaited.
     sent: Option<HeldId>,
+    /// Edits of held items that aren't open: kept while the user looks at
+    /// another item, until the item goes or is sent.
+    stash: HashMap<HeldId, Editing>,
+    /// Edits sent with Forward all or the switch going off; a refusal of
+    /// one of them is counted in `bulk_failed`.
+    bulk: HashSet<HeldId>,
+    /// Edits sent with Forward all or the switch that couldn't be applied
+    /// (they went on unchanged), and the last reason, plain text.
+    bulk_failed: Option<(usize, String)>,
 }
 
 impl InterceptView {
@@ -316,6 +347,14 @@ impl InterceptView {
             } if d == device => {
                 if self.sent == Some(*id) {
                     self.sent = None;
+                }
+                if self.bulk.remove(id) {
+                    // Sent with Forward all or the switch: the item went on
+                    // unchanged after it.
+                    let reason = sanitize_line(&truncate(reason, REASON_CHARS), false);
+                    let n = self.bulk_failed.as_ref().map_or(0, |(n, _)| *n);
+                    self.bulk_failed = Some((n + 1, reason));
+                    return;
                 }
                 if self.editing.as_ref().is_some_and(|e| e.id == *id) {
                     self.refused = Some(sanitize_line(&truncate(reason, REASON_CHARS), false));
@@ -378,6 +417,9 @@ impl InterceptView {
     /// The editor follows `held` (see [`held_changed`](Self::held_changed)).
     fn follow(&mut self, held: &[HeldView]) {
         self.waiting = held.len();
+        if !self.stash.is_empty() {
+            self.stash.retain(|id, _| held.iter().any(|h| h.id == *id));
+        }
         if let Some(e) = &mut self.editing {
             match held.iter().find(|h| h.id == e.id) {
                 Some(h) => {
@@ -401,8 +443,24 @@ impl InterceptView {
         }
     }
 
+    /// Opens `h` in the editor. The open item's edit is kept (an item the
+    /// user changed and then left keeps its change), and an item opened
+    /// again gets its kept edit back.
     fn open(&mut self, h: &HeldView) {
-        let e = Editing::of(h);
+        if let Some(cur) = self.editing.take()
+            && cur.changed()
+            && self.sent != Some(cur.id)
+        {
+            self.stash.insert(cur.id, cur);
+        }
+        let e = match self.stash.remove(&h.id) {
+            Some(mut kept) => {
+                kept.title = item_title(h);
+                kept.forwards_in = h.forwards_in;
+                kept
+            }
+            None => Editing::of(h),
+        };
         self.want_body = e.loading.then_some(e.id);
         self.editing = Some(e);
         self.refused = None;
@@ -458,6 +516,45 @@ impl InterceptView {
         self.refused = None;
         self.gone = false;
         self.sent = None;
+        self.stash.clear();
+        self.bulk.clear();
+    }
+
+    /// The edits made to held items (the open one and those kept), as the
+    /// commands that send them, each marked as sent in bulk: Forward all
+    /// and the switch going off send them first, so each goes on with its
+    /// edit, checked as Forward checks it (a refused one stays held and so
+    /// goes on unchanged with the rest, and is counted for the note). Only
+    /// these two do: the other ways out (proxy off, window close, device
+    /// stop, quit) release every held item unchanged, in the core.
+    fn pending_edits(&mut self, device: &str) -> Vec<Command> {
+        let mut edits: Vec<Editing> = self.stash.drain().map(|(_, e)| e).collect();
+        if let Some(e) = &self.editing
+            && self.sent != Some(e.id)
+            && e.changed()
+        {
+            edits.push(Editing::clone_of(e));
+        }
+        edits.sort_by_key(|e| e.id.0);
+        self.bulk.clear();
+        self.bulk_failed = None;
+        edits
+            .iter()
+            .filter(|e| e.changed())
+            .map(|e| {
+                self.bulk.insert(e.id);
+                Command::Intercept(e.forward(device))
+            })
+            .collect()
+    }
+
+    /// "N edits couldn't be applied: <reason>" after Forward all or the
+    /// switch, when the core refused some of the edits sent with it.
+    pub fn bulk_note(&self) -> Option<String> {
+        self.bulk_failed.as_ref().map(|(n, reason)| {
+            let edits = if *n == 1 { "edit" } else { "edits" };
+            format!("{n} {edits} couldn't be applied: {reason}")
+        })
     }
 
     /// The editor of the open item.
@@ -503,11 +600,14 @@ impl InterceptView {
                 if response.on_hover_text(hover).clicked() {
                     self.error = None;
                     let device = id.to_string();
-                    out.push(Command::Intercept(if self.on {
-                        InterceptCommand::Off(device)
+                    if self.on {
+                        // What the user edited goes on with the edit.
+                        out.extend(self.pending_edits(id));
+                        out.push(Command::Intercept(InterceptCommand::Off(device)));
                     } else {
-                        InterceptCommand::On(device)
-                    }));
+                        self.bulk_failed = None;
+                        out.push(Command::Intercept(InterceptCommand::On(device)));
+                    }
                 }
             } else {
                 response.on_disabled_hover_text(NOT_RUNNING);
@@ -519,14 +619,18 @@ impl InterceptView {
             }
             let all = ui
                 .add_enabled(self.waiting > 0, Button::new(FORWARD_ALL))
-                .on_hover_text("Send everything waiting on unchanged")
+                .on_hover_text("Send everything waiting on, with the edits you made to it")
                 .on_disabled_hover_text("Nothing is waiting");
             if all.clicked() {
+                out.extend(self.pending_edits(id));
                 out.push(Command::Intercept(InterceptCommand::ForwardAll(
                     id.to_string(),
                 )));
             }
         });
+        if let Some(note) = self.bulk_note() {
+            ui.add(Label::new(RichText::new(note).color(p.warn_text)).wrap());
+        }
         if let Some(e) = &self.error {
             ui.add(Label::new(RichText::new(e.as_str()).color(p.bad_text)).wrap());
         }
@@ -1024,6 +1128,146 @@ mod tests {
             ),
             "{out:?}"
         );
+    }
+
+    /// Changes the open item's path in its editor, as the user types it.
+    fn edit_path(v: &mut InterceptView, to: &str) {
+        let e = v.editor().expect("an item is open");
+        e.head = e.head.replace("/v1/items?page=2", to);
+    }
+
+    /// The edits sent (held id and head) and the last command.
+    fn edits_then(out: &[Command]) -> (Vec<(u64, String)>, Option<&Command>) {
+        let edits = out
+            .iter()
+            .filter_map(|c| match c {
+                Command::Intercept(InterceptCommand::ForwardEdited { id, head, .. }) => {
+                    Some((id.0, head.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        (edits, out.last())
+    }
+
+    #[test]
+    fn switching_held_items_keeps_each_edit() {
+        let held = [request(1), request(2)];
+        let mut v = view();
+        drawn(&mut v, &held);
+        edit_path(&mut v, "/one");
+        v.open(&held[1]);
+        assert!(v.editor().is_some_and(|e| e.head.contains("/v1/items")));
+        edit_path(&mut v, "/two");
+        v.open(&held[0]);
+        assert!(v.editor().is_some_and(|e| e.head.starts_with("GET /one ")));
+        v.open(&held[1]);
+        assert!(v.editor().is_some_and(|e| e.head.starts_with("GET /two ")));
+        // Forward sends the open item's own edit.
+        let out = click(&mut v, &held, FORWARD);
+        let (edits, _) = edits_then(&out);
+        assert_eq!(edits.len(), 1, "{out:?}");
+        assert_eq!(edits[0].0, 2);
+        assert!(edits[0].1.starts_with("GET /two "));
+        // An item that went away takes its kept edit with it.
+        v.held_changed(&held[1..], Instant::now());
+        assert!(v.stash.is_empty());
+    }
+
+    #[test]
+    fn forward_all_applies_pending_edits() {
+        let held = [request(1), request(2), request(3)];
+        let mut v = view();
+        drawn(&mut v, &held);
+        edit_path(&mut v, "/one");
+        v.open(&held[1]);
+        edit_path(&mut v, "/two");
+        // The third is open, unchanged.
+        v.open(&held[2]);
+        let out = click(&mut v, &held, FORWARD_ALL);
+        let (edits, last) = edits_then(&out);
+        assert_eq!(
+            edits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [1, 2],
+            "{out:?}"
+        );
+        assert!(edits[0].1.starts_with("GET /one ") && edits[1].1.starts_with("GET /two "));
+        assert!(
+            matches!(last, Some(Command::Intercept(InterceptCommand::ForwardAll(d))) if d == "d"),
+            "{out:?}"
+        );
+        assert_eq!(out.len(), 3, "the edits, then Forward all: {out:?}");
+        // The open item's edit goes too.
+        let mut v = view();
+        drawn(&mut v, &held);
+        edit_path(&mut v, "/open");
+        let (edits, _) = edits_then(&click(&mut v, &held, FORWARD_ALL));
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].1.starts_with("GET /open "));
+    }
+
+    #[test]
+    fn intercept_off_applies_pending_edits() {
+        let held = [request(1), request(2)];
+        let mut v = view();
+        drawn(&mut v, &held);
+        edit_path(&mut v, "/one");
+        v.open(&held[1]);
+        let out = click(&mut v, &held, INTERCEPT_LABEL);
+        let (edits, last) = edits_then(&out);
+        assert_eq!(edits.len(), 1, "{out:?}");
+        assert_eq!(edits[0].0, 1);
+        assert!(
+            matches!(last, Some(Command::Intercept(InterceptCommand::Off(d))) if d == "d"),
+            "{out:?}"
+        );
+        // Turning it on sends no edits.
+        let mut off = InterceptView {
+            on: false,
+            ..view()
+        };
+        let out = click(&mut off, &[], INTERCEPT_LABEL);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Intercept(InterceptCommand::On(_))]
+            ),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_pending_edit_goes_unchanged_with_a_note() {
+        let held = [request(1), request(2)];
+        let mut v = view();
+        drawn(&mut v, &held);
+        edit_path(&mut v, "/one");
+        v.open(&held[1]);
+        edit_path(&mut v, "/two");
+        let out = click(&mut v, &held, FORWARD_ALL);
+        assert_eq!(edits_then(&out).0.len(), 2);
+        // The core refused the first edit: that item stayed held and went
+        // on unchanged with Forward all (the core's test checks that).
+        let refused = |id| Event::InterceptRefused {
+            device: "d".into(),
+            id: HeldId(id),
+            reason: "Line 3 has a lone CR\u{1b}".into(),
+        };
+        v.on_event("d", &refused(1));
+        let note = "1 edit couldn't be applied: Line 3 has a lone CR␛";
+        let shown = texts(&mut v, &[]);
+        assert!(shown.iter().any(|t| t == note), "{shown:?}");
+        v.on_event("d", &refused(2));
+        assert_eq!(
+            v.bulk_note().as_deref(),
+            Some("2 edits couldn't be applied: Line 3 has a lone CR␛")
+        );
+        // A refusal of an item that wasn't sent in bulk isn't counted.
+        v.on_event("d", &refused(9));
+        assert!(v.bulk_note().is_some_and(|n| n.starts_with("2 edits")));
+        // The next Forward all starts afresh.
+        click(&mut v, &held, FORWARD_ALL);
+        assert_eq!(v.bulk_note(), None);
     }
 
     #[test]

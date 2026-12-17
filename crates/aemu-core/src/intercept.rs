@@ -9,6 +9,13 @@
 //! items (sent on unchanged, `Released`) while their connections are still
 //! open. It can be on without the proxy; then nothing reaches it.
 //!
+//! Forward all and switching Intercept off from the view send the user's
+//! edits first, as `ForwardEdited` commands handled in order before
+//! `ForwardAll` / `Off`: each edit is checked as Forward's is, and a
+//! refused one stays held and so goes on unchanged with the rest. The
+//! other ways out (proxy off, window close, device stop, quit) never see
+//! the editor and release everything unchanged.
+//!
 //! Edited heads and bodies are untrusted text that may hold credentials:
 //! they never appear in `Debug`, logs or events (a refused edit is answered
 //! with the reason only, which names a line, never its text).
