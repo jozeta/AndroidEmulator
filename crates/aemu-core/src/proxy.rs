@@ -276,6 +276,8 @@ pub(crate) struct Proxy {
     pub(crate) searches: Arc<crate::flowsearch::Searches>,
     /// Each window's Repeater sends.
     pub(crate) repeaters: Arc<crate::repeater::Repeaters>,
+    /// Each window's Intruder run.
+    pub(crate) intruders: Arc<crate::intruder::Intruders>,
     /// The passive findings of the store shown.
     pub(crate) findings: Arc<crate::findings::Findings>,
 }
@@ -309,6 +311,7 @@ impl Proxy {
             rules: crate::rules::Switch::default(),
             searches: Arc::default(),
             repeaters: Arc::default(),
+            intruders: Arc::default(),
             findings: Arc::default(),
         }
     }
@@ -1471,11 +1474,13 @@ pub(crate) fn is_on(core: &SharedCore, device: &str) -> bool {
     core.proxy.is_on(device)
 }
 
-/// The device's window closed: its body search and Repeater sends end,
-/// Intercept goes off at once, its proxy in the background.
+/// The device's window closed: its body search, Repeater sends and
+/// Intruder run end, Intercept goes off at once, its proxy in the
+/// background.
 pub(crate) fn window_closed(core: &SharedCore, device: &str) {
     core.proxy.searches.close(device);
     core.proxy.repeaters.close(device);
+    core.proxy.intruders.close(device);
     crate::intercept::off(core, device);
     crate::hsts::off(core, device);
     if core.proxy.is_on(device) {
@@ -1509,6 +1514,7 @@ pub(crate) async fn quit(core: &SharedCore) {
     core.proxy.searches.quit().await;
     core.proxy.findings.quit().await;
     core.proxy.repeaters.quit().await;
+    core.proxy.intruders.quit().await;
     // Every held item is released before any listener stops.
     crate::intercept::quit(core);
     let on: Vec<String> = core.proxy.devices().keys().cloned().collect();

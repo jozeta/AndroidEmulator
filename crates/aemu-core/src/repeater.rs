@@ -407,7 +407,7 @@ pub(crate) struct Prepared {
 }
 
 /// The reason for a head that can't be sent from a tab.
-fn head_problem(e: &EditError) -> String {
+pub(crate) fn head_problem(e: &EditError) -> String {
     match e {
         EditError::AbsoluteTarget => "Line 1: the target must be a path like /index.html (or *); \
                                       the server goes in the Target field"

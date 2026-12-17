@@ -27,6 +27,7 @@ mod h2view;
 mod history;
 mod hsts;
 mod intercept;
+mod intruder;
 mod logevents;
 mod logquery;
 mod media;
@@ -120,6 +121,13 @@ pub use h2view::{
 pub use history::{History, HistoryKind, HistoryOp};
 pub use hsts::{CHROME_HSTS_FORGOTTEN, CHROME_HSTS_NEEDS_ROOT, CHROME_HSTS_NONE};
 pub use intercept::InterceptCommand;
+pub use intruder::{
+    Attack, DEFAULT_CONCURRENCY, DEFAULT_RATE, ERRORS_IN_A_ROW, IntruderCommand, IntruderConsent,
+    IntruderPlan, MARK, MAX_CONCURRENCY, MAX_PAYLOAD_CHARS, MAX_PAYLOADS, MAX_POSITIONS, MAX_RATE,
+    MAX_REQUESTS, MAX_RUNS, PAYLOAD_FILE_MAX, PREVIEW_BYTES, Payloads, RUN_STOPPED, ResultRow,
+    TARGET_STOPPED, anomaly_scores, check_plan, clamp_concurrency, clamp_rate, expand, host_port,
+    load_payloads, positions, request_count,
+};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{
     IsKey, LOG_IS_VALUES, LOG_QUERY_KEYS, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError,
@@ -461,6 +469,20 @@ pub enum Event {
         tab: u64,
         send_id: u64,
         result: Result<RepeaterResponse, UserError>,
+    },
+    /// Progress of window `window`'s Intruder run `run` (at most every
+    /// 200 ms): the rows new since the last event, the requests done
+    /// (sent or skipped) of `total`, and at the end `done` with why it
+    /// stopped early, if it did. A refused start is one `done` event of
+    /// run 0 with the reason.
+    IntruderProgress {
+        window: String,
+        run: u64,
+        rows: Vec<ResultRow>,
+        sent: usize,
+        total: usize,
+        done: bool,
+        stopped: Option<String>,
     },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.

@@ -139,6 +139,8 @@ pub enum Command {
     Capture(crate::CaptureCommand),
     /// A Repeater command (see [`crate::RepeaterCommand`]).
     Repeater(crate::RepeaterCommand),
+    /// An Intruder command (see [`crate::IntruderCommand`]).
+    Intruder(crate::IntruderCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
     /// send `Event::QuitReady`.
     Quit,
@@ -337,6 +339,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::Rules(cmd) => crate::rules::handle(core, cmd),
         Command::Capture(cmd) => crate::capture::handle(core, cmd),
         Command::Repeater(cmd) => crate::repeater::handle(core, cmd),
+        Command::Intruder(cmd) => crate::intruder::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}
     }

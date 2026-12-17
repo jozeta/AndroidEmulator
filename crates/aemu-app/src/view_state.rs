@@ -516,11 +516,13 @@ impl ViewState {
                     Some(sanitize_line(&truncate(&message, 500), false));
             }
             // For the Traffic tabs (Match & Replace is the same for every
-            // window; a Repeater answer is for its window only).
+            // window; a Repeater answer and Intruder progress are for
+            // their window only).
             Event::FlowsChanged
             | Event::RulesState { .. }
             | Event::RuleTest { .. }
             | Event::RepeaterResult { .. }
+            | Event::IntruderProgress { .. }
             | Event::RemoveHsts { .. }
             | Event::ChromeHsts { .. }
             | Event::SessionLoaded { .. }
