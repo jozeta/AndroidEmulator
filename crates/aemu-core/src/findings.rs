@@ -3,8 +3,8 @@
 //! analysis reads them, at most 1 MiB a side). Nothing is sent or changed.
 //!
 //! A [`Finding`] holds no matched text: its kind, the side, where it was
-//! (the URL, a query parameter, header or cookie name, or the body) and the
-//! id of the rule that matched. Names are cut to 64 characters and made
+//! (the URL, a query parameter, header or cookie name, a missing header, a
+//! body field's name, or the body) and the id of the rule that matched. Names are cut to 64 characters and made
 //! plain; a name the secret rules flag is `[redacted]`. Every check runs in
 //! linear time on bounded input; malformed input is ignored, never a panic.
 //!
@@ -22,6 +22,7 @@ use aemu_proxy::{FlowDetail, FlowId, FlowState, FlowStore, FlowSummary, Header, 
 use base64::Engine as _;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -52,42 +53,72 @@ impl Severity {
     }
 }
 
-/// What a check found.
+/// What a check found. Declared in [`FindingKind::ALL`] order (the report
+/// sorts equal severities by it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FindingKind {
     Secret,
     Cleartext,
     TokenInUrl,
+    CredentialsInUrl,
+    BasicAuth,
+    LocationSent,
     JwtAlgNone,
     JwtNoExpiry,
+    JwtLongLived,
     VerboseError,
     ServerVersion,
+    InternalIpDisclosure,
+    BucketListing,
+    FirebaseOpenDatabase,
     CookieNoSecure,
     CookieNoHttpOnly,
     CookieSameSiteNoneInsecure,
+    SensitiveResponseCacheable,
     CorsAnyWithCredentials,
     CorsReflectedWithCredentials,
     CorsNullOrigin,
+    OpenRedirectCandidate,
+    MissingHsts,
+    HtmlMissingSecurityHeaders,
+    MixedContent,
     GraphqlIntrospection,
+    GraphqlFieldSuggestions,
 }
 
 impl FindingKind {
-    /// Every kind, in the order the Findings view lists them.
-    pub const ALL: [FindingKind; 14] = [
+    /// Every kind, in the order the Findings view lists them, grouped by
+    /// theme: credentials and personal data in requests, tokens, what the
+    /// server reveals, cookies and caching, cross-origin rules and
+    /// redirects, HTML pages, GraphQL.
+    pub const ALL: [FindingKind; 27] = [
         FindingKind::Secret,
         FindingKind::Cleartext,
         FindingKind::TokenInUrl,
+        FindingKind::CredentialsInUrl,
+        FindingKind::BasicAuth,
+        FindingKind::LocationSent,
         FindingKind::JwtAlgNone,
         FindingKind::JwtNoExpiry,
+        FindingKind::JwtLongLived,
         FindingKind::VerboseError,
         FindingKind::ServerVersion,
+        FindingKind::InternalIpDisclosure,
+        FindingKind::BucketListing,
+        FindingKind::FirebaseOpenDatabase,
         FindingKind::CookieNoSecure,
         FindingKind::CookieNoHttpOnly,
         FindingKind::CookieSameSiteNoneInsecure,
+        FindingKind::SensitiveResponseCacheable,
         FindingKind::CorsAnyWithCredentials,
         FindingKind::CorsReflectedWithCredentials,
         FindingKind::CorsNullOrigin,
+        FindingKind::OpenRedirectCandidate,
+        FindingKind::MissingHsts,
+        FindingKind::HtmlMissingSecurityHeaders,
+        FindingKind::MixedContent,
         FindingKind::GraphqlIntrospection,
+        FindingKind::GraphqlFieldSuggestions,
     ];
 
     /// The kind's id in kebab case (the `finding:` filter value).
@@ -96,17 +127,30 @@ impl FindingKind {
             FindingKind::Secret => "secret",
             FindingKind::Cleartext => "cleartext",
             FindingKind::TokenInUrl => "token-in-url",
+            FindingKind::CredentialsInUrl => "credentials-in-url",
+            FindingKind::BasicAuth => "basic-auth",
+            FindingKind::LocationSent => "location-sent",
             FindingKind::JwtAlgNone => "jwt-alg-none",
             FindingKind::JwtNoExpiry => "jwt-no-expiry",
+            FindingKind::JwtLongLived => "jwt-long-lived",
             FindingKind::VerboseError => "verbose-error",
             FindingKind::ServerVersion => "server-version",
+            FindingKind::InternalIpDisclosure => "internal-ip-disclosure",
+            FindingKind::BucketListing => "bucket-listing",
+            FindingKind::FirebaseOpenDatabase => "firebase-open-database",
             FindingKind::CookieNoSecure => "cookie-no-secure",
             FindingKind::CookieNoHttpOnly => "cookie-no-httponly",
             FindingKind::CookieSameSiteNoneInsecure => "cookie-samesite-none-insecure",
+            FindingKind::SensitiveResponseCacheable => "sensitive-response-cacheable",
             FindingKind::CorsAnyWithCredentials => "cors-any-with-credentials",
             FindingKind::CorsReflectedWithCredentials => "cors-reflected-with-credentials",
             FindingKind::CorsNullOrigin => "cors-null-origin",
+            FindingKind::OpenRedirectCandidate => "open-redirect-candidate",
+            FindingKind::MissingHsts => "missing-hsts",
+            FindingKind::HtmlMissingSecurityHeaders => "html-missing-security-headers",
+            FindingKind::MixedContent => "mixed-content",
             FindingKind::GraphqlIntrospection => "graphql-introspection",
+            FindingKind::GraphqlFieldSuggestions => "graphql-field-suggestions",
         }
     }
 
@@ -121,17 +165,30 @@ impl FindingKind {
             FindingKind::Secret => "Secret or personal data",
             FindingKind::Cleartext => "Cleartext HTTP",
             FindingKind::TokenInUrl => "Token in the URL",
+            FindingKind::CredentialsInUrl => "Credentials in the URL",
+            FindingKind::BasicAuth => "HTTP Basic authentication",
+            FindingKind::LocationSent => "Location sent",
             FindingKind::JwtAlgNone => "JWT with alg none",
             FindingKind::JwtNoExpiry => "JWT without expiry",
+            FindingKind::JwtLongLived => "Long-lived JWT",
             FindingKind::VerboseError => "Verbose error",
             FindingKind::ServerVersion => "Server version revealed",
+            FindingKind::InternalIpDisclosure => "Internal IP address revealed",
+            FindingKind::BucketListing => "Storage bucket listing",
+            FindingKind::FirebaseOpenDatabase => "Firebase database readable without auth",
             FindingKind::CookieNoSecure => "Cookie without Secure",
             FindingKind::CookieNoHttpOnly => "Cookie without HttpOnly",
             FindingKind::CookieSameSiteNoneInsecure => "SameSite=None cookie without Secure",
+            FindingKind::SensitiveResponseCacheable => "Sensitive response may be cached",
             FindingKind::CorsAnyWithCredentials => "CORS any origin with credentials",
             FindingKind::CorsReflectedWithCredentials => "CORS reflected origin with credentials",
             FindingKind::CorsNullOrigin => "CORS allows the null origin",
+            FindingKind::OpenRedirectCandidate => "Possible open redirect",
+            FindingKind::MissingHsts => "HTML page without HSTS",
+            FindingKind::HtmlMissingSecurityHeaders => "HTML page without CSP or frame protection",
+            FindingKind::MixedContent => "Mixed content",
             FindingKind::GraphqlIntrospection => "GraphQL introspection answered",
+            FindingKind::GraphqlFieldSuggestions => "GraphQL field suggestions",
         }
     }
 
@@ -151,6 +208,18 @@ impl FindingKind {
                 "A token or key is in the URL, where it ends up in logs, proxies and history. \
                  Send it in a header or the body instead."
             }
+            FindingKind::CredentialsInUrl => {
+                "A password or user info is in the URL, where it ends up in logs, proxies and \
+                 history. Send credentials in the body of a POST or in a header."
+            }
+            FindingKind::BasicAuth => {
+                "The request sends a reusable user name and password (Basic) with every call. \
+                 Prefer short-lived tokens, and never over plain HTTP."
+            }
+            FindingKind::LocationSent => {
+                "The request carries a latitude and longitude. Check that the app asked for \
+                 location, needs this precision, and says so in its privacy policy."
+            }
             FindingKind::JwtAlgNone => {
                 "A JSON Web Token says it is not signed (alg none). If the server accepts it, \
                  anyone can forge tokens. Check that the server refuses unsigned tokens."
@@ -159,6 +228,10 @@ impl FindingKind {
                 "A JSON Web Token has no exp claim, so it stays valid until the key changes. \
                  Give tokens a short lifetime."
             }
+            FindingKind::JwtLongLived => {
+                "A JSON Web Token sent by the app stays valid for more than 30 days, so a \
+                 stolen copy is useful for long. Use short-lived tokens and refresh them."
+            }
             FindingKind::VerboseError => {
                 "The response shows a stack trace or a database error, which tells an attacker \
                  about the code and its queries. Show a generic error instead."
@@ -166,6 +239,18 @@ impl FindingKind {
             FindingKind::ServerVersion => {
                 "A Server or X-Powered-By header names a software version, which helps match \
                  known vulnerabilities. Leave the version out."
+            }
+            FindingKind::InternalIpDisclosure => {
+                "A response names a private network address, which maps the server's internal \
+                 network. Leave internal addresses out of headers and bodies."
+            }
+            FindingKind::BucketListing => {
+                "A cloud storage bucket (S3, Google Cloud Storage or Azure) answered with a list \
+                 of its files. Turn off public listing and check what the files hold."
+            }
+            FindingKind::FirebaseOpenDatabase => {
+                "A Firebase Realtime Database returned data to a request without any \
+                 authentication. Check its security rules: anyone may read this path."
             }
             FindingKind::CookieNoSecure => {
                 "A cookie set over HTTPS lacks the Secure attribute, so it can also be sent over \
@@ -179,6 +264,11 @@ impl FindingKind {
                 "A cookie has SameSite=None without Secure; browsers reject it, and it would be \
                  sent cross-site over plain HTTP. Add Secure."
             }
+            FindingKind::SensitiveResponseCacheable => {
+                "A signed-in or cookie-setting response has no Cache-Control no-store or \
+                 private, so a cache may keep it on disk or share it. Add Cache-Control: \
+                 no-store."
+            }
             FindingKind::CorsAnyWithCredentials => {
                 "Browsers refuse this combination; the server is misconfigured."
             }
@@ -191,9 +281,29 @@ impl FindingKind {
                 "Access-Control-Allow-Origin is null, which sandboxed pages and local files can \
                  claim (Medium when credentials are allowed too). Don't allow the null origin."
             }
+            FindingKind::OpenRedirectCandidate => {
+                "The server redirected to another site named in a query parameter. Check in the \
+                 Repeater whether any site is accepted; allow only known targets."
+            }
+            FindingKind::MissingHsts => {
+                "An HTTPS page has no Strict-Transport-Security header, so a first visit can be \
+                 downgraded to plain HTTP. Add HSTS."
+            }
+            FindingKind::HtmlMissingSecurityHeaders => {
+                "An HTML page lacks a Content-Security-Policy or protection against framing \
+                 (X-Frame-Options or CSP frame-ancestors). Add the missing headers."
+            }
+            FindingKind::MixedContent => {
+                "An HTTPS page loads a script, frame, style sheet or image over plain HTTP, \
+                 which the network can read or change. Load everything over HTTPS."
+            }
             FindingKind::GraphqlIntrospection => {
                 "The GraphQL server answered an introspection query, so its whole schema is \
                  readable. Turn introspection off in production."
+            }
+            FindingKind::GraphqlFieldSuggestions => {
+                "A GraphQL error suggests field names (\"Did you mean\"), which reveals the \
+                 schema even with introspection off. Turn suggestions off in production."
             }
         }
     }
@@ -205,18 +315,31 @@ impl FindingKind {
         match self {
             FindingKind::Secret
             | FindingKind::JwtAlgNone
-            | FindingKind::CorsReflectedWithCredentials => Severity::High,
-            FindingKind::Cleartext | FindingKind::TokenInUrl | FindingKind::CorsNullOrigin => {
-                Severity::Medium
-            }
+            | FindingKind::CorsReflectedWithCredentials
+            | FindingKind::FirebaseOpenDatabase => Severity::High,
+            FindingKind::Cleartext
+            | FindingKind::TokenInUrl
+            | FindingKind::CredentialsInUrl
+            | FindingKind::CorsNullOrigin
+            | FindingKind::BucketListing
+            | FindingKind::OpenRedirectCandidate => Severity::Medium,
             FindingKind::VerboseError
+            | FindingKind::BasicAuth
+            | FindingKind::JwtLongLived
+            | FindingKind::InternalIpDisclosure
             | FindingKind::CookieNoSecure
             | FindingKind::CookieNoHttpOnly
             | FindingKind::CookieSameSiteNoneInsecure
-            | FindingKind::GraphqlIntrospection => Severity::Low,
+            | FindingKind::SensitiveResponseCacheable
+            | FindingKind::MixedContent
+            | FindingKind::GraphqlIntrospection
+            | FindingKind::GraphqlFieldSuggestions => Severity::Low,
             FindingKind::JwtNoExpiry
             | FindingKind::ServerVersion
-            | FindingKind::CorsAnyWithCredentials => Severity::Info,
+            | FindingKind::CorsAnyWithCredentials
+            | FindingKind::LocationSent
+            | FindingKind::MissingHsts
+            | FindingKind::HtmlMissingSecurityHeaders => Severity::Info,
         }
     }
 }
@@ -230,6 +353,10 @@ pub enum Where {
     Header(String),
     Cookie(String),
     Body,
+    /// A header (or header feature) the response lacks; a fixed name.
+    Missing(String),
+    /// A field of a JSON or form body, by its key.
+    Field(String),
 }
 
 /// One finding on a flow. Holds no matched text.
@@ -301,17 +428,20 @@ pub fn check_flow(
     ];
     let bodies = [(Side::Request, req_text), (Side::Response, res_text)];
 
+    let sent = s.started.unix_timestamp();
+
     // The collector gathers every candidate, then sorts by severity and
     // only then keeps MAX_PER_KIND of each kind and MAX_FINDINGS_PER_FLOW.
     for (side, headers) in sides {
         for h in headers.iter().take(MAX_HEADERS) {
             let value = String::from_utf8_lossy(&h.value);
-            jwt_checks(&value, side, || Where::Header(plain_name(&h.name)), &mut c);
+            let at = || Where::Header(plain_name(&h.name));
+            jwt_checks(&value, side, sent, at, &mut c);
         }
     }
     for (side, text) in bodies {
         if let Some(text) = text {
-            jwt_checks(text, side, || Where::Body, &mut c);
+            jwt_checks(text, side, sent, || Where::Body, &mut c);
         }
     }
     url_checks(s, &mut c);
@@ -335,6 +465,18 @@ pub fn check_flow(
     graphql(s, req_text, res_text, &mut c);
     cookies(d, &mut c);
     server_version(&d.res_headers, &mut c);
+    basic_auth(&d.req_headers, &mut c);
+    location_sent(d, req_text, &mut c);
+    internal_ips(d, res_text, &mut c);
+    if let Some(text) = res_text {
+        bucket_listing(text, &mut c);
+        firebase_open(d, text, &mut c);
+        graphql_suggestions(s, req_text, text, &mut c);
+        mixed_content(d, text, &mut c);
+    }
+    cacheable(d, &mut c);
+    open_redirect(d, &mut c);
+    html_headers(d, &mut c);
     c.finish()
 }
 
@@ -416,9 +558,40 @@ const VERSION_HEADERS: &[&str] = &[
     "x-aspnetmvc-version",
 ];
 
+/// What an IPv4 address looks like (each octet is checked by parsing).
+const IPV4_PATTERN: &str = r"\b[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b";
+/// What a unique local IPv6 address looks like (checked by parsing).
+const IPV6_ULA_PATTERN: &str = r"(?i)\bf[cd][0-9a-f]{2}:[0-9a-f:]{1,36}";
+/// An opening tag that loads something (its attributes are read after).
+const LOAD_TAG_PATTERN: &str = r"(?i)<(?:script|iframe|link|img)\b[^<>]*>";
+/// A `src` or `href` attribute with an `http://` URL.
+const HTTP_ATTR_PATTERN: &str = r#"(?i)\s(?:src|href)\s*=\s*["']?\s*http://"#;
+/// A `<link>` that loads something (not `canonical`, `alternate`, ...).
+const LINK_REL_PATTERN: &str =
+    r#"(?i)\srel\s*=\s*["']?[^"'>]*\b(?:stylesheet|icon|preload|modulepreload|manifest)\b"#;
+/// A latitude key in a JSON body (looked for before it is parsed).
+const LAT_KEY_PATTERN: &str = r#"(?i)"(?:lat|latitude)"\s*:"#;
+
 struct Compiled {
     jwt: Regex,
     verbose: RegexSet,
+    ipv4: Regex,
+    ipv6: Regex,
+    load_tag: Regex,
+    http_attr: Regex,
+    link_rel: Regex,
+    lat_key: Regex,
+}
+
+/// A regex with this module's size limits. The patterns are constants
+/// covered by tests, so a failure here is a bug.
+#[allow(clippy::expect_used)]
+fn small_regex(pattern: &str) -> Regex {
+    RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .expect("finding pattern compiles")
 }
 
 #[allow(clippy::expect_used)]
@@ -435,6 +608,12 @@ fn compiled() -> &'static Compiled {
             .dfa_size_limit(REGEX_SIZE_LIMIT * 4)
             .build()
             .expect("verbose-error patterns compile"),
+        ipv4: small_regex(IPV4_PATTERN),
+        ipv6: small_regex(IPV6_ULA_PATTERN),
+        load_tag: small_regex(LOAD_TAG_PATTERN),
+        http_attr: small_regex(HTTP_ATTR_PATTERN),
+        link_rel: small_regex(LINK_REL_PATTERN),
+        lat_key: small_regex(LAT_KEY_PATTERN),
     })
 }
 
@@ -527,10 +706,20 @@ pub(crate) fn percent_decode(text: &str, plus: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// What a readable JWT says: `(alg is none, has exp)`. `None` when the
-/// token is too big, not base64url, or its header or payload isn't a JSON
-/// object (with a string `alg` in the header).
-fn read_jwt(token: &str) -> Option<(bool, bool)> {
+/// What a readable JWT says. No claim value is kept but the two times.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct JwtFacts {
+    alg_none: bool,
+    has_exp: bool,
+    /// `exp` and `iat` when they are finite numbers (seconds).
+    exp: Option<f64>,
+    iat: Option<f64>,
+}
+
+/// What a readable JWT says. `None` when the token is too big, not
+/// base64url, or its header or payload isn't a JSON object (with a string
+/// `alg` in the header).
+fn read_jwt(token: &str) -> Option<JwtFacts> {
     let mut parts = token.split('.');
     let (header, payload) = (parts.next()?, parts.next()?);
     let encoded = |n: usize| n.div_ceil(3) * 4;
@@ -554,14 +743,27 @@ fn read_jwt(token: &str) -> Option<(bool, bool)> {
     let payload: serde_json::Value = serde_json::from_slice(&payload).ok()?;
     let alg = header.as_object()?.get("alg")?.as_str()?;
     let payload = payload.as_object()?;
-    Some((
-        alg.eq_ignore_ascii_case("none"),
-        payload.contains_key("exp"),
-    ))
+    let time = |claim: &str| {
+        payload
+            .get(claim)
+            .and_then(serde_json::Value::as_f64)
+            .filter(|t| t.is_finite())
+    };
+    Some(JwtFacts {
+        alg_none: alg.eq_ignore_ascii_case("none"),
+        has_exp: payload.contains_key("exp"),
+        exp: time("exp"),
+        iat: time("iat"),
+    })
 }
 
-/// JWT checks on one place: `alg: none` and no `exp`.
-fn jwt_checks(text: &str, side: Side, at: impl Fn() -> Where, c: &mut Collector) {
+/// A token valid for longer than this is long-lived (30 days, in seconds).
+const JWT_LONG_LIVED: f64 = 30.0 * 86_400.0;
+
+/// JWT checks on one place: `alg: none`, no `exp`, and (in a request) a
+/// lifetime over 30 days, from `iat` or else from `sent` (the flow's
+/// start, Unix seconds).
+fn jwt_checks(text: &str, side: Side, sent: i64, at: impl Fn() -> Where, c: &mut Collector) {
     if !text.contains("eyJ") {
         return;
     }
@@ -571,19 +773,76 @@ fn jwt_checks(text: &str, side: Side, at: impl Fn() -> Where, c: &mut Collector)
         .take(MAX_JWT_TRIES)
         .filter_map(|m| read_jwt(m.as_str()))
         .take(MAX_JWTS);
-    for (alg_none, has_exp) in readable {
-        if alg_none {
+    for jwt in readable {
+        if jwt.alg_none {
             c.add(FindingKind::JwtAlgNone, side, at(), "jwt-alg-none");
         }
-        if !has_exp {
+        if !jwt.has_exp {
             c.add(FindingKind::JwtNoExpiry, side, at(), "jwt-no-exp");
+        }
+        if side == Side::Request
+            && let Some(exp) = jwt.exp
+            && exp - jwt.iat.unwrap_or(sent as f64) > JWT_LONG_LIVED
+        {
+            c.add(FindingKind::JwtLongLived, side, at(), "jwt-long-lived");
         }
     }
 }
 
-/// The URL: tokens in query parameters (by name or by the secret rules),
-/// secrets and JWTs in the path, query and fragment.
+/// Query parameter names that carry a password (compared in lower case,
+/// with `-` read as `_`). Such a parameter is Credentials in the URL, not
+/// Token in the URL.
+const PASSWORD_PARAMS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "secret",
+    "client_secret",
+];
+
+/// Whether a (percent-decoded) query parameter name carries a password.
+fn is_password_param(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase().replace('-', "_");
+    PASSWORD_PARAMS.contains(&name.as_str())
+}
+
+/// The URL's query, without the fragment.
+fn query_of(path: &str) -> Option<&str> {
+    let rest = path.split('#').next().unwrap_or(path);
+    rest.split_once('?').map(|(_, q)| q)
+}
+
+/// `name=value` pairs of a query or form body, percent-decoded (`+` is a
+/// space), at most [`MAX_PARAMS`]; empty pairs are skipped.
+fn pairs(text: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    text.split('&')
+        .filter(|p| !p.is_empty())
+        .take(MAX_PARAMS)
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (percent_decode(name, true), percent_decode(value, true))
+        })
+}
+
+/// The URL: credentials (user info before the host, password parameters),
+/// tokens in query parameters (by name or by the secret rules), secrets
+/// and JWTs in the path, query and fragment.
 fn url_checks(s: &FlowSummary, c: &mut Collector) {
+    let sent = s.started.unix_timestamp();
+    // The live proxy records the host without user info; a loaded session
+    // may keep it.
+    if s.host
+        .rsplit_once('@')
+        .is_some_and(|(user, _)| !user.is_empty())
+    {
+        c.add(
+            FindingKind::CredentialsInUrl,
+            Side::Request,
+            Where::Url,
+            "url-userinfo",
+        );
+    }
     let (rest, fragment) = match s.path.split_once('#') {
         Some((r, f)) => (r, Some(f)),
         None => (s.path.as_str(), None),
@@ -602,16 +861,22 @@ fn url_checks(s: &FlowSummary, c: &mut Collector) {
             c.add(FindingKind::TokenInUrl, Side::Request, Where::Url, rule);
         }
     }
-    jwt_checks(&plain, Side::Request, || Where::Url, c);
+    jwt_checks(&plain, Side::Request, sent, || Where::Url, c);
     let Some(query) = query else {
         return;
     };
-    for pair in query.split('&').filter(|p| !p.is_empty()).take(MAX_PARAMS) {
-        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let name = percent_decode(name, true);
-        let value = percent_decode(value, true);
+    for (name, value) in pairs(query) {
         let at = || Where::Query(plain_name(&name));
-        if aemu_proxy::is_token_param(&name) && !value.trim().is_empty() {
+        if is_password_param(&name) {
+            if !value.trim().is_empty() {
+                c.add(
+                    FindingKind::CredentialsInUrl,
+                    Side::Request,
+                    at(),
+                    "password-param",
+                );
+            }
+        } else if aemu_proxy::is_token_param(&name) && !value.trim().is_empty() {
             c.add(FindingKind::TokenInUrl, Side::Request, at(), "token-param");
         } else {
             for rule in secrets::rule_ids_in(&format!("{name}={value}")) {
@@ -620,7 +885,7 @@ fn url_checks(s: &FlowSummary, c: &mut Collector) {
                 }
             }
         }
-        jwt_checks(&value, Side::Request, at, c);
+        jwt_checks(&value, Side::Request, sent, at, c);
     }
 }
 
@@ -833,6 +1098,597 @@ fn graphql(s: &FlowSummary, req: Option<&str>, res: Option<&str>, c: &mut Collec
             Side::Response,
             Where::Body,
             "graphql-introspection",
+        );
+    }
+}
+
+/// At most this many address-like matches are tried per place.
+const MAX_IP_TRIES: usize = 256;
+/// At most this many resource tags are read per page.
+const MAX_TAGS: usize = 4096;
+/// At most this many cookies are read per `Cookie` header.
+const MAX_COOKIES: usize = 256;
+/// At most this many JSON values are visited per body.
+const MAX_JSON_NODES: usize = 100_000;
+/// A bucket listing's root element is looked for in this many bytes.
+const XML_HEAD: usize = 4096;
+
+/// The first header named `name` is `text/html` (parameters ignored).
+fn is_html(headers: &[Header]) -> bool {
+    header(headers, "content-type").is_some_and(|(_, v)| {
+        v.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("text/html")
+    })
+}
+
+/// A 2xx status.
+fn ok_status(s: &FlowSummary) -> bool {
+    matches!(s.status, Some(200..=299))
+}
+
+/// The host without user info and port, lower case, without a final dot.
+fn bare_host(host: &str) -> String {
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = match host.parse::<IpAddr>() {
+        Ok(_) => host,
+        Err(_) => strip_port(host),
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// At most `n` bytes of `text`, cut at a character boundary.
+fn prefix(text: &str, n: usize) -> &str {
+    let mut i = n.min(text.len());
+    while !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    text.get(..i).unwrap_or("")
+}
+
+/// `Authorization: Basic <credentials>` in the request.
+fn basic_auth(headers: &[Header], c: &mut Collector) {
+    for h in headers.iter().take(MAX_HEADERS) {
+        if !h.name.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        let value = String::from_utf8_lossy(&h.value);
+        let mut words = value.split_ascii_whitespace();
+        if words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("basic"))
+            && words.next().is_some()
+        {
+            c.add(
+                FindingKind::BasicAuth,
+                Side::Request,
+                Where::Header(plain_name(&h.name)),
+                "basic-auth",
+            );
+        }
+    }
+}
+
+/// A coordinate: a plain decimal number (no exponent, `NaN` or `inf`) of
+/// at most `max` either way.
+fn coordinate(text: &str, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let plain = !t.is_empty()
+        && t.len() <= 32
+        && t.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.'));
+    if !plain {
+        return None;
+    }
+    let x: f64 = t.parse().ok()?;
+    (x.is_finite() && x.abs() <= max).then_some(x)
+}
+
+/// The names of a latitude and a longitude among `pairs`, both numbers in
+/// range and not both zero (an unset position).
+fn coordinates(pairs: impl Iterator<Item = (String, String)>) -> Option<(String, String)> {
+    let (mut lat, mut lon) = (None, None);
+    for (name, value) in pairs {
+        let n = name.trim();
+        if lat.is_none() && (n.eq_ignore_ascii_case("lat") || n.eq_ignore_ascii_case("latitude")) {
+            lat = coordinate(&value, 90.0).map(|x| (name, x));
+        } else if lon.is_none()
+            && ["lng", "lon", "longitude"]
+                .iter()
+                .any(|l| n.eq_ignore_ascii_case(l))
+        {
+            lon = coordinate(&value, 180.0).map(|x| (name, x));
+        }
+    }
+    let ((lat_name, la), (lon_name, lo)) = (lat?, lon?);
+    (la != 0.0 || lo != 0.0).then_some((lat_name, lon_name))
+}
+
+/// A latitude and longitude in one object of a JSON body (an explicit
+/// stack, at most [`MAX_JSON_NODES`] values).
+fn json_coordinates(body: &str) -> Option<(String, String)> {
+    use serde_json::Value;
+    // serde_json stops at 128 levels of nesting with an error.
+    let root: Value = serde_json::from_str(body).ok()?;
+    let mut stack = vec![&root];
+    let mut visited = 0;
+    while let Some(v) = stack.pop() {
+        visited += 1;
+        if visited > MAX_JSON_NODES {
+            return None;
+        }
+        match v {
+            Value::Object(m) => {
+                let scalars = m.iter().take(MAX_PARAMS).filter_map(|(k, v)| match v {
+                    Value::Number(n) => Some((k.clone(), n.to_string())),
+                    Value::String(s) if s.len() <= 32 => Some((k.clone(), s.clone())),
+                    _ => None,
+                });
+                if let Some(found) = coordinates(scalars) {
+                    return Some(found);
+                }
+                stack.extend(m.values().take(MAX_PARAMS));
+            }
+            Value::Array(a) => stack.extend(a.iter().take(MAX_PARAMS)),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A latitude and longitude in the request's query, form body or JSON
+/// body. Names only.
+fn location_sent(d: &FlowDetail, req: Option<&str>, c: &mut Collector) {
+    let mut found = |pair: Option<(String, String)>, at: fn(String) -> Where| {
+        if let Some((lat, lon)) = pair {
+            for name in [lat, lon] {
+                c.add(
+                    FindingKind::LocationSent,
+                    Side::Request,
+                    at(plain_name(&name)),
+                    "location",
+                );
+            }
+        }
+    };
+    if let Some(q) = query_of(&d.summary.path) {
+        found(coordinates(pairs(q)), Where::Query);
+    }
+    let Some(body) = req else {
+        return;
+    };
+    let ct = header(&d.req_headers, "content-type")
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ct.starts_with("application/x-www-form-urlencoded") {
+        found(coordinates(pairs(body)), Where::Field);
+    } else if ct.contains("json") && compiled().lat_key.is_match(body) {
+        found(json_coordinates(body), Where::Field);
+    }
+}
+
+/// Whether the request went to an internal address (or a local name),
+/// where internal addresses in the answer are expected.
+fn host_is_internal(host: &str) -> bool {
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|r| r.split_once(']'))
+        .map_or(host, |(a, _)| a);
+    let ip = bare
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| strip_port(bare).parse().ok());
+    match ip {
+        Some(IpAddr::V4(v4)) => {
+            v4.is_private() || v4.is_link_local() || v4.is_loopback() || v4.is_unspecified()
+        }
+        Some(IpAddr::V6(v6)) => {
+            let [first, ..] = v6.segments();
+            is_ula(v6) || first & 0xffc0 == 0xfe80 || v6.is_loopback() || v6.is_unspecified()
+        }
+        None => {
+            let name = bare.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost"
+                || [".localhost", ".local", ".internal"]
+                    .iter()
+                    .any(|s| name.ends_with(s))
+        }
+    }
+}
+
+/// A unique local IPv6 address (fc00::/7).
+fn is_ula(ip: Ipv6Addr) -> bool {
+    let [first, ..] = ip.segments();
+    first & 0xfe00 == 0xfc00
+}
+
+/// Whether `text` names an RFC 1918, 169.254/16 or fc00::/7 address: a
+/// whole dotted quad (each octet 0-255, not part of a longer dotted
+/// number) or a whole IPv6 address that parses.
+fn names_internal_ip(text: &str) -> bool {
+    let k = compiled();
+    let b = text.as_bytes();
+    let before = |i: usize| i.checked_sub(1).and_then(|j| b.get(j)).copied();
+    let v4 = k.ipv4.find_iter(text).take(MAX_IP_TRIES).any(|m| {
+        let longer = before(m.start()) == Some(b'.')
+            || (b.get(m.end()) == Some(&b'.')
+                && b.get(m.end() + 1).is_some_and(u8::is_ascii_digit));
+        !longer
+            && m.as_str()
+                .parse::<Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_private() || ip.is_link_local())
+    });
+    v4 || k.ipv6.find_iter(text).take(MAX_IP_TRIES).any(|m| {
+        let longer = matches!(before(m.start()), Some(b':' | b'.'))
+            || b.get(m.end())
+                .is_some_and(|c| *c == b':' || c.is_ascii_hexdigit());
+        !longer && m.as_str().parse::<Ipv6Addr>().is_ok_and(is_ula)
+    })
+}
+
+/// Internal addresses in response headers and the response body, unless
+/// the request itself went to an internal host.
+fn internal_ips(d: &FlowDetail, res: Option<&str>, c: &mut Collector) {
+    if host_is_internal(&d.summary.host) {
+        return;
+    }
+    for h in d.res_headers.iter().take(MAX_HEADERS) {
+        if names_internal_ip(&String::from_utf8_lossy(&h.value)) {
+            c.add(
+                FindingKind::InternalIpDisclosure,
+                Side::Response,
+                Where::Header(plain_name(&h.name)),
+                "internal-ip",
+            );
+        }
+    }
+    if res.is_some_and(names_internal_ip) {
+        c.add(
+            FindingKind::InternalIpDisclosure,
+            Side::Response,
+            Where::Body,
+            "internal-ip",
+        );
+    }
+}
+
+/// The start of an XML document's root element: a byte order mark,
+/// whitespace, the declaration, comments and a doctype skipped.
+fn xml_root(text: &str) -> &str {
+    let mut t = text.trim_start_matches('\u{feff}').trim_start();
+    for _ in 0..8 {
+        let end = if t.starts_with("<?") {
+            t.find("?>").map(|i| i + 2)
+        } else if t.starts_with("<!--") {
+            t.find("-->").map(|i| i + 3)
+        } else if t.starts_with("<!") {
+            t.find('>').map(|i| i + 1)
+        } else {
+            break;
+        };
+        let Some(end) = end else {
+            return "";
+        };
+        t = t.get(end..).unwrap_or("").trim_start();
+    }
+    t
+}
+
+/// Whether the element at the start of `t` is `<name` (then a space, `>`
+/// or `/`).
+fn is_element(t: &str, name: &str) -> bool {
+    t.strip_prefix('<')
+        .and_then(|r| r.strip_prefix(name))
+        .is_some_and(|r| r.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/'))
+}
+
+/// A response that is an S3 or GCS (`ListBucketResult`) or Azure
+/// (`EnumerationResults`) listing: the root element of the document.
+fn bucket_listing(text: &str, c: &mut Collector) {
+    let root = xml_root(prefix(text, XML_HEAD));
+    let rule = if is_element(root, "ListBucketResult") {
+        "s3-gcs-listing"
+    } else if is_element(root, "EnumerationResults") {
+        "azure-listing"
+    } else {
+        return;
+    };
+    c.add(
+        FindingKind::BucketListing,
+        Side::Response,
+        Where::Body,
+        rule,
+    );
+}
+
+/// A Firebase Realtime Database REST read (`….json`) answered with data
+/// without any authentication (no `auth` or `access_token` parameter, no
+/// `Authorization` header).
+fn firebase_open(d: &FlowDetail, text: &str, c: &mut Collector) {
+    let s = &d.summary;
+    if s.status != Some(200) {
+        return;
+    }
+    let host = bare_host(&s.host);
+    if !(host.ends_with(".firebaseio.com") || host.ends_with(".firebasedatabase.app")) {
+        return;
+    }
+    let path = s.path.split(['?', '#']).next().unwrap_or("");
+    if !path.to_ascii_lowercase().ends_with(".json") {
+        return;
+    }
+    if header(&d.req_headers, "authorization").is_some() {
+        return;
+    }
+    let authed = query_of(&s.path).is_some_and(|q| {
+        pairs(q).any(|(n, _)| {
+            let n = n.trim();
+            n.eq_ignore_ascii_case("auth") || n.eq_ignore_ascii_case("access_token")
+        })
+    });
+    if authed {
+        return;
+    }
+    let body = text.trim_start_matches('\u{feff}').trim();
+    let data = body.starts_with('{') || body.starts_with('[');
+    let error = body
+        .strip_prefix('{')
+        .is_some_and(|r| r.trim_start().starts_with("\"error\""));
+    if data && !error {
+        c.add(
+            FindingKind::FirebaseOpenDatabase,
+            Side::Response,
+            Where::Body,
+            "firebase-open-read",
+        );
+    }
+}
+
+/// A GraphQL error answer (`"errors"`) that suggests field names. The flow
+/// is GraphQL by its path or a `"query"` in the request body.
+fn graphql_suggestions(s: &FlowSummary, req: Option<&str>, res: &str, c: &mut Collector) {
+    if !res.contains("\"errors\"") {
+        return;
+    }
+    let path = s.path.split(['?', '#']).next().unwrap_or("");
+    let graphql = path.to_ascii_lowercase().contains("graphql")
+        || req.is_some_and(|r| r.contains("\"query\""));
+    let suggests = ["Did you mean \\\"", "Did you mean \"", "Did you mean '"]
+        .iter()
+        .any(|p| res.contains(p));
+    if graphql && suggests {
+        c.add(
+            FindingKind::GraphqlFieldSuggestions,
+            Side::Response,
+            Where::Body,
+            "graphql-suggestions",
+        );
+    }
+}
+
+/// An HTTPS HTML page with a script, frame, style sheet (or icon, preload,
+/// manifest) or image loaded over `http://`. A bounded tag scan, no HTML
+/// parser.
+fn mixed_content(d: &FlowDetail, text: &str, c: &mut Collector) {
+    if !d.summary.scheme.eq_ignore_ascii_case("https") || !is_html(&d.res_headers) {
+        return;
+    }
+    let k = compiled();
+    for m in k.load_tag.find_iter(text).take(MAX_TAGS) {
+        let tag = m.as_str();
+        let link = tag
+            .get(1..5)
+            .is_some_and(|n| n.eq_ignore_ascii_case("link"));
+        if link && !k.link_rel.is_match(tag) {
+            continue;
+        }
+        if k.http_attr.is_match(tag) {
+            c.add(
+                FindingKind::MixedContent,
+                Side::Response,
+                Where::Body,
+                "mixed-content",
+            );
+            return;
+        }
+    }
+}
+
+/// A cookie name that looks like a session or auth cookie.
+fn is_session_cookie(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    aemu_proxy::is_token_param(name)
+        || ["sess", "auth", "token", "jwt"]
+            .iter()
+            .any(|w| lower.contains(w))
+        || lower.ends_with("sid")
+}
+
+/// A 2xx answer to a GET that carried `Authorization` or a session cookie,
+/// or that sets a cookie, without `Cache-Control` `no-store` or `private`.
+/// Only GET answers are kept by caches; 204 has nothing to keep.
+fn cacheable(d: &FlowDetail, c: &mut Collector) {
+    let s = &d.summary;
+    if !s.method.eq_ignore_ascii_case("GET") || !ok_status(s) || s.status == Some(204) {
+        return;
+    }
+    let authorized = header(&d.req_headers, "authorization").is_some_and(|(_, v)| !v.is_empty());
+    let session = d
+        .req_headers
+        .iter()
+        .take(MAX_HEADERS)
+        .filter(|h| h.name.eq_ignore_ascii_case("cookie"))
+        .any(|h| {
+            String::from_utf8_lossy(&h.value)
+                .split(';')
+                .take(MAX_COOKIES)
+                .any(|p| {
+                    p.split_once('=')
+                        .is_some_and(|(n, v)| !v.trim().is_empty() && is_session_cookie(n.trim()))
+                })
+        });
+    let sets = d
+        .res_headers
+        .iter()
+        .take(MAX_HEADERS)
+        .filter(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+        .any(|h| {
+            String::from_utf8_lossy(&h.value)
+                .split(';')
+                .next()
+                .and_then(|p| p.split_once('='))
+                .is_some_and(|(n, v)| {
+                    !n.trim().is_empty() && !v.trim().trim_matches('"').is_empty()
+                })
+        });
+    if !(authorized || session || sets) {
+        return;
+    }
+    let mut named = None;
+    for h in d.res_headers.iter().take(MAX_HEADERS) {
+        if !h.name.eq_ignore_ascii_case("cache-control") {
+            continue;
+        }
+        named.get_or_insert_with(|| plain_name(&h.name));
+        let value = String::from_utf8_lossy(&h.value);
+        let kept_out = value.split(',').take(MAX_ATTRS).any(|dir| {
+            let name = dir.split('=').next().unwrap_or("").trim();
+            name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("private")
+        });
+        if kept_out {
+            return;
+        }
+    }
+    let at = named.map_or_else(|| Where::Missing("Cache-Control".into()), Where::Header);
+    c.add(
+        FindingKind::SensitiveResponseCacheable,
+        Side::Response,
+        at,
+        "sensitive-cacheable",
+    );
+}
+
+/// The host of an absolute (`http://`, `https://`) or scheme-relative
+/// (`//`) URL, as [`bare_host`] gives it.
+fn url_host(url: &str) -> Option<String> {
+    let u = url.trim();
+    let has = |p: &str| u.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+    let rest = if has("https://") {
+        u.get(8..)?
+    } else if has("http://") {
+        u.get(7..)?
+    } else if u.starts_with("//") {
+        u.get(2..)?
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    let host = bare_host(authority);
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether two hosts are one site: equal, or (names, not addresses) the
+/// same last two labels.
+fn same_site(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if a.parse::<IpAddr>().is_ok() || b.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let site = |h: &str| -> Option<String> {
+        let mut labels = h.rsplit('.');
+        let (tld, sld) = (labels.next()?, labels.next()?);
+        Some(format!("{sld}.{tld}").to_ascii_lowercase())
+    };
+    matches!((site(a), site(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// A redirect to another site whose URL or host is a query parameter's
+/// value: a candidate for an open redirect (checked in the Repeater).
+fn open_redirect(d: &FlowDetail, c: &mut Collector) {
+    let s = &d.summary;
+    if !matches!(s.status, Some(300..=399)) {
+        return;
+    }
+    let Some((_, location)) = header(&d.res_headers, "location") else {
+        return;
+    };
+    let Some(target) = url_host(&location) else {
+        return;
+    };
+    if same_site(&target, &bare_host(&s.host)) {
+        return;
+    }
+    let Some(query) = query_of(&s.path) else {
+        return;
+    };
+    for (name, value) in pairs(query) {
+        let v = value.trim();
+        if v.eq_ignore_ascii_case(&target) || url_host(v).is_some_and(|h| h == target) {
+            c.add(
+                FindingKind::OpenRedirectCandidate,
+                Side::Response,
+                Where::Query(plain_name(&name)),
+                "open-redirect",
+            );
+        }
+    }
+}
+
+/// What the missing frame protection is called in a finding.
+const NO_FRAME_PROTECTION: &str = "X-Frame-Options or frame-ancestors";
+
+/// A 2xx HTML page: no HSTS over HTTPS; no Content-Security-Policy; and
+/// neither X-Frame-Options nor a CSP `frame-ancestors`. Each missing one
+/// is a finding of its own, named.
+fn html_headers(d: &FlowDetail, c: &mut Collector) {
+    let s = &d.summary;
+    let res = &d.res_headers;
+    if !ok_status(s) || !is_html(res) {
+        return;
+    }
+    if s.scheme.eq_ignore_ascii_case("https") && header(res, "strict-transport-security").is_none()
+    {
+        c.add(
+            FindingKind::MissingHsts,
+            Side::Response,
+            Where::Missing("Strict-Transport-Security".into()),
+            "missing-hsts",
+        );
+    }
+    let csp: Vec<String> = res
+        .iter()
+        .take(MAX_HEADERS)
+        .filter(|h| h.name.eq_ignore_ascii_case("content-security-policy"))
+        .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+        .filter(|v| !v.trim().is_empty())
+        .collect();
+    let frame_ancestors = csp.iter().any(|v| {
+        v.split(';').take(MAX_ATTRS).any(|dir| {
+            dir.split_ascii_whitespace()
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case("frame-ancestors"))
+        })
+    });
+    if csp.is_empty() {
+        c.add(
+            FindingKind::HtmlMissingSecurityHeaders,
+            Side::Response,
+            Where::Missing("Content-Security-Policy".into()),
+            "missing-csp",
+        );
+    }
+    let xfo = header(res, "x-frame-options").is_some_and(|(_, v)| !v.is_empty());
+    if !xfo && !frame_ancestors {
+        c.add(
+            FindingKind::HtmlMissingSecurityHeaders,
+            Side::Response,
+            Where::Missing(NO_FRAME_PROTECTION.into()),
+            "missing-frame-protection",
         );
     }
 }
@@ -1251,7 +2107,23 @@ const REPORT_URL_CHARS: usize = 300;
 /// What the report's URLs mask: what the secret rules flag, and token
 /// parameter names (their values go with them).
 fn report_secret(text: &str) -> bool {
-    secrets::has_secret(text) || aemu_proxy::is_token_param(text)
+    secrets::has_secret(text) || aemu_proxy::is_token_param(text) || is_password_param(text)
+}
+
+/// A flow's URL for the report: masked as in a HAR export without
+/// credentials, and user info before the host (a loaded session may keep
+/// it) replaced by `[redacted]`.
+fn report_url(s: &FlowSummary) -> String {
+    match s.host.rsplit_once('@') {
+        Some((_, host)) => {
+            let masked = FlowSummary {
+                host: format!("{REDACTED}@{host}"),
+                ..s.clone()
+            };
+            crate::redacted_url(&masked, &report_secret)
+        }
+        None => crate::redacted_url(s, &report_secret),
+    }
 }
 
 /// `text` as a Markdown code span: control characters dropped, backticks
@@ -1281,6 +2153,8 @@ fn where_words(f: &Finding) -> String {
         Where::Header(n) => format!("{side} header {}", md_code(n, NAME_LIMIT)),
         Where::Cookie(n) => format!("{side} cookie {}", md_code(n, NAME_LIMIT)),
         Where::Body => format!("{side} body"),
+        Where::Missing(n) => format!("missing {side} header {}", md_code(n, NAME_LIMIT)),
+        Where::Field(n) => format!("{side} body field {}", md_code(n, NAME_LIMIT)),
     }
 }
 
@@ -1427,7 +2301,7 @@ pub fn findings_report(
                 flows_word(flows.len())
             ));
             for (s, found) in flows.iter().take(REPORT_GROUP_FLOWS) {
-                let url = crate::redacted_url(s, &report_secret);
+                let url = report_url(s);
                 let status = s
                     .status
                     .map_or_else(|| "no response".to_owned(), |c| c.to_string());
@@ -2185,6 +3059,864 @@ mod tests {
             let took = t0.elapsed();
             assert!(
                 took < Duration::from_millis(100),
+                "{took:?} for {:?}",
+                &b[..12]
+            );
+        }
+    }
+
+    // ---- More passive checks ----
+
+    fn get(mut d: FlowDetail) -> FlowDetail {
+        d.summary.method = "GET".into();
+        d
+    }
+
+    fn with_status(mut d: FlowDetail, status: u16) -> FlowDetail {
+        d.summary.status = Some(status);
+        d
+    }
+
+    fn with_host(mut d: FlowDetail, host: &str) -> FlowDetail {
+        d.summary.host = host.into();
+        d
+    }
+
+    fn has_kind(f: &[Finding], kind: FindingKind) -> bool {
+        f.iter().any(|x| x.kind == kind)
+    }
+
+    const HTML: (&str, &str) = ("Content-Type", "text/html; charset=utf-8");
+
+    #[test]
+    fn every_kind_has_an_id_title_advice_and_severity() {
+        let mut ids = HashSet::new();
+        for k in FindingKind::ALL {
+            let id = k.id();
+            assert!(ids.insert(id), "{id} twice");
+            assert!(
+                id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{id}"
+            );
+            assert_eq!(FindingKind::from_id(id), Some(k));
+            assert!(!k.title().is_empty() && !k.advice().is_empty(), "{id}");
+            let (_, errors) = FlowQuery::parse(&format!("finding:{id}"));
+            assert!(errors.is_empty(), "{id}: {errors:?}");
+        }
+        assert_eq!(ids.len(), FindingKind::ALL.len());
+        let expect = [
+            (FindingKind::CredentialsInUrl, Severity::Medium),
+            (FindingKind::BasicAuth, Severity::Low),
+            (FindingKind::JwtLongLived, Severity::Low),
+            (FindingKind::SensitiveResponseCacheable, Severity::Low),
+            (FindingKind::MissingHsts, Severity::Info),
+            (FindingKind::HtmlMissingSecurityHeaders, Severity::Info),
+            (FindingKind::OpenRedirectCandidate, Severity::Medium),
+            (FindingKind::InternalIpDisclosure, Severity::Low),
+            (FindingKind::BucketListing, Severity::Medium),
+            (FindingKind::FirebaseOpenDatabase, Severity::High),
+            (FindingKind::GraphqlFieldSuggestions, Severity::Low),
+            (FindingKind::MixedContent, Severity::Low),
+            (FindingKind::LocationSent, Severity::Info),
+        ];
+        for (k, s) in expect {
+            assert_eq!(k.severity(), s, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn credentials_in_url_never_keeps_the_value() {
+        let d = flow(
+            "https",
+            "/login?user=jane&password=Hunt3rVALUE&pass=Zq8PASSVAL", // secret-scan:allow
+            &[],
+            &[],
+        );
+        let f = check(&d, "", "");
+        for name in ["password", "pass"] {
+            assert!(
+                has(
+                    &f,
+                    FindingKind::CredentialsInUrl,
+                    Side::Request,
+                    Where::Query(name.into())
+                ),
+                "{name}: {f:?}"
+            );
+        }
+        // Not also a token in the URL.
+        assert!(
+            !f.iter()
+                .any(|x| x.kind == FindingKind::TokenInUrl
+                    && x.at == Where::Query("password".into())),
+            "{f:?}"
+        );
+        let dbg = format!("{f:?}");
+        assert!(!dbg.contains("Hunt3rVALUE") && !dbg.contains("Zq8PASSVAL"));
+        let md = findings_report(
+            &snap_of(&[(&d, f)]),
+            std::slice::from_ref(&d.summary),
+            None,
+            "1.0.0",
+        );
+        assert!(md.contains("Credentials in the URL"), "{md}");
+        assert!(md.contains("query parameter `password`"), "{md}");
+        assert!(
+            !md.contains("Hunt3rVALUE") && !md.contains("Zq8PASSVAL"),
+            "{md}"
+        );
+        // User info before the host, in the finding and the report.
+        let d = with_host(
+            flow("https", "/a", &[], &[]),
+            "jane:S3cretUSERINFO@api.example.com", // secret-scan:allow
+        );
+        let f = check(&d, "", "");
+        assert!(
+            has(&f, FindingKind::CredentialsInUrl, Side::Request, Where::Url),
+            "{f:?}"
+        );
+        let md = findings_report(
+            &snap_of(&[(&d, f)]),
+            std::slice::from_ref(&d.summary),
+            None,
+            "1.0.0",
+        );
+        assert!(
+            !md.contains("S3cretUSERINFO") && !md.contains("jane"),
+            "{md}"
+        );
+        assert!(md.contains("@api.example.com/a"), "{md}");
+    }
+
+    #[test]
+    fn credentials_in_url_needs_a_password_name_and_a_value() {
+        for path in [
+            "/login?password=&user=jane",
+            "/login?passport=NL123&passenger=2",
+            "/login?user=jane",
+        ] {
+            let f = check(&flow("https", path, &[], &[]), "", "");
+            assert!(
+                !has_kind(&f, FindingKind::CredentialsInUrl),
+                "{path}: {f:?}"
+            );
+        }
+        // Tokens stay Token in the URL.
+        let d = flow("https", "/cb?access_token=zq9xv7", &[], &[]);
+        let f = check(&d, "", "");
+        assert!(has_kind(&f, FindingKind::TokenInUrl), "{f:?}");
+        assert!(!has_kind(&f, FindingKind::CredentialsInUrl), "{f:?}");
+    }
+
+    #[test]
+    fn basic_auth_is_low_and_keeps_nothing() {
+        let d = https(&[("Authorization", "Basic amFuZTpodW50ZXIyVkFM")], &[]); // secret-scan:allow
+        let f = check(&d, "", "");
+        assert!(
+            has(
+                &f,
+                FindingKind::BasicAuth,
+                Side::Request,
+                Where::Header("Authorization".into())
+            ),
+            "{f:?}"
+        );
+        assert!(!format!("{f:?}").contains("amFuZTpodW50ZXIyVkFM"));
+        // Over plain HTTP it is reported too, next to Cleartext.
+        let d = flow(
+            "http",
+            "/",
+            &[("authorization", "basic amFuZTpodW50ZXIyVkFM")], // secret-scan:allow
+            &[],
+        );
+        let f = check(&d, "", "");
+        assert!(has_kind(&f, FindingKind::BasicAuth) && has_kind(&f, FindingKind::Cleartext));
+    }
+
+    #[test]
+    fn basic_auth_needs_the_basic_scheme_with_credentials() {
+        for value in [
+            "Bearer abcdef0123456789abcdef", // secret-scan:allow
+            "Basic ",
+            "Basically",
+            "Digest username=\"jane\"",
+        ] {
+            let d = https(&[("Authorization", value)], &[]);
+            assert!(
+                !has_kind(&check(&d, "", ""), FindingKind::BasicAuth),
+                "{value}"
+            );
+        }
+        // In a response it isn't a request's credentials.
+        let d = https(&[], &[("Authorization", "Basic amFuZTpodW50ZXIy")]); // secret-scan:allow
+        assert!(!has_kind(&check(&d, "", ""), FindingKind::BasicAuth));
+    }
+
+    const DAY: i64 = 86_400;
+
+    fn jwt_flow(payload: &str, started: i64) -> FlowDetail {
+        let t = jwt(r#"{"alg":"HS256"}"#, payload);
+        let auth = format!("Bearer {t}");
+        let mut d = https(&[("Authorization", auth.as_str())], &[]);
+        d.summary.started = time::OffsetDateTime::from_unix_timestamp(started).unwrap();
+        d
+    }
+
+    #[test]
+    fn jwt_long_lived_by_iat_or_by_the_flow_time() {
+        let iat = 1_700_000_000;
+        let d = jwt_flow(
+            &format!(r#"{{"sub":"1","iat":{iat},"exp":{}}}"#, iat + 90 * DAY),
+            iat,
+        );
+        let f = check(&d, "", "");
+        assert!(
+            has(
+                &f,
+                FindingKind::JwtLongLived,
+                Side::Request,
+                Where::Header("Authorization".into())
+            ),
+            "{f:?}"
+        );
+        // No iat: from the flow's time.
+        let d = jwt_flow(&format!(r#"{{"exp":{}}}"#, iat + 60 * DAY), iat);
+        assert!(has_kind(&check(&d, "", ""), FindingKind::JwtLongLived));
+        // In the request body too.
+        let t = jwt(
+            r#"{"alg":"RS256"}"#,
+            &format!(r#"{{"iat":{iat},"exp":{}}}"#, iat + 31 * DAY),
+        );
+        let d = https(&[], &[]);
+        let f = check(&d, &format!(r#"{{"id_token":"{t}"}}"#), "");
+        assert!(
+            has(&f, FindingKind::JwtLongLived, Side::Request, Where::Body),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn jwt_long_lived_ignores_short_tokens_and_responses() {
+        let iat = 1_700_000_000;
+        for payload in [
+            format!(r#"{{"iat":{iat},"exp":{}}}"#, iat + 3600),
+            format!(r#"{{"iat":{iat},"exp":{}}}"#, iat + 30 * DAY),
+            // An iat that isn't a number counts as none; the flow time is used.
+            format!(r#"{{"iat":"x","exp":{}}}"#, iat + DAY),
+            // No exp: JWT without expiry says it.
+            format!(r#"{{"iat":{iat}}}"#),
+            r#"{"exp":"never"}"#.to_owned(),
+        ] {
+            let d = jwt_flow(&payload, iat);
+            let f = check(&d, "", "");
+            assert!(!has_kind(&f, FindingKind::JwtLongLived), "{payload}: {f:?}");
+        }
+        // A long-lived token in a response is issued, not sent.
+        let t = jwt(
+            r#"{"alg":"HS256"}"#,
+            &format!(r#"{{"iat":{iat},"exp":{}}}"#, iat + 365 * DAY),
+        );
+        let f = check(&https(&[], &[]), "", &format!(r#"{{"t":"{t}"}}"#));
+        assert!(!has_kind(&f, FindingKind::JwtLongLived), "{f:?}");
+    }
+
+    #[test]
+    fn sensitive_response_cacheable_without_no_store_or_private() {
+        let d = get(https(&[("Authorization", "Bearer x")], &[]));
+        let f = check(&d, "", "");
+        assert!(
+            has(
+                &f,
+                FindingKind::SensitiveResponseCacheable,
+                Side::Response,
+                Where::Missing("Cache-Control".into())
+            ),
+            "{f:?}"
+        );
+        let d = get(https(&[("Cookie", "theme=dark; sessionid=q1")], &[]));
+        assert!(has_kind(
+            &check(&d, "", ""),
+            FindingKind::SensitiveResponseCacheable
+        ));
+        let d = get(https(
+            &[],
+            &[
+                ("Set-Cookie", "sid=q1; Secure; HttpOnly"),
+                ("Cache-Control", "public, max-age=3600"),
+            ],
+        ));
+        let f = check(&d, "", "");
+        assert!(
+            has(
+                &f,
+                FindingKind::SensitiveResponseCacheable,
+                Side::Response,
+                Where::Header("Cache-Control".into())
+            ),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn sensitive_response_cacheable_is_quiet_when_not_stored() {
+        let auth = [("Authorization", "Bearer x")];
+        for cc in ["no-store", "private, max-age=60", "max-age=0, No-Store"] {
+            let d = get(https(&auth, &[("Cache-Control", cc)]));
+            assert!(
+                !has_kind(&check(&d, "", ""), FindingKind::SensitiveResponseCacheable),
+                "{cc}"
+            );
+        }
+        // Nothing sensitive: no Authorization, no session cookie, no Set-Cookie.
+        let d = get(https(&[("Cookie", "theme=dark")], &[]));
+        assert!(!has_kind(
+            &check(&d, "", ""),
+            FindingKind::SensitiveResponseCacheable
+        ));
+        // Not GET, or not 2xx.
+        let d = https(&auth, &[]);
+        assert!(!has_kind(
+            &check(&d, "", ""),
+            FindingKind::SensitiveResponseCacheable
+        ));
+        for status in [204, 302, 404] {
+            let d = with_status(get(https(&auth, &[])), status);
+            assert!(
+                !has_kind(&check(&d, "", ""), FindingKind::SensitiveResponseCacheable),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_hsts_on_an_https_html_page() {
+        let d = get(https(&[], &[HTML]));
+        let f = check(&d, "", "<html></html>");
+        assert!(
+            has(
+                &f,
+                FindingKind::MissingHsts,
+                Side::Response,
+                Where::Missing("Strict-Transport-Security".into())
+            ),
+            "{f:?}"
+        );
+        let d = get(https(
+            &[],
+            &[HTML, ("Strict-Transport-Security", "max-age=31536000")],
+        ));
+        assert!(!has_kind(
+            &check(&d, "", "<html></html>"),
+            FindingKind::MissingHsts
+        ));
+    }
+
+    #[test]
+    fn missing_hsts_ignores_json_apis() {
+        let d = get(https(&[], &[("Content-Type", "application/json")]));
+        assert!(!has_kind(&check(&d, "", "{}"), FindingKind::MissingHsts));
+        // Plain HTTP: Cleartext says it; HSTS isn't read there.
+        let d = get(flow("http", "/", &[], &[HTML]));
+        assert!(!has_kind(
+            &check(&d, "", "<html>"),
+            FindingKind::MissingHsts
+        ));
+        // An error page is no page of the site.
+        let d = with_status(get(https(&[], &[HTML])), 503);
+        assert!(!has_kind(
+            &check(&d, "", "<html>"),
+            FindingKind::MissingHsts
+        ));
+    }
+
+    fn missing(f: &[Finding]) -> Vec<String> {
+        f.iter()
+            .filter(|x| x.kind == FindingKind::HtmlMissingSecurityHeaders)
+            .filter_map(|x| match &x.at {
+                Where::Missing(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn html_missing_security_headers_lists_what_is_missing() {
+        let d = get(https(&[], &[HTML]));
+        assert_eq!(
+            missing(&check(&d, "", "<html>")),
+            [
+                "Content-Security-Policy",
+                "X-Frame-Options or frame-ancestors"
+            ]
+        );
+        // A CSP without frame-ancestors and no X-Frame-Options.
+        let d = get(https(
+            &[],
+            &[HTML, ("Content-Security-Policy", "default-src 'self'")],
+        ));
+        assert_eq!(
+            missing(&check(&d, "", "<html>")),
+            ["X-Frame-Options or frame-ancestors"]
+        );
+        // X-Frame-Options but no CSP.
+        let d = get(https(&[], &[HTML, ("X-Frame-Options", "DENY")]));
+        assert_eq!(
+            missing(&check(&d, "", "<html>")),
+            ["Content-Security-Policy"]
+        );
+    }
+
+    #[test]
+    fn html_missing_security_headers_is_quiet_with_both_or_on_apis() {
+        let d = get(https(
+            &[],
+            &[
+                HTML,
+                (
+                    "Content-Security-Policy",
+                    "default-src 'self'; Frame-Ancestors 'none'",
+                ),
+            ],
+        ));
+        assert!(missing(&check(&d, "", "<html>")).is_empty());
+        let d = get(https(&[], &[("Content-Type", "application/json")]));
+        assert!(!has_kind(
+            &check(&d, "", "{}"),
+            FindingKind::HtmlMissingSecurityHeaders
+        ));
+    }
+
+    fn redirect(path: &str, location: &str) -> FlowDetail {
+        with_status(
+            get(flow("https", path, &[], &[("Location", location)])),
+            302,
+        )
+    }
+
+    #[test]
+    fn open_redirect_candidate_when_the_target_came_from_the_query() {
+        let d = redirect(
+            "/login?next=https%3A%2F%2Fevil.example%2Fsteal&x=1",
+            "https://evil.example/steal",
+        );
+        let f = check(&d, "", "");
+        assert!(
+            has(
+                &f,
+                FindingKind::OpenRedirectCandidate,
+                Side::Response,
+                Where::Query("next".into())
+            ),
+            "{f:?}"
+        );
+        // A bare host in the parameter counts too.
+        let d = redirect("/go?to=Evil.Example", "//evil.example/x");
+        assert!(has_kind(
+            &check(&d, "", ""),
+            FindingKind::OpenRedirectCandidate
+        ));
+    }
+
+    #[test]
+    fn open_redirect_needs_the_target_in_the_request() {
+        for (path, location) in [
+            // Another host, but not from the request.
+            ("/login?next=%2Fhome", "https://evil.example/home"),
+            // From the request, but the same host or site.
+            (
+                "/a?next=https://api.example.com/b",
+                "https://api.example.com/b",
+            ),
+            (
+                "/a?next=https://www.example.com/b",
+                "https://www.example.com/b",
+            ),
+            // A relative Location.
+            ("/a?next=/b", "/b"),
+        ] {
+            let d = redirect(path, location);
+            assert!(
+                !has_kind(&check(&d, "", ""), FindingKind::OpenRedirectCandidate),
+                "{path} -> {location}"
+            );
+        }
+        // Not a redirect.
+        let d = with_status(
+            get(flow(
+                "https",
+                "/a?next=https://evil.example/",
+                &[],
+                &[("Location", "https://evil.example/")],
+            )),
+            200,
+        );
+        assert!(!has_kind(
+            &check(&d, "", ""),
+            FindingKind::OpenRedirectCandidate
+        ));
+    }
+
+    #[test]
+    fn internal_ip_disclosure_in_headers_and_body() {
+        let d = https(&[], &[("X-Backend", "10.12.3.4:8080")]);
+        let f = check(&d, "", "");
+        assert!(
+            has(
+                &f,
+                FindingKind::InternalIpDisclosure,
+                Side::Response,
+                Where::Header("X-Backend".into())
+            ),
+            "{f:?}"
+        );
+        for body in [
+            r#"{"node":"192.168.0.12"}"#,
+            "upstream 172.20.1.1 failed",
+            "meta at 169.254.169.254",
+            "addr fd12:3456:789a::1 down",
+        ] {
+            let f = check(&https(&[], &[]), "", body);
+            assert!(
+                has(
+                    &f,
+                    FindingKind::InternalIpDisclosure,
+                    Side::Response,
+                    Where::Body
+                ),
+                "{body}: {f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn internal_ip_ignores_requests_to_internal_hosts() {
+        for host in ["10.0.2.2", "192.168.1.10", "[fd00::5]", "localhost"] {
+            let d = with_host(https(&[], &[("X-Backend", "10.12.3.4")]), host);
+            assert!(
+                !has_kind(
+                    &check(&d, "", "at 192.168.0.12"),
+                    FindingKind::InternalIpDisclosure
+                ),
+                "{host}"
+            );
+        }
+        // Lookalikes are no internal address.
+        for body in [
+            "10.1.2.300",
+            "version 1.10.0.0.1",
+            "build 10.0.0.1.5",
+            "v10.0.0.1",
+            "172.32.0.1 and 8.8.8.8 and 127.0.0.1",
+            "192.168.1",
+            "fe80::1 and 2001:db8::1",
+            "colour #fc12: 30:00",
+        ] {
+            let f = check(&https(&[], &[]), "", body);
+            assert!(
+                !has_kind(&f, FindingKind::InternalIpDisclosure),
+                "{body}: {f:?}"
+            );
+        }
+        // Not in the request.
+        let f = check(&https(&[], &[]), "ip=10.1.2.3", "");
+        assert!(!has_kind(&f, FindingKind::InternalIpDisclosure));
+    }
+
+    #[test]
+    fn bucket_listing_xml_is_medium() {
+        let s3 = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>b</Name></ListBucketResult>";
+        let azure = "\u{feff}<?xml version=\"1.0\"?><EnumerationResults ContainerName=\"c\"><Blobs/></EnumerationResults>";
+        for body in [s3, azure] {
+            let f = check(&get(https(&[], &[])), "", body);
+            assert!(
+                has(&f, FindingKind::BucketListing, Side::Response, Where::Body),
+                "{f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bucket_listing_needs_an_xml_document() {
+        for body in [
+            r#"{"doc":"<ListBucketResult> explained"}"#,
+            "<html><p>&lt;ListBucketResult&gt;</p><pre><ListBucketResult</pre></html>",
+        ] {
+            let f = check(&get(https(&[], &[])), "", body);
+            assert!(!has_kind(&f, FindingKind::BucketListing), "{body}: {f:?}");
+        }
+        // In the request it's the app's own text.
+        let f = check(&https(&[], &[]), "<ListBucketResult>", "");
+        assert!(!has_kind(&f, FindingKind::BucketListing));
+    }
+
+    fn firebase(path: &str, req: &[(&str, &str)]) -> FlowDetail {
+        with_host(
+            get(flow("https", path, req, &[])),
+            "demo-default-rtdb.firebaseio.com",
+        )
+    }
+
+    #[test]
+    fn firebase_open_database_is_high() {
+        let d = firebase("/users.json?print=pretty", &[]);
+        let f = check(&d, "", r#"{"u1":{"name":"Jane"}}"#);
+        assert!(
+            has(
+                &f,
+                FindingKind::FirebaseOpenDatabase,
+                Side::Response,
+                Where::Body
+            ),
+            "{f:?}"
+        );
+        assert_eq!(f[0].severity(), Severity::High);
+        let d = with_host(
+            firebase("/.json", &[]),
+            "demo-default-rtdb.europe-west1.firebasedatabase.app",
+        );
+        assert!(has_kind(
+            &check(&d, "", "[1,2]"),
+            FindingKind::FirebaseOpenDatabase
+        ));
+    }
+
+    #[test]
+    fn firebase_with_auth_param_is_quiet() {
+        let data = r#"{"u1":{"name":"Jane"}}"#;
+        let cases = [
+            (firebase("/users.json?auth=eyJabc", &[]), data),
+            (firebase("/users.json?access_token=ya29", &[]), data),
+            (
+                firebase("/users.json", &[("Authorization", "Bearer ya29")]),
+                data,
+            ),
+            (firebase("/users.json", &[]), " null "),
+            (
+                firebase("/users.json", &[]),
+                r#"{ "error" : "Permission denied" }"#,
+            ),
+            (firebase("/users", &[]), data),
+            (with_status(firebase("/users.json", &[]), 401), data),
+            (
+                with_host(firebase("/users.json", &[]), "firebaseio.com.evil.example"),
+                data,
+            ),
+        ];
+        for (d, body) in &cases {
+            assert!(
+                !has_kind(&check(d, "", body), FindingKind::FirebaseOpenDatabase),
+                "{} {}",
+                d.summary.host,
+                d.summary.path
+            );
+        }
+    }
+
+    const SUGGESTION: &str = r#"{"errors":[{"message":"Cannot query field \"usr\" on type \"Query\". Did you mean \"user\"?"}]}"#;
+
+    #[test]
+    fn graphql_field_suggestions_are_low() {
+        let d = flow("https", "/graphql", &[], &[]);
+        let f = check(&d, r#"{"query":"{ usr { id } }"}"#, SUGGESTION);
+        assert!(
+            has(
+                &f,
+                FindingKind::GraphqlFieldSuggestions,
+                Side::Response,
+                Where::Body
+            ),
+            "{f:?}"
+        );
+        // Another path, but a GraphQL query in the body.
+        let d = flow("https", "/api", &[], &[]);
+        assert!(has_kind(
+            &check(&d, r#"{"query":"{ usr }"}"#, SUGGESTION),
+            FindingKind::GraphqlFieldSuggestions
+        ));
+    }
+
+    #[test]
+    fn graphql_field_suggestions_need_graphql_and_an_error() {
+        // A REST API's own spelling help.
+        let d = flow("https", "/v1/search", &[], &[]);
+        assert!(!has_kind(
+            &check(&d, r#"{"q":"usr"}"#, SUGGESTION),
+            FindingKind::GraphqlFieldSuggestions
+        ));
+        // GraphQL, but no suggestion.
+        let d = flow("https", "/graphql", &[], &[]);
+        assert!(!has_kind(
+            &check(
+                &d,
+                "{}",
+                r#"{"errors":[{"message":"Cannot query field \"usr\""}]}"#
+            ),
+            FindingKind::GraphqlFieldSuggestions
+        ));
+        // The words in data, not in an error.
+        assert!(!has_kind(
+            &check(&d, "{}", r#"{"data":{"tip":"Did you mean \"x\"?"}}"#),
+            FindingKind::GraphqlFieldSuggestions
+        ));
+    }
+
+    #[test]
+    fn mixed_content_on_an_https_page() {
+        for body in [
+            r#"<html><script src="http://cdn.example/a.js"></script>"#,
+            "<IFRAME width=1 SRC='http://ads.example/'>",
+            "<img alt=x src=http://img.example/a.png>",
+            r#"<link href="http://cdn.example/a.css" rel="stylesheet">"#,
+        ] {
+            let f = check(&get(https(&[], &[HTML])), "", body);
+            assert!(
+                has(&f, FindingKind::MixedContent, Side::Response, Where::Body),
+                "{body}: {f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_content_ignores_links_and_secure_sources() {
+        for body in [
+            r#"<a href="http://example.org/">a link</a>"#,
+            r#"<link rel="canonical" href="http://example.org/">"#,
+            r#"<img src="https://img.example/a.png" data-src="http://x/">"#,
+            r#"<img src="/local.png">"#,
+        ] {
+            let f = check(&get(https(&[], &[HTML])), "", body);
+            assert!(!has_kind(&f, FindingKind::MixedContent), "{body}: {f:?}");
+        }
+        // Plain HTTP or not HTML.
+        let body = r#"<script src="http://cdn.example/a.js"></script>"#;
+        let d = get(flow("http", "/", &[], &[HTML]));
+        assert!(!has_kind(&check(&d, "", body), FindingKind::MixedContent));
+        let d = get(https(&[], &[("Content-Type", "application/json")]));
+        assert!(!has_kind(&check(&d, "", body), FindingKind::MixedContent));
+    }
+
+    #[test]
+    fn location_sent_names_the_fields_never_the_values() {
+        let d = flow("https", "/v1/near?lat=52.37291&lng=4.89412&r=5", &[], &[]);
+        let f = check(&d, "", "");
+        for name in ["lat", "lng"] {
+            assert!(
+                has(
+                    &f,
+                    FindingKind::LocationSent,
+                    Side::Request,
+                    Where::Query(name.into())
+                ),
+                "{name}: {f:?}"
+            );
+        }
+        assert!(!format!("{f:?}").contains("52.37291"));
+        // A JSON body, nested.
+        let d = flow(
+            "https",
+            "/v1/checkin",
+            &[("Content-Type", "application/json")],
+            &[],
+        );
+        let req = r#"{"user":1,"pos":{"Latitude":-33.86785,"longitude":"151.20732"}}"#;
+        let f = check(&d, req, "");
+        assert!(
+            has(
+                &f,
+                FindingKind::LocationSent,
+                Side::Request,
+                Where::Field("Latitude".into())
+            ) && has(
+                &f,
+                FindingKind::LocationSent,
+                Side::Request,
+                Where::Field("longitude".into())
+            ),
+            "{f:?}"
+        );
+        // A form body.
+        let d = flow(
+            "https",
+            "/v1/checkin",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            &[],
+        );
+        let f = check(&d, "latitude=59.3293&longitude=18.0686", "");
+        assert!(
+            has(
+                &f,
+                FindingKind::LocationSent,
+                Side::Request,
+                Where::Field("latitude".into())
+            ),
+            "{f:?}"
+        );
+        let md = findings_report(
+            &snap_of(&[(&d, f)]),
+            std::slice::from_ref(&d.summary),
+            None,
+            "1.0.0",
+        );
+        assert!(md.contains("request body field `latitude`"), "{md}");
+        assert!(!md.contains("59.3293") && !md.contains("18.0686"), "{md}");
+    }
+
+    #[test]
+    fn location_sent_needs_both_coordinates_in_range() {
+        for path in [
+            "/a?lat=52.37",
+            "/a?lng=4.89",
+            "/a?lat=95.1&lng=4.89",
+            "/a?lat=52.37&lng=-180.5",
+            "/a?lat=0&lng=0",
+            "/a?lat=abc&lng=4.89",
+            "/a?lat=NaN&lng=inf",
+            "/a?latency=52.37&long_name=4.89",
+        ] {
+            let f = check(&flow("https", path, &[], &[]), "", "");
+            assert!(!has_kind(&f, FindingKind::LocationSent), "{path}: {f:?}");
+        }
+        // The pair must be in one JSON object.
+        let d = flow("https", "/a", &[("Content-Type", "application/json")], &[]);
+        let req = r#"{"a":{"lat":52.37},"b":{"lng":4.89}}"#;
+        assert!(!has_kind(&check(&d, req, ""), FindingKind::LocationSent));
+        // In a response it's the server's data, not something sent.
+        let d = flow("https", "/a", &[], &[("Content-Type", "application/json")]);
+        assert!(!has_kind(
+            &check(&d, "", r#"{"lat":52.37,"lng":4.89}"#),
+            FindingKind::LocationSent
+        ));
+    }
+
+    #[test]
+    fn new_checks_are_linear_on_1_mib_bodies() {
+        const MIB: usize = 1 << 20;
+        let fill = |unit: &str| unit.repeat(MIB / unit.len());
+        let bodies = [
+            fill("<img "),
+            fill("<img src=http://"),
+            fill("<link rel=x "),
+            fill("10.0.0."),
+            fill("10.1.2.3 "),
+            fill("fd00:"),
+            fill("{\"lat\":"),
+            fill("Did you mean "),
+            fill("<ListBucketResult"),
+        ];
+        let d = get(https(
+            &[
+                ("Authorization", "Basic amFuZTp4"), // secret-scan:allow
+                ("Content-Type", "application/json"),
+            ],
+            &[HTML],
+        ));
+        let _ = check(&d, "warm", "up");
+        for b in &bodies {
+            let t0 = Instant::now();
+            let _ = check(&d, b, b);
+            let took = t0.elapsed();
+            assert!(
+                took < Duration::from_millis(150),
                 "{took:?} for {:?}",
                 &b[..12]
             );
