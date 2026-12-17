@@ -12,7 +12,7 @@ pub mod versions;
 
 pub use avd::{
     Avd, AvdSpec, DeviceKind, avd_id_for, clone_avd, create_avd, delete_avd, dir_size, is_locked,
-    list_avds, touch_last_used, update_hardware, update_meta,
+    is_safe_id, list_avds, touch_last_used, update_hardware, update_meta,
 };
 pub use error::AvdError;
 pub use ini::{IniError, IniFile};

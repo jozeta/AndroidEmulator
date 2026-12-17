@@ -177,6 +177,13 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+/// Whether `id` is a safe AVD id to name a file by: `[A-Za-z0-9._-]` only
+/// (no separators, not `.` or `..`), at most 128 characters and not a
+/// Windows device name.
+pub fn is_safe_id(id: &str) -> bool {
+    id.len() <= 128 && valid_id(id) && !is_reserved(id)
+}
+
 /// Ids already used in `avd_home`, by pointer file or folder name.
 fn existing_ids(avd_home: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(avd_home) else {
