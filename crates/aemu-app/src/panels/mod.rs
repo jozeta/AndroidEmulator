@@ -23,6 +23,7 @@ pub mod database;
 pub mod endpoints;
 pub mod files;
 pub mod find;
+pub mod finding_explain;
 pub mod findings;
 pub mod h2tab;
 pub mod highlight;

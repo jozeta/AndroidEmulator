@@ -215,18 +215,19 @@ pub fn show(
     nav: &mut ListNav,
     cell: impl FnMut(&mut Ui, usize, usize),
 ) -> TableOut {
-    show_with_hover(ui, spec, nav, cell, |_, _| None)
+    show_with_hover(ui, spec, nav, cell, |_, _| None::<String>)
 }
 
 /// [`show`], and `hover(row, column)` gives the text shown when the
 /// pointer rests on a cell (asked only for the cell under the pointer). The
 /// cell, not its label, takes the pointer: a label's own hover never shows.
-pub fn show_with_hover(
+/// The text may be plain or laid out (a `LayoutJob`, `RichText`).
+pub fn show_with_hover<T: Into<egui::WidgetText>>(
     ui: &mut Ui,
     spec: &Spec,
     nav: &mut ListNav,
     cell: impl FnMut(&mut Ui, usize, usize),
-    hover: impl FnMut(usize, usize) -> Option<String>,
+    hover: impl FnMut(usize, usize) -> Option<T>,
 ) -> TableOut {
     show_with_menu(ui, spec, nav, cell, hover, None)
 }
@@ -236,12 +237,12 @@ pub type RowMenu<'a> = &'a mut dyn FnMut(&mut Ui, usize);
 
 /// [`show_with_hover`], and `menu(ui, row)` fills a row's context menu
 /// (a secondary click on the row).
-pub fn show_with_menu(
+pub fn show_with_menu<T: Into<egui::WidgetText>>(
     ui: &mut Ui,
     spec: &Spec,
     nav: &mut ListNav,
     cell: impl FnMut(&mut Ui, usize, usize),
-    hover: impl FnMut(usize, usize) -> Option<String>,
+    hover: impl FnMut(usize, usize) -> Option<T>,
     menu: Option<RowMenu<'_>>,
 ) -> TableOut {
     show_with_menus(ui, spec, nav, cell, hover, menu, None)
@@ -252,12 +253,12 @@ pub type HeaderMenu<'a> = &'a mut dyn FnMut(&mut Ui);
 
 /// [`show_with_menu`], and `header_menu(ui)` fills the context menu of the
 /// column titles (a secondary click on a title).
-pub fn show_with_menus(
+pub fn show_with_menus<T: Into<egui::WidgetText>>(
     ui: &mut Ui,
     spec: &Spec,
     nav: &mut ListNav,
     mut cell: impl FnMut(&mut Ui, usize, usize),
-    mut hover: impl FnMut(usize, usize) -> Option<String>,
+    mut hover: impl FnMut(usize, usize) -> Option<T>,
     mut menu: Option<RowMenu<'_>>,
     mut header_menu: Option<HeaderMenu<'_>>,
 ) -> TableOut {
@@ -408,9 +409,10 @@ pub fn show_with_menus(
                     if cell_response.hovered()
                         && let Some(tip) = hover(i, col)
                     {
+                        let tip: egui::WidgetText = tip.into();
                         #[cfg(test)]
                         {
-                            out.tip = Some(tip.clone());
+                            out.tip = Some(tip.text().to_owned());
                         }
                         cell_response.on_hover_text(tip);
                     }

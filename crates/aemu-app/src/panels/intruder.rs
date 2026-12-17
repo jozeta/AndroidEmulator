@@ -1067,7 +1067,7 @@ impl Intruder {
                         };
                         ui.add(Label::new(mono(text)).truncate());
                     },
-                    |_, _| None,
+                    |_, _| None::<String>,
                     Some(&mut menu),
                 )
             })

@@ -11,6 +11,7 @@ use super::capture::CaptureView;
 use super::certs::{CertSection, DeviceFacts};
 use super::compare::{CompareAction, CompareSource, CompareView};
 use super::endpoints::{EndpointsAction, EndpointsView};
+use super::finding_explain;
 use super::findings::{FindingsAction, FindingsView};
 use super::inspector::{
     CRED_FOUND, CRED_UNCHECKED, CredAction, CredChoice, CredDialog, GONE, Inspector, QUIC_LABEL,
@@ -534,8 +535,32 @@ fn method_cell(ui: &mut Ui, method: String, tag: EditTag, p: &crate::theme::Pale
     }
 }
 
+/// How wide a findings tip may grow before it wraps.
+const TIP_WIDTH: f32 = 420.0;
+
+/// The Path cell's tip for a flow with findings: `head` (the URL and what
+/// its marks mean), then each finding explained (at most
+/// [`finding_explain::MAX_EXPLAINED`]), titles in `strong`.
+pub fn path_tip(
+    head: &str,
+    list: &[aemu_core::Finding],
+    font: egui::FontId,
+    strong: egui::Color32,
+    text: egui::Color32,
+) -> egui::text::LayoutJob {
+    let (shown, more) = finding_explain::explain(list);
+    let mut job = egui::text::LayoutJob::default();
+    let plain = egui::TextFormat::simple(font.clone(), text);
+    job.append(head, 0.0, plain.clone());
+    job.append("\n\n", 0.0, plain);
+    finding_explain::append_explained(&mut job, &shown, more, font, strong, text);
+    job.wrap.max_width = TIP_WIDTH;
+    job
+}
+
 /// What a Path cell's marks mean, for its hover; `findings` are the kinds
-/// found on the flow.
+/// found on the flow (explained in full after this, see
+/// [`finding_explain`]).
 fn mark_meaning(s: &FlowSummary, findings: &[FindingTag]) -> Option<String> {
     let mut parts = Vec::new();
     if s.req_edit.is_edited() || s.res_edit.is_edited() {
@@ -2943,6 +2968,10 @@ impl TrafficView {
                 let height = (room - handle - table_height).max(60.0);
                 let (api, trusted) = (self.api, self.system_trusted);
                 self.inspector.auto_forward_secs = self.intercept.settings().auto_forward_secs;
+                self.inspector.findings = self
+                    .focus
+                    .and_then(|f| self.current_findings()?.by_flow.get(&f).cloned())
+                    .unwrap_or_default();
                 ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                     if self.focus.is_none() {
                         muted(ui, SELECT_A_REQUEST);
@@ -3670,6 +3699,25 @@ impl TrafficView {
         let tags_of = |id: FlowId| -> &[FindingTag] {
             tags.and_then(|t| t.get(&id)).map_or(&[], Vec::as_slice)
         };
+        // Each flow's findings, explained on its Path cell's hover and,
+        // for the row the keyboard is on, without hover.
+        let snap = self.current_findings().cloned();
+        let findings_of = |id: FlowId| -> &[aemu_core::Finding] {
+            snap.as_ref()
+                .and_then(|s| s.by_flow.get(&id))
+                .map_or(&[], Vec::as_slice)
+        };
+        let tip_font = egui::TextStyle::Body.resolve(ui.style());
+        let (strong, plain_color) = (ui.visuals().strong_text_color(), ui.visuals().text_color());
+        let tip = |s: &FlowSummary, head: String| -> egui::WidgetText {
+            let list = findings_of(s.id);
+            if list.is_empty() {
+                head.into()
+            } else {
+                path_tip(&head, list, tip_font.clone(), strong, plain_color).into()
+            }
+        };
+        let focus_row = self.nav.focused.then_some(self.nav.selected).flatten();
         let p = crate::theme::palette_of(ui);
         let mut picked: Option<(RowAction, usize)> = None;
         // A saved session's rows aren't this device's live traffic.
@@ -3741,6 +3789,18 @@ impl TrafficView {
                         };
                         let flagged = !tags_of(s.id).is_empty();
                         let text = cell_text_marked(s, col, api, trusted, flagged);
+                        if col == 5
+                            && focus_row == Some(row)
+                            && !findings_of(s.id).is_empty()
+                            && let Some(head) = cell_hover(s, 5, api, trusted, tags_of(s.id))
+                        {
+                            // The row the keyboard is on explains its
+                            // findings without hover.
+                            let rect = ui.max_rect();
+                            let tip_id = Id::unique(("traffic-findings-tip", id, row));
+                            ui.interact(rect, tip_id, egui::Sense::hover())
+                                .show_tooltip_text(tip(s, head));
+                        }
                         if col == 3
                             && let Some(tag) = EditTag::of(s)
                         {
@@ -3764,7 +3824,9 @@ impl TrafficView {
                     },
                     |row, col| {
                         let s = shown.get(row).map(|&i| &rows[i])?;
-                        cell_hover(s, *map.get(col)?, api, trusted, tags_of(s.id))
+                        let col = *map.get(col)?;
+                        let head = cell_hover(s, col, api, trusted, tags_of(s.id))?;
+                        Some(if col == 5 { tip(s, head) } else { head.into() })
                     },
                     Some(&mut menu),
                     Some(&mut header_menu),
@@ -6212,5 +6274,210 @@ mod tests {
         for tool in ["Block QUIC", REMOVE_HSTS_LABEL, APP_NAMES_GUESS, warning] {
             assert!(texts.iter().any(|t| t == tool), "{tool}: {texts:?}");
         }
+    }
+
+    fn finding(
+        kind: FindingKind,
+        side: Side,
+        at: aemu_core::Where,
+        rule: &'static str,
+    ) -> aemu_core::Finding {
+        aemu_core::Finding {
+            kind,
+            side,
+            at,
+            rule,
+        }
+    }
+
+    fn tip_of(list: &[aemu_core::Finding]) -> egui::text::LayoutJob {
+        path_tip(
+            "https://a.test/x",
+            list,
+            egui::FontId::proportional(13.0),
+            egui::Color32::WHITE,
+            egui::Color32::GRAY,
+        )
+    }
+
+    #[test]
+    fn finding_hover_says_why_for_each_kind() {
+        for kind in FindingKind::ALL {
+            let why = finding_explain::why(kind);
+            assert!(!why.trim().is_empty(), "{kind:?} has no why");
+            assert!(why.ends_with('.'), "{kind:?}: one sentence");
+            assert_ne!(why, kind.advice(), "{kind:?}");
+        }
+        let f = finding(
+            FindingKind::Cleartext,
+            Side::Request,
+            aemu_core::Where::Url,
+            "cleartext",
+        );
+        let tip = tip_of(&[f]);
+        assert!(tip.text.starts_with("https://a.test/x\n\n"), "{}", tip.text);
+        assert!(tip.text.contains("Cleartext HTTP · Medium"), "{}", tip.text);
+        assert!(
+            tip.text
+                .contains(finding_explain::why(FindingKind::Cleartext))
+        );
+        assert!(tip.text.contains("Seen in the URL"), "{}", tip.text);
+        // The title is the one strong part.
+        let strong = tip
+            .sections
+            .iter()
+            .filter(|s| s.format.color == egui::Color32::WHITE)
+            .count();
+        assert_eq!(strong, 1);
+        assert!(tip.wrap.max_width.is_finite(), "the tip wraps");
+    }
+
+    #[test]
+    fn finding_hover_shows_detail_without_secret_values() {
+        use aemu_core::Where;
+        let list = vec![
+            finding(
+                FindingKind::CookieNoSecure,
+                Side::Response,
+                Where::Cookie("sid\u{202e}x".into()),
+                "cookie-no-secure",
+            ),
+            finding(
+                FindingKind::Secret,
+                Side::Request,
+                Where::Header("authorization".into()),
+                "aws-access-key",
+            ),
+            finding(
+                FindingKind::MissingHsts,
+                Side::Response,
+                Where::Missing("Strict-Transport-Security".into()),
+                "missing-hsts",
+            ),
+            finding(
+                FindingKind::TokenInUrl,
+                Side::Request,
+                Where::Query("y".repeat(200)),
+                "token-in-url",
+            ),
+        ];
+        let (shown, more) = finding_explain::explain(&list);
+        assert_eq!(more, 0);
+        let seen: Vec<&str> = shown.iter().map(|e| e.seen.as_str()).collect();
+        assert!(
+            seen.contains(&"Seen in the request header authorization (rule aws-access-key)"),
+            "{seen:?}"
+        );
+        assert!(
+            seen.contains(&"Seen in the response cookie sidx"),
+            "{seen:?}"
+        );
+        assert!(
+            seen.contains(&"The response has no Strict-Transport-Security header"),
+            "{seen:?}"
+        );
+        let query = seen
+            .iter()
+            .find(|s| s.starts_with("Seen in the query parameter"))
+            .expect("query");
+        assert!(
+            query.ends_with('…') && query.chars().count() < 100,
+            "{query}"
+        );
+        // A technology says what it is and what showed it, made plain.
+        let tech = finding(
+            FindingKind::Technology,
+            Side::Response,
+            aemu_core::Where::Tech {
+                category: aemu_core::TechCategory::WebServer,
+                version: Some("1.2\u{202e}3".into()),
+                evidence: "Server header",
+            },
+            "nginx",
+        );
+        let (tech, _) = finding_explain::explain(&[tech]);
+        assert_eq!(
+            tech[0].title,
+            format!("{} · Info", FindingKind::Technology.title())
+        );
+        assert!(
+            tech[0].seen.starts_with("Seen in the response: nginx 1.2"),
+            "{}",
+            tech[0].seen
+        );
+        assert!(tech[0].seen.ends_with("Server header"), "{}", tech[0].seen);
+        assert!(!tech[0].seen.contains('\u{202e}'), "{}", tech[0].seen);
+        // The most severe first.
+        assert_eq!(shown[0].title, "Secret or personal data · High");
+        // The row the keyboard is on shows them without hover; the value
+        // of the secret is never in a finding, so never on screen.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = Arc::new(store(&dir, 100));
+        let id = begin(&s, "d", "a.test", 1);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        v.set_findings(Arc::new(FindingsSnapshot {
+            epoch: 1,
+            version: 1,
+            by_flow: HashMap::from([(id, list.clone())]),
+            pending: 0,
+        }));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Secret or personal data · High")),
+            "no tip without hover or focus: {texts:?}"
+        );
+        v.selected = BTreeSet::from([id]);
+        v.focus = Some(id);
+        v.nav.focused = true;
+        let texts = drawn(&mut v, DeviceKind::Research);
+        let tip = texts
+            .iter()
+            .find(|t| {
+                t.starts_with("https://a.test/x") && t.contains("Secret or personal data · High")
+            })
+            .unwrap_or_else(|| panic!("the focused row's tip: {texts:?}"));
+        // The inspector's Overview lists them too.
+        assert!(texts.iter().any(|t| t == "Secret or personal data · High"));
+        assert!(tip.contains("(rule aws-access-key)"), "{tip}");
+        assert!(!tip.contains('\u{202e}'), "{tip}");
+    }
+
+    #[test]
+    fn finding_hover_caps_at_five() {
+        let kinds = [
+            (FindingKind::Secret, "aws-access-key"),
+            (FindingKind::Cleartext, "cleartext"),
+            (FindingKind::TokenInUrl, "token-in-url"),
+            (FindingKind::CookieNoSecure, "cookie-no-secure"),
+            (FindingKind::VerboseError, "verbose-error"),
+            (FindingKind::ServerVersion, "server-version"),
+            (FindingKind::MissingHsts, "missing-hsts"),
+        ];
+        let list: Vec<aemu_core::Finding> = kinds
+            .iter()
+            .map(|&(k, rule)| finding(k, Side::Response, aemu_core::Where::Body, rule))
+            .collect();
+        let (shown, more) = finding_explain::explain(&list);
+        assert_eq!((shown.len(), more), (finding_explain::MAX_EXPLAINED, 2));
+        let tip = tip_of(&list);
+        assert!(
+            tip.text.ends_with("… 2 more (see the Findings view)"),
+            "{}",
+            tip.text
+        );
+        // The two Info kinds are the ones left out.
+        assert!(
+            !tip.text.contains("Server version revealed"),
+            "{}",
+            tip.text
+        );
+        assert!(!tip.text.contains("HTML page without HSTS"), "{}", tip.text);
+        assert_eq!(tip.text.matches(" · ").count(), 5, "{}", tip.text);
+        // Five or fewer: no "more" line.
+        assert!(!tip_of(&list[..5]).text.contains("more (see"));
     }
 }

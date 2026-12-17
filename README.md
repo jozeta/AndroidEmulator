@@ -717,7 +717,11 @@ beyond, with both sizes).
 **Find weak spots in an app's traffic (Findings).** Every completed flow of the traffic shown (live
 or an opened session) is checked once in the background by passive checks: they only read the URL,
 headers and bodies (the first 1 MiB of each, gzip and deflate decoded), and never send or change
-anything. A flow with findings gets **⚑** at the start of its Path cell (the hover names the kinds),
+anything. A flow with findings gets **⚑** at the start of its Path cell. Its hover explains each
+finding (at most five, then "… N more (see the Findings view)"): the title and severity ("Cookie
+without Secure · Low"), why that kind matters, and what was seen on this flow (which header, cookie,
+parameter, field or secret rule; names only, never a value). The row the keyboard is on shows the same
+without hover, and the inspector's Overview lists them under **Findings**.
 `is:finding` shows those flows and `finding:<kind>` one kind. The **Findings** view in the strip at
 the top of the Traffic tab groups them by kind (the most severe first) and then by app, with the
 number of flows and the severity as a word (and a colour); "still checking N flows…" shows while the

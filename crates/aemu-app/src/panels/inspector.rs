@@ -751,6 +751,9 @@ pub struct Inspector {
     original_view: Option<OriginalView>,
     /// The Intercept auto-forward time, for "Auto-forwarded after N min".
     pub auto_forward_secs: u16,
+    /// The findings of the flow shown (set by the tab each pass), explained
+    /// in the Overview as on the Path cell's hover.
+    pub findings: Vec<aemu_core::Finding>,
     /// "Send to Repeater" was clicked for this flow.
     send_to_repeater: Option<FlowId>,
     /// A stream on the HTTP/2 tab was chosen: show that flow.
@@ -797,6 +800,7 @@ impl Default for Inspector {
             original: [false; 2],
             original_view: None,
             auto_forward_secs: aemu_core::InterceptSettings::default().auto_forward_secs,
+            findings: Vec::new(),
             send_to_repeater: None,
             select_flow: None,
             copy_text: None,
@@ -1245,7 +1249,9 @@ impl Inspector {
                     .id_salt(("inspector-overview", salt))
                     .auto_shrink([false, false])
                     .max_height(height)
-                    .show(ui, |ui| overview(ui, &d, api, system_trusted, &p));
+                    .show(ui, |ui| {
+                        overview(ui, &d, api, system_trusted, &p, &self.findings);
+                    });
             }
             InspectTab::Headers => {
                 let (headers, side) = match self.side {
@@ -1745,7 +1751,14 @@ fn header_rows(ui: &mut Ui, title: &str, headers: &[Header], p: &theme::Palette)
     }
 }
 
-fn overview(ui: &mut Ui, d: &FlowDetail, api: u32, system_trusted: bool, p: &theme::Palette) {
+fn overview(
+    ui: &mut Ui,
+    d: &FlowDetail,
+    api: u32,
+    system_trusted: bool,
+    p: &theme::Palette,
+    findings: &[aemu_core::Finding],
+) {
     let s = &d.summary;
     let plain = |t: &str| sanitize_line(&truncate(t, ROW_CHARS), false);
     let protocol = if s.transport == Transport::Udp {
@@ -1796,6 +1809,13 @@ fn overview(ui: &mut Ui, d: &FlowDetail, api: u32, system_trusted: bool, p: &the
                 ui.end_row();
             }
         });
+    if !findings.is_empty() {
+        // The same explanations as the Path cell's hover.
+        ui.add_space(6.0);
+        ui.label(RichText::new("Findings").strong());
+        let (shown, more) = super::finding_explain::explain(findings);
+        super::finding_explain::show_explained(ui, &shown, more);
+    }
     header_rows(ui, "Request headers", &d.req_headers, p);
     header_rows(ui, "Response headers", &d.res_headers, p);
     if d.headers_truncated {
@@ -3524,7 +3544,7 @@ mod tests {
             let input = table::testing::input((900.0, 600.0), vec![]);
             let mut output = ctx.run_ui(input, |ui| {
                 let p = crate::theme::palette_of(ui);
-                overview(ui, &detail, 34, false, &p);
+                overview(ui, &detail, 34, false, &p, &[]);
             });
             output.textures_delta.clear();
             texts = output
@@ -3543,5 +3563,111 @@ mod tests {
                 .any(|t| t == "By you in Intercept (request); By rules (response)"),
             "{texts:?}"
         );
+    }
+
+    #[test]
+    fn inspector_lists_the_same_explanations() {
+        use aemu_core::{Finding, FindingKind, Where};
+        let dir = tempfile::tempdir().expect("dir");
+        let s = FlowStore::new(dir.path().join("spill"), StoreLimits::default());
+        let id = s.begin(
+            NewFlow {
+                started: OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time"),
+                device: "d".into(),
+                conn: 1,
+                method: "GET".into(),
+                scheme: "http".into(),
+                host: "a.test".into(),
+                path: "/x".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+                origin: aemu_core::Origin::Device,
+            },
+            vec![],
+        );
+        let detail = s.detail(id).expect("detail");
+        let kinds = [
+            (FindingKind::Cleartext, "cleartext", Where::Url),
+            (
+                FindingKind::CookieNoHttpOnly,
+                "cookie-no-httponly",
+                Where::Cookie("sid".into()),
+            ),
+            (FindingKind::Secret, "aws-access-key", Where::Body),
+            (FindingKind::VerboseError, "verbose-error", Where::Body),
+            (
+                FindingKind::ServerVersion,
+                "server-version",
+                Where::Header("server".into()),
+            ),
+            (
+                FindingKind::MissingHsts,
+                "missing-hsts",
+                Where::Missing("Strict-Transport-Security".into()),
+            ),
+        ];
+        let list: Vec<Finding> = kinds
+            .into_iter()
+            .map(|(kind, rule, at)| Finding {
+                kind,
+                side: Side::Response,
+                at,
+                rule,
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let mut texts = vec![];
+        for _ in 0..2 {
+            let input = table::testing::input((900.0, 1200.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                let p = crate::theme::palette_of(ui);
+                overview(ui, &detail, 34, false, &p, &list);
+            });
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        assert!(texts.iter().any(|t| t == "Findings"), "{texts:?}");
+        let (shown, more) = super::super::finding_explain::explain(&list);
+        let tip = crate::panels::traffic::path_tip(
+            "u",
+            &list,
+            egui::FontId::proportional(13.0),
+            egui::Color32::WHITE,
+            egui::Color32::GRAY,
+        );
+        for e in &shown {
+            for part in [e.title.as_str(), e.why, e.seen.as_str()] {
+                assert!(texts.iter().any(|t| t == part), "{part}: {texts:?}");
+                assert!(tip.text.contains(part), "the hover says {part} too");
+            }
+        }
+        let line = super::super::finding_explain::more_line(more);
+        assert!(texts.contains(&line), "{texts:?}");
+        // No findings: no section.
+        let mut texts = vec![];
+        for _ in 0..2 {
+            let input = table::testing::input((900.0, 1200.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                let p = crate::theme::palette_of(ui);
+                overview(ui, &detail, 34, false, &p, &[]);
+            });
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        assert!(!texts.iter().any(|t| t == "Findings"), "{texts:?}");
     }
 }
