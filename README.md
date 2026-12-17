@@ -436,17 +436,19 @@ or MB), **Duration** from and to in ms, and **Protocol** and **Scheme** lists. E
 changes or removes its own tokens in the filter field and reads its state back from it, so typing
 and clicking always agree; tokens it can't show stay as typed. Its title counts the filter's tokens
 ("Filters and tools (3)"); whether it is open is remembered; **Reset filters** goes back to the
-filter a new tab starts with, which is empty: every flow shows. Under the filters, in the same
+filter a new tab starts with, `-method:connect`: every flow but the CONNECT rows (CONNECT is unchecked
+in the Methods row; tick it to see them). That default counts as no filter: the title shows no count
+and no "Filter on" banner appears. Under the filters, in the same
 column of labels, the section holds the tab's tools: **Quick** (**Errors**, **TLS rejected**, **Clear
 filter**, **All devices** and **Clear flows**), **Columns**, **Export** (**Export HAR…**, **Save
 session…**, **Open session…**) and **Proxy** (**Block QUIC** and **Remove HSTS**), then notes on how
 app names are known and what the device's apps can reach on this computer. The top row keeps only
 the **Proxy** switch and its address, and the flow count ("135 of 150 flows") stays over the table
 with the section shut; warnings (such as host services not blocked) and what an export said stay in
-sight too. A CONNECT row is always one worth seeing (a
-connection the app rejected, one the proxy refused or couldn't connect, or a tunnel passed on
-without being inspected); a decrypted HTTPS connection shows only as its requests. **Errors** and **TLS
-rejected** add or remove their token, **Clear filter** clears the filter. The tab shows this device's
+sight too. A CONNECT row is a connection the app rejected, one the proxy refused or couldn't
+connect, or a tunnel passed on without being inspected; a decrypted HTTPS connection shows only as
+its requests. **Errors** and **TLS rejected** add or remove their token (turning one on ticks CONNECT
+too, since their rows are mostly CONNECT rows), **Clear filter** goes back to the default. The tab shows this device's
 traffic; tick **All devices** for every device's. A TLS-rejected row is a connection whose app refused
 the proxy's certificate: it says "Client rejected the certificate (pinning or untrusted CA)", or on
 Android 17 with the certificate trusted as a system CA "Likely blocked by Certificate Transparency

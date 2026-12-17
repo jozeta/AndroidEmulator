@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- The Traffic tab hides CONNECT rows by default: CONNECT starts unchecked in the Methods row, and **Reset filters** and **Clear filter** go back to that. The default counts as no filter (no count on Filters and tools, no "Filter on" banner). Turning on **Errors** or **TLS rejected** ticks CONNECT again, since those rows are mostly CONNECT rows.
 - Intercept edits have their own narrow **✎** column in the Flows table, after ⚑: a filled pencil in the accent colour when you changed the flow by hand, an outlined muted one when only rules did (Match & Replace, or Remove HSTS, which counts as a rule edit). Its hover says which side and who; the column can be hidden and sorts hand edits first. The **Edited** and **Rule** tags are gone from the Method column.
 - On an edited side the inspector highlights each change (tint and underline): changed, added and removed headers, changed body lines, and the request line when its method or path changed. The hover shows **Original:** and **Now:** as plain text (at most 2 KiB each) and goes when the pointer leaves; a body whose original wasn't kept in full, or isn't text, is highlighted as a whole and says why. The Overview's Changed row now says "By rules or Remove HSTS".
 - Columns added in a new version (⚑ and ✎) now show by default even after you chose columns before: the settings keep the columns you hid.

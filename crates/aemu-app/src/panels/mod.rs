@@ -2512,7 +2512,7 @@ mod tests {
         };
         // Waits for the clock, asked on the next pass.
         t.show_traffic_before(1);
-        assert_eq!(t.traffic.query_text(), "");
+        assert_eq!(t.traffic.query_text(), traffic_filters::DEFAULT_QUERY);
         t.set_clock(Ok(CLOCK));
         assert_eq!(t.traffic.query_text(), expect("com.example.notes"));
         assert_eq!(t.traffic.mode(), TrafficMode::Flows);

@@ -915,7 +915,12 @@ fn toggled(query: &str, token: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     } else {
-        let mut words = words;
+        // Errors and TLS rejected are mostly CONNECT rows: tick CONNECT.
+        let query = match token.strip_prefix("is:") {
+            Some(value) => filt::shows_connect_for(query, value),
+            None => query.to_string(),
+        };
+        let mut words: Vec<&str> = query.split_whitespace().collect();
         words.push(token);
         words.join(" ")
     }
@@ -2158,11 +2163,12 @@ impl TrafficView {
             }
         }
         let clear = ui
-            .add_enabled(!q.is_empty(), Button::new(CLEAR_FILTER))
+            .add_enabled(filt::active_count(q) > 0, Button::new(CLEAR_FILTER))
             .on_hover_text("Clear the filter")
             .on_disabled_hover_text("Clear the filter (nothing is filtered)");
         if clear.clicked() {
-            q.clear();
+            // Back to the default (CONNECT stays as the default has it).
+            *q = filt::DEFAULT_QUERY.to_string();
             self.editing = None;
         }
         let mut all = self.all_devices;
@@ -2332,8 +2338,7 @@ impl TrafficView {
 
     /// Whether the Flows filter narrows anything (it isn't the default).
     fn filter_on(&self) -> bool {
-        let q = self.query_text.trim();
-        !q.is_empty() && q != filt::DEFAULT_QUERY
+        filt::active_count(&self.query_text) > 0
     }
 
     /// What the filter matches on besides the query: the body search's
@@ -5735,11 +5740,65 @@ mod tests {
     }
 
     #[test]
-    fn a_new_tab_starts_empty_and_shows_every_connect_row() {
+    fn fresh_device_hides_connect_and_shows_no_banner() {
         let dir = tempfile::tempdir().expect("dir");
         let s = tunnel_store(&dir);
         let mut v = TrafficView::default();
+        assert_eq!(v.query_text, filt::DEFAULT_QUERY);
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        // CONNECT starts unchecked: only the request shows.
+        assert_eq!(hosts(&v, "d"), ["c.test"]);
+        assert_eq!(filt::read(v.query_text()).methods_off, ["connect"]);
+        v.prefs.filters_open = true;
+        let texts = drawn(&mut v, DeviceKind::Research);
+        // The default counts as no filter.
+        assert!(texts.iter().any(|t| t == FILTERS_AND_TOOLS), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Filters and tools (")),
+            "{texts:?}"
+        );
+        for m in [
+            TrafficMode::Findings,
+            TrafficMode::Map,
+            TrafficMode::Timeline,
+        ] {
+            v.set_mode(m);
+            let texts = drawn(&mut v, DeviceKind::Research);
+            assert!(!has_banner(&texts), "{m:?}: {texts:?}");
+        }
+        v.set_mode(TrafficMode::Flows);
+        // Ticking CONNECT shows every row; Reset filters hides them again.
+        click_text(&mut v, DeviceKind::Research, "CONNECT");
         assert_eq!(v.query_text, "");
+        assert_eq!(hosts(&v, "d").len(), 6);
+        click_text(&mut v, DeviceKind::Research, "Reset filters");
+        assert_eq!(v.query_text, filt::DEFAULT_QUERY);
+        assert_eq!(hosts(&v, "d"), ["c.test"]);
+        // TLS rejected and Errors tick CONNECT, so their rows show.
+        v.toggle_token("is:tls-rejected");
+        assert_eq!(v.query_text, "is:tls-rejected");
+        assert_eq!(hosts(&v, "d"), ["rejected.test"]);
+        assert_eq!(
+            filt::set_is(filt::DEFAULT_QUERY, "tls-rejected", true),
+            "is:tls-rejected"
+        );
+        assert_eq!(
+            filt::set_is(filt::DEFAULT_QUERY, "proxy-error", true),
+            "-method:connect is:proxy-error"
+        );
+        // Another filter on top of the default counts one and shows the banner.
+        v.set_query("-method:connect host:c.test");
+        v.set_mode(TrafficMode::Map);
+        assert!(has_banner(&drawn(&mut v, DeviceKind::Research)));
+    }
+
+    #[test]
+    fn every_connect_row_shows_with_connect_ticked() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = tunnel_store(&dir);
+        let mut v = TrafficView::default();
+        v.set_query("");
         v.set_source(Arc::clone(&s), 1);
         v.pull(&s, 1);
         assert_eq!(
@@ -5775,6 +5834,8 @@ mod tests {
         connect_row(&s, "pinned.test", "https", FlowState::TlsRejected, 1);
         connect_row(&s, "untrusted.test", "https", FlowState::TlsRejected, 2);
         let mut v = TrafficView::default();
+        // CONNECT ticked (it starts unchecked).
+        v.set_query("");
         v.set_source(Arc::clone(&s), 1);
         let texts = drawn(&mut v, DeviceKind::PlayStore);
         assert!(
@@ -5901,7 +5962,11 @@ mod tests {
         let texts = drawn(&mut v, DeviceKind::Research);
         assert!(texts.iter().any(|t| t == "Device"), "{texts:?}");
         click_text(&mut v, DeviceKind::Research, "Reset filters");
-        assert_eq!(v.query_text, "", "the default is empty");
+        assert_eq!(
+            v.query_text,
+            filt::DEFAULT_QUERY,
+            "the default hides CONNECT"
+        );
     }
 
     fn three_held() -> Vec<HeldView> {
@@ -6556,9 +6621,9 @@ mod tests {
         assert!(rect(APP_NAMES_GUESS)[0].center().y < note[0].center().y);
         // The Columns button opens its menu, the quick filters still work.
         click_text(&mut v, DeviceKind::Research, "Errors");
-        assert_eq!(v.query_text(), "is:error");
+        assert_eq!(v.query_text(), "is:error", "CONNECT errors show too");
         click_text(&mut v, DeviceKind::Research, CLEAR_FILTER);
-        assert_eq!(v.query_text(), "");
+        assert_eq!(v.query_text(), filt::DEFAULT_QUERY);
         let out = click_text(&mut v, DeviceKind::Research, "Block QUIC");
         assert!(
             matches!(

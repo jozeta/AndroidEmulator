@@ -63,9 +63,10 @@ pub const SCHEMES: [(&str, Option<&str>); 4] = [
 ];
 
 /// The query a tab starts with, and Reset filters goes back to: every
-/// flow, CONNECT rows included (each one is a rejected, refused or raw
-/// tunnel worth seeing).
-pub const DEFAULT_QUERY: &str = "";
+/// flow but the CONNECT rows (owner decision: CONNECT is unchecked by
+/// default; tick it in the Methods row to see rejected, refused and raw
+/// tunnels). It counts as no filter: no banner, no count.
+pub const DEFAULT_QUERY: &str = "-method:connect";
 
 /// The unit of a size field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -415,6 +416,7 @@ pub fn set_is(query: &str, value: &str, on: bool) -> String {
     if !on {
         return set_listed(query, "is", false, value, false);
     }
+    let query = &shows_connect_for(query, value);
     let mut tokens = query_tokens(query);
     let present = tokens.iter().any(|raw| {
         flow_token(raw)
@@ -448,15 +450,47 @@ pub fn kind_chip_on(f: &Filters, values: &[&str]) -> bool {
     values.iter().any(|v| f.kinds.iter().any(|k| k == v))
 }
 
+/// The `is:` values whose rows are mostly CONNECT rows (a TLS-rejected
+/// connection, a refused or failed one, a raw tunnel): asking for them
+/// ticks CONNECT again, so they aren't hidden by the default.
+const CONNECT_KINDS: [&str; 3] = ["tls-rejected", "error", "tunnel"];
+
+/// `query` with CONNECT ticked when `is:<value>` is about CONNECT rows.
+pub fn shows_connect_for(query: &str, value: &str) -> String {
+    if CONNECT_KINDS.iter().any(|k| k.eq_ignore_ascii_case(value)) {
+        set_method(query, "connect", true)
+    } else {
+        query.to_string()
+    }
+}
+
 /// Whether `query` is the one a tab starts with (Reset filters has
 /// nothing to do).
 pub fn is_default(query: &str) -> bool {
-    query_tokens(query).is_empty()
+    let mut have = lowered_tokens(query);
+    let mut want = lowered_tokens(DEFAULT_QUERY);
+    have.sort();
+    have.dedup();
+    want.sort();
+    have == want
 }
 
-/// The number of filter tokens.
+/// The number of filter tokens beyond the default's (the default itself
+/// counts as no filter).
 pub fn active_count(query: &str) -> usize {
-    query_tokens(query).len()
+    let default = lowered_tokens(DEFAULT_QUERY);
+    lowered_tokens(query)
+        .iter()
+        .filter(|t| !default.contains(t))
+        .count()
+}
+
+/// The query's tokens, lower-cased (`-method:CONNECT` is the default too).
+fn lowered_tokens(query: &str) -> Vec<String> {
+    query_tokens(query)
+        .into_iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect()
 }
 
 #[cfg(test)]
@@ -600,14 +634,22 @@ mod tests {
 
     #[test]
     fn the_default_is_empty_and_every_token_counts() {
-        assert_eq!(DEFAULT_QUERY, "");
+        // CONNECT starts unchecked, and that counts as no filter.
+        assert_eq!(DEFAULT_QUERY, "-method:connect");
+        assert_eq!(read(DEFAULT_QUERY).methods_off, ["connect"]);
+        assert!(is_default(DEFAULT_QUERY));
+        assert!(is_default("  -method:CONNECT "));
+        assert_eq!(active_count(DEFAULT_QUERY), 0);
         assert_eq!(active_count(""), 0);
+        assert_eq!(active_count("-method:connect host:a"), 1);
         assert_eq!(active_count("-is:tunnel host:a kind:css"), 3);
-        assert!(is_default("  "));
-        assert!(!is_default("-method:connect"));
-        // CONNECT is a method like the others, on by default; an is: token
-        // the panel has no box for stays as typed.
+        // Showing CONNECT too is a change from the default (Reset filters
+        // has something to do), though nothing is filtered.
+        assert!(!is_default("  "));
+        assert!(!is_default("-method:connect host:a"));
+        // An is: token the panel has no box for stays as typed.
         assert!(read("").methods_off.is_empty());
+        assert_eq!(set_method(DEFAULT_QUERY, "connect", true), "");
         assert_eq!(set_method("", "connect", false), "-method:connect");
         assert_eq!(
             set_is("-is:tunnel", "tls-rejected", true),

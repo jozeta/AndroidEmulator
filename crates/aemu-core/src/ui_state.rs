@@ -300,7 +300,9 @@ impl UiStateStore {
         self.prepare_dir()?;
         match std::fs::symlink_metadata(&path) {
             Ok(m) if !m.is_file() => {
-                return Err(std::io::Error::other("the view settings path is not a file"));
+                return Err(std::io::Error::other(
+                    "the view settings path is not a file",
+                ));
             }
             _ => {}
         }
@@ -328,7 +330,9 @@ impl UiStateStore {
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         match std::fs::symlink_metadata(&self.dir) {
             Ok(m) if !m.is_dir() => {
-                return Err(std::io::Error::other("the view settings path is not a folder"));
+                return Err(std::io::Error::other(
+                    "the view settings path is not a folder",
+                ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             _ => {}
@@ -374,7 +378,9 @@ impl UiStateStore {
     fn prepare_dir(&self) -> std::io::Result<()> {
         match std::fs::symlink_metadata(&self.dir) {
             Ok(m) if !m.is_dir() => {
-                return Err(std::io::Error::other("the view settings path is not a folder"));
+                return Err(std::io::Error::other(
+                    "the view settings path is not a folder",
+                ));
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -730,7 +736,10 @@ mod tests {
         assert_eq!(s, DeviceUiState::default());
         store.save("Phone", &s).unwrap();
         let text = std::fs::read_to_string(ui.join("Phone.json")).unwrap();
-        assert!(!text.contains("intercept") && !text.contains("repeater"), "{text}");
+        assert!(
+            !text.contains("intercept") && !text.contains("repeater"),
+            "{text}"
+        );
     }
 
     #[test]

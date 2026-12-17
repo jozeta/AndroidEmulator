@@ -184,10 +184,6 @@ pub use settings::{
 };
 pub use sweep::sweep_stale;
 pub use technology::{TECH_SIGNATURES, TechCategory};
-pub use ui_state::{
-    AppsUi, DeviceUiState, FilesUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,
-    UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver, UiStateStore, WindowUi,
-};
 /// Flow times (`FlowSummary::started`), for the UI and its tests.
 pub use time::OffsetDateTime;
 pub use timeline::{
@@ -205,6 +201,10 @@ pub use tools::{
     ShellId, ToolCommand, ToolUpdate, backup_key, format_threadtime, keys, log_too_big,
     parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
     valid_package_name, valid_permission,
+};
+pub use ui_state::{
+    AppsUi, DeviceUiState, FilesUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,
+    UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver, UiStateStore, WindowUi,
 };
 pub use uidmap::{Assignment, UidCorrelator, package_for};
 pub use view::*;
