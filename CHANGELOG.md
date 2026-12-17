@@ -62,6 +62,7 @@ done, so screenshots of the new views are not in the README yet.
 - A Frida server start that times out or answers unexpectedly stops the server again before it says so, and **Run the server** replaces a server of this app left running unrecorded (it no longer fails with "already running" until the device restarts). Only our own server binary is ever stopped.
 - **Auto scroll** also follows a flow that starts matching the filter when its response arrives (with a filter such as `status:>=400`), not only a flow that arrives already matching.
 - A device's view settings never keep a filter, find text, query or folder that holds a secret (anything the secret rules match, such as a pasted token): that text just isn't remembered, and the rest of the view still is.
+- The HTTP/2 tab's connection timeline always includes the selected stream, also on a connection with more than 500 streams.
 - A refused Unpin now names its app, so only that app's TLS rejections card says "Unpinning didn't start"; other errors on the device no longer end a card's wait.
 
 ## 1.1.0 (2026-12-17), milestone M3b: traffic power tools

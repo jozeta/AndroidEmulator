@@ -52,13 +52,22 @@ pub fn pseudo_headers(s: &FlowSummary, _d: &FlowDetail) -> Vec<(String, String)>
 }
 
 /// The HTTP/2 flows on `s`'s connection (same device and `conn`), oldest
-/// first, at most [`MAX_STREAMS`]; `s` is among them when it is HTTP/2.
+/// first, at most [`MAX_STREAMS`]; `s` is among them when it is HTTP/2
+/// (past the cap it takes the last place).
 pub fn connection_streams(rows: &[FlowSummary], s: &FlowSummary) -> Vec<StreamRow> {
     let mut list: Vec<&FlowSummary> = rows
         .iter()
         .filter(|r| r.conn == s.conn && r.device == s.device && r.protocol == Some(Protocol::Http2))
         .collect();
     list.sort_by_key(|r| (start_ms(r), r.seq));
+    if list.len() > MAX_STREAMS
+        && let Some(at) = list.iter().position(|r| r.id == s.id)
+        && at >= MAX_STREAMS
+    {
+        let this = list.remove(at);
+        list.truncate(MAX_STREAMS - 1);
+        list.push(this);
+    }
     list.into_iter()
         .take(MAX_STREAMS)
         .map(|r| StreamRow {
@@ -247,6 +256,12 @@ mod tests {
             .map(|i| row(i, 7, i as i64, Some(1), Protocol::Http2))
             .collect();
         assert_eq!(connection_streams(&many, &a).len(), MAX_STREAMS);
+        // The selected stream is always among them, in its place.
+        let late = many[590].clone();
+        let streams = connection_streams(&many, &late);
+        assert_eq!(streams.len(), MAX_STREAMS);
+        assert_eq!(streams.last().map(|s| s.id), Some(late.id));
+        assert!(streams.windows(2).all(|w| w[0].start_ms <= w[1].start_ms));
     }
 
     #[test]
