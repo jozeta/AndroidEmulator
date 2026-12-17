@@ -81,13 +81,15 @@ else echo 'pid none'; fi; echo end"#
             // Before the inject wrapper's rule: this script names the
             // wrapper's marker line.
             AdbRule::ok("*\"Stops one injection run\"*", "").then(&format!(
-                r#"echo "${{10}}" >> '{d}/run-stops'
+                r#"while [ -f '{d}/run-stop-hold' ]; do : > '{d}/run-stop-held'; sleep 0.05; done
+echo "${{10}}" >> '{d}/run-stops'
 n=$(cat '{d}/run-foreign' 2>/dev/null || echo 0)
 if [ "$n" -gt 0 ]; then echo $((n - 1)) > '{d}/run-foreign'; echo 'state foreign'; echo end; exit 0; fi
 rm -f '{d}'/"${{10}}".js; : > '{d}'/stop-"${{10}}"; echo stopped; echo end"#
             )),
             AdbRule::ok("*\"aemu-frida run script secure\"*", "").then(&format!(
-                r#"echo "${{10}}" >> '{d}/run-secures'
+                r#"while [ -f '{d}/hold-secure' ]; do : > '{d}/secure-held'; sleep 0.05; done
+echo "${{10}}" >> '{d}/run-secures'
 if [ -f '{d}/run-secure-fail' ]; then echo 'error owner'; elif [ -f '{d}'/"${{10}}".js ]; then echo ok; else echo 'error file'; fi"#
             )),
             AdbRule::ok("*\"aemu-frida run script remove\"*", "").then(&format!(
@@ -1283,6 +1285,77 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
             assert_eq!(r.hooked, ["okhttp3.CertificatePinner", "TrustManagerImpl"]);
             assert_eq!(r.missing, ["TrustKit"]);
             assert_eq!(r.state, FridaRunState::Running);
+        }
+
+        #[test]
+        fn refused_unpin_never_force_stops() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            for n in 0..MAX_RUNS_PER_DEVICE {
+                run_started(&mut h, &id, &format!("com.example.app{n}"));
+            }
+            assert_eq!(lines(&dev, "force-stops").len(), 4);
+            unpin(&mut h, &id, "com.example.fifth");
+            device_error(&mut h, &id, "Frida runs");
+            h.drain(Duration::from_millis(300));
+            // The refused Unpin left the app alone.
+            let stops = lines(&dev, "force-stops");
+            assert_eq!(stops.len(), 4, "{stops:?}");
+            assert!(!stops.contains(&"com.example.fifth".to_owned()));
+        }
+
+        #[test]
+        fn concurrent_unpin_for_same_package_is_refused_before_force_stop() {
+            let (mut h, id, dev) = frida_device(|dev| {
+                // The first Unpin stays Starting until the hold is lifted.
+                std::fs::write(dev.join("hold-secure"), "").unwrap();
+            });
+            unpin(&mut h, &id, PKG);
+            wait_file(&dev, "secure-held");
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            unpin(&mut h, &id, PKG);
+            let e = device_error(&mut h, &id, "An Unpin for this app is already starting");
+            assert_eq!(e.title, "An Unpin for this app is already starting");
+            h.drain(Duration::from_millis(200));
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            std::fs::remove_file(dev.join("hold-secure")).unwrap();
+            wait_lines(&dev, "injects", 1);
+            h.drain(Duration::from_millis(200));
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            assert_eq!(lines(&dev, "injects").len(), 1);
+        }
+
+        #[test]
+        fn window_close_during_replace_wait_aborts_unpin() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let first = run_started(&mut h, &id, PKG);
+            // The old run's stop hangs on the device, so the replace waits.
+            std::fs::write(dev.join("run-stop-hold"), "").unwrap();
+            let before = h.seen.len();
+            unpin(&mut h, &id, PKG);
+            wait_file(&dev, "run-stop-held");
+            h.send(Command::CloseStream(id.clone()));
+            let deadline = Instant::now() + WAIT;
+            let second = loop {
+                let found = h.seen.iter().skip(before).find_map(|e| match e {
+                    Event::FridaRun {
+                        device,
+                        run,
+                        update: RunUpdate::State(FridaRunState::Ended(_)),
+                    } if *device == id && *run != first => Some(*run),
+                    _ => None,
+                });
+                if let Some(r) = found {
+                    break r;
+                }
+                assert!(Instant::now() < deadline, "the new run never ended");
+                h.drain(Duration::from_millis(50));
+            };
+            assert_eq!(ended_of(&mut h, &id, second), "Stopped");
+            std::fs::remove_file(dev.join("run-stop-hold")).unwrap();
+            h.drain(Duration::from_millis(500));
+            // Not force-stopped again, not spawned.
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            assert_eq!(lines(&dev, "injects").len(), 1);
         }
 
         const CLEANUP_FAILED: &str = "Couldn't clear an earlier Frida session on this device";

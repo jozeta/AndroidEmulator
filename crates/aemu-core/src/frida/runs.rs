@@ -261,20 +261,41 @@ pub(super) fn is_own_run(core: &SharedCore, run: RunId) -> bool {
     run.0 >= base && run.0 - base < handed
 }
 
-/// Records a new run of `package` as Starting, within the limits; its id and
-/// the receiver its task ends on.
+/// Records a new run of `package` as Starting, within the limits; its id,
+/// the receiver its task ends on and the device's generation it belongs to.
+///
+/// With `replace` (Unpin) the active runs of `package` don't count and
+/// don't refuse it: they are told to stop in the same step, so no second
+/// Unpin can reserve the app meanwhile. A run of it that is still Starting
+/// refuses, though.
 fn reserve(
     core: &SharedCore,
     device: &str,
     package: &str,
     kind: RunKind,
-) -> Result<(RunId, oneshot::Receiver<End>), UserError> {
+    replace: bool,
+) -> Result<(RunId, oneshot::Receiver<End>, u64), UserError> {
     let mut devices = core.frida.devices();
     if core.frida.closing.load(Ordering::SeqCst) {
         return Err(uerr("The app is closing", "", ""));
     }
     let d = devices.entry(device.to_owned()).or_default();
-    let active: Vec<&RunEntry> = d.runs.iter().filter(|r| r.active()).collect();
+    if replace
+        && d.runs
+            .iter()
+            .any(|r| r.active() && r.view.package == package && r.view.state == RunState::Starting)
+    {
+        return Err(uerr(
+            "An Unpin for this app is already starting",
+            "Wait for it, or stop it first.",
+            "",
+        ));
+    }
+    let active: Vec<&RunEntry> = d
+        .runs
+        .iter()
+        .filter(|r| r.active() && !(replace && r.view.package == package))
+        .collect();
     if active.len() >= MAX_RUNS_PER_DEVICE {
         return Err(uerr(
             "Too many Frida runs",
@@ -290,6 +311,15 @@ fn reserve(
         ));
     }
     let run = new_run_id(core)?;
+    if replace {
+        for r in d
+            .runs
+            .iter_mut()
+            .filter(|r| r.active() && r.view.package == package)
+        {
+            r.tell(End::User);
+        }
+    }
     // The oldest ended runs make room.
     while d.runs.iter().filter(|r| !r.active()).count() >= MAX_ENDED_KEPT {
         match d.runs.iter().position(|r| !r.active()) {
@@ -317,7 +347,7 @@ fn reserve(
         },
         stop: Some(tx),
     });
-    Ok((run, rx))
+    Ok((run, rx, d.generation))
 }
 
 /// The active Unpin run of `package` on `device`: its id and start time.
@@ -363,46 +393,74 @@ pub(crate) async fn unpin(
             "",
         ));
     }
-    // A run of this app is replaced: stop it and wait for its end.
-    let old = {
-        let devices = core.frida.devices();
-        devices.get(device).and_then(|d| {
-            d.runs
-                .iter()
-                .find(|r| r.active() && r.view.package == package)
-                .map(|r| r.view.run)
-        })
-    };
-    if let Some(old) = old {
-        stop_run(core, device, old)?;
-        let deadline = Instant::now() + REPLACE_WAIT;
-        loop {
-            let active = {
-                let devices = core.frida.devices();
-                devices
-                    .get(device)
-                    .and_then(|d| d.runs.iter().find(|r| r.view.run == old))
-                    .is_some_and(|r| r.active())
-            };
-            if !active || Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+    // The slot first (this also tells a run of the app to stop, and
+    // refuses a second Unpin of it), then the old run's end, then the
+    // app's force-stop: a refused or cancelled Unpin never touches the app.
+    let (run, mut stop_rx, generation) = reserve(core, device, &package, RunKind::Unpin, true)?;
+    emit_update(core, device, run, RunUpdate::State(RunState::Starting));
+    emit_view(core, device).await;
+    let deadline = Instant::now() + REPLACE_WAIT;
+    loop {
+        if let Some(o) = aborted(core, device, generation, &mut stop_rx) {
+            finish(core, device, run, o.text()).await;
+            return Ok(run);
         }
+        if !other_active(core, device, &package, run) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            finish(
+                core,
+                device,
+                run,
+                couldnt_start("the earlier run didn't stop"),
+            )
+            .await;
+            return Err(uerr("The earlier Frida run didn't stop", "Try again.", ""));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    t.adb
-        .force_stop(&t.serial, &package)
-        .await
-        .map_err(|e| super::adb_failed("Couldn't stop the app", e))?;
-    start_run(
+    // An old run (a Trace run too) was replaced, not refused.
+    if let Err(e) = t.adb.force_stop(&t.serial, &package).await {
+        let e = super::adb_failed("Couldn't stop the app", e);
+        finish(core, device, run, couldnt_start(&e.details)).await;
+        return Err(e);
+    }
+    if let Some(o) = aborted(core, device, generation, &mut stop_rx) {
+        finish(core, device, run, o.text()).await;
+        return Ok(run);
+    }
+    start_reserved(
         core,
         device,
-        package.clone(),
+        run,
+        stop_rx,
         InjectTarget::Spawn(package),
         aemu_frida::unpin_bundle(),
-        RunKind::Unpin,
     )
     .await
+}
+
+/// Whether another run of `package` than `run` is still active.
+fn other_active(core: &SharedCore, device: &str, package: &str, run: RunId) -> bool {
+    core.frida.devices().get(device).is_some_and(|d| {
+        d.runs
+            .iter()
+            .any(|r| r.active() && r.view.package == package && r.view.run != run)
+    })
+}
+
+/// How a run that is still starting was ended meanwhile (an exit hook,
+/// quit, or its device's generation going), if it was.
+fn aborted(
+    core: &SharedCore,
+    device: &str,
+    generation: u64,
+    stop_rx: &mut oneshot::Receiver<End>,
+) -> Option<Outcome> {
+    asked_to_end(stop_rx).or_else(|| {
+        super::cancelled(core, device, generation).then_some(Outcome::Hook(END_STOPPED))
+    })
 }
 
 /// Starts `script` in `target` (an app of `package`) on the Research device
@@ -411,6 +469,7 @@ pub(crate) async fn unpin(
 /// `aemu-fi` was started (or the run was ended by an exit hook meanwhile);
 /// a run that couldn't start ends with "Frida couldn't start: …" and the
 /// error is returned.
+#[expect(dead_code, reason = "Trace runs (T14) start through it")]
 pub(crate) async fn start_run(
     core: &SharedCore,
     device: &str,
@@ -427,9 +486,21 @@ pub(crate) async fn start_run(
             "",
         ));
     }
-    let (run, mut stop_rx) = reserve(core, device, &package, kind)?;
+    let (run, stop_rx, _) = reserve(core, device, &package, kind, false)?;
     emit_update(core, device, run, RunUpdate::State(RunState::Starting));
     emit_view(core, device).await;
+    start_reserved(core, device, run, stop_rx, target, script).await
+}
+
+/// [`start_run`] for a run that was reserved already (and announced).
+async fn start_reserved(
+    core: &SharedCore,
+    device: &str,
+    run: RunId,
+    mut stop_rx: oneshot::Receiver<End>,
+    target: InjectTarget,
+    script: String,
+) -> Result<RunId, UserError> {
     let prepared = prepare(core, device, run, &target, &script, &mut stop_rx).await;
     match prepared {
         Ok(Prepared::Started { t, stream, restart }) => {
@@ -704,6 +775,8 @@ struct Pump {
     dirty: bool,
     /// The script has sent an event (it runs).
     seen_event: bool,
+    /// The unpin report was seen (its view is sent once).
+    ready_seen: bool,
 }
 
 impl Pump {
@@ -721,6 +794,7 @@ impl Pump {
             error_sent: None,
             dirty: false,
             seen_event: false,
+            ready_seen: false,
         }
     }
 
@@ -809,8 +883,11 @@ impl Pump {
                 });
                 emit_update(core, device, run, RunUpdate::Unpin { hooked, missing });
                 // The view lists them too.
-                let (c, d) = (core.clone(), device.to_owned());
-                tokio::spawn(async move { emit_view(&c, &d).await });
+                if !self.ready_seen {
+                    self.ready_seen = true;
+                    let (c, d) = (core.clone(), device.to_owned());
+                    tokio::spawn(async move { emit_view(&c, &d).await });
+                }
             }
             ScriptEvent::Hit { what, host } => {
                 self.hits = self.hits.saturating_add(1);
