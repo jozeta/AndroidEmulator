@@ -86,7 +86,19 @@ pub(crate) struct EntryInfo {
     pub all: Vec<(u8, u32)>,
     /// Configurations that have the entry.
     pub configs: u32,
+    /// More distinct values than `MAX_ENTRY_VALUES`: `all` is incomplete.
+    pub truncated: bool,
+    /// The configuration bits of the entry's type-spec flags
+    /// (`ResTable_typeSpec` entry flags, which `AssetManager2::FindEntry`
+    /// ORs into the value's changing configurations; only the bits
+    /// `ActivityInfo.activityInfoConfigNativeToJava` maps, so not
+    /// `SPEC_PUBLIC` or `SPEC_STAGED_API`).
+    pub spec_config: u32,
 }
+
+/// The native configuration bits `ActivityInfo.CONFIG_NATIVE_BITS` maps
+/// (18 of them); the high spec bits are not configurations.
+const SPEC_CONFIG_MASK: u32 = 0x0003_FFFF;
 /// Most type chunks (configurations of all types) in one table. Real apps
 /// have a few thousand; the cap bounds what one lookup can cost.
 const MAX_TYPE_CHUNKS: usize = 65_536;
@@ -99,6 +111,9 @@ pub struct ResourceTable {
     strings: StringPool,
     /// (package id << 8 | type id) -> its configurations, in file order.
     types: HashMap<u16, Vec<TypeChunk>>,
+    /// (package id << 8 | type id) -> its first type spec's entry flags:
+    /// (position, count).
+    specs: HashMap<u16, (usize, u32)>,
 }
 
 impl std::fmt::Debug for ResourceTable {
@@ -169,6 +184,7 @@ pub fn parse_arsc(bytes: &[u8]) -> Result<ResourceTable, ApkError> {
     let r = Reader::new(table, "resource table");
     let mut strings: Option<StringPool> = None;
     let mut types: HashMap<u16, Vec<TypeChunk>> = HashMap::new();
+    let mut specs: HashMap<u16, (usize, u32)> = HashMap::new();
     let mut type_chunks = 0usize;
     let mut packages = 0u32;
     let mut pos = header;
@@ -187,7 +203,7 @@ pub fn parse_arsc(bytes: &[u8]) -> Result<ResourceTable, ApkError> {
                         offset: pos as u64,
                     });
                 }
-                parse_package(table, pos, &c, &mut types, &mut type_chunks)?;
+                parse_package(table, pos, &c, &mut types, &mut specs, &mut type_chunks)?;
             }
             _ => {} // Later string pools and unknown chunks are skipped.
         }
@@ -197,6 +213,7 @@ pub fn parse_arsc(bytes: &[u8]) -> Result<ResourceTable, ApkError> {
         bytes: table.to_vec(),
         strings: strings.unwrap_or_default(),
         types,
+        specs,
     })
 }
 
@@ -206,6 +223,7 @@ fn parse_package(
     pos: usize,
     c: &Chunk,
     types: &mut HashMap<u16, Vec<TypeChunk>>,
+    specs: &mut HashMap<u16, (usize, u32)>,
     type_chunks: &mut usize,
 ) -> Result<(), ApkError> {
     let r = Reader::new(table, "resource package");
@@ -229,10 +247,12 @@ fn parse_package(
         let child = chunk_at(&r, at, end)?;
         match child.kind {
             RES_TABLE_TYPE_SPEC_TYPE => {
-                let id = type_spec(&r, at, &child, type_id_offset)?;
+                let (id, count) = type_spec(&r, at, &child, type_id_offset)?;
                 if let Some(seen) = has_spec.get_mut(usize::from(id)) {
                     *seen = true;
                 }
+                let key = (u16::from(package) << 8) | u16::from(id);
+                specs.entry(key).or_insert((at + child.header, count));
             }
             RES_TABLE_TYPE_TYPE => {
                 let (id, chunk) = type_chunk(&r, at, &child, type_id_offset)?;
@@ -265,8 +285,9 @@ fn type_id(r: &Reader<'_>, at: usize, own: u8, offset: u32) -> Result<u8, ApkErr
     u8::try_from(u32::from(own) + offset).map_err(|_| r.err(at + CHUNK_HEADER))
 }
 
-/// Checks a type spec chunk; returns its type id.
-fn type_spec(r: &Reader<'_>, at: usize, c: &Chunk, offset: u32) -> Result<u8, ApkError> {
+/// Checks a type spec chunk; returns its type id and entry count (the
+/// flags follow its header).
+fn type_spec(r: &Reader<'_>, at: usize, c: &Chunk, offset: u32) -> Result<(u8, u32), ApkError> {
     if c.header < TYPE_SPEC_HEADER {
         return Err(r.err(at));
     }
@@ -274,11 +295,11 @@ fn type_spec(r: &Reader<'_>, at: usize, c: &Chunk, offset: u32) -> Result<u8, Ap
     let own = h.u8()?;
     let _res0 = h.u8()?;
     let _res1 = h.u16()?;
-    let count = h.u32()? as usize;
-    if count.saturating_mul(4) > c.len - c.header {
+    let count = h.u32()?;
+    if (count as usize).saturating_mul(4) > c.len - c.header {
         return Err(r.err(at + 12));
     }
-    type_id(r, at, own, offset)
+    Ok((type_id(r, at, own, offset)?, count))
 }
 
 /// Checks a type chunk's header and entry table (AOSP `VerifyResTableType`).
@@ -402,14 +423,33 @@ impl ResourceTable {
                 default = Some(v);
             }
             if let Some(v) = v
-                && info.all.len() < MAX_ENTRY_VALUES
                 && !info.all.iter().any(|w| self.same_value(*w, v))
             {
-                info.all.push(v);
+                if info.all.len() < MAX_ENTRY_VALUES {
+                    info.all.push(v);
+                } else {
+                    info.truncated = true;
+                }
             }
         }
         info.default = default.or(first).flatten();
+        info.spec_config = self.spec_flags(id) & SPEC_CONFIG_MASK;
         info
+    }
+
+    /// The type-spec flags of `id`'s entry (0 without a spec entry).
+    fn spec_flags(&self, id: u32) -> u32 {
+        let key = (id >> 16) as u16;
+        let index = id & 0xFFFF;
+        match self.specs.get(&key) {
+            Some(&(at, count)) if index < count => {
+                let r = Reader::new(&self.bytes, "resource type spec");
+                r.at(at + 4 * index as usize)
+                    .and_then(|mut h| h.u32())
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        }
     }
 
     /// A simple value as the typed attribute value it stands for (a
@@ -686,9 +726,15 @@ pub(crate) mod tests {
     }
 
     fn spec_chunk(id: u8, count: usize) -> Vec<u8> {
+        spec_chunk_flags(id, count, 0)
+    }
+
+    /// A type spec whose every entry has `flags`.
+    fn spec_chunk_flags(id: u8, count: usize, flags: u32) -> Vec<u8> {
         let mut header = vec![id, 0, 0, 0];
         header.extend_from_slice(&(count as u32).to_le_bytes());
-        chunk(0x0202, &header, &vec![0u8; count * 4])
+        let body: Vec<u8> = (0..count).flat_map(|_| flags.to_le_bytes()).collect();
+        chunk(0x0202, &header, &body)
     }
 
     fn package(id: u32, types: &[(u8, Vec<Config>)]) -> Vec<u8> {
@@ -756,8 +802,19 @@ pub(crate) mod tests {
     pub(crate) type SdkConfig = (u16, Vec<Option<(u8, u32)>>);
 
     pub(crate) fn config_table(type_id: u8, configs: &[SdkConfig]) -> Vec<u8> {
+        config_table_flags(type_id, &[], configs, 0)
+    }
+
+    /// `config_table` with a string pool and every entry's type-spec flags
+    /// set to `flags`.
+    pub(crate) fn config_table_flags(
+        type_id: u8,
+        strings: &[&str],
+        configs: &[SdkConfig],
+        flags: u32,
+    ) -> Vec<u8> {
         let n = configs.iter().map(|c| c.1.len()).max().unwrap_or(0);
-        let mut body = spec_chunk(type_id, n);
+        let mut body = spec_chunk_flags(type_id, n, flags);
         for (sdk, entries) in configs {
             let vals = entries
                 .iter()
@@ -768,7 +825,7 @@ pub(crate) mod tests {
         let mut header = 0x7fu32.to_le_bytes().to_vec();
         header.extend_from_slice(&[0u8; 256]);
         header.extend_from_slice(&[0u8; 20]);
-        table(&[], &[chunk(0x0200, &header, &body)])
+        table(strings, &[chunk(0x0200, &header, &body)])
     }
 
     /// A table of one package (0x7f) with one type `type_id` in the default

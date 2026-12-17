@@ -13,6 +13,11 @@
 //!   so a flag that differs by configuration can be shown at its most
 //!   exposed.
 //!
+//! Caps never hide an outcome: when an entry has more distinct values than
+//! `MAX_ENTRY_VALUES`, a graph has more outcomes than `MAX_FINALS`, or the
+//! id budget is spent, `candidates` adds `Unknown` (both readings) and sets
+//! `capped`, so callers show the more exposed value and say why.
+//!
 //! Every entry is read once (`ResourceTable::entry_info`, one pass over its
 //! type's configurations) and memoized; at most `MAX_IDS` distinct ids are
 //! read per manifest, so a crafted `resources.arsc` with tens of thousands
@@ -48,15 +53,21 @@ pub(crate) enum Final {
     Unknown(u32),
 }
 
+/// `candidates`' outcomes for one id, and whether a cap left some out.
+type Finals = (Vec<Final>, bool);
+
 pub(crate) struct Resolver<'a> {
     table: Option<&'a ResourceTable>,
     memo: RefCell<HashMap<u32, Rc<EntryInfo>>>,
     /// `candidates` per starting id (only ids already in `memo`, so bounded
     /// by `MAX_IDS`): many attributes naming one crafted resource walk its
     /// graph once.
-    finals: RefCell<HashMap<u32, Rc<Vec<Final>>>>,
+    finals: RefCell<HashMap<u32, Rc<Finals>>>,
     /// Set once an id couldn't be read because the budget was spent.
     pub(crate) over_budget: Cell<bool>,
+    /// Set when a cap or the budget left an outcome unknown since the last
+    /// `take_capped`.
+    capped: Cell<bool>,
 }
 
 impl<'a> Resolver<'a> {
@@ -66,11 +77,14 @@ impl<'a> Resolver<'a> {
             memo: RefCell::new(HashMap::new()),
             finals: RefCell::new(HashMap::new()),
             over_budget: Cell::new(false),
+            capped: Cell::new(false),
         }
     }
 
-    pub(crate) fn table(&self) -> Option<&'a ResourceTable> {
-        self.table
+    /// Whether a cap or the id budget made an outcome unknown since the
+    /// last call (with a table; no table is plainly unknown).
+    pub(crate) fn take_capped(&self) -> bool {
+        self.capped.replace(false)
     }
 
     fn entry(&self, id: u32) -> Option<Rc<EntryInfo>> {
@@ -80,6 +94,7 @@ impl<'a> Resolver<'a> {
         }
         if self.memo.borrow().len() >= MAX_IDS {
             self.over_budget.set(true);
+            self.capped.set(true);
             return None;
         }
         let e = Rc::new(table.entry_info(id));
@@ -125,9 +140,12 @@ impl<'a> Resolver<'a> {
         Final::Unresolved(id)
     }
 
-    /// True when `v` is a reference whose chain (through the default
-    /// configuration) has an entry defined in more than one configuration,
-    /// which `TypedArray` reports as changing with the configuration.
+    /// `TypedArray`'s changing configurations for `v` are non-zero: an entry
+    /// on its chain (through the default configuration) has configuration
+    /// bits in its type-spec flags (`AssetManager2::FindEntry` ORs them in
+    /// while `ResolveReference` follows the chain). Then
+    /// `getNonConfigurationString` gives null. How many configurations
+    /// define the entry doesn't matter.
     pub(crate) fn varies(&self, v: &AttrValue) -> bool {
         let AttrValue::Ref(start) = v else {
             return false;
@@ -137,7 +155,7 @@ impl<'a> Resolver<'a> {
             let Some(e) = self.entry(id) else {
                 return false;
             };
-            if e.configs > 1 {
+            if e.spec_config != 0 {
                 return true;
             }
             match e.default {
@@ -162,11 +180,21 @@ impl<'a> Resolver<'a> {
             return out;
         }
         if let Some(known) = self.finals.borrow().get(start) {
-            return known.as_ref().clone();
+            if known.1 {
+                self.capped.set(true);
+            }
+            return known.0.clone();
         }
+        let mut capped = false;
+        let full = Cell::new(false);
         let push = |f: Final, out: &mut Vec<Final>| {
-            if out.len() < MAX_FINALS && !out.contains(&f) {
+            if out.contains(&f) {
+                return;
+            }
+            if out.len() < MAX_FINALS {
                 out.push(f);
+            } else {
+                full.set(true);
             }
         };
         let mut seen = HashSet::from([*start]);
@@ -175,9 +203,15 @@ impl<'a> Resolver<'a> {
             let mut next = Vec::new();
             for id in level {
                 let Some(e) = self.entry(id) else {
+                    // The id budget is spent (there is a table here).
                     push(Final::Unknown(id), &mut out);
+                    capped = true;
                     continue;
                 };
+                if e.truncated {
+                    push(Final::Unknown(id), &mut out);
+                    capped = true;
+                }
                 for &(kind, data) in &e.all {
                     match kind {
                         TYPE_REFERENCE if data == 0 => push(Final::Null, &mut out),
@@ -194,14 +228,23 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
-            if next.is_empty() || out.len() >= MAX_FINALS {
+            if next.is_empty() || full.get() {
                 break;
             }
             level = next;
         }
+        capped |= full.get();
+        if capped {
+            // Outcomes were left out: both readings stay possible.
+            self.capped.set(true);
+            if !out.iter().any(|f| matches!(f, Final::Unknown(_))) {
+                out.pop();
+                out.push(Final::Unknown(*start));
+            }
+        }
         self.finals
             .borrow_mut()
-            .insert(*start, Rc::new(out.clone()));
+            .insert(*start, Rc::new((out.clone(), capped)));
         out
     }
 }
@@ -210,7 +253,7 @@ impl<'a> Resolver<'a> {
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::arsc::tests::{config_table, typed_table};
+    use crate::arsc::tests::{config_table, config_table_flags, typed_table};
     use crate::parse_arsc;
 
     const REF: u8 = 0x01;
@@ -262,7 +305,14 @@ mod tests {
         let c = r.candidates(&v);
         assert!(c.contains(&Final::Value(AttrValue::Bool(true))));
         assert!(c.contains(&Final::Value(AttrValue::Bool(false))));
-        assert!(r.varies(&v));
+        // Changing configurations come from the type-spec flags, not from
+        // how many configurations define the entry.
+        assert!(!r.varies(&v));
+        let configs = [(0, vec![Some((BOOL, 0))]), (23, vec![Some((BOOL, 0))])];
+        for (flags, varies) in [(0x0400, true), (0x4000_0000, false), (0, false)] {
+            let t = parse_arsc(&config_table_flags(0x02, &[], &configs, flags)).unwrap();
+            assert_eq!(Resolver::new(Some(&t)).varies(&v), varies, "{flags:#x}");
+        }
     }
 
     #[test]

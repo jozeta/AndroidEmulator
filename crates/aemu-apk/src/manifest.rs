@@ -92,6 +92,10 @@ pub const NOTE_FLAG: &str = "Depends on feature flag";
 pub const NOTE_CONFIG: &str = "Differs by device configuration (shown: the more exposed value)";
 pub const NOTE_ORDER: &str = "Attributes out of order: Android ignores";
 pub const NOTE_NO_ID: &str = "has no resource id; Android ignores it";
+pub const NOTE_CAPPED: &str =
+    "Too many resource configurations to check every value (shown: the more exposed value)";
+/// Most conditional `<application>` elements merged.
+const MAX_APPLICATIONS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtectionBase {
@@ -258,7 +262,17 @@ pub struct Manifest {
     pub version_code: Option<u64>,
     pub version_name: Option<String>,
     pub min_sdk: Option<u32>,
+    /// The unconditional `<uses-sdk>`'s targetSdk in the default
+    /// configuration, when it is a number.
     pub target_sdk: Option<u32>,
+    /// The lowest targetSdk any reading gives: flag-gated `<uses-sdk>`
+    /// elements, values that differ by device configuration, and values that
+    /// can't be read (counted as 1). A lower targetSdk is the more exposed
+    /// one (implicit provider exports, no "missing android:exported" install
+    /// error, the user CA store trusted up to 23, cleartext allowed below
+    /// 28), so defaults are applied with this value. 0 without `<uses-sdk>`
+    /// (`DEFAULT_TARGET_SDK_VERSION`), 10 000 for a preview codename.
+    pub exposure_target_sdk: u32,
     pub compile_sdk: Option<u32>,
     pub shared_user_id: Option<String>,
     pub app: AppFlags,
@@ -295,6 +309,7 @@ pub fn manifest_from_xml(
             version_name: None,
             min_sdk: None,
             target_sdk: None,
+            exposure_target_sdk: 0,
             compile_sdk: None,
             shared_user_id: None,
             app: AppFlags::default(),
@@ -305,6 +320,7 @@ pub fn manifest_from_xml(
             package,
         },
         target_now: 0,
+        sdk_seen: false,
         deferred: Deferred::default(),
         apps: Vec::new(),
         seen_uses: HashSet::new(),
@@ -406,9 +422,11 @@ type Next = Option<Cond>;
 struct Builder<'a> {
     r: Reader<'a>,
     m: Manifest,
-    /// The targetSdk the device has at this point of the walk
+    /// The lowest targetSdk the device can have at this point of the walk
     /// (DEFAULT_TARGET_SDK_VERSION 0 until a uses-sdk).
     target_now: i64,
+    /// A `<uses-sdk>` was read.
+    sdk_seen: bool,
     deferred: Deferred,
     /// Conditions of the `<application>`s handled so far.
     apps: Vec<Cond>,
@@ -518,16 +536,25 @@ impl Builder<'_> {
         match el.name.as_str() {
             "application" => {
                 // The first <application> is parsed; later ones only log a
-                // warning and aren't consumed. While every one so far is
+                // warning and aren't consumed (ParsingPackageUtils
+                // parseBaseApkTags: "<manifest> has more than one
+                // <application>", no skip). While every one so far is
                 // conditional, this one may be the device's first.
                 let taken = self.apps.iter().any(Vec::is_empty);
                 if taken {
                     return Some(parent.clone());
                 }
+                if self.apps.len() >= MAX_APPLICATIONS {
+                    self.note(format!(
+                        "More than {MAX_APPLICATIONS} <application> elements depend on feature \
+                         flags; later ones are not read"
+                    ));
+                    return Some(parent.clone());
+                }
                 let mut cond = own.clone();
                 for earlier in &self.apps {
                     if let Some(c) = cond_text(earlier) {
-                        cond.push(format!("!({c})"));
+                        cond = with(&cond, cut(format!("!({c})"), MAX_FLAG_LEN));
                     }
                 }
                 if !self.apps.is_empty() {
@@ -546,44 +573,85 @@ impl Builder<'_> {
                     None
                 }
             }
+            // parseUsesSdk reads its children (extension-sdk, others
+            // unknownTag-skipped).
             "uses-sdk" => {
-                self.uses_sdk(el);
+                self.uses_sdk(el, own);
                 None
             }
+            // parseUsesPermission loops over its children.
             "uses-permission" | "uses-permission-sdk-23" | "uses-permission-sdk-m" => {
                 self.uses_permission(el, own);
                 None
             }
+            // ParsedPermissionUtils.parsePermission ends with
+            // ComponentParseUtils.parseAllMetaData, which consumes the
+            // subtree, except when maxSdkVersion is set and below the
+            // device's SDK (ParsedPermissionUtils:75-78): then it returns
+            // before, and the manifest loop visits the children. The device
+            // SDK isn't known here, so with a maxSdkVersion both happen.
             "permission" => {
+                let max = self.r.get_int(el, attrs::MAX_SDK).filter(|m| *m != -1);
                 self.permission(el);
-                Some(parent.clone())
+                max.map(|m| with(parent, format!("device SDK above {m}")))
             }
-            // Handlers that don't read or skip their children.
+            // Handlers that don't read or skip their children
+            // (ParsingPackageUtils android-16.0.0_r1): parseOverlay,
+            // parseUsesConfiguration, parseUsesFeature, parseSupportScreens,
+            // parseProtectedBroadcast, parseOriginalPackage,
+            // parseAdoptPermissions, parseRestrictUpdateHash.
             "overlay"
-            | "permission-group"
-            | "permission-tree"
             | "uses-configuration"
             | "uses-feature"
             | "support-screens"
             | "protected-broadcast"
-            | "instrumentation"
             | "original-package"
             | "adopt-permissions"
-            | "restrict-update"
-            | "install-constraints" => Some(parent.clone()),
-            // key-sets, feature-group, queries, attribution, the skipped
-            // tags, and unknown tags (ParsingUtils.unknownTag) consume.
+            | "restrict-update" => Some(parent.clone()),
+            // Consume their subtree: permission-group, permission-tree
+            // (ParsedPermissionUtils parseAllMetaData), instrumentation
+            // (ParsedInstrumentationUtils parseAllMetaData), key-sets,
+            // feature-group, queries, attribution/feature
+            // (ParsedAttributionUtils), install-constraints
+            // (InstallConstraintsTagParser: reads its children or fails the
+            // install), uses-gl-texture, compatible-screens, supports-input
+            // and eat-comment (skipCurrentTag), and unknown tags
+            // (ParsingUtils.unknownTag).
             _ => None,
         }
     }
 
-    fn uses_sdk(&mut self, el: &XmlElement) {
+    /// One `<uses-sdk>`. The unconditional one sets `target_sdk`; a
+    /// flag-gated one may be skipped or applied, so it only lowers the
+    /// exposure target (a lower targetSdk is the more exposed reading).
+    fn uses_sdk(&mut self, el: &XmlElement, own: &Cond) {
         self.check_attrs(el, &[attrs::MIN_SDK, attrs::TARGET_SDK], "<uses-sdk>");
-        let (min, target, effective) = self.r.uses_sdk(el);
-        self.m.min_sdk = min;
-        self.m.target_sdk = target;
-        self.target_now = effective;
-        self.deferred.enable(effective);
+        let sdk = self.r.uses_sdk(el);
+        if self.r.res.take_capped() {
+            self.note(format!("<uses-sdk>: {NOTE_CAPPED}"));
+        }
+        match cond_text(own) {
+            None => {
+                self.m.min_sdk = sdk.min;
+                self.m.target_sdk = sdk.target;
+                self.target_now = sdk.lowest;
+            }
+            Some(flag) => {
+                self.target_now = self.target_now.min(sdk.lowest);
+                self.note(format!(
+                    "targetSdk depends on feature flag {flag} (exposure shown for the lower value)"
+                ));
+            }
+        }
+        if sdk.uncertain {
+            self.note(
+                "targetSdk differs by device configuration or can't be read (exposure shown \
+                 for the lowest value)"
+                    .to_string(),
+            );
+        }
+        self.sdk_seen = true;
+        self.deferred.enable(self.target_now);
     }
 
     fn uses_permission(&mut self, el: &XmlElement, own: &Cond) {
@@ -624,6 +692,7 @@ impl Builder<'_> {
                 attrs::NAME,
                 attrs::PROTECTION_LEVEL,
                 attrs::PERMISSION_GROUP,
+                attrs::MAX_SDK,
             ],
             "<permission>",
         );
@@ -660,9 +729,13 @@ impl Builder<'_> {
             ],
             "<application>",
         );
+        self.r.res.take_capped();
         let flags = self.r.app_flags(app);
         if flags.differs_by_config {
             self.note(format!("<application>: {NOTE_CONFIG}"));
+        }
+        if self.r.res.take_capped() {
+            self.note(format!("<application>: {NOTE_CAPPED}"));
         }
         if self.apps.is_empty() {
             self.m.app = flags;
@@ -738,6 +811,7 @@ impl Builder<'_> {
         app_permission: Option<&str>,
         target: i64,
     ) {
+        self.r.res.take_capped();
         let Some(name) = self
             .r
             .string(el, attrs::NAME, false)
@@ -747,6 +821,11 @@ impl Builder<'_> {
         };
         let name = class_name(&self.m.package, &name);
         let context = format!("<{} {name}>", kind.tag());
+        // A name whose resource changes with the configuration is null on
+        // the device; the component is still shown, with the note.
+        if self.r.changes(el, attrs::NAME) {
+            self.note(format!("{context}: {NOTE_CONFIG}"));
+        }
         let mut ids = vec![
             attrs::NAME,
             attrs::EXPORTED,
@@ -826,6 +905,9 @@ impl Builder<'_> {
             conditional_on_flag: cond_text(cond),
             differs_by_config,
         };
+        if self.r.res.take_capped() {
+            self.note(format!("{context}: {NOTE_CAPPED}"));
+        }
         self.m.components.push(component);
     }
 
@@ -901,6 +983,11 @@ impl Builder<'_> {
     }
 
     fn finish(mut self) -> Manifest {
+        self.m.exposure_target_sdk = if self.sdk_seen {
+            u32::try_from(self.target_now.max(0)).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
         if self.deferred.fails {
             for &i in &self.missing_exported {
                 if let Some(c) = self.m.components.get_mut(i) {
@@ -938,6 +1025,23 @@ fn valid_package(name: &str) -> bool {
         }
     }
     separator && name.len() <= 255
+}
+
+enum Sdk {
+    Num(i32),
+    Code,
+    Unknown,
+}
+
+/// What `Reader::uses_sdk` found.
+struct SdkRead {
+    /// minSdk and targetSdk in the default configuration, as numbers.
+    min: Option<u32>,
+    target: Option<u32>,
+    /// The lowest targetSdk any configuration (or an unreadable value) gives.
+    lowest: i64,
+    /// More than one targetSdk is possible, or one can't be read.
+    uncertain: bool,
 }
 
 /// `ParsingUtils.buildClassName`.
@@ -1068,13 +1172,15 @@ impl Reader<'_> {
         }
     }
 
-    /// `TypedArray.getNonConfigurationString(id, 0)`: `None` when the value
-    /// changes with the configuration (Android gives null then). A value
-    /// that can't be known is `None` when `unknown_is_none` (for
-    /// permissions: unprotected is the exposed reading), else its "@0x…".
-    fn string(&self, el: &XmlElement, id: u32, unknown_is_none: bool) -> Option<String> {
+    /// `TypedArray.getNonConfigurationString(id, 0)` in the default
+    /// configuration. Android gives null when the value changes with the
+    /// configuration (`changes`); with `null_is_exposed` (permissions: no
+    /// permission is the exposed reading) that is `None` here too, otherwise
+    /// the value is shown and the caller notes it. A value that can't be
+    /// known is `None` with `null_is_exposed`, else its "@0x…".
+    fn string(&self, el: &XmlElement, id: u32, null_is_exposed: bool) -> Option<String> {
         let a = attr(el, id)?;
-        if self.res.varies(&a.value) {
+        if null_is_exposed && self.res.varies(&a.value) {
             return None;
         }
         match self.res.resolve(&a.value) {
@@ -1082,9 +1188,16 @@ impl Reader<'_> {
             Final::Value(AttrValue::Str(s)) => Some(s),
             Final::Value(v) => coerce(&v),
             Final::Unresolved(r) => Some(format!("@{}", r as i32)),
-            Final::Unknown(_) if unknown_is_none => None,
+            Final::Unknown(_) if null_is_exposed => None,
             Final::Unknown(r) => Some(format!("@0x{r:08x}")),
         }
+    }
+
+    /// The attribute's changing configurations are non-zero
+    /// (`TypedArray` `STYLE_CHANGING_CONFIGURATIONS`, from the type-spec
+    /// flags).
+    fn changes(&self, el: &XmlElement, id: u32) -> bool {
+        attr(el, id).is_some_and(|a| self.res.varies(&a.value))
     }
 
     /// `TypedArray.getNonResourceString`: a string written in the XML only.
@@ -1095,53 +1208,89 @@ impl Reader<'_> {
         }
     }
 
-    /// One `<uses-sdk>` (AOSP `parseUsesSdk`, which reads `peekValue`: a
-    /// string is a codename, anything else its data): (minSdk, targetSdk)
-    /// as numbers when they are, and the targetSdk the device uses.
-    fn uses_sdk(&self, el: &XmlElement) -> (Option<u32>, Option<u32>, i64) {
-        enum Sdk {
-            Num(i32),
-            Code,
-        }
-        let read = |id| match self.value(el, id)? {
-            Final::Value(AttrValue::Str(_)) => Some(Sdk::Code),
-            // "If it's not a string, it's an integer": val.data.
-            Final::Value(v) => Some(Sdk::Num(data_of(&v))),
-            Final::Unresolved(r) => Some(Sdk::Num(r as i32)),
-            Final::Unknown(_) | Final::Null => None,
+    /// One `<uses-sdk>` as AOSP `parseUsesSdk` reads it (`peekValue`: a
+    /// string is a codename, anything else its data; an absent targetSdk is
+    /// the minSdk, an absent minSdk `DEFAULT_MIN_SDK_VERSION` 1), over every
+    /// value a device configuration can give. A value that can't be read
+    /// (no table, a cap) counts as 1, the lowest plausible targetSdk.
+    fn uses_sdk(&self, el: &XmlElement) -> SdkRead {
+        let read = |id| -> Vec<Option<Sdk>> {
+            let Some(a) = attr(el, id) else {
+                return vec![None];
+            };
+            self.res
+                .candidates(&a.value)
+                .into_iter()
+                .map(|f| match f {
+                    // peekValue gives null for TYPE_NULL.
+                    Final::Null => None,
+                    Final::Value(AttrValue::Str(_)) => Some(Sdk::Code),
+                    // "If it's not a string, it's an integer": val.data.
+                    Final::Value(v) => Some(Sdk::Num(data_of(&v))),
+                    Final::Unresolved(r) => Some(Sdk::Num(r as i32)),
+                    Final::Unknown(_) => Some(Sdk::Unknown),
+                })
+                .collect()
         };
-        let min = read(attrs::MIN_SDK);
-        let target = read(attrs::TARGET_SDK);
-        let number = |s: &Option<Sdk>| match s {
-            Some(Sdk::Num(d)) => u32::try_from(*d).ok(),
+        let mins = read(attrs::MIN_SDK);
+        let targets = read(attrs::TARGET_SDK);
+        let number = |s: Option<&Option<Sdk>>| match s {
+            Some(Some(Sdk::Num(d))) => u32::try_from(*d).ok(),
             _ => None,
         };
-        let min_number = number(&min);
-        // An absent targetSdk is the minSdk (DEFAULT_MIN_SDK_VERSION 1).
-        let (target_number, effective) = match (&target, &min) {
-            (Some(Sdk::Num(d)), _) => (number(&target), i64::from(*d)),
-            (Some(Sdk::Code), _) | (None, Some(Sdk::Code)) => (None, CODENAME_SDK),
-            (None, Some(Sdk::Num(d))) => (min_number, i64::from(*d)),
-            (None, None) => (None, 1),
+        let level = |s: &Option<Sdk>| match s {
+            Some(Sdk::Num(d)) => Some(i64::from(*d)),
+            Some(Sdk::Code) => Some(CODENAME_SDK),
+            Some(Sdk::Unknown) => Some(1),
+            None => None,
         };
-        (min_number, target_number, effective)
+        let min = number(mins.first());
+        let target = match targets.first() {
+            Some(None) => min,
+            t => number(t),
+        };
+        let lowest_min = mins
+            .iter()
+            .map(|m| level(m).unwrap_or(1))
+            .min()
+            .unwrap_or(1);
+        let lowest = targets
+            .iter()
+            .map(|t| level(t).unwrap_or(lowest_min))
+            .min()
+            .unwrap_or(lowest_min);
+        let unknown = |l: &[Option<Sdk>]| l.iter().any(|s| matches!(s, Some(Sdk::Unknown)));
+        let uncertain = targets.len() > 1
+            || unknown(&targets)
+            || (matches!(targets.first(), Some(None)) && (mins.len() > 1 || unknown(&mins)));
+        SdkRead {
+            min,
+            target,
+            lowest,
+            uncertain,
+        }
     }
 
     fn app_flags(&self, app: &XmlElement) -> AppFlags {
+        // TypedArray.getResourceId: a reference names a resource; @null is
+        // no value. Resolved through the Resolver (memoized, budgeted): the
+        // default configuration's path, and whether another configuration
+        // names another file.
         let (network_security_config, nsc_differs_by_config) =
             match attr(app, attrs::NETWORK_SECURITY_CONFIG).map(|a| &a.value) {
-                // TypedArray.getResourceId: a reference names a resource;
-                // @null is no value.
-                Some(AttrValue::Ref(id)) if *id != 0 => match self.res.table() {
-                    Some(t) => (
-                        Some(
-                            t.string_value(*id)
-                                .map_or_else(|| format!("@0x{id:08x}"), str::to_string),
-                        ),
-                        t.string_values_disagree(*id),
-                    ),
-                    None => (Some(format!("@0x{id:08x}")), false),
-                },
+                Some(v @ AttrValue::Ref(id)) if *id != 0 => {
+                    let text = |f: &Final| match f {
+                        Final::Value(AttrValue::Str(s)) => Some(s.clone()),
+                        Final::Null => None,
+                        Final::Value(_) | Final::Unresolved(_) | Final::Unknown(_) => {
+                            Some(format!("@0x{id:08x}"))
+                        }
+                    };
+                    let all = self.res.candidates(v);
+                    let first = all.first().and_then(text);
+                    let differs = all.iter().any(|f| text(f) != first);
+                    (first, differs)
+                }
                 _ => (None, false),
             };
         let (debuggable, d1) = self.flag(app, attrs::DEBUGGABLE, false);
@@ -1208,35 +1357,53 @@ fn data_of(v: &AttrValue) -> i32 {
     }
 }
 
-/// `XmlUtils.convertValueToInt`: optional '-', then "0x"/"0X" hex, "#"
-/// hex, "0" octal, or decimal; `None` when it isn't a number.
+/// `XmlUtils.convertValueToInt` (android-16.0.0_r1 XmlUtils.java:306-350),
+/// `None` where Java returns the default or throws: an optional '-' (sign
+/// -1), then "0" alone is 0, "0x"/"0X" is hex, another leading "0" octal,
+/// "#" hex, else decimal; the rest goes to `Integer.parseInt(rest, base)`,
+/// which takes one more optional sign, needs at least one digit, and
+/// refuses values outside `i32` (`i32::from_str_radix` does the same, for
+/// ASCII digits; Java also takes other Unicode digits, read as `None`
+/// here). The product with the sign wraps as Java's `int` does, so
+/// "--2147483648" is `i32::MIN`.
 fn convert_int(s: &str) -> Option<i32> {
-    let (neg, body) = match s.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, s),
+    let bytes = s.as_bytes();
+    let (sign, mut index) = match bytes.first()? {
+        b'-' => (-1i32, 1usize),
+        _ => (1, 0),
     };
-    let (digits, radix) =
-        if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-            (h, 16)
-        } else if let Some(h) = body.strip_prefix('#') {
-            (h, 16)
-        } else if body.len() > 1 && body.starts_with('0') {
-            (body.get(1..)?, 8)
-        } else {
-            (body, 10)
-        };
-    let v = i64::from_str_radix(digits, radix).ok()?;
-    let v = if neg { -v } else { v };
-    // Integer.parseInt(…, radix) for hex accepts up to 0xffffffff here
-    // (Long.parseLong then cast).
-    Some(v as i32)
+    // Java's charAt past the end throws: no value.
+    let base = match *bytes.get(index)? {
+        b'0' => {
+            if index + 1 == bytes.len() {
+                return Some(0);
+            }
+            match *bytes.get(index + 1)? {
+                b'x' | b'X' => {
+                    index += 2;
+                    16
+                }
+                _ => {
+                    index += 1;
+                    8
+                }
+            }
+        }
+        b'#' => {
+            index += 1;
+            16
+        }
+        _ => 10,
+    };
+    let value = i32::from_str_radix(s.get(index..)?, base).ok()?;
+    Some(value.wrapping_mul(sign))
 }
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::arsc::tests::{config_table, string_table, typed_table};
+    use crate::arsc::tests::{config_table, config_table_flags, string_table, typed_table};
     use crate::attrs;
     use crate::testxml::{Opts, TestAttr, TestEl, TestVal, axml, axml_with, s};
     use crate::{AttrValue, XmlAttr, parse_arsc, parse_axml, parse_nsc};
@@ -2470,5 +2637,234 @@ mod tests {
         );
         let m = manifest_from_xml(&root, None).unwrap();
         assert_eq!(component(&m, "com.example.app.M").conditional_on_flag, None);
+    }
+
+    #[test]
+    fn flag_gated_uses_sdk_uses_the_more_exposed_target() {
+        let provider = || app(vec![named("provider", ".P")]);
+        // The device skips the flagged element when the flag is off (an
+        // undefined flag is off): targetSdk 16, the provider exported.
+        let m = manifest(
+            root()
+                .child(sdk(Some(14), Some(16)))
+                .child(flagged(sdk(None, Some(33)), "no.such.flag"))
+                .child(provider()),
+        );
+        assert_eq!(m.target_sdk, Some(16));
+        assert_eq!(m.exposure_target_sdk, 16);
+        assert_eq!(
+            component(&m, "com.example.app.P").exported,
+            Exported::Implicit(true)
+        );
+        assert!(has_note(
+            &m,
+            "targetSdk depends on feature flag no.such.flag (exposure shown for the lower value)"
+        ));
+        // A flag-gated lower target lowers the exposure, not target_sdk.
+        let m = manifest(
+            root()
+                .child(sdk(Some(21), Some(33)))
+                .child(flagged(sdk(None, Some(16)), "f"))
+                .child(app(vec![
+                    named("provider", ".P"),
+                    named("activity", ".A").child(filter(&["a.X"])),
+                ])),
+        );
+        assert_eq!(m.target_sdk, Some(33));
+        assert_eq!(m.exposure_target_sdk, 16);
+        assert_eq!(
+            component(&m, "com.example.app.P").exported,
+            Exported::Implicit(true)
+        );
+        // At 16 the missing android:exported doesn't fail the install.
+        assert!(!component(&m, "com.example.app.A").missing_exported_on_31);
+        // Without uses-sdk the device's targetSdk is 0.
+        assert_eq!(manifest(root()).exposure_target_sdk, 0);
+    }
+
+    #[test]
+    fn application_nested_in_permission_is_ignored_like_android() {
+        let decoy =
+            || app(vec![named("activity", ".Decoy")]).child(named("uses-permission", "p.DECOY"));
+        let real = || {
+            TestEl::new("application")
+                .android("debuggable", attrs::DEBUGGABLE, TestVal::Bool(true))
+                .child(with(named("activity", ".Real"), exported(true)))
+        };
+        // parseAllMetaData consumes the subtree of these four.
+        for tag in [
+            "permission",
+            "permission-group",
+            "permission-tree",
+            "instrumentation",
+        ] {
+            let m = manifest(
+                root()
+                    .child(named(tag, "com.example.app.P").child(decoy()))
+                    .child(real()),
+            );
+            assert!(m.app.debuggable, "{tag}");
+            assert_eq!(m.components.len(), 1, "{tag}");
+            assert_eq!(
+                component(&m, "com.example.app.Real").exported,
+                Exported::Explicit(true)
+            );
+            assert!(m.uses_permissions.is_empty(), "{tag}");
+        }
+        // A <permission> with maxSdkVersion below the device SDK returns
+        // before parseAllMetaData: its children may be the manifest loop's.
+        let m = manifest(
+            root()
+                .child(
+                    named("permission", "com.example.app.P")
+                        .android("maxSdkVersion", attrs::MAX_SDK, TestVal::Int(28))
+                        .child(decoy()),
+                )
+                .child(real()),
+        );
+        assert!(m.app.debuggable);
+        let d = component(&m, "com.example.app.Decoy");
+        assert_eq!(
+            d.conditional_on_flag.as_deref(),
+            Some("device SDK above 28")
+        );
+        // The real one is shown too, for devices where the decoy isn't read.
+        let r = component(&m, "com.example.app.Real");
+        assert_eq!(
+            r.conditional_on_flag.as_deref(),
+            Some("!(device SDK above 28)")
+        );
+    }
+
+    #[test]
+    fn junk_configurations_cannot_hide_exported() {
+        // @x: 17 different floats (default and v1..v16), true in v23 only.
+        let mut configs: Vec<crate::arsc::tests::SdkConfig> = (0..=16u16)
+            .map(|v| (v, vec![Some((0x04, 0x3f80_0000 + u32::from(v)))]))
+            .collect();
+        configs.push((23, vec![Some((0x12, 1))]));
+        let table = parse_arsc(&config_table(0x02, &configs)).unwrap();
+        let el = root().child(app(vec![with(
+            named("provider", ".P"),
+            ("exported", attrs::EXPORTED, TestVal::Ref(0x7f02_0000)),
+        )]));
+        let m = manifest_from_xml(&parse_axml(&axml(&el)).unwrap(), Some(&table)).unwrap();
+        let p = component(&m, "com.example.app.P");
+        assert_eq!(p.exported, Exported::Explicit(true));
+        assert!(p.differs_by_config);
+        assert!(has_note(&m, NOTE_CAPPED));
+    }
+
+    #[test]
+    fn id_budget_exhaustion_is_noted_not_hidden() {
+        // 500 permissions reading three distinct references each spend the
+        // 1 024-id budget before <uses-sdk>.
+        let mut el = root();
+        for i in 0..500u32 {
+            el = el.child(
+                TestEl::new("permission")
+                    .android("name", attrs::NAME, TestVal::Ref(0x7f01_0000 | i))
+                    .android(
+                        "protectionLevel",
+                        attrs::PROTECTION_LEVEL,
+                        TestVal::Ref(0x7f03_0000 | i),
+                    )
+                    .android(
+                        "maxSdkVersion",
+                        attrs::MAX_SDK,
+                        TestVal::Ref(0x7f04_0000 | i),
+                    ),
+            );
+        }
+        let el = el
+            .child(
+                TestEl::new("uses-sdk")
+                    .android("minSdkVersion", attrs::MIN_SDK, TestVal::Int(21))
+                    .android(
+                        "targetSdkVersion",
+                        attrs::TARGET_SDK,
+                        TestVal::Ref(0x7f05_0000),
+                    ),
+            )
+            .child(app(vec![
+                named("provider", ".Implicit"),
+                with(
+                    named("provider", ".Referenced"),
+                    ("exported", attrs::EXPORTED, TestVal::Ref(0x7f05_0001)),
+                ),
+            ]));
+        let table = parse_arsc(&typed_table(0x05, &[], &[(0x10, 33), (0x12, 0)])).unwrap();
+        let m = manifest_from_xml(&parse_axml(&axml(&el)).unwrap(), Some(&table)).unwrap();
+        // The targetSdk can't be read: not the minSdk, but the lowest.
+        assert_eq!(m.min_sdk, Some(21));
+        assert_eq!(m.target_sdk, None);
+        assert_eq!(m.exposure_target_sdk, 1);
+        assert!(has_note(
+            &m,
+            "targetSdk differs by device configuration or can't be read"
+        ));
+        assert_eq!(
+            component(&m, "com.example.app.Implicit").exported,
+            Exported::Implicit(true)
+        );
+        let r = component(&m, "com.example.app.Referenced");
+        assert_eq!(r.exported, Exported::Explicit(true));
+        assert!(r.differs_by_config);
+        assert!(has_note(&m, NOTE_CAPPED));
+    }
+
+    #[test]
+    fn same_value_in_two_configurations_does_not_drop_the_component() {
+        let configs = [(0, vec![Some((0x03, 0))]), (23, vec![Some((0x03, 0))])];
+        let el = root().child(app(vec![with(
+            TestEl::new("activity").android("name", attrs::NAME, TestVal::Ref(0x7f02_0000)),
+            exported(true),
+        )]));
+        let x = parse_axml(&axml(&el)).unwrap();
+        // Type-spec flags 0: no changing configurations, no note.
+        let t = parse_arsc(&config_table_flags(0x02, &[".Named"], &configs, 0)).unwrap();
+        let m = manifest_from_xml(&x, Some(&t)).unwrap();
+        assert!(
+            component(&m, "com.example.app.Named")
+                .exported
+                .is_exported()
+        );
+        assert!(m.notes.is_empty(), "{:?}", m.notes);
+        // With configuration bits the device reads no name; the component
+        // is still shown, with the note.
+        let t = parse_arsc(&config_table_flags(0x02, &[".Named"], &configs, 0x0400)).unwrap();
+        let m = manifest_from_xml(&x, Some(&t)).unwrap();
+        assert!(
+            component(&m, "com.example.app.Named")
+                .exported
+                .is_exported()
+        );
+        assert!(has_note(&m, NOTE_CONFIG));
+    }
+
+    #[test]
+    fn int_parse_follows_java_signs_and_handles_min_value() {
+        // XmlUtils.convertValueToInt, then Integer.parseInt.
+        assert_eq!(convert_int("12"), Some(12));
+        assert_eq!(convert_int("-12"), Some(-12));
+        assert_eq!(convert_int("0x1F"), Some(31));
+        assert_eq!(convert_int("#10"), Some(16));
+        assert_eq!(convert_int("017"), Some(15));
+        assert_eq!(convert_int("0"), Some(0));
+        assert_eq!(convert_int("-0"), Some(0));
+        // Integer.parseInt takes one sign of its own after convertValueToInt's.
+        assert_eq!(convert_int("--5"), Some(5));
+        assert_eq!(convert_int("-+5"), Some(-5));
+        // A third sign, no digits, or no number: Java throws.
+        for bad in ["---5", "-", "", "0x", "#", "--", "09", "12a", "0x-", "+"] {
+            assert_eq!(convert_int(bad), None, "{bad}");
+        }
+        // The edge of int: parseInt refuses 2147483648; the sign product
+        // wraps as Java's int does.
+        assert_eq!(convert_int("2147483647"), Some(i32::MAX));
+        assert_eq!(convert_int("-2147483648"), None);
+        assert_eq!(convert_int("--2147483648"), Some(i32::MIN));
+        assert_eq!(convert_int("0xffffffff"), None);
+        assert_eq!(convert_int("-0x80000000"), None);
     }
 }
