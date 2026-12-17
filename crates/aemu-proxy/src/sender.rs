@@ -41,6 +41,9 @@ pub const MAX_SENDS_IN_FLIGHT: usize = 8;
 pub const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest timeout a send accepts (longer ones are cut to it).
 pub const MAX_SEND_TIMEOUT: Duration = Duration::from_secs(180);
+/// The most response body bytes a send reads (hashing them); a longer
+/// body is cut here, so an endless one can't run on.
+pub const MAX_SEND_BODY: u64 = 64 * 1024 * 1024;
 /// The senders' share of the engine's server connections.
 pub(crate) const MAX_SEND_SERVER_CONNECTIONS: usize = 16;
 /// The most response body bytes a send returns, whatever `keep_body` asks
@@ -116,10 +119,14 @@ pub struct SendResult {
     pub head: ResponseHead,
     /// The first `keep_body` bytes of the body (as sent: never decoded).
     pub body: Vec<u8>,
-    /// The whole body's length.
+    /// The whole body's length (the bytes read, when cut at
+    /// [`MAX_SEND_BODY`]).
     pub body_len: u64,
-    /// The body was longer than `keep_body`.
+    /// The body was longer than `keep_body` (or cut at [`MAX_SEND_BODY`]).
     pub truncated: bool,
+    /// The SHA-256 (lower hex) of the whole body; `None` only when it was
+    /// cut at [`MAX_SEND_BODY`].
+    pub sha256: Option<String>,
     pub elapsed: Duration,
     pub protocol: Protocol,
 }
@@ -133,6 +140,7 @@ impl fmt::Debug for SendResult {
             .field("body", &format_args!("<{} bytes>", self.body.len()))
             .field("body_len", &self.body_len)
             .field("truncated", &self.truncated)
+            .field("sha256", &self.sha256.is_some())
             .field("elapsed", &self.elapsed)
             .field("protocol", &self.protocol)
             .finish()
@@ -440,7 +448,8 @@ pub(crate) async fn send(
 }
 
 /// The request and the whole response body (kept up to `keep_body`,
-/// stored in the flow when recorded).
+/// hashed, stored in the flow when recorded), read up to
+/// [`MAX_SEND_BODY`].
 async fn exchange(
     client: SendClient,
     request: Request<Full<Bytes>>,
@@ -468,9 +477,16 @@ async fn exchange(
     });
     let mut kept = Vec::new();
     let mut body_len: u64 = 0;
+    let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    let mut cut = false;
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| failure(&e))?;
         if let Some(data) = frame.data_ref() {
+            if body_len >= MAX_SEND_BODY {
+                cut = true;
+                break;
+            }
+            hasher.update(data);
             body_len = body_len.saturating_add(data.len() as u64);
             let room = keep_body.saturating_sub(kept.len());
             kept.extend_from_slice(data.get(..room.min(data.len())).unwrap_or_default());
@@ -486,13 +502,15 @@ async fn exchange(
     if let Some(s) = sink.take() {
         s.close();
     }
+    let sha256 = (!cut).then(|| hex::encode(hasher.finish().as_ref()));
     Ok(SendResult {
         flow: None,
         status,
         head,
         body: kept,
         body_len,
-        truncated: body_len > keep_body as u64,
+        truncated: cut || body_len > keep_body as u64,
+        sha256,
         elapsed: Duration::ZERO,
         protocol,
     })

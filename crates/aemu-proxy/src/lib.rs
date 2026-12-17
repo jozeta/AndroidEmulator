@@ -78,8 +78,8 @@ pub use rules::{
     Rule, RuleError, RuleOutcome, RuleSet, RuleSide, RuleTarget, ScopeFn, presets, rule_body,
 };
 pub use sender::{
-    DEFAULT_SEND_TIMEOUT, MAX_SEND_TIMEOUT, MAX_SENDS_IN_FLIGHT, SendError, SendRequest,
-    SendResult, SendTarget,
+    DEFAULT_SEND_TIMEOUT, MAX_SEND_BODY, MAX_SEND_TIMEOUT, MAX_SENDS_IN_FLIGHT, SendError,
+    SendRequest, SendResult, SendTarget,
 };
 pub use session::{
     FlowRecord, LoadReport, SESSION_FORMAT, SESSION_VERSION, SessionError, load_session,

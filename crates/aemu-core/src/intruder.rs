@@ -24,7 +24,6 @@
 use crate::Event;
 use crate::repeater::{head_problem, parse_target};
 use crate::state::SharedCore;
-use crate::view::sha256_hex;
 use aemu_proxy::{
     MAX_EDIT_BODY, Origin, RequestHead, SendError, SendRequest, SendResult, SendTarget,
     parse_request_head, validate_headers,
@@ -441,16 +440,32 @@ pub fn load_payloads(payloads: &Payloads) -> Result<Vec<String>, String> {
 
 /// A payload file: a regular file of at most [`PAYLOAD_FILE_MAX`] (checked
 /// before reading, and the read is capped), lossy UTF-8, one payload per
-/// line (`\n` or `\r\n`), blank lines skipped.
+/// line (`\n` or `\r\n`), blank lines skipped. A FIFO or device is
+/// refused before it is opened (opening a FIFO would wait for a writer),
+/// and on Unix the open doesn't block either; the handle is checked again.
 fn read_payload_file(path: &Path) -> Result<Vec<String>, String> {
     let too_big = || "The payload file is larger than 1 MiB".to_string();
-    let file =
-        std::fs::File::open(path).map_err(|e| format!("Couldn't open the payload file: {e}"))?;
+    let not_regular = || "The payload file isn't a regular file".to_string();
+    let before =
+        std::fs::metadata(path).map_err(|e| format!("Couldn't open the payload file: {e}"))?;
+    if !before.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("Couldn't open the payload file: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("Couldn't read the payload file: {e}"))?;
     if !meta.is_file() {
-        return Err("The payload file isn't a regular file".into());
+        return Err(not_regular());
     }
     if meta.len() > PAYLOAD_FILE_MAX {
         return Err(too_big());
@@ -559,11 +574,14 @@ pub(crate) type SendFn =
 pub(crate) type Emit = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// A row's kind for the errors-in-a-row count.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Outcome {
     /// The server answered (any status).
     Answered,
-    /// The target failed (refused, no connection, timeout).
+    /// The destination policy refused the target: every later request
+    /// would be refused too, so the run stops at once with this reason.
+    Refused(String),
+    /// The target failed (no connection, timeout).
     TargetError,
     /// Not the target's doing (busy, invalid).
     Other,
@@ -630,7 +648,7 @@ impl Job {
         let payload_in_head = in_head > 0 && (attack == Attack::BatteringRam || position < in_head);
         if payload_in_head && payload.chars().any(char::is_control) {
             return Err(not_sent(
-                "Not sent: invalid header (a payload in the head can't hold a line break or another control character)"
+                "Not sent: invalid header (a payload in the head can't hold a line break, tab or other control character)"
                     .into(),
             ));
         }
@@ -656,16 +674,18 @@ impl Job {
     /// Runs the plan; the last progress (rows not yet given, the count,
     /// why it stopped) for the caller to give after the run is forgotten.
     async fn run(&self) -> (Vec<ResultRow>, usize, usize, Option<String>) {
-        let payloads = match &self.plan.payloads {
+        // A list is used as it is (no copy); numbers and a file are made.
+        let payloads: Result<std::borrow::Cow<'_, [String]>, String> = match &self.plan.payloads {
+            Payloads::List(list) => check_list(list).map(|_| list.as_slice().into()),
             Payloads::File(_) => {
                 let p = self.plan.payloads.clone();
                 let load = tokio::task::spawn_blocking(move || load_payloads(&p));
                 tokio::select! {
                     () = self.stop.cancelled() => return (Vec::new(), 0, 0, Some(RUN_STOPPED.into())),
-                    r = load => r.unwrap_or_else(|e| Err(e.to_string())),
+                    r = load => r.unwrap_or_else(|e| Err(e.to_string())).map(Into::into),
                 }
             }
-            other => load_payloads(other),
+            other => load_payloads(other).map(Into::into),
         };
         let payloads = match payloads {
             Ok(p) => p,
@@ -720,6 +740,10 @@ impl Job {
                         Outcome::Answered => errors = 0,
                         Outcome::TargetError => errors += 1,
                         Outcome::Other => {}
+                        Outcome::Refused(why) => {
+                            stopped = Some(why);
+                            break;
+                        }
                     }
                     if errors >= ERRORS_IN_A_ROW {
                         stopped = Some(TARGET_STOPPED.to_string());
@@ -775,7 +799,6 @@ async fn send_one(
         Ok(r) => {
             let mut preview = r.body;
             preview.truncate(PREVIEW_BYTES);
-            let whole = !r.truncated && preview.len() as u64 == r.body_len;
             let row = ResultRow {
                 n,
                 payload,
@@ -783,16 +806,15 @@ async fn send_one(
                 len: r.body_len,
                 ms: u64::try_from(r.elapsed.as_millis()).unwrap_or(u64::MAX),
                 error: None,
-                sha256: whole.then(|| sha256_hex(&preview)),
+                sha256: r.sha256,
                 preview,
             };
             (row, Outcome::Answered)
         }
         Err(e) => {
-            let outcome = match e {
-                SendError::Refused(_) | SendError::Failed(_) | SendError::Timeout => {
-                    Outcome::TargetError
-                }
+            let outcome = match &e {
+                SendError::Refused(why) => Outcome::Refused(why.clone()),
+                SendError::Failed(_) | SendError::Timeout => Outcome::TargetError,
                 SendError::Busy | SendError::Invalid(_) => Outcome::Other,
             };
             let row = ResultRow {
@@ -1297,6 +1319,7 @@ mod tests {
             body: b"ok".to_vec(),
             body_len: 2,
             truncated: false,
+            sha256: Some(crate::sha256_hex(b"ok")),
             elapsed: Duration::from_millis(5),
             protocol: Protocol::Http1,
         }
@@ -1475,6 +1498,48 @@ mod tests {
         let last = until_done(&events).await;
         assert_eq!(last.stopped, None);
         assert_eq!(last.sent, 40);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_target_stops_the_run_at_once() {
+        let reps: Arc<Intruders> = Arc::default();
+        let (count, c) = {
+            let c = Arc::new(AtomicUsize::new(0));
+            (Arc::clone(&c), c)
+        };
+        let send: SendFn = Arc::new(move |_req| {
+            c.fetch_add(1, Ordering::SeqCst);
+            futures::future::ready(Err(SendError::Refused(
+                "This host is on this computer".into(),
+            )))
+            .boxed()
+        });
+        let (emit, events) = collector();
+        let mut p = plan(HEAD, "", Attack::BatteringRam, many(50));
+        p.rate = MAX_RATE;
+        reps.start("w", p, &consent(&[HOST_PORT]), send, emit)
+            .expect("started");
+        let last = until_done(&events).await;
+        assert_eq!(
+            last.stopped.as_deref(),
+            Some("This host is on this computer")
+        );
+        assert_eq!(last.sent, 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_payload_file_is_refused_without_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let why = load_payloads(&Payloads::File(fifo)).unwrap_err();
+        assert!(why.contains("regular file"), "{why}");
     }
 
     /// Sets its flag when dropped.
@@ -1752,6 +1817,37 @@ mod tests {
         // Only the requests that were sent reached the server.
         assert_eq!(got.len(), 2);
         assert_eq!(rows.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn intruder_rows_have_the_sha256_of_long_bodies() {
+        let reps: Arc<Intruders> = Arc::default();
+        let long = vec![b'z'; 10_000];
+        let sha = crate::sha256_hex(&long);
+        let s2 = sha.clone();
+        let send: SendFn = Arc::new(move |req: SendRequest| {
+            let mut r = ok_answer();
+            r.body = vec![b'z'; req.keep_body];
+            r.body_len = 10_000;
+            r.truncated = true;
+            r.sha256 = Some(s2.clone());
+            futures::future::ready(Ok(r)).boxed()
+        });
+        let (emit, events) = collector();
+        let mut p = plan(HEAD, "", Attack::BatteringRam, many(1));
+        p.rate = MAX_RATE;
+        reps.start("w", p, &consent(&[HOST_PORT]), send, emit)
+            .expect("started");
+        until_done(&events).await;
+        let rows: Vec<ResultRow> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|e| e.rows.clone())
+            .collect();
+        assert_eq!(rows[0].len, 10_000);
+        assert_eq!(rows[0].preview.len(), PREVIEW_BYTES);
+        assert_eq!(rows[0].sha256.as_deref(), Some(sha.as_str()));
     }
 
     // --- Anomalies and Debug ---

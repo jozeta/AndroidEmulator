@@ -454,6 +454,46 @@ async fn an_explicit_host_is_sent_over_h2() {
 }
 
 #[tokio::test]
+async fn sender_hashes_the_whole_body_beyond_keep_body() {
+    let rig = rig().await;
+    let server = support::http_server().await;
+    let mut req = get(server.port, "/big");
+    req.keep_body = 1000;
+    req.record = false;
+    let res = rig.engine.send(req).await.unwrap();
+    assert_eq!(res.body.len(), 1000);
+    assert!(res.truncated);
+    assert_eq!(
+        res.sha256.as_deref(),
+        Some(support::sha256_hex(&vec![b'x'; support::BIG_BODY]).as_str()),
+        "the hash is of the whole body, not the part kept"
+    );
+    // An empty body has the empty hash.
+    let res = rig
+        .engine
+        .send(get(server.port, "/not-modified"))
+        .await
+        .unwrap();
+    assert_eq!(
+        res.sha256.as_deref(),
+        Some(support::sha256_hex(b"").as_str())
+    );
+    // A body past the read cap is cut there and has no hash.
+    let mut req = get(server.port, "/endless");
+    req.keep_body = 10;
+    req.record = false;
+    req.timeout = Duration::from_secs(60);
+    let res = rig.engine.send(req).await.unwrap();
+    assert!(res.truncated);
+    assert_eq!(res.sha256, None);
+    assert!(res.body_len >= aemu_proxy::MAX_SEND_BODY);
+    assert!(
+        res.body_len < support::ENDLESS_TOTAL,
+        "reading stopped at the cap"
+    );
+}
+
+#[tokio::test]
 async fn keep_body_is_capped() {
     let rig = rig().await;
     let server = support::http_server().await;
