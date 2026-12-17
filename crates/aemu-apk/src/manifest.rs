@@ -76,6 +76,8 @@ const MAX_VISITS: usize = 1_000_000;
 /// `Build.VERSION_CODES.JELLY_BEAN_MR1`: providers of apps targeting less
 /// are exported by default.
 const PROVIDER_EXPORT_BELOW: i64 = 17;
+/// `Build.VERSION_CODES.P`: apps targeting less allow cleartext by default.
+const CLEARTEXT_DEFAULT_BELOW: i64 = 28;
 /// `Build.VERSION_CODES.S`: from here a missing `android:exported` on a
 /// component with intent-filters fails the install.
 const EXPORTED_REQUIRED_FROM: i64 = 31;
@@ -97,6 +99,9 @@ pub const NOTE_CONFIG_LOWER: &str =
     "differs by device configuration (shown: the more exposed value)";
 pub const NOTE_CAPPED: &str =
     "Too many resource configurations to check every value (shown: the more exposed value)";
+/// Shown (here and by T4) when `AppFlags::nsc_complete` is false or a
+/// candidate file can't be read.
+pub const NOTE_NSC_INCOMPLETE: &str = "Couldn't check every network security config";
 /// Most conditional `<application>` elements merged.
 const MAX_APPLICATIONS: usize = 8;
 
@@ -157,9 +162,19 @@ pub struct AppFlags {
     pub debuggable: bool,
     /// Default true.
     pub allow_backup: bool,
-    /// `android:usesCleartextTraffic` when the manifest sets it (the
-    /// default depends on targetSdk).
+    /// `android:usesCleartextTraffic` as written, over every device
+    /// configuration: `Some(true)` when some device reads true (or the
+    /// value can't be read completely), else `None` when some device reads
+    /// no value, else `Some(false)`. For the effective value use
+    /// `cleartext_allowed`.
     pub uses_cleartext: Option<bool>,
+    /// `ApplicationInfo.FLAG_USES_CLEARTEXT_TRAFFIC` as some device sets
+    /// it: `bool(targetSdk < P, usesCleartextTraffic)` with the targetSdk
+    /// known when `<application>` is parsed (ParsingPackageUtils:2430), so
+    /// an unset value takes that default. True when any device can get
+    /// true. `ManifestConfigSource` uses it for the platform default config
+    /// (no `networkSecurityConfig`); T4 uses this, not `uses_cleartext`.
+    pub cleartext_allowed: bool,
     /// The config's resource path from `resources.arsc`, or "@0x…" when it
     /// can't be resolved.
     pub network_security_config: Option<String>,
@@ -169,6 +184,14 @@ pub struct AppFlags {
     pub nsc_candidates: Vec<Option<String>>,
     /// The candidates disagree, or not all could be read.
     pub nsc_differs_by_config: bool,
+    /// `nsc_candidates` holds every file a device can use, and each is a
+    /// resource path. False when a cap, a budget or an unknown value may
+    /// have left one out, or a candidate isn't a path ("@0x…"). **T4
+    /// contract:** when this is false, or when any candidate's file can't
+    /// be read or parsed, T4 shows `NOTE_NSC_INCOMPLETE` and treats trust
+    /// as the most permissive config (user certificates trusted, cleartext
+    /// permitted, no pins).
+    pub nsc_complete: bool,
     pub test_only: bool,
     /// `debuggable`, `allowBackup` or `usesCleartextTraffic` differs by
     /// device configuration (or can't be read); the more exposed value is
@@ -182,9 +205,12 @@ impl Default for AppFlags {
             debuggable: false,
             allow_backup: true,
             uses_cleartext: None,
+            // No <application> read: the exposed reading.
+            cleartext_allowed: true,
             network_security_config: None,
             nsc_candidates: vec![None],
             nsc_differs_by_config: false,
+            nsc_complete: true,
             test_only: false,
             differs_by_config: false,
         }
@@ -707,23 +733,33 @@ impl Builder<'_> {
             return;
         };
         let conditional_on_flag = cond_text(own);
+        let (max_sdk, uncertain) = self.r.max_sdk(el);
+        if uncertain {
+            self.note(format!(
+                "<uses-permission {name}>: maxSdkVersion {NOTE_CONFIG_LOWER}"
+            ));
+        }
         if !self.seen_uses.insert(name.clone()) {
-            // Listed once; an unconditional copy makes it unconditional.
-            if conditional_on_flag.is_none()
-                && let Some(u) = self.m.uses_permissions.iter_mut().find(|u| u.name == name)
-            {
-                u.conditional_on_flag = None;
+            // Listed once. parseUsesPermission skips a copy whose
+            // maxSdkVersion is below the device's SDK
+            // (ParsingPackageUtils:1458-1461) and requests the next one,
+            // so the copies merge to the more exposed reading: no limit
+            // wins, else the highest. An unconditional copy makes it
+            // unconditional.
+            if let Some(u) = self.m.uses_permissions.iter_mut().find(|u| u.name == name) {
+                u.max_sdk = match (u.max_sdk, max_sdk) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+                if conditional_on_flag.is_none() {
+                    u.conditional_on_flag = None;
+                }
             }
             return;
         }
         if self.m.uses_permissions.len() >= MAX_USES_PERMISSIONS {
             return;
         }
-        // parseMinOrMaxSdkVersion: integer types only.
-        let max_sdk = self
-            .r
-            .int(el, attrs::MAX_SDK)
-            .and_then(|v| u32::try_from(v).ok());
         self.m.uses_permissions.push(UsesPermission {
             name,
             max_sdk,
@@ -778,9 +814,12 @@ impl Builder<'_> {
             "<application>",
         );
         self.r.res.take_capped();
-        let flags = self.r.app_flags(app);
+        let flags = self.r.app_flags(app, self.target_now);
         if flags.differs_by_config {
             self.note_global(format!("<application>: {NOTE_CONFIG}"));
+        }
+        if !flags.nsc_complete {
+            self.note_global(format!("<application>: {NOTE_NSC_INCOMPLETE}"));
         }
         if self.r.res.take_capped() {
             self.note_global(format!("<application>: {NOTE_CAPPED}"));
@@ -793,11 +832,11 @@ impl Builder<'_> {
             a.debuggable |= flags.debuggable;
             a.allow_backup |= flags.allow_backup;
             a.test_only |= flags.test_only;
+            a.cleartext_allowed |= flags.cleartext_allowed;
             a.uses_cleartext = match (a.uses_cleartext, flags.uses_cleartext) {
                 (Some(true), _) | (_, Some(true)) => Some(true),
-                (x, None) => x,
-                (None, y) => y,
-                (x, _) => x,
+                (None, _) | (_, None) => None,
+                _ => Some(false),
             };
             // Every file either application can name.
             for c in flags.nsc_candidates {
@@ -809,14 +848,20 @@ impl Builder<'_> {
                 a.network_security_config = flags.network_security_config;
             }
             a.nsc_differs_by_config |= flags.nsc_differs_by_config || a.nsc_candidates.len() > 1;
+            a.nsc_complete &= flags.nsc_complete;
             a.differs_by_config |= flags.differs_by_config;
         }
-        let (app_permission, uncertain) = self.r.permission(app, attrs::PERMISSION);
-        if uncertain {
-            self.note_global(format!(
-                "<application>: android:permission {NOTE_CONFIG_LOWER}"
-            ));
-        }
+        // pkg.getPermission(): unset is no permission; an uncertain one is
+        // shown as none (the exposed reading).
+        let app_permission = match self.r.permission(app, attrs::PERMISSION) {
+            Perm::Sure(p) => p,
+            Perm::Uncertain => {
+                self.note_global(format!(
+                    "<application>: android:permission {NOTE_CONFIG_LOWER}"
+                ));
+                None
+            }
+        };
         let target = self.target_now;
         self.walk(app, cond, |b, el, parent, own| {
             b.application_child(el, parent, own, app_permission.as_deref(), target)
@@ -907,21 +952,26 @@ impl Builder<'_> {
 
         let (exported, exported_differs) = self.r.exported(el, kind, filters.count, target);
         let (enabled, enabled_differs) = self.r.flag(el, attrs::ENABLED, true);
-        // Permissions: absent is the exposed reading (Reader::permission);
-        // an uncertain own permission falls back to the application's, as
-        // a null one does on the device.
-        let (own_perm, p1) = self.r.permission(el, attrs::PERMISSION);
-        let (read, p2) = if kind == ComponentKind::Provider {
+        // Permissions (Reader::permission): a permission that is surely
+        // unset falls back as on the device; an uncertain one is shown as
+        // none, the exposed reading, never as the fallback (which a device
+        // that reads the own value doesn't use).
+        let provider = kind == ComponentKind::Provider;
+        let own_perm = self.r.permission(el, attrs::PERMISSION);
+        let read = if provider {
             self.r.permission(el, attrs::READ_PERMISSION)
         } else {
-            (None, false)
+            Perm::Sure(None)
         };
-        let (write, p3) = if kind == ComponentKind::Provider {
+        let write = if provider {
             self.r.permission(el, attrs::WRITE_PERMISSION)
         } else {
-            (None, false)
+            Perm::Sure(None)
         };
-        let differs_by_config = exported_differs || enabled_differs || p1 || p2 || p3;
+        let uncertain = [&own_perm, &read, &write]
+            .iter()
+            .any(|p| matches!(p, Perm::Uncertain));
+        let differs_by_config = exported_differs || enabled_differs || uncertain;
         if differs_by_config {
             self.note(format!("{context}: {NOTE_CONFIG}"));
         }
@@ -934,22 +984,22 @@ impl Builder<'_> {
             self.deferred.defer();
             self.missing_exported.push(self.m.components.len());
         }
-        let inherited = || {
-            own_perm
-                .clone()
-                .or_else(|| app_permission.map(str::to_string))
-        };
+        // ParsedActivityUtils:361-368 and ParsedServiceUtils:91-93: the own
+        // permission, else the application's. ParsedProviderUtils:98-118:
+        // read and write permission, else the provider's permission, else
+        // the application's.
+        let app = || app_permission.map(str::to_string);
+        let inherited = own_perm.or_else(app);
         let (permission, read_permission, write_permission) = match kind {
             // makeAlias doesn't copy the target's permission.
-            ComponentKind::ActivityAlias => (own_perm.clone(), None, None),
+            ComponentKind::ActivityAlias => (own_perm.or_else(|| None), None, None),
             ComponentKind::Provider => (
-                inherited(),
-                read.or_else(inherited),
-                write.or_else(inherited),
+                inherited.clone(),
+                read.or_else(|| inherited.clone()),
+                write.or_else(|| inherited.clone()),
             ),
-            _ => (inherited(), None, None),
+            _ => (inherited, None, None),
         };
-        let provider = kind == ComponentKind::Provider;
         let component = Component {
             kind,
             name,
@@ -1144,15 +1194,17 @@ enum Cand {
 
 /// Every value an attribute can take across device configurations, the
 /// default configuration's first, each parsed as the consumer's `TypedArray`
-/// getter parses it.
+/// getter parses it. "Unset" (`Cand::Absent`) is a candidate like any
+/// other; the consumer applies the device's default to it.
 struct Candidates<V> {
     values: Vec<V>,
-    /// No cap or budget left a value out, every reference could be read,
-    /// and every value parsed as Java parses it. When false, consumers take
-    /// the exposed reading and note it.
+    /// Every value a device can have is in `values`: no cap or budget left
+    /// one out, every reference could be read, and every value parsed as
+    /// Java parses it. When false, consumers take the exposed reading and
+    /// note it.
     complete: bool,
-    /// The type-spec flags on the chain have configuration bits:
-    /// `getNonConfigurationString` gives null.
+    /// The type-spec flags on some chain have configuration bits:
+    /// `getNonConfigurationString` may give null.
     changing: bool,
 }
 
@@ -1166,26 +1218,56 @@ impl<V: PartialEq> Candidates<V> {
     }
 }
 
+/// A permission as `getNonConfigurationString` reads it on every device.
+enum Perm {
+    /// The same on every device: a permission, or surely none (then the
+    /// device falls back, e.g. to the application's permission).
+    Sure(Option<String>),
+    /// Differs by device or can't be read: shown as none (the exposed
+    /// reading), never as the fallback, which a device that reads its own
+    /// value doesn't use.
+    Uncertain,
+}
+
+impl Perm {
+    /// The permission shown: its own, the fallback where the device surely
+    /// reads none, nothing where that isn't certain.
+    fn or_else(&self, fallback: impl FnOnce() -> Option<String>) -> Option<String> {
+        match self {
+            Perm::Sure(Some(p)) => Some(p.clone()),
+            Perm::Sure(None) => fallback(),
+            Perm::Uncertain => None,
+        }
+    }
+}
+
 /// Reads framework attribute values as `TypedArray` sees them.
 ///
 /// **`read` is the only reader** of framework attribute values: no other
-/// code calls the `Resolver` (a test checks this). Each consumer below
-/// turns its `Candidates` into one shown value with a documented rule that
-/// picks the exposed candidate, and reports whether the choice was not
-/// certain (the caller notes it):
+/// code calls the `Resolver` (a test checks this), and `read` gets every
+/// outcome over every configuration at every reference hop
+/// (`Resolver::outcomes`), with "unset" as a candidate and one `complete`
+/// flag for caps, budgets, unknown values and parse failures. Each consumer
+/// below applies the device's default to "unset", then turns the
+/// candidates into one shown value with a rule that picks the exposed
+/// candidate, and reports whether the choice was not certain (the caller
+/// notes it):
 /// - `flag` (debuggable, allowBackup, testOnly, enabled,
-///   grantUriPermissions), `exported`, `cleartext`: true when any candidate
-///   is true, or when the read is incomplete.
-/// - `permission`: absent when any candidate is absent or `@null`, the
-///   candidates disagree, the value changes with the configuration, or the
-///   read is incomplete.
-/// - `protection`: the weakest level among the candidates; normal when
-///   incomplete.
+///   grantUriPermissions), `exported`: true when any candidate is true
+///   (unset: the default), or when the read is incomplete.
+/// - `cleartext`: the written value (`uses_cleartext`) and the effective
+///   flag (`cleartext_allowed`, unset: targetSdk < 28).
+/// - `permission`: `Perm::Sure` only for one complete value that can't
+///   become null by changing configurations; else `Uncertain` (shown as
+///   none, never as the fallback).
+/// - `protection`: the weakest level among the candidates (unset: normal);
+///   normal when incomplete.
 /// - `skips_children` (`<permission maxSdkVersion>`): the device may skip
 ///   the element's metadata loop unless every candidate is surely -1.
+/// - `max_sdk` (`<uses-permission maxSdkVersion>`): the highest candidate;
+///   no limit when any candidate is unset, not an integer, or incomplete.
 /// - `uses_sdk`: the lowest targetSdk; 1 for a value that can't be read.
-/// - `nsc`: every candidate path is returned; the caller notes a
-///   disagreement and T4 takes the most permissive file.
+/// - `nsc`: every candidate path, and whether the list is complete.
 /// - `string`, `int`: display values (names, versions), the default
 ///   configuration's, with `string_uncertain` for the note.
 struct Reader<'a> {
@@ -1202,27 +1284,21 @@ impl Reader<'_> {
         id: u32,
         parse: impl Fn(&Cand) -> Option<V>,
     ) -> Candidates<V> {
+        let outcomes = attr(el, id).map(|a| self.res.outcomes(&a.value));
+        let (finals, complete, changing) = match outcomes {
+            None => (vec![Final::Null], true, false),
+            Some(o) => (o.finals, o.complete, o.changing),
+        };
         let mut out = Candidates {
             values: Vec::new(),
-            complete: true,
-            changing: false,
-        };
-        let finals = match attr(el, id) {
-            None => vec![Final::Null],
-            Some(a) => {
-                out.changing = self.res.varies(&a.value);
-                self.res.candidates(&a.value)
-            }
+            complete,
+            changing,
         };
         for f in finals {
             let c = match f {
                 Final::Null => Cand::Absent,
                 Final::Value(v) => Cand::Value(v),
                 Final::Unresolved(r) => Cand::Ref(r),
-                Final::Unknown(_) => {
-                    out.complete = false;
-                    continue;
-                }
             };
             match parse(&c) {
                 Some(v) if !out.values.contains(&v) => out.values.push(v),
@@ -1241,18 +1317,25 @@ impl Reader<'_> {
         (any, c.sure().is_none())
     }
 
-    /// `usesCleartextTraffic` (`None` when it has no value on any device).
-    fn cleartext(&self, el: &XmlElement) -> (Option<bool>, bool) {
+    /// `usesCleartextTraffic` read with `bool(targetSdk < P, …)`
+    /// (ParsingPackageUtils:2430), `target` being the targetSdk when
+    /// `<application>` is parsed: (the written value, the effective flag,
+    /// whether either isn't certain).
+    fn cleartext(&self, el: &XmlElement, target: i64) -> (Option<bool>, bool, bool) {
+        let default = target < CLEARTEXT_DEFAULT_BELOW;
         let c = self.read(el, attrs::USES_CLEARTEXT, |c| match c {
             Cand::Absent => Some(None),
-            c => Some(Some(get_boolean(c, false))),
+            c => Some(Some(get_boolean(c, default))),
         });
-        let shown = if !c.complete || c.values.contains(&Some(true)) {
+        let written = if !c.complete || c.values.contains(&Some(true)) {
             Some(true)
+        } else if c.values.contains(&None) {
+            None
         } else {
-            c.values.first().copied().flatten()
+            Some(false)
         };
-        (shown, c.sure().is_none())
+        let allowed = !c.complete || c.values.iter().any(|v| v.unwrap_or(default));
+        (written, allowed, c.sure().is_none())
     }
 
     /// `android:exported` with the component's default.
@@ -1297,13 +1380,17 @@ impl Reader<'_> {
         c.sure() == Some(&true)
     }
 
-    /// A permission (`getNonConfigurationString`): (the permission shown,
-    /// whether that isn't certain). Absent is the exposed reading.
-    fn permission(&self, el: &XmlElement, id: u32) -> (Option<String>, bool) {
-        let c = self.read(el, id, |c| Some(non_config_string(c)));
+    /// A permission (`getNonConfigurationString`, which gives null when the
+    /// changing configurations are non-zero, TypedArray.java).
+    fn permission(&self, el: &XmlElement, id: u32) -> Perm {
+        let mut c = self.read(el, id, |c| Some(non_config_string(c)));
+        if c.changing && !c.values.contains(&None) {
+            // Some device may read null; others may read the value.
+            c.values.push(None);
+        }
         match c.sure() {
-            Some(v) if !c.changing => (v.clone(), false),
-            _ => (None, true),
+            Some(v) => Perm::Sure(v.clone()),
+            None => Perm::Uncertain,
         }
     }
 
@@ -1337,6 +1424,28 @@ impl Reader<'_> {
             None if c.complete && c.values.iter().all(|v| *v == -1) => None,
             None => Some("device SDK above android:maxSdkVersion".to_string()),
         }
+    }
+
+    /// `<uses-permission maxSdkVersion>` as `parseMinOrMaxSdkVersion` reads
+    /// it (ParsingPackageUtils:1366-1376: `peekValue`, integer types give
+    /// their data, anything else, unset included, `Integer.MAX_VALUE`).
+    /// The permission is requested on devices up to it, so the highest
+    /// candidate is the exposed one, and no limit (`None`) when any
+    /// candidate has none or the read is incomplete. A negative limit
+    /// requests it nowhere (0). Also whether that isn't certain.
+    fn max_sdk(&self, el: &XmlElement) -> (Option<u32>, bool) {
+        let c = self.read(el, attrs::MAX_SDK, |c| {
+            Some(match c {
+                Cand::Value(v) => int_data(v),
+                Cand::Absent | Cand::Ref(_) => None,
+            })
+        });
+        let uncertain = c.sure().is_none();
+        if !c.complete || c.values.contains(&None) {
+            return (None, uncertain);
+        }
+        let highest = c.values.iter().flatten().copied().max();
+        (highest.map(|v| u32::try_from(v).unwrap_or(0)), uncertain)
     }
 
     /// `TypedArray.getNonResourceString`: a string written in the XML only
@@ -1442,16 +1551,24 @@ impl Reader<'_> {
         }
     }
 
-    /// `networkSecurityConfig` (`TypedArray.getResourceId`: only a
-    /// reference names a file; `@null` is none): every candidate path
-    /// (`None`: no file, the platform defaults), and whether the candidates
-    /// disagree or can't all be read.
-    fn nsc(&self, app: &XmlElement) -> (Vec<Option<String>>, bool) {
-        let Some(AttrValue::Ref(id)) = attr(app, attrs::NETWORK_SECURITY_CONFIG).map(|a| &a.value)
-        else {
-            return (vec![None], false);
+    /// `networkSecurityConfig` (`TypedArray.getResourceId`: the id of the
+    /// entry the value resolved to, for a reference; `@null` and other
+    /// values give none). `XmlConfigSource` then loads that id as XML on the
+    /// device. Returns every candidate path (`None`: no file, the platform
+    /// defaults; "@0x…": not a path, the device can't load it as written),
+    /// whether the candidates disagree or can't all be read, and whether
+    /// the list is complete (`AppFlags::nsc_complete`).
+    fn nsc(&self, app: &XmlElement) -> (Vec<Option<String>>, bool, bool) {
+        let id = match attr(app, attrs::NETWORK_SECURITY_CONFIG).map(|a| &a.value) {
+            Some(AttrValue::Ref(id)) => *id,
+            // The XML parser turns a dynamic reference into a reference
+            // with the runtime package id (ResourceTypes.cpp:1569, 7303),
+            // which isn't known here.
+            Some(AttrValue::Other {
+                kind: 0x07 | 0x08, ..
+            }) => return (vec![None], true, false),
+            _ => return (vec![None], false, true),
         };
-        let id = *id;
         let c = self.read(app, attrs::NETWORK_SECURITY_CONFIG, |c| {
             Some(match c {
                 Cand::Absent => None,
@@ -1460,26 +1577,33 @@ impl Reader<'_> {
             })
         });
         let uncertain = c.sure().is_none();
+        let not_path = Some(format!("@0x{id:08x}"));
+        let mut complete = c.complete && !c.values.contains(&not_path);
         let mut values = c.values;
         if values.is_empty() {
-            values.push(Some(format!("@0x{id:08x}")));
+            values.push(not_path);
+            complete = false;
         }
-        (values, uncertain)
+        (values, uncertain, complete)
     }
 
-    fn app_flags(&self, app: &XmlElement) -> AppFlags {
-        let (nsc_candidates, nsc_differs_by_config) = self.nsc(app);
+    /// The `<application>` flags; `target` is the targetSdk when it is
+    /// parsed (the lowest a device can have then).
+    fn app_flags(&self, app: &XmlElement, target: i64) -> AppFlags {
+        let (nsc_candidates, nsc_differs_by_config, nsc_complete) = self.nsc(app);
         let (debuggable, d1) = self.flag(app, attrs::DEBUGGABLE, false);
         let (allow_backup, d2) = self.flag(app, attrs::ALLOW_BACKUP, true);
-        let (uses_cleartext, d3) = self.cleartext(app);
+        let (uses_cleartext, cleartext_allowed, d3) = self.cleartext(app, target);
         let (test_only, d4) = self.flag(app, attrs::TEST_ONLY, false);
         AppFlags {
             debuggable,
             allow_backup,
             uses_cleartext,
+            cleartext_allowed,
             network_security_config: nsc_candidates.first().cloned().flatten(),
             nsc_candidates,
             nsc_differs_by_config,
+            nsc_complete,
             test_only,
             differs_by_config: d1 || d2 || d3 || d4,
         }
@@ -2947,11 +3071,12 @@ mod tests {
 
     #[test]
     fn junk_configurations_cannot_hide_exported() {
-        // @x: 17 different floats (default and v1..v16), true in v23 only.
-        let mut configs: Vec<crate::arsc::tests::SdkConfig> = (0..=16u16)
+        // @x: 70 different floats (default and v1..v69, past
+        // MAX_ENTRY_VALUES), true in v100 only.
+        let mut configs: Vec<crate::arsc::tests::SdkConfig> = (0..70u16)
             .map(|v| (v, vec![Some((0x04, 0x3f80_0000 + u32::from(v)))]))
             .collect();
-        configs.push((23, vec![Some((0x12, 1))]));
+        configs.push((100, vec![Some((0x12, 1))]));
         let table = parse_arsc(&config_table(0x02, &configs)).unwrap();
         let el = root().child(app(vec![with(
             named("provider", ".P"),
@@ -3366,14 +3491,455 @@ mod tests {
         // other code in this file calls the Resolver.
         let source = include_str!("manifest.rs");
         let code = source.split("#[cfg(test)]").next().unwrap();
-        assert_eq!(code.matches(&format!("self.res.{}(", "resolve")).count(), 0);
+        for gone in ["resolve", "candidates", "varies"] {
+            assert_eq!(code.matches(&format!("self.res.{gone}(")).count(), 0);
+        }
         let read = code.find("    fn read<V: PartialEq>(").unwrap();
         let end = read + code[read..].find("\n    }\n").unwrap();
-        for method in ["candidates", "varies"] {
-            let needle = format!("self.res.{method}(");
-            assert_eq!(code.matches(&needle).count(), 1, "{needle}");
-            let at = code.find(&needle).unwrap();
-            assert!(at > read && at < end, "{needle} outside Reader::read");
+        // Only `outcomes` exists, and only `read` calls it.
+        let needle = "self.res.outcomes(";
+        assert_eq!(code.matches(needle).count(), 1, "{needle}");
+        let at = code.find(needle).unwrap();
+        assert!(at > read && at < end, "{needle} outside Reader::read");
+        let resolver = include_str!("resolve.rs");
+        let api = resolver.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            api.matches("pub(crate) fn ").count(),
+            3,
+            "new, take_capped, outcomes"
+        );
+    }
+
+    // ---- re-review 3 repros ----
+    #[test]
+    fn rr3_permission_changing_only_on_device_chain() {
+        // @a (spec flags 0): -> @b by default, -> @c in v23. b and c are both
+        // "com.example.PERM"; only c has configuration spec flags. A v23+
+        // device follows a -> c, STYLE_CHANGING_CONFIGURATIONS != 0, so
+        // getNonConfigurationString is null: no permission.
+        let configs = [
+            (
+                0,
+                vec![Some((0x01, 0x7f02_0001)), Some((0x03, 0)), Some((0x03, 0))],
+            ),
+            (23, vec![Some((0x01, 0x7f02_0002)), None, None]),
+        ];
+        let t = parse_arsc(&crate::arsc::tests::config_table_entry_flags(
+            0x02,
+            &["com.example.PERM"],
+            &configs,
+            &[0, 0, 0x0400],
+        ))
+        .unwrap();
+        let el = root().child(app(vec![with(
+            with(named("activity", ".A"), exported(true)),
+            ("permission", attrs::PERMISSION, TestVal::Ref(0x7f02_0000)),
+        )]));
+        let m = manifest_from_xml(&parse_axml(&axml(&el)).unwrap(), Some(&t)).unwrap();
+        let a = component(&m, "com.example.app.A");
+        eprintln!(
+            "permission={:?} differs={} notes={:?}",
+            a.permission, a.differs_by_config, m.notes
+        );
+        assert_eq!(a.permission, None, "device on v23+: no permission");
+    }
+
+    #[test]
+    fn rr3_cleartext_absent_in_other_config() {
+        // usesCleartextTraffic=@c: false by default, @null in v23. No
+        // uses-sdk (targetSdk 0 < 28): on v23+ the default true applies.
+        let t = parse_arsc(&config_table(
+            0x02,
+            &[(0, vec![Some((0x12, 0))]), (23, vec![Some((0x01, 0))])],
+        ))
+        .unwrap();
+        let el = root().child(TestEl::new("application").android(
+            "usesCleartextTraffic",
+            attrs::USES_CLEARTEXT,
+            TestVal::Ref(0x7f02_0000),
+        ));
+        let m = manifest_from_xml(&parse_axml(&axml(&el)).unwrap(), Some(&t)).unwrap();
+        eprintln!(
+            "uses_cleartext={:?} differs={} target={} notes={:?}",
+            m.app.uses_cleartext, m.app.differs_by_config, m.exposure_target_sdk, m.notes
+        );
+        assert_ne!(
+            m.app.uses_cleartext,
+            Some(false),
+            "device on v23+: cleartext allowed by default"
+        );
+    }
+
+    #[test]
+    fn rr3_nsc_candidates_incomplete_hide_a_file() {
+        // 17 configurations, 17 distinct paths: the 17th is left out by the
+        // MAX_ENTRY_VALUES cap, and nothing in AppFlags says the list is
+        // incomplete (nsc_differs_by_config is also set by a mere
+        // disagreement).
+        let names: Vec<String> = (0..16).map(|i| format!("res/xml/strict{i}.xml")).collect();
+        let mut configs: Vec<(u16, Vec<Option<&str>>)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (i as u16, vec![Some(n.as_str())]))
+            .collect();
+        configs.push((16, vec![Some("res/xml/open.xml")]));
+        let t = parse_arsc(&string_table(0x05, &configs)).unwrap();
+        let el = root().child(TestEl::new("application").android(
+            "networkSecurityConfig",
+            attrs::NETWORK_SECURITY_CONFIG,
+            TestVal::Ref(0x7f05_0000),
+        ));
+        let m = manifest_from_xml(&parse_axml(&axml(&el)).unwrap(), Some(&t)).unwrap();
+        eprintln!(
+            "n={} cands={:?} differs={} notes={:?}",
+            m.app.nsc_candidates.len(),
+            m.app.nsc_candidates,
+            m.app.nsc_differs_by_config,
+            m.notes
+        );
+        assert!(
+            m.app
+                .nsc_candidates
+                .contains(&Some("res/xml/open.xml".to_string())),
+            "a device can use open.xml; T4 sees only strict files"
+        );
+    }
+
+    #[test]
+    fn rr3_uses_permission_max_sdk_by_config() {
+        // maxSdkVersion=@m: 10 by default, @null in v23. On v23+
+        // parseMinOrMaxSdkVersion gives MAX_VALUE: CAMERA is requested.
+        let t = parse_arsc(&config_table(
+            0x02,
+            &[(0, vec![Some((0x10, 10))]), (23, vec![Some((0x01, 0))])],
+        ))
+        .unwrap();
+        let el = root().child(
+            TestEl::new("uses-permission")
+                .android("name", attrs::NAME, s("android.permission.CAMERA"))
+                .android("maxSdkVersion", attrs::MAX_SDK, TestVal::Ref(0x7f02_0000)),
+        );
+        let m = manifest_from_xml(&parse_axml(&axml(&el)).unwrap(), Some(&t)).unwrap();
+        eprintln!("{:?} notes={:?}", m.uses_permissions, m.notes);
+        let u = &m.uses_permissions[0];
+        assert!(
+            u.max_sdk.is_none() || !m.notes.is_empty(),
+            "shown as not requested after API 10, silently"
+        );
+    }
+
+    // ---- fix round 4: complete resolution ----
+
+    /// A table of type 0x02 over the strings "com.example.WEAK" (0) and
+    /// "com.example.STRONG" (1).
+    fn perm_table(configs: &[crate::arsc::tests::SdkConfig]) -> ResourceTable {
+        parse_arsc(&config_table_flags(
+            0x02,
+            &["com.example.WEAK", "com.example.STRONG"],
+            configs,
+            0,
+        ))
+        .unwrap()
+    }
+
+    fn with_table(el: &TestEl, t: &ResourceTable) -> Manifest {
+        manifest_from_xml(&parse_axml(&axml(el)).unwrap(), Some(t)).unwrap()
+    }
+
+    #[test]
+    fn uncertain_own_permission_is_not_replaced_by_the_applications() {
+        // The own permission is "com.example.WEAK" by default and @null in
+        // v23: the default device reads WEAK, a v23 device falls back to
+        // the application's STRONG. Shown as none, never as STRONG.
+        let t = perm_table(&[(0, vec![Some((0x03, 0))]), (23, vec![Some((0x01, 0))])]);
+        let own = |tag: &str, name: &str, attr: (&'static str, u32), v: TestVal| {
+            with(with(named(tag, name), exported(true)), (attr.0, attr.1, v))
+        };
+        let perm = ("permission", attrs::PERMISSION);
+        let el = root().child(with(
+            app(vec![
+                own("activity", ".A", perm, TestVal::Ref(0x7f02_0000)),
+                own("service", ".S", perm, TestVal::Ref(0x7f02_0000)),
+                // @null on every device: the application's, as on the device.
+                own("activity", ".B", perm, TestVal::Ref(0)),
+                own(
+                    "provider",
+                    ".P",
+                    ("readPermission", attrs::READ_PERMISSION),
+                    TestVal::Ref(0x7f02_0000),
+                ),
+            ]),
+            ("permission", attrs::PERMISSION, s("com.example.STRONG")),
+        ));
+        let m = with_table(&el, &t);
+        for name in ["com.example.app.A", "com.example.app.S"] {
+            let c = component(&m, name);
+            assert_eq!(c.permission, None, "{name}");
+            assert!(c.differs_by_config, "{name}");
         }
+        assert_eq!(
+            component(&m, "com.example.app.B").permission.as_deref(),
+            Some("com.example.STRONG")
+        );
+        let p = component(&m, "com.example.app.P");
+        assert_eq!(p.read_permission, None);
+        assert_eq!(p.write_permission.as_deref(), Some("com.example.STRONG"));
+    }
+
+    #[test]
+    fn permission_cycle_in_another_configuration_is_uncertain() {
+        // @a: WEAK by default, @b in v23; @b: @a. A v23 device goes a, b,
+        // a, b, … until the lookups run out and keeps a reference.
+        let t = perm_table(&[
+            (0, vec![Some((0x03, 0)), Some((0x01, 0x7f02_0000))]),
+            (23, vec![Some((0x01, 0x7f02_0001)), None]),
+        ]);
+        let el = root().child(app(vec![with(
+            with(named("activity", ".A"), exported(true)),
+            ("permission", attrs::PERMISSION, TestVal::Ref(0x7f02_0000)),
+        )]));
+        let a = component(&with_table(&el, &t), "com.example.app.A").clone();
+        assert_eq!(a.permission, None);
+        assert!(a.differs_by_config);
+    }
+
+    #[test]
+    fn framework_and_dynamic_references_take_the_exposed_reading() {
+        // @android:bool/… is the device's value; a dynamic reference is
+        // converted with a runtime table. Neither is known here.
+        let t = perm_table(&[(0, vec![Some((0x12, 0))])]);
+        for v in [
+            TestVal::Ref(0x0101_0000),
+            TestVal::Raw {
+                kind: 0x07,
+                data: 0x7f02_0000,
+            },
+        ] {
+            let el = root().child(app(vec![with(
+                named("service", ".S"),
+                ("exported", attrs::EXPORTED, v.clone()),
+            )]));
+            let m = with_table(&el, &t);
+            let c = component(&m, "com.example.app.S");
+            assert_eq!(c.exported, Exported::Explicit(true), "{v:?}");
+            assert!(c.differs_by_config, "{v:?}");
+        }
+        // The same for the network security config: the list can't be
+        // complete.
+        let el = root().child(TestEl::new("application").android(
+            "networkSecurityConfig",
+            attrs::NETWORK_SECURITY_CONFIG,
+            TestVal::Raw {
+                kind: 0x07,
+                data: 0x7f02_0000,
+            },
+        ));
+        let m = with_table(&el, &t);
+        assert!(!m.app.nsc_complete);
+        assert!(has_note(&m, NOTE_NSC_INCOMPLETE));
+    }
+
+    #[test]
+    fn uses_permission_max_sdk_takes_the_highest_or_none() {
+        let el = |v: TestVal| {
+            root().child(
+                TestEl::new("uses-permission")
+                    .android("name", attrs::NAME, s("android.permission.CAMERA"))
+                    .android("maxSdkVersion", attrs::MAX_SDK, v),
+            )
+        };
+        let r = TestVal::Ref(0x7f02_0000);
+        // Only in values-v23: below 23 the device keeps the reference, not
+        // an integer, so Integer.MAX_VALUE: requested everywhere.
+        let t = parse_arsc(&config_table(
+            0x02,
+            &[(0, vec![None]), (23, vec![Some((0x10, 10))])],
+        ))
+        .unwrap();
+        let m = with_table(&el(r.clone()), &t);
+        assert_eq!(m.uses_permissions[0].max_sdk, None);
+        assert!(has_note(
+            &m,
+            "maxSdkVersion differs by device configuration"
+        ));
+        // 10 by default, 30 in v23: the highest.
+        let t = parse_arsc(&config_table(
+            0x02,
+            &[(0, vec![Some((0x10, 10))]), (23, vec![Some((0x10, 30))])],
+        ))
+        .unwrap();
+        let m = with_table(&el(r.clone()), &t);
+        assert_eq!(m.uses_permissions[0].max_sdk, Some(30));
+        // A string isn't an integer type: no limit. A literal: kept, quiet.
+        assert_eq!(manifest(el(s("10"))).uses_permissions[0].max_sdk, None);
+        let m = manifest(el(TestVal::Int(28)));
+        assert_eq!(m.uses_permissions[0].max_sdk, Some(28));
+        assert!(m.notes.is_empty(), "{:?}", m.notes);
+        // No table: unknown, no limit.
+        assert_eq!(manifest(el(r)).uses_permissions[0].max_sdk, None);
+    }
+
+    #[test]
+    fn duplicate_uses_permission_merges_to_the_exposed_max_sdk() {
+        // The device skips a copy whose maxSdkVersion is below its SDK and
+        // requests the next one.
+        let up = |max: Option<i32>| {
+            let e = TestEl::new("uses-permission").android(
+                "name",
+                attrs::NAME,
+                s("android.permission.CAMERA"),
+            );
+            match max {
+                Some(n) => e.android("maxSdkVersion", attrs::MAX_SDK, TestVal::Int(n)),
+                None => e,
+            }
+        };
+        let m = manifest(root().child(up(Some(1))).child(up(None)));
+        assert_eq!(m.uses_permissions.len(), 1);
+        assert_eq!(m.uses_permissions[0].max_sdk, None);
+        let m = manifest(root().child(up(Some(1))).child(up(Some(20))));
+        assert_eq!(m.uses_permissions[0].max_sdk, Some(20));
+    }
+
+    #[test]
+    fn cleartext_default_uses_the_target_known_at_application() {
+        // Unset with targetSdk 30 before <application>: not allowed.
+        let m = manifest(
+            root()
+                .child(sdk(Some(21), Some(30)))
+                .child(TestEl::new("application")),
+        );
+        assert_eq!(m.app.uses_cleartext, None);
+        assert!(!m.app.cleartext_allowed);
+        // <uses-sdk> after <application>: targetSdk 0 when it is parsed.
+        let m = manifest(
+            root()
+                .child(TestEl::new("application"))
+                .child(sdk(Some(21), Some(30))),
+        );
+        assert!(m.app.cleartext_allowed);
+        // False by default, @null in v23: the targetSdk default on v23.
+        let t = parse_arsc(&config_table(
+            0x02,
+            &[(0, vec![Some((0x12, 0))]), (23, vec![Some((0x01, 0))])],
+        ))
+        .unwrap();
+        for (target, allowed) in [(30, false), (27, true)] {
+            let el = root().child(sdk(Some(21), Some(target))).child(
+                TestEl::new("application").android(
+                    "usesCleartextTraffic",
+                    attrs::USES_CLEARTEXT,
+                    TestVal::Ref(0x7f02_0000),
+                ),
+            );
+            let m = with_table(&el, &t);
+            assert_eq!(m.app.uses_cleartext, None, "{target}");
+            assert_eq!(m.app.cleartext_allowed, allowed, "{target}");
+        }
+        // Written true: allowed whatever the target.
+        let el = root()
+            .child(sdk(Some(21), Some(30)))
+            .child(TestEl::new("application").android(
+                "usesCleartextTraffic",
+                attrs::USES_CLEARTEXT,
+                TestVal::Bool(true),
+            ));
+        let m = manifest(el);
+        assert_eq!(m.app.uses_cleartext, Some(true));
+        assert!(m.app.cleartext_allowed);
+    }
+
+    #[test]
+    fn nsc_list_is_complete_or_says_it_is_not() {
+        let nsc_el = root().child(TestEl::new("application").android(
+            "networkSecurityConfig",
+            attrs::NETWORK_SECURITY_CONFIG,
+            TestVal::Ref(0x7f05_0000),
+        ));
+        let files =
+            |n: usize| -> Vec<String> { (0..n).map(|i| format!("res/xml/c{i}.xml")).collect() };
+        let table = |names: &[String]| {
+            let configs: Vec<(u16, Vec<Option<&str>>)> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (i as u16, vec![Some(n.as_str())]))
+                .collect();
+            parse_arsc(&string_table(0x05, &configs)).unwrap()
+        };
+        // 17 files: every one listed, complete.
+        let names = files(17);
+        let m = with_table(&nsc_el, &table(&names));
+        assert_eq!(m.app.nsc_candidates.len(), 17);
+        assert!(m.app.nsc_complete);
+        assert!(!has_note(&m, NOTE_NSC_INCOMPLETE));
+        // Past MAX_ENTRY_VALUES: incomplete, and noted.
+        let m = with_table(&nsc_el, &table(&files(70)));
+        assert!(!m.app.nsc_complete);
+        assert!(m.app.nsc_differs_by_config);
+        assert!(has_note(&m, NOTE_NSC_INCOMPLETE));
+        // No default configuration: a device may not find the entry.
+        let t = parse_arsc(&string_table(
+            0x05,
+            &[(0, vec![None]), (240, vec![Some("res/xml/open.xml")])],
+        ))
+        .unwrap();
+        let m = with_table(&nsc_el, &t);
+        assert!(!m.app.nsc_complete);
+        assert!(
+            m.app
+                .nsc_candidates
+                .contains(&Some("res/xml/open.xml".to_string()))
+        );
+        // No table: incomplete. No attribute: complete, the platform
+        // defaults.
+        assert!(!manifest(nsc_el).app.nsc_complete);
+        let m = manifest(root().child(TestEl::new("application")));
+        assert!(m.app.nsc_complete);
+        assert_eq!(m.app.nsc_candidates, vec![None]);
+    }
+
+    #[test]
+    fn worst_case_reference_graph_is_bounded() {
+        // 256 entries in 64 configurations. In configuration k > 0 entry j
+        // refers to entry (7j + k + 1) mod 256; the default holds the
+        // integer j. Every chain branches 63 ways at each of its 21
+        // lookups, and 2 000 services read three attributes from it.
+        const N: u32 = 256;
+        let configs: Vec<crate::arsc::tests::SdkConfig> = (0..64u16)
+            .map(|k| {
+                let entries = (0..N)
+                    .map(|j| {
+                        Some(if k == 0 {
+                            (0x10, j)
+                        } else {
+                            (0x01, 0x7f02_0000 | ((7 * j + u32::from(k) + 1) % N))
+                        })
+                    })
+                    .collect();
+                (k, entries)
+            })
+            .collect();
+        let t = parse_arsc(&config_table(0x02, &configs)).unwrap();
+        let mut application = TestEl::new("application");
+        for i in 0..2_000u32 {
+            let r = TestVal::Ref(0x7f02_0000 | (i % N));
+            application = application.child(
+                named("service", &format!(".S{i}"))
+                    .android("permission", attrs::PERMISSION, r.clone())
+                    .android("enabled", attrs::ENABLED, r.clone())
+                    .android("exported", attrs::EXPORTED, r),
+            );
+        }
+        let el = root().child(application);
+        let start = std::time::Instant::now();
+        let m = with_table(&el, &t);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+        assert_eq!(m.components.len(), 2_000);
+        for c in &m.components {
+            assert!(c.exported.is_exported(), "{}", c.name);
+            assert_eq!(c.permission, None, "{}", c.name);
+        }
+        assert!(has_note(&m, "Too many resource references"));
     }
 }

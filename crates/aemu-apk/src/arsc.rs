@@ -21,7 +21,7 @@
 //! configuration of the type, and configurations are capped, so no input
 //! makes lookups quadratic.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::AttrValue;
 use crate::bytes::Reader;
@@ -72,8 +72,13 @@ const TYPE_INT_BOOLEAN: u8 = 0x12;
 /// Most references followed from one id: AOSP `AssetManager2::ResolveReference`
 /// (`kMaxIterations` 20, so 21 lookups).
 pub(crate) const MAX_REF_HOPS: usize = 20;
-/// Most distinct values kept per entry by `entry_info`.
-pub(crate) const MAX_ENTRY_VALUES: usize = 16;
+/// Most distinct values kept per entry by `entry_info`; past it the entry
+/// is `truncated`, which readers treat as incomplete (never a silent drop).
+pub(crate) const MAX_ENTRY_VALUES: usize = 64;
+/// Most distinct raw (type, data) pairs compared per entry: a crafted table
+/// can give one string many pool indexes; past this the entry is
+/// `truncated` instead of comparing every one by text.
+const MAX_ENTRY_RAW: usize = 4 * MAX_ENTRY_VALUES;
 
 /// What `ResourceTable::entry_info` found for one id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -88,6 +93,21 @@ pub(crate) struct EntryInfo {
     pub configs: u32,
     /// More distinct values than `MAX_ENTRY_VALUES`: `all` is incomplete.
     pub truncated: bool,
+    /// No default (all-zero) configuration has the entry, so a device
+    /// whose configuration matches none of the others doesn't find it
+    /// (`AssetManager2::FindEntry` fails, and `ResolveReference` leaves the
+    /// value as the reference to it). Also true when no configuration has
+    /// it.
+    pub may_be_missing: bool,
+    /// Some configuration's entry is a map (`GetResource` with
+    /// `may_be_bag` gives a reference to the entry itself,
+    /// AssetManager2.cpp:1183-1191) or is damaged: a device in that
+    /// configuration keeps the reference.
+    pub unreadable: bool,
+    /// The table has no type of the id's package (a framework `@android:`
+    /// resource, a shared library): the device has values this table
+    /// doesn't, so nothing about the id is known here.
+    pub foreign: bool,
     /// The configuration bits of the entry's type-spec flags
     /// (`ResTable_typeSpec` entry flags, which `AssetManager2::FindEntry`
     /// ORs into the value's changing configurations; only the bits
@@ -407,9 +427,15 @@ impl ResourceTable {
     pub(crate) fn entry_info(&self, id: u32) -> EntryInfo {
         let (chunks, index, r) = self.configs(id);
         let mut info = EntryInfo::default();
+        let package = (id >> 24) as u8;
+        if !self.types.keys().any(|k| (k >> 8) as u8 == package) {
+            info.foreign = true;
+            return info;
+        }
         // (first default configuration's value, first configuration's value)
         let mut default = None;
         let mut first = None;
+        let mut raw = HashSet::new();
         for c in chunks {
             let Some(at) = entry_offset(&r, c, index) else {
                 continue;
@@ -422,9 +448,16 @@ impl ResourceTable {
             if c.is_default && default.is_none() {
                 default = Some(v);
             }
-            if let Some(v) = v
-                && !info.all.iter().any(|w| self.same_value(*w, v))
-            {
+            let Some(v) = v else {
+                info.unreadable = true;
+                continue;
+            };
+            if info.truncated || !raw.insert(v) {
+                continue;
+            }
+            if raw.len() > MAX_ENTRY_RAW {
+                info.truncated = true;
+            } else if !info.all.iter().any(|w| self.same_value(*w, v)) {
                 if info.all.len() < MAX_ENTRY_VALUES {
                     info.all.push(v);
                 } else {
@@ -432,6 +465,7 @@ impl ResourceTable {
                 }
             }
         }
+        info.may_be_missing = default.is_none();
         info.default = default.or(first).flatten();
         info.spec_config = self.spec_flags(id) & SPEC_CONFIG_MASK;
         info
@@ -830,6 +864,31 @@ pub(crate) mod tests {
         table(strings, &[chunk(0x0200, &header, &body)])
     }
 
+    /// `config_table_flags` with per-entry type-spec flags (`flags[i]` for
+    /// entry i).
+    pub(crate) fn config_table_entry_flags(
+        type_id: u8,
+        strings: &[&str],
+        configs: &[SdkConfig],
+        flags: &[u32],
+    ) -> Vec<u8> {
+        let mut header = vec![type_id, 0, 0, 0];
+        header.extend_from_slice(&(flags.len() as u32).to_le_bytes());
+        let sbody: Vec<u8> = flags.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let mut body = chunk(0x0202, &header, &sbody);
+        for (sdk, entries) in configs {
+            let vals = entries
+                .iter()
+                .map(|e| e.map(|(t, d)| Val::Simple(t, d)))
+                .collect();
+            body.extend(type_chunk_cfg(type_id, &(Layout::Dense, vals), 0, *sdk));
+        }
+        let mut header = 0x7fu32.to_le_bytes().to_vec();
+        header.extend_from_slice(&[0u8; 256]);
+        header.extend_from_slice(&[0u8; 20]);
+        table(strings, &[chunk(0x0200, &header, &body)])
+    }
+
     /// A table of one package (0x7f) with one type `type_id` in the default
     /// configuration, entries given as (data type, data) over `strings`.
     pub(crate) fn typed_table(type_id: u8, strings: &[&str], entries: &[(u8, u32)]) -> Vec<u8> {
@@ -870,9 +929,17 @@ pub(crate) mod tests {
                 data: 99
             }
         );
-        assert_eq!(t.entry_info(0x7f0c_0009), EntryInfo::default());
-        // A map entry has no simple value.
-        assert_eq!(t.entry_info(0x7f0c_0004).default, None);
+        // No configuration has it: a device doesn't find it.
+        let missing = t.entry_info(0x7f0c_0009);
+        assert!(missing.all.is_empty() && missing.may_be_missing && !missing.foreign);
+        // A map entry has no simple value, and the device keeps the
+        // reference.
+        let map = t.entry_info(0x7f0c_0004);
+        assert_eq!(map.default, None);
+        assert!(map.unreadable);
+        assert!(!info.may_be_missing && !info.unreadable);
+        // Another package's id: nothing is known.
+        assert!(t.entry_info(0x0101_0000).foreign);
     }
 
     fn sample() -> Vec<u8> {

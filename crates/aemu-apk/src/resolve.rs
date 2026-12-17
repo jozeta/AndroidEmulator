@@ -2,30 +2,41 @@
 //! `Resources.obtainAttributes` fills a `TypedArray`
 //! (`AttributeResolution.cpp` `RetrieveAttributes` and
 //! `AssetManager2::ResolveReference`, android-16.0.0_r1):
-//! - `@null` (a reference to 0) becomes `TYPE_NULL`: no value at all.
-//! - A reference is followed while the value is a reference, at most 20
-//!   times (`kMaxIterations`), stopping at a reference to 0 (then null) or
-//!   to itself. When the chain breaks (a missing entry, the hops run out),
-//!   the value stays the last reference.
-//! - The device picks one configuration per entry. Without the device's
-//!   configuration, `resolve` reads the default one (as `string_value`
-//!   does), and `candidates` gives every value any configuration can give,
-//!   so a flag that differs by configuration can be shown at its most
-//!   exposed.
+//! - `@null` (a reference to 0) becomes `TYPE_NULL`: no value at all
+//!   (AttributeResolution.cpp:394-399).
+//! - A reference is followed while the value is a reference, with at most
+//!   21 lookups (`kMaxIterations` 20, AssetManager2.cpp:1223-1252),
+//!   stopping at a reference to 0 (then null) or to itself. When the chain
+//!   breaks (an entry the device doesn't find, a map entry, the lookups run
+//!   out), the value stays the last reference.
+//! - The device picks one configuration per entry, at every lookup.
 //!
-//! Caps never hide an outcome: when an entry has more distinct values than
-//! `MAX_ENTRY_VALUES`, a graph has more outcomes than `MAX_FINALS`, or the
-//! id budget is spent, `candidates` adds `Unknown` (both readings) and sets
-//! `capped`, so callers show the more exposed value and say why.
+//! **Complete by construction.** The device's configuration isn't known
+//! here, so `outcomes` gives the union, over every configuration at every
+//! lookup, of where the value can end up: a value, `Null` (unset: the
+//! consumer applies the device's default), or a reference the device can't
+//! follow. An entry that no default configuration defines also leads to
+//! "not found". Every outcome any device can have is in the set unless
+//! `complete` is false, and `complete` is false for every reason a value
+//! can't be known: no table, a framework or other foreign package, a
+//! dynamic reference, `MAX_ENTRY_VALUES`, `MAX_FINALS`, the id budget
+//! `MAX_IDS`, or the work budgets `MAX_READ_WORK` and `MAX_TOTAL_WORK`.
+//! Nothing is dropped silently. Consumers pick the exposed outcome, and the
+//! exposed reading when the set is incomplete.
 //!
-//! Every entry is read once (`ResourceTable::entry_info`, one pass over its
-//! type's configurations) and memoized; at most `MAX_IDS` distinct ids are
-//! read per manifest, so a crafted `resources.arsc` with tens of thousands
-//! of configurations per type costs at most `MAX_IDS` passes. Ids beyond
-//! that, and references when there is no table, are `Unknown`.
+//! `changing` over-approximates `STYLE_CHANGING_CONFIGURATIONS != 0`: AOSP
+//! ORs the type-spec flags of the last two lookups of the chain the device
+//! follows (`ResolveReference` keeps `result->flags | combined_flags`;
+//! `FindEntryInternal` ORs in `GetFlagsForEntryIndex`, AssetManager2.cpp:944);
+//! here any entry with configuration flags on any chain counts.
+//!
+//! The walk is memoized per (id, lookup index): an entry's outcomes depend
+//! only on it and how many lookups are left, so a manifest has at most
+//! `MAX_IDS * 21` states, each computed once. Every entry is read once
+//! (`ResourceTable::entry_info`, one pass over its type's configurations).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::arsc::{EntryInfo, MAX_REF_HOPS};
@@ -33,39 +44,103 @@ use crate::{AttrValue, ResourceTable};
 
 /// Most distinct resource ids read per manifest.
 pub(crate) const MAX_IDS: usize = 1_024;
-/// Most distinct final values `candidates` returns.
-const MAX_FINALS: usize = 16;
+/// Most distinct outcomes one read (or one memoized state) keeps.
+pub(crate) const MAX_FINALS: usize = 64;
+/// Work (values read and outcomes merged) one `outcomes` call may spend.
+const MAX_READ_WORK: usize = 20_000;
+/// Work the whole manifest may spend.
+const MAX_TOTAL_WORK: usize = 1_000_000;
 
 const TYPE_NULL: u8 = 0x00;
 const TYPE_REFERENCE: u8 = 0x01;
+/// Converted by `DynamicRefTable::lookupResourceValue`
+/// (ResourceTypes.cpp:7303-7331) with the package's runtime id table,
+/// which isn't known here.
+const TYPE_DYNAMIC_REFERENCE: u8 = 0x07;
+const TYPE_DYNAMIC_ATTRIBUTE: u8 = 0x08;
 
-/// Where an attribute value ends up.
+/// Where an attribute value ends up on some device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Final {
-    /// `TYPE_NULL` (`@null`, or a null resource): no value.
+    /// `TYPE_NULL` (`@null`, or a null resource): no value, unset.
     Null,
     /// A value that is not a reference.
     Value(AttrValue),
-    /// A reference the device can't follow (missing entry, a cycle, or the
-    /// hops ran out); the value stays this reference.
+    /// A reference the device can't follow (an entry it doesn't find, a
+    /// map entry, a cycle, or the lookups ran out); the value stays this
+    /// reference.
     Unresolved(u32),
-    /// Unknowable here: no resource table, or the id budget is spent.
-    Unknown(u32),
 }
 
-/// `candidates`' outcomes for one id, and whether a cap left some out.
-type Finals = (Vec<Final>, bool);
+/// Every outcome of one attribute value over all device configurations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Outcomes {
+    /// The default configuration's outcome first (when it can be read),
+    /// then the others, each once.
+    pub finals: Vec<Final>,
+    /// `finals` holds every outcome a device can have.
+    pub complete: bool,
+    /// Some entry on some chain has configuration bits in its type-spec
+    /// flags: `getNonConfigurationString` may give null.
+    pub changing: bool,
+}
+
+impl Outcomes {
+    fn sure(f: Final) -> Outcomes {
+        Outcomes {
+            finals: vec![f],
+            complete: true,
+            changing: false,
+        }
+    }
+
+    fn unknown() -> Outcomes {
+        Outcomes {
+            finals: Vec::new(),
+            complete: false,
+            changing: false,
+        }
+    }
+}
+
+/// The outcomes of looking one entry up as one lookup of the chain.
+#[derive(Debug, Default)]
+struct State {
+    finals: Vec<Final>,
+    complete: bool,
+    changing: bool,
+    /// A cap or a budget (not plain unknowability) made it incomplete.
+    capped: bool,
+}
+
+impl State {
+    fn push(&mut self, f: Final) {
+        if self.finals.contains(&f) {
+            return;
+        }
+        if self.finals.len() < MAX_FINALS {
+            self.finals.push(f);
+        } else {
+            self.cut();
+        }
+    }
+
+    fn cut(&mut self) {
+        self.complete = false;
+        self.capped = true;
+    }
+}
 
 pub(crate) struct Resolver<'a> {
     table: Option<&'a ResourceTable>,
     memo: RefCell<HashMap<u32, Rc<EntryInfo>>>,
-    /// `candidates` per starting id (only ids already in `memo`, so bounded
-    /// by `MAX_IDS`): many attributes naming one crafted resource walk its
-    /// graph once.
-    finals: RefCell<HashMap<u32, Rc<Finals>>>,
-    /// Set once an id couldn't be read because the budget was spent.
+    /// Outcomes per (id, lookup index), at most `MAX_IDS * 21`.
+    states: RefCell<HashMap<(u32, usize), Rc<State>>>,
+    /// Work spent so far, against `MAX_TOTAL_WORK`.
+    work: Cell<usize>,
+    /// Set once a value couldn't be read because a budget was spent.
     pub(crate) over_budget: Cell<bool>,
-    /// Set when a cap or the budget left an outcome unknown since the last
+    /// Set when a cap or a budget left an outcome out since the last
     /// `take_capped`.
     capped: Cell<bool>,
 }
@@ -75,14 +150,15 @@ impl<'a> Resolver<'a> {
         Resolver {
             table,
             memo: RefCell::new(HashMap::new()),
-            finals: RefCell::new(HashMap::new()),
+            states: RefCell::new(HashMap::new()),
+            work: Cell::new(0),
             over_budget: Cell::new(false),
             capped: Cell::new(false),
         }
     }
 
-    /// Whether a cap or the id budget made an outcome unknown since the
-    /// last call (with a table; no table is plainly unknown).
+    /// Whether a cap or a budget left an outcome out since the last call
+    /// (with a table; no table is plainly unknown).
     pub(crate) fn take_capped(&self) -> bool {
         self.capped.replace(false)
     }
@@ -94,7 +170,6 @@ impl<'a> Resolver<'a> {
         }
         if self.memo.borrow().len() >= MAX_IDS {
             self.over_budget.set(true);
-            self.capped.set(true);
             return None;
         }
         let e = Rc::new(table.entry_info(id));
@@ -112,140 +187,136 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// `v` as the default configuration resolves it.
-    pub(crate) fn resolve(&self, v: &AttrValue) -> Final {
-        let mut id = match v {
-            AttrValue::Ref(0) => return Final::Null,
+    /// Spends `n` work units; false (and remembered) past a budget.
+    fn charge(&self, n: usize, limit: usize) -> bool {
+        let w = self.work.get().saturating_add(n);
+        self.work.set(w);
+        if w > limit || w > MAX_TOTAL_WORK {
+            self.over_budget.set(true);
+            return false;
+        }
+        true
+    }
+
+    /// Every outcome `v` (an attribute value from the XML) can have on some
+    /// device. Manifest code resolves values only through this.
+    pub(crate) fn outcomes(&self, v: &AttrValue) -> Outcomes {
+        let start = match v {
+            AttrValue::Ref(0) => return Outcomes::sure(Final::Null),
             AttrValue::Ref(id) => *id,
             AttrValue::Other {
                 kind: TYPE_NULL, ..
-            } => return Final::Null,
-            v => return Final::Value(v.clone()),
+            } => return Outcomes::sure(Final::Null),
+            AttrValue::Other {
+                kind: TYPE_DYNAMIC_REFERENCE | TYPE_DYNAMIC_ATTRIBUTE,
+                ..
+            } => return Outcomes::unknown(),
+            v => return Outcomes::sure(Final::Value(v.clone())),
         };
-        for _ in 0..=MAX_REF_HOPS {
-            let Some(e) = self.entry(id) else {
-                return Final::Unknown(id);
-            };
-            let Some((kind, data)) = e.default else {
-                return Final::Unresolved(id);
-            };
-            match kind {
-                TYPE_REFERENCE if data == 0 => return Final::Null,
-                TYPE_REFERENCE if data == id => return Final::Unresolved(id),
-                TYPE_REFERENCE => id = data,
-                TYPE_NULL => return Final::Null,
-                _ => return Final::Value(self.typed((kind, data))),
+        if self.table.is_none() {
+            return Outcomes::unknown();
+        }
+        let limit = self.work.get().saturating_add(MAX_READ_WORK);
+        let state = self.state(start, 0, limit);
+        if state.capped {
+            self.capped.set(true);
+        }
+        let mut finals: Vec<Final> = self.default_final(start).into_iter().collect();
+        for f in &state.finals {
+            if !finals.contains(f) {
+                finals.push(f.clone());
             }
         }
-        Final::Unresolved(id)
+        Outcomes {
+            finals,
+            complete: state.complete,
+            changing: state.changing,
+        }
     }
 
-    /// `TypedArray`'s changing configurations for `v` are non-zero: an entry
-    /// on its chain (through the default configuration) has configuration
-    /// bits in its type-spec flags (`AssetManager2::FindEntry` ORs them in
-    /// while `ResolveReference` follows the chain). Then
-    /// `getNonConfigurationString` gives null. How many configurations
-    /// define the entry doesn't matter.
-    pub(crate) fn varies(&self, v: &AttrValue) -> bool {
-        let AttrValue::Ref(start) = v else {
-            return false;
-        };
-        let mut id = *start;
-        for _ in 0..=MAX_REF_HOPS {
-            let Some(e) = self.entry(id) else {
-                return false;
-            };
-            if e.spec_config != 0 {
-                return true;
-            }
-            match e.default {
-                Some((TYPE_REFERENCE, next)) if next != 0 && next != id => id = next,
-                _ => return false,
-            }
+    /// The outcomes of looking `id` up as lookup `hop` (0-based) of
+    /// `ResolveReference`, over every configuration.
+    fn state(&self, id: u32, hop: usize, limit: usize) -> Rc<State> {
+        if let Some(s) = self.states.borrow().get(&(id, hop)) {
+            return Rc::clone(s);
         }
-        false
+        let mut s = State {
+            complete: true,
+            ..State::default()
+        };
+        match self.entry(id) {
+            // The id budget is spent (there is a table here).
+            None => s.cut(),
+            Some(e) if e.foreign => s.complete = false,
+            Some(e) => self.fill(&mut s, &e, id, hop, limit),
+        }
+        let s = Rc::new(s);
+        self.states.borrow_mut().insert((id, hop), Rc::clone(&s));
+        s
     }
 
-    /// Every final value `v` can have on some device configuration (the
-    /// default configuration's first), at most `MAX_FINALS`. Walks the
-    /// reference graph breadth-first with a visited set, `MAX_REF_HOPS`
-    /// levels deep.
-    pub(crate) fn candidates(&self, v: &AttrValue) -> Vec<Final> {
-        let first = self.resolve(v);
-        let mut out = vec![first.clone()];
-        let AttrValue::Ref(start) = v else {
-            return out;
-        };
-        if matches!(first, Final::Unknown(_)) || *start == 0 {
-            return out;
+    fn fill(&self, s: &mut State, e: &EntryInfo, id: u32, hop: usize, limit: usize) {
+        if e.truncated {
+            s.cut();
         }
-        if let Some(known) = self.finals.borrow().get(start) {
-            if known.1 {
-                self.capped.set(true);
-            }
-            return known.0.clone();
+        s.changing = e.spec_config != 0;
+        if e.may_be_missing || e.unreadable {
+            s.push(Final::Unresolved(id));
         }
-        let mut capped = false;
-        let full = Cell::new(false);
-        let push = |f: Final, out: &mut Vec<Final>| {
-            if out.contains(&f) {
+        for &(kind, data) in &e.all {
+            if !self.charge(1, limit) {
+                s.cut();
                 return;
             }
-            if out.len() < MAX_FINALS {
-                out.push(f);
-            } else {
-                full.set(true);
-            }
-        };
-        let mut seen = HashSet::from([*start]);
-        let mut level = vec![*start];
-        for depth in 0..=MAX_REF_HOPS {
-            let mut next = Vec::new();
-            for id in level {
-                let Some(e) = self.entry(id) else {
-                    // The id budget is spent (there is a table here).
-                    push(Final::Unknown(id), &mut out);
-                    capped = true;
-                    continue;
-                };
-                if e.truncated {
-                    push(Final::Unknown(id), &mut out);
-                    capped = true;
-                }
-                for &(kind, data) in &e.all {
-                    match kind {
-                        TYPE_REFERENCE if data == 0 => push(Final::Null, &mut out),
-                        TYPE_REFERENCE if depth == MAX_REF_HOPS || data == id => {
-                            push(Final::Unresolved(data), &mut out);
-                        }
-                        TYPE_REFERENCE => {
-                            if seen.insert(data) {
-                                next.push(data);
-                            }
-                        }
-                        TYPE_NULL => push(Final::Null, &mut out),
-                        _ => push(Final::Value(self.typed((kind, data))), &mut out),
+            match kind {
+                TYPE_REFERENCE if data == 0 => s.push(Final::Null),
+                TYPE_REFERENCE if data == id => s.push(Final::Unresolved(id)),
+                // The last lookup gave a reference: it stays.
+                TYPE_REFERENCE if hop == MAX_REF_HOPS => s.push(Final::Unresolved(data)),
+                TYPE_REFERENCE => {
+                    let next = self.state(data, hop + 1, limit);
+                    if !self.charge(next.finals.len(), limit) {
+                        s.cut();
+                        return;
+                    }
+                    s.complete &= next.complete;
+                    s.capped |= next.capped;
+                    s.changing |= next.changing;
+                    for f in &next.finals {
+                        s.push(f.clone());
                     }
                 }
-            }
-            if next.is_empty() || full.get() {
-                break;
-            }
-            level = next;
-        }
-        capped |= full.get();
-        if capped {
-            // Outcomes were left out: both readings stay possible.
-            self.capped.set(true);
-            if !out.iter().any(|f| matches!(f, Final::Unknown(_))) {
-                out.pop();
-                out.push(Final::Unknown(*start));
+                TYPE_NULL => s.push(Final::Null),
+                TYPE_DYNAMIC_REFERENCE | TYPE_DYNAMIC_ATTRIBUTE => s.complete = false,
+                _ => s.push(Final::Value(self.typed((kind, data)))),
             }
         }
-        self.finals
-            .borrow_mut()
-            .insert(*start, Rc::new((out.clone(), capped)));
-        out
+    }
+
+    /// The outcome on a device that matches only default configurations
+    /// (each entry's default value, else its first), which display values
+    /// show first; `None` when it can't be known.
+    fn default_final(&self, start: u32) -> Option<Final> {
+        let mut id = start;
+        for hop in 0..=MAX_REF_HOPS {
+            let e = self.entry(id)?;
+            if e.foreign {
+                return None;
+            }
+            let Some((kind, data)) = e.default else {
+                return Some(Final::Unresolved(id));
+            };
+            match kind {
+                TYPE_REFERENCE if data == 0 => return Some(Final::Null),
+                TYPE_REFERENCE if data == id => return Some(Final::Unresolved(id)),
+                TYPE_REFERENCE if hop == MAX_REF_HOPS => return Some(Final::Unresolved(data)),
+                TYPE_REFERENCE => id = data,
+                TYPE_NULL => return Some(Final::Null),
+                TYPE_DYNAMIC_REFERENCE | TYPE_DYNAMIC_ATTRIBUTE => return None,
+                _ => return Some(Final::Value(self.typed((kind, data)))),
+            }
+        }
+        None
     }
 }
 
@@ -258,6 +329,13 @@ mod tests {
 
     const REF: u8 = 0x01;
     const BOOL: u8 = 0x12;
+
+    fn single(r: &Resolver<'_>, v: &AttrValue) -> Final {
+        let o = r.outcomes(v);
+        assert!(o.complete, "{o:?}");
+        assert_eq!(o.finals.len(), 1, "{o:?}");
+        o.finals[0].clone()
+    }
 
     #[test]
     fn follows_twenty_references_and_null() {
@@ -273,20 +351,19 @@ mod tests {
         entries.push((REF, 0x7f01_0063));
         let t = parse_arsc(&typed_table(0x01, &[], &entries)).unwrap();
         let r = Resolver::new(Some(&t));
-        let at = |e: u32| r.resolve(&AttrValue::Ref(0x7f01_0000 | e));
+        let at = |e: u32| single(&r, &AttrValue::Ref(0x7f01_0000 | e));
         assert_eq!(at(20), Final::Value(AttrValue::Bool(true)));
-        assert!(matches!(at(21), Final::Unresolved(_)));
+        // 21 lookups: the last one gives a reference to entry 0.
+        assert_eq!(at(21), Final::Unresolved(0x7f01_0000));
         assert_eq!(at(22), Final::Null);
         assert_eq!(at(23), Final::Null);
-        assert_eq!(r.resolve(&AttrValue::Ref(0)), Final::Null);
-        assert!(matches!(at(24), Final::Unresolved(_)));
+        assert_eq!(single(&r, &AttrValue::Ref(0)), Final::Null);
+        assert_eq!(at(24), Final::Unresolved(0x7f01_0018));
         assert_eq!(at(25), Final::Unresolved(0x7f01_0063));
+        let none = Resolver::new(None).outcomes(&AttrValue::Ref(0x7f01_0000));
+        assert!(!none.complete && none.finals.is_empty());
         assert_eq!(
-            Resolver::new(None).resolve(&AttrValue::Ref(0x7f01_0000)),
-            Final::Unknown(0x7f01_0000)
-        );
-        assert_eq!(
-            r.resolve(&AttrValue::Int(3)),
+            single(&r, &AttrValue::Int(3)),
             Final::Value(AttrValue::Int(3))
         );
     }
@@ -304,18 +381,95 @@ mod tests {
         .unwrap();
         let r = Resolver::new(Some(&t));
         let v = AttrValue::Ref(0x7f02_0000);
-        assert_eq!(r.resolve(&v), Final::Value(AttrValue::Bool(false)));
-        let c = r.candidates(&v);
-        assert!(c.contains(&Final::Value(AttrValue::Bool(true))));
-        assert!(c.contains(&Final::Value(AttrValue::Bool(false))));
+        let o = r.outcomes(&v);
+        assert!(o.complete);
+        assert_eq!(
+            o.finals,
+            vec![
+                Final::Value(AttrValue::Bool(false)),
+                Final::Value(AttrValue::Bool(true))
+            ]
+        );
         // Changing configurations come from the type-spec flags, not from
         // how many configurations define the entry.
-        assert!(!r.varies(&v));
+        assert!(!o.changing);
         let configs = [(0, vec![Some((BOOL, 0))]), (23, vec![Some((BOOL, 0))])];
-        for (flags, varies) in [(0x0400, true), (0x4000_0000, false), (0, false)] {
+        for (flags, changing) in [(0x0400, true), (0x4000_0000, false), (0, false)] {
             let t = parse_arsc(&config_table_flags(0x02, &[], &configs, flags)).unwrap();
-            assert_eq!(Resolver::new(Some(&t)).varies(&v), varies, "{flags:#x}");
+            let o = Resolver::new(Some(&t)).outcomes(&v);
+            assert_eq!(o.changing, changing, "{flags:#x}");
         }
+    }
+
+    #[test]
+    fn a_cycle_in_another_configuration_is_an_outcome() {
+        // 0: false by default, @1 in v23; 1: @0 everywhere. A v23 device
+        // goes 0, 1, 0, 1, ... until the lookups run out: a reference.
+        let t = parse_arsc(&config_table(
+            0x02,
+            &[
+                (0, vec![Some((BOOL, 0)), Some((REF, 0x7f02_0000))]),
+                (23, vec![Some((REF, 0x7f02_0001)), None]),
+            ],
+        ))
+        .unwrap();
+        let o = Resolver::new(Some(&t)).outcomes(&AttrValue::Ref(0x7f02_0000));
+        assert!(o.complete);
+        assert_eq!(o.finals[0], Final::Value(AttrValue::Bool(false)));
+        assert!(
+            o.finals.iter().any(|f| matches!(f, Final::Unresolved(_))),
+            "{o:?}"
+        );
+    }
+
+    #[test]
+    fn an_entry_without_a_default_configuration_may_be_missing() {
+        // Entry 0 only in values-v23: a device below 23 doesn't find it.
+        let t = parse_arsc(&config_table(
+            0x02,
+            &[(0, vec![None]), (23, vec![Some((BOOL, u32::MAX))])],
+        ))
+        .unwrap();
+        let o = Resolver::new(Some(&t)).outcomes(&AttrValue::Ref(0x7f02_0000));
+        assert!(o.complete);
+        assert!(o.finals.contains(&Final::Unresolved(0x7f02_0000)));
+        assert!(o.finals.contains(&Final::Value(AttrValue::Bool(true))));
+    }
+
+    #[test]
+    fn foreign_and_dynamic_references_are_unknown() {
+        let t = parse_arsc(&config_table(0x02, &[(0, vec![Some((BOOL, 0))])])).unwrap();
+        let r = Resolver::new(Some(&t));
+        // A framework resource (@android:bool/...): its value is the
+        // device's.
+        assert!(!r.outcomes(&AttrValue::Ref(0x0101_0000)).complete);
+        // A dynamic reference (or one in the table) is converted with a
+        // runtime table.
+        let dynamic = AttrValue::Other {
+            kind: 0x07,
+            data: 0x7f02_0000,
+        };
+        assert!(!r.outcomes(&dynamic).complete);
+        let t = parse_arsc(&config_table(0x02, &[(0, vec![Some((0x07, 0x7f02_0000))])])).unwrap();
+        assert!(
+            !Resolver::new(Some(&t))
+                .outcomes(&AttrValue::Ref(0x7f02_0000))
+                .complete
+        );
+    }
+
+    #[test]
+    fn caps_make_the_read_incomplete() {
+        // More distinct values than MAX_FINALS over a chain of references.
+        let configs: Vec<_> = (0..70u16)
+            .map(|i| (i, vec![Some((0x10, u32::from(i)))]))
+            .collect();
+        let t = parse_arsc(&config_table(0x02, &configs)).unwrap();
+        let r = Resolver::new(Some(&t));
+        let o = r.outcomes(&AttrValue::Ref(0x7f02_0000));
+        assert!(!o.complete);
+        assert!(r.take_capped());
+        assert!(!r.take_capped());
     }
 
     #[test]
@@ -325,19 +479,16 @@ mod tests {
         let r = Resolver::new(Some(&t));
         for e in 0..MAX_IDS as u32 {
             assert_eq!(
-                r.resolve(&AttrValue::Ref(0x7f01_0000 | e)),
+                single(&r, &AttrValue::Ref(0x7f01_0000 | e)),
                 Final::Value(AttrValue::Bool(true))
             );
         }
         assert!(!r.over_budget.get());
-        assert!(matches!(
-            r.resolve(&AttrValue::Ref(0x7f01_0000 | 1_500)),
-            Final::Unknown(_)
-        ));
+        assert!(!r.outcomes(&AttrValue::Ref(0x7f01_0000 | 1_500)).complete);
         assert!(r.over_budget.get());
         // Memoized ids still resolve.
         assert_eq!(
-            r.resolve(&AttrValue::Ref(0x7f01_0000)),
+            single(&r, &AttrValue::Ref(0x7f01_0000)),
             Final::Value(AttrValue::Bool(true))
         );
     }

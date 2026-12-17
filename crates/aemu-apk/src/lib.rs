@@ -27,8 +27,8 @@ pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 pub use manifest::{
     AppFlags, Component, ComponentKind, DefinedPermission, Exported, MAX_ACTIONS, MAX_COMPONENTS,
     MAX_DEFINED_PERMISSIONS, MAX_INTENT_FILTERS, MAX_NOTES, MAX_USES_PERMISSIONS, Manifest,
-    NOTE_CONFIG, NOTE_FLAG, NOTE_NO_ID, NOTE_ORDER, Protection, ProtectionBase, UsesPermission,
-    manifest_from_xml,
+    NOTE_CONFIG, NOTE_FLAG, NOTE_NO_ID, NOTE_NSC_INCOMPLETE, NOTE_ORDER, Protection,
+    ProtectionBase, UsesPermission, manifest_from_xml,
 };
 pub use nsc::{
     DomainConfig, DomainRules, MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, MAX_HOST_LEN,
