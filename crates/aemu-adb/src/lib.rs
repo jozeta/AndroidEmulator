@@ -183,6 +183,21 @@ fn device_argv(serial: &str, service: &str, args: &[&str]) -> Vec<OsString> {
     argv
 }
 
+/// [`device_argv`] for `shell` with a pty forced on the device:
+/// `-s <serial> shell -t -t <line>` (two `-t`, because adb's own stdin is
+/// not a tty), the device command still ONE quoted line.
+fn device_pty_argv(serial: &str, args: &[&str]) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = vec![
+        "-s".into(),
+        serial.into(),
+        "shell".into(),
+        "-t".into(),
+        "-t".into(),
+    ];
+    argv.extend(device_argv(serial, "shell", args).into_iter().skip(3));
+    argv
+}
+
 /// Serials go into argv after `-s`: reject anything that could be an option or
 /// carry odd characters.
 fn validate_serial(serial: &str) -> Result<(), AdbError> {

@@ -832,3 +832,68 @@ fn rate_window_restarts_when_the_clock_steps_back() {
     let common = strip_comments(&script("trace/common.js"));
     assert!(common.contains("if (now < windowStart || now - windowStart >= 1000) {"));
 }
+
+/// The body of the JS function whose head is `head` in `src`, up to the
+/// next top-level function.
+fn js_fn_body<'a>(src: &'a str, head: &str) -> &'a str {
+    src.split(head)
+        .nth(1)
+        .and_then(|r| r.split("\nexport function").next())
+        .and_then(|r| r.split("\nfunction").next())
+        .unwrap_or_default()
+}
+
+#[test]
+fn num_reads_java_longs_as_bounded_decimal_text() {
+    // frida-java-bridge gives a Java `long` as an Int64 object: `num` sends
+    // its decimal text, never "object" or null.
+    let common = strip_comments(&script("trace/common.js"));
+    let num = js_fn_body(&common, "export function num (v) {");
+    assert!(
+        num.contains("longText(v)"),
+        "num doesn't read an Int64: {num}"
+    );
+    let is_long = js_fn_body(&common, "export function isLong (v) {");
+    for check in [
+        "typeof Int64 !== 'undefined' && v instanceof Int64",
+        "typeof UInt64 !== 'undefined' && v instanceof UInt64",
+        "typeof v.toNumber === 'function'",
+        "typeof v.toString === 'function'",
+    ] {
+        assert!(is_long.contains(check), "isLong lacks {check}: {is_long}");
+    }
+    let long_text = js_fn_body(&common, "export function longText (v) {");
+    assert!(long_text.contains("isLong(v)"), "{long_text}");
+    assert!(long_text.contains("v.toString(10)"), "{long_text}");
+    // Bounded: at most a sign and 20 digits (2^64 has 20), else null.
+    assert!(
+        long_text.contains("/^-?[0-9]{1,20}$/.test(s) ? s : null"),
+        "{long_text}"
+    );
+    assert!(long_text.contains("catch (e)"), "{long_text}");
+    // What that rule lets through.
+    let ok = |s: &str| {
+        let digits = s.strip_prefix('-').unwrap_or(s);
+        !digits.is_empty() && digits.len() <= 20 && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    assert!(ok("1797525059228") && ok("-9223372036854775808") && ok("18446744073709551615"));
+    assert!(!ok("[object Object]") && !ok("123456789012345678901") && !ok(""));
+}
+
+#[test]
+fn prefs_shape_names_java_longs_as_numbers() {
+    // A `long` default or result is a number by type; its value is never
+    // sent (prefs.js reads no long's text).
+    let prefs = strip_comments(&script("trace/prefs.js"));
+    let shape = js_fn_body(&prefs, "function shape (v) {");
+    assert!(
+        shape.contains("if (typeof v === 'number' || typeof v === 'boolean' || isLong(v)) {"),
+        "{shape}"
+    );
+    assert!(
+        shape.contains("return isLong(v) ? 'number' : typeof v;"),
+        "{shape}"
+    );
+    assert!(!prefs.contains("longText"), "prefs.js sends a long's value");
+    assert!(!prefs.contains("num("), "prefs.js sends a number's value");
+}

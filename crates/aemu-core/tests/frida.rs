@@ -110,16 +110,24 @@ if [ -f '{d}/run-secure-fail' ]; then echo 'error owner'; elif [ -f '{d}'/"${{10
             AdbRule::ok("*\"aemu-frida run script remove\"*", "").then(&format!(
                 r#"echo "${{10}}" >> '{d}/run-unlinks'; rm -f '{d}'/"${{10}}".js; echo ok"#
             )),
-            // A run: `inject-out` is printed first; with `inject-exit` the
-            // app closes at once, otherwise it runs until the run's stop
-            // script touches `stop-<id>`.
+            // A run: `inject-out` is printed first; with `inject-code` the
+            // app closes at once with that exit code, with `inject-exit`
+            // with 0; otherwise it runs until the run's stop script touches
+            // `stop-<id>`, then prints `inject-tail` a moment later (as
+            // frida-inject flushes what it holds when told to stop) and
+            // ends. Under a pty (`shell -t -t`: two more words before the
+            // device's) the words are shifted back first.
             AdbRule::ok("*\"aemu-frida inject wrapper\"*", "").then(&format!(
-                r#"id="${{11}}"; echo "$id ${{12}} ${{13}}" >> '{d}/injects'; echo $$ > '{d}'/inject-pid-"$id"
+                r#"[ "$6" = -t ] && shift 2
+id="${{11}}"; echo "$id ${{12}} ${{13}}" >> '{d}/injects'; echo $$ > '{d}'/inject-pid-"$id"
 [ -f '{d}'/"$id".js ] || {{ echo 'error script'; exit 66; }}
 cat '{d}/inject-out' 2>/dev/null
 [ -f '{d}/inject-err' ] && {{ cat '{d}/inject-err' >&2; exit 4; }}
+[ -f '{d}/inject-code' ] && exit "$(cat '{d}/inject-code')"
 [ -f '{d}/inject-exit' ] && exit 0
-while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
+while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done
+[ -f '{d}/inject-tail' ] && {{ sleep 0.3; cat '{d}/inject-tail'; }}
+exit 0"#
             )),
             // Last: script comments may say " push ".
             AdbRule::ok("*\" push \"*", "").then(&format!(
@@ -1643,6 +1651,141 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
             assert_eq!(r.hooked, ["okhttp3.CertificatePinner", "TrustManagerImpl"]);
             assert_eq!(r.missing, ["TrustKit"]);
             assert_eq!(r.state, FridaRunState::Running);
+        }
+
+        /// `aemu-fi` block-buffers its output on a pipe: the run gets a
+        /// pty on the device (`shell -t -t`), and the device command stays
+        /// one quoted line after it.
+        #[test]
+        fn inject_runs_under_a_pty_argv() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let run = run_started(&mut h, &id, PKG);
+            wait_lines(&dev, "injects", 1);
+            let adb = adb_text(&h);
+            // (The log holds one argv entry per line; the script itself
+            // has line breaks.)
+            let at = adb
+                .find("# shellcheck shell=sh\n# aemu-frida inject wrapper")
+                .unwrap();
+            let before = adb.get(..at).unwrap();
+            assert!(
+                before.ends_with("\nshell\n-t\n-t\n'sh' '-c' '"),
+                "{:?}",
+                before.get(before.len().saturating_sub(80)..)
+            );
+            // The script's arguments are in the same entry, after it.
+            let tail = format!("' 'sh' '{FRIDA_VERSION}' '{}' '-f' '{PKG}'\n", run.0);
+            assert!(adb.get(at..).unwrap().contains(&tail), "{adb}");
+            // Only the run gets a pty: its stop doesn't.
+            h.send(Command::Frida(FridaCommand::StopRun {
+                device: id.clone(),
+                run,
+            }));
+            ended_of(&mut h, &id, run);
+            let adb = adb_text(&h);
+            assert_eq!(adb.matches("\nshell\n-t\n-t\n").count(), 1, "{adb}");
+        }
+
+        /// Under a pty every line ends in `\r\n` (one that already ended in
+        /// `\r` in `\r\r\n`), and a pty may add control bytes: the events
+        /// parse all the same.
+        #[test]
+        fn crlf_lines_parse() {
+            let report = r#"{"type":"send","payload":{"aemu":1,"kind":"unpin","hooked":["TrustManagerImpl"],"missing":["TrustKit"]}}"#;
+            let hit = r#"{"type":"send","payload":{"aemu":1,"kind":"hit","what":"TrustManagerImpl","host":"example.com"}}"#;
+            let (mut h, id, _dev) = frida_device(|dev| {
+                std::fs::write(
+                    dev.join("inject-out"),
+                    format!("{report}\r\n{hit}\r\r\n\u{4}\u{8}{hit}\r\n"),
+                )
+                .unwrap();
+            });
+            let run = run_started(&mut h, &id, PKG);
+            let (_, update) = wait_run(&mut h, &id, "the unpin report", |u| {
+                matches!(u, RunUpdate::Unpin { .. })
+            });
+            let RunUpdate::Unpin { hooked, missing } = update else {
+                unreachable!()
+            };
+            assert_eq!(hooked, ["TrustManagerImpl"]);
+            assert_eq!(missing, ["TrustKit"]);
+            let want = (
+                "TrustManagerImpl".to_owned(),
+                Some("example.com".to_owned()),
+            );
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let hits: Vec<_> = h
+                    .seen
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::FridaRun {
+                            run: r,
+                            update: RunUpdate::Hit { what, host },
+                            ..
+                        } if *r == run => Some((what.clone(), host.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                if hits.len() >= 2 {
+                    assert_eq!(hits, [want.clone(), want]);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "hits: {hits:?}");
+                h.drain(Duration::from_millis(50));
+            }
+            assert_eq!(run_view(&h, &id, run).state, FridaRunState::Running);
+        }
+
+        /// A pty merges stderr into stdout: frida-inject's plain-text start
+        /// error (`printerr`, then an exit) arrives as an ordinary line
+        /// ending in `\r\n`, and still ends the run with Frida's words.
+        #[test]
+        fn merged_stderr_start_error_still_reported() {
+            let (mut h, id, _dev) = frida_device(|dev| {
+                std::fs::write(
+                    dev.join("inject-out"),
+                    "Unable to find process with pid 999999\r\n",
+                )
+                .unwrap();
+                std::fs::write(dev.join("inject-code"), "1").unwrap();
+            });
+            unpin(&mut h, &id, PKG);
+            let (run, _) = wait_run(&mut h, &id, "the start", |u| {
+                matches!(u, RunUpdate::State(FridaRunState::Starting))
+            });
+            assert_eq!(
+                ended_of(&mut h, &id, run),
+                "Frida couldn't start: Unable to find process with pid 999999"
+            );
+        }
+
+        /// frida-inject writes what it still holds when the stop's SIGTERM
+        /// reaches it: those last lines are read before the run's adb child
+        /// is closed.
+        #[test]
+        fn stop_drains_the_tail_before_closing() {
+            let report = r#"{"type":"send","payload":{"aemu":1,"kind":"unpin","hooked":["TrustManagerImpl"],"missing":[]}}"#;
+            let (mut h, id, dev) = frida_device(|dev| {
+                std::fs::write(dev.join("inject-tail"), format!("{report}\r\n")).unwrap();
+            });
+            let run = run_started(&mut h, &id, PKG);
+            h.send(Command::Frida(FridaCommand::StopRun {
+                device: id.clone(),
+                run,
+            }));
+            assert_eq!(ended_of(&mut h, &id, run), "Stopped");
+            let unpin_at = h.seen.iter().position(|e| {
+                matches!(e, Event::FridaRun { run: r, update: RunUpdate::Unpin { hooked, .. }, .. }
+                    if *r == run && hooked.as_slice() == ["TrustManagerImpl"])
+            });
+            let ended_at = h.seen.iter().position(|e| {
+                matches!(e, Event::FridaRun { run: r, update: RunUpdate::State(FridaRunState::Ended(_)), .. }
+                    if *r == run)
+            });
+            assert!(unpin_at.is_some(), "the tail was lost");
+            assert!(unpin_at < ended_at, "{unpin_at:?} {ended_at:?}");
+            assert_eq!(lines(&dev, "run-stops"), [run.0.to_string()]);
         }
 
         #[test]

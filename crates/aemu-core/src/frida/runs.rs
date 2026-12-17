@@ -61,6 +61,9 @@ const FOREIGN_RETRY_WAIT: Duration = Duration::from_millis(300);
 /// starts the server again (see `prepare`); no test flips it, so that path
 /// is only reviewed, not run.
 const STOP_SERVER_FOR_SPAWN: bool = false;
+/// How long a stopped run's output is still read for what `aemu-fi` writes
+/// as it stops (see `drain_tail`).
+const TAIL_DRAIN: Duration = Duration::from_secs(2);
 /// How long Unpin waits for the run it replaces to end.
 const REPLACE_WAIT: Duration = Duration::from_secs(5);
 
@@ -798,7 +801,9 @@ async fn prepare(
     with_run(core, device, run, |r| {
         r.view.spawned = Some(OffsetDateTime::now_utc());
     });
-    match t.adb.shell_lines(&t.serial, &argv, false).await {
+    // Under a pty: on a pipe `aemu-fi` holds its output in 4 KiB blocks, so
+    // an Unpin report or a quiet trace would only arrive at the stop.
+    match t.adb.shell_lines_pty(&t.serial, &argv).await {
         Ok(stream) => Ok(Prepared::Started { t, stream, restart }),
         Err(e) => {
             // The server was stopped for this spawn: it comes back.
@@ -903,6 +908,14 @@ fn is_cut_output(line: &str) -> bool {
         && line.len() >= aemu_adb::MAX_LINE_BYTES + '…'.len_utf8()
 }
 
+/// A line of the run's pty without the control bytes at either end: the
+/// `\r`s a pty puts before each line break (one that already ended in `\r`
+/// gets two) and anything else it may add or echo. Controls inside a line
+/// stay for the parsers, which make the text plain.
+fn pty_line(line: &str) -> &str {
+    line.trim_matches(|c: char| c.is_ascii_control())
+}
+
 /// `s` cut to at most `max` bytes, on a char boundary.
 fn cut_bytes(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
@@ -982,6 +995,7 @@ impl Pump {
 
     /// Handles one line; `Some` when it ends the run.
     fn line(&mut self, core: &SharedCore, device: &str, run: RunId, line: &str) -> Option<Outcome> {
+        let line = pty_line(line);
         if !self.admit(Instant::now()) {
             return None;
         }
@@ -1123,6 +1137,36 @@ fn restart_server(core: &SharedCore, device: &str) {
     });
 }
 
+/// After a run was told to stop: its output read on until it ends or
+/// [`TAIL_DRAIN`] has passed, under the run's caps as before. `aemu-fi`
+/// writes what it still holds when the stop's SIGTERM reaches it (an Unpin
+/// report, a trace's last events). The run's end is already decided: a line
+/// read here never changes it.
+async fn drain_tail(
+    pump: &mut Pump,
+    core: &SharedCore,
+    device: &str,
+    run: RunId,
+    stream: &mut LineStream,
+) {
+    let deadline = tokio::time::Instant::now() + TAIL_DRAIN;
+    let mut tick = tokio::time::interval(BATCH_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            line = tokio::time::timeout_at(deadline, stream.next_line()) => match line {
+                Ok(Some(l)) => {
+                    let _ = pump.line(core, device, run, &l);
+                }
+                // The output ended, or the time is up.
+                Ok(None) | Err(_) => break,
+            },
+            _ = tick.tick() => pump.flush(core, device, run),
+        }
+    }
+    pump.flush(core, device, run);
+}
+
 /// Reads one run's output until it ends, then stops what is ours to stop:
 /// the device side (unless an exit hook does that, or the device is gone)
 /// and always the local adb child.
@@ -1162,14 +1206,21 @@ async fn run_task(
     };
     pump.flush(&core, &device, run);
     if outcome.stops_device() {
-        // The device's process first (by its pid file), then the child.
+        // The device's process first (by its pid file), then what it wrote
+        // as it stopped, then the child.
         stop_run_on_device(&t, &device, run).await;
+        drain_tail(&mut pump, &core, &device, run, &mut stream).await;
         stream.kill().await;
         if restart {
             restart_server(&core, &device);
         }
         finish(&core, &device, run, outcome.text()).await;
         return;
+    }
+    // An exit hook stops the device side itself; a device that went away
+    // has nothing more to say.
+    if matches!(outcome, Outcome::Hook(_)) {
+        drain_tail(&mut pump, &core, &device, run, &mut stream).await;
     }
     stream.kill().await;
     finish(&core, &device, run, outcome.text()).await;

@@ -3,7 +3,7 @@
 // and length, never itself.
 
 import Java from 'frida-java-bridge';
-import { bool, cls, hookWhenLoaded, name, traced } from './common.js';
+import { bool, cls, hookWhenLoaded, isLong, name, traced } from './common.js';
 
 const P = 'prefs';
 const PREFS = 'android.app.SharedPreferencesImpl';
@@ -18,8 +18,8 @@ function shape (v) {
   if (typeof v === 'string') {
     return 'string(' + v.length + ')';
   }
-  if (typeof v === 'number' || typeof v === 'boolean') {
-    return typeof v;
+  if (typeof v === 'number' || typeof v === 'boolean' || isLong(v)) {
+    return isLong(v) ? 'number' : typeof v;
   }
   try {
     if (typeof v.size === 'function') {

@@ -109,9 +109,41 @@ export function len (v) {
   return (typeof v.length === 'number') ? v.length : null;
 }
 
-// A number, or null.
+// Whether `v` is a 64-bit integer object: frida-java-bridge gives a Java
+// `long` as an Int64 (an unsigned one as a UInt64), not a number.
+export function isLong (v) {
+  if (v === null || typeof v !== 'object') {
+    return false;
+  }
+  if (typeof Int64 !== 'undefined' && v instanceof Int64) {
+    return true;
+  }
+  if (typeof UInt64 !== 'undefined' && v instanceof UInt64) {
+    return true;
+  }
+  return typeof v.toNumber === 'function' && typeof v.toString === 'function';
+}
+
+// A 64-bit integer object as its decimal text (a sign and at most 20
+// digits), or null.
+export function longText (v) {
+  if (!isLong(v)) {
+    return null;
+  }
+  try {
+    const s = String(v.toString(10));
+    return /^-?[0-9]{1,20}$/.test(s) ? s : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// A number, a Java `long` as its decimal text, or null.
 export function num (v) {
-  return (typeof v === 'number' && isFinite(v)) ? v : null;
+  if (typeof v === 'number' && isFinite(v)) {
+    return v;
+  }
+  return longText(v);
 }
 
 // A boolean, or null.

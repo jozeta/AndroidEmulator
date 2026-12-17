@@ -10,7 +10,9 @@ use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::{Adb, AdbError, DRAIN_GRACE, MAX_LINE_BYTES, device_argv, validate_serial};
+use crate::{
+    Adb, AdbError, DRAIN_GRACE, MAX_LINE_BYTES, device_argv, device_pty_argv, validate_serial,
+};
 
 const CHANNEL_CAPACITY: usize = 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -230,6 +232,23 @@ impl Adb {
         validate_serial(serial)?;
         self.spawn_lines(device_argv(serial, "shell", args), with_stdin)
             .await
+    }
+
+    /// [`shell_lines`](Self::shell_lines) with a pty on the device
+    /// (`shell -t -t <line>`, the same one quoted line), stdin closed. A
+    /// program that block-buffers its output on a pipe (`frida-inject`)
+    /// writes each line at once to a tty. What a pty changes: lines end in
+    /// `\r\n` (the `\r` is stripped here, as on every stream), stderr comes
+    /// merged into the same lines, the pty may add control bytes (callers
+    /// make the text plain), and killing the stream hangs the pty up, so
+    /// the device process gets SIGHUP.
+    pub async fn shell_lines_pty(
+        &self,
+        serial: &str,
+        args: &[&str],
+    ) -> Result<LineStream, AdbError> {
+        validate_serial(serial)?;
+        self.spawn_lines(device_pty_argv(serial, args), false).await
     }
 
     /// `adb -s <serial> <args>`, line by line: a command the user typed, run
@@ -465,6 +484,35 @@ mod tests {
         assert!(matches!(
             adb.logcat_since("emulator-5554", Some("--help"), &[]).await,
             Err(AdbError::InvalidArgument)
+        ));
+    }
+
+    #[tokio::test]
+    async fn shell_lines_pty_forces_a_pty_and_keeps_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        // A pty ends lines in `\r\n`; stderr is merged (here: printed).
+        let (adb, log) = adb(dir.path(), "printf 'a\\r\\nb c\\r\\n'");
+        let mut s = adb
+            .shell_lines_pty("emulator-5554", &["sh", "-c", "echo 'x'; exit", "sh", "1"])
+            .await
+            .unwrap();
+        assert_eq!(all(&mut s).await, ["a", "b c"]);
+        assert_eq!(
+            aemu_testkit::scripts::argv(&log),
+            [
+                "-P",
+                "5137",
+                "-s",
+                "emulator-5554",
+                "shell",
+                "-t",
+                "-t",
+                r#"'sh' '-c' 'echo '\''x'\''; exit' 'sh' '1'"#
+            ]
+        );
+        assert!(matches!(
+            adb.shell_lines_pty("-x", &["id"]).await,
+            Err(AdbError::InvalidSerial)
         ));
     }
 

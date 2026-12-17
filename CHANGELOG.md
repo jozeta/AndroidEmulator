@@ -65,6 +65,9 @@ done, so screenshots of the new views are not in the README yet.
 - The HTTP/2 tab's connection timeline always includes the selected stream, also on a connection with more than 500 streams.
 - **How to use Frida** at the top of the Frida tab: a short, closed-by-default guide to downloading Frida, unpinning, tracing, the server and "Use with my tools", runs and what to do when something doesn't work (also on Play Store devices, where it says why Frida needs a Research device).
 - A refused Unpin now names its app, so only that app's TLS rejections card says "Unpinning didn't start"; other errors on the device no longer end a card's wait.
+- Unpin's hooked and not-found list, its hits and a trace's calls now show while the run runs, not only when it is stopped: frida-inject runs under a terminal on the device, so it no longer holds its output back in 4 KiB blocks.
+- Stopping a Frida run keeps its last lines (up to 2 seconds of what frida-inject writes as it stops), so an Unpin report or a trace's last calls are no longer lost at the stop.
+- Java `long` values in traces now show as numbers: the Crypto and Network presets show their decimal value instead of nothing, and the Prefs preset shows a `long` default or result as "number" instead of "object".
 
 ## 1.1.0 (2026-12-17), milestone M3b: traffic power tools
 
