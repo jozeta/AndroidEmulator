@@ -1869,11 +1869,13 @@ fn a_shell_flood_nobody_reads_is_bounded_and_the_drop_is_reported() {
             _ => unreachable!(),
         }
     }
-    let end = rest
-        .find(" bytes dropped]")
-        .expect("a dropped-bytes marker");
-    let start = rest[..end].rfind('[').unwrap() + 1;
-    let dropped: usize = rest[start..end].parse().unwrap();
+    // The marker may already be in `first`: if the core was still sending
+    // the tail when it was drained, the credit handed back let the marker
+    // out then.
+    let all = String::from_utf8_lossy(&first).into_owned() + &rest;
+    let end = all.find(" bytes dropped]").expect("a dropped-bytes marker");
+    let start = all[..end].rfind('[').unwrap() + 1;
+    let dropped: usize = all[start..end].parse().unwrap();
     assert!(dropped > 0);
     assert_eq!(
         seen_q + dropped,

@@ -13,6 +13,11 @@ mod frida {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
+    /// How long quit may take: Frida's 3 s limit, up to 2.5 s waiting for
+    /// the adb child reapers, and 1.5 s for the rest. A doubled limit (6 s)
+    /// with the reaper wait doesn't fit.
+    const QUIT_BOUND: Duration = Duration::from_millis(7000);
+
     /// The fake device's answers to our Frida scripts and `adb push`. Its
     /// state lives in files in `dev`:
     /// `pushes` (one file name per push), `secures` (one version per
@@ -715,9 +720,8 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
         let t = Instant::now();
         h.quit(false);
         let took = t.elapsed();
-        // The 3 s limit plus a margin for the rest of quit: a doubled
-        // limit would not fit.
-        assert!(took < Duration::from_millis(5500), "{took:?}");
+        // Within the limit (see QUIT_BOUND), not after every stop's 20 s.
+        assert!(took < QUIT_BOUND, "{took:?}");
         assert_eq!(
             wait_lines(&dev, "stops", before + 2).len(),
             before + 2,
@@ -784,7 +788,7 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
         let t = Instant::now();
         h.quit(false);
         let took = t.elapsed();
-        assert!(took < Duration::from_millis(5500), "{took:?}");
+        assert!(took < QUIT_BOUND, "{took:?}");
         // Quit stopped the server without waiting for the stuck start.
         assert_eq!(lines(&dev, "stops").len(), before + 1);
         assert!(!dev.join("state").exists(), "no orphaned server");
@@ -1878,11 +1882,7 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
             let b = run_started(&mut h, &id, "com.example.second");
             let t = Instant::now();
             h.quit(false);
-            assert!(
-                t.elapsed() < Duration::from_millis(5500),
-                "{:?}",
-                t.elapsed()
-            );
+            assert!(t.elapsed() < QUIT_BOUND, "{:?}", t.elapsed());
             let mut stopped = lines(&dev, "run-stops");
             stopped.sort();
             stopped.dedup();

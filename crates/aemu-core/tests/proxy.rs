@@ -2074,12 +2074,14 @@ mod intercept {
         send(&r, InterceptCommand::Off(r.id.clone()));
         assert_eq!(state(&mut r), (false, None));
         let store = r.h.handle().flows().0;
+        // The hold outcome is recorded before the edited path and the hand
+        // mark: wait for all three.
         eventually("the edit", || {
             outcome(&store, item.flow) == Some(HoldOutcome::Edited)
+                && store
+                    .detail(item.flow)
+                    .is_some_and(|d| d.summary.path == "/edited" && d.summary.req_edit.hand)
         });
-        let d = store.detail(item.flow).unwrap();
-        assert_eq!(d.summary.path, "/edited");
-        assert!(d.summary.req_edit.hand);
     }
 
     #[test]

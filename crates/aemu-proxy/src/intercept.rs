@@ -1222,22 +1222,26 @@ mod tests {
     /// while `decide` says the verdict was taken.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn verdict_racing_the_deadline_is_applied_exactly_once() {
+        // The deadline leaves `decide` ample time to take the item under a
+        // loaded parallel run (100 ms didn't: the hold auto-forwarded
+        // first and `decide` said Gone); the hook then waits past it.
+        let deadline = Duration::from_secs(1);
         let hub = Arc::new(InterceptHub::new());
-        hub.set_auto_forward_floor(Duration::from_millis(100));
-        hub.set_config("d", Some(config(Duration::from_millis(100))));
+        hub.set_auto_forward_floor(deadline);
+        hub.set_config("d", Some(config(deadline)));
         let task = spawn_hold(&hub, "d", 1);
         until_held(&hub, "d", 1).await;
         let id = hub.held("d")[0].id;
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let done_rx = Mutex::new(done_rx);
-        // Waits until the hold has returned, or 500 ms (well past the
+        // Waits until the hold has returned, or 1.5 s (well past the
         // deadline) if the hold can't return before the verdict is sent.
         hub.set_race_hook(move || {
             let _ = done_rx
                 .lock()
                 .unwrap()
-                .recv_timeout(Duration::from_millis(500));
+                .recv_timeout(Duration::from_millis(1500));
         });
         let waiter = tokio::spawn(async move {
             let r = task.await.unwrap();

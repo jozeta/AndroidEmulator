@@ -211,19 +211,25 @@ mod tests {
         let mut sink = store.body_sink(id, Side::Response);
         sink.write(&encoded(image::ImageFormat::Png, 4, 4));
         sink.close();
-        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let w = Arc::clone(&woken);
+        // The worker sends the result, then wakes the UI: `wait` can return
+        // before the wake, so the wake is waited for on its own.
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel::<()>();
+        let woke_tx = std::sync::Mutex::new(woke_tx);
         let mut job = PreviewJob::spawn(
             Arc::clone(&store),
             id,
             Side::Response,
             BodyForm::Raw,
             move || {
-                w.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = woke_tx.lock().map(|tx| tx.send(()));
             },
         );
         assert_eq!(job.wait().expect("decoded").resolution(), [4, 4]);
-        assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            woke_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok()
+        );
         // A flow that is gone says so.
         let mut gone = PreviewJob::spawn(store, FlowId(999), Side::Response, BodyForm::Raw, || {});
         assert_eq!(gone.wait().err(), Some(GONE));
