@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- The Filters panel no longer leaves large empty gaps around the **App** row; on a Play Store device the reason the app picker is off now shows next to it.
 - Flows you changed in Intercept are easy to spot: an **Edited** tag after the method in the Flows table (a quieter **Rule** tag when only Match & Replace rules changed it, a dot when the column is narrow), a **Changed** row in the inspector's Overview naming who changed which side, and the new filters `edited:hand`, `edited:rules` and `edited:any`.
 - The Flows filter now narrows the Findings, Map and Timeline views too (the Timeline's Logcat events stay). While a filter is on, a banner at the top of those views says so ("Filter on: … · showing N of M flows"); click it, or press Enter, to see the filter in Flows with the Filters panel open, or click **Clear filter** to show every flow again. Intercept, Repeater and Compare are never filtered.
 - The manifest, permissions, exported components and package facts of an app: **App analysis** in the Apps tab's detail view, and **Analyze an APK file...** for an APK on this computer. Incomplete reports and unchecked network security configs are said in words; the manifest opens as text with Find.

@@ -2268,35 +2268,42 @@ impl TrafficView {
         let apps = self.app_choices();
         let current = package_in_query(&self.query_text);
         let mut picked: Option<Option<String>> = None;
-        let response = ui
-            .add_enabled_ui(available.is_ok(), |ui| {
-                egui::ComboBox::from_id_salt(("traffic-app", id))
-                    .selected_text(self.app_shown())
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        // All apps, unknown, then the apps seen.
-                        let values = std::iter::once(None)
-                            .chain(std::iter::once(Some("unknown")))
-                            .chain(apps.iter().map(|a| Some(a.as_str())));
-                        for (label, value) in app_labels(&apps).iter().zip(values) {
-                            let on = current.as_deref() == value;
-                            if ui.selectable_label(on, label.as_str()).clicked() {
-                                picked = Some(value.map(str::to_string));
+        // A bounded row: in the Filters grid an unbounded scope would take
+        // the whole height and centre the picker in it.
+        ui.horizontal(|ui| {
+            let response = ui
+                .add_enabled_ui(available.is_ok(), |ui| {
+                    egui::ComboBox::from_id_salt(("traffic-app", id))
+                        .selected_text(self.app_shown())
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            // All apps, unknown, then the apps seen.
+                            let values = std::iter::once(None)
+                                .chain(std::iter::once(Some("unknown")))
+                                .chain(apps.iter().map(|a| Some(a.as_str())));
+                            for (label, value) in app_labels(&apps).iter().zip(values) {
+                                let on = current.as_deref() == value;
+                                if ui.selectable_label(on, label.as_str()).clicked() {
+                                    picked = Some(value.map(str::to_string));
+                                }
                             }
-                        }
-                    })
-            })
-            .response;
-        match available {
-            Ok(()) => {
-                response.on_hover_text(
-                    "Show one app's flows (adds package: to the filter); app names are a best guess",
-                );
+                        })
+                })
+                .response;
+            match available {
+                Ok(()) => {
+                    response.on_hover_text(
+                        "Show one app's flows (adds package: to the filter); app names are a best guess",
+                    );
+                }
+                Err(why) => {
+                    response.on_disabled_hover_text(why);
+                    // The reason shows without hover too.
+                    let color = crate::theme::palette_of(ui).muted;
+                    ui.label(RichText::new(why).color(color).small());
+                }
             }
-            Err(why) => {
-                response.on_disabled_hover_text(why);
-            }
-        }
+        });
         if let Some(choice) = picked {
             self.pick_app(choice.as_deref());
         }
@@ -5875,5 +5882,51 @@ mod tests {
                 "a dot"
             );
         }
+    }
+
+    #[test]
+    fn filter_rows_have_no_gaps() {
+        for kind in [DeviceKind::Research, DeviceKind::PlayStore] {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut v = filter_tab(&dir);
+            v.prefs.filters_open = true;
+            let ctx = egui::Context::default();
+            pass(&ctx, &mut v, kind, vec![]);
+            let (_, texts) = pass(&ctx, &mut v, kind, vec![]);
+            // The topmost text `label` below `below` (the Filters grid's
+            // labels come before the table's column titles).
+            let at = |label: &str, below: f32| {
+                texts
+                    .iter()
+                    .filter(|(t, r)| t == label && r.center().y > below)
+                    .map(|(_, r)| r.center().y)
+                    .fold(f32::INFINITY, f32::min)
+            };
+            let host = at("Host", 0.0);
+            let path = at("Path", host);
+            let body = at("Body contains", path);
+            let app = at("App", body);
+            let size = at("Response size", app);
+            assert!(size.is_finite(), "{kind:?}: {texts:?}");
+            let step = path - host;
+            assert!(step > 0.0, "{kind:?}");
+            for (name, gap) in [("Body to App", app - body), ("App to size", size - app)] {
+                assert!(
+                    gap <= step * 1.5,
+                    "{kind:?}: {name} is {gap} points, a row is {step}"
+                );
+            }
+        }
+        // The reason a Play Store device can't pick an app shows without
+        // hover.
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = filter_tab(&dir);
+        v.prefs.filters_open = true;
+        let texts = drawn(&mut v, DeviceKind::PlayStore);
+        let Err(why) = app_filter_availability(DeviceKind::PlayStore) else {
+            panic!("the app filter needs root");
+        };
+        // Once beside the picker, once as the note about app names.
+        assert_eq!(texts.iter().filter(|t| *t == why).count(), 2, "{texts:?}");
     }
 }
