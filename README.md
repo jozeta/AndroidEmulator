@@ -412,7 +412,8 @@ WebSocket), `device:`, `package:`, `type:`,
 `after:"12-16 10:00:05"` and `before:"12-16 10:00:15.500"` (started at or after, or at or before, a
 time on this computer, as the Time column shows it: month-day and time, `.mmm` if you like, quoted),
 `is:error`, `is:tls-rejected`, `is:tunnel` (a CONNECT tunnel whose TLS was decrypted, as in an opened
-session; the live proxy records only its requests), `is:edited` (a rule or you changed the request or
+session; the live proxy records only its requests), `tunnel:plain` (a CONNECT row that neither failed
+nor was rejected; the default filter is `-tunnel:plain`), `is:edited` (a rule or you changed the request or
 response; `edited:hand` only your Intercept edits, `edited:rules` only Match & Replace rules (or Remove HSTS, which works as a rule),
 `edited:any` either), `is:sent` (sent from the Repeater or the Intruder), `is:websocket` (a WebSocket upgrade,
 opened or not), `is:finding` (a passive check found
@@ -437,9 +438,11 @@ or MB), **Duration** from and to in ms, and **Protocol** and **Scheme** lists. E
 changes or removes its own tokens in the filter field and reads its state back from it, so typing
 and clicking always agree; tokens it can't show stay as typed. Its title counts the filter's tokens
 ("Filters and tools (3)"); whether it is open is remembered; **Reset filters** goes back to the
-filter a new tab starts with, `-method:connect`: every flow but the CONNECT rows (CONNECT is unchecked
-in the Methods row; tick it to see them). That default counts as no filter: the title shows no count
-and no "Filter on" banner appears. Under the filters, in the same
+filter a new tab starts with, `-tunnel:plain`: every flow but the plain CONNECT tunnels. CONNECT
+rows that were TLS-rejected, refused or failed always stay visible, so a pinning failure is never
+hidden. The Methods row's **CONNECT** box stands for those plain tunnels ("Hide plain CONNECT
+tunnels (rejected and failed ones stay visible)"); it starts unchecked, tick it to see them too. That
+default counts as no filter: the title shows no count and no "Filter on" banner appears. Under the filters, in the same
 column of labels, the section holds the tab's tools: **Quick** (**Errors**, **TLS rejected**, **Clear
 filter**, **All devices** and **Clear flows**), **Columns**, **Export** (**Export HAR…**, **Save
 session…**, **Open session…**) and **Proxy** (**Block QUIC** and **Remove HSTS**), then notes on how
@@ -448,8 +451,8 @@ the **Proxy** switch and its address, and the flow count ("135 of 150 flows") st
 with the section shut; warnings (such as host services not blocked) and what an export said stay in
 sight too. A CONNECT row is a connection the app rejected, one the proxy refused or couldn't
 connect, or a tunnel passed on without being inspected; a decrypted HTTPS connection shows only as
-its requests. **Errors** and **TLS rejected** add or remove their token (turning one on ticks CONNECT
-too, since their rows are mostly CONNECT rows), **Clear filter** goes back to the default. The tab shows this device's
+its requests. **Errors** and **TLS rejected** add or remove their token, **Clear filter** goes back
+to the default. The tab shows this device's
 traffic; tick **All devices** for every device's. A TLS-rejected row is a connection whose app refused
 the proxy's certificate: it says "Client rejected the certificate (pinning or untrusted CA)", or on
 Android 17 with the certificate trusted as a system CA "Likely blocked by Certificate Transparency

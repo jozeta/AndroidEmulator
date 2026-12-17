@@ -63,10 +63,15 @@ pub const SCHEMES: [(&str, Option<&str>); 4] = [
 ];
 
 /// The query a tab starts with, and Reset filters goes back to: every
-/// flow but the CONNECT rows (owner decision: CONNECT is unchecked by
-/// default; tick it in the Methods row to see rejected, refused and raw
-/// tunnels). It counts as no filter: no banner, no count.
-pub const DEFAULT_QUERY: &str = "-method:connect";
+/// flow but the plain CONNECT tunnels (owner decision: the Methods row's
+/// CONNECT is unchecked by default, and it stands for `tunnel:plain`, so
+/// TLS-rejected, failed and refused CONNECT rows always stay visible). It
+/// counts as no filter: no banner, no count.
+pub const DEFAULT_QUERY: &str = "-tunnel:plain";
+
+/// The CONNECT checkbox's hover.
+pub const CONNECT_HOVER: &str =
+    "Hide plain CONNECT tunnels (rejected and failed ones stay visible)";
 
 /// The unit of a size field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -228,10 +233,14 @@ pub fn read(query: &str) -> Filters {
             .filter_map(|(_, t)| t.as_ref())
             .any(|t| items(&t.value).any(|v| v == value))
     };
+    // CONNECT is off for `-tunnel:plain` (what the box writes) and for a
+    // typed `-method:connect`.
     f.methods_off = METHODS
         .iter()
         .map(|(_, v)| *v)
-        .filter(|v| listed(true, "method", v))
+        .filter(|v| {
+            listed(true, "method", v) || (*v == "connect" && listed(true, "tunnel", "plain"))
+        })
         .collect();
     f.status_off = STATUSES
         .iter()
@@ -416,7 +425,6 @@ pub fn set_is(query: &str, value: &str, on: bool) -> String {
     if !on {
         return set_listed(query, "is", false, value, false);
     }
-    let query = &shows_connect_for(query, value);
     let mut tokens = query_tokens(query);
     let present = tokens.iter().any(|raw| {
         flow_token(raw)
@@ -429,7 +437,19 @@ pub fn set_is(query: &str, value: &str, on: bool) -> String {
 }
 
 /// Turns a method checkbox on (no `-method:` for it) or off.
+///
+/// CONNECT stands for the plain tunnels: unchecking it adds
+/// `-tunnel:plain` (rejected and failed CONNECT rows stay), checking it
+/// takes that out and any typed `-method:connect` too.
 pub fn set_method(query: &str, value: &str, on: bool) -> String {
+    if value == "connect" {
+        let q = set_listed(query, "tunnel", true, "plain", !on);
+        return if on {
+            set_listed(&q, "method", true, value, false)
+        } else {
+            q
+        };
+    }
     set_listed(query, "method", true, value, !on)
 }
 
@@ -448,20 +468,6 @@ pub fn set_kind_chip(query: &str, values: &[&str], on: bool) -> String {
 /// Whether a kind chip is on in `f`.
 pub fn kind_chip_on(f: &Filters, values: &[&str]) -> bool {
     values.iter().any(|v| f.kinds.iter().any(|k| k == v))
-}
-
-/// The `is:` values whose rows are mostly CONNECT rows (a TLS-rejected
-/// connection, a refused or failed one, a raw tunnel): asking for them
-/// ticks CONNECT again, so they aren't hidden by the default.
-const CONNECT_KINDS: [&str; 3] = ["tls-rejected", "error", "tunnel"];
-
-/// `query` with CONNECT ticked when `is:<value>` is about CONNECT rows.
-pub fn shows_connect_for(query: &str, value: &str) -> String {
-    if CONNECT_KINDS.iter().any(|k| k.eq_ignore_ascii_case(value)) {
-        set_method(query, "connect", true)
-    } else {
-        query.to_string()
-    }
 }
 
 /// Whether `query` is the one a tab starts with (Reset filters has
@@ -633,24 +639,56 @@ mod tests {
     }
 
     #[test]
+    fn connect_checkbox_maps_to_plain_tunnels() {
+        // Unchecking hides the plain tunnels only.
+        assert_eq!(
+            set_method("host:a", "connect", false),
+            "host:a -tunnel:plain"
+        );
+        assert_eq!(read("host:a -tunnel:plain").methods_off, ["connect"]);
+        // Checking takes it out, and a typed -method:connect too.
+        assert_eq!(
+            set_method("host:a -tunnel:plain", "connect", true),
+            "host:a"
+        );
+        assert_eq!(
+            set_method("-method:connect,get -tunnel:plain", "connect", true),
+            "-method:get"
+        );
+        // A typed -method:connect shows as unchecked too.
+        assert_eq!(read("-method:connect").methods_off, ["connect"]);
+        // The other methods are unchanged.
+        assert_eq!(
+            set_method(DEFAULT_QUERY, "get", false),
+            "-tunnel:plain -method:get"
+        );
+        assert!(CONNECT_HOVER.contains("rejected and failed ones stay visible"));
+    }
+
+    #[test]
     fn the_default_is_empty_and_every_token_counts() {
         // CONNECT starts unchecked, and that counts as no filter.
-        assert_eq!(DEFAULT_QUERY, "-method:connect");
+        assert_eq!(DEFAULT_QUERY, "-tunnel:plain");
         assert_eq!(read(DEFAULT_QUERY).methods_off, ["connect"]);
         assert!(is_default(DEFAULT_QUERY));
-        assert!(is_default("  -method:CONNECT "));
+        assert!(is_default("  -tunnel:PLAIN "));
         assert_eq!(active_count(DEFAULT_QUERY), 0);
         assert_eq!(active_count(""), 0);
-        assert_eq!(active_count("-method:connect host:a"), 1);
+        assert_eq!(active_count("-tunnel:plain host:a"), 1);
         assert_eq!(active_count("-is:tunnel host:a kind:css"), 3);
         // Showing CONNECT too is a change from the default (Reset filters
         // has something to do), though nothing is filtered.
         assert!(!is_default("  "));
-        assert!(!is_default("-method:connect host:a"));
+        assert!(!is_default("-tunnel:plain host:a"));
         // An is: token the panel has no box for stays as typed.
         assert!(read("").methods_off.is_empty());
         assert_eq!(set_method(DEFAULT_QUERY, "connect", true), "");
-        assert_eq!(set_method("", "connect", false), "-method:connect");
+        assert_eq!(set_method("", "connect", false), "-tunnel:plain");
+        // Errors and TLS rejected need nothing more: their rows show.
+        assert_eq!(
+            set_is(DEFAULT_QUERY, "tls-rejected", true),
+            "-tunnel:plain is:tls-rejected"
+        );
         assert_eq!(
             set_is("-is:tunnel", "tls-rejected", true),
             "-is:tunnel is:tls-rejected"

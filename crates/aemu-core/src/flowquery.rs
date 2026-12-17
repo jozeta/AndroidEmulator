@@ -314,6 +314,9 @@ enum Test {
     Error,
     TlsRejected,
     Tunnel,
+    /// `tunnel:plain`: a CONNECT row that neither failed nor was rejected
+    /// (the Traffic tab hides these by default).
+    PlainTunnel,
     Edited,
     /// `edited:hand`: the owner changed a side in Intercept.
     EditedByHand,
@@ -526,13 +529,13 @@ enum Proto {
     Ws,
 }
 
-const KEYS: [&str; 22] = [
+const KEYS: [&str; 23] = [
     "host", "path", "method", "status", "kind", "size", "reqsize", "duration", "after", "before",
-    "scheme", "proto", "device", "package", "type", "is", "edited", "body", "header", "req", "res",
-    "finding",
+    "scheme", "proto", "device", "package", "type", "is", "edited", "tunnel", "body", "header",
+    "req", "res", "finding",
 ];
 /// The keys the filter knows (for its help).
-pub const FLOW_QUERY_KEYS: [&str; 22] = KEYS;
+pub const FLOW_QUERY_KEYS: [&str; 23] = KEYS;
 /// What `edited:` takes.
 pub const FLOW_EDITED_VALUES: [&str; 3] = ["hand", "rules", "any"];
 /// What `is:` takes.
@@ -561,6 +564,14 @@ fn is_decrypted_tunnel(s: &FlowSummary) -> bool {
         && s.state == FlowState::Complete
         && s.transport == Transport::Tcp
         && !s.scheme.eq_ignore_ascii_case("tunnel")
+}
+
+/// Whether `s` is a plain CONNECT tunnel (`tunnel:plain`): a CONNECT row
+/// that neither failed (`Error`) nor was rejected (`TlsRejected`). Hiding
+/// these never hides a pinning failure or a refused connection.
+fn is_plain_tunnel(s: &FlowSummary) -> bool {
+    s.method.eq_ignore_ascii_case("connect")
+        && !matches!(s.state, FlowState::Error(_) | FlowState::TlsRejected)
 }
 
 /// The filter's help, made from its keys: `(example, what it does)`, one
@@ -633,6 +644,10 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                         .collect::<Vec<_>>()
                         .join("  "),
                     "changed by you in Intercept, by a Match & Replace rule (or Remove HSTS), or either",
+                ),
+                "tunnel" => (
+                    "-tunnel:plain".into(),
+                    "a CONNECT that neither failed nor was rejected (the Traffic tab hides these by default; rejected and failed ones stay)",
                 ),
                 "finding" => (
                     "finding:token-in-url  finding:cleartext".into(),
@@ -814,6 +829,7 @@ impl Test {
             Test::Error => matches!(s.state, FlowState::Error(_)),
             Test::TlsRejected => s.state == FlowState::TlsRejected,
             Test::Tunnel => is_decrypted_tunnel(s),
+            Test::PlainTunnel => is_plain_tunnel(s),
             Test::Edited => s.req_edit.is_edited() || s.res_edit.is_edited(),
             Test::EditedByHand => s.req_edit.hand || s.res_edit.hand,
             Test::EditedByRules => s.req_edit.rules || s.res_edit.rules,
@@ -1016,6 +1032,10 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
             "websocket" => Test::WebSocket,
             "finding" => Test::Finding(None),
             _ => return Err(format!("is: is one of {}", FLOW_IS_VALUES.join(", "))),
+        },
+        "tunnel" => match lower.as_str() {
+            "plain" => Test::PlainTunnel,
+            _ => return Err("tunnel is plain".into()),
         },
         "edited" => match lower.as_str() {
             "hand" => Test::EditedByHand,
@@ -1607,6 +1627,35 @@ mod tests {
         r.state = state;
         r.protocol = None;
         r
+    }
+
+    #[test]
+    fn plain_tunnel_is_a_connect_that_neither_failed_nor_was_rejected() {
+        for (what, r, plain) in [
+            ("decrypted", connect_row("https", FlowState::Complete), true),
+            ("raw", connect_row("tunnel", FlowState::Complete), true),
+            ("open", connect_row("https", FlowState::Pending), true),
+            (
+                "TLS rejected",
+                connect_row("https", FlowState::TlsRejected),
+                false,
+            ),
+            (
+                "refused",
+                connect_row("https", FlowState::Error("no".into())),
+                false,
+            ),
+            (
+                "raw, failed",
+                connect_row("tunnel", FlowState::Error("x".into())),
+                false,
+            ),
+            ("a request", row(2, "a.test", "GET", Some(200)), false),
+        ] {
+            assert_eq!(q("tunnel:plain").matches(&r), plain, "{what}");
+            assert_eq!(q("-tunnel:plain").matches(&r), !plain, "{what}");
+        }
+        assert!(!FlowQuery::parse("tunnel:raw").1.is_empty());
     }
 
     #[test]

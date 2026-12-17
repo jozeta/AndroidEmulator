@@ -915,12 +915,7 @@ fn toggled(query: &str, token: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     } else {
-        // Errors and TLS rejected are mostly CONNECT rows: tick CONNECT.
-        let query = match token.strip_prefix("is:") {
-            Some(value) => filt::shows_connect_for(query, value),
-            None => query.to_string(),
-        };
-        let mut words: Vec<&str> = query.split_whitespace().collect();
+        let mut words = words;
         words.push(token);
         words.join(" ")
     }
@@ -2021,10 +2016,10 @@ impl TrafficView {
                     for (label, value) in filt::METHODS {
                         let mut on = !f.methods_off.contains(&value);
                         let response = ui.checkbox(&mut on, label);
-                        let response = if value == "other" {
-                            response.on_hover_text("Any other method")
-                        } else {
-                            response
+                        let response = match value {
+                            "other" => response.on_hover_text("Any other method"),
+                            "connect" => response.on_hover_text(filt::CONNECT_HOVER),
+                            _ => response,
                         };
                         if response.changed() {
                             *q = filt::set_method(q, value, on);
@@ -5844,8 +5839,9 @@ mod tests {
         assert_eq!(v.query_text, filt::DEFAULT_QUERY);
         v.set_source(Arc::clone(&s), 1);
         v.pull(&s, 1);
-        // CONNECT starts unchecked: only the request shows.
-        assert_eq!(hosts(&v, "d"), ["c.test"]);
+        // CONNECT starts unchecked: the plain tunnels are hidden, the
+        // rejected and refused ones show.
+        assert_eq!(hosts(&v, "d"), ["rejected.test", "refused.test", "c.test"]);
         assert_eq!(filt::read(v.query_text()).methods_off, ["connect"]);
         v.prefs.filters_open = true;
         let texts = drawn(&mut v, DeviceKind::Research);
@@ -5871,23 +5867,49 @@ mod tests {
         assert_eq!(hosts(&v, "d").len(), 6);
         click_text(&mut v, DeviceKind::Research, "Reset filters");
         assert_eq!(v.query_text, filt::DEFAULT_QUERY);
-        assert_eq!(hosts(&v, "d"), ["c.test"]);
-        // TLS rejected and Errors tick CONNECT, so their rows show.
-        v.toggle_token("is:tls-rejected");
-        assert_eq!(v.query_text, "is:tls-rejected");
-        assert_eq!(hosts(&v, "d"), ["rejected.test"]);
-        assert_eq!(
-            filt::set_is(filt::DEFAULT_QUERY, "tls-rejected", true),
-            "is:tls-rejected"
-        );
-        assert_eq!(
-            filt::set_is(filt::DEFAULT_QUERY, "proxy-error", true),
-            "-method:connect is:proxy-error"
-        );
+        assert_eq!(hosts(&v, "d"), ["rejected.test", "refused.test", "c.test"]);
         // Another filter on top of the default counts one and shows the banner.
-        v.set_query("-method:connect host:c.test");
+        v.set_query("-tunnel:plain host:c.test");
         v.set_mode(TrafficMode::Map);
         assert!(has_banner(&drawn(&mut v, DeviceKind::Research)));
+    }
+
+    #[test]
+    fn tls_rejected_connect_shows_by_default() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = tunnel_store(&dir);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        assert!(hosts(&v, "d").contains(&"rejected.test".to_string()));
+        assert!(hosts(&v, "d").contains(&"refused.test".to_string()));
+        // TLS rejected and Errors find them without touching CONNECT.
+        v.toggle_token("is:tls-rejected");
+        assert_eq!(v.query_text, "-tunnel:plain is:tls-rejected");
+        assert_eq!(hosts(&v, "d"), ["rejected.test"]);
+        v.set_query(filt::DEFAULT_QUERY);
+        v.toggle_token("is:error");
+        assert_eq!(hosts(&v, "d"), ["refused.test"]);
+    }
+
+    #[test]
+    fn plain_connect_hidden_by_default() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = tunnel_store(&dir);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        for plain in ["raw.test", "tun1.test", "tun2.test"] {
+            assert!(
+                !hosts(&v, "d").contains(&plain.to_string()),
+                "{plain} hidden"
+            );
+        }
+        // The CONNECT box shows them, with its hover saying what it does.
+        v.prefs.filters_open = true;
+        click_text(&mut v, DeviceKind::Research, "CONNECT");
+        assert_eq!(hosts(&v, "d").len(), 6);
+        assert!(filt::CONNECT_HOVER.starts_with("Hide plain CONNECT tunnels"));
     }
 
     #[test]
@@ -6038,9 +6060,9 @@ mod tests {
         assert_eq!(saved_prefs(&out).map(|p| p.filters_open), Some(true));
         click_text(&mut v, DeviceKind::Research, "GET");
         assert_eq!(v.query_text, "host:a -method:get");
-        // CONNECT is a method like the others, on by default.
+        // CONNECT stands for the plain tunnels.
         let out = click_text(&mut v, DeviceKind::Research, "CONNECT");
-        assert_eq!(v.query_text, "host:a -method:get -method:connect");
+        assert_eq!(v.query_text, "host:a -method:get -tunnel:plain");
         assert_eq!(saved_prefs(&out), None);
         click_text(&mut v, DeviceKind::Research, "CONNECT");
         assert_eq!(v.query_text, "host:a -method:get");
@@ -6718,7 +6740,7 @@ mod tests {
         assert!(rect(APP_NAMES_GUESS)[0].center().y < note[0].center().y);
         // The Columns button opens its menu, the quick filters still work.
         click_text(&mut v, DeviceKind::Research, "Errors");
-        assert_eq!(v.query_text(), "is:error", "CONNECT errors show too");
+        assert_eq!(v.query_text(), "-tunnel:plain is:error");
         click_text(&mut v, DeviceKind::Research, CLEAR_FILTER);
         assert_eq!(v.query_text(), filt::DEFAULT_QUERY);
         let out = click_text(&mut v, DeviceKind::Research, "Block QUIC");
