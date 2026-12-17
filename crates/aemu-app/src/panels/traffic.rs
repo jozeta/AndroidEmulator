@@ -259,25 +259,20 @@ pub const EDITED_COL: usize = 6;
 /// The Path column.
 pub const PATH_COL: usize = 7;
 
-/// Where "Follow newest" keeps the newest flow, by the sort.
+/// Where "Auto scroll" finds the newest flow, by the sort.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FollowEnd {
     /// Time ascending: the newest is the last row.
     Bottom,
     /// Time descending: the newest is the first row.
     Top,
-    /// Another sort: the newest lands where the sort puts it, and the list
-    /// doesn't move.
+    /// Another sort: the newest is where the sort puts it.
     InPlace,
 }
 
-/// The Flows tab's follow switch, its hover and its paused state.
-pub const FOLLOW_NEWEST: &str = "Follow newest";
-pub const FOLLOW_NEWEST_HOVER: &str = "Keep the newest flow in view as flows arrive: at the \
-     bottom with Time ascending, at the top with Time descending. Scroll away to pause; scroll \
-     back to follow again. With another sort the list doesn't move, and \"paused\" shows while \
-     the newest flow is out of view.";
-pub const FOLLOW_PAUSED: &str = "paused";
+/// The Flows tab's Auto scroll switch and its hover.
+pub const AUTO_SCROLL: &str = "Auto scroll";
+pub const AUTO_SCROLL_HOVER: &str = "Scroll to the newest flow as flows arrive";
 
 /// The Edited column's title hover.
 pub const EDITED_COL_HOVER: &str = "Changed in Intercept: a filled pencil when you edited a side by hand, an outlined one when only a rule changed it (Match & Replace, or Remove HSTS). Hover the pencil to see which side; the inspector highlights each change.";
@@ -1152,15 +1147,10 @@ pub struct TrafficView {
     all_devices: bool,
     selected: BTreeSet<FlowId>,
     focus: Option<FlowId>,
-    /// The table scrolls to new rows (until the user scrolls up).
-    follow: bool,
-    /// "Follow newest" is checked: the table keeps the newest flow in view
-    /// as rows come (see [`FollowEnd`]; paused while the user is scrolled
-    /// away from it).
-    follow_newest: bool,
-    /// With a sort other than Time, the newest flow's row was in view in
-    /// the last pass.
-    newest_in_view: bool,
+    /// "Auto scroll" is checked: each time flows arrive the table scrolls
+    /// so the newest is in view (see [`FollowEnd`]), even while the user
+    /// browses; only the scroll moves, never the selection.
+    auto_scroll: bool,
     /// Where a Shift-click range starts.
     anchor: Option<FlowId>,
     /// A pull happened since the view was made or reset.
@@ -1169,8 +1159,6 @@ pub struct TrafficView {
     version: u64,
     /// Rows were added since the table was last drawn.
     new_rows: bool,
-    /// The scroll offset of the last pass.
-    last_offset: f32,
     /// The rows in table order, and for which view.
     shown: Option<(ShownKey, Vec<usize>)>,
     /// The Traffic choices in use (columns, Filters panel).
@@ -1400,14 +1388,11 @@ impl Default for TrafficView {
             all_devices: false,
             selected: BTreeSet::new(),
             focus: None,
-            follow: true,
-            follow_newest: true,
-            newest_in_view: true,
+            auto_scroll: true,
             anchor: None,
             pulled: false,
             version: 0,
             new_rows: false,
-            last_offset: 0.0,
             shown: None,
             prefs: TrafficPrefs::default(),
             prefs_in: None,
@@ -1635,7 +1620,6 @@ impl TrafficView {
         self.selected = BTreeSet::from([id]);
         self.focus = Some(id);
         self.anchor = Some(id);
-        self.follow = false;
         let shown = |v: &mut TrafficView| {
             v.visible(device)
                 .iter()
@@ -1668,7 +1652,6 @@ impl TrafficView {
         self.focus = None;
         self.anchor = None;
         self.nav.restore(BTreeSet::new(), None, None);
-        self.follow = true;
         self.version += 1;
     }
 
@@ -1859,7 +1842,7 @@ impl TrafficView {
             findings_by_category: Some(self.findings_view.by_category()),
             map_find: Some(self.endpoints_view.find_text().to_owned()),
             timeline_app: self.timeline.picked.clone(),
-            follow_newest: Some(self.follow_newest),
+            auto_scroll: Some(self.auto_scroll),
         }
     }
 
@@ -1917,8 +1900,8 @@ impl TrafficView {
         if let Some(by) = s.findings_by_category {
             self.findings_view.set_by_category(by);
         }
-        if let Some(follow) = s.follow_newest {
-            self.follow_newest = follow;
+        if let Some(on) = s.auto_scroll {
+            self.auto_scroll = on;
         }
         if let Some(find) = &s.map_find {
             self.endpoints_view.set_find_text(find);
@@ -2664,12 +2647,6 @@ impl TrafficView {
         self.all_devices = all;
     }
 
-    /// Whether the table follows new rows.
-    #[cfg(test)]
-    pub fn follow(&self) -> bool {
-        self.follow
-    }
-
     /// Where the newest flow is with the sort in use.
     fn follow_end(&self) -> FollowEnd {
         match self.sort {
@@ -2679,54 +2656,43 @@ impl TrafficView {
         }
     }
 
-    /// Whether the table scrolls to the bottom in this pass: new rows came,
-    /// the table follows them, and the newest are at the bottom (Time
-    /// ascending).
+    /// Whether Auto scroll moves the table in this pass to `end`: flows
+    /// arrived since the last pass and the box is checked.
+    #[cfg(test)]
+    fn auto_scrolls(&self, end: FollowEnd) -> bool {
+        self.new_rows && self.auto_scroll && self.follow_end() == end
+    }
+
+    /// Whether the table scrolls to the bottom in this pass (the newest at
+    /// the bottom: Time ascending).
+    #[cfg(test)]
     pub fn scroll_to_end(&self) -> bool {
-        self.new_rows && self.follow && self.follow_newest && self.follow_end() == FollowEnd::Bottom
+        self.auto_scrolls(FollowEnd::Bottom)
     }
 
-    /// Whether the table scrolls to the top in this pass: as
-    /// [`scroll_to_end`](Self::scroll_to_end), with the newest at the top
-    /// (Time descending).
+    /// Whether the table scrolls to the top in this pass (the newest at the
+    /// top: Time descending).
+    #[cfg(test)]
     pub fn scroll_to_top(&self) -> bool {
-        self.new_rows && self.follow && self.follow_newest && self.follow_end() == FollowEnd::Top
+        self.auto_scrolls(FollowEnd::Top)
     }
 
-    /// "Follow newest" is checked but doesn't follow now: the user scrolled
-    /// away from the newest end, or (another sort) the newest flow's row is
-    /// out of view. New rows don't move the table meanwhile.
-    pub fn follow_paused(&self) -> bool {
-        self.follow_newest
-            && match self.follow_end() {
-                FollowEnd::InPlace => !self.newest_in_view,
-                _ => !self.follow,
-            }
-    }
-
-    /// The table was drawn at scroll `offset` with a view `view` high and
-    /// contents `content` high: at the newest end (the bottom with Time
-    /// ascending, the top with Time descending) it follows new rows;
-    /// scrolled away from it by the user it stops.
-    pub fn scrolled(&mut self, offset: f32, view: f32, content: f32) {
-        let end = (content - view).max(0.0);
-        match self.follow_end() {
-            FollowEnd::Top => {
-                if offset <= 1.0 {
-                    self.follow = true;
-                } else if offset > self.last_offset + 0.5 {
-                    self.follow = false;
-                }
-            }
-            _ => {
-                if offset >= end - 1.0 {
-                    self.follow = true;
-                } else if offset < self.last_offset - 0.5 {
-                    self.follow = false;
-                }
-            }
+    /// The row (in `shown`) Auto scroll brings into view in this pass: the
+    /// last with Time ascending, the first with Time descending, the newest
+    /// flow's with another sort.
+    fn scroll_row(&self, shown: &[usize]) -> Option<usize> {
+        if !(self.new_rows && self.auto_scroll) || shown.is_empty() {
+            return None;
         }
-        self.last_offset = offset;
+        match self.follow_end() {
+            FollowEnd::Bottom => Some(shown.len() - 1),
+            FollowEnd::Top => Some(0),
+            FollowEnd::InPlace => shown
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, &i)| self.rows[i].id)
+                .map(|(row, _)| row),
+        }
     }
 
     /// The table showed the new rows.
@@ -4143,26 +4109,19 @@ impl TrafficView {
     }
 
     /// "Follow newest", at the right edge above the filter's ⓘ: checked,
-    /// the table keeps the last row in view as flows come (whatever the
-    /// sort; with Time ascending that is the newest). Scrolling up pauses
-    /// it ("paused"), scrolling back to the bottom resumes it, as in
-    /// Logcat.
+    /// each time flows arrive the table scrolls so the newest is in view
+    /// (the bottom with Time ascending, the top with Time descending, its
+    /// row with another sort), also while the user browses. Scrolling by
+    /// hand never turns it off; unchecking does.
     fn follow_toggle(&mut self, ui: &mut Ui) {
-        let muted = crate::theme::palette_of(ui).muted;
         let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
         let layout = egui::Layout::right_to_left(egui::Align::Center);
         ui.allocate_ui_with_layout(row, layout, |ui| {
-            let paused = self.follow_paused();
             let r = ui
-                .checkbox(&mut self.follow_newest, FOLLOW_NEWEST)
-                .on_hover_text(FOLLOW_NEWEST_HOVER);
-            if paused {
-                ui.label(RichText::new(FOLLOW_PAUSED).small().color(muted))
-                    .on_hover_text("Scroll to the bottom to follow again");
-            }
-            if r.changed() && self.follow_newest {
-                // Checked again: jump to the last row and follow.
-                self.follow = true;
+                .checkbox(&mut self.auto_scroll, AUTO_SCROLL)
+                .on_hover_text(AUTO_SCROLL_HOVER);
+            if r.changed() && self.auto_scroll {
+                // Checked again: to the newest now.
                 self.new_rows = true;
             }
         });
@@ -4240,6 +4199,8 @@ impl TrafficView {
         if (self.nav.selected, self.nav.selection().clone()) != before {
             self.take_nav(shown);
         }
+        // A keyboard move in this pass wins; Auto scroll waits a pass.
+        let defer = self.nav.reveal;
         let spec = Spec {
             id: Id::unique(("traffic-table", id, mask)),
             columns: cols,
@@ -4247,9 +4208,9 @@ impl TrafficView {
             sort: sort_col.map(|c| (c, self.sort.1)),
             rows: total,
             keyboard: self.nav.focused,
-            // A keyboard move in this pass wins over following.
-            scroll_top: !self.nav.reveal && self.scroll_to_top(),
-            scroll_bottom: !self.nav.reveal && self.scroll_to_end(),
+            scroll_top: false,
+            scroll_bottom: false,
+            scroll_row: self.scroll_row(shown).filter(|_| !defer),
         };
         let (rows, api, trusted) = (&self.rows, self.api, self.system_trusted);
         // Each flow's findings: marked in the Findings column and
@@ -4407,19 +4368,9 @@ impl TrafficView {
         if let Some((row, mods)) = t.clicked {
             self.click_row(shown, row, mods);
         }
-        let stride = table::row_stride(ui);
-        self.scrolled(self.nav.offset, self.nav.view, total as f32 * stride);
-        if self.follow_end() == FollowEnd::InPlace {
-            // Where the newest flow's row is, for "paused".
-            let newest = shown
-                .iter()
-                .enumerate()
-                .max_by_key(|&(_, &i)| self.rows[i].id)
-                .map(|(row, _)| row as f32 * stride);
-            let (top, view) = (self.nav.offset, self.nav.view);
-            self.newest_in_view = newest.is_none_or(|y| y + stride > top && y < top + view);
+        if !defer {
+            self.drawn();
         }
-        self.drawn();
         focus_ring(ui, t.rect, self.nav.focused);
     }
 
@@ -5134,42 +5085,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn follow_scrolls_to_new_rows_until_the_user_scrolls_up() {
-        let dir = tempfile::tempdir().expect("dir");
-        let s = store(&dir, 100);
-        begin(&s, "d", "a.test", 1);
-        let mut v = TrafficView::default();
-        assert!(v.follow(), "on from the start");
-        v.pull(&s, 1);
-        assert!(v.scroll_to_end());
-        v.scrolled(0.0, 100.0, 20.0);
-        v.drawn();
-        assert!(!v.scroll_to_end(), "nothing new");
-        // At the bottom of a long list; new rows come and are followed.
-        v.scrolled(400.0, 100.0, 500.0);
-        begin(&s, "d", "b.test", 2);
-        v.pull(&s, 1);
-        assert!(v.scroll_to_end());
-        v.scrolled(400.0, 100.0, 520.0);
-        assert!(v.follow(), "the list grew under the view: still following");
-        v.scrolled(420.0, 100.0, 520.0);
-        v.drawn();
-        // The user scrolls up: new rows no longer move the list.
-        v.scrolled(200.0, 100.0, 520.0);
-        assert!(!v.follow());
-        begin(&s, "d", "c.test", 3);
-        v.pull(&s, 1);
-        assert!(!v.scroll_to_end());
-        v.drawn();
-        // Back at the bottom: following again.
-        v.scrolled(440.0, 100.0, 540.0);
-        assert!(v.follow());
-        begin(&s, "d", "d.test", 4);
-        v.pull(&s, 1);
-        assert!(v.scroll_to_end());
-    }
-
     /// The texts of one pass in `ctx` (with where they were drawn).
     fn at(texts: &[(String, egui::Rect)], label: &str) -> egui::Rect {
         texts
@@ -5179,76 +5094,200 @@ mod tests {
             .1
     }
 
-    #[test]
-    fn follow_newest_scrolls_to_last_row() {
-        let dir = tempfile::tempdir().expect("dir");
-        let s = store(&dir, 500);
+    /// A pass at time `t` with `events`; the texts drawn and where.
+    fn pass_at(
+        ctx: &egui::Context,
+        v: &mut TrafficView,
+        t: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        let mut out = vec![];
+        let mut input = table::testing::input((1400.0, 900.0), events);
+        input.time = Some(t);
+        let mut output = ctx.run_ui(input, |ui| {
+            v.ui(ui, "d", DeviceKind::Research, &mut None, &mut out)
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Passes of one tab over time, as the user drives it.
+    struct Browse {
+        ctx: egui::Context,
+        t: f64,
+    }
+
+    impl Browse {
+        fn new() -> Browse {
+            Browse {
+                ctx: egui::Context::default(),
+                t: 0.0,
+            }
+        }
+
+        fn frame(
+            &mut self,
+            v: &mut TrafficView,
+            events: Vec<egui::Event>,
+        ) -> Vec<(String, egui::Rect)> {
+            self.t += 0.05;
+            pass_at(&self.ctx, v, self.t, events)
+        }
+
+        /// Settles the layout and any scroll: the texts then drawn.
+        fn settle(&mut self, v: &mut TrafficView) -> Vec<(String, egui::Rect)> {
+            for _ in 0..20 {
+                self.frame(v, vec![]);
+            }
+            self.frame(v, vec![])
+        }
+
+        /// The user scrolls the table by `dy` points with the wheel (up is
+        /// positive) with the pointer on it.
+        fn wheel(
+            &mut self,
+            v: &mut TrafficView,
+            over: egui::Pos2,
+            dy: f32,
+        ) -> Vec<(String, egui::Rect)> {
+            self.frame(v, vec![egui::Event::PointerMoved(over)]);
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Trackpad,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(v, vec![wheel]);
+            self.settle(v)
+        }
+
+        fn click(&mut self, v: &mut TrafficView, at: egui::Pos2) {
+            let [down, up] = table::testing::click_at(at);
+            self.frame(v, down);
+            self.frame(v, up);
+        }
+    }
+
+    fn has(texts: &[(String, egui::Rect)], t: &str) -> bool {
+        texts.iter().any(|(x, _)| x == t)
+    }
+
+    /// A store with flows `h000.test` … `h119.test`, one second apart.
+    fn many_hosts(dir: &tempfile::TempDir) -> FlowStore {
+        let s = store(dir, 500);
         for n in 0..120 {
             begin(&s, "d", &format!("h{n:03}.test"), n);
         }
-        // Time ascending (the default): the newest is the last row.
-        let mut v = TrafficView::default();
-        v.pull(&s, 1);
-        assert!(v.scroll_to_end() && !v.scroll_to_top());
-        let ctx = egui::Context::default();
-        pass(&ctx, &mut v, DeviceKind::Research, vec![]);
-        let (_, texts) = pass(&ctx, &mut v, DeviceKind::Research, vec![]);
-        let has = |texts: &[(String, egui::Rect)], t: &str| texts.iter().any(|(x, _)| x == t);
-        assert!(has(&texts, "h119.test"), "the newest is in view");
-        assert!(!has(&texts, "h000.test"), "the oldest is scrolled away");
-        // The switch sits right above the filter field's ⓘ.
-        let (follow, info) = (at(&texts, FOLLOW_NEWEST), at(&texts, "i"));
-        assert!(follow.bottom() <= info.top(), "{follow:?} above {info:?}");
-        assert!(
-            (follow.right() - info.right()).abs() < 12.0,
-            "{follow:?} {info:?}"
-        );
-        // Unchecked: new rows leave the table where it is.
-        v.follow_newest = false;
-        begin(&s, "d", "b.test", 201);
-        v.pull(&s, 1);
-        assert!(!v.scroll_to_end());
-        assert!(!v.follow_paused());
+        s
+    }
+
+    /// The first host row drawn.
+    fn first_row(texts: &[(String, egui::Rect)]) -> (String, egui::Rect) {
+        texts
+            .iter()
+            .find(|(x, _)| x.starts_with('h') && x.ends_with(".test"))
+            .expect("a row")
+            .clone()
     }
 
     #[test]
-    fn checking_follow_again_jumps_to_the_newest() {
+    fn auto_scroll_follows_newest_while_browsing() {
+        // The owner's case: Auto scroll on (the default), the user scrolled
+        // up and picked a row, then flows arrive.
         let dir = tempfile::tempdir().expect("dir");
-        let s = store(&dir, 500);
-        for n in 0..120 {
-            begin(&s, "d", &format!("h{n:03}.test"), n);
+        let s = many_hosts(&dir);
+        let mut v = TrafficView::default();
+        v.pull(&s, 1);
+        let mut b = Browse::new();
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "h119.test"), "at the newest first");
+        let over = at(&texts, "h110.test").center();
+        let texts = b.wheel(&mut v, over, 600.0);
+        assert!(!has(&texts, "h119.test"), "scrolled up");
+        b.click(&mut v, first_row(&texts).1.center());
+        assert_eq!(v.selected_ids().len(), 1);
+        for n in 0..3 {
+            begin(&s, "d", &format!("new{n}.test"), 500 + n);
+            v.pull(&s, 1);
+            let texts = b.settle(&mut v);
+            assert!(has(&texts, &format!("new{n}.test")), "flow {n} shown");
+            // Scrolling by hand again doesn't turn it off.
+            b.wheel(&mut v, over, 600.0);
+            assert!(v.auto_scroll);
         }
+    }
+
+    #[test]
+    fn auto_scroll_keeps_selection_and_inspector() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = many_hosts(&dir);
+        let mut v = TrafficView::default();
+        v.pull(&s, 1);
+        let mut b = Browse::new();
+        let texts = b.settle(&mut v);
+        let over = at(&texts, "h110.test").center();
+        let texts = b.wheel(&mut v, over, 600.0);
+        let (host, pos) = first_row(&texts);
+        b.click(&mut v, pos.center());
+        v.inspector.tab = crate::panels::inspector::InspectTab::Headers;
+        b.settle(&mut v);
+        let (chosen, focus) = (v.selected_ids().clone(), v.focus);
+        assert!(focus.is_some(), "{host} is in the inspector");
+        begin(&s, "d", "new.test", 500);
+        v.pull(&s, 1);
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "new.test"));
+        assert_eq!(v.selected_ids(), &chosen, "the selection stays");
+        assert_eq!(v.focus, focus, "the inspector stays on the flow");
+        assert_eq!(
+            v.inspector.tab,
+            crate::panels::inspector::InspectTab::Headers
+        );
+    }
+
+    #[test]
+    fn auto_scroll_under_other_sort_reveals_newest_row() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = many_hosts(&dir);
         let mut v = TrafficView {
-            follow_newest: false,
+            sort: (SortKey::Host, false),
             ..TrafficView::default()
         };
         v.pull(&s, 1);
-        let ctx = egui::Context::default();
-        let kind = DeviceKind::Research;
-        pass(&ctx, &mut v, kind, vec![]);
-        let (_, texts) = pass(&ctx, &mut v, kind, vec![]);
-        assert!(
-            texts.iter().any(|(t, _)| t == "h000.test"),
-            "unchecked: at the top"
-        );
-        let [down, up] = table::testing::click_at(at(&texts, FOLLOW_NEWEST).center());
-        pass(&ctx, &mut v, kind, down);
-        pass(&ctx, &mut v, kind, up);
-        assert!(v.follow_newest);
-        let (_, texts) = pass(&ctx, &mut v, kind, vec![]);
-        assert!(
-            texts.iter().any(|(t, _)| t == "h119.test"),
-            "checked: the newest"
-        );
+        let mut b = Browse::new();
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "h119.test"), "the newest row (last by host)");
+        // The user scrolls to the top.
+        let over = at(&texts, "h110.test").center();
+        let texts = b.wheel(&mut v, over, 5000.0);
+        assert!(has(&texts, "h000.test"));
+        // The newest sorts last: the table scrolls to its row.
+        begin(&s, "d", "zzz.test", 500);
+        v.pull(&s, 1);
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "zzz.test"));
+        assert!(!has(&texts, "h000.test"));
+        // The next sorts first: back up to its row.
+        begin(&s, "d", "aaa.test", 501);
+        v.pull(&s, 1);
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "aaa.test"));
     }
 
     #[test]
-    fn follow_with_time_descending_keeps_top() {
+    fn auto_scroll_with_time_descending_keeps_top() {
         let dir = tempfile::tempdir().expect("dir");
-        let s = store(&dir, 500);
-        for n in 0..120 {
-            begin(&s, "d", &format!("h{n:03}.test"), n);
-        }
+        let s = many_hosts(&dir);
         let mut v = TrafficView {
             sort: (SortKey::Time, true),
             ..TrafficView::default()
@@ -5258,108 +5297,96 @@ mod tests {
             v.scroll_to_top() && !v.scroll_to_end(),
             "the top, never the oldest"
         );
-        let texts = drawn(&mut v, DeviceKind::Research);
-        assert!(texts.iter().any(|t| t == "h119.test"), "the newest on top");
-        assert!(!texts.iter().any(|t| t == "h000.test"));
-        // At the top a new flow is followed.
-        v.scrolled(0.0, 100.0, 5000.0);
-        begin(&s, "d", "n1.test", 300);
+        let mut b = Browse::new();
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "h119.test"), "the newest on top");
+        assert!(!has(&texts, "h000.test"));
+        // Scrolled down by hand, a new flow brings the top back.
+        let over = at(&texts, "h110.test").center();
+        let texts = b.wheel(&mut v, over, -600.0);
+        assert!(!has(&texts, "h119.test"), "scrolled down");
+        begin(&s, "d", "new.test", 500);
         v.pull(&s, 1);
-        assert!(v.scroll_to_top());
-        v.drawn();
-        // The user scrolls down: paused, the box stays checked.
-        v.scrolled(300.0, 100.0, 5000.0);
-        assert!(v.follow_paused() && v.follow_newest);
-        begin(&s, "d", "n2.test", 301);
-        v.pull(&s, 1);
-        assert!(!v.scroll_to_top() && !v.scroll_to_end());
-        v.drawn();
-        // Back at the top: following again.
-        v.scrolled(0.0, 100.0, 5000.0);
-        assert!(!v.follow_paused());
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "new.test"));
     }
 
     #[test]
-    fn follow_with_other_sort_does_not_jump() {
+    fn unchecked_never_scrolls() {
         let dir = tempfile::tempdir().expect("dir");
-        let s = store(&dir, 500);
-        for n in 0..120 {
-            begin(&s, "d", &format!("h{n:03}.test"), n);
-        }
+        let s = many_hosts(&dir);
         let mut v = TrafficView {
-            sort: (SortKey::Host, false),
+            auto_scroll: false,
             ..TrafficView::default()
         };
         v.pull(&s, 1);
-        let ctx = egui::Context::default();
-        let kind = DeviceKind::Research;
-        pass(&ctx, &mut v, kind, vec![]);
-        pass(&ctx, &mut v, kind, vec![]);
-        // The newest lands at the end, out of view: no jump, "paused".
-        begin(&s, "d", "zzz.test", 300);
-        v.pull(&s, 1);
-        assert!(!v.scroll_to_end() && !v.scroll_to_top());
-        pass(&ctx, &mut v, kind, vec![]);
-        let (_, texts) = pass(&ctx, &mut v, kind, vec![]);
-        let has = |t: &str| texts.iter().any(|(x, _)| x == t);
-        assert!(has("h000.test") && !has("zzz.test"), "the list stayed");
-        assert!(v.follow_paused());
-        assert!(has(FOLLOW_PAUSED));
-        // The next newest lands in view: following, no pause.
-        begin(&s, "d", "aaa.test", 301);
-        v.pull(&s, 1);
-        pass(&ctx, &mut v, kind, vec![]);
-        let (_, texts) = pass(&ctx, &mut v, kind, vec![]);
-        assert!(texts.iter().any(|(t, _)| t == "aaa.test"));
-        assert!(!v.follow_paused());
-    }
-
-    #[test]
-    fn scrolling_up_pauses_follow() {
-        let dir = tempfile::tempdir().expect("dir");
-        let s = store(&dir, 100);
-        begin(&s, "d", "a.test", 1);
-        let mut v = TrafficView::default();
-        v.pull(&s, 1);
-        v.scrolled(400.0, 100.0, 500.0);
-        v.drawn();
-        assert!(!v.follow_paused());
-        // The user scrolls up: paused, the box stays checked.
-        v.scrolled(200.0, 100.0, 500.0);
-        assert!(v.follow_paused() && v.follow_newest);
-        begin(&s, "d", "b.test", 2);
-        v.pull(&s, 1);
-        assert!(!v.scroll_to_end());
-        // Drawn with a list longer than the view, scrolled up: "paused".
-        for n in 10..130 {
-            begin(&s, "d", &format!("h{n:03}.test"), n);
+        let mut b = Browse::new();
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "h000.test"), "unchecked: at the top");
+        for sort in [
+            (SortKey::Time, false),
+            (SortKey::Time, true),
+            (SortKey::Host, false),
+        ] {
+            v.sort = sort;
+            begin(&s, "d", "zzz.test", 500);
+            v.pull(&s, 1);
+            assert!(!v.scroll_to_end() && !v.scroll_to_top());
+            assert_eq!(v.scroll_row(&[0, 1]), None);
         }
-        v.pull(&s, 1);
-        let texts = drawn(&mut v, DeviceKind::Research);
-        assert!(texts.iter().any(|t| t == FOLLOW_PAUSED), "{texts:?}");
-        assert!(v.follow_paused() && v.follow_newest);
-        // Back at the bottom: following again.
-        v.scrolled(420.0, 100.0, 520.0);
-        assert!(!v.follow_paused());
-        begin(&s, "d", "c.test", 3);
-        v.pull(&s, 1);
-        assert!(v.scroll_to_end());
+        v.sort = (SortKey::Time, false);
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "h000.test") && !has(&texts, "zzz.test"));
     }
 
     #[test]
-    fn follow_is_saved_per_device() {
+    fn auto_scroll_sits_above_the_filter_info() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = many_hosts(&dir);
         let mut v = TrafficView::default();
-        assert_eq!(v.ui_state().follow_newest, Some(true));
-        v.follow_newest = false;
+        v.pull(&s, 1);
+        let texts = Browse::new().settle(&mut v);
+        let (auto, info) = (at(&texts, AUTO_SCROLL), at(&texts, "i"));
+        assert!(auto.bottom() <= info.top(), "{auto:?} above {info:?}");
+        assert!(
+            (auto.right() - info.right()).abs() < 12.0,
+            "{auto:?} {info:?}"
+        );
+        assert!(!has(&texts, "paused"), "no paused state");
+    }
+
+    #[test]
+    fn checking_auto_scroll_again_jumps_to_the_newest() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = many_hosts(&dir);
+        let mut v = TrafficView {
+            auto_scroll: false,
+            ..TrafficView::default()
+        };
+        v.pull(&s, 1);
+        let mut b = Browse::new();
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "h000.test"), "unchecked: at the top");
+        b.click(&mut v, at(&texts, AUTO_SCROLL).center());
+        assert!(v.auto_scroll);
+        let texts = b.settle(&mut v);
+        assert!(has(&texts, "h119.test"), "checked: the newest");
+    }
+
+    #[test]
+    fn auto_scroll_is_saved_per_device() {
+        let mut v = TrafficView::default();
+        assert_eq!(v.ui_state().auto_scroll, Some(true));
+        v.auto_scroll = false;
         let saved = v.ui_state();
-        assert_eq!(saved.follow_newest, Some(false));
+        assert_eq!(saved.auto_scroll, Some(false));
         let mut other = TrafficView::default();
         other.restore_ui(&saved);
-        assert!(!other.follow_newest);
+        assert!(!other.auto_scroll);
         // A file from before the switch existed keeps the default.
         let mut old = TrafficView::default();
         old.restore_ui(&aemu_core::TrafficUi::default());
-        assert!(old.follow_newest);
+        assert!(old.auto_scroll);
     }
 
     #[test]

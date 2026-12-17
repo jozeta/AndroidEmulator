@@ -572,6 +572,7 @@ impl CaptureView {
                 keyboard: false,
                 scroll_top: false,
                 scroll_bottom: false,
+                scroll_row: None,
             };
             let rows = &s.conversations;
             ui.allocate_ui(vec2(ui.available_width(), half), |ui| {
@@ -597,6 +598,7 @@ impl CaptureView {
                 keyboard: false,
                 scroll_top: false,
                 scroll_bottom: false,
+                scroll_row: None,
             };
             let rows = &s.dns;
             ui.allocate_ui(vec2(ui.available_width(), half), |ui| {

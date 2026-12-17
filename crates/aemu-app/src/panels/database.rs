@@ -603,6 +603,7 @@ impl DbView {
             keyboard: false,
             scroll_top: std::mem::take(&mut self.scroll_top),
             scroll_bottom: false,
+            scroll_row: None,
         };
         let rows = &result.rows;
         let muted_color = crate::theme::palette_of(ui).muted;

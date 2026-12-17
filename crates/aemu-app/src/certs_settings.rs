@@ -539,6 +539,7 @@ fn identity_table(ui: &mut Ui, s: &mut CertsSettings, identities: &[IdentityView
         keyboard: false,
         scroll_top: false,
         scroll_bottom: false,
+        scroll_row: None,
     };
     let p = theme::palette_of(ui);
     let rows = identities.len().min(VISIBLE_ROWS) as f32;

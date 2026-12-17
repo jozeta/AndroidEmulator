@@ -1000,6 +1000,7 @@ impl FilesView {
             keyboard: self.nav.focused && !loading,
             scroll_top: std::mem::take(&mut self.scroll_top),
             scroll_bottom: false,
+            scroll_row: None,
         };
         let Some(listing) = &self.listing else {
             return;

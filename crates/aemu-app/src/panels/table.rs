@@ -84,6 +84,9 @@ pub struct Spec<'a> {
     pub scroll_top: bool,
     /// Scroll so that the last row is in view (a list that follows new rows).
     pub scroll_bottom: bool,
+    /// Scroll so that this row is in view, as little as needed (the newest
+    /// row of a list that follows new rows); wins over the two above.
+    pub scroll_row: Option<usize>,
 }
 
 /// What happened in a table this pass.
@@ -304,7 +307,11 @@ pub fn show_with_menus<T: Into<egui::WidgetText>>(
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .cell_layout(Layout::left_to_right(Align::Center));
-        if spec.scroll_top {
+        if let Some(row) = spec.scroll_row {
+            // egui brings the row into view by its real place (header and
+            // spacing included), taking over any scroll still animating.
+            builder = builder.scroll_to_row(row, None);
+        } else if spec.scroll_top {
             builder = builder.vertical_scroll_offset(0.0);
         } else if spec.scroll_bottom {
             let end = (spec.rows as f32 * stride - nav.view).max(0.0);

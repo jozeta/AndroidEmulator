@@ -1043,6 +1043,7 @@ impl ProcessesView {
             keyboard: self.nav.focused,
             scroll_top: false,
             scroll_bottom: false,
+            scroll_row: None,
         };
         let (list, shown) = (&self.list, &self.shown);
         let mut toggled = None;

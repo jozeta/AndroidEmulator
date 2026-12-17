@@ -119,9 +119,15 @@ pub struct TrafficUi {
     /// Timeline: the app picked (a package name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_app: Option<String>,
-    /// Flows: "Follow newest" is checked.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub follow_newest: Option<bool>,
+    /// Flows: "Auto scroll" is checked (saved as `follow_newest` or
+    /// `follow` before it was renamed; both still load).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "follow_newest",
+        alias = "follow"
+    )]
+    pub auto_scroll: Option<bool>,
 }
 
 /// The Logcat tab's choices.
@@ -712,6 +718,21 @@ fn keys_of(state: &DeviceUiState) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_follow_key_still_loads() {
+        for old in ["follow_newest", "follow"] {
+            let json = format!(r#"{{"{old}": false}}"#);
+            let t: TrafficUi = serde_json::from_str(&json).expect(old);
+            assert_eq!(t.auto_scroll, Some(false), "{old}");
+        }
+        let t: TrafficUi = serde_json::from_str(r#"{"auto_scroll": true}"#).unwrap();
+        assert_eq!(t.auto_scroll, Some(true));
+        let saved = serde_json::to_string(&t).unwrap();
+        assert!(saved.contains("\"auto_scroll\":true"), "{saved}");
+        let none: TrafficUi = serde_json::from_str("{}").unwrap();
+        assert_eq!(none.auto_scroll, None);
+    }
 
     fn sample() -> DeviceUiState {
         let mut s = DeviceUiState::default();

@@ -1031,6 +1031,7 @@ impl Intruder {
             keyboard: false,
             scroll_top: false,
             scroll_bottom: false,
+            scroll_row: None,
         };
         let mut menu_send = None;
         let (rows, scores, order, nav) = (&r.rows, &r.scores, &r.order, &mut r.nav);
