@@ -137,8 +137,8 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Upstream CA file (`[proxy]` `upstream_ca`) | none | Settings → Proxy. The path of a PEM file with extra CA certificates the proxy trusts for servers (for example your upstream proxy's own CA). At most 1 MiB; a file that can't be read or holds no PEM certificate can't be saved, and the reason is shown. |
 | Accept invalid upstream certificates (`[proxy]` `accept_invalid_upstream`) | `false` | Settings → Proxy. Accepts any server certificate. Switching it on asks first and shows a warning while on: anyone between this computer and a server could read and change the traffic. |
 | Block QUIC when the proxy goes on (`[proxy]` `block_quic`) | `true` | Settings → Proxy. Research devices only (it needs root): blocks UDP 443 while the proxy is on, so apps use HTTPS through the proxy instead of QUIC. Each device's Traffic tab can switch it too. |
-| Traffic columns (`[traffic]` `columns`) | all columns | **Columns** over the Traffic table (or a right-click on a column title). The columns that are on, the same for every device; at least one stays on. **Reset columns** goes back to all. |
-| Traffic Filters panel open (`[traffic]` `filters_open`) | `false` | Whether the Traffic tab's **Filters** panel is open; remembered from the tab. |
+| Traffic columns (`[traffic]` `columns`) | all columns | **Columns** in the Traffic tab's **Filters and tools** section (or a right-click on a column title). The columns that are on, the same for every device; at least one stays on. **Reset columns** goes back to all. |
+| Traffic Filters and tools open (`[traffic]` `filters_open`) | `false` | Whether the Traffic tab's **Filters and tools** section is open; remembered from the tab. |
 | Trust the proxy certificate after boot (`ca_installed` in the device's `aemu.toml`) | `false` | Set by **Install certificate**, **Re-apply** or turning the proxy on for a Research device; cleared by **Stop trusting on this device** and by revoking the identity it used. While set, the certificate is installed again after every boot of that device. Not copied by Clone. |
 | Where CA private keys are kept | the `keys/` folder | Not a setting: every private key is a file only your user can read (0600 in a 0700 folder on macOS; on Windows an access list that allows only your user, wherever the data folder is) in the data folder's `keys/` folder, so no Keychain password prompt appears. Version 1.0.0 kept them in the macOS Keychain or Windows Credential Manager: the first time such a key is needed the app moves it into `keys/` and deletes it from the Keychain (macOS may ask for your password that one last time: click **Allow** or **Always Allow**; if you deny it, nothing changes and the app asks again next time). Nothing is written to the Keychain any more. See [SECURITY.md](SECURITY.md). |
 | Chrome graphics fix (`chrome_fix` in the device's `aemu.toml`) | on (Research devices) | The library's **⋯** menu → **Chrome graphics fix (turn off Vulkan in Chrome)**, per device, also while it runs. Writes Chrome's command line `_ --disable-features=Vulkan` after every boot; off removes it again if unchanged. Play Store devices: off, "Needs root (Research devices)". See Troubleshooting. |
@@ -384,8 +384,8 @@ Play Store device most HTTPS shows as TLS-rejected rows until the certificate is
 app, method, host, path, status, kind, type, protocol, request and response size and duration. The
 **Kind** column says what kind of file the response is (HTML, Script, CSS, Image, Font, Media,
 JSON, XML, Text, Binary or Other), from its content type, or from the path's extension when the type
-is missing or `application/octet-stream`. **Columns** over the table (or a right-click on a column
-title) turns columns on and off, with **Reset columns** to show them all again; at least one stays
+is missing or `application/octet-stream`. **Columns** in the **Filters and tools** section (or a
+right-click on a column title) turns columns on and off, with **Reset columns** to show them all again; at least one stays
 on, the choice is the same for every device and is kept across restarts, and a narrow panel leaves
 out some of the columns that are on. Click a column title to sort by it (again: the other way). The list follows new rows while it is scrolled to
 the bottom; scroll up and it stays where you are until you scroll back down. Click a row to select
@@ -424,8 +424,8 @@ searches the recorded flows in the background, newest first, and keeps searching
 complete until the filter changes: a line under the field says "Searching bodies and headers: 1200
 of 5000 flows" with a **Stop** button (the matches found so far stay), then "Searched 5000 flows: 12
 matches", and how many bodies couldn't be searched. Rows show once the search has found them.
-Closing the window or quitting ends the search. **Filters** under the field opens a panel that does the
-same with clicks: **Methods** checkboxes (unticking one adds `-method:<name>`), **Kind** chips (All,
+Closing the window or quitting ends the search. **Filters and tools** under the field opens a
+section that does the same with clicks: **Methods** checkboxes (unticking one adds `-method:<name>`), **Kind** chips (All,
 HTML, Scripts, CSS, Images, Fonts, Media, JSON, XML, Other), **Status** checkboxes (1xx to 5xx and No
 response, plus Errors only and TLS rejected), **Host**, **Path** and **Body contains** search boxes
 (Body contains edits one `body:` token), the **App** list, a
@@ -433,17 +433,25 @@ response, plus Errors only and TLS rejected), **Host**, **Path** and **Body cont
 or MB), **Duration** from and to in ms, and **Protocol** and **Scheme** lists. Every control only adds,
 changes or removes its own tokens in the filter field and reads its state back from it, so typing
 and clicking always agree; tokens it can't show stay as typed. Its title counts the filter's tokens
-("Filters (3)"); whether it is open is remembered; **Reset filters** goes back to the filter a new
-tab starts with, which is empty: every flow shows. A CONNECT row is always one worth seeing (a
+("Filters and tools (3)"); whether it is open is remembered; **Reset filters** goes back to the
+filter a new tab starts with, which is empty: every flow shows. Under the filters, in the same
+column of labels, the section holds the tab's tools: **Quick** (**Errors**, **TLS rejected**, **Clear
+filter**, **All devices** and **Clear flows**), **Columns**, **Export** (**Export HAR…**, **Save
+session…**, **Open session…**) and **Proxy** (**Block QUIC** and **Remove HSTS**), then notes on how
+app names are known and what the device's apps can reach on this computer. The top row keeps only
+the **Proxy** switch and its address, and the flow count ("135 of 150 flows") stays over the table
+with the section shut; warnings (such as host services not blocked) and what an export said stay in
+sight too. A CONNECT row is always one worth seeing (a
 connection the app rejected, one the proxy refused or couldn't connect, or a tunnel passed on
 without being inspected); a decrypted HTTPS connection shows only as its requests. **Errors** and **TLS
-rejected** add or remove their token, **×** clears the filter. The tab shows this device's
+rejected** add or remove their token, **Clear filter** clears the filter. The tab shows this device's
 traffic; tick **All devices** for every device's. A TLS-rejected row is a connection whose app refused
 the proxy's certificate: it says "Client rejected the certificate (pinning or untrusted CA)", or on
 Android 17 with the certificate trusted as a system CA "Likely blocked by Certificate Transparency
-(Android 17)". **Clear** (asks first) forgets the recorded traffic of every device; it is off while a
-saved session is shown ("This is a saved session; close it to clear live traffic"). A line under
-the switches says what the device's apps can reach on this computer (host isolation), and a notice
+(Android 17)". **Clear flows** (asks first) forgets the recorded traffic of every device; it is off while a
+saved session is shown ("This is a saved session; close it to clear live traffic"). A note at the
+end of **Filters and tools** says what the device's apps can reach on this computer (host isolation;
+when it couldn't be set up, a warning over the table says so), and a notice
 appears when the device had a proxy set outside the app (left alone). Switch **Proxy** off to take
 the device off the proxy; stopping the device or closing its window does that too.
 
@@ -467,7 +475,7 @@ hover names the kind, never the text. If the request goes away (cleared, or its 
 closed) the inspector says "This request is no longer available".
 
 **Export traffic.** Right-click a row for **Copy URL**, **Copy as cURL (bash/zsh)** and **Export
-selected as HAR…** (the selected rows, or the row clicked). **Export HAR…** over the table exports
+selected as HAR…** (the selected rows, or the row clicked). **Export HAR…** (in **Filters and tools**) exports
 the rows shown (as filtered). When the flows hold credentials, or bodies that can't be checked for
 them (compressed or binary), the app asks first and says which: **Copy without credentials** or
 **Export without credentials** masks them (`[redacted]`) and leaves unchecked bodies out; **Include
@@ -799,7 +807,8 @@ upstream certificates** also works but accepts any server certificate; it asks f
 are on the proxy switch to the new upstream at once.
 
 **Block QUIC.** Many apps (Chrome and Google's apps first) speak QUIC (HTTP/3 over UDP 443), which
-an HTTP proxy can't see. On a Research device, **Block QUIC** in the Traffic tab blocks UDP 443 while
+an HTTP proxy can't see. On a Research device, **Block QUIC** (the Traffic tab's **Filters and tools**
+section, or the Intercept view's top row) blocks UDP 443 while
 the proxy is on, so those apps fall back to HTTPS through the proxy; it is on by default (Settings →
 Proxy → **Block QUIC when the proxy goes on**) and goes away when the proxy is switched off or the
 device restarts. On a Play Store device it is off: "Needs root. Apps that honour the proxy setting
@@ -854,7 +863,7 @@ use only HTTPS for it and takes away the option to click past a certificate warn
 does here: once the device trusts the proxy's certificate (see the two how-tos above), HSTS sites
 work through the proxy like any other. Two tools cover the cases that remain:
 
-- **Remove HSTS** (a checkbox next to **Block QUIC** in the Traffic tab, on every device, only while
+- **Remove HSTS** (a checkbox next to **Block QUIC**, on every device, only while
   the proxy is on): the proxy deletes the `Strict-Transport-Security` header from every response to
   this device, so sites can't newly mark themselves HTTPS-only in the device's apps. While it is on,
   a coloured line says "Removing HSTS". Each response it changed is marked as edited, with "Remove

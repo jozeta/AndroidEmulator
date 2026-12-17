@@ -782,11 +782,42 @@ pub fn like_this_query(s: &FlowSummary) -> String {
     q
 }
 
+/// The collapsible section under the filter: the Filters grid, then the
+/// quick filters, columns, exports and proxy tools.
+pub const FILTERS_AND_TOOLS: &str = "Filters and tools";
+/// Clears the recorded flows (after a confirmation).
+pub const CLEAR_FLOWS: &str = "Clear flows";
+
+/// The section's title: its name and how many filter tokens are on.
+pub fn filters_title(active: usize) -> String {
+    if active > 0 {
+        format!("{FILTERS_AND_TOOLS} ({active})")
+    } else {
+        FILTERS_AND_TOOLS.to_string()
+    }
+}
+
+/// `query` with `token` added, or taken out when it is there.
+fn toggled(query: &str, token: &str) -> String {
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.contains(&token) {
+        words
+            .into_iter()
+            .filter(|w| *w != token)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        let mut words = words;
+        words.push(token);
+        words.join(" ")
+    }
+}
+
 /// The banner's button that clears the Flows filter.
 pub const CLEAR_FILTER: &str = "Clear filter";
 
 /// The banner's hover text (what a click does; Enter does the same).
-pub const FILTER_BANNER_HOVER: &str = "Show this filter in Flows, with the Filters panel open";
+pub const FILTER_BANNER_HOVER: &str = "Show this filter in Flows, with Filters and tools open";
 /// The most characters of the query the banner shows.
 pub const BANNER_QUERY_CHARS: usize = 80;
 
@@ -1572,23 +1603,28 @@ impl TrafficView {
         set.into_iter().take(MAX_APPS).collect()
     }
 
-    /// The Filters panel under the query: closed by default (remembered),
-    /// its title counting the filter's tokens. Its controls edit the query
-    /// and read their state back from it.
-    fn filters_panel(&mut self, ui: &mut Ui, id: &str, kind: DeviceKind, out: &mut Vec<Command>) {
-        let n = filt::active_count(&self.query_text);
-        let title = if n > 0 {
-            format!("Filters ({n})")
-        } else {
-            "Filters".to_string()
-        };
+    /// The Filters and tools section under the query: closed by default
+    /// (remembered), its title counting the filter's tokens. The Filters
+    /// grid's controls edit the query and read their state back from it;
+    /// under them the quick filters, the columns, the exports, the proxy
+    /// tools and the notes about app names and host services.
+    fn filters_panel(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        kind: DeviceKind,
+        read_only: bool,
+        out: &mut Vec<Command>,
+    ) {
+        let title = filters_title(filt::active_count(&self.query_text));
         let before = self.query_text.clone();
         let mut q = before.clone();
         let response = egui::CollapsingHeader::new(RichText::new(title).strong())
             .id_salt(("traffic-filters", id))
             .open(Some(self.filters_open()))
             .show(ui, |ui| {
-                self.filter_controls(ui, id, kind, &mut q);
+                self.filter_controls(ui, id, kind, &mut q, read_only, out);
+                self.section_notes(ui, kind);
             });
         if response.header_response.clicked() {
             self.prefs.filters_open = !self.prefs.filters_open;
@@ -1599,8 +1635,29 @@ impl TrafficView {
         }
     }
 
-    /// The Filters panel's grid. `q` is the query being edited.
-    fn filter_controls(&mut self, ui: &mut Ui, id: &str, kind: DeviceKind, q: &mut String) {
+    /// The neutral notes at the end of the Filters and tools section: how
+    /// app names are known and what host services are blocked. A warning
+    /// (host services not blocked) stays above the table instead.
+    fn section_notes(&self, ui: &mut Ui, kind: DeviceKind) {
+        let color = crate::theme::palette_of(ui).muted;
+        ui.add(Label::new(RichText::new(app_names_note(kind)).color(color)).wrap());
+        if let Some(state) = &self.isolation
+            && !matches!(state, HostIsolation::Unavailable(_))
+        {
+            ui.add(Label::new(RichText::new(isolation_line(state)).color(color)).wrap());
+        }
+    }
+
+    /// The Filters and tools grid. `q` is the query being edited.
+    fn filter_controls(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        kind: DeviceKind,
+        q: &mut String,
+        read_only: bool,
+        out: &mut Vec<Command>,
+    ) {
         let f = filt::read(q);
         egui::Grid::new(("traffic-filters-grid", id))
             .num_columns(2)
@@ -1784,16 +1841,90 @@ impl TrafficView {
                     );
                 });
                 ui.end_row();
+
+                ui.label("");
+                let at_default = filt::is_default(q);
+                if ui
+                    .add_enabled(!at_default, Button::new("Reset filters"))
+                    .on_hover_text("Back to the filter a new tab starts with")
+                    .on_disabled_hover_text("Nothing is filtered")
+                    .clicked()
+                {
+                    *q = filt::DEFAULT_QUERY.to_string();
+                    self.editing = None;
+                }
+                ui.end_row();
+
+                ui.label("Quick");
+                ui.horizontal_wrapped(|ui| self.quick_row(ui, read_only, q));
+                ui.end_row();
+
+                ui.label("Columns");
+                let on = self.columns_on();
+                let mut col_action = None;
+                ui.menu_button("Columns", |ui| {
+                    col_action = columns_menu(ui, &on);
+                })
+                .response
+                .on_hover_text("Choose the table's columns (or right-click a column title)");
+                self.column_action(col_action, out);
+                ui.end_row();
+
+                ui.label("Export");
+                let shown = self.shown(id);
+                self.export_buttons(ui, &shown);
+                ui.end_row();
+
+                ui.label("Proxy");
+                ui.horizontal_wrapped(|ui| self.proxy_tools(ui, id, kind, out));
+                ui.end_row();
             });
-        let at_default = filt::is_default(q);
-        if ui
-            .add_enabled(!at_default, Button::new("Reset filters"))
-            .on_hover_text("Back to the filter a new tab starts with")
-            .on_disabled_hover_text("Nothing is filtered")
-            .clicked()
-        {
-            *q = filt::DEFAULT_QUERY.to_string();
+    }
+
+    /// The quick filters (Errors, TLS rejected), Clear filter, the device
+    /// scope and Clear flows (which asks first). `q` is the query being
+    /// edited.
+    fn quick_row(&mut self, ui: &mut Ui, read_only: bool, q: &mut String) {
+        for (label, token, hover) in [
+            (
+                "Errors",
+                "is:error",
+                "Flows that failed in the proxy or upstream",
+            ),
+            (
+                "TLS rejected",
+                "is:tls-rejected",
+                "Connections whose app refused the proxy's certificate",
+            ),
+        ] {
+            let on = q.split_whitespace().any(|w| w == token);
+            if ui
+                .add(Button::selectable(on, label))
+                .on_hover_text(hover)
+                .clicked()
+            {
+                *q = toggled(q, token);
+            }
+        }
+        let clear = ui
+            .add_enabled(!q.is_empty(), Button::new(CLEAR_FILTER))
+            .on_hover_text("Clear the filter")
+            .on_disabled_hover_text("Clear the filter (nothing is filtered)");
+        if clear.clicked() {
+            q.clear();
             self.editing = None;
+        }
+        let mut all = self.all_devices;
+        if ui
+            .checkbox(&mut all, "All devices")
+            .on_hover_text("Show the traffic of every device, not only this one")
+            .changed()
+        {
+            self.set_all_devices(all);
+        }
+        let available = clear_availability(read_only, self.rows.is_empty());
+        if widgets::action_button(ui, CLEAR_FLOWS, available) {
+            self.confirm_clear = true;
         }
     }
 
@@ -2011,20 +2142,11 @@ impl TrafficView {
         ))
     }
 
-    /// Adds `token` to the query, or takes it out when it is there.
+    /// Adds `token` to the query, or takes it out when it is there (as
+    /// the quick filters do).
+    #[cfg(test)]
     fn toggle_token(&mut self, token: &str) {
-        let words: Vec<&str> = self.query_text.split_whitespace().collect();
-        let text = if words.contains(&token) {
-            words
-                .into_iter()
-                .filter(|w| *w != token)
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            let mut words = words;
-            words.push(token);
-            words.join(" ")
-        };
+        let text = toggled(&self.query_text, token);
         self.set_query(&text);
     }
 
@@ -2608,7 +2730,7 @@ impl TrafficView {
         self.strip(ui);
         if self.mode == TrafficMode::Intercept {
             self.intercept_drawn = Some(Instant::now());
-            self.switches(ui, id, kind, out);
+            self.switches(ui, id, kind, true, out);
             self.dialog_ui(ui);
             self.intercept.running = self.running;
             self.intercept.proxy_on = self.proxy.on;
@@ -2686,7 +2808,7 @@ impl TrafficView {
         if read_only {
             self.session_banner(ui, out);
         }
-        self.switches(ui, id, kind, out);
+        self.switches(ui, id, kind, false, out);
         let facts = self.cert_facts(kind);
         let cert_was_open = self.cert.open;
         self.cert.warning_line(ui, id, facts, out);
@@ -2701,7 +2823,7 @@ impl TrafficView {
         }
         self.filter_bar(ui, id, kind, read_only, out);
         let shown = self.shown(id);
-        self.export_bar(ui, &shown);
+        self.said_line(ui);
         self.dialog_ui(ui);
         // Only the columns that are on; a narrow panel leaves out some of
         // those.
@@ -2728,16 +2850,8 @@ impl TrafficView {
             Some(hint) => format!("{count} · {hint}"),
             None => count,
         };
-        let mut col_action = None;
-        ui.horizontal(|ui| {
-            muted(ui, count);
-            ui.menu_button("Columns", |ui| {
-                col_action = columns_menu(ui, &on);
-            })
-            .response
-            .on_hover_text("Choose the table's columns (or right-click a column title)");
-        });
-        self.column_action(col_action, out);
+        // The count stays in sight with the section shut.
+        muted(ui, count);
         ui.add_space(2.0);
         // The footer (Certificate, Raw capture, Match & Replace) is laid out first, from
         // the bottom, so both its headers always show; the table and the
@@ -3153,7 +3267,7 @@ impl TrafficView {
 
     /// Export HAR…, Save session…, Open session… and what the last of them
     /// (or a copy) said.
-    fn export_bar(&mut self, ui: &mut Ui, shown: &[usize]) {
+    fn export_buttons(&mut self, ui: &mut Ui, shown: &[usize]) {
         let busy = self.checking.is_some() || self.awaiting.is_some();
         let gate = |empty: bool, why: &'static str| {
             if busy {
@@ -3223,6 +3337,11 @@ impl TrafficView {
                 ui.spinner();
             }
         });
+    }
+
+    /// What the last export, copy or session action said (above the table,
+    /// whether the section is open or not).
+    fn said_line(&self, ui: &mut Ui) {
         if let Some((ok, text)) = &self.action {
             let p = crate::theme::palette_of(ui);
             let color = if *ok { p.muted } else { p.bad_text };
@@ -3274,8 +3393,18 @@ impl TrafficView {
 
     /// The proxy and QUIC switches, the line about app names, host
     /// isolation, the proxy's error and its notice.
-    fn switches(&mut self, ui: &mut Ui, id: &str, kind: DeviceKind, out: &mut Vec<Command>) {
-        let p = crate::theme::palette_of(ui);
+    /// The proxy switch and its address; with `tools_inline` (the
+    /// Intercept view) also Block QUIC, Remove HSTS and the notes, which
+    /// Flows keeps in its Filters and tools section. The lines of active
+    /// features, warnings and errors always show here.
+    fn switches(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        kind: DeviceKind,
+        tools_inline: bool,
+        out: &mut Vec<Command>,
+    ) {
         ui.horizontal_wrapped(|ui| {
             let available = proxy_availability(self.running, self.pending);
             let response = ui.add_enabled(
@@ -3298,12 +3427,20 @@ impl TrafficView {
             } else if let (true, Some(port)) = (self.proxy.on, self.proxy.port) {
                 muted(ui, format!("On · 127.0.0.1:{port}"));
             }
+            if tools_inline {
+                self.proxy_tools(ui, id, kind, out);
+            }
+        });
+        self.switch_lines(ui, kind, tools_inline);
+    }
+
+    /// Block QUIC and Remove HSTS, with their reasons when off.
+    fn proxy_tools(&mut self, ui: &mut Ui, id: &str, kind: DeviceKind, out: &mut Vec<Command>) {
+        {
             let blocked = self.proxy.quic_blocked == Some(true);
             let available = quic_availability(kind, self.running, self.proxy.on, self.pending);
-            let response = ui.add_enabled(
-                available.is_ok(),
-                Button::selectable(blocked, "Block QUIC"),
-            );
+            let response =
+                ui.add_enabled(available.is_ok(), Button::selectable(blocked, "Block QUIC"));
             match available {
                 Ok(()) => {
                     if response
@@ -3342,7 +3479,13 @@ impl TrafficView {
                     response.on_disabled_hover_text(reason);
                 }
             }
-        });
+        }
+    }
+
+    /// The lines under the switches: active features, warnings, errors;
+    /// with `notes` also the neutral notes (else in the section).
+    fn switch_lines(&mut self, ui: &mut Ui, kind: DeviceKind, notes: bool) {
+        let p = crate::theme::palette_of(ui);
         // An active feature shows a line of its own while on.
         if self.hsts_on && self.proxy.on {
             ui.label(RichText::new(REMOVING_HSTS).color(p.warn_text));
@@ -3379,9 +3522,21 @@ impl TrafficView {
         if let Some(e) = &self.hsts_error {
             ui.add(Label::new(RichText::new(e.as_str()).color(p.bad_text)).wrap());
         }
-        muted(ui, app_names_note(kind));
-        if let Some(state) = &self.isolation {
-            muted(ui, isolation_line(state));
+        match &self.isolation {
+            // A warning: always in sight.
+            Some(state @ HostIsolation::Unavailable(_)) => {
+                let line = isolation_line(state);
+                ui.add(Label::new(RichText::new(line).color(p.warn_text)).wrap());
+                if notes {
+                    muted(ui, app_names_note(kind));
+                }
+            }
+            Some(state) if notes => {
+                muted(ui, app_names_note(kind));
+                muted(ui, isolation_line(state));
+            }
+            None if notes => muted(ui, app_names_note(kind)),
+            _ => {}
         }
         if let Some(e) = &self.proxy.error {
             ui.add(Label::new(RichText::new(e.as_str()).color(p.bad_text)).wrap());
@@ -3455,49 +3610,7 @@ impl TrafficView {
             ui.label(RichText::new(line).color(color).small());
         }
         self.search_status(ui, id, out);
-        self.filters_panel(ui, id, kind, out);
-        ui.horizontal_wrapped(|ui| {
-            for (label, token, hover) in [
-                (
-                    "Errors",
-                    "is:error",
-                    "Flows that failed in the proxy or upstream",
-                ),
-                (
-                    "TLS rejected",
-                    "is:tls-rejected",
-                    "Connections whose app refused the proxy's certificate",
-                ),
-            ] {
-                let on = self.query_text.split_whitespace().any(|w| w == token);
-                if ui
-                    .add(Button::selectable(on, label))
-                    .on_hover_text(hover)
-                    .clicked()
-                {
-                    self.toggle_token(token);
-                }
-            }
-            let clear = ui
-                .add_enabled(!self.query_text.is_empty(), Button::new("×"))
-                .on_hover_text("Clear the filter")
-                .on_disabled_hover_text("Clear the filter (nothing is filtered)");
-            if clear.clicked() {
-                self.set_query("");
-            }
-            let mut all = self.all_devices;
-            if ui
-                .checkbox(&mut all, "All devices")
-                .on_hover_text("Show the traffic of every device, not only this one")
-                .changed()
-            {
-                self.set_all_devices(all);
-            }
-            let available = clear_availability(read_only, self.rows.is_empty());
-            if widgets::action_button(ui, "Clear", available) {
-                self.confirm_clear = true;
-            }
-        });
+        self.filters_panel(ui, id, kind, read_only, out);
         if read_only {
             self.confirm_clear = false;
         }
@@ -4632,6 +4745,8 @@ mod tests {
         assert_eq!(app_names_note(DeviceKind::PlayStore), APP_NAMES_PLAY);
         assert_eq!(app_names_note(DeviceKind::Research), APP_NAMES_GUESS);
         let mut v = TrafficView::default();
+        // A note in the Filters and tools section.
+        v.prefs.filters_open = true;
         let texts = drawn(&mut v, DeviceKind::PlayStore);
         assert!(texts.iter().any(|t| t == APP_NAMES_PLAY), "{texts:?}");
         let texts = drawn(&mut v, DeviceKind::Research);
@@ -4817,6 +4932,7 @@ mod tests {
             quic_blocked: None,
             error: None,
         });
+        v.prefs.filters_open = true;
         assert!(click_text(&mut v, DeviceKind::PlayStore, "Block QUIC").is_empty());
         v.set_proxy(ProxyStatus {
             on: true,
@@ -4846,6 +4962,7 @@ mod tests {
             running: true,
             ..TrafficView::default()
         };
+        v.prefs.filters_open = true;
         assert!(
             drawn(&mut v, DeviceKind::PlayStore)
                 .iter()
@@ -4901,8 +5018,9 @@ mod tests {
         begin(&s, "d", "a.test", 1);
         let mut v = TrafficView::default();
         v.set_source(Arc::clone(&s), 1);
+        v.prefs.filters_open = true;
         // The first click only asks.
-        assert!(click_text(&mut v, DeviceKind::Research, "Clear").is_empty());
+        assert!(click_text(&mut v, DeviceKind::Research, CLEAR_FLOWS).is_empty());
         let texts = drawn(&mut v, DeviceKind::Research);
         assert!(
             texts
@@ -4910,7 +5028,7 @@ mod tests {
                 .any(|t| t == "Clear the recorded traffic of every device?"),
             "{texts:?}"
         );
-        // The confirmation's Clear is drawn after the bar's: the last one.
+        // The confirmation's Clear, under the section.
         let ctx = egui::Context::default();
         pass(&ctx, &mut v, DeviceKind::Research, vec![]);
         let (_, texts) = pass(&ctx, &mut v, DeviceKind::Research, vec![]);
@@ -5387,9 +5505,12 @@ mod tests {
         let mut v = TrafficView::default();
         v.set_query("host:a");
         let texts = drawn(&mut v, DeviceKind::Research);
-        assert!(texts.iter().any(|t| t == "Filters (1)"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "Filters and tools (1)"),
+            "{texts:?}"
+        );
         assert!(!texts.iter().any(|t| t.contains("tunnels")), "{texts:?}");
-        let out = click_text(&mut v, DeviceKind::Research, "Filters (1)");
+        let out = click_text(&mut v, DeviceKind::Research, "Filters and tools (1)");
         assert!(v.filters_open());
         assert_eq!(saved_prefs(&out).map(|p| p.filters_open), Some(true));
         click_text(&mut v, DeviceKind::Research, "GET");
@@ -5405,7 +5526,10 @@ mod tests {
         click_text(&mut v, DeviceKind::Research, "4xx");
         assert_eq!(v.query_text, "host:a -method:get kind:image -status:4xx");
         let texts = drawn(&mut v, DeviceKind::Research);
-        assert!(texts.iter().any(|t| t == "Filters (4)"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "Filters and tools (4)"),
+            "{texts:?}"
+        );
         // The device dropdown only in all-devices mode.
         assert!(!texts.iter().any(|t| t == "Device"), "{texts:?}");
         v.set_all_devices(true);
@@ -5928,5 +6052,165 @@ mod tests {
         };
         // Once beside the picker, once as the note about app names.
         assert_eq!(texts.iter().filter(|t| *t == why).count(), 2, "{texts:?}");
+    }
+
+    /// The tools the Filters and tools section holds.
+    const SECTION_TOOLS: [&str; 11] = [
+        "Errors",
+        "TLS rejected",
+        CLEAR_FILTER,
+        "All devices",
+        CLEAR_FLOWS,
+        "Export HAR…",
+        "Save session…",
+        "Open session…",
+        "Block QUIC",
+        REMOVE_HSTS_LABEL,
+        APP_NAMES_GUESS,
+    ];
+
+    /// A running device with its proxy on, host services blocked.
+    fn tools_tab(dir: &tempfile::TempDir) -> TrafficView {
+        let mut v = filter_tab(dir);
+        v.running = true;
+        v.set_proxy(ProxyStatus {
+            on: true,
+            port: Some(62085),
+            quic_blocked: Some(false),
+            error: None,
+        });
+        v.isolation = Some(HostIsolation::Blocked);
+        v
+    }
+
+    #[test]
+    fn header_is_named_filters_and_tools_with_count() {
+        assert_eq!(filters_title(0), "Filters and tools");
+        assert_eq!(filters_title(2), "Filters and tools (2)");
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = filter_tab(&dir);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == "Filters and tools"), "{texts:?}");
+        v.set_query("host:a.test is:error");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts.iter().any(|t| t == "Filters and tools (2)"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Filters (")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn collapsed_section_hides_tools_but_keeps_the_count() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = tools_tab(&dir);
+        assert!(!v.filters_open());
+        let texts = drawn(&mut v, DeviceKind::Research);
+        for tool in SECTION_TOOLS.iter().chain(&["Columns"]) {
+            assert!(!texts.iter().any(|t| t == tool), "{tool}: {texts:?}");
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == &isolation_line(&HostIsolation::Blocked))
+        );
+        // The count, the proxy switch and its address stay in sight.
+        assert!(texts.iter().any(|t| t == "2 of 2 flows"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Proxy"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "On · 127.0.0.1:62085"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn tools_live_under_the_filters_section() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = tools_tab(&dir);
+        v.prefs.filters_open = true;
+        let ctx = egui::Context::default();
+        pass(&ctx, &mut v, DeviceKind::Research, vec![]);
+        let (_, texts) = pass(&ctx, &mut v, DeviceKind::Research, vec![]);
+        let rect = |label: &str| {
+            texts
+                .iter()
+                .filter(|(t, _)| t == label)
+                .map(|(_, r)| *r)
+                .collect::<Vec<_>>()
+        };
+        let header = rect("Filters and tools")[0];
+        let methods = rect("Methods")[0];
+        let count = rect("2 of 2 flows")[0];
+        // Every tool sits inside the section: under its header and the
+        // grid's first row, above the count.
+        // (TLS rejected is also a Status choice in the grid.)
+        for tool in SECTION_TOOLS {
+            let r = rect(tool);
+            assert!(!r.is_empty(), "{tool}: {texts:?}");
+            assert!(
+                r.iter()
+                    .all(|r| r.center().y > methods.center().y && r.center().y < count.center().y),
+                "{tool}"
+            );
+        }
+        assert!(header.center().y < methods.center().y);
+        let note = rect(&isolation_line(&HostIsolation::Blocked));
+        assert_eq!(note.len(), 1, "{texts:?}");
+        // The rows' labels line up with Methods, in order: Reset filters,
+        // Quick, Columns, Export, Proxy, then the notes.
+        let label = |name: &str| {
+            rect(name)
+                .into_iter()
+                .find(|r| (r.left() - methods.left()).abs() < 2.0)
+                .unwrap_or_else(|| panic!("{name} in the label column: {texts:?}"))
+        };
+        let reset = rect("Reset filters")[0];
+        let rows = ["Quick", "Columns", "Export", "Proxy"].map(|n| label(n).center().y);
+        assert!(
+            reset.center().y < rows[0],
+            "Reset filters ends the filter grid"
+        );
+        assert!(rows.windows(2).all(|w| w[0] < w[1]), "{rows:?}");
+        assert!(rows[3] < rect(APP_NAMES_GUESS)[0].center().y);
+        assert!(rect(APP_NAMES_GUESS)[0].center().y < note[0].center().y);
+        // The Columns button opens its menu, the quick filters still work.
+        click_text(&mut v, DeviceKind::Research, "Errors");
+        assert_eq!(v.query_text(), "is:error");
+        click_text(&mut v, DeviceKind::Research, CLEAR_FILTER);
+        assert_eq!(v.query_text(), "");
+        let out = click_text(&mut v, DeviceKind::Research, "Block QUIC");
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Proxy(ProxyCommand::SetQuicBlock { on: true, .. })]
+            ),
+            "{out:?}"
+        );
+        // The proxy switch itself stays on the top row, before the section.
+        let proxy = rect("Proxy");
+        assert!(proxy.iter().any(|r| r.center().y < header.center().y));
+    }
+
+    #[test]
+    fn proxy_warning_stays_visible_when_collapsed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = tools_tab(&dir);
+        v.isolation = Some(HostIsolation::Unavailable("no root".into()));
+        let warning = "Host services not blocked: no root";
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == warning), "{texts:?}");
+        // Shown once with the section open too.
+        v.prefs.filters_open = true;
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert_eq!(texts.iter().filter(|t| *t == warning).count(), 1);
+        // The Intercept view keeps its tools and notes in its row.
+        v.set_mode(TrafficMode::Intercept);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        for tool in ["Block QUIC", REMOVE_HSTS_LABEL, APP_NAMES_GUESS, warning] {
+            assert!(texts.iter().any(|t| t == tool), "{tool}: {texts:?}");
+        }
     }
 }

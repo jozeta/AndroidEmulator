@@ -3020,6 +3020,11 @@ mod tests {
         let s = store(&dir);
         begin(&s, "a.test", vec![]);
         let mut v = view(&s, 1);
+        // The exports live in the Filters and tools section.
+        v.set_prefs(&aemu_core::TrafficPrefs {
+            filters_open: true,
+            ..Default::default()
+        });
         let (out, pick) = click(&mut v, "Save session…");
         assert!(out.is_empty());
         let pick = pick.expect("asks where");
@@ -3085,6 +3090,11 @@ mod tests {
             aemu_core::load_session(&path, saved_dir.path().join("spill")).expect("load");
         let session = Arc::new(session);
         let mut v = view(&session, 2);
+        // The exports live in the Filters and tools section.
+        v.set_prefs(&aemu_core::TrafficPrefs {
+            filters_open: true,
+            ..Default::default()
+        });
         v.on_event(
             "d",
             &Event::SessionLoaded {
@@ -3096,8 +3106,8 @@ mod tests {
         let texts = drawn(&mut v);
         let banner = "Saved session: s.aemutraffic — read-only";
         assert!(texts.iter().any(|t| t == banner), "{texts:?}");
-        // Clear is off; Close session goes back to live traffic.
-        let (out, _) = click(&mut v, "Clear");
+        // Clear flows is off; Close session goes back to live traffic.
+        let (out, _) = click(&mut v, crate::panels::traffic::CLEAR_FLOWS);
         assert!(out.is_empty());
         let (out, _) = click(&mut v, "Close session");
         assert!(

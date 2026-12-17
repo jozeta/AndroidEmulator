@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- The Traffic tab's **Filters** panel is now **Filters and tools**: besides the filters it holds the quick filters (Errors, TLS rejected, **Clear filter**, All devices, **Clear flows**), **Columns**, the exports (Export HAR…, Save session…, Open session…), **Block QUIC** and **Remove HSTS**, and the notes on app names and host services. The top row keeps only the Proxy switch; the flow count, warnings and export messages stay over the table. The bare × is now **Clear filter** and **Clear** is now **Clear flows** (it still asks first).
 - The Filters panel no longer leaves large empty gaps around the **App** row; on a Play Store device the reason the app picker is off now shows next to it.
 - Flows you changed in Intercept are easy to spot: an **Edited** tag after the method in the Flows table (a quieter **Rule** tag when only Match & Replace rules changed it, a dot when the column is narrow), a **Changed** row in the inspector's Overview naming who changed which side, and the new filters `edited:hand`, `edited:rules` and `edited:any`.
 - The Flows filter now narrows the Findings, Map and Timeline views too (the Timeline's Logcat events stay). While a filter is on, a banner at the top of those views says so ("Filter on: … · showing N of M flows"); click it, or press Enter, to see the filter in Flows with the Filters panel open, or click **Clear filter** to show every flow again. Intercept, Repeater and Compare are never filtered.
