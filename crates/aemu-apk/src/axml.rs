@@ -4,7 +4,7 @@
 
 use crate::bytes::Reader;
 use crate::strings::StringPool;
-use crate::{ApkError, MAX_ATTRS, MAX_DEPTH, MAX_ELEMENTS};
+use crate::{ApkError, MAX_ATTRS, MAX_DEPTH, MAX_ELEMENT_TEXT, MAX_ELEMENTS};
 
 // Chunk types (AOSP `ResourceTypes.h`).
 const RES_STRING_POOL_TYPE: u16 = 0x0001;
@@ -44,6 +44,9 @@ pub struct XmlElement {
     pub namespace: Option<String>,
     pub attrs: Vec<XmlAttr>,
     pub children: Vec<XmlElement>,
+    /// Text (CDATA) directly inside this element, joined, at most
+    /// `MAX_ELEMENT_TEXT` bytes. Empty when there is none.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,8 +239,31 @@ impl Doc {
             }
             RES_XML_START_ELEMENT_TYPE => self.start_element(header, chunk),
             RES_XML_END_ELEMENT_TYPE => self.end_element(header, chunk),
-            _ => Ok(()), // Text between elements isn't kept.
+            _ => self.cdata(header, chunk),
         }
+    }
+
+    /// Text (`ResXMLTree_cdataExt`): the string its `data` index names
+    /// (AOSP `ResXMLParser::getText`), joined onto the open element, cut at
+    /// `MAX_ELEMENT_TEXT` bytes. Text outside any element, or an index
+    /// outside the pool (no text on the device either), is skipped.
+    fn cdata(&mut self, header: usize, chunk: &[u8]) -> Result<(), ApkError> {
+        let index = Reader::new(chunk, "text").at(header)?.u32()?;
+        let Some(text) = self.pool.get(index) else {
+            return Ok(());
+        };
+        let Some(el) = self.stack.last_mut() else {
+            return Ok(());
+        };
+        let room = MAX_ELEMENT_TEXT.saturating_sub(el.text.len());
+        let mut end = text.len().min(room);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let part = text.get(..end).unwrap_or_default();
+        let n = part.len();
+        el.text.push_str(part);
+        self.charge(n)
     }
 
     /// Charges `len` bytes of copied text to the budget.
@@ -318,6 +344,7 @@ impl Doc {
             namespace,
             attrs,
             children: Vec::new(),
+            text: String::new(),
         });
         self.open.push(Open {
             ns,
@@ -628,6 +655,25 @@ mod tests {
 
     fn value<'a>(el: &'a XmlElement, name: &str) -> &'a AttrValue {
         &el.attrs.iter().find(|a| a.name == name).unwrap().value
+    }
+
+    #[test]
+    fn cdata_text_is_kept_on_its_element() {
+        let el = TestEl::new("network-security-config").child(
+            TestEl::new("domain-config").child(
+                TestEl::new("domain")
+                    .attr("includeSubdomains", TestVal::Bool(true))
+                    .text(" Example.com "),
+            ),
+        );
+        let x = parse_axml(&axml(&el)).unwrap();
+        assert_eq!(x.text, "");
+        assert_eq!(x.children[0].text, "");
+        assert_eq!(x.children[0].children[0].text, " Example.com ");
+        // Long text is cut on a character boundary.
+        let long = format!("{}\u{e9}", "a".repeat(crate::MAX_ELEMENT_TEXT - 1));
+        let x = parse_axml(&axml(&TestEl::new("pin").text(&long))).unwrap();
+        assert_eq!(x.text, "a".repeat(crate::MAX_ELEMENT_TEXT - 1));
     }
 
     #[test]

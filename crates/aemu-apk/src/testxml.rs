@@ -30,6 +30,8 @@ pub(crate) struct TestEl {
     pub ns: Option<String>,
     pub attrs: Vec<TestAttr>,
     pub children: Vec<TestEl>,
+    /// Text written as one CDATA node right after the start tag.
+    pub text: Option<String>,
 }
 
 impl TestEl {
@@ -59,6 +61,11 @@ impl TestEl {
             res_id: Some(res_id),
             value,
         });
+        self
+    }
+
+    pub(crate) fn text(mut self, text: &str) -> TestEl {
+        self.text = Some(text.to_string());
         self
     }
 
@@ -224,6 +231,13 @@ fn write_el(el: &TestEl, pool: &mut Pool, opts: Opts, android_uri: u32, out: &mu
         ext.extend_from_slice(&data.to_le_bytes());
     }
     node_raw(out, 0x0102, &ext);
+    if let Some(t) = &el.text {
+        let i = pool.index(t);
+        // `ResXMLTree_cdataExt`: the string, then an untyped `Res_value`.
+        let mut cdata = i.to_le_bytes().to_vec();
+        cdata.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0]);
+        node_raw(out, 0x0104, &cdata);
+    }
     for c in &el.children {
         write_el(c, pool, opts, android_uri, out);
     }

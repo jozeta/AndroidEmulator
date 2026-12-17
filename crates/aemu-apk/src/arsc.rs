@@ -23,6 +23,7 @@
 
 use std::collections::HashMap;
 
+use crate::AttrValue;
 use crate::bytes::Reader;
 use crate::strings::StringPool;
 use crate::{ApkError, MAX_ARSC_BYTES};
@@ -63,6 +64,9 @@ const VALUE_SIZE: usize = 8;
 // `Res_value` data types.
 const TYPE_REFERENCE: u8 = 0x01;
 const TYPE_STRING: u8 = 0x03;
+const TYPE_INT_DEC: u8 = 0x10;
+const TYPE_INT_HEX: u8 = 0x11;
+const TYPE_INT_BOOLEAN: u8 = 0x12;
 
 /// Most references followed from one id.
 const MAX_REF_HOPS: usize = 4;
@@ -357,6 +361,32 @@ impl ResourceTable {
         false
     }
 
+    /// The value `id` resolves to after following references (at most
+    /// `MAX_REF_HOPS`), as the typed attribute value it stands in for: a
+    /// string, an integer type, or `Other`. `None` when the id is missing,
+    /// damaged, or the hops run out. Used where a manifest attribute is a
+    /// reference such as `@bool/debug` (AOSP `TypedArray` resolves those).
+    pub(crate) fn resolve(&self, id: u32) -> Option<AttrValue> {
+        let mut id = id;
+        for _ in 0..=MAX_REF_HOPS {
+            let (kind, data) = self.value(id)?;
+            match kind {
+                TYPE_REFERENCE => id = data,
+                TYPE_STRING => {
+                    return self
+                        .strings
+                        .get(data)
+                        .map(|s| AttrValue::Str(s.to_string()));
+                }
+                TYPE_INT_DEC => return Some(AttrValue::Int(i64::from(data as i32))),
+                TYPE_INT_HEX => return Some(AttrValue::Int(i64::from(data))),
+                TYPE_INT_BOOLEAN => return Some(AttrValue::Bool(data != 0)),
+                kind => return Some(AttrValue::Other { kind, data }),
+            }
+        }
+        None
+    }
+
     fn same_value(&self, a: (u8, u32), b: (u8, u32)) -> bool {
         match (a, b) {
             ((TYPE_STRING, x), (TYPE_STRING, y)) => self.strings.get(x) == self.strings.get(y),
@@ -480,7 +510,7 @@ fn entry_value(r: &Reader<'_>, c: &TypeChunk, at: usize) -> Option<(u8, u32)> {
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
-mod tests {
+pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -643,6 +673,75 @@ mod tests {
             body.extend_from_slice(p);
         }
         chunk(0x0002, &(packages.len() as u32).to_le_bytes(), &body)
+    }
+
+    /// A table of one package (0x7f) with one type `type_id` whose
+    /// configurations (mcc, entries) hold strings; mcc 0 is the default.
+    /// Other modules' tests use it.
+    pub(crate) fn string_table(type_id: u8, configs: &[(u16, Vec<Option<&str>>)]) -> Vec<u8> {
+        let mut strings: Vec<&str> = Vec::new();
+        let mut typed = Vec::new();
+        for (mcc, entries) in configs {
+            let vals = entries
+                .iter()
+                .map(|e| {
+                    e.map(|text| {
+                        let i = strings.iter().position(|x| *x == text).unwrap_or_else(|| {
+                            strings.push(text);
+                            strings.len() - 1
+                        });
+                        Val::Simple(STR, i as u32)
+                    })
+                })
+                .collect();
+            typed.push(((Layout::Dense, vals), *mcc));
+        }
+        table(&strings, &[package_mcc(0x7f, &[(type_id, typed)])])
+    }
+
+    /// A table of one package (0x7f) with one type `type_id` in the default
+    /// configuration, entries given as (data type, data) over `strings`.
+    pub(crate) fn typed_table(type_id: u8, strings: &[&str], entries: &[(u8, u32)]) -> Vec<u8> {
+        let vals = entries
+            .iter()
+            .map(|(t, d)| Some(Val::Simple(*t, *d)))
+            .collect();
+        table(
+            strings,
+            &[package(0x7f, &[(type_id, vec![(Layout::Dense, vals)])])],
+        )
+    }
+
+    #[test]
+    fn resolve_follows_references_to_typed_values() {
+        let t = parse_arsc(&sample()).unwrap();
+        assert_eq!(t.resolve(0x7f0c_0003), Some(AttrValue::Int(5)));
+        assert_eq!(
+            t.resolve(0x7f0c_0002),
+            Some(AttrValue::Str("My app".into()))
+        );
+        assert_eq!(t.resolve(0x7f0c_0004), None);
+        assert_eq!(t.resolve(0x7f0c_0009), None);
+        let t = parse_arsc(&typed_table(
+            0x01,
+            &[],
+            &[
+                (0x12, 1),
+                (0x12, 0),
+                (0x11, 0xffff_ffff),
+                (0x04, 7),
+                (REF, 0x7f01_0000),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(t.resolve(0x7f01_0000), Some(AttrValue::Bool(true)));
+        assert_eq!(t.resolve(0x7f01_0001), Some(AttrValue::Bool(false)));
+        assert_eq!(t.resolve(0x7f01_0002), Some(AttrValue::Int(0xffff_ffff)));
+        assert_eq!(
+            t.resolve(0x7f01_0003),
+            Some(AttrValue::Other { kind: 4, data: 7 })
+        );
+        assert_eq!(t.resolve(0x7f01_0004), Some(AttrValue::Bool(true)));
     }
 
     fn sample() -> Vec<u8> {

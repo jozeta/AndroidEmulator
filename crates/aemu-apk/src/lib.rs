@@ -1,5 +1,6 @@
 //! APK analysis: the binary XML (AXML) of `AndroidManifest.xml` and its
-//! string pool. UI-free. Every byte comes from an untrusted APK: reads go
+//! string pool, `resources.arsc`, the manifest model and the network
+//! security config. UI-free. Every byte comes from an untrusted APK: reads go
 //! through the bounds-checked `Reader`, every count is checked against the
 //! bytes left (and a cap) before allocating, the element tree is built with an
 //! explicit stack, strings are cut and decoded lossily, and nothing here logs.
@@ -10,8 +11,11 @@
 
 mod apk;
 mod arsc;
+mod attrs;
 mod axml;
 mod bytes;
+mod manifest;
+mod nsc;
 mod strings;
 #[cfg(test)]
 pub(crate) mod testxml;
@@ -19,6 +23,15 @@ pub(crate) mod testxml;
 pub use apk::{Apk, ApkEntry, PackageFacts, SigningSchemes, open_apk, package_facts};
 pub use arsc::{ResourceTable, parse_arsc};
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
+pub use manifest::{
+    AppFlags, Component, ComponentKind, DefinedPermission, Exported, MAX_ACTIONS, MAX_COMPONENTS,
+    MAX_DEFINED_PERMISSIONS, MAX_INTENT_FILTERS, MAX_USES_PERMISSIONS, Manifest, Protection,
+    ProtectionBase, UsesPermission, manifest_from_xml,
+};
+pub use nsc::{
+    DomainConfig, DomainRules, MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, NetworkSecurityConfig,
+    PinSet, parse_nsc,
+};
 
 /// Most strings one string pool may hold.
 pub const MAX_STRINGS: usize = 500_000;
@@ -31,6 +44,8 @@ pub const MAX_STRING_CHARS: usize = 65_536;
 pub const MAX_ELEMENTS: usize = 200_000;
 /// Deepest element nesting accepted.
 pub const MAX_DEPTH: usize = 64;
+/// Most bytes of text (CDATA) kept on one element; longer text is cut.
+pub const MAX_ELEMENT_TEXT: usize = 4_096;
 /// Most attributes on one element.
 pub const MAX_ATTRS: usize = 256;
 /// Largest APK file opened.
