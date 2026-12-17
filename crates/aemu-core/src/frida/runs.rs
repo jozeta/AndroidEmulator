@@ -102,6 +102,9 @@ pub enum RunUpdate {
     Trace(Vec<TraceEvent>),
     /// The run's dropped events and lines so far (a total, not a step).
     Dropped(u64),
+    /// A script error after the first event: plain, capped, at most one a
+    /// second (all are counted in `RunView::errors`).
+    ScriptError(String),
 }
 
 /// One injection run, as the UI shows it.
@@ -120,6 +123,11 @@ pub struct RunView {
     /// Lines over the host's rate, events the script dropped over its own
     /// rate, and events past a full batch.
     pub dropped: u64,
+    /// Lines cut at adb's line limit that looked like script output (also
+    /// counted in `dropped`).
+    pub too_long: u64,
+    /// Script errors after the script's first event (a hook that threw).
+    pub errors: u64,
 }
 
 /// Why a run ends, as its task learns it.
@@ -185,11 +193,7 @@ impl Outcome {
 
 fn couldnt_start(why: &str) -> String {
     let plain = aemu_adb::sanitize_line(why.lines().next().unwrap_or_default(), false);
-    let mut end = plain.len().min(END_REASON_MAX);
-    while !plain.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{COULDNT_START}: {}", plain.get(..end).unwrap_or_default())
+    format!("{COULDNT_START}: {}", cut_bytes(&plain, END_REASON_MAX))
 }
 
 fn emit_update(core: &SharedCore, device: &str, run: RunId, update: RunUpdate) {
@@ -210,6 +214,45 @@ fn with_run(core: &SharedCore, device: &str, run: RunId, f: impl FnOnce(&mut Run
     {
         f(r);
     }
+}
+
+/// The most run ids one app run hands out.
+const MAX_RUN_IDS: u64 = 1 << 32;
+
+/// This app run's first run id: random, below 2^53 (an exact number in
+/// JSON), so ids don't repeat across app runs and a file an earlier app run
+/// left never names a run of this one. The clock is the fallback when the
+/// random generator fails.
+fn run_base(core: &SharedCore) -> u64 {
+    *core.frida.run_base.get_or_init(|| {
+        let mut b = [0u8; 8];
+        let raw = match aws_lc_rs::rand::fill(&mut b) {
+            Ok(()) => u64::from_le_bytes(b),
+            Err(_) => OffsetDateTime::now_utc().unix_timestamp_nanos() as u64,
+        };
+        // Room for MAX_RUN_IDS ids above it, and never 0.
+        (raw % ((1u64 << 53) - MAX_RUN_IDS)) + 1
+    })
+}
+
+/// A new run id of this app run.
+fn new_run_id(core: &SharedCore) -> Result<RunId, UserError> {
+    let n = core.frida.next_run.fetch_add(1, Ordering::SeqCst);
+    if n >= MAX_RUN_IDS {
+        return Err(uerr(
+            "Too many Frida runs in this session",
+            "Restart the app.",
+            "",
+        ));
+    }
+    Ok(RunId(run_base(core) + n))
+}
+
+/// Whether `run` was handed out in this app run.
+pub(super) fn is_own_run(core: &SharedCore, run: RunId) -> bool {
+    let base = run_base(core);
+    let handed = core.frida.next_run.load(Ordering::SeqCst).min(MAX_RUN_IDS);
+    run.0 >= base && run.0 - base < handed
 }
 
 /// Records a new run of `package` as Starting, within the limits; its id and
@@ -240,13 +283,7 @@ fn reserve(
             "",
         ));
     }
-    let id = core
-        .frida
-        .next_run
-        .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1)
-        .max(1);
-    let run = RunId(id);
+    let run = new_run_id(core)?;
     // The oldest ended runs make room.
     while d.runs.iter().filter(|r| !r.active()).count() >= MAX_ENDED_KEPT {
         match d.runs.iter().position(|r| !r.active()) {
@@ -269,6 +306,8 @@ fn reserve(
             hits: 0,
             events: 0,
             dropped: 0,
+            too_long: 0,
+            errors: 0,
         },
         stop: Some(tx),
     });
@@ -399,8 +438,10 @@ async fn prepare(
         .await
         .map_err(|e| Box::new((e, None)))?;
     // Before our files go there: what an earlier app run left is cleared
-    // first, so that clean-up never stops this run.
-    super::cleanup_if_due(core, device, &t).await;
+    // first (a start refuses while that fails).
+    if let Err(e) = super::cleanup_blocks(core, device, &t).await {
+        return Err(Box::new((e, Some(t))));
+    }
     let args = match inject_args(&version, run, target) {
         Ok(a) => a,
         Err(e) => return Err(Box::new((start_failed(e.to_string()), Some(t)))),
@@ -526,6 +567,29 @@ pub(super) fn stop_run(core: &SharedCore, device: &str, run: RunId) -> Result<()
     }
 }
 
+/// The end text of a run whose first output was a Frida error too long for
+/// adb's line limit.
+const ERROR_TOO_LONG: &str = "the error was too long to read";
+
+/// A line of script output (JSON, so it starts with `{`) that adb cut at its
+/// line limit: the stream keeps [`aemu_adb::MAX_LINE_BYTES`] bytes (at least
+/// that many after lossy decoding) and appends `…`. A whole JSON line ends
+/// in `}`, never in `…`.
+fn is_cut_output(line: &str) -> bool {
+    line.starts_with('{')
+        && line.ends_with('…')
+        && line.len() >= aemu_adb::MAX_LINE_BYTES + '…'.len_utf8()
+}
+
+/// `s` cut to at most `max` bytes, on a char boundary.
+fn cut_bytes(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or_default()
+}
+
 /// The run's output, read under the host's rate cap and batched.
 struct Pump {
     window_start: Option<Instant>,
@@ -535,6 +599,10 @@ struct Pump {
     hits: u64,
     dropped: u64,
     dropped_sent: u64,
+    too_long: u64,
+    errors: u64,
+    /// When the last `ScriptError` went out (at most one a second).
+    error_sent: Option<Instant>,
     /// Something of the run's totals changed since the last flush.
     dirty: bool,
     /// The script has sent an event (it runs).
@@ -551,6 +619,9 @@ impl Pump {
             hits: 0,
             dropped: 0,
             dropped_sent: 0,
+            too_long: 0,
+            errors: 0,
+            error_sent: None,
             dirty: false,
             seen_event: false,
         }
@@ -589,6 +660,15 @@ impl Pump {
         {
             return Some(Outcome::Failed(why.to_owned()));
         }
+        if is_cut_output(line) {
+            // Script output adb cut at its line limit: unreadable, counted.
+            self.too_long = self.too_long.saturating_add(1);
+            self.drop_some(1);
+            if !self.seen_event && line.contains(r#""type":"error""#) {
+                return Some(Outcome::Failed(ERROR_TOO_LONG.to_owned()));
+            }
+            return None;
+        }
         match parse_inject_line(line) {
             InjectLine::Event(event) => {
                 self.seen_event = true;
@@ -598,8 +678,28 @@ impl Pump {
             // An error before the script sent anything: Frida couldn't
             // start it (spawn or attach failed, the script didn't load).
             InjectLine::Error(text) if !self.seen_event => Some(Outcome::Failed(text)),
-            // Later errors and console text are not shown.
-            InjectLine::Error(_) | InjectLine::Log(_) => None,
+            // Later errors (a hook that threw) are counted and shown at
+            // most once a second; console text is not shown.
+            InjectLine::Error(text) => {
+                self.script_error(core, device, run, &text);
+                None
+            }
+            InjectLine::Log(_) => None,
+        }
+    }
+
+    fn script_error(&mut self, core: &SharedCore, device: &str, run: RunId, text: &str) {
+        self.errors = self.errors.saturating_add(1);
+        self.dirty = true;
+        let now = Instant::now();
+        if self
+            .error_sent
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+        {
+            self.error_sent = Some(now);
+            let plain = aemu_adb::sanitize_line(text, false);
+            let text = cut_bytes(&plain, aemu_frida::ERROR_MAX_BYTES).to_owned();
+            emit_update(core, device, run, RunUpdate::ScriptError(text));
         }
     }
 
@@ -644,10 +744,13 @@ impl Pump {
         if self.dirty {
             self.dirty = false;
             let (events, hits, dropped) = (self.events, self.hits, self.dropped);
+            let (too_long, errors) = (self.too_long, self.errors);
             with_run(core, device, run, |r| {
                 r.view.events = events;
                 r.view.hits = hits;
                 r.view.dropped = dropped;
+                r.view.too_long = too_long;
+                r.view.errors = errors;
             });
         }
     }

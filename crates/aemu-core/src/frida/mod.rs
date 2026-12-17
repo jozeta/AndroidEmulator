@@ -35,7 +35,7 @@ use aemu_sdk::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -136,8 +136,11 @@ pub(crate) struct Frida {
     ops: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Quit has begun: no new server or run.
     closing: AtomicBool,
-    /// The last run id handed out (ids start at 1).
-    next_run: AtomicU32,
+    /// Run ids handed out in this app run (added to a random start, see
+    /// `runs::new_run_id`).
+    next_run: AtomicU64,
+    /// This app run's random first run id.
+    run_base: std::sync::OnceLock<u64>,
 }
 
 impl Frida {
@@ -729,7 +732,7 @@ async fn start_in(
     let inst = installed(core, abi).await.ok_or_else(not_installed)?;
     let t = crate::tools::target(core, device).await?;
     t.require_root()?;
-    cleanup_if_due(core, device, &t).await;
+    cleanup_blocks(core, device, &t).await?;
     let known = core
         .frida
         .devices()
@@ -1034,7 +1037,10 @@ pub(crate) fn on_device_up(core: &SharedCore, device: &str) {
             return;
         }
         match crate::tools::target(&c, &d).await {
-            Ok(t) if t.root => cleanup_if_due(&c, &d, &t).await,
+            Ok(t) if t.root => {
+                // A failure stays due: the next start tries again or refuses.
+                let _ = cleanup_if_due(&c, &d, &t).await;
+            }
             Ok(_) => {}
             Err(e) => tracing::info!(device = %d, details = %e.details, "Frida clean-up skipped"),
         }
@@ -1059,24 +1065,27 @@ async fn worth_cleaning(core: &SharedCore, device: &str) -> bool {
 
 /// The clean-up of [`on_device_up`], if still due (under the operation
 /// lock): our stale server is stopped, every run left in `run/` stopped
-/// and its files removed. Stays due when the device couldn't be asked.
-async fn cleanup_if_due(core: &SharedCore, device: &str, t: &Target) {
-    if !core
+/// and its files removed. It never stops what this app run started: a
+/// server recorded now, or a run id of this app run (ids are unique across
+/// app runs). Stays due when the device couldn't be asked; the reason is
+/// returned, and starts refuse until it works ([`cleanup_blocks`]).
+async fn cleanup_if_due(core: &SharedCore, device: &str, t: &Target) -> Result<(), String> {
+    let (due, ours_running) = core
         .frida
         .devices()
         .get(device)
-        .is_some_and(|d| d.cleanup_due)
-    {
-        return;
+        .map_or((false, false), |d| (d.cleanup_due, d.server.is_some()));
+    if !due {
+        return Ok(());
     }
-    if let Err(e) = stop_on_device(t).await {
+    if !ours_running && let Err(e) = stop_on_device(t).await {
         tracing::info!(device, details = %e.details, "stale Frida server not stopped");
-        return;
+        return Err(format!("the old server didn't stop ({})", e.details));
     }
     match script(t, &run_list_args(), None, SCRIPT_TIMEOUT).await {
         Ok(out) => match parse_run_list(&out) {
             Some(runs) => {
-                for run in runs {
+                for run in runs.into_iter().filter(|r| !runs::is_own_run(core, *r)) {
                     if let Err(e) = script(t, &run_stop_args(run), None, STOP_TIMEOUT).await {
                         tracing::info!(device, details = %e.details, "stale Frida run not stopped");
                     }
@@ -1084,15 +1093,27 @@ async fn cleanup_if_due(core: &SharedCore, device: &str, t: &Target) {
             }
             None => {
                 tracing::info!(device, "the Frida run list printed something unexpected");
-                return;
+                return Err("the list of old runs couldn't be read".to_owned());
             }
         },
         Err(e) => {
             tracing::info!(device, details = %e.details, "stale Frida runs not listed");
-            return;
+            return Err(format!("the old runs couldn't be listed ({})", e.details));
         }
     }
     if let Some(d) = core.frida.devices().get_mut(device) {
         d.cleanup_due = false;
     }
+    Ok(())
+}
+
+/// Runs the clean-up if due; a start goes on only once it has worked.
+async fn cleanup_blocks(core: &SharedCore, device: &str, t: &Target) -> Result<(), UserError> {
+    cleanup_if_due(core, device, t).await.map_err(|why| {
+        uerr(
+            "Couldn't clear an earlier Frida session on this device",
+            "Try again, or restart the device.",
+            why,
+        )
+    })
 }

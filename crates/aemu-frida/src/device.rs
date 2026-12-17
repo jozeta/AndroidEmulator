@@ -237,7 +237,7 @@ pub fn parse_run_list(out: &str) -> Option<Vec<RunId>> {
         if line == "end" {
             return Some(ids);
         }
-        let id = line.strip_prefix("run ").and_then(number::<u32>)?;
+        let id = line.strip_prefix("run ").and_then(run_number)?;
         if id == 0 || ids.len() >= MAX_RUN_LIST {
             return None;
         }
@@ -306,6 +306,15 @@ fn number<T: std::str::FromStr>(s: &str) -> Option<T> {
         && s.len() <= 10
         && s.bytes().all(|b| b.is_ascii_digit())
         && !(s.len() > 1 && s.starts_with('0'));
+    if ok { s.parse().ok() } else { None }
+}
+
+/// A run id as the run list prints it: 1 to 19 digits, no leading zero.
+fn run_number(s: &str) -> Option<u64> {
+    let ok = !s.is_empty()
+        && s.len() <= 19
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && !s.starts_with('0');
     if ok { s.parse().ok() } else { None }
 }
 
@@ -461,9 +470,11 @@ fn listening_ports(proc_net_tcp: &str, root_only: bool) -> Vec<u16> {
     ports
 }
 
-/// One injection run on a device (the core numbers them).
+/// One injection run on a device. The core numbers them from a random
+/// 53-bit start per app run, so ids don't repeat across app runs and a
+/// stale file on the device never names a new run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RunId(pub u32);
+pub struct RunId(pub u64);
 
 /// What `frida-inject` attaches to.
 #[derive(Debug, Clone, PartialEq, Eq)]

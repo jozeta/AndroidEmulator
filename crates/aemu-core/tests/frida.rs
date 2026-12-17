@@ -22,7 +22,7 @@ mod frida {
     /// taken), `state` (`ours` or `dead`: a server of ours, by its pid
     /// file), `stops` (one line per stop), `stop-delay` (seconds a stop
     /// takes: then it reports `killed`), `runs` (`run <id>` lines left on
-    /// the device) and `run-stops` (one id per run stop; `run-foreign`
+    /// the device; `run-list-fail` makes the list fail) and `run-stops` (one id per run stop; `run-foreign`
     /// makes that many stops report `state foreign`). A run's script is
     /// pushed as `<id>.js` and checked (`run-secures`; `run-secure-fail`
     /// refuses it), its stop or `run-unlinks` removes it. `hold-start`
@@ -69,7 +69,7 @@ if [ -f '{d}/state' ]; then rm -f '{d}/state'; if [ "$w" != 0 ]; then echo kille
 else echo 'pid none'; fi; echo end"#
             )),
             AdbRule::ok("*\"aemu-frida run list\"*", "")
-                .then(&format!("cat '{d}/runs' 2>/dev/null; echo end")),
+                .then(&format!("if [ -f '{d}/run-list-fail' ]; then echo 'error folder'; else cat '{d}/runs' 2>/dev/null; echo end; fi")),
             // Before the inject wrapper's rule: this script names the
             // wrapper's marker line.
             AdbRule::ok("*\"Stops one injection run\"*", "").then(&format!(
@@ -1173,6 +1173,197 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
             assert_eq!(ended_of(&mut h, &id, run), "The device stopped");
             wait_gone(&dev, &format!("{}.js", run.0));
             wait_dead(&pid);
+        }
+
+        const CLEANUP_FAILED: &str = "Couldn't clear an earlier Frida session on this device";
+
+        #[test]
+        fn failed_cleanup_blocks_new_runs_with_a_reason() {
+            let (mut h, id, dev) = frida_device(|dev| {
+                std::fs::write(dev.join("run-list-fail"), "").unwrap();
+            });
+            // The device-up clean-up failed and stays due: no run starts.
+            unpin(&mut h, &id, PKG);
+            let e = device_error(&mut h, &id, CLEANUP_FAILED);
+            assert_eq!(e.title, CLEANUP_FAILED);
+            assert_eq!(e.next_step, "Try again, or restart the device.");
+            assert!(!e.details.is_empty(), "the reason: {e:?}");
+            let (_, end) = wait_run(&mut h, &id, "the refused run's end", |u| {
+                matches!(u, RunUpdate::State(FridaRunState::Ended(_)))
+            });
+            assert!(
+                matches!(&end, RunUpdate::State(FridaRunState::Ended(t)) if t.starts_with("Frida couldn't start: ")),
+                "{end:?}"
+            );
+            // No server either.
+            h.send(Command::Frida(FridaCommand::StartServer(id.clone())));
+            device_error(&mut h, &id, CLEANUP_FAILED);
+            h.drain(Duration::from_millis(300));
+            assert!(lines(&dev, "injects").is_empty());
+            assert!(lines(&dev, "tokens").is_empty());
+            // Once the clean-up works, runs start again.
+            std::fs::remove_file(dev.join("run-list-fail")).unwrap();
+            run_started(&mut h, &id, PKG);
+        }
+
+        #[test]
+        fn cleanup_never_stops_this_app_runs_own_runs() {
+            let devdir = tempfile::tempdir().unwrap();
+            let dev = devdir.path().to_path_buf();
+            let mut a = Attached::prepared(&device_rules(&dev), 0.0, |h, _| plant_frida(h));
+            let id = a.id.clone();
+            let own = run_started(&mut a.h, &id, PKG);
+            // The device lists this run and one an earlier app run left.
+            std::fs::write(dev.join("runs"), format!("run {}\nrun 77\n", own.0)).unwrap();
+            // A snapshot load brings the device up again: its clean-up runs.
+            a.fake.snapshots.lock().unwrap().push("s1".into());
+            a.h.send(Command::LoadSnapshot {
+                id: id.clone(),
+                name: "s1".into(),
+            });
+            let deadline = Instant::now() + WAIT;
+            while !lines(&dev, "run-stops").contains(&"77".to_owned()) {
+                assert!(Instant::now() < deadline, "the stale run was never stopped");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            a.h.drain(Duration::from_millis(300));
+            assert!(
+                !lines(&dev, "run-stops").contains(&own.0.to_string()),
+                "{:?}",
+                lines(&dev, "run-stops")
+            );
+            a.end();
+        }
+
+        #[test]
+        fn run_ids_do_not_repeat_across_app_runs() {
+            let (mut h1, id1, _d1) = frida_device(|_| {});
+            let a = run_started(&mut h1, &id1, PKG);
+            let b = run_started(&mut h1, &id1, "com.example.second");
+            assert_ne!(a, b);
+            // Another app run (another core) starts elsewhere.
+            let (mut h2, id2, _d2) = frida_device(|_| {});
+            let c = run_started(&mut h2, &id2, PKG);
+            assert!(c != a && c != b, "{a:?} {b:?} {c:?}");
+            assert!(a.0 > 0 && c.0 > 0);
+        }
+
+        /// A trace line longer than adb's 4 KiB line cap.
+        fn long_trace_line() -> String {
+            let arg = "é".repeat(2000);
+            format!(
+                r#"{{"type":"send","payload":{{"aemu":1,"kind":"trace","p":"crypto","api":"javax.crypto.Cipher.doFinal","args":["{arg}"],"ret":null,"tid":7,"ts":1700000000000}}}}"#
+            )
+        }
+
+        #[test]
+        fn cut_event_line_is_counted_as_dropped() {
+            let (mut h, id, _dev) = frida_device(|dev| {
+                let out = format!("{}\n{}\n", long_trace_line(), trace_line(1));
+                std::fs::write(dev.join("inject-out"), out).unwrap();
+            });
+            let run = run_started(&mut h, &id, PKG);
+            wait_run(&mut h, &id, "the drop", |u| {
+                matches!(u, RunUpdate::Dropped(1))
+            });
+            wait_run(&mut h, &id, "the event", |u| {
+                matches!(u, RunUpdate::Trace(_))
+            });
+            h.drain(Duration::from_millis(200));
+            h.send(Command::Frida(FridaCommand::CheckServer(id.clone())));
+            wait_view(&mut h, &id, |_| true);
+            let v = run_view(&h, &id, run);
+            assert_eq!((v.events, v.dropped, v.too_long), (1, 1, 1));
+            assert_eq!(v.state, FridaRunState::Running);
+        }
+
+        #[test]
+        fn cut_error_before_first_event_ends_the_run() {
+            let (mut h, id, _dev) = frida_device(|dev| {
+                let long = "x".repeat(5000);
+                std::fs::write(
+                    dev.join("inject-out"),
+                    format!("{{\"type\":\"error\",\"description\":\"{long}\"}}\n"),
+                )
+                .unwrap();
+            });
+            unpin(&mut h, &id, PKG);
+            let (run, _) = wait_run(&mut h, &id, "the start", |u| {
+                matches!(u, RunUpdate::State(FridaRunState::Starting))
+            });
+            assert_eq!(
+                ended_of(&mut h, &id, run),
+                "Frida couldn't start: the error was too long to read"
+            );
+        }
+
+        #[test]
+        fn script_errors_after_the_first_event_are_counted() {
+            let (mut h, id, _dev) = frida_device(|dev| {
+                let mut out = String::new();
+                out.push_str(&trace_line(0));
+                out.push('\n');
+                for _ in 0..3 {
+                    out.push_str(
+                        r#"{"type":"error","description":"TypeError: \u001b[1mnot a function"}"#,
+                    );
+                    out.push('\n');
+                }
+                std::fs::write(dev.join("inject-out"), out).unwrap();
+            });
+            let run = run_started(&mut h, &id, PKG);
+            let (_, u) = wait_run(&mut h, &id, "the script error", |u| {
+                matches!(u, RunUpdate::ScriptError(_))
+            });
+            assert_eq!(
+                u,
+                RunUpdate::ScriptError("TypeError: \u{241b}[1mnot a function".into())
+            );
+            h.drain(Duration::from_millis(300));
+            // At most one a second goes out; all are counted.
+            let sent = h
+                .seen
+                .iter()
+                .filter(|e| matches!(e, Event::FridaRun { update: RunUpdate::ScriptError(_), run: r, .. } if *r == run))
+                .count();
+            assert_eq!(sent, 1);
+            h.send(Command::Frida(FridaCommand::CheckServer(id.clone())));
+            wait_view(&mut h, &id, |_| true);
+            let v = run_view(&h, &id, run);
+            assert_eq!(v.errors, 3);
+            assert_eq!(v.state, FridaRunState::Running);
+        }
+
+        #[test]
+        fn quit_ends_runs_within_the_limit() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let a = run_started(&mut h, &id, PKG);
+            let b = run_started(&mut h, &id, "com.example.second");
+            let t = Instant::now();
+            h.quit(false);
+            assert!(
+                t.elapsed() < Duration::from_millis(5500),
+                "{:?}",
+                t.elapsed()
+            );
+            let mut stopped = lines(&dev, "run-stops");
+            stopped.sort();
+            stopped.dedup();
+            let mut want = vec![a.0.to_string(), b.0.to_string()];
+            want.sort();
+            assert_eq!(stopped, want);
+        }
+
+        #[test]
+        fn device_gone_ends_runs() {
+            let (mut h, id, _dev) = frida_device(|_| {});
+            let run = run_started(&mut h, &id, PKG);
+            let pid = h.emulator_pid(&id);
+            std::process::Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status()
+                .unwrap();
+            assert_eq!(ended_of(&mut h, &id, run), "The device stopped");
         }
     }
 }

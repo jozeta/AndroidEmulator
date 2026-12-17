@@ -147,8 +147,15 @@ fn run_list_is_parsed() {
         parse_run_list("run 3\nrun 12\nend\n"),
         Some(vec![RunId(3), RunId(12)])
     );
+    // Ids are 64-bit (a random start per app run).
+    assert_eq!(
+        parse_run_list("run 9007199254740991\nend\n"),
+        Some(vec![RunId(9_007_199_254_740_991)])
+    );
+    assert!(RUN_LIST_SH.contains("'[1-9][0-9]{0,18}[.](pid|js)'"));
     let many: String = (1..=65).map(|n| format!("run {n}\n")).collect();
     for bad in [
+        "run 12345678901234567890\nend\n",
         "",
         "run 3\n",
         "run 0\nend\n",
