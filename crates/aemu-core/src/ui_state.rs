@@ -85,8 +85,10 @@ pub struct TrafficUi {
     pub query: Option<String>,
     /// The "Filters and tools" section is open.
     pub filters_open: Option<bool>,
-    /// The columns shown, by name (`None`: the settings' or the default).
-    pub columns: Option<Vec<String>>,
+    /// The columns turned off, by name (`None`: the settings' choice).
+    /// Hidden ones are kept rather than shown ones, so a column a later
+    /// version adds shows for a device saved earlier.
+    pub hidden_columns: Option<Vec<String>>,
     /// The sort column's name, and whether from the biggest.
     pub sort: Option<String>,
     pub sort_descending: bool,
@@ -185,7 +187,7 @@ impl DeviceUiState {
         let t = &mut self.traffic;
         cut_opt(&mut t.view, MAX_NAME);
         cut_opt(&mut t.query, MAX_TEXT);
-        if let Some(c) = &mut t.columns {
+        if let Some(c) = &mut t.hidden_columns {
             cut_list(c);
         }
         cut_opt(&mut t.sort, MAX_NAME);
@@ -546,7 +548,7 @@ mod tests {
         s.window.tab = Some("Traffic".into());
         s.traffic.view = Some("Findings".into());
         s.traffic.query = Some("host:a.test -method:connect".into());
-        s.traffic.columns = Some(vec!["method".into(), "host".into()]);
+        s.traffic.hidden_columns = Some(vec!["device".into(), "duration".into()]);
         s.traffic.sort = Some("size".into());
         s.traffic.sort_descending = true;
         s.traffic.all_devices = true;

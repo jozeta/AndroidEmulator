@@ -236,10 +236,15 @@ pub(crate) fn clone(core: &SharedCore, id: &str, new_name: &str) -> Result<(), U
     ensure_stopped(core, &avd, "clone")?;
     let guard = core.mark_busy(id).ok_or_else(|| busy(&avd.display_name))?;
     let (home, name) = (core.paths.avd_home.clone(), new_name.to_string());
+    let ui = crate::ui_state::UiStateStore::new(&core.paths.root);
     in_background(core, guard, move || {
-        clone_avd(&home, &avd, &name)
-            .map(|_| ())
-            .map_err(|e| avd_error(e, "Couldn't clone the device"))
+        let copy =
+            clone_avd(&home, &avd, &name).map_err(|e| avd_error(e, "Couldn't clone the device"))?;
+        // The copy opens with the same view settings.
+        if let Err(e) = ui.copy(&avd.id, &copy.id) {
+            tracing::warn!("couldn't copy the view settings: {}", e.kind());
+        }
+        Ok(())
     });
     Ok(())
 }
@@ -252,10 +257,16 @@ pub(crate) fn delete(core: &SharedCore, id: &str) -> Result<(), UserError> {
     core.live().remove(id);
     core.frames.remove(id);
     let home = core.paths.avd_home.clone();
+    let ui = crate::ui_state::UiStateStore::new(&core.paths.root);
     let (c, id) = (core.clone(), id.to_owned());
     tokio::spawn(async move {
         let result = tokio::task::spawn_blocking(move || {
-            delete_avd(&home, &avd).map_err(|e| avd_error(e, "Couldn't delete the device"))
+            delete_avd(&home, &avd).map_err(|e| avd_error(e, "Couldn't delete the device"))?;
+            // A later device with the same id starts with the defaults.
+            if let Err(e) = ui.remove(&avd.id) {
+                tracing::warn!("couldn't remove the view settings: {}", e.kind());
+            }
+            Ok(())
         })
         .await
         .unwrap_or_else(|e| {

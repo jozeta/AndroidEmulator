@@ -552,6 +552,27 @@ fn cut_loops(parent: &mut [Option<usize>]) {
 }
 
 impl ProcessesView {
+    /// The choices kept for the device (see `aemu_core::ui_state`).
+    pub fn ui_state(&self) -> aemu_core::ProcessesUi {
+        aemu_core::ProcessesUi {
+            filter: self.filter.clone(),
+            sort: Some(format!("{:?}", self.sort)),
+            descending: self.descending,
+            tree: self.tree,
+            this_app_only: self.this_app_only,
+        }
+    }
+
+    /// Takes back the kept choices (the window opens); an unknown sort
+    /// stays the default.
+    pub fn restore_ui(&mut self, s: &aemu_core::ProcessesUi) {
+        self.filter.clone_from(&s.filter);
+        self.sort = super::named(&ProcSort::ALL, s.sort.as_deref()).unwrap_or_default();
+        self.descending = s.descending;
+        self.set_tree(s.tree);
+        self.this_app_only = s.this_app_only;
+    }
+
     fn sort_key(&self) -> SortKey {
         SortKey {
             column: self.sort,

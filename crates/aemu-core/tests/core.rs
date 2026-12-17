@@ -764,6 +764,56 @@ mod unix {
     }
 
     #[test]
+    fn cloned_device_copies_its_file() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        let store = UiStateStore::new(&h.paths.root);
+        let mut ui = DeviceUiState::default();
+        ui.traffic.query = Some("host:a.test".into());
+        ui.window.tab = Some("Traffic".into());
+        store.save(&id, &ui).unwrap();
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::CloneDevice {
+            id: id.clone(),
+            new_name: "Copy".into(),
+        });
+        let e = h.wait_for(
+            "the clone",
+            |e| matches!(e, Event::Devices(l) if l.len() == 2),
+        );
+        let Event::Devices(l) = e else { unreachable!() };
+        let copy = l.iter().find(|d| d.id != id).unwrap().id.clone();
+        assert_eq!(store.load(&copy), ui);
+        assert_eq!(store.load(&id), ui);
+        h.quit(true);
+    }
+
+    #[test]
+    fn deleted_device_loses_its_file() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        let store = UiStateStore::new(&h.paths.root);
+        let mut ui = DeviceUiState::default();
+        ui.apps.include_system = true;
+        store.save(&id, &ui).unwrap();
+        store.save("Other", &ui).unwrap();
+        let file = store.path_for(&id).unwrap();
+        assert!(file.exists());
+        h.start(h.options(RUN_FOREVER));
+        h.send(Command::DeleteDevice(id.clone()));
+        h.wait_for(
+            "the delete",
+            |e| matches!(e, Event::Devices(l) if l.is_empty()),
+        );
+        assert!(!file.exists());
+        // Another device's file stays.
+        assert_eq!(store.load("Other"), ui);
+        // A new device with the same id starts with the defaults.
+        assert_eq!(store.load(&id), DeviceUiState::default());
+        h.quit(true);
+    }
+
+    #[test]
     fn clone_and_delete_finish_in_the_background() {
         let mut h = Harness::new();
         let id = h.create("Phone");

@@ -235,6 +235,11 @@ pub struct FilesView {
     started: bool,
     /// The folder on show is to be asked for again at the next pass.
     reload_pending: bool,
+    /// The folder kept from the last run, tried when the tab first opens.
+    restored: Option<String>,
+    /// The first listing asked for is the kept folder: a failure falls
+    /// back to the start folder without a notice.
+    trying_restored: bool,
     /// The table of the last pass (tests look at it).
     #[cfg(test)]
     pub last_table: Option<table::TableOut>,
@@ -247,6 +252,32 @@ pub struct FilesView {
 }
 
 impl FilesView {
+    /// The choices kept for the device (see `aemu_core::ui_state`): the
+    /// folder on show (or the kept one, before the tab first opens).
+    pub fn ui_state(&self) -> aemu_core::FilesUi {
+        let path = if self.shown.is_empty() {
+            self.restored.clone()
+        } else {
+            Some(self.shown.clone())
+        };
+        aemu_core::FilesUi {
+            path,
+            sort: Some(format!("{:?}", self.sort)),
+            descending: self.descending,
+            show_columns: self.show_columns,
+        }
+    }
+
+    /// Takes back the kept choices (the window opens). The folder is only
+    /// remembered here: it is checked when the tab first opens, and if the
+    /// device can't list it the tab quietly starts in its usual folder.
+    pub fn restore_ui(&mut self, s: &aemu_core::FilesUi) {
+        self.restored = s.path.clone().filter(|p| restorable_path(p));
+        self.sort = super::named(&FileSort::ALL, s.sort.as_deref()).unwrap_or_default();
+        self.descending = s.descending;
+        self.show_columns = s.show_columns;
+    }
+
     /// Asks for the folder `path` and makes it the one on show.
     pub fn go(&mut self, id: &str, path: String, out: &mut Vec<Command>) {
         self.how = Move::New;
@@ -417,6 +448,12 @@ impl FilesView {
     /// for last (else the failure is out of date and nothing is shown).
     pub fn list_failed(&mut self, path: &str) -> bool {
         if path != self.path {
+            return false;
+        }
+        if std::mem::take(&mut self.trying_restored) && self.listing.is_none() {
+            // The kept folder is gone (or needs root now): start as usual.
+            self.loading = false;
+            self.started = false;
             return false;
         }
         self.loading = false;
@@ -623,7 +660,13 @@ impl FilesView {
         out: &mut Vec<Command>,
     ) {
         if !self.started {
-            self.go(id, start_path(device).to_string(), out);
+            match self.restored.take() {
+                Some(path) if restorable_path(&path) => {
+                    self.trying_restored = true;
+                    self.go(id, path, out);
+                }
+                _ => self.go(id, start_path(device).to_string(), out),
+            }
         }
         if std::mem::take(&mut self.reload_pending) {
             let path = self.path.clone();
@@ -1317,6 +1360,16 @@ const UNEDITABLE_PATH: &str =
 
 /// The path as the field may be edited: unchanged when drawing it plain
 /// changes nothing, else refused (the typed text would not be the path).
+/// Whether a kept folder may be asked for again: an absolute device path
+/// of at most 4 096 bytes that shows as it is (no control or invisible
+/// characters) and has no `..` part.
+fn restorable_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= 4096
+        && editable_path(path).is_ok()
+        && !path.split('/').any(|part| part == "..")
+}
+
 pub fn editable_path(raw: &str) -> Result<String, &'static str> {
     if aemu_core::sanitize_line(raw, false) == raw {
         Ok(raw.to_owned())
@@ -2302,6 +2355,65 @@ mod tests {
         assert_eq!(item_state(&e, "/sdcard", &busy), Err(UNUSABLE_NAME));
         let e = listing(&["x\\nb"]).entries.remove(0);
         assert_eq!(item_state(&e, "/sdcard", &busy), Err(UNUSABLE_NAME));
+    }
+
+    #[test]
+    fn a_kept_folder_is_checked_and_falls_back_quietly() {
+        let ctx = egui::Context::default();
+        let mut pick = None;
+        let busy = Busy::default();
+        let mut run = |v: &mut FilesView| {
+            let mut out = vec![];
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                v.ui(ui, "d", DeviceKind::Research, &busy, &mut pick, &mut out);
+            });
+            output.textures_delta.clear();
+            out
+        };
+        let kept = |path: &str| aemu_core::FilesUi {
+            path: Some(path.into()),
+            sort: Some("Size".into()),
+            descending: true,
+            show_columns: true,
+        };
+        // A kept folder is asked for when the tab first opens.
+        let mut v = FilesView::default();
+        v.restore_ui(&kept("/sdcard/Download"));
+        assert_eq!(v.sort, FileSort::Size);
+        assert!(v.descending && v.show_columns);
+        assert_eq!(v.ui_state().path.as_deref(), Some("/sdcard/Download"));
+        let out = run(&mut v);
+        assert!(
+            matches!(tools_of(&out)[..], [ToolCommand::ListFiles(p)] if p == "/sdcard/Download"),
+            "{out:?}"
+        );
+        // It is gone: no notice, and the usual folder instead.
+        assert!(!v.list_failed("/sdcard/Download"));
+        let out = run(&mut v);
+        assert!(
+            matches!(tools_of(&out)[..], [ToolCommand::ListFiles(p)] if p == "/sdcard"),
+            "{out:?}"
+        );
+        // A later failure is reported as usual.
+        assert!(v.list_failed("/sdcard"));
+        // Paths that don't check out are never asked for.
+        for bad in ["sdcard", "/sdcard/../data", "/sdcard/\u{202e}x", "/a\nb"] {
+            let mut v = FilesView::default();
+            v.restore_ui(&kept(bad));
+            assert_eq!(v.ui_state().path, None, "{bad:?}");
+            let out = run(&mut v);
+            assert!(
+                matches!(tools_of(&out)[..], [ToolCommand::ListFiles(p)] if p == "/sdcard"),
+                "{bad:?}: {out:?}"
+            );
+        }
+        // An unknown sort stays the default.
+        let mut v = FilesView::default();
+        v.restore_ui(&aemu_core::FilesUi {
+            sort: Some("Colour".into()),
+            ..kept("/sdcard")
+        });
+        assert_eq!(v.sort, FileSort::Name);
     }
 
     #[test]

@@ -119,6 +119,13 @@ impl PanelKind {
     }
 }
 
+/// The value of `all` whose `Debug` name is `name` (how the per-device
+/// view settings store a choice); `None` for a name no longer known.
+pub fn named<T: Copy + std::fmt::Debug>(all: &[T], name: Option<&str>) -> Option<T> {
+    let name = name?;
+    all.iter().copied().find(|v| format!("{v:?}") == name)
+}
+
 /// Whether a tab works on this kind of device, or why not.
 pub fn panel_availability(_kind: PanelKind, _device: DeviceKind) -> Result<(), &'static str> {
     Ok(())
@@ -309,6 +316,42 @@ impl Default for Tools {
 }
 
 impl Tools {
+    /// The device's view settings as they are now (saved by the window).
+    ///
+    /// Never part of them, by owner decision (binding): the Intercept
+    /// switch and the Match & Replace master switch (both start off every
+    /// run), Remove HSTS (per device, never saved), the Repeater tabs
+    /// (memory only), and nothing secret: no flow data, bodies or device
+    /// output. Shell and adb keep only their own command history store.
+    pub fn ui_state(&self) -> aemu_core::DeviceUiState {
+        aemu_core::DeviceUiState {
+            version: aemu_core::UI_STATE_VERSION,
+            window: aemu_core::WindowUi {
+                tab: Some(format!("{:?}", self.last)),
+            },
+            traffic: self.traffic.ui_state(),
+            logcat: self.logcat.ui_state(),
+            apps: self.apps.ui_state(),
+            processes: self.processes.ui_state(),
+            files: self.files.ui_state(),
+        }
+    }
+
+    /// Takes back the device's saved view settings (the window opens). A
+    /// tab that is unknown or not available on `device` stays the default.
+    pub fn restore_ui(&mut self, s: &aemu_core::DeviceUiState, device: DeviceKind) {
+        if let Some(tab) = named(&PanelKind::ALL, s.window.tab.as_deref())
+            .filter(|k| panel_availability(*k, device).is_ok())
+        {
+            self.last = tab;
+        }
+        self.traffic.restore_ui(&s.traffic);
+        self.logcat.restore_ui(&s.logcat);
+        self.apps.restore_ui(&s.apps);
+        self.processes.restore_ui(&s.processes);
+        self.files.restore_ui(&s.files);
+    }
+
     /// Opens the panel on its last tab, or closes it.
     pub fn toggle(&mut self) {
         // A list's keyboard goes with the panel.

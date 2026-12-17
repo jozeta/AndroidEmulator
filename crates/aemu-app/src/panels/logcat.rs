@@ -129,6 +129,44 @@ pub struct LogcatView {
 }
 
 impl LogcatView {
+    /// The choices kept for the device (see `aemu_core::ui_state`); the
+    /// pause and the lines are not choices.
+    pub fn ui_state(&self) -> aemu_core::LogcatUi {
+        aemu_core::LogcatUi {
+            query: self.active.filter.query_text.clone(),
+            level: Some(self.active.filter.min_level.as_char().to_string()),
+            wrap: self.wrap,
+            buffers: self
+                .buffers
+                .iter()
+                .map(|b| b.as_arg().to_string())
+                .collect(),
+        }
+    }
+
+    /// Takes back the kept choices (the window opens, before Logcat
+    /// starts); an unknown level or buffer is left out.
+    pub fn restore_ui(&mut self, s: &aemu_core::LogcatUi) {
+        self.set_query(&s.query);
+        if let Some(level) = s
+            .level
+            .as_deref()
+            .and_then(|l| l.chars().next())
+            .and_then(LogLevel::from_char)
+        {
+            self.active.filter.min_level = level;
+        }
+        self.wrap = s.wrap;
+        let mut buffers: Vec<LogBufferKind> = Vec::new();
+        for b in s.buffers.iter().filter_map(|b| LogBufferKind::from_arg(b)) {
+            if BUFFER_CHOICES.iter().any(|(k, _)| *k == b) && !buffers.contains(&b) {
+                buffers.push(b);
+            }
+        }
+        self.buffers = buffers;
+        self.refresh_filter();
+    }
+
     /// Lines from the device: dropped while an old stream's last ones come in.
     pub fn lines_arrived(&mut self, lines: Vec<LogLine>) {
         if !self.replacing {

@@ -62,6 +62,20 @@ pub struct AppsView {
 }
 
 impl AppsView {
+    /// The choices kept for the device (see `aemu_core::ui_state`).
+    pub fn ui_state(&self) -> aemu_core::AppsUi {
+        aemu_core::AppsUi {
+            filter: self.filter.clone(),
+            include_system: self.include_system,
+        }
+    }
+
+    /// Takes back the kept choices (the window opens).
+    pub fn restore_ui(&mut self, s: &aemu_core::AppsUi) {
+        self.filter.clone_from(&s.filter);
+        self.include_system = s.include_system;
+    }
+
     /// The apps whose package contains the filter (case-insensitive).
     pub fn visible(&self) -> Vec<&PackageInfo> {
         let filter = self.filter.trim().to_lowercase();

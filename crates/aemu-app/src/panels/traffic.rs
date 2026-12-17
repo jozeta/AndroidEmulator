@@ -1141,6 +1141,9 @@ pub struct TrafficView {
     /// The settings' choices last taken in (taken in again only when they
     /// change: the tab's own changes come back the same).
     prefs_in: Option<TrafficPrefs>,
+    /// The columns and the Filters panel came from this device's own saved
+    /// view settings: the settings' (shared) choices no longer replace them.
+    device_prefs: bool,
     /// A Filters text field being typed in, and its text (kept as typed;
     /// the query gets it trimmed).
     editing: Option<(&'static str, String)>,
@@ -1366,6 +1369,7 @@ impl Default for TrafficView {
             shown: None,
             prefs: TrafficPrefs::default(),
             prefs_in: None,
+            device_prefs: false,
             editing: None,
             units: [Unit::B; 4],
             source: None,
@@ -1771,7 +1775,100 @@ impl TrafficView {
             return;
         }
         self.prefs_in = Some(prefs.clone());
-        self.prefs = prefs.clone();
+        // A device with its own saved choices keeps them; the settings'
+        // are what a device without them starts with.
+        if !self.device_prefs {
+            self.prefs = prefs.clone();
+        }
+    }
+
+    /// The choices kept for the device (see `aemu_core::ui_state`): the
+    /// view, the filter, the columns turned off, the sort and the layout.
+    ///
+    /// Never kept, by owner decision (binding): whether Intercept or the
+    /// Match & Replace rules are on (both start off every run), Remove
+    /// HSTS (per device, never saved), the Repeater tabs (memory only), and
+    /// no flow data, bodies or selections.
+    pub fn ui_state(&self) -> aemu_core::TrafficUi {
+        let on = self.columns_on();
+        let hidden = (0..COLUMN_NAMES.len())
+            .filter(|i| !on.contains(i))
+            .map(|i| COLUMN_NAMES[i].to_string())
+            .collect();
+        // Compare is a passing view: it comes back as Flows.
+        let view = TrafficMode::SHOWN
+            .contains(&self.mode)
+            .then(|| format!("{:?}", self.mode));
+        aemu_core::TrafficUi {
+            view,
+            query: Some(self.query_text.clone()),
+            filters_open: Some(self.prefs.filters_open),
+            hidden_columns: Some(hidden),
+            sort: Some(format!("{:?}", self.sort.0)),
+            sort_descending: self.sort.1,
+            all_devices: self.all_devices,
+            split: Some(self.split),
+            inspector_tab: Some(format!("{:?}", self.inspector.tab)),
+            inspector_side: Some(format!("{:?}", self.inspector.side)),
+            findings_by_category: self.findings_view.by_category(),
+            map_find: self.endpoints_view.find_text().to_owned(),
+            timeline_app: self.timeline.picked.clone(),
+        }
+    }
+
+    /// Takes back the kept choices (the window opens). What no longer
+    /// applies (a view, sort, tab or column this version doesn't have, an
+    /// app name that isn't one) quietly stays the default; a column this
+    /// version added shows.
+    pub fn restore_ui(&mut self, s: &aemu_core::TrafficUi) {
+        if let Some(m) = super::named(&TrafficMode::SHOWN, s.view.as_deref()) {
+            self.set_mode(m);
+        }
+        if let Some(q) = &s.query {
+            self.set_query(q);
+        }
+        if let Some(hidden) = &s.hidden_columns {
+            // Stored as the settings store them: the hidden ones, known
+            // names only, never all of them.
+            let off: Vec<String> = COLUMN_NAMES
+                .iter()
+                .filter(|n| hidden.iter().any(|h| h == *n))
+                .map(|n| format!("{HIDDEN_PREFIX}{n}"))
+                .collect();
+            self.prefs.columns = (!off.is_empty() && off.len() < COLUMN_NAMES.len()).then_some(off);
+            self.device_prefs = true;
+        }
+        if let Some(open) = s.filters_open {
+            self.prefs.filters_open = open;
+            self.device_prefs = true;
+        }
+        let keys: Vec<SortKey> = SORT_KEYS.iter().flatten().copied().collect();
+        if let Some(key) = super::named(&keys, s.sort.as_deref()) {
+            self.sort = (key, s.sort_descending);
+        }
+        self.all_devices = s.all_devices;
+        if let Some(split) = s.split.filter(|x| x.is_finite()) {
+            self.split = split.clamp(MIN_SPLIT, MAX_SPLIT);
+        }
+        if let Some(tab) = super::named(
+            &super::inspector::InspectTab::ALL,
+            s.inspector_tab.as_deref(),
+        ) {
+            self.inspector.tab = tab;
+        }
+        if let Some(side) = super::named(
+            &[Side::Request, Side::Response],
+            s.inspector_side.as_deref(),
+        ) {
+            self.inspector.side = side;
+        }
+        self.findings_view.set_by_category(s.findings_by_category);
+        self.endpoints_view.set_find_text(&s.map_find);
+        self.timeline.picked = s
+            .timeline_app
+            .as_deref()
+            .and_then(super::timeline::filter_app)
+            .map(str::to_owned);
     }
 
     /// Whether the Filters panel is open.

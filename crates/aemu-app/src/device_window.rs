@@ -619,6 +619,9 @@ pub struct WindowState {
     /// A drag of the grip on the panel's edge: where the pointer was and
     /// how wide the panel was when it began.
     grip: Option<(f32, f32)>,
+    /// Saves the device's view settings a second after they change, and
+    /// at once when the window closes; `None` in tests without a store.
+    ui_saver: Option<aemu_core::UiStateSaver>,
 }
 
 /// The panel's contents sliding in from behind the toolbar.
@@ -728,6 +731,7 @@ impl DeviceWindow {
                 resize_locked: false,
                 panel_dirty: None,
                 grip: None,
+                ui_saver: None,
             })),
         }
     }
@@ -783,6 +787,25 @@ impl DeviceWindow {
 
     pub fn is_closed(&self) -> bool {
         lock(&self.state).closed
+    }
+
+    /// Restores the device's saved view settings from `store` and saves
+    /// them there as they change.
+    pub fn with_ui_store(self, store: aemu_core::UiStateStore) -> Self {
+        {
+            let mut st = lock(&self.state);
+            let (saver, saved) = aemu_core::UiStateSaver::open(store, &self.id);
+            let kind = st.device.kind;
+            st.tools.restore_ui(&saved, kind);
+            st.ui_saver = Some(saver);
+        }
+        self
+    }
+
+    /// Writes a waiting change of the view settings now (the window goes
+    /// away, the app quits).
+    pub fn flush_ui_state(&self) {
+        flush_ui(&mut lock(&self.state));
     }
 
     /// The saved log queries, for the Logcat tab's menu.
@@ -1018,6 +1041,14 @@ impl DeviceWindow {
     }
 }
 
+impl Drop for DeviceWindow {
+    /// The last change of the view settings is written however the window
+    /// goes (closed, its device deleted, the app quitting).
+    fn drop(&mut self) {
+        self.flush_ui_state();
+    }
+}
+
 /// Takes `frame` for the next upload unless it is the one taken last.
 fn accept_frame(st: &mut WindowState, frame: Arc<Frame>) {
     if st.taken.as_ref().is_some_and(|t| Arc::ptr_eq(t, &frame)) {
@@ -1043,6 +1074,7 @@ fn window_ui(
     }
     st.native_ok = aemu_platform::window::can_animate(&st.title);
     draw(ui, id, &mut st, out);
+    save_ui(ui.ctx(), &mut st);
     let pick = st.pending_pick.take().or_else(|| st.tools.pick.take());
     let animation = st.pending_animation.take();
     let title = st.title.clone();
@@ -1055,7 +1087,31 @@ fn window_ui(
     pick
 }
 
+/// Hands the view settings to the saver; the window wakes up when a
+/// waiting change is due.
+fn save_ui(ctx: &Context, st: &mut WindowState) {
+    if st.ui_saver.is_none() || st.closed {
+        return;
+    }
+    let state = st.tools.ui_state();
+    if let Some(saver) = &mut st.ui_saver
+        && let Some(due) = saver.update(&state, std::time::Instant::now())
+    {
+        ctx.request_repaint_after(due);
+    }
+}
+
+/// Writes the view settings as they are now, if they changed.
+fn flush_ui(st: &mut WindowState) {
+    let state = st.tools.ui_state();
+    if let Some(saver) = &mut st.ui_saver {
+        saver.update(&state, std::time::Instant::now());
+        saver.flush();
+    }
+}
+
 fn close_window(ctx: &Context, st: &mut WindowState) {
+    flush_ui(st);
     st.closed = true;
     ctx.request_repaint_of(ViewportId::ROOT);
 }
@@ -3445,6 +3501,119 @@ mod tests {
         w.push_frame(Arc::new(frame));
         pass(ctx, &w, vec![]);
         w
+    }
+
+    /// A running window of device `d` that keeps its view settings in
+    /// `store`.
+    fn stored_window(ctx: &Context, store: aemu_core::UiStateStore) -> DeviceWindow {
+        let w = DeviceWindow::new(device("d", RunState::Running), None).with_ui_store(store);
+        let frame = Frame::validated(360, 800, 1, vec![0; 360 * 800 * 3]).expect("frame");
+        w.push_frame(Arc::new(frame));
+        pass(ctx, &w, vec![]);
+        w
+    }
+
+    #[test]
+    fn traffic_query_and_columns_restore_on_reopen() {
+        use crate::panels::traffic::{COLUMN_NAMES, TrafficMode};
+        let dir = tempfile::tempdir().expect("dir");
+        let store = aemu_core::UiStateStore::new(dir.path());
+        let file = store.path_for("d").expect("name");
+        let device_col = COLUMN_NAMES
+            .iter()
+            .position(|n| *n == "device")
+            .expect("col");
+        {
+            let ctx = Context::default();
+            let w = stored_window(&ctx, store.clone());
+            w.open_panel(PanelKind::Traffic);
+            pass(&ctx, &w, vec![]);
+            {
+                let mut st = lock(&w.state);
+                let t = &mut st.tools.traffic;
+                t.set_query("host:a.test");
+                t.set_column(device_col, false, &mut vec![]);
+                t.set_mode(TrafficMode::Findings);
+                // Switched on in this run: never saved.
+                t.intercept.on = true;
+                t.rules.on = true;
+            }
+            save_ui(&ctx, &mut lock(&w.state));
+            assert!(lock(&w.state).ui_saver.as_ref().unwrap().is_pending());
+            assert!(!file.exists(), "a change waits a second");
+            // The window goes: the change is written at once.
+        }
+        assert!(file.exists());
+        let text = std::fs::read_to_string(&file).expect("file");
+        assert!(
+            !text.contains("intercept") && !text.contains("rules"),
+            "{text}"
+        );
+        let ctx = Context::default();
+        let w = stored_window(&ctx, store.clone());
+        {
+            let st = lock(&w.state);
+            assert_eq!(st.tools.last, PanelKind::Traffic);
+            let t = &st.tools.traffic;
+            assert_eq!(t.query_text(), "host:a.test");
+            assert!(!t.columns_on().contains(&device_col));
+            assert_eq!(t.columns_on().len(), COLUMN_NAMES.len() - 1);
+            assert_eq!(t.mode(), TrafficMode::Findings);
+            assert!(!t.intercept.on, "Intercept starts off every run");
+            assert!(!t.rules.on, "the rules switch starts off every run");
+        }
+        // The settings' shared columns don't replace the device's own.
+        w.set_traffic_prefs(&aemu_core::TrafficPrefs {
+            columns: Some(vec!["time".into()]),
+            filters_open: true,
+        });
+        assert_eq!(
+            lock(&w.state).tools.traffic.columns_on().len(),
+            COLUMN_NAMES.len() - 1
+        );
+        // Drawn as restored.
+        w.open_panel(PanelKind::Traffic);
+        pass(&ctx, &w, vec![]);
+        assert_eq!(lock(&w.state).tools.traffic.query_text(), "host:a.test");
+    }
+
+    #[test]
+    fn new_columns_show_for_a_device_saved_earlier() {
+        use crate::panels::traffic::COLUMN_NAMES;
+        let dir = tempfile::tempdir().expect("dir");
+        let store = aemu_core::UiStateStore::new(dir.path());
+        // Saved by an earlier version, which knew fewer columns (and one
+        // that is gone now) and hid two of them.
+        std::fs::create_dir_all(dir.path().join("ui")).expect("dir");
+        std::fs::write(
+            store.path_for("d").expect("name"),
+            r#"{"version": 1, "window": {"tab": "Gone"},
+                "traffic": {"hidden_columns": ["device", "proto", "retired"],
+                            "view": "Gone", "sort": "Gone", "inspector_tab": "Gone"}}"#,
+        )
+        .expect("write");
+        let ctx = Context::default();
+        let w = stored_window(&ctx, store);
+        let st = lock(&w.state);
+        let on: Vec<&str> = st
+            .tools
+            .traffic
+            .columns_on()
+            .into_iter()
+            .map(|i| COLUMN_NAMES[i])
+            .collect();
+        let want: Vec<&str> = COLUMN_NAMES
+            .iter()
+            .copied()
+            .filter(|n| *n != "device" && *n != "proto")
+            .collect();
+        assert_eq!(on, want, "every column it didn't hide shows");
+        // What no longer exists falls back to the defaults.
+        assert_eq!(st.tools.last, Tools::default().last);
+        assert_eq!(
+            st.tools.traffic.mode(),
+            crate::panels::traffic::TrafficMode::Flows
+        );
     }
 
     #[test]

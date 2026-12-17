@@ -346,6 +346,16 @@ pub struct FindingsView {
 }
 
 impl FindingsView {
+    /// Whether the Technologies table is sorted by category (kept per
+    /// device).
+    pub fn by_category(&self) -> bool {
+        self.tech_by_category
+    }
+
+    pub fn set_by_category(&mut self, on: bool) {
+        self.tech_by_category = on;
+    }
+
     /// The groups for `snap` on the `rows` of `device` (or every device)
     /// that the Flows filter `filter` keeps; made again only when the
     /// snapshot (`version`), the rows (`rows_version`), the scope or the

@@ -108,6 +108,8 @@ pub struct App {
     library_hidden: bool,
     /// Keys live in memory (a debug build with `AEMU_KEYSTORE=memory`).
     memory_keystore: bool,
+    /// Each device's view settings (`<data>/ui/<id>.json`).
+    ui_store: aemu_core::UiStateStore,
 }
 
 /// The keystore the core gets: owner-only files in `keys_dir`, in front of
@@ -188,6 +190,7 @@ impl App {
             keystore: Some(make_keystore(choice, &paths.keys)),
             ..aemu_core::CoreOptions::default()
         };
+        let ui_store = aemu_core::UiStateStore::new(&paths.root);
         let core = aemu_core::start_with(paths, core_waker(ctx), options);
         let mut app = App {
             core,
@@ -204,6 +207,7 @@ impl App {
             open_when_running: PendingOpens::default(),
             library_hidden: false,
             memory_keystore: choice == KeyStoreChoice::Memory,
+            ui_store,
         };
         app.send(Command::RefreshComponents);
         // The identities, for the devices' Certificate sections.
@@ -270,7 +274,8 @@ impl App {
             id.to_string(),
             DeviceWindow::new(device.clone(), monitor)
                 .with_panel_width(self.panel_width.clone())
-                .with_frames(std::sync::Arc::new(self.core.frames.clone())),
+                .with_frames(std::sync::Arc::new(self.core.frames.clone()))
+                .with_ui_store(self.ui_store.clone()),
         );
     }
 
@@ -394,6 +399,7 @@ impl App {
                 ctx.request_repaint_of(w.viewport());
             }
             if !keep {
+                w.flush_ui_state();
                 // A gone core is reported elsewhere.
                 let _ = commands.send(Command::CloseStream(id.clone()));
                 // Ends the window's logcat and shell sessions.
@@ -429,6 +435,9 @@ impl App {
     }
 
     fn request_quit(&mut self, ctx: &egui::Context) {
+        for w in self.windows.values() {
+            w.flush_ui_state();
+        }
         let now = ctx.input(|i| i.time);
         if self.state.quit.request(now) {
             self.send(Command::Quit);

@@ -279,6 +279,15 @@ pub struct EndpointsView {
 }
 
 impl EndpointsView {
+    /// The "Find a path" text (kept per device).
+    pub fn find_text(&self) -> &str {
+        &self.find
+    }
+
+    pub fn set_find_text(&mut self, text: &str) {
+        self.find = text.to_owned();
+    }
+
     /// The map for `scope` and `data` (a number that changes whenever the
     /// rows or the findings do). Built again only when `data` changed and a
     /// second has passed since the last build, or at once when the scope
