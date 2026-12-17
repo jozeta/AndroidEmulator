@@ -1,0 +1,165 @@
+//! The JavaScript we inject with `frida-inject`, packed into Frida's
+//! multi-module package format. Frida 17 no longer bundles the Java bridge,
+//! so every script carries the vendored, unmodified `frida-java-bridge`
+//! (`js/vendor/frida-java-bridge`, see its `VERSION`) and our `buffer` shim.
+//! Everything is compiled in with `include_str!`: nothing is downloaded,
+//! built by a JS tool or evaluated from elsewhere.
+//!
+//! The format is what frida-gum's `gumquickscriptbackend.c` reads:
+//! `"📦\n"`, then one header line `"<size> <path>"` per asset (size in
+//! bytes) with a `"\n↻ <alias>"` line after it for each alias, then
+//! `"\n✄\n"` and the assets joined by `"\n✄\n"`. The first `.js` asset is
+//! the entry point. A trailing `"\n✄\n"` would start a second program, so
+//! there is none.
+
+use crate::trace::Preset;
+
+/// The vendored `frida-java-bridge` release.
+pub const BRIDGE_VERSION: &str = "7.1.0";
+
+/// One module of a package: its absolute path and its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsAsset {
+    pub path: &'static str,
+    pub source: &'static str,
+}
+
+/// Packs `entry` (first) and `modules` into one package. `aliases` are
+/// `(alias, path)` pairs; each alias is listed after the asset at `path`.
+/// Every input is one of our constants: a path or alias holding `\n`, or an
+/// alias naming no asset, panics in debug builds (tests).
+pub fn pack(entry: &JsAsset, modules: &[JsAsset], aliases: &[(&str, &str)]) -> String {
+    let assets: Vec<(&str, &str)> = std::iter::once(entry)
+        .chain(modules)
+        .map(|a| (a.path, a.source))
+        .collect();
+    pack_sources(&assets, aliases)
+}
+
+/// [`pack`] over `(path, source)` pairs, the first being the entry.
+fn pack_sources(assets: &[(&str, &str)], aliases: &[(&str, &str)]) -> String {
+    for (alias, path) in aliases {
+        debug_assert!(!alias.contains('\n'), "alias {alias:?} holds a newline");
+        debug_assert!(
+            assets.iter().any(|(p, _)| p == path),
+            "alias {alias:?} names no packed asset ({path})"
+        );
+    }
+    let mut out = String::from("📦\n");
+    for (i, (path, source)) in assets.iter().enumerate() {
+        debug_assert!(!path.contains('\n'), "path {path:?} holds a newline");
+        // frida-gum refuses an asset of size 0.
+        debug_assert!(!source.is_empty(), "{path} is empty");
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("{} {path}", source.len()));
+        for (alias, _) in aliases.iter().filter(|(_, p)| p == path) {
+            out.push_str("\n↻ ");
+            out.push_str(alias);
+        }
+    }
+    for (_, source) in assets {
+        out.push_str(DELIMITER);
+        out.push_str(source);
+    }
+    out
+}
+
+/// Separates the header from the first asset and each asset from the next.
+const DELIMITER: &str = "\n✄\n";
+
+macro_rules! js {
+    ($path:expr) => {
+        JsAsset {
+            path: concat!("/", $path),
+            source: include_str!(concat!("../js/", $path)),
+        }
+    };
+}
+
+macro_rules! bridge {
+    ($file:literal) => {
+        js!(concat!("vendor/frida-java-bridge/", $file))
+    };
+}
+
+const BRIDGE_ENTRY: &str = "/vendor/frida-java-bridge/index.js";
+const BUFFER_SHIM: &str = "/shim/buffer.js";
+
+/// The vendored bridge: `index.js` and every module of `lib/`.
+const BRIDGE: [JsAsset; 16] = [
+    bridge!("index.js"),
+    bridge!("lib/alloc.js"),
+    bridge!("lib/android.js"),
+    bridge!("lib/api.js"),
+    bridge!("lib/class-factory.js"),
+    bridge!("lib/class-model.js"),
+    bridge!("lib/env.js"),
+    bridge!("lib/jvm.js"),
+    bridge!("lib/jvmti.js"),
+    bridge!("lib/lru.js"),
+    bridge!("lib/machine-code.js"),
+    bridge!("lib/memoize.js"),
+    bridge!("lib/mkdex.js"),
+    bridge!("lib/result.js"),
+    bridge!("lib/types.js"),
+    bridge!("lib/vm.js"),
+];
+
+/// Bare names our scripts and the bridge import.
+const ALIASES: [(&str, &str); 2] = [("frida-java-bridge", BRIDGE_ENTRY), ("buffer", BUFFER_SHIM)];
+
+const UNPIN: JsAsset = js!("unpin.js");
+const COMMON: JsAsset = js!("trace/common.js");
+const BUFFER: JsAsset = js!("shim/buffer.js");
+
+/// The module of one preset (`/trace/<id>.js`).
+fn preset_asset(p: Preset) -> JsAsset {
+    match p {
+        Preset::Crypto => js!("trace/crypto.js"),
+        Preset::File => js!("trace/file.js"),
+        Preset::Network => js!("trace/network.js"),
+        Preset::Intents => js!("trace/intents.js"),
+        Preset::Prefs => js!("trace/prefs.js"),
+        Preset::WebView => js!("trace/webview.js"),
+    }
+}
+
+/// `first`, then the shared modules every package needs.
+fn with_runtime(first: &[JsAsset]) -> Vec<JsAsset> {
+    let mut modules = first.to_vec();
+    modules.extend(BRIDGE);
+    modules.push(BUFFER);
+    modules
+}
+
+/// The pinning bypass (`/unpin.js`) with everything it imports.
+pub fn unpin_bundle() -> String {
+    pack(&UNPIN, &with_runtime(&[COMMON]), &ALIASES)
+}
+
+/// A trace run hooking `presets` (each once, in [`Preset::ALL`] order). The
+/// entry `/trace/main.js` is generated: it imports `common.js` and the
+/// chosen preset modules and installs them.
+pub fn trace_bundle(presets: &[Preset]) -> String {
+    let chosen: Vec<Preset> = Preset::ALL
+        .into_iter()
+        .filter(|p| presets.contains(p))
+        .collect();
+    let mut main = String::from("import { start } from './common.js';\n");
+    for p in &chosen {
+        main.push_str(&format!("import {id} from './{id}.js';\n", id = p.id()));
+    }
+    let names: Vec<&str> = chosen.iter().map(|p| p.id()).collect();
+    main.push_str(&format!("start([{}]);\n", names.join(", ")));
+    let mut first = vec![COMMON];
+    first.extend(chosen.iter().map(|p| preset_asset(*p)));
+    let mut assets = vec![("/trace/main.js", main.as_str())];
+    assets.extend(with_runtime(&first).iter().map(|a| (a.path, a.source)));
+    pack_sources(&assets, &ALIASES)
+}
+
+#[cfg(test)]
+#[path = "bundle_tests.rs"]
+mod tests;

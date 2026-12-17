@@ -1,2 +1,4 @@
 # Vendored license texts are compiled in and hashed: keep their bytes on every checkout.
 crates/aemu-sdk/src/frida/COPYING -text
+# The vendored Java bridge is hashed in its VERSION file: keep its bytes on every checkout.
+crates/aemu-frida/js/vendor/** linguist-vendored -text

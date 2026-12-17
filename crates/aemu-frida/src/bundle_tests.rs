@@ -1,0 +1,654 @@
+use super::*;
+use crate::{InjectLine, ScriptEvent, parse_inject_line};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// One asset as frida-gum reads it back.
+#[derive(Debug)]
+struct Parsed {
+    name: String,
+    data: String,
+    aliases: Vec<String>,
+}
+
+/// Reads a package the way `gumquickscriptbackend.c` does, but strictly:
+/// sizes in bytes and above zero, each name and alias once, no NUL, no
+/// trailing delimiter (which would start a second program).
+fn parse_like_gum(pkg: &str) -> Result<Vec<Parsed>, String> {
+    const DELIM: &str = "\n✄\n";
+    let rest = pkg.strip_prefix("📦\n").ok_or("no package marker")?;
+    let header_end = rest.find(DELIM).ok_or("no delimiter")?;
+    let (header, mut body) = rest.split_at(header_end);
+    let mut out: Vec<Parsed> = Vec::new();
+    let mut sizes = Vec::new();
+    for line in header.split('\n') {
+        if let Some(alias) = line.strip_prefix("↻ ") {
+            out.last_mut()
+                .ok_or("alias first")?
+                .aliases
+                .push(alias.into());
+            continue;
+        }
+        let (size, name) = line.split_once(' ').ok_or(format!("bad line {line:?}"))?;
+        let size: usize = size.parse().map_err(|_| format!("bad size {line:?}"))?;
+        if size == 0 {
+            return Err(format!("empty asset {name}"));
+        }
+        sizes.push(size);
+        out.push(Parsed {
+            name: name.into(),
+            data: String::new(),
+            aliases: Vec::new(),
+        });
+    }
+    for (asset, size) in out.iter_mut().zip(sizes) {
+        body = body.strip_prefix(DELIM).ok_or("missing delimiter")?;
+        if body.len() < size || !body.is_char_boundary(size) {
+            return Err(format!("{} runs past the end", asset.name));
+        }
+        let (data, after) = body.split_at(size);
+        asset.data = data.into();
+        body = after;
+    }
+    if !body.is_empty() {
+        return Err(format!("trailing bytes: {:?}", body.get(..20)));
+    }
+    let mut seen = BTreeSet::new();
+    for a in &out {
+        if a.data.contains('\0') {
+            return Err(format!("NUL in {}", a.name));
+        }
+        for n in std::iter::once(&a.name).chain(&a.aliases) {
+            if !seen.insert(n.clone()) {
+                return Err(format!("{n} twice"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The module specifiers a source imports (`import … from '…'`,
+/// `export … from '…'`, `} from '…'` and `import '…'`).
+fn imports(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let t = line.trim_start();
+        let is_stmt = t.starts_with("import ")
+            || t.starts_with("import{")
+            || t.starts_with("export ")
+            || t.starts_with("} from ");
+        if !is_stmt {
+            continue;
+        }
+        let spec_start = t
+            .find(" from '")
+            .map(|i| i + " from '".len())
+            .or_else(|| t.find(" from \"").map(|i| i + " from \"".len()))
+            .or_else(|| t.strip_prefix("import '").map(|_| "import '".len()));
+        if let Some(start) = spec_start {
+            let rest = t.get(start..).unwrap_or_default();
+            if let Some(end) = rest.find(['\'', '"']) {
+                out.push(rest.get(..end).unwrap_or_default().to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// `gum_es_program_normalize_module_name`: bare names are looked up as they
+/// are; relative ones resolve against the importer's folder.
+fn normalize(base: &str, spec: &str) -> String {
+    if !spec.starts_with('.') {
+        return spec.to_owned();
+    }
+    let mut dir = base
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("")
+        .to_owned();
+    let mut cursor = spec;
+    loop {
+        if let Some(r) = cursor.strip_prefix("./") {
+            cursor = r;
+        } else if let Some(r) = cursor.strip_prefix("../") {
+            dir = dir
+                .rsplit_once('/')
+                .map(|(d, _)| d)
+                .unwrap_or("")
+                .to_owned();
+            cursor = r;
+        } else {
+            break;
+        }
+    }
+    format!("{dir}/{cursor}")
+}
+
+/// Parses `pkg`, checks that `entry` is first and that every import of
+/// every asset resolves to a packed path or alias. Returns the assets.
+fn check_package(pkg: &str, entry: &str) -> Vec<Parsed> {
+    let assets = match parse_like_gum(pkg) {
+        Ok(a) => a,
+        Err(e) => panic!("malformed package: {e}"),
+    };
+    assert_eq!(assets.first().map(|a| a.name.as_str()), Some(entry));
+    let names: BTreeSet<&str> = assets
+        .iter()
+        .flat_map(|a| std::iter::once(a.name.as_str()).chain(a.aliases.iter().map(String::as_str)))
+        .collect();
+    for a in &assets {
+        for spec in imports(&a.data) {
+            let target = normalize(&a.name, &spec);
+            assert!(
+                names.contains(target.as_str()),
+                "{} imports {spec:?} ({target}), which isn't packed",
+                a.name
+            );
+        }
+    }
+    assets
+}
+
+fn crate_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Every file under `dir`, as paths relative to it with `/`.
+fn files_under(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            panic!("can't read {}", d.display())
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(rel) = p.strip_prefix(dir) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Our own scripts (everything under `js/` but the vendored bridge).
+fn own_scripts() -> Vec<(String, String)> {
+    let js = crate_dir().join("js");
+    files_under(&js)
+        .into_iter()
+        .filter(|f| !f.starts_with("vendor/"))
+        .map(|f| {
+            let src = std::fs::read_to_string(js.join(&f)).unwrap_or_default();
+            (f, src)
+        })
+        .collect()
+}
+
+fn script(rel: &str) -> String {
+    let path = crate_dir().join("js").join(rel);
+    match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => panic!("{}: {e}", path.display()),
+    }
+}
+
+/// `src` without `//` line comments and `/* */` block comments (good enough
+/// for our own scripts, which hold no `//` inside strings).
+fn strip_comments(src: &str) -> String {
+    let mut out = String::new();
+    let mut rest = src;
+    while let Some(i) = rest.find("/*") {
+        out.push_str(rest.get(..i).unwrap_or_default());
+        rest = rest
+            .get(i..)
+            .and_then(|r| r.find("*/").map(|j| r.get(j + 2..).unwrap_or_default()))
+            .unwrap_or_default();
+    }
+    out.push_str(rest);
+    out.lines()
+        .map(|l| match l.find("//") {
+            Some(i) => l.get(..i).unwrap_or_default(),
+            None => l,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Where each `a[` (the hooked call's arguments) occurs in `src`: the text
+/// just before it, which must be one of `wrappers` (`"len("`, …).
+fn bare_arg_uses<'a>(src: &'a str, wrappers: &[&str]) -> Vec<&'a str> {
+    let mut bad = Vec::new();
+    for (i, _) in src.match_indices("a[") {
+        let before = src.get(..i).unwrap_or_default();
+        // An identifier ending in `a` (e.g. `data[`) isn't the arguments.
+        if before
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.')
+        {
+            continue;
+        }
+        if !wrappers.iter().any(|w| before.ends_with(w)) {
+            let from = i.saturating_sub(30);
+            bad.push(src.get(from..i + 6).unwrap_or_default());
+        }
+    }
+    bad
+}
+
+#[test]
+fn pack_matches_the_gum_format() {
+    let entry = JsAsset {
+        path: "/main.js",
+        source: "import x from 'dep';\nx();",
+    };
+    let dep = JsAsset {
+        path: "/node_modules/dep/index.js",
+        source: "export default () => 'é';",
+    };
+    // Sizes are bytes of UTF-8, not chars.
+    assert_eq!(dep.source.chars().count(), 25);
+    assert_eq!(dep.source.len(), 26);
+    let got = pack(&entry, &[dep], &[("dep", "/node_modules/dep/index.js")]);
+    let want = "📦\n\
+                25 /main.js\n\
+                26 /node_modules/dep/index.js\n\
+                ↻ dep\n\
+                ✄\n\
+                import x from 'dep';\nx();\n\
+                ✄\n\
+                export default () => 'é';";
+    assert_eq!(got, want);
+    let assets = check_package(&got, "/main.js");
+    assert_eq!(assets.len(), 2);
+    assert_eq!(assets.get(1).map(|a| a.data.as_str()), Some(dep.source));
+}
+
+#[test]
+fn pack_puts_aliases_after_their_asset() {
+    let a = JsAsset {
+        path: "/a.js",
+        source: "import 'b'; import 'c';",
+    };
+    let b = JsAsset {
+        path: "/lib/b.js",
+        source: "export const b = 1;",
+    };
+    let c = JsAsset {
+        path: "/lib/c.js",
+        source: "export const c = 2;",
+    };
+    let got = pack(
+        &a,
+        &[b, c],
+        &[("c", "/lib/c.js"), ("b", "/lib/b.js"), ("bee", "/lib/b.js")],
+    );
+    let header = got.split("\n✄\n").next().unwrap_or_default();
+    assert_eq!(
+        header,
+        "📦\n23 /a.js\n19 /lib/b.js\n↻ b\n↻ bee\n19 /lib/c.js\n↻ c"
+    );
+    let assets = check_package(&got, "/a.js");
+    let aliases: Vec<Vec<String>> = assets.iter().map(|a| a.aliases.clone()).collect();
+    assert_eq!(
+        aliases,
+        [vec![], vec!["b".to_owned(), "bee".into()], vec!["c".into()]]
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic]
+fn pack_refuses_a_newline_in_a_path() {
+    let a = JsAsset {
+        path: "/a\n.js",
+        source: "1",
+    };
+    let _ = pack(&a, &[], &[]);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic]
+fn pack_refuses_an_alias_without_its_asset() {
+    let a = JsAsset {
+        path: "/a.js",
+        source: "1",
+    };
+    let _ = pack(&a, &[], &[("x", "/nope.js")]);
+}
+
+#[test]
+fn unpin_bundle_entry_is_first_and_imports_resolve() {
+    let assets = check_package(&unpin_bundle(), "/unpin.js");
+    let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+    assert!(
+        names.contains(&"/vendor/frida-java-bridge/index.js"),
+        "{names:?}"
+    );
+    assert!(names.contains(&"/shim/buffer.js"), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("/trace/") && *n != "/trace/common.js")
+    );
+    // Every vendored bridge module is packed (none left out by mistake).
+    let lib = files_under(&crate_dir().join("js/vendor/frida-java-bridge"));
+    for f in lib.iter().filter(|f| f.ends_with(".js")) {
+        let path = format!("/vendor/frida-java-bridge/{f}");
+        assert!(names.contains(&path.as_str()), "{path} not packed");
+    }
+    // The packed sources are the files on disk, byte for byte.
+    for a in &assets {
+        let rel = a.name.trim_start_matches('/');
+        let disk = std::fs::read_to_string(crate_dir().join("js").join(rel)).unwrap_or_default();
+        assert_eq!(a.data, disk, "{}", a.name);
+    }
+    let unpin = assets.first().map(|a| a.data.as_str()).unwrap_or_default();
+    assert!(imports(unpin).contains(&"frida-java-bridge".to_owned()));
+}
+
+#[test]
+fn trace_bundle_holds_only_chosen_presets() {
+    let pkg = trace_bundle(&[Preset::Prefs, Preset::Crypto, Preset::Prefs]);
+    let assets = check_package(&pkg, "/trace/main.js");
+    let traces: Vec<&str> = assets
+        .iter()
+        .map(|a| a.name.as_str())
+        .filter(|n| n.starts_with("/trace/"))
+        .collect();
+    assert_eq!(
+        traces,
+        [
+            "/trace/main.js",
+            "/trace/common.js",
+            "/trace/crypto.js",
+            "/trace/prefs.js"
+        ]
+    );
+    assert!(!assets.iter().any(|a| a.name == "/unpin.js"));
+    let main = assets.first().map(|a| a.data.as_str()).unwrap_or_default();
+    assert_eq!(imports(main), ["./common.js", "./crypto.js", "./prefs.js"]);
+
+    // Every preset alone and all together pack and resolve.
+    for p in Preset::ALL {
+        let assets = check_package(&trace_bundle(&[p]), "/trace/main.js");
+        let want = format!("/trace/{}.js", p.id());
+        assert!(assets.iter().any(|a| a.name == want), "{want}");
+    }
+    let all = check_package(&trace_bundle(&Preset::ALL), "/trace/main.js");
+    assert_eq!(
+        all.iter().filter(|a| a.name.starts_with("/trace/")).count(),
+        2 + Preset::ALL.len()
+    );
+}
+
+#[test]
+fn bridge_files_match_version_manifest() {
+    let dir = crate_dir().join("js/vendor/frida-java-bridge");
+    let version = std::fs::read_to_string(dir.join("VERSION")).unwrap_or_default();
+    assert!(version.starts_with(&format!("frida-java-bridge {BRIDGE_VERSION}\n")));
+    assert!(
+        version.contains(&format!("tag: v{BRIDGE_VERSION} ")),
+        "{version}"
+    );
+    assert!(version.contains("commit: f9d1620947f926fa0f5c8ba2095666be74fb2e36\n"));
+    assert!(version.contains("commit date: 2026-11-16"));
+    assert!(version.contains("https://github.com/frida/frida-java-bridge"));
+    let package = std::fs::read_to_string(dir.join("package.json")).unwrap_or_default();
+    assert!(package.contains(&format!("\"version\": \"{BRIDGE_VERSION}\"")));
+
+    let mut listed = BTreeMap::new();
+    for line in version.lines() {
+        if let Some((hash, file)) = line.split_once("  ")
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            listed.insert(file.to_owned(), hash.to_owned());
+        }
+    }
+    let on_disk: Vec<String> = files_under(&dir)
+        .into_iter()
+        .filter(|f| f != "VERSION")
+        .collect();
+    assert_eq!(
+        listed.keys().cloned().collect::<Vec<_>>(),
+        on_disk,
+        "VERSION must list every vendored file"
+    );
+    for (file, want) in &listed {
+        let bytes = std::fs::read(dir.join(file)).unwrap_or_default();
+        let got = hex::encode(aws_lc_rs::digest::digest(
+            &aws_lc_rs::digest::SHA256,
+            &bytes,
+        ));
+        assert_eq!(&got, want, "{file} differs from the vendored release");
+    }
+}
+
+#[test]
+fn no_script_uses_register_class_or_eval() {
+    let scripts = own_scripts();
+    assert!(
+        scripts.len() >= 9,
+        "{:?}",
+        scripts.iter().map(|s| &s.0).collect::<Vec<_>>()
+    );
+    for (name, src) in &scripts {
+        let code = strip_comments(src);
+        for bad in ["registerClass", "eval(", "Function(", "console."] {
+            assert!(!code.contains(bad), "{name} uses {bad}");
+        }
+    }
+}
+
+#[test]
+fn crypto_preset_never_sends_key_bytes() {
+    let crypto = strip_comments(&script("trace/crypto.js"));
+    let common = strip_comments(&script("trace/common.js"));
+    // Nothing reads key, IV or data bytes.
+    for src in [&crypto, &common] {
+        for bad in [
+            "getEncoded",
+            "getIV",
+            "getIv",
+            "getParameters",
+            "readByteArray",
+            "hexdump",
+            "getKey(",
+        ] {
+            assert!(!src.contains(bad), "{bad}");
+        }
+    }
+    // Nothing turns values into text.
+    for bad in [
+        "toString",
+        "join(",
+        "JSON",
+        "Array.from",
+        "String(",
+        "+ ''",
+        "`",
+    ] {
+        assert!(!crypto.contains(bad), "crypto.js uses {bad}");
+    }
+    // Every argument of a hooked call is reduced to a name, a length, a
+    // number or a class name before it is sent.
+    let bad = bare_arg_uses(
+        &crypto,
+        &[
+            "len(",
+            "name(",
+            "num(",
+            "cls(",
+            "mode(",
+            "algOf(",
+            "remaining(",
+        ],
+    );
+    assert!(bad.is_empty(), "crypto.js sends raw arguments: {bad:?}");
+    // The object hooked is asked only for its algorithm or type.
+    for (i, _) in crypto.match_indices("self.") {
+        let at = crypto.get(i..).unwrap_or_default();
+        assert!(
+            at.starts_with("self.getAlgorithm()") || at.starts_with("self.getType()"),
+            "crypto.js reads {:?}",
+            at.get(..30)
+        );
+    }
+    // Return values are only lengths.
+    assert!(!crypto.contains("=> r"), "crypto.js returns a raw value");
+}
+
+#[test]
+fn prefs_and_network_presets_never_send_values() {
+    let prefs = strip_comments(&script("trace/prefs.js"));
+    // a[0] is the key (a name); every other argument is a value, sent only
+    // as its type and length.
+    let bad = bare_arg_uses(&prefs, &["name(", "shape("]);
+    assert!(bad.is_empty(), "prefs.js sends raw arguments: {bad:?}");
+    for (i, _) in prefs.match_indices("name(a[") {
+        let at = prefs.get(i..).unwrap_or_default();
+        assert!(
+            at.starts_with("name(a[0])"),
+            "prefs.js names a value: {:?}",
+            at.get(..12)
+        );
+    }
+    for bad in ["toString", "JSON", "String(", "`"] {
+        assert!(!prefs.contains(bad), "prefs.js uses {bad}");
+    }
+
+    let network = strip_comments(&script("trace/network.js"));
+    for bad in [
+        "toString",
+        "getQuery",
+        "getFile",
+        "getRef",
+        "query(",
+        "header",
+        "Header",
+        "body(",
+        "getRequestProperty",
+        "JSON",
+    ] {
+        assert!(!network.contains(bad), "network.js uses {bad}");
+    }
+
+    let intents = strip_comments(&script("trace/intents.js"));
+    for bad in [
+        "getStringExtra",
+        "get(",
+        "getString(",
+        "toUri",
+        "toString",
+        "getDataString",
+        "getPath",
+    ] {
+        assert!(!intents.contains(bad), "intents.js uses {bad}");
+    }
+}
+
+/// One line as `frida-inject` prints a `send(payload)`.
+fn sent(payload: &str) -> String {
+    format!(r#"{{"type":"send","payload":{payload}}}"#)
+}
+
+#[test]
+fn script_events_parse_on_the_host() {
+    // The shapes our scripts send, field for field.
+    let unpin = sent(
+        r#"{"aemu":1,"kind":"unpin","hooked":["com.android.org.conscrypt.TrustManagerImpl.verifyChain"],"missing":["okhttp3.CertificatePinner.check"]}"#,
+    );
+    assert_eq!(
+        parse_inject_line(&unpin),
+        InjectLine::Event(ScriptEvent::UnpinReady {
+            hooked: vec!["com.android.org.conscrypt.TrustManagerImpl.verifyChain".into()],
+            missing: vec!["okhttp3.CertificatePinner.check".into()],
+        })
+    );
+    let hit = sent(
+        r#"{"aemu":1,"kind":"hit","what":"okhttp3.CertificatePinner.check","host":"api.example.com"}"#,
+    );
+    assert_eq!(
+        parse_inject_line(&hit),
+        InjectLine::Event(ScriptEvent::Hit {
+            what: "okhttp3.CertificatePinner.check".into(),
+            host: Some("api.example.com".into()),
+        })
+    );
+    let hit_no_host = sent(
+        r#"{"aemu":1,"kind":"hit","what":"android.security.net.config.NetworkSecurityTrustManager.checkPins","host":null}"#,
+    );
+    assert!(matches!(
+        parse_inject_line(&hit_no_host),
+        InjectLine::Event(ScriptEvent::Hit { host: None, .. })
+    ));
+    let trace = sent(
+        r#"{"aemu":1,"kind":"trace","p":"crypto","api":"javax.crypto.Cipher.init","args":["AES/GCM/NoPadding","ENCRYPT_MODE","AES","javax.crypto.spec.GCMParameterSpec"],"ret":null,"tid":4242,"ts":1734400000123}"#,
+    );
+    let InjectLine::Event(ScriptEvent::Trace(t)) = parse_inject_line(&trace) else {
+        panic!("trace not parsed")
+    };
+    assert_eq!(t.preset, Preset::Crypto);
+    assert_eq!(t.api, "javax.crypto.Cipher.init");
+    assert_eq!(t.args.len(), 4);
+    assert_eq!(
+        (t.ret, t.thread, t.at_ms),
+        (None, Some(4242), 1_734_400_000_123)
+    );
+    let numbers = sent(
+        r#"{"aemu":1,"kind":"trace","p":"crypto","api":"javax.crypto.Cipher.doFinal","args":["AES/GCM/NoPadding",32],"ret":48,"tid":7,"ts":1}"#,
+    );
+    let InjectLine::Event(ScriptEvent::Trace(t)) = parse_inject_line(&numbers) else {
+        panic!("trace not parsed")
+    };
+    assert_eq!(
+        (t.args.get(1).map(String::as_str), t.ret.as_deref()),
+        (Some("32"), Some("48"))
+    );
+    let dropped = sent(r#"{"aemu":1,"kind":"dropped","n":37}"#);
+    assert_eq!(
+        parse_inject_line(&dropped),
+        InjectLine::Event(ScriptEvent::Dropped(37))
+    );
+
+    // The scripts send these kinds and fields.
+    let unpin_js = script("unpin.js");
+    for want in [
+        "kind: 'unpin'",
+        "hooked",
+        "missing",
+        "kind: 'hit'",
+        "what",
+        "host",
+    ] {
+        assert!(unpin_js.contains(want), "unpin.js lacks {want}");
+    }
+    let common = script("trace/common.js");
+    for want in [
+        "aemu: 1",
+        "kind: 'trace'",
+        "kind: 'dropped'",
+        "p:",
+        "api:",
+        "args:",
+        "ret:",
+        "tid:",
+        "ts:",
+        "n:",
+    ] {
+        assert!(common.contains(want), "common.js lacks {want}");
+    }
+    for p in Preset::ALL {
+        let src = script(&format!("trace/{}.js", p.id()));
+        assert!(
+            src.contains(&format!("'{}'", p.id())),
+            "{} doesn't name its preset",
+            p.id()
+        );
+    }
+}

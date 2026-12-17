@@ -1,0 +1,287 @@
+// Shared by the pinning bypass and the trace presets: the event channel to
+// the host, its rate cap, value reducers and hook placement.
+//
+// Events go only through send(): the host reads {"aemu": 1, "kind": …}
+// payloads. Nothing here logs to the console, because app values must
+// never reach the output as plain text. App values are reduced before they
+// are sent: names and short text are cut, byte arrays become their length,
+// other objects their class name.
+
+import Java from 'frida-java-bridge';
+
+const RATE_PER_SECOND = 200;
+const TEXT_MAX = 256;
+const API_MAX = 200;
+const MAX_ARGS = 8;
+const RETRY_MS = 500;
+const RETRY_FOR_MS = 10000;
+
+let windowStart = 0;
+let sentInWindow = 0;
+let dropped = 0;
+
+// Sends one event, at most RATE_PER_SECOND a second; the rest are counted
+// and reported as one `dropped` event a second.
+export function sendEvent (event) {
+  const now = Date.now();
+  if (now - windowStart >= 1000) {
+    windowStart = now;
+    sentInWindow = 0;
+  }
+  if (sentInWindow >= RATE_PER_SECOND) {
+    dropped++;
+    return;
+  }
+  sentInWindow++;
+  send(Object.assign({ aemu: 1 }, event));
+}
+
+// Sends an event outside the rate cap (for the one-off unpin report).
+export function sendReport (event) {
+  send(Object.assign({ aemu: 1 }, event));
+}
+
+setInterval(() => {
+  if (dropped > 0) {
+    const count = dropped;
+    dropped = 0;
+    send({ aemu: 1, kind: 'dropped', n: count });
+  }
+}, 1000);
+
+// `s` cut to `max` UTF-16 units, never ending in half a surrogate pair (the
+// host's JSON parser refuses a lone surrogate).
+export function cut (s, max = TEXT_MAX) {
+  if (s.length <= max) {
+    return s;
+  }
+  let end = max;
+  const last = s.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end--;
+  }
+  return s.substring(0, end);
+}
+
+// A string argument as text (cut); anything else as its class name.
+export function text (v) {
+  return (typeof v === 'string') ? cut(v) : cls(v);
+}
+
+// A name (algorithm, key, type): strings cut, numbers and booleans as they
+// are, objects as their class name. Never the contents of an array.
+export function name (v) {
+  if (typeof v === 'number' || typeof v === 'boolean') {
+    return v;
+  }
+  return text(v);
+}
+
+// The length of an array or string; null for anything else.
+export function len (v) {
+  if (v === null || v === undefined) {
+    return null;
+  }
+  return (typeof v.length === 'number') ? v.length : null;
+}
+
+// A number, or null.
+export function num (v) {
+  return (typeof v === 'number' && isFinite(v)) ? v : null;
+}
+
+// A boolean, or null.
+export function bool (v) {
+  return (typeof v === 'boolean') ? v : null;
+}
+
+// The class name of a Java object; the JS type of anything else.
+export function cls (v) {
+  if (v === null || v === undefined) {
+    return null;
+  }
+  if (typeof v === 'object' && typeof v.$className === 'string') {
+    return cut(v.$className);
+  }
+  return Array.isArray(v) ? 'array' : typeof v;
+}
+
+// A key's or parameter set's algorithm name; its class name without one.
+export function algOf (v) {
+  try {
+    return name(v.getAlgorithm());
+  } catch (e) {
+    return cls(v);
+  }
+}
+
+// A Java object known to be a String (a map key) as text.
+export function javaText (v) {
+  if (typeof v === 'string') {
+    return cut(v);
+  }
+  try {
+    return (cls(v) === 'java.lang.String') ? cut(v.toString()) : cls(v);
+  } catch (e) {
+    return null;
+  }
+}
+
+function safe (v) {
+  if (v === null || v === undefined) {
+    return null;
+  }
+  if (typeof v === 'string') {
+    return cut(v);
+  }
+  if (typeof v === 'number' || typeof v === 'boolean') {
+    return v;
+  }
+  return cls(v);
+}
+
+// Sends one trace event; every value is reduced again on the way out.
+export function trace (p, api, args, ret) {
+  sendEvent({
+    kind: 'trace',
+    p: p,
+    api: cut(api, API_MAX),
+    args: args.slice(0, MAX_ARGS).map(safe),
+    ret: safe(ret),
+    tid: Process.getCurrentThreadId(),
+    ts: Date.now()
+  });
+}
+
+// A hook spec that records each call of `cls.method` (every overload) as a
+// trace event. `describe(a, self, sig)` runs before the call and returns
+// the reduced arguments; `result(r)`, if given, reduces the return value.
+export function traced (p, className, method, describe, result) {
+  const api = className + '.' + (method === '$init' ? '<init>' : method);
+  return {
+    id: api,
+    cls: className,
+    method: method,
+    make: (ov) => {
+      const sig = ov.argumentTypes.map((t) => t.className);
+      return function (...a) {
+        let args;
+        try {
+          args = describe(a, this, sig);
+        } catch (e) {
+          args = [];
+        }
+        let r;
+        try {
+          r = ov.apply(this, a);
+        } catch (e) {
+          trace(p, api, args, 'threw');
+          throw e;
+        }
+        let ret = null;
+        if (result !== undefined) {
+          try {
+            ret = result(r);
+          } catch (e) {
+            ret = null;
+          }
+        }
+        trace(p, api, args, ret);
+        return r;
+      };
+    }
+  };
+}
+
+// The class in the app's class loader, else in any other loader; null.
+function findClass (className, loaders) {
+  try {
+    return Java.use(className);
+  } catch (e) {
+    // Not in the app's loader: try the others below.
+  }
+  for (const loader of loaders) {
+    try {
+      return Java.ClassFactory.get(loader).use(className);
+    } catch (e) {
+      // Not in this loader.
+    }
+  }
+  return null;
+}
+
+// Replaces every overload of the spec's method; true if any was replaced.
+function place (spec, loaders) {
+  const C = findClass(spec.cls, loaders);
+  if (C === null) {
+    return false;
+  }
+  const method = C[spec.method];
+  if (method === undefined || method === null || method.overloads === undefined) {
+    return false;
+  }
+  let placed = 0;
+  for (const ov of method.overloads) {
+    try {
+      ov.implementation = spec.make(ov);
+      placed++;
+    } catch (e) {
+      // This overload can't be replaced (abstract or native); skip it.
+    }
+  }
+  return placed > 0;
+}
+
+// Places every spec, each in its own try, and retries the missing ones
+// every RETRY_MS for RETRY_FOR_MS (classes the app loads later, searched
+// through every class loader). Then calls onDone(hooked, missing) once with
+// the spec ids.
+export function hookWhenLoaded (specs, onDone) {
+  let pending = specs.slice();
+  const hooked = [];
+  const started = Date.now();
+  function round () {
+    Java.perform(() => {
+      let loaders = [];
+      try {
+        loaders = Java.enumerateClassLoadersSync();
+      } catch (e) {
+        loaders = [];
+      }
+      const still = [];
+      for (const spec of pending) {
+        let ok = false;
+        try {
+          ok = place(spec, loaders);
+        } catch (e) {
+          ok = false;
+        }
+        if (ok) {
+          hooked.push(spec.id);
+        } else {
+          still.push(spec);
+        }
+      }
+      pending = still;
+      if (pending.length === 0 || Date.now() - started >= RETRY_FOR_MS) {
+        if (onDone !== undefined) {
+          onDone(hooked, pending.map((s) => s.id));
+        }
+      } else {
+        setTimeout(round, RETRY_MS);
+      }
+    });
+  }
+  round();
+}
+
+// Installs the chosen presets, each on its own.
+export function start (presets) {
+  for (const install of presets) {
+    try {
+      install();
+    } catch (e) {
+      // One preset failing leaves the others running.
+    }
+  }
+}

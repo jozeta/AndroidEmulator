@@ -15,11 +15,13 @@
 #![deny(clippy::indexing_slicing)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod bundle;
 mod device;
 mod output;
 mod text;
 mod trace;
 
+pub use bundle::{BRIDGE_VERSION, JsAsset, pack, trace_bundle, unpin_bundle};
 pub use device::{
     DEVICE_ROOT, INJECT_RUN_SH, INSTALL_CHECK_SH, InjectTarget, InstalledFile, PlanError,
     RUN_STOP_SH, RunId, SERVER_HEALTH_SH, SERVER_START_SH, SERVER_STOP_SH, ServerHealth,
