@@ -1808,7 +1808,7 @@ fn text_lines_marked(
                         _ => message_job(text, hits, &font, color, p),
                     };
                     if let Some(spans) = marks.and_then(|m| m.spans_of(i, text)) {
-                        paint_spans(&mut job, &spans, change_bg(p));
+                        paint_spans(&mut job, &spans, p);
                     }
                     let response = ui.add(Label::new(job).extend());
                     let secret = (!hits.is_empty()).then(|| {
@@ -1911,9 +1911,13 @@ fn marked_label(
         egui::FontSelection::Default,
         egui::Align::Center,
     );
+    // No spans, or none left (only words removed, or the change is past
+    // the cut): the whole line, as header and body lines are.
     let whole = 0..job.text.len();
-    let spans = spans.unwrap_or(std::slice::from_ref(&whole));
-    paint_spans(&mut job, spans, change_bg(p));
+    let spans = spans
+        .filter(|s| !s.is_empty())
+        .unwrap_or(std::slice::from_ref(&whole));
+    paint_spans(&mut job, spans, p);
     ui.add(Label::new(job).truncate())
         .on_hover_ui(|ui| change_tip(ui, c));
 }
@@ -1924,13 +1928,22 @@ pub fn change_bg(p: &theme::Palette) -> egui::Color32 {
     p.bg.lerp_to_gamma(p.bad, 0.42)
 }
 
-/// Puts `bg` behind the bytes of `job` in `spans` (ranges of its text),
-/// cutting its sections where a span starts or ends.
+/// The text colour on [`change_bg`]: the theme's plain text (syntax and
+/// secret colours don't read on red).
+pub fn change_text(p: &theme::Palette) -> egui::Color32 {
+    p.text
+}
+
+/// Puts the change background behind the bytes of `job` in `spans`
+/// (ranges of its text), cutting its sections where a span starts or ends.
+/// Text there takes [`change_text`]; a secret hit there (a part with its
+/// own background) keeps its marking as an amber underline.
 fn paint_spans(
     job: &mut egui::text::LayoutJob,
     spans: &[std::ops::Range<usize>],
-    bg: egui::Color32,
+    p: &theme::Palette,
 ) {
+    let (bg, fg) = (change_bg(p), change_text(p));
     if spans.is_empty() {
         return;
     }
@@ -1954,7 +1967,11 @@ fn paint_spans(
                 part.leading_space = 0.0;
             }
             if spans.iter().any(|x| x.start <= from && to <= x.end) {
+                if part.format.background != egui::Color32::TRANSPARENT {
+                    part.format.underline = egui::Stroke::new(2.0, p.warn);
+                }
                 part.format.background = bg;
+                part.format.color = fg;
             }
             out.push(part);
         }
@@ -4797,6 +4814,91 @@ mod tests {
             red.into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
             ["9", "3"]
         );
+    }
+
+    #[test]
+    fn request_line_with_only_removed_words_is_marked_whole() {
+        let line = "GET https://a.test/x HTTP/1.1";
+        assert!(changes::changed_spans("GET https://a.test/x?q=1 HTTP/1.1", line).is_empty());
+        let ctx = egui::Context::default();
+        let c = changes::Change::new(Some("GET /x?q=1"), Some("GET /x"));
+        let mut bg = egui::Color32::TRANSPARENT;
+        let mut output = ctx.run_ui(table::testing::input((600.0, 400.0), vec![]), |ui| {
+            let p = theme::palette_of(ui);
+            bg = change_bg(&p);
+            marked_label(ui, RichText::new(line).monospace(), &c, Some(&[]), &p);
+        });
+        output.textures_delta.clear();
+        let shapes: Vec<egui::Shape> = output.shapes.into_iter().map(|c| c.shape).collect();
+        let red: Vec<String> = red_of(&(shapes, bg)).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(red, [line], "marked whole");
+    }
+
+    /// The WCAG contrast ratio of two opaque colours.
+    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let lum = |c: egui::Color32| {
+            let ch = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.040_45 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    #[test]
+    fn secret_inside_red_span_keeps_contrast_and_marking() {
+        let was = "Authorization: Bearer abcdefghijklmnop0001";
+        let now = "Authorization: Bearer abcdefghijklmnop0002";
+        let hits = hits_of(now);
+        assert!(!hits.is_empty(), "a Bearer token is a secret hit");
+        let spans = changes::changed_spans(was, now);
+        assert_eq!(
+            spans.iter().map(|r| &now[r.clone()]).collect::<Vec<_>>(),
+            ["abcdefghijklmnop0002"]
+        );
+        let font = egui::FontId::monospace(12.0);
+        for p in [theme::DARK, theme::LIGHT] {
+            assert!(
+                contrast(change_text(&p), change_bg(&p)) >= 4.5,
+                "text on red"
+            );
+            let mut job = message_job(now, &hits, &font, p.text, &p);
+            paint_spans(&mut job, &spans, &p);
+            let red: Vec<_> = job
+                .sections
+                .iter()
+                .filter(|s| s.format.background == change_bg(&p))
+                .collect();
+            assert_eq!(red.len(), 1, "{:?}", job.sections);
+            let f = &red[0].format;
+            assert!(
+                contrast(f.color, f.background) >= 4.5,
+                "{:?} on {:?}",
+                f.color,
+                f.background
+            );
+            assert_eq!(
+                f.underline,
+                egui::Stroke::new(2.0, p.warn),
+                "still marked a secret"
+            );
+            // The rest of the hit keeps its amber look.
+            assert!(job.sections.iter().any(|s| s.format.background == p.warn));
+        }
+    }
+
+    #[test]
+    fn multibyte_words_get_their_own_spans() {
+        let (was, now) = ("naïve café 東京", "naïf café 大阪");
+        let spans = changes::changed_spans(was, now);
+        let parts: Vec<&str> = spans.iter().map(|r| &now[r.clone()]).collect();
+        assert_eq!(parts, ["naïf", "大阪"]);
     }
 
     #[test]

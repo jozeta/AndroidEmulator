@@ -1159,6 +1159,10 @@ pub struct TrafficView {
     version: u64,
     /// Rows were added since the table was last drawn.
     new_rows: bool,
+    /// The newest flow the table showed in its last pass: Auto scroll moves
+    /// only when the rows shown have a newer one (not for flows another
+    /// device, the filter or the hidden tunnels keep out).
+    newest_shown: Option<FlowId>,
     /// The rows in table order, and for which view.
     shown: Option<(ShownKey, Vec<usize>)>,
     /// The Traffic choices in use (columns, Filters panel).
@@ -1393,6 +1397,7 @@ impl Default for TrafficView {
             pulled: false,
             version: 0,
             new_rows: false,
+            newest_shown: None,
             shown: None,
             prefs: TrafficPrefs::default(),
             prefs_in: None,
@@ -2677,22 +2682,32 @@ impl TrafficView {
         self.auto_scrolls(FollowEnd::Top)
     }
 
+    /// The newest flow among the rows shown: its row (in `shown`) and id.
+    fn newest_of(&self, shown: &[usize]) -> Option<(usize, FlowId)> {
+        shown
+            .iter()
+            .enumerate()
+            .filter_map(|(row, &i)| self.rows.get(i).map(|r| (row, r.id)))
+            .max_by_key(|&(_, id)| id)
+    }
+
     /// The row (in `shown`) Auto scroll brings into view in this pass: the
     /// last with Time ascending, the first with Time descending, the newest
-    /// flow's with another sort.
+    /// flow's with another sort. Only when flows arrived and the rows shown
+    /// have a newer newest flow than the last pass showed.
     fn scroll_row(&self, shown: &[usize]) -> Option<usize> {
-        if !(self.new_rows && self.auto_scroll) || shown.is_empty() {
+        if !(self.new_rows && self.auto_scroll) {
             return None;
         }
-        match self.follow_end() {
-            FollowEnd::Bottom => Some(shown.len() - 1),
-            FollowEnd::Top => Some(0),
-            FollowEnd::InPlace => shown
-                .iter()
-                .enumerate()
-                .max_by_key(|&(_, &i)| self.rows[i].id)
-                .map(|(row, _)| row),
+        let (row, id) = self.newest_of(shown)?;
+        if self.newest_shown == Some(id) {
+            return None;
         }
+        Some(match self.follow_end() {
+            FollowEnd::Bottom => shown.len() - 1,
+            FollowEnd::Top => 0,
+            FollowEnd::InPlace => row,
+        })
     }
 
     /// The table showed the new rows.
@@ -4108,7 +4123,7 @@ impl TrafficView {
         }
     }
 
-    /// "Follow newest", at the right edge above the filter's ⓘ: checked,
+    /// "Auto scroll", at the right edge above the filter's ⓘ: checked,
     /// each time flows arrive the table scrolls so the newest is in view
     /// (the bottom with Time ascending, the top with Time descending, its
     /// row with another sort), also while the user browses. Scrolling by
@@ -4123,6 +4138,7 @@ impl TrafficView {
             if r.changed() && self.auto_scroll {
                 // Checked again: to the newest now.
                 self.new_rows = true;
+                self.newest_shown = None;
             }
         });
     }
@@ -4369,6 +4385,7 @@ impl TrafficView {
             self.click_row(shown, row, mods);
         }
         if !defer {
+            self.newest_shown = self.newest_of(shown).map(|(_, id)| id);
             self.drawn();
         }
         focus_ring(ui, t.rect, self.nav.focused);
@@ -5225,6 +5242,56 @@ mod tests {
             b.wheel(&mut v, over, 600.0);
             assert!(v.auto_scroll);
         }
+    }
+
+    /// Draws `v` browsed away from the newest (scrolled up), then a flow
+    /// `add` puts in the store arrives: the first host row drawn before and
+    /// after.
+    fn arrival_while_scrolled_up(
+        v: &mut TrafficView,
+        s: &FlowStore,
+        add: impl FnOnce(&FlowStore),
+    ) -> (String, String, Vec<(String, egui::Rect)>) {
+        v.pull(s, 1);
+        let mut b = Browse::new();
+        let texts = b.settle(v);
+        let over = at(&texts, "h110.test").center();
+        let texts = b.wheel(v, over, 600.0);
+        let before = first_row(&texts).0;
+        add(s);
+        v.pull(s, 1);
+        let texts = b.settle(v);
+        (before, first_row(&texts).0, texts)
+    }
+
+    #[test]
+    fn hidden_flow_does_not_scroll() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = many_hosts(&dir);
+        let mut v = TrafficView::default();
+        v.set_query("-host:zzz.test");
+        let (before, after, texts) = arrival_while_scrolled_up(&mut v, &s, |s| {
+            begin(s, "d", "zzz.test", 500);
+        });
+        assert_eq!(before, after, "the filter hides it: the table stays");
+        assert!(!has(&texts, "h119.test"));
+        // A shown one still moves it.
+        begin(&s, "d", "new.test", 501);
+        v.pull(&s, 1);
+        let texts = Browse::new().settle(&mut v);
+        assert!(has(&texts, "new.test"));
+    }
+
+    #[test]
+    fn other_device_flow_does_not_scroll() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = many_hosts(&dir);
+        let mut v = TrafficView::default();
+        let (before, after, texts) = arrival_while_scrolled_up(&mut v, &s, |s| {
+            begin(s, "other", "zzz.test", 500);
+        });
+        assert_eq!(before, after, "another device's flow: the table stays");
+        assert!(!has(&texts, "zzz.test") && !has(&texts, "h119.test"));
     }
 
     #[test]

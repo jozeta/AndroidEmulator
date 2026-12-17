@@ -394,7 +394,8 @@ out some of the columns that are on. Click a column title to sort by it (again: 
 right above the filter field's ⓘ, scrolls to the newest flow each time flows arrive (on by default):
 the bottom with Time ascending, the top with Time descending, the newest flow's row with any other
 sort. It does so while you browse too: only the scroll moves, never your selection or the
-inspector, and scrolling by hand doesn't turn it off. Uncheck the box and new flows never move the
+inspector, and scrolling by hand doesn't turn it off. Flows the list doesn't show (another
+device's, or ones your filter hides) never move it. Uncheck the box and new flows never move the
 list. The choice is kept per device. Click a row to select
 it, Shift-click for a range, ⌘-click (Ctrl-click on Windows) to add or remove one; the arrow keys
 move the selection once a row was clicked, and Escape gives the keyboard back to the device. The
@@ -630,7 +631,9 @@ works as a rule). Hold the pointer on it to see which side and who ("Request cha
 Intercept (request, response)" or "By rules or Remove HSTS (response)"). On an edited side, the
 Headers and Body tabs put a red background behind the text that changed, and only that: in a
 changed header (matched by name), body line or request line, the changed words (a line over 4 KiB
-is marked whole); an added header or line is red throughout; a removed one, which has no text left
+is marked whole, and so is a request line with words only removed); text on red is drawn in the
+plain text colour, and a secret there keeps an amber underline; an added header or line is red
+throughout; a removed one, which has no text left
 to colour, is a thin red bar in the gutter where it stood. The request line at the top is marked
 when its method or path changed. Hold the pointer on a highlight to
 see **Original:** and **Now:** (plain text, at most 2 KiB each, "… (cut)" beyond); the box goes when
