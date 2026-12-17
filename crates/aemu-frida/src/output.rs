@@ -1,0 +1,176 @@
+//! `frida-inject`'s output, one line at a time. `console.log` text comes
+//! out as plain text; `send(x)` as one JSON line `{"type":"send","payload":x}`;
+//! a script error as `{"type":"error","description":…,…}`.
+//!
+//! Only a send whose payload is an object with `"aemu": 1` and a known
+//! `kind` is an event; everything else is a log line, so text that merely
+//! looks like an event (from `console.log`, or an app string the script
+//! printed) never becomes one. A line longer than [`MAX_LINE`] is not
+//! parsed at all.
+
+use crate::text::{cut_bytes, cut_chars};
+use crate::trace::{Preset, TraceEvent};
+use serde_json::{Map, Value};
+
+/// Longest line parsed, in bytes; longer ones are log lines.
+pub const MAX_LINE: usize = 64 * 1024;
+/// Longest log line kept, in bytes.
+pub const LOG_MAX_BYTES: usize = 4 * 1024;
+/// Longest error description kept, in bytes.
+pub const ERROR_MAX_BYTES: usize = 1024;
+/// Most names in each list of an unpin report.
+const LIST_MAX: usize = 64;
+/// Longest name of a hook, in chars.
+const NAME_MAX_CHARS: usize = 200;
+/// Longest host name, in chars (DNS limit).
+const HOST_MAX_CHARS: usize = 253;
+/// Shown for a script error without a description.
+const ERROR_WITHOUT_TEXT: &str = "The script failed";
+
+/// One line of `frida-inject`'s output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InjectLine {
+    Event(ScriptEvent),
+    /// Plain text, at most [`LOG_MAX_BYTES`].
+    Log(String),
+    /// A script or Frida error, at most [`ERROR_MAX_BYTES`].
+    Error(String),
+}
+
+/// What our scripts send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptEvent {
+    /// The unpin script's hooks: placed and not found (once per run).
+    UnpinReady {
+        hooked: Vec<String>,
+        missing: Vec<String>,
+    },
+    /// A pinning check was bypassed.
+    Hit {
+        what: String,
+        host: Option<String>,
+    },
+    Trace(TraceEvent),
+    /// The script dropped this many events over its rate.
+    Dropped(u64),
+}
+
+/// Reads one output line (a trailing `\r` or `\n` is ignored). Never panics.
+pub fn parse_inject_line(line: &str) -> InjectLine {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let log = || InjectLine::Log(cut_bytes(line, LOG_MAX_BYTES).to_owned());
+    if line.len() > MAX_LINE || !line.starts_with('{') {
+        return log();
+    }
+    // serde_json refuses nesting deeper than 128, so hostile input can't
+    // exhaust the stack.
+    let Ok(Value::Object(msg)) = serde_json::from_str::<Value>(line) else {
+        return log();
+    };
+    match msg.get("type").and_then(Value::as_str) {
+        Some("send") => match msg.get("payload").and_then(event) {
+            Some(e) => InjectLine::Event(e),
+            None => log(),
+        },
+        Some("error") => {
+            let text = msg
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+                .unwrap_or(ERROR_WITHOUT_TEXT);
+            InjectLine::Error(cut_bytes(text, ERROR_MAX_BYTES).to_owned())
+        }
+        _ => log(),
+    }
+}
+
+/// A send payload as one of our events.
+fn event(payload: &Value) -> Option<ScriptEvent> {
+    let p = payload.as_object()?;
+    if p.get("aemu").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    match p.get("kind")?.as_str()? {
+        "unpin" => Some(ScriptEvent::UnpinReady {
+            hooked: names(p.get("hooked")?)?,
+            missing: names(p.get("missing")?)?,
+        }),
+        "hit" => Some(ScriptEvent::Hit {
+            what: cut_chars(p.get("what")?.as_str()?, NAME_MAX_CHARS),
+            host: match p.get("host") {
+                None | Some(Value::Null) => None,
+                Some(h) => Some(cut_chars(h.as_str()?, HOST_MAX_CHARS)),
+            },
+        }),
+        "dropped" => Some(ScriptEvent::Dropped(p.get("n")?.as_u64()?)),
+        "trace" => trace(p).map(ScriptEvent::Trace),
+        _ => None,
+    }
+}
+
+/// A list of strings, capped in count and length; `None` if it isn't one.
+fn names(v: &Value) -> Option<Vec<String>> {
+    let items = v.as_array()?;
+    let mut out = Vec::with_capacity(items.len().min(LIST_MAX));
+    for item in items {
+        let s = item.as_str()?;
+        if out.len() < LIST_MAX {
+            out.push(cut_chars(s, NAME_MAX_CHARS));
+        }
+    }
+    Some(out)
+}
+
+/// An argument or return value as text: strings as they are, anything else
+/// as compact JSON; cut later by `TraceEvent::capped`.
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => cut_chars(s, crate::trace::ARG_MAX_CHARS),
+        other => cut_chars(&other.to_string(), crate::trace::ARG_MAX_CHARS),
+    }
+}
+
+/// `{"kind":"trace","p":…,"api":…,"args":[…],"ret":…,"tid":…,"ts":…}`.
+fn trace(p: &Map<String, Value>) -> Option<TraceEvent> {
+    let preset = Preset::from_id(p.get("p")?.as_str()?)?;
+    let api = p.get("api")?.as_str()?;
+    let args = match p.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(a) => a
+            .as_array()?
+            .iter()
+            .take(crate::trace::MAX_ARGS)
+            .map(value_text)
+            .collect(),
+    };
+    let ret = match p.get("ret") {
+        None | Some(Value::Null) => None,
+        Some(r) => Some(value_text(r)),
+    };
+    let thread = p
+        .get("tid")
+        .and_then(Value::as_u64)
+        .and_then(|t| u32::try_from(t).ok());
+    let ts = p.get("ts")?;
+    let at_ms = ts.as_i64().or_else(|| {
+        ts.as_f64()
+            .filter(|f| f.is_finite() && f.abs() < 9.0e15)
+            // Checked above: within i64 and exact enough for ms.
+            .map(|f| f as i64)
+    })?;
+    Some(
+        TraceEvent {
+            at_ms,
+            preset,
+            api: api.to_owned(),
+            args,
+            ret,
+            thread,
+        }
+        .capped(),
+    )
+}
+
+#[cfg(test)]
+#[path = "output_tests.rs"]
+mod tests;
