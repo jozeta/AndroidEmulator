@@ -291,8 +291,8 @@ pub fn check_flow(
     ];
     let bodies = [(Side::Request, req_text), (Side::Response, res_text)];
 
-    // The collector keeps at most MAX_PER_KIND of each kind; the result is
-    // sorted by severity and cut to MAX_FINDINGS_PER_FLOW.
+    // The collector gathers every candidate, then sorts by severity and
+    // only then keeps MAX_PER_KIND of each kind and MAX_FINDINGS_PER_FLOW.
     for (side, headers) in sides {
         for h in headers.iter().take(MAX_HEADERS) {
             let value = String::from_utf8_lossy(&h.value);
@@ -429,19 +429,20 @@ fn compiled() -> &'static Compiled {
 }
 
 /// Gathers findings, each once.
+///
+/// Every candidate is kept until [`finish`](Self::finish), which sorts them
+/// by severity first, so a cap never drops a more severe finding for a
+/// less severe one found earlier. The candidates are bounded by the
+/// checks' own caps (headers, query parameters, JWTs, cookies, one per
+/// rule and place), a few thousand at most.
 #[derive(Default)]
 struct Collector {
     out: Vec<Finding>,
     seen: HashSet<Finding>,
-    per_kind: HashMap<FindingKind, usize>,
 }
 
 impl Collector {
     fn add(&mut self, kind: FindingKind, side: Side, at: Where, rule: &'static str) {
-        let count = self.per_kind.entry(kind).or_default();
-        if *count >= MAX_PER_KIND {
-            return;
-        }
         let f = Finding {
             kind,
             side,
@@ -449,15 +450,25 @@ impl Collector {
             rule,
         };
         if self.seen.insert(f.clone()) {
-            *count += 1;
             self.out.push(f);
         }
     }
 
+    /// The most severe first (a stable sort: equal severities keep the
+    /// order they were found in), at most [`MAX_PER_KIND`] per kind and
+    /// [`MAX_FINDINGS_PER_FLOW`] in all.
     fn finish(mut self) -> Vec<Finding> {
         self.out.sort_by_key(|f| std::cmp::Reverse(f.severity()));
-        self.out.truncate(MAX_FINDINGS_PER_FLOW);
+        let mut per_kind: HashMap<FindingKind, usize> = HashMap::new();
         self.out
+            .into_iter()
+            .filter(|f| {
+                let n = per_kind.entry(f.kind).or_default();
+                *n += 1;
+                *n <= MAX_PER_KIND
+            })
+            .take(MAX_FINDINGS_PER_FLOW)
+            .collect()
     }
 }
 
@@ -971,6 +982,37 @@ mod tests {
         );
         assert_eq!(f[0].severity(), Severity::High);
         assert_eq!(FindingKind::Secret.severity(), Severity::High);
+    }
+
+    #[test]
+    fn high_key_survives_many_info_secrets() {
+        // Info secrets in request headers are gathered before the High key
+        // in the response body; the key must still be kept.
+        let names: Vec<String> = (0..12).map(|i| format!("X-P{i}")).collect();
+        let req: Vec<(&str, &str)> = names
+            .iter()
+            .map(|n| (n.as_str(), "password=hunter2hunter2")) // secret-scan:allow
+            .collect();
+        let res = r#"{"k":"AKIAQWERTYUIOPASDFGH"}"#; // secret-scan:allow
+        let f = check(&https(&req, &[]), "", res);
+        assert_eq!(
+            secret(&f, Side::Response, Where::Body, "aws-key"),
+            Some(Severity::High),
+            "{f:?}"
+        );
+        assert_eq!(f[0].severity(), Severity::High);
+        let secrets = f.iter().filter(|x| x.kind == FindingKind::Secret).count();
+        assert_eq!(secrets, MAX_PER_KIND, "{f:?}");
+        // Equal severities keep the order they were found in.
+        let info: Vec<&Where> = f
+            .iter()
+            .filter(|x| x.kind == FindingKind::Secret && x.severity() == Severity::Info)
+            .map(|x| &x.at)
+            .collect();
+        let expected: Vec<Where> = (0..MAX_PER_KIND - 1)
+            .map(|i| Where::Header(format!("X-P{i}")))
+            .collect();
+        assert_eq!(info, expected.iter().collect::<Vec<_>>());
     }
 
     #[test]

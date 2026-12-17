@@ -181,7 +181,6 @@ pub fn scan(text: &str) -> Vec<SecretHit> {
     out
 }
 
-/// Cheap check: does any rule match the first 4 KiB of `text`? (See [`scan`]
 /// The id of every rule that matches anywhere in `text`, each once, in
 /// rule order. Unlike [`scan`] there is no length or hit cap: one pass of
 /// the compiled rule set, linear in the length of `text`.
@@ -194,6 +193,7 @@ pub fn rule_ids_in(text: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// Cheap check: does any rule match the first 4 KiB of `text`? (See [`scan`]
 /// for what lies beyond that.)
 pub fn has_secret(text: &str) -> bool {
     compiled().set.is_match(bounded(text))
