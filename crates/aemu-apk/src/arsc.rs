@@ -463,7 +463,9 @@ impl ResourceTable {
             },
             TYPE_INT_DEC => AttrValue::Int(i64::from(data as i32)),
             TYPE_INT_HEX => AttrValue::Int(i64::from(data)),
-            TYPE_INT_BOOLEAN => AttrValue::Bool(data != 0),
+            // aapt writes false as 0 and true as 0xffffffff; any other data
+            // stays as it is, since getInt returns the data itself.
+            TYPE_INT_BOOLEAN if data == 0 || data == u32::MAX => AttrValue::Bool(data != 0),
             kind => AttrValue::Other { kind, data },
         }
     }
@@ -851,7 +853,15 @@ pub(crate) mod tests {
         assert_eq!(info.all, vec![(STR, 0), (STR, 1)]);
         assert_eq!(t.typed((STR, 1)), AttrValue::Str("Mon appli".into()));
         assert_eq!(t.typed((REF, 7)), AttrValue::Ref(7));
-        assert_eq!(t.typed((0x12, 1)), AttrValue::Bool(true));
+        assert_eq!(t.typed((0x12, u32::MAX)), AttrValue::Bool(true));
+        // Other boolean data stays as it is (getInt returns it).
+        assert_eq!(
+            t.typed((0x12, 1)),
+            AttrValue::Other {
+                kind: 0x12,
+                data: 1
+            }
+        );
         assert_eq!(t.typed((0x11, 0xffff_ffff)), AttrValue::Int(0xffff_ffff));
         assert_eq!(
             t.typed((STR, 99)),

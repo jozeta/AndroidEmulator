@@ -263,7 +263,7 @@ mod tests {
     fn follows_twenty_references_and_null() {
         // 0: true; k (1..=21): a reference to k - 1; 22: @null; 23: a
         // reference to @null; 24: itself; 25: a missing entry.
-        let mut entries = vec![(BOOL, 1)];
+        let mut entries = vec![(BOOL, u32::MAX)];
         for k in 1..=21u32 {
             entries.push((REF, 0x7f01_0000 | (k - 1)));
         }
@@ -296,7 +296,10 @@ mod tests {
         // Entry 0: false by default, true in values-v23 (sdk 23 config).
         let t = parse_arsc(&config_table(
             0x02,
-            &[(0, vec![Some((BOOL, 0))]), (23, vec![Some((BOOL, 1))])],
+            &[
+                (0, vec![Some((BOOL, 0))]),
+                (23, vec![Some((BOOL, u32::MAX))]),
+            ],
         ))
         .unwrap();
         let r = Resolver::new(Some(&t));
@@ -317,7 +320,7 @@ mod tests {
 
     #[test]
     fn id_budget_bounds_the_work() {
-        let entries: Vec<(u8, u32)> = (0..2_000).map(|_| (BOOL, 1)).collect();
+        let entries: Vec<(u8, u32)> = (0..2_000).map(|_| (BOOL, u32::MAX)).collect();
         let t = parse_arsc(&typed_table(0x01, &[], &entries)).unwrap();
         let r = Resolver::new(Some(&t));
         for e in 0..MAX_IDS as u32 {

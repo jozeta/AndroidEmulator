@@ -475,7 +475,9 @@ impl Doc {
             TYPE_REFERENCE => AttrValue::Ref(data),
             TYPE_INT_DEC => AttrValue::Int(i64::from(data as i32)),
             TYPE_INT_HEX => AttrValue::Int(i64::from(data)),
-            TYPE_INT_BOOLEAN => AttrValue::Bool(data != 0),
+            // aapt writes false as 0 and true as 0xffffffff; any other data
+            // stays as it is, since getInt returns the data itself.
+            TYPE_INT_BOOLEAN if data == 0 || data == u32::MAX => AttrValue::Bool(data != 0),
             kind => AttrValue::Other { kind, data },
         };
         Ok(XmlAttr {
