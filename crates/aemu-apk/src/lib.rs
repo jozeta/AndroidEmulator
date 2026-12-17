@@ -8,12 +8,16 @@
 #![deny(clippy::indexing_slicing)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod apk;
+mod arsc;
 mod axml;
 mod bytes;
 mod strings;
 #[cfg(test)]
 pub(crate) mod testxml;
 
+pub use apk::{Apk, ApkEntry, PackageFacts, SigningSchemes, open_apk, package_facts};
+pub use arsc::{ResourceTable, parse_arsc};
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 
 /// Most strings one string pool may hold.
@@ -29,6 +33,16 @@ pub const MAX_ELEMENTS: usize = 200_000;
 pub const MAX_DEPTH: usize = 64;
 /// Most attributes on one element.
 pub const MAX_ATTRS: usize = 256;
+/// Largest APK file opened.
+pub const MAX_APK_BYTES: u64 = 1 << 30;
+/// Largest `AndroidManifest.xml` read from an APK.
+pub const MAX_MANIFEST_BYTES: usize = 8 << 20;
+/// Largest `resources.arsc` read and parsed.
+pub const MAX_ARSC_BYTES: usize = 64 << 20;
+/// Largest other binary XML resource (such as a network security config).
+pub const MAX_XML_RES_BYTES: usize = 1 << 20;
+/// Most entries in one APK's zip directory.
+pub const MAX_ZIP_ENTRIES: usize = 100_000;
 
 /// Why an APK or one of its parts couldn't be read. The texts name the part,
 /// so the user sees which one failed.

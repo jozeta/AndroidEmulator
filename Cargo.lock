@@ -159,7 +159,10 @@ dependencies = [
 name = "aemu-apk"
 version = "1.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "tempfile",
  "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]
