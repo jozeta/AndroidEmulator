@@ -78,7 +78,7 @@ pub use aemu_certs::{
 };
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
 /// Frida's device side as the UI sees it (from `aemu-frida`).
-pub use aemu_frida::{Preset, RunId, SERVER_ENDED, ServerHealth};
+pub use aemu_frida::{InjectTarget, Preset, RunId, SERVER_ENDED, ServerHealth, TraceEvent};
 pub use aemu_platform::{AccelStatus, AppPaths};
 /// The URL as the HAR "Export without credentials" writes it (for reports).
 pub use aemu_proxy::redacted_url;
@@ -141,8 +141,9 @@ pub use flowquery::{
 pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
 pub use frida::{
-    FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, RunView, SERVER_ACCESS_COPIED,
-    SecretText,
+    FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, HOST_LINES_PER_SECOND,
+    MAX_RUNS_PER_DEVICE, RunKind, RunState as FridaRunState, RunUpdate, RunView,
+    SERVER_ACCESS_COPIED, SecretText,
 };
 pub use h2view::{
     MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
@@ -538,6 +539,14 @@ pub enum Event {
     Frida {
         device: String,
         view: FridaView,
+    },
+    /// What injection run `run` on device `device` reported: its state, the
+    /// unpin report, hits, trace batches and its drop count. Plain, capped
+    /// text only.
+    FridaRun {
+        device: String,
+        run: RunId,
+        update: RunUpdate,
     },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.

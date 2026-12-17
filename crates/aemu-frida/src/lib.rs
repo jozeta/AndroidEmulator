@@ -24,12 +24,13 @@ mod trace;
 pub use bundle::{BRIDGE_VERSION, JsAsset, pack, trace_bundle, unpin_bundle};
 pub use device::{
     DEVICE_ROOT, INJECT_RUN_SH, INSTALL_CHECK_SH, InjectTarget, InstalledFile, PlanError,
-    RUN_LIST_SH, RUN_STOP_SH, RunId, SECURE_SH, SERVER_ENDED, SERVER_HEALTH_SH, SERVER_START_SH,
-    SERVER_STOP_SH, ServerHealth, ServerPlan, ServerToken, StopOutcome, inject_args,
-    install_check_args, parse_health, parse_install_check, parse_listening_ports, parse_run_list,
-    parse_secure, parse_start, parse_stop, run_list_args, run_script_path, run_stop_args,
-    secure_args, server_health_args, server_start_args, server_start_stdin, server_stop_args,
-    version_dir,
+    RUN_LIST_SH, RUN_SECURE_SH, RUN_STOP_SH, RUN_UNLINK_SH, RunId, SECURE_SH, SERVER_ENDED,
+    SERVER_HEALTH_SH, SERVER_START_SH, SERVER_STOP_SH, ServerHealth, ServerPlan, ServerToken,
+    StopOutcome, inject_args, inject_refusal, install_check_args, parse_health,
+    parse_install_check, parse_listening_ports, parse_run_file, parse_run_list, parse_secure,
+    parse_start, parse_stop, run_list_args, run_script_path, run_secure_args, run_stop_args,
+    run_unlink_args, secure_args, server_health_args, server_start_args, server_start_stdin,
+    server_stop_args, version_dir,
 };
 pub use output::{
     ERROR_MAX_BYTES, InjectLine, LOG_MAX_BYTES, MAX_LINE, ScriptEvent, parse_inject_line,

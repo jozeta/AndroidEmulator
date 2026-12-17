@@ -47,6 +47,12 @@ pub const SECURE_SH: &str = include_str!("../scripts/secure.sh");
 /// Lists the run ids that left files in `run/` (no values); see
 /// [`parse_run_list`].
 pub const RUN_LIST_SH: &str = include_str!("../scripts/run_list.sh");
+/// Makes a run's pushed script (`run/<id>.js`) root's own with mode 0600
+/// and checks it (`$1` run id); see [`parse_run_file`].
+pub const RUN_SECURE_SH: &str = include_str!("../scripts/run_secure.sh");
+/// Removes a run's script file only (`$1` run id), for a run whose stop
+/// found a foreign pid; see [`parse_run_file`].
+pub const RUN_UNLINK_SH: &str = include_str!("../scripts/run_unlink.sh");
 
 /// [`parse_health`]'s reason when the pid file names a process that has
 /// ended (for a server just started: most likely its port was taken).
@@ -493,10 +499,53 @@ pub fn inject_args(
     Ok(script_args(INJECT_RUN_SH, &[version, &id, flag, &value]))
 }
 
+/// The reason for one of [`INJECT_RUN_SH`]'s own refusals (the lines it
+/// prints before it runs `aemu-fi`); `None` for any other line. Our own
+/// text, never device text.
+pub fn inject_refusal(line: &str) -> Option<&'static str> {
+    match line.trim_end_matches('\r') {
+        "error arguments" => Some("The run's arguments were refused"),
+        "error root" => Some("The device doesn't give root to Frida"),
+        "error script" => Some("The run's script isn't on the device"),
+        "error missing" => Some("frida-inject isn't installed on the device"),
+        "error pid" => Some("The run's pid file could not be written"),
+        _ => None,
+    }
+}
+
 /// The `adb shell` arguments that stop one run on the device.
 pub fn run_stop_args(run: RunId) -> Vec<String> {
     let id = run.0.to_string();
     script_args(RUN_STOP_SH, &[&id])
+}
+
+/// The `adb shell` arguments that make a run's pushed script root's 0600.
+pub fn run_secure_args(run: RunId) -> Vec<String> {
+    let id = run.0.to_string();
+    script_args(RUN_SECURE_SH, &[&id])
+}
+
+/// The `adb shell` arguments that remove a run's script file only.
+pub fn run_unlink_args(run: RunId) -> Vec<String> {
+    let id = run.0.to_string();
+    script_args(RUN_UNLINK_SH, &[&id])
+}
+
+/// Reads [`RUN_SECURE_SH`]'s or [`RUN_UNLINK_SH`]'s output: exactly `ok`,
+/// or our own reason (never device text).
+pub fn parse_run_file(out: &str) -> Result<(), String> {
+    let mut it = lines(out);
+    let first = it.next().unwrap_or_default();
+    let reason = match first {
+        "ok" if it.next().is_none() => return Ok(()),
+        "error arguments" => "The script command's arguments were refused",
+        "error root" => "The device doesn't give root to Frida",
+        "error folder" => "Frida's folder on the device is unusable",
+        "error file" => "The run's script on the device is missing or not a plain file",
+        "error owner" => "The run's script on the device isn't root's own",
+        _ => "The script command printed something unexpected",
+    };
+    Err(reason.to_owned())
 }
 
 /// What [`SERVER_STOP_SH`] or [`RUN_STOP_SH`] did.

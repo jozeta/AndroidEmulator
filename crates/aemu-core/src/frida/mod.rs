@@ -16,6 +16,10 @@
 //! [`SecretText`] the app puts on the clipboard only), which is never shown
 //! or logged. Errors and events carry our own text, never script output.
 
+mod runs;
+
+pub use runs::{HOST_LINES_PER_SECOND, MAX_RUNS_PER_DEVICE, RunKind, RunState, RunUpdate, RunView};
+
 use crate::state::{SharedCore, uerr};
 use crate::tools::Target;
 use crate::{Event, devices};
@@ -31,7 +35,7 @@ use aemu_sdk::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -110,13 +114,6 @@ impl FridaCommand {
     }
 }
 
-/// One injection run on a device (filled in by the runs).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunView {
-    pub run: RunId,
-    pub package: String,
-}
-
 /// Frida on one device, as the UI shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FridaView {
@@ -137,8 +134,10 @@ pub(crate) struct Frida {
     devices: Mutex<HashMap<String, DeviceFrida>>,
     /// One server operation at a time per device.
     ops: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Quit has begun: no new server.
+    /// Quit has begun: no new server or run.
     closing: AtomicBool,
+    /// The last run id handed out (ids start at 1).
+    next_run: AtomicU32,
 }
 
 impl Frida {
@@ -158,7 +157,8 @@ struct DeviceFrida {
     health: ServerHealth,
     /// Binaries verified on the device in this run.
     verified: HashSet<FridaTool>,
-    runs: Vec<RunView>,
+    /// Active runs, and the last few ended ones.
+    runs: Vec<runs::RunEntry>,
     /// What an earlier run left on the device is still to be cleaned up.
     cleanup_due: bool,
     /// Changes when what runs on the device must end (the window closed,
@@ -187,7 +187,7 @@ impl Default for DeviceFrida {
 
 impl DeviceFrida {
     fn active(&self) -> bool {
-        self.server.is_some() || !self.runs.is_empty() || self.starting > 0
+        self.server.is_some() || self.runs.iter().any(runs::RunEntry::active) || self.starting > 0
     }
 
     /// Ends this generation: starts in flight are cancelled.
@@ -259,9 +259,18 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
             FridaCommand::StopServer(d) => stop_server(&c, &d).await,
             FridaCommand::CheckServer(d) => check_server(&c, &d).await,
             FridaCommand::CopyServerAccess(d) => copy_access(&c, &d),
-            FridaCommand::Unpin { .. }
-            | FridaCommand::Trace { .. }
-            | FridaCommand::StopRun { .. } => {
+            FridaCommand::Unpin { device, package } => runs::start_run(
+                &c,
+                &device,
+                package.clone(),
+                aemu_frida::InjectTarget::Spawn(package),
+                aemu_frida::unpin_bundle(),
+                RunKind::Unpin,
+            )
+            .await
+            .map(|_| ()),
+            FridaCommand::StopRun { device, run } => runs::stop_run(&c, &device, run),
+            FridaCommand::Trace { .. } => {
                 Err(uerr("This Frida action isn't available yet", "", ""))
             }
         };
@@ -351,7 +360,7 @@ async fn view(core: &SharedCore, device: &str) -> FridaView {
         Some(d) => (
             TOOLS.iter().all(|t| d.verified.contains(t)),
             d.health.clone(),
-            d.runs.clone(),
+            d.runs.iter().map(|r| r.view.clone()).collect(),
         ),
         None => (false, ServerHealth::Stopped, Vec::new()),
     };
@@ -579,7 +588,6 @@ async fn ensure_tool(
 
 /// Makes sure `tool` is on the Research device `device` and verified;
 /// returns its path there.
-#[expect(dead_code, reason = "the injection runs call it")]
 pub(crate) async fn ensure_on_device(
     core: &SharedCore,
     device: &str,
@@ -897,11 +905,20 @@ pub(crate) fn is_active(core: &SharedCore, device: &str) -> bool {
 
 /// Ends the generation of `device` if anything of Frida's is active there
 /// (starts in flight are cancelled: they record nothing and stop what they
-/// made); returns the new generation and the runs to stop.
-fn cancel(core: &SharedCore, device: &str) -> Option<(u64, Vec<RunId>)> {
+/// made) and tells every active run to end with `why`; returns the new
+/// generation and the runs to stop on the device.
+fn cancel(core: &SharedCore, device: &str, why: &'static str) -> Option<(u64, Vec<RunId>)> {
     let mut devices = core.frida.devices();
     let d = devices.get_mut(device).filter(|d| d.active())?;
-    let runs = d.runs.iter().map(|r| r.run).collect();
+    let runs = d
+        .runs
+        .iter_mut()
+        .filter(|r| r.active())
+        .map(|r| {
+            r.tell(runs::End::Hook(why));
+            r.view.run
+        })
+        .collect();
     Some((d.cancel(), runs))
 }
 
@@ -912,9 +929,7 @@ async fn stop_all(core: &SharedCore, device: &str, runs: Vec<RunId>) {
     match crate::tools::target(core, device).await {
         Ok(t) => {
             for run in runs {
-                if let Err(e) = script(&t, &run_stop_args(run), None, STOP_TIMEOUT).await {
-                    tracing::info!(device, details = %e.details, "a Frida run didn't stop");
-                }
+                runs::stop_run_on_device(&t, device, run).await;
             }
             stop_logged(&t, device).await;
         }
@@ -950,7 +965,7 @@ async fn off_after_cancel(core: &SharedCore, device: &str, generation: u64, runs
 /// Everything of Frida's on `device` stops, bounded by [`FRIDA_OFF_LIMIT`]
 /// (for a device about to stop or restart).
 pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
-    if let Some((generation, runs)) = cancel(core, device) {
+    if let Some((generation, runs)) = cancel(core, device, runs::HOOK_DEVICE_STOPPED) {
         off_after_cancel(core, device, generation, runs).await;
     }
 }
@@ -958,7 +973,7 @@ pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
 /// The device's window closed: starts in flight are cancelled now, its
 /// server and runs stop in the background.
 pub(crate) fn window_closed(core: &SharedCore, device: &str) {
-    if let Some((generation, runs)) = cancel(core, device) {
+    if let Some((generation, runs)) = cancel(core, device, runs::HOOK_STOPPED) {
         let (c, d) = (core.clone(), device.to_owned());
         tokio::spawn(async move { off_after_cancel(&c, &d, generation, runs).await });
     }
@@ -985,7 +1000,9 @@ pub(crate) async fn quit(core: &SharedCore) {
     let ids: Vec<String> = core.frida.devices().keys().cloned().collect();
     let offs: Vec<_> = ids
         .iter()
-        .filter_map(|id| cancel(core, id).map(|(_, runs)| stop_all(core, id, runs)))
+        .filter_map(|id| {
+            cancel(core, id, runs::HOOK_STOPPED).map(|(_, runs)| stop_all(core, id, runs))
+        })
         .collect();
     if tokio::time::timeout(FRIDA_OFF_LIMIT, futures::future::join_all(offs))
         .await

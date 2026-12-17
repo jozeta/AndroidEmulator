@@ -3,7 +3,7 @@ use super::*;
 const V: &str = "17.32.1";
 
 /// Every fixed script with its file name.
-const SCRIPTS: [(&str, &str); 8] = [
+const SCRIPTS: [(&str, &str); 10] = [
     ("server_start.sh", SERVER_START_SH),
     ("server_stop.sh", SERVER_STOP_SH),
     ("server_health.sh", SERVER_HEALTH_SH),
@@ -12,7 +12,75 @@ const SCRIPTS: [(&str, &str); 8] = [
     ("install_check.sh", INSTALL_CHECK_SH),
     ("secure.sh", SECURE_SH),
     ("run_list.sh", RUN_LIST_SH),
+    ("run_secure.sh", RUN_SECURE_SH),
+    ("run_unlink.sh", RUN_UNLINK_SH),
 ];
+
+#[test]
+fn inject_wrapper_refusals_have_our_reasons() {
+    // Every refusal the wrapper prints is known, and nothing else is one.
+    let printed: Vec<&str> = INJECT_RUN_SH
+        .split("echo '")
+        .skip(1)
+        .filter_map(|s| s.split('\'').next())
+        .collect();
+    assert_eq!(printed.len(), 10, "{printed:?}");
+    for line in printed {
+        assert!(inject_refusal(line).is_some(), "{line}");
+    }
+    assert_eq!(
+        inject_refusal("error script\r"),
+        Some("The run's script isn't on the device")
+    );
+    for other in [
+        "",
+        "error",
+        "error scripts",
+        "{\"type\":\"error\"}",
+        "plain",
+    ] {
+        assert_eq!(inject_refusal(other), None, "{other}");
+    }
+}
+
+#[test]
+fn run_script_is_made_root_only_and_checked() {
+    assert_eq!(
+        run_secure_args(RunId(5)),
+        ["sh", "-c", RUN_SECURE_SH, "sh", "5"].map(str::to_owned)
+    );
+    assert_eq!(
+        run_unlink_args(RunId(5)),
+        ["sh", "-c", RUN_UNLINK_SH, "sh", "5"].map(str::to_owned)
+    );
+    for want in [
+        "chown 0:0 /data/local/tmp/aemu-frida/run/\"$1\".js && chmod 600 /data/local/tmp/aemu-frida/run/\"$1\".js;",
+        "stat -c '%u %a' /data/local/tmp/aemu-frida/run/\"$1\".js 2>/dev/null | grep -qx '0 600' ||",
+        "grep -cx '0 700' | grep -qx 2 ||",
+        "[ -L /data/local/tmp/aemu-frida/run/\"$1\".js ]",
+    ] {
+        assert!(RUN_SECURE_SH.contains(want), "{want}");
+    }
+    // The unlink removes the script only, never the pid file.
+    assert!(RUN_UNLINK_SH.contains("rm -f /data/local/tmp/aemu-frida/run/\"$1\".js ||"));
+    assert!(!RUN_UNLINK_SH.contains(".pid"));
+    assert_eq!(parse_run_file("ok\n"), Ok(()));
+    for (out, part) in [
+        ("error owner\n", "root's own"),
+        ("error root\n", "root"),
+        ("error folder\n", "unusable"),
+        ("error file\n", "plain file"),
+        ("error arguments\n", "refused"),
+        ("", "unexpected"),
+        ("ok\nok\n", "unexpected"),
+        ("\u{1b}[1mok\n", "unexpected"),
+    ] {
+        match parse_run_file(out) {
+            Err(r) => assert!(r.contains(part), "{out:?}: {r}"),
+            Ok(()) => panic!("{out:?} passed"),
+        }
+    }
+}
 
 #[test]
 fn start_kills_its_server_when_the_pid_file_fails() {
