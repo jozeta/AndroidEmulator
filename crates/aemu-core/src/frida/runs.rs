@@ -56,7 +56,13 @@ const MAX_ENDED_KEPT: usize = 8;
 const FOREIGN_RETRY_WAIT: Duration = Duration::from_millis(300);
 /// Whether a spawn needs our frida-server stopped first (and started again
 /// once the run is up): set from live check 4.
+///
+/// If it is ever `true`, a spawn that fails after the server was stopped
+/// starts the server again (see `prepare`); no test flips it, so that path
+/// is only reviewed, not run.
 const STOP_SERVER_FOR_SPAWN: bool = false;
+/// How long Unpin waits for the run it replaces to end.
+const REPLACE_WAIT: Duration = Duration::from_secs(5);
 
 const END_STOPPED: &str = "Stopped";
 const END_APP_CLOSED: &str = "The app closed";
@@ -314,6 +320,91 @@ fn reserve(
     Ok((run, rx))
 }
 
+/// The active Unpin run of `package` on `device`: its id and start time.
+#[expect(dead_code, reason = "read by the app's views in T17")]
+pub(crate) fn unpin_started(
+    core: &SharedCore,
+    device: &str,
+    package: &str,
+) -> Option<(RunId, OffsetDateTime)> {
+    let devices = core.frida.devices();
+    devices.get(device)?.runs.iter().find_map(|r| {
+        (r.active() && r.view.kind == RunKind::Unpin && r.view.package == package)
+            .then_some((r.view.run, r.view.started))
+    })
+}
+
+/// Unpin and restart: `package` must be installed; an active run of it is
+/// stopped first, the app is force-stopped, then it is spawned with our
+/// certificate-pinning bypass.
+pub(crate) async fn unpin(
+    core: &SharedCore,
+    device: &str,
+    package: String,
+) -> Result<RunId, UserError> {
+    supported(core, device)?;
+    if !aemu_adb::valid_package_name(&package) {
+        return Err(uerr(
+            "Not a valid package name",
+            "Check the app's package name.",
+            "",
+        ));
+    }
+    let t = crate::tools::target(core, device).await?;
+    let paths = t
+        .adb
+        .apk_paths(&t.serial, &package)
+        .await
+        .map_err(|e| super::adb_failed("Couldn't check the app", e))?;
+    if paths.is_empty() {
+        return Err(uerr(
+            "That app isn't installed",
+            "Install it on this device first.",
+            "",
+        ));
+    }
+    // A run of this app is replaced: stop it and wait for its end.
+    let old = {
+        let devices = core.frida.devices();
+        devices.get(device).and_then(|d| {
+            d.runs
+                .iter()
+                .find(|r| r.active() && r.view.package == package)
+                .map(|r| r.view.run)
+        })
+    };
+    if let Some(old) = old {
+        stop_run(core, device, old)?;
+        let deadline = Instant::now() + REPLACE_WAIT;
+        loop {
+            let active = {
+                let devices = core.frida.devices();
+                devices
+                    .get(device)
+                    .and_then(|d| d.runs.iter().find(|r| r.view.run == old))
+                    .is_some_and(|r| r.active())
+            };
+            if !active || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    t.adb
+        .force_stop(&t.serial, &package)
+        .await
+        .map_err(|e| super::adb_failed("Couldn't stop the app", e))?;
+    start_run(
+        core,
+        device,
+        package.clone(),
+        InjectTarget::Spawn(package),
+        aemu_frida::unpin_bundle(),
+        RunKind::Unpin,
+    )
+    .await
+}
+
 /// Starts `script` in `target` (an app of `package`) on the Research device
 /// `device`: the script is pushed owner-only, then `aemu-fi` runs it, and a
 /// task streams its events until the run ends. The run id is returned once
@@ -486,7 +577,13 @@ async fn prepare(
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     match t.adb.shell_lines(&t.serial, &argv, false).await {
         Ok(stream) => Ok(Prepared::Started { t, stream, restart }),
-        Err(e) => Err(Box::new((start_failed(e.to_string()), Some(t)))),
+        Err(e) => {
+            // The server was stopped for this spawn: it comes back.
+            if restart {
+                restart_server(core, device);
+            }
+            Err(Box::new((start_failed(e.to_string()), Some(t))))
+        }
     }
 }
 
@@ -711,6 +808,9 @@ impl Pump {
                     r.view.missing = missing.clone();
                 });
                 emit_update(core, device, run, RunUpdate::Unpin { hooked, missing });
+                // The view lists them too.
+                let (c, d) = (core.clone(), device.to_owned());
+                tokio::spawn(async move { emit_view(&c, &d).await });
             }
             ScriptEvent::Hit { what, host } => {
                 self.hits = self.hits.saturating_add(1);

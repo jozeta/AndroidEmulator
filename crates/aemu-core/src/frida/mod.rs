@@ -262,16 +262,9 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
             FridaCommand::StopServer(d) => stop_server(&c, &d).await,
             FridaCommand::CheckServer(d) => check_server(&c, &d).await,
             FridaCommand::CopyServerAccess(d) => copy_access(&c, &d),
-            FridaCommand::Unpin { device, package } => runs::start_run(
-                &c,
-                &device,
-                package.clone(),
-                aemu_frida::InjectTarget::Spawn(package),
-                aemu_frida::unpin_bundle(),
-                RunKind::Unpin,
-            )
-            .await
-            .map(|_| ()),
+            FridaCommand::Unpin { device, package } => {
+                runs::unpin(&c, &device, package).await.map(|_| ())
+            }
             FridaCommand::StopRun { device, run } => runs::stop_run(&c, &device, run),
             FridaCommand::Trace { .. } => {
                 Err(uerr("This Frida action isn't available yet", "", ""))

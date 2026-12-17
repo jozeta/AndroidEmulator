@@ -38,6 +38,14 @@ mod frida {
         let d = dev.display();
         let zeros = "0".repeat(64);
         vec![
+            // `pm path <pkg>`: installed unless `missing-<pkg>` exists.
+            AdbRule::ok("*\"'pm' 'path'\"*", "").then(&format!(
+                r#"for a; do p=$a; done
+if [ -f '{d}'/"missing-$p" ]; then :; else echo "package:/data/app/$p/base.apk"; fi"#
+            )),
+            // `am force-stop <pkg>`.
+            AdbRule::ok("*\"'am' 'force-stop'\"*", "")
+                .then(&format!(r#"for a; do p=$a; done; echo "$p" >> '{d}/force-stops'"#)),
             AdbRule::ok("*\"aemu-frida secure folders\"*", "ok\n")
                 .then(&format!("echo \"${{10}}\" >> '{d}/secures'")),
             AdbRule::ok("*\"Checks one installed Frida binary\"*", "").then(&format!(
@@ -892,19 +900,22 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
         }
 
         #[test]
-        fn second_run_for_same_package_is_refused() {
+        fn only_one_active_run_per_package_and_invalid_names_are_refused() {
             let (mut h, id, dev) = frida_device(|_| {});
             let run = run_started(&mut h, &id, PKG);
-            unpin(&mut h, &id, PKG);
-            device_error(&mut h, &id, "already has a Frida run");
-            h.drain(Duration::from_millis(300));
-            assert_eq!(lines(&dev, "injects").len(), 1);
-            assert_eq!(run_view(&h, &id, run).state, FridaRunState::Running);
+            // A second Unpin of the app replaces the run (T13): the one
+            // active run is the new one. (The plain refusal "This app
+            // already has a Frida run" is the lower-level check Trace
+            // meets.)
+            let second = run_started(&mut h, &id, PKG);
+            assert_eq!(ended_of(&mut h, &id, run), "Stopped");
+            assert_eq!(run_view(&h, &id, second).state, FridaRunState::Running);
+            assert_eq!(wait_lines(&dev, "injects", 2).len(), 2);
             // An invalid package never reaches the device.
             unpin(&mut h, &id, "com.example;reboot");
             device_error(&mut h, &id, "package");
             h.drain(Duration::from_millis(200));
-            assert_eq!(lines(&dev, "injects").len(), 1);
+            assert_eq!(lines(&dev, "injects").len(), 2);
         }
 
         #[test]
@@ -1173,6 +1184,105 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
             assert_eq!(ended_of(&mut h, &id, run), "The device stopped");
             wait_gone(&dev, &format!("{}.js", run.0));
             wait_dead(&pid);
+        }
+
+        #[test]
+        fn unpin_force_stops_then_spawns() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let run = run_started(&mut h, &id, PKG);
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            wait_lines(&dev, "injects", 1);
+            let adb = adb_text(&h);
+            let stop = adb.find("'am' 'force-stop'").unwrap();
+            let inject = adb
+                .find("# shellcheck shell=sh\n# aemu-frida inject wrapper")
+                .unwrap();
+            assert!(stop < inject);
+            assert_eq!(run_view(&h, &id, run).kind, RunKind::Unpin);
+        }
+
+        #[test]
+        fn unpin_of_missing_package_is_refused() {
+            let (mut h, id, dev) = frida_device(|dev| {
+                std::fs::write(dev.join("missing-com.example.gone"), "").unwrap();
+            });
+            unpin(&mut h, &id, "com.example.gone");
+            let e = device_error(&mut h, &id, "That app isn't installed");
+            assert_eq!(e.title, "That app isn't installed");
+            h.drain(Duration::from_millis(200));
+            // Nothing was stopped or started.
+            assert!(lines(&dev, "force-stops").is_empty());
+            assert!(lines(&dev, "pushes").is_empty());
+            assert!(!adb_text(&h).contains("force-stop"));
+            // A bad name never reaches the device at all.
+            unpin(&mut h, &id, "com.example;reboot");
+            device_error(&mut h, &id, "package");
+            assert!(!adb_text(&h).contains("reboot"));
+        }
+
+        #[test]
+        fn unpin_accepts_a_system_package() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let run = run_started(&mut h, &id, "com.android.chrome");
+            assert_eq!(lines(&dev, "force-stops"), ["com.android.chrome"]);
+            assert_eq!(
+                wait_lines(&dev, "injects", 1),
+                [format!("{} -f com.android.chrome", run.0)]
+            );
+        }
+
+        #[test]
+        fn unpin_replaces_an_existing_run_for_the_package() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let first = run_started(&mut h, &id, PKG);
+            let second = run_started(&mut h, &id, PKG);
+            assert_ne!(first, second);
+            // The first one was stopped (on the device too) before the
+            // second was spawned, and the app was force-stopped twice.
+            assert_eq!(ended_of(&mut h, &id, first), "Stopped");
+            assert!(lines(&dev, "run-stops").contains(&first.0.to_string()));
+            assert_eq!(lines(&dev, "force-stops"), [PKG, PKG]);
+            assert_eq!(run_view(&h, &id, second).state, FridaRunState::Running);
+        }
+
+        #[test]
+        fn spawn_failure_reports_frida_error_text() {
+            let (mut h, id, dev) = frida_device(|dev| {
+                std::fs::write(
+                    dev.join("inject-out"),
+                    "{\"type\":\"error\",\"description\":\"Unable to find application with identifier 'com.example.app'\"}\n",
+                )
+                .unwrap();
+                std::fs::write(dev.join("inject-exit"), "").unwrap();
+            });
+            unpin(&mut h, &id, PKG);
+            let (run, _) = wait_run(&mut h, &id, "the start", |u| {
+                matches!(u, RunUpdate::State(FridaRunState::Starting))
+            });
+            assert_eq!(
+                ended_of(&mut h, &id, run),
+                "Frida couldn't start: Unable to find application with identifier 'com.example.app'"
+            );
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+        }
+
+        #[test]
+        fn unpin_ready_lists_hooked_and_missing() {
+            let (mut h, id, _dev) = frida_device(|dev| {
+                std::fs::write(
+                    dev.join("inject-out"),
+                    r#"{"type":"send","payload":{"aemu":1,"kind":"unpin","hooked":["okhttp3.CertificatePinner","TrustManagerImpl"],"missing":["TrustKit"]}}"#.to_owned() + "\n",
+                )
+                .unwrap();
+            });
+            let run = run_started(&mut h, &id, PKG);
+            let v = wait_view(&mut h, &id, |v| {
+                v.runs.iter().any(|r| r.run == run && !r.hooked.is_empty())
+            });
+            let r = v.runs.iter().find(|r| r.run == run).unwrap();
+            assert_eq!(r.hooked, ["okhttp3.CertificatePinner", "TrustManagerImpl"]);
+            assert_eq!(r.missing, ["TrustKit"]);
+            assert_eq!(r.state, FridaRunState::Running);
         }
 
         const CLEANUP_FAILED: &str = "Couldn't clear an earlier Frida session on this device";
