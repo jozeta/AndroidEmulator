@@ -23,6 +23,7 @@ use super::repeater::RepeaterView;
 use super::rules::{self, RulesSection};
 use super::table::{self, Col, Spec, mono};
 use super::timeline::{TimelineAction, TimelineView};
+use super::tlsreject::{TlsAction, TlsContext, TlsRejectView};
 use super::traffic_filters::{self as filt, End, Unit};
 use super::{focus_ring, list_background};
 use crate::model::{Availability, format_bytes};
@@ -854,18 +855,20 @@ pub enum TrafficMode {
     Findings,
     Map,
     Timeline,
+    TlsRejections,
     Compare,
 }
 
 impl TrafficMode {
     /// The views the strip offers.
-    pub const SHOWN: [TrafficMode; 6] = [
+    pub const SHOWN: [TrafficMode; 7] = [
         TrafficMode::Flows,
         TrafficMode::Intercept,
         TrafficMode::Repeater,
         TrafficMode::Findings,
         TrafficMode::Map,
         TrafficMode::Timeline,
+        TrafficMode::TlsRejections,
     ];
 
     /// The strip's label.
@@ -877,6 +880,7 @@ impl TrafficMode {
             TrafficMode::Findings => "Findings",
             TrafficMode::Map => "Map",
             TrafficMode::Timeline => "Timeline",
+            TrafficMode::TlsRejections => "TLS rejections",
             TrafficMode::Compare => "Compare",
         }
     }
@@ -891,6 +895,9 @@ impl TrafficMode {
             TrafficMode::Map => "The endpoints seen, by app, host, path and method",
             TrafficMode::Timeline => {
                 "One app's requests and its app events from Logcat, in time order"
+            }
+            TrafficMode::TlsRejections => {
+                "Apps that refused the proxy's certificate, with a likely reason and unpinning"
             }
             TrafficMode::Compare => "Two requests or responses compared, line by line",
         }
@@ -1285,6 +1292,10 @@ pub struct TrafficView {
     pub timeline: TimelineView,
     /// What the Timeline view asked of the panel (Logcat, the clock).
     timeline_request: Option<TimelineAction>,
+    /// The TLS rejections view.
+    pub tls: TlsRejectView,
+    /// "Download Frida first" was clicked: the panel opens the Frida tab.
+    open_frida: bool,
     /// "Show Logcat around this" was picked on this flow (the panel does it).
     logcat_around: Option<FlowSummary>,
     /// The comparison open (Compare is in the strip while there is one).
@@ -1462,6 +1473,8 @@ impl Default for TrafficView {
             endpoints_view: EndpointsView::default(),
             timeline: TimelineView::default(),
             timeline_request: None,
+            tls: TlsRejectView::default(),
+            open_frida: false,
             logcat_around: None,
             compare: None,
             compare_back: TrafficMode::Flows,
@@ -1644,6 +1657,17 @@ impl TrafficView {
             }
         }
         self.nav.reveal = true;
+    }
+
+    /// Whether "Download Frida first" was clicked (once).
+    pub fn take_open_frida(&mut self) -> bool {
+        std::mem::take(&mut self.open_frida)
+    }
+
+    /// As a click on "Download Frida first" (tests).
+    #[cfg(test)]
+    pub fn click_open_frida(&mut self) {
+        self.open_frida = true;
     }
 
     /// What the Timeline view asked of the panel, once.
@@ -3352,6 +3376,14 @@ impl TrafficView {
             self.hand_off(ui, pick);
             return;
         }
+        if self.mode == TrafficMode::TlsRejections {
+            if read_only {
+                self.session_banner(ui, out);
+            }
+            self.tls_ui(ui, id, kind, read_only, out);
+            self.hand_off(ui, pick);
+            return;
+        }
         if read_only {
             self.session_banner(ui, out);
         }
@@ -3685,11 +3717,46 @@ impl TrafficView {
         }
     }
 
+    /// The TLS rejections view: the rejections of this device (or every
+    /// device), grouped by app; not filtered by the Flows filter.
+    fn tls_ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        kind: DeviceKind,
+        read_only: bool,
+        out: &mut Vec<Command>,
+    ) {
+        let cx = TlsContext {
+            id,
+            kind,
+            live: !read_only && self.running,
+            api: self.api,
+            cert: self.cert.status.as_ref().map(|s| &s.status),
+            rows: &self.rows,
+            version: self.version,
+            store_epoch: self.store_epoch,
+            all_devices: self.all_devices,
+        };
+        let mut every = self.all_devices;
+        let action = self.tls.ui(ui, cx, &mut every, out);
+        self.all_devices = every;
+        match action {
+            Some(TlsAction::ShowFlows(query)) => {
+                self.set_query(&query);
+                self.set_mode(TrafficMode::Flows);
+            }
+            Some(TlsAction::OpenFrida) => self.open_frida = true,
+            None => {}
+        }
+    }
+
     /// The view strip at the top: Flows · Intercept (with what waits) and
     /// Findings with a badge counting its findings (Low and above).
     fn strip(&mut self, ui: &mut Ui, id: &str) {
         let badge = self.findings_badge(id);
-        ui.horizontal(|ui| {
+        // Wraps in a narrow panel rather than cutting off the last views.
+        ui.horizontal_wrapped(|ui| {
             for m in self.strip_modes() {
                 let label = match (m, self.intercept.waiting()) {
                     (TrafficMode::Intercept, n) if n > 0 => format!("{} · {n}", m.label()),
@@ -6601,7 +6668,8 @@ mod tests {
                 TrafficMode::Repeater,
                 TrafficMode::Findings,
                 TrafficMode::Map,
-                TrafficMode::Timeline
+                TrafficMode::Timeline,
+                TrafficMode::TlsRejections
             ]
         );
     }

@@ -26,6 +26,10 @@ rest of the security toolbox (Frida, assessment workspace) comes in later milest
   certificate pinning, and **Trace…** its Crypto, File, Network, Intents, Prefs and WebView calls into
   a filterable trace view that can be saved with a traffic session. See "Download Frida", "Bypass
   certificate pinning" and "Trace an app's API calls" under How to.
+- **TLS rejections** in the Traffic tab: the apps that refuse the proxy's certificate, grouped by
+  app with the likely reason (certificate not installed, user certificates not trusted, likely
+  pinning), **Show flows**, and **Unpin and restart this app**, after which the card says whether
+  the app's next connection works. See "From a TLS rejection to unpinning" under How to.
 
 ### 1.1.0 (2026-12-17, milestone M3b: traffic power tools)
 
@@ -146,7 +150,7 @@ Open **Settings** in the library footer. Settings are stored in `settings.toml` 
 | Block QUIC when the proxy goes on (`[proxy]` `block_quic`) | `true` | Settings → Proxy. Research devices only (it needs root): blocks UDP 443 while the proxy is on, so apps use HTTPS through the proxy instead of QUIC. Each device's Traffic tab can switch it too. |
 | Traffic columns (`[traffic]` `columns`) | all columns | **Columns** in the Traffic tab's **Filters and tools** section (or a right-click on a column title). Saved as the columns you hid (`no` and the name, such as `nokind`), so a column added in a later version shows by default; a list from an earlier version (the columns that were on) still works, with the new columns on. This is the shared choice, which every device follows until you change the columns in its own window (then they are that device's, see below). At least one stays on. **Reset columns** goes back to all; **Reset this device's view** forgets the device's own view settings. |
 | Traffic Filters and tools open (`[traffic]` `filters_open`) | `false` | Whether the Traffic tab's **Filters and tools** section is open; remembered from the tab. |
-| Per-device view settings (`ui/<device>.json`) | none | Not in the dialog: each device window remembers what you changed in it, also after a restart or a reboot of the computer. Only what you changed is saved: opening a window writes nothing, and everything you never touched follows the shared settings and the tabs' defaults. Kept once changed: the open tab; in Traffic the view (Flows, Intercept, Repeater, Findings, Map, Timeline), the filter, **Filters and tools** open or shut, the columns you hid, the sort, **All devices**, the list and inspector split, **Auto scroll**, the inspector's tab and side, the Technologies sort, the Map's **Find a path** and the Timeline's app; in Logcat the query, level, wrap and buffers; in Apps the filter and **Show system apps**; in Processes the filter, sort, Tree and This app only; in Files the folder (checked again when used; if it is gone the tab starts in `/sdcard`), the sort and Columns. Written a second after a change, and at once when the window closes or the app quits (owner-only, written whole or not at all). The columns and **Filters and tools** open or shut follow `[traffic]` until you change them in that device's window; from then on they are the device's own (the change also becomes the shared choice for devices that have none). **Reset this device's view**, in the **Columns** menu, deletes the device's file and makes its columns and Filters panel follow `[traffic]` again; the rest stays as it is on screen for this run. A save that keeps failing is logged once. **Never saved:** whether Intercept or the Match & Replace rules are on (both start off every run), Remove HSTS, the Repeater tabs, flows, bodies, selections, device output or anything secret; Shell and adb only keep the command history above. Block QUIC is not a view setting (it is `[proxy]` `block_quic` and the device's live state). A damaged file or one over 256 KiB loads as the defaults and is kept as `<device>.json.bad`; deleting a device deletes its file, and cloning copies it. Column widths are not kept (egui keeps them only for the session). |
+| Per-device view settings (`ui/<device>.json`) | none | Not in the dialog: each device window remembers what you changed in it, also after a restart or a reboot of the computer. Only what you changed is saved: opening a window writes nothing, and everything you never touched follows the shared settings and the tabs' defaults. Kept once changed: the open tab; in Traffic the view (Flows, Intercept, Repeater, Findings, Map, Timeline, TLS rejections), the filter, **Filters and tools** open or shut, the columns you hid, the sort, **All devices**, the list and inspector split, **Auto scroll**, the inspector's tab and side, the Technologies sort, the Map's **Find a path** and the Timeline's app; in Logcat the query, level, wrap and buffers; in Apps the filter and **Show system apps**; in Processes the filter, sort, Tree and This app only; in Files the folder (checked again when used; if it is gone the tab starts in `/sdcard`), the sort and Columns. Written a second after a change, and at once when the window closes or the app quits (owner-only, written whole or not at all). The columns and **Filters and tools** open or shut follow `[traffic]` until you change them in that device's window; from then on they are the device's own (the change also becomes the shared choice for devices that have none). **Reset this device's view**, in the **Columns** menu, deletes the device's file and makes its columns and Filters panel follow `[traffic]` again; the rest stays as it is on screen for this run. A save that keeps failing is logged once. **Never saved:** whether Intercept or the Match & Replace rules are on (both start off every run), Remove HSTS, the Repeater tabs, flows, bodies, selections, device output or anything secret; Shell and adb only keep the command history above. Block QUIC is not a view setting (it is `[proxy]` `block_quic` and the device's live state). A damaged file or one over 256 KiB loads as the defaults and is kept as `<device>.json.bad`; deleting a device deletes its file, and cloning copies it. Column widths are not kept (egui keeps them only for the session). |
 | Trust the proxy certificate after boot (`ca_installed` in the device's `aemu.toml`) | `false` | Set by **Install certificate**, **Re-apply** or turning the proxy on for a Research device; cleared by **Stop trusting on this device** and by revoking the identity it used. While set, the certificate is installed again after every boot of that device. Not copied by Clone. |
 | Where CA private keys are kept | the `keys/` folder | Not a setting: every private key is a file only your user can read (0600 in a 0700 folder on macOS; on Windows an access list that allows only your user, wherever the data folder is) in the data folder's `keys/` folder, so no Keychain password prompt appears. Version 1.0.0 kept them in the macOS Keychain or Windows Credential Manager: the first time such a key is needed the app moves it into `keys/` and deletes it from the Keychain (macOS may ask for your password that one last time: click **Allow** or **Always Allow**; if you deny it, nothing changes and the app asks again next time). Nothing is written to the Keychain any more. See [SECURITY.md](SECURITY.md). |
 | Chrome graphics fix (`chrome_fix` in the device's `aemu.toml`) | on (Research devices) | The library's **⋯** menu → **Chrome graphics fix (turn off Vulkan in Chrome)**, per device, also while it runs. Writes Chrome's command line `_ --disable-features=Vulkan` after every boot; off removes it again if unchanged. Play Store devices: off, "Needs root (Research devices)". See Troubleshooting. |
@@ -289,6 +293,42 @@ tab offers **Include Frida traces (N)**, ticked by default, to save them with th
 recorded: arguments may hold secrets); a session you open shows its traces in the trace view under
 **From <file>**, read-only, until you close it. Everything a trace shows comes from the app: plain
 text, control characters made visible, cut to a safe length.
+
+**From a TLS rejection to unpinning.** When an app refuses the proxy's certificate, its connections
+show as TLS rejected in Flows. Open **TLS rejections** in the strip at the top of the Traffic tab
+(after Timeline) to see them grouped: one card per app (on a Play Store device the app isn't known,
+so each host gets its own card under **App unknown**), with the number of rejections and the last
+one's time, the hosts with their counts (the three most rejected; **N more hosts** shows the rest)
+and the likely reason as the card's main line:
+
+- "Install the certificate on this device first": the device doesn't trust the proxy's CA.
+- "The app doesn't trust user certificates (targets Android 7 or later without a network security
+  config that allows them)": the CA is only a user certificate and the app leaves user CAs out.
+- "Likely certificate pinning (the app's network security config pins this host)" or "Likely
+  certificate pinning": the app trusts the CA but still refuses it.
+- "Likely blocked by Certificate Transparency (Android 17)": Android 17 or later with the CA trusted
+  as a system CA.
+- "Reason unknown": nothing above fits, or the app couldn't be analysed (the card then says why in a
+  short line, "Couldn't check the app: …").
+
+To tell pinning from a missing trust anchor the app reads the app's network security config, the
+same analysis as **App analysis** (cached per app version). It does that once per app while its card
+shows ("Checking the app…" meanwhile) and again when the app is rejected on a new host; it never
+does so for a saved session or another device's card. A host whose reason differs from the card's
+gets its own line under it. **Show flows** opens Flows with the filter `is:tls-rejected
+package:<app>` (`is:tls-rejected host:<host>` for an unknown app). **Unpin and restart this app**
+force-stops the app and starts it again with Frida's pinning bypass, as **Unpin and restart** in the
+Frida tab does. It works on a Research device's live traffic with Frida downloaded; otherwise it is
+off and the card says why: "Needs a Research device", "Download Frida first" (a link that opens the
+Frida tab), "Open a live device to unpin" (a saved session, a stopped device or another device's
+card) or "The app isn't known for these connections". After the click the card follows the app's
+next connection: "Waiting for the app's next connection" until the app has been started again, then
+"Works now: <host>" (a decrypted request went through), "Still rejected: <host>. The app may pin in
+native code.", "No new connection yet. Use the app to make one." after 60 seconds, or "The app
+closed". Only connections of that app on that device made while the bypass runs count, and once the
+run ends the line stays as it was. **Stop unpinning** ends the run. **All devices** shows every
+device's rejections. This view isn't narrowed by the Flows filter, and the view you were on is
+remembered per device.
 
 **Permissions and app ops.** In an app's detail view, open **Permissions** to see what the app asks
 for: install-time permissions (always on, shown as "install-time") and runtime ones, each with a
@@ -588,8 +628,9 @@ SETTINGS, flow control, priorities and stream ids aren't shown, and the tab says
 
 **Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
 **Flows** (the table), **Intercept** (with the number waiting, such as "Intercept · 3") and
-**Repeater**, **Findings**, **Map** and **Timeline**, plus **Compare** while a comparison is open
-(see below). **Findings**, **Map** and **Timeline** follow the Flows filter: they show only the flows
+**Repeater**, **Findings**, **Map**, **Timeline** and **TLS rejections**, plus **Compare** while a
+comparison is open (see below; **TLS rejections** is under "From a TLS rejection to unpinning"). The
+strip wraps onto a second line in a narrow window. **Findings**, **Map** and **Timeline** follow the Flows filter: they show only the flows
 that pass it (with the same **All devices** scope; the Timeline's Logcat events are never filtered).
 While a filter is on, a banner at the top of those three views says so, such as "Filter on:
 host:api.example.com · showing 12 of 340 flows". Click the banner (or press Enter on it) to go to

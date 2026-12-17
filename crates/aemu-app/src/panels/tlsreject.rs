@@ -1,0 +1,1329 @@
+//! The Traffic tab's TLS rejections view (Decision 13): the apps that
+//! refused the proxy's certificate, one quiet card per app (or per host
+//! when the app isn't known), with the likely reason, the hosts and their
+//! counts, "Show flows" and "Unpin and restart this app". After an Unpin,
+//! the card says what the app's next connection did.
+//!
+//! The groups come from `aemu_core::group_rejections`, made again only
+//! when the rows (or the scope) change, at most once a second. The app's
+//! facts (its network security config read per host) are asked for once
+//! per app while its card shows, and again when a new host shows up.
+//!
+//! Package names, hosts and errors are device and network text: drawn
+//! plain, cut, and truncated to the card's width with the full (plain,
+//! capped) text on hover.
+
+use super::traces::plain;
+use super::traffic_filters as filt;
+use crate::widgets::{self, muted};
+use aemu_core::{
+    CertStatus, Command, DeviceKind, FlowSummary, FridaCommand, FridaRunState, FridaView,
+    MAX_RUNS_PER_DEVICE, OffsetDateTime, ReasonFacts, RejectGroup, RejectReason, RunId, RunKind,
+    RunView, ToolCommand, UnpinOutcome, UserError, group_rejections, likely_reason, unpin_outcome,
+};
+use egui::{Align, Label, Layout, RichText, ScrollArea, Ui, vec2};
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+/// The view's button that unpins an app.
+pub const UNPIN_BUTTON: &str = "Unpin and restart this app";
+/// The card's button that shows its flows in Flows.
+pub const SHOW_FLOWS: &str = "Show flows";
+/// The link that stops the Unpin run of a card.
+pub const STOP_UNPINNING: &str = "Stop unpinning";
+/// The title of a group whose app isn't known.
+pub const APP_UNKNOWN: &str = "App unknown";
+/// The reason line while the app's facts are being read.
+pub const CHECKING_APP: &str = "Checking the app…";
+/// Why Unpin is off: the device kind.
+pub const NEEDS_RESEARCH: &str = "Needs a Research device";
+/// Why Unpin is off: Frida isn't downloaded (a link to the Frida tab).
+pub const DOWNLOAD_FRIDA_FIRST: &str = super::frida::NOT_DOWNLOADED;
+/// Why Unpin is off: not the live traffic of a running device.
+pub const OPEN_LIVE_DEVICE: &str = "Open a live device to unpin";
+/// Why Unpin is off: the group's app isn't known.
+pub const APP_NOT_KNOWN: &str = "The app isn't known for these connections";
+/// Why Unpin is off: Frida's state wasn't read yet.
+const CHECKING_FRIDA: &str = "Checking Frida…";
+/// Why Unpin is off: an Unpin from this card still runs.
+const UNPINNING: &str = "Unpinning is on for this app";
+/// Under the strip: what the view is.
+pub const ABOUT_LINE: &str = "Apps that refused the proxy's certificate, with the likely reason. \
+     Unpinning needs Frida on a Research device.";
+/// Nothing rejected (yet).
+pub const EMPTY_LINE: &str =
+    "No TLS rejections yet. An app that refuses the proxy's certificate shows here.";
+/// The groups are made again at most this often.
+pub const REBUILD_EVERY: Duration = Duration::from_secs(1);
+/// Hosts a card lists before "N more hosts".
+const HOSTS_SHOWN: usize = 3;
+/// Characters kept of a package name or a host (shown cut to the card).
+const NAME_CHARS: usize = 300;
+/// Characters kept of an error or a run's end text.
+const ERROR_CHARS: usize = 300;
+/// Most hosts whose facts are kept per app.
+const MAX_RULES: usize = 4 * aemu_core::MAX_GROUP_HOSTS;
+/// Below this width a card puts its buttons on a line of their own.
+const NARROW: f32 = 480.0;
+
+/// What the tab knows that the view needs (this pass).
+#[derive(Debug, Clone, Copy)]
+pub struct TlsContext<'a> {
+    /// The window's device.
+    pub id: &'a str,
+    pub kind: DeviceKind,
+    /// The live traffic of a running device is shown (not a saved session).
+    pub live: bool,
+    /// The device's API level.
+    pub api: u32,
+    /// The device's certificate status as the core last said.
+    pub cert: Option<&'a CertStatus>,
+    /// Every row the tab keeps, oldest first.
+    pub rows: &'a [FlowSummary],
+    /// Bumped whenever `rows` changes.
+    pub version: u64,
+    /// The store shown (a new one forgets the apps' facts).
+    pub store_epoch: u64,
+    /// Every device's rejections, not only this device's.
+    pub all_devices: bool,
+}
+
+impl TlsContext<'_> {
+    /// The facts of `g` that need no app analysis: the device's API level
+    /// and its certificate status (known for this device only).
+    fn base_facts(&self, g: &RejectGroup) -> ReasonFacts {
+        let cert = match self.cert {
+            Some(c) if g.device == self.id => c.clone(),
+            _ => CertStatus::Unknown(String::new()),
+        };
+        ReasonFacts {
+            api: self.api,
+            cert,
+            target_sdk: None,
+            host_rules: None,
+        }
+    }
+
+    /// Whether the app's facts of `g` can be asked for: a known app of
+    /// this device's live traffic (the core reads them from there).
+    fn can_ask(&self, g: &RejectGroup) -> bool {
+        self.live && g.device == self.id && g.package.is_some()
+    }
+}
+
+/// What the view asks of the tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsAction {
+    /// Show the Flows view with this filter.
+    ShowFlows(String),
+    /// Open the Frida tab ("Download Frida first").
+    OpenFrida,
+}
+
+/// What is known of an app's facts (`ToolUpdate::RejectionFacts`).
+#[derive(Debug, Default)]
+struct Facts {
+    /// Asked and not answered yet.
+    pending: bool,
+    /// The hosts the group had when last asked.
+    asked: BTreeSet<String>,
+    /// `(trusts_user, has_pins)` by host, from the answers.
+    rules: HashMap<String, (bool, bool)>,
+    /// The app couldn't be analysed: why (plain, cut).
+    error: Option<String>,
+}
+
+/// An Unpin started from a card.
+#[derive(Debug, Default)]
+struct Unpin {
+    /// The app's run ids there were at the click (the new run is another).
+    before: BTreeSet<u64>,
+    /// The run, once the core's view lists it.
+    run: Option<RunId>,
+    /// The outcome of an ended run (it never changes again).
+    frozen: Option<Outcome>,
+    /// The outcome last shown (kept when the run leaves the view).
+    last: Option<Outcome>,
+}
+
+/// The outcome line of a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    Next(UnpinOutcome),
+    /// The run ended before the app was started: its end text (plain).
+    Failed(String),
+}
+
+impl Outcome {
+    fn text(&self) -> String {
+        match self {
+            Outcome::Next(o) => plain(&o.text(), NAME_CHARS + 80),
+            Outcome::Failed(t) => t.clone(),
+        }
+    }
+
+    fn color(&self, p: &crate::theme::Palette) -> egui::Color32 {
+        match self {
+            Outcome::Next(UnpinOutcome::Works(_)) => p.ok,
+            Outcome::Next(UnpinOutcome::StillRejected(_)) | Outcome::Failed(_) => p.bad,
+            Outcome::Next(UnpinOutcome::Waiting | UnpinOutcome::NoConnection) => p.warn,
+            Outcome::Next(UnpinOutcome::AppClosed) => p.muted,
+        }
+    }
+}
+
+/// A card's reason line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasonLine {
+    Reason(RejectReason),
+    Checking,
+}
+
+impl ReasonLine {
+    fn text(self) -> &'static str {
+        match self {
+            ReasonLine::Reason(r) => r.text(),
+            ReasonLine::Checking => CHECKING_APP,
+        }
+    }
+}
+
+/// Why "Unpin and restart this app" is off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Off {
+    Because(String),
+    /// Frida isn't downloaded: a link to the Frida tab.
+    DownloadFrida,
+}
+
+/// What the groups were made for: the rows' version, the scope and the
+/// window's device.
+type GroupsKey = (u64, bool, String);
+
+/// The view's state (kept while the window is open).
+#[derive(Debug)]
+pub struct TlsRejectView {
+    groups: Vec<RejectGroup>,
+    key: Option<GroupsKey>,
+    built: Option<Instant>,
+    /// The least time between two builds (tests set zero).
+    pub every: Duration,
+    /// The store the facts are of.
+    facts_epoch: u64,
+    facts: HashMap<String, Facts>,
+    /// Unpins started here, by package.
+    unpins: HashMap<String, Unpin>,
+    /// Cards whose host lists are open: (device, app or host).
+    open_hosts: BTreeSet<(String, String)>,
+    /// The device's Frida state (fed by the panel each pass).
+    pub frida: Option<FridaView>,
+}
+
+impl Default for TlsRejectView {
+    fn default() -> Self {
+        TlsRejectView {
+            groups: Vec::new(),
+            key: None,
+            built: None,
+            every: REBUILD_EVERY,
+            facts_epoch: 0,
+            facts: HashMap::new(),
+            unpins: HashMap::new(),
+            open_hosts: BTreeSet::new(),
+            frida: None,
+        }
+    }
+}
+
+/// `text` without control characters (a filter value).
+fn filter_value(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// The Flows filter of a group: its app's TLS rejections, or (app
+/// unknown) its host's.
+pub fn show_flows_query(package: Option<&str>, hosts: &[(String, u32)]) -> String {
+    let token = match (package, hosts.first()) {
+        (Some(p), _) => filt::token(false, "package", &filter_value(p)),
+        (None, Some((h, _))) => filt::token(false, "host", &filter_value(h)),
+        (None, None) => return "is:tls-rejected".to_owned(),
+    };
+    format!("is:tls-rejected {token}")
+}
+
+/// "1 rejection", "3 rejections".
+fn rejections(n: usize) -> String {
+    if n == 1 {
+        "1 rejection".to_owned()
+    } else {
+        format!("{n} rejections")
+    }
+}
+
+/// A group's key for its open host list.
+fn group_key(g: &RejectGroup) -> (String, String) {
+    let name = match (&g.package, g.hosts.first()) {
+        (Some(p), _) => p.clone(),
+        (None, Some((h, _))) => format!("host:{h}"),
+        (None, None) => String::new(),
+    };
+    (g.device.clone(), name)
+}
+
+/// One line cut to the room left; egui shows the whole text on hover when
+/// it is cut.
+fn cut_label(ui: &mut Ui, text: RichText) -> egui::Response {
+    ui.add(Label::new(text).truncate())
+}
+
+impl TlsRejectView {
+    /// The core's facts of `package` (`ToolUpdate::RejectionFacts`). An app
+    /// not asked for is left out.
+    pub fn facts_answered(&mut self, package: &str, rules: Vec<(String, bool, bool)>) {
+        let Some(f) = self.facts.get_mut(package) else {
+            return;
+        };
+        f.pending = false;
+        f.error = None;
+        for (host, trusts_user, has_pins) in rules {
+            if f.rules.len() < MAX_RULES || f.rules.contains_key(&host) {
+                f.rules.insert(host, (trusts_user, has_pins));
+            }
+        }
+    }
+
+    /// As if the facts of `package` had been asked for (tests).
+    #[cfg(test)]
+    pub fn expect_facts(&mut self, package: &str) {
+        self.facts.entry(package.to_owned()).or_default().pending = true;
+    }
+
+    /// Why the facts of `package` couldn't be read, if they couldn't
+    /// (tests).
+    #[cfg(test)]
+    pub fn facts_error(&self, package: &str) -> Option<String> {
+        self.facts.get(package).and_then(|f| f.error.clone())
+    }
+
+    /// The facts of `package` couldn't be read: its reason stays unknown,
+    /// with the error, and it isn't asked for again for this store.
+    pub fn facts_failed(&mut self, package: &str, error: &UserError) {
+        if let Some(f) = self.facts.get_mut(package) {
+            f.pending = false;
+            f.error = Some(plain(&error.title, ERROR_CHARS));
+        }
+    }
+
+    /// Builds the groups again when the rows or the scope changed (new
+    /// rows at most every [`Self::every`]); the wait left otherwise.
+    fn refresh(&mut self, cx: &TlsContext<'_>, now: Instant) -> Option<Duration> {
+        if cx.store_epoch != self.facts_epoch {
+            self.facts_epoch = cx.store_epoch;
+            self.facts.clear();
+        }
+        let key = (cx.version, cx.all_devices, cx.id.to_owned());
+        if self.key.as_ref() == Some(&key) {
+            return None;
+        }
+        let same_scope = self
+            .key
+            .as_ref()
+            .is_some_and(|k| k.1 == key.1 && k.2 == key.2);
+        if same_scope && let Some(built) = self.built {
+            let since = now.saturating_duration_since(built);
+            if since < self.every {
+                return Some(self.every - since);
+            }
+        }
+        self.groups = group_rejections(cx.rows, (!cx.all_devices).then_some(cx.id));
+        self.key = Some(key);
+        self.built = Some(now);
+        None
+    }
+
+    /// The reason for `host` of group `g`.
+    fn reason(&self, cx: &TlsContext<'_>, g: &RejectGroup, host: &str) -> ReasonLine {
+        let base = cx.base_facts(g);
+        let without = likely_reason(&base);
+        if !needs_facts(&base, without) {
+            return ReasonLine::Reason(without);
+        }
+        let facts = g.package.as_ref().and_then(|p| self.facts.get(p));
+        match facts {
+            Some(f) => match f.rules.get(host) {
+                Some(&rules) => ReasonLine::Reason(likely_reason(&ReasonFacts {
+                    host_rules: Some(rules),
+                    ..base
+                })),
+                None if f.pending => ReasonLine::Checking,
+                None => ReasonLine::Reason(without),
+            },
+            // Asked for once its card shows.
+            None if cx.can_ask(g) => ReasonLine::Checking,
+            None => ReasonLine::Reason(without),
+        }
+    }
+
+    /// Asks for the app's facts of `g` (its card shows): once per app, and
+    /// again when a host shows up that wasn't asked about. Never after a
+    /// failure, nor while an answer is awaited.
+    fn ask_facts(&mut self, cx: &TlsContext<'_>, g: &RejectGroup, out: &mut Vec<Command>) {
+        let base = cx.base_facts(g);
+        if !cx.can_ask(g) || !needs_facts(&base, likely_reason(&base)) {
+            return;
+        }
+        let Some(package) = &g.package else {
+            return;
+        };
+        let f = self.facts.entry(package.clone()).or_default();
+        if f.pending || f.error.is_some() || g.hosts.iter().all(|(h, _)| f.asked.contains(h)) {
+            return;
+        }
+        f.pending = true;
+        f.asked = g.hosts.iter().map(|(h, _)| h.clone()).collect();
+        out.push(Command::Tool {
+            id: cx.id.to_owned(),
+            cmd: ToolCommand::RejectionFacts {
+                package: package.clone(),
+            },
+        });
+    }
+
+    /// Whether "Unpin and restart this app" can be used for `g`, or why
+    /// not; `Ok` holds the app.
+    fn unpin_availability<'g>(
+        &self,
+        cx: &TlsContext<'_>,
+        g: &'g RejectGroup,
+    ) -> Result<&'g str, Off> {
+        let because = |t: &str| Err(Off::Because(t.to_owned()));
+        if cx.kind != DeviceKind::Research {
+            return because(NEEDS_RESEARCH);
+        }
+        if !cx.live || g.device != cx.id {
+            return because(OPEN_LIVE_DEVICE);
+        }
+        let Some(package) = g.package.as_deref() else {
+            return because(APP_NOT_KNOWN);
+        };
+        let Some(view) = &self.frida else {
+            return because(CHECKING_FRIDA);
+        };
+        if let Err(why) = &view.support {
+            return Err(Off::Because(plain(why, ERROR_CHARS)));
+        }
+        if view.installed.is_none() {
+            return Err(Off::DownloadFrida);
+        }
+        if self
+            .unpins
+            .get(package)
+            .and_then(|u| u.run)
+            .is_some_and(|run| view.runs.iter().any(|r| r.run == run && is_active(r)))
+        {
+            return because(UNPINNING);
+        }
+        if view.runs.iter().filter(|r| is_active(r)).count() >= MAX_RUNS_PER_DEVICE {
+            return because(super::frida::TOO_MANY);
+        }
+        Ok(package)
+    }
+
+    /// "Unpin and restart this app" was clicked for `package`.
+    fn unpin(&mut self, id: &str, package: &str, out: &mut Vec<Command>) {
+        let before = self
+            .frida
+            .iter()
+            .flat_map(|v| &v.runs)
+            .filter(|r| r.package == package)
+            .map(|r| r.run.0)
+            .collect();
+        self.unpins.insert(
+            package.to_owned(),
+            Unpin {
+                before,
+                ..Unpin::default()
+            },
+        );
+        out.push(Command::Frida(FridaCommand::Unpin {
+            device: id.to_owned(),
+            package: package.to_owned(),
+        }));
+    }
+
+    /// The outcome of the Unpin started here for `package`, and its run
+    /// while active (for "Stop unpinning"); `None` without one.
+    fn outcome(
+        &mut self,
+        cx: &TlsContext<'_>,
+        package: &str,
+        now: OffsetDateTime,
+    ) -> Option<(Outcome, Option<RunId>)> {
+        let runs: &[RunView] = self.frida.as_ref().map_or(&[], |v| &v.runs);
+        let u = self.unpins.get_mut(package)?;
+        if let Some(f) = &u.frozen {
+            return Some((f.clone(), None));
+        }
+        if u.run.is_none() {
+            u.run = runs
+                .iter()
+                .filter(|r| {
+                    r.package == package && r.kind == RunKind::Unpin && !u.before.contains(&r.run.0)
+                })
+                .max_by_key(|r| (r.started, r.run.0))
+                .map(|r| r.run);
+        }
+        let Some(run) = u.run.and_then(|id| runs.iter().find(|r| r.run == id)) else {
+            // Not listed yet, or gone with the device: as last shown.
+            let last = u
+                .last
+                .clone()
+                .unwrap_or(Outcome::Next(UnpinOutcome::Waiting));
+            return Some((last, None));
+        };
+        let active = is_active(run);
+        let outcome = match (run.spawned, &run.state) {
+            (None, FridaRunState::Ended(text)) => Outcome::Failed(plain(text, ERROR_CHARS)),
+            (None, _) => Outcome::Next(UnpinOutcome::Waiting),
+            (Some(since), _) => {
+                // Ended, its end time not in the view yet: until now.
+                let ended = run.ended.or((!active).then_some(now));
+                Outcome::Next(unpin_outcome(cx.rows, cx.id, package, since, now, ended))
+            }
+        };
+        if run.ended.is_some() {
+            u.frozen = Some(outcome.clone());
+        }
+        u.last = Some(outcome.clone());
+        Some((outcome, active.then_some(run.run)))
+    }
+
+    /// The view. Commands it sends go into `out`; `every_device` is the
+    /// tab's scope switch.
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        cx: TlsContext<'_>,
+        every_device: &mut bool,
+        out: &mut Vec<Command>,
+    ) -> Option<TlsAction> {
+        if let Some(wait) = self.refresh(&cx, Instant::now()) {
+            ui.ctx().request_repaint_after(wait);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(every_device, "All devices")
+                .on_hover_text("TLS rejections of every device's flows, not only this device's");
+        });
+        let muted_color = crate::theme::palette_of(ui).muted;
+        ui.add(Label::new(RichText::new(ABOUT_LINE).color(muted_color)).wrap());
+        ui.add_space(4.0);
+        if self.groups.is_empty() {
+            ui.add_space(4.0);
+            ui.add(Label::new(EMPTY_LINE).wrap());
+            return None;
+        }
+        let groups = std::mem::take(&mut self.groups);
+        let now = OffsetDateTime::now_utc();
+        let mut action = None;
+        let mut waiting = false;
+        ScrollArea::vertical()
+            .id_salt(("tls-rejections", cx.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for g in &groups {
+                    let mut pass = Pass {
+                        out: &mut *out,
+                        action: &mut action,
+                        waiting: &mut waiting,
+                    };
+                    let shown = ui
+                        .scope(|ui| self.card(ui, &cx, g, now, &mut pass))
+                        .response;
+                    if ui.is_rect_visible(shown.rect) {
+                        self.ask_facts(&cx, g, out);
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+        self.groups = groups;
+        if waiting {
+            // "No new connection yet" comes by time alone.
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        action
+    }
+
+    /// One group's card.
+    fn card(
+        &mut self,
+        ui: &mut Ui,
+        cx: &TlsContext<'_>,
+        g: &RejectGroup,
+        now: OffsetDateTime,
+        pass: &mut Pass<'_>,
+    ) {
+        let p = crate::theme::palette_of(ui);
+        let available = self.unpin_availability(cx, g);
+        let outcome = g
+            .package
+            .as_deref()
+            .filter(|_| g.device == cx.id)
+            .and_then(|pkg| self.outcome(cx, pkg, now));
+        let main = g
+            .hosts
+            .first()
+            .map_or(ReasonLine::Reason(RejectReason::Unknown), |(h, _)| {
+                self.reason(cx, g, h)
+            });
+        let error = g
+            .package
+            .as_ref()
+            .and_then(|pkg| self.facts.get(pkg))
+            .and_then(|f| f.error.clone());
+        let key = group_key(g);
+        let mut hosts_open = self.open_hosts.contains(&key);
+        let mut clicked = Clicked::default();
+        widgets::card(ui, |ui| {
+            let narrow = ui.available_width() < NARROW;
+            let row = ui.spacing().interact_size.y;
+            // The title, and the actions on the right.
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), row),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if !narrow {
+                        actions(ui, g, &available, &mut clicked);
+                    }
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), row),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let title = match &g.package {
+                                Some(pkg) => plain(pkg, NAME_CHARS),
+                                None => APP_UNKNOWN.to_owned(),
+                            };
+                            cut_label(ui, RichText::new(title).strong());
+                        },
+                    );
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                let total = g
+                    .hosts
+                    .iter()
+                    .map(|(_, n)| *n as usize)
+                    .sum::<usize>()
+                    .max(g.flows.len());
+                muted(ui, rejections(total));
+                let last = super::timeline::time_of_day(g.last);
+                muted(ui, format!("· last {}", last.get(..8).unwrap_or(&last)));
+                if g.device != cx.id {
+                    muted(ui, format!("· {}", plain(&g.device, 80)));
+                }
+            });
+            ui.add_space(4.0);
+            // The likely reason: the card's main line.
+            ui.add(Label::new(RichText::new(main.text()).color(p.text)).wrap());
+            if let Some(e) = &error {
+                cut_label(
+                    ui,
+                    RichText::new(format!("Couldn't check the app: {e}")).color(p.muted),
+                );
+            }
+            ui.add_space(4.0);
+            let shown = if hosts_open {
+                g.hosts.len()
+            } else {
+                HOSTS_SHOWN.min(g.hosts.len())
+            };
+            for (host, count) in g.hosts.iter().take(shown) {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), row - 4.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(format!("×{count}")).color(p.muted));
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), row - 4.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                cut_label(ui, RichText::new(plain(host, NAME_CHARS)).monospace());
+                            },
+                        );
+                    },
+                );
+                let own = self.reason(cx, g, host);
+                if own != main {
+                    cut_label(
+                        ui,
+                        RichText::new(format!("↳ {}", own.text())).color(p.muted),
+                    );
+                }
+            }
+            if g.hosts.len() > HOSTS_SHOWN {
+                let label = if hosts_open {
+                    "Fewer hosts".to_owned()
+                } else {
+                    format!("{} more hosts", g.hosts.len() - HOSTS_SHOWN)
+                };
+                if ui.link(label).clicked() {
+                    hosts_open = !hosts_open;
+                }
+            }
+            if narrow {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| actions(ui, g, &available, &mut clicked));
+            }
+            match &available {
+                Ok(_) => {}
+                Err(Off::DownloadFrida) => {
+                    if ui
+                        .link(DOWNLOAD_FRIDA_FIRST)
+                        .on_hover_text("Open the Frida tab to download it")
+                        .clicked()
+                    {
+                        clicked.open_frida = true;
+                    }
+                }
+                Err(Off::Because(why)) => {
+                    ui.add(Label::new(RichText::new(why.as_str()).color(p.muted)).wrap());
+                }
+            }
+            if let Some((o, run)) = &outcome {
+                ui.add_space(2.0);
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), row),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if let Some(run) = run
+                            && ui
+                                .link(STOP_UNPINNING)
+                                .on_hover_text("Stops the bypass")
+                                .clicked()
+                        {
+                            clicked.stop = Some(*run);
+                        }
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), row),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                widgets::status_dot(ui, o.color(&p));
+                                cut_label(ui, RichText::new(o.text()).color(p.text));
+                            },
+                        );
+                    },
+                );
+            }
+        });
+        if let Some((Outcome::Next(UnpinOutcome::Waiting), Some(_))) = &outcome {
+            *pass.waiting = true;
+        }
+        if hosts_open {
+            self.open_hosts.insert(key);
+        } else {
+            self.open_hosts.remove(&key);
+        }
+        if let Some(query) = clicked.show_flows {
+            *pass.action = Some(TlsAction::ShowFlows(query));
+        }
+        if clicked.open_frida {
+            *pass.action = Some(TlsAction::OpenFrida);
+        }
+        if let Some(package) = clicked.unpin {
+            self.unpin(cx.id, &package, pass.out);
+        }
+        if let Some(run) = clicked.stop {
+            pass.out.push(Command::Frida(FridaCommand::StopRun {
+                device: cx.id.to_owned(),
+                run,
+            }));
+        }
+    }
+}
+
+/// What one pass of the view hands back to the tab.
+struct Pass<'a> {
+    out: &'a mut Vec<Command>,
+    action: &'a mut Option<TlsAction>,
+    waiting: &'a mut bool,
+}
+
+/// What a card's controls were clicked for.
+#[derive(Debug, Default)]
+struct Clicked {
+    show_flows: Option<String>,
+    unpin: Option<String>,
+    stop: Option<RunId>,
+    open_frida: bool,
+}
+
+/// A card's buttons: Unpin rightmost in a right-to-left row, after Show
+/// flows in a wrapping one.
+fn actions(ui: &mut Ui, g: &RejectGroup, available: &Result<&str, Off>, clicked: &mut Clicked) {
+    let show = |ui: &mut Ui, clicked: &mut Clicked| {
+        if ui
+            .button(SHOW_FLOWS)
+            .on_hover_text("Show these rejections in the Flows view")
+            .clicked()
+        {
+            clicked.show_flows = Some(show_flows_query(g.package.as_deref(), &g.hosts));
+        }
+    };
+    let unpin = |ui: &mut Ui, clicked: &mut Clicked| {
+        let button = ui.add_enabled(available.is_ok(), egui::Button::new(UNPIN_BUTTON));
+        match available {
+            Ok(package) => {
+                if button
+                    .on_hover_text(
+                        "Force-stops the app and starts it again with certificate pinning \
+                         switched off (Frida)",
+                    )
+                    .clicked()
+                {
+                    clicked.unpin = Some((*package).to_owned());
+                }
+            }
+            Err(Off::DownloadFrida) => {
+                button.on_disabled_hover_text(DOWNLOAD_FRIDA_FIRST);
+            }
+            Err(Off::Because(why)) => {
+                button.on_disabled_hover_text(why.as_str());
+            }
+        }
+    };
+    if ui.layout().prefer_right_to_left() {
+        unpin(ui, clicked);
+        show(ui, clicked);
+    } else {
+        show(ui, clicked);
+        unpin(ui, clicked);
+    }
+}
+
+/// Whether the reason needs the app's facts: the certificate is trusted
+/// and nothing decided the reason without them.
+fn needs_facts(base: &ReasonFacts, without: RejectReason) -> bool {
+    matches!(base.cert, CertStatus::Trusted(_)) && without == RejectReason::Unknown
+}
+
+fn is_active(r: &RunView) -> bool {
+    !matches!(r.state, FridaRunState::Ended(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::certs::DeviceCertView;
+    use super::super::table;
+    use super::super::traffic::{TrafficMode, TrafficView};
+    use super::*;
+    use aemu_core::{
+        CertCurrency, FlowId, FlowState, FlowStore, FridaAbi, NewFlow, Protocol, ServerHealth,
+        StoreLimits, Transport, TrustStore,
+    };
+    use std::sync::Arc;
+
+    const T0: i64 = 1_800_000_000;
+
+    fn at(secs: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(T0 + secs).expect("time")
+    }
+
+    fn store(dir: &tempfile::TempDir) -> Arc<FlowStore> {
+        Arc::new(FlowStore::new(
+            dir.path().join("spill"),
+            StoreLimits::default(),
+        ))
+    }
+
+    fn flow(s: &FlowStore, conn: u64, method: &str, host: &str, secs: i64) -> FlowId {
+        s.begin(
+            NewFlow {
+                started: at(secs),
+                device: "d".into(),
+                conn,
+                method: method.into(),
+                scheme: "https".into(),
+                host: host.into(),
+                path: if method == "CONNECT" { "" } else { "/x" }.into(),
+                protocol: (method != "CONNECT").then_some(Protocol::Http1),
+                transport: Transport::Tcp,
+                origin: aemu_core::Origin::Device,
+            },
+            vec![],
+        )
+    }
+
+    /// A TLS-rejected CONNECT of connection `conn` to `host`.
+    fn rejected(s: &FlowStore, conn: u64, host: &str, secs: i64) {
+        let id = flow(s, conn, "CONNECT", host, secs);
+        s.finish(id, FlowState::TlsRejected);
+    }
+
+    /// A completed decrypted GET of connection `conn` to `host`.
+    fn decrypted(s: &FlowStore, conn: u64, host: &str, secs: i64) {
+        let id = flow(s, conn, "GET", host, secs);
+        s.finish(id, FlowState::Complete);
+    }
+
+    fn frida(installed: bool, runs: Vec<RunView>) -> FridaView {
+        FridaView {
+            support: Ok(FridaAbi::Arm64),
+            installed: installed.then(|| "17.32.1".to_owned()),
+            on_device: installed,
+            server: ServerHealth::Stopped,
+            runs,
+        }
+    }
+
+    fn unpin_run(id: u64, spawned: Option<i64>, ended: Option<i64>) -> RunView {
+        RunView {
+            run: RunId(id),
+            package: "com.a".into(),
+            kind: RunKind::Unpin,
+            started: at(5),
+            spawned: spawned.map(at),
+            ended: ended.map(at),
+            state: if ended.is_some() {
+                FridaRunState::Ended("The app closed".into())
+            } else {
+                FridaRunState::Running
+            },
+            hooked: vec![],
+            missing: vec![],
+            hits: 0,
+            events: 0,
+            dropped: 0,
+            too_long: 0,
+            errors: 0,
+        }
+    }
+
+    /// A Traffic tab on `s` showing the TLS rejections view of a running
+    /// Research device that trusts the certificate as a user CA, with
+    /// Frida downloaded.
+    fn tab(s: &Arc<FlowStore>) -> TrafficView {
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(s), 1);
+        v.pull(s, 1);
+        v.running = true;
+        v.api = 34;
+        v.cert.set_status(DeviceCertView {
+            status: CertStatus::Trusted(TrustStore::User),
+            currency: CertCurrency::Current,
+            identity: None,
+            detail: None,
+        });
+        v.set_mode(TrafficMode::TlsRejections);
+        v.tls.every = Duration::ZERO;
+        v.tls.frida = Some(frida(true, vec![]));
+        v
+    }
+
+    /// One store with com.a rejecting two hosts (connection 1).
+    fn one_app(dir: &tempfile::TempDir) -> Arc<FlowStore> {
+        let s = store(dir);
+        rejected(&s, 1, "a1.test", 1);
+        rejected(&s, 1, "a1.test", 2);
+        rejected(&s, 1, "a2.test", 3);
+        s.set_package_for_conn("d", 1, "com.a".into());
+        s
+    }
+
+    type Drawn = Vec<(String, egui::Rect)>;
+
+    fn pass(
+        ctx: &egui::Context,
+        v: &mut TrafficView,
+        kind: DeviceKind,
+        size: (f32, f32),
+        events: Vec<egui::Event>,
+    ) -> (Vec<Command>, Drawn) {
+        let mut out = vec![];
+        let mut pick = None;
+        let input = table::testing::input(size, events);
+        let mut output = ctx.run_ui(input, |ui| v.ui(ui, "d", kind, &mut pick, &mut out));
+        output.textures_delta.clear();
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        (out, texts)
+    }
+
+    /// Two passes (the first lays out); the commands of both and the
+    /// texts of the second.
+    fn draw(v: &mut TrafficView, kind: DeviceKind) -> (Vec<Command>, Vec<String>) {
+        let ctx = egui::Context::default();
+        let (mut out, _) = pass(&ctx, v, kind, (1400.0, 900.0), vec![]);
+        let (more, texts) = pass(&ctx, v, kind, (1400.0, 900.0), vec![]);
+        out.extend(more);
+        (out, texts.into_iter().map(|t| t.0).collect())
+    }
+
+    /// Clicks the text `label`; the commands of every pass.
+    fn click(v: &mut TrafficView, kind: DeviceKind, label: &str) -> Vec<Command> {
+        let ctx = egui::Context::default();
+        let size = (1400.0, 900.0);
+        let (mut out, _) = pass(&ctx, v, kind, size, vec![]);
+        let (more, texts) = pass(&ctx, v, kind, size, vec![]);
+        out.extend(more);
+        let at = texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+            .1
+            .center();
+        let [down, up] = table::testing::click_at(at);
+        out.extend(pass(&ctx, v, kind, size, down).0);
+        out.extend(pass(&ctx, v, kind, size, up).0);
+        out
+    }
+
+    fn facts_asked(out: &[Command]) -> Vec<String> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Tool {
+                    id,
+                    cmd: ToolCommand::RejectionFacts { package },
+                } if id == "d" => Some(package.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn unpins(out: &[Command]) -> Vec<(String, String)> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Frida(FridaCommand::Unpin { device, package }) => {
+                    Some((device.clone(), package.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn view_lists_groups_with_reason() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        // Connection 2 has no app: its group is the host's.
+        rejected(&s, 2, "x.test", 4);
+        let mut v = tab(&s);
+        v.pull(&s, 1);
+        let (out, texts) = draw(&mut v, DeviceKind::Research);
+        assert_eq!(facts_asked(&out), ["com.a"]);
+        assert!(texts.iter().any(|t| t == CHECKING_APP), "{texts:?}");
+        v.tls.facts_answered(
+            "com.a",
+            vec![
+                ("a1.test".into(), true, true),
+                ("a2.test".into(), true, true),
+            ],
+        );
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        for want in [
+            "com.a",
+            APP_UNKNOWN,
+            "a1.test",
+            "a2.test",
+            "x.test",
+            RejectReason::Pinning { config_pins: true }.text(),
+            RejectReason::Unknown.text(),
+            "3 rejections",
+            SHOW_FLOWS,
+            UNPIN_BUTTON,
+        ] {
+            assert!(texts.iter().any(|t| t == want), "{want}: {texts:?}");
+        }
+        // The counts of each host.
+        assert!(texts.iter().any(|t| t == "×2"), "{texts:?}");
+    }
+
+    #[test]
+    fn unpin_disabled_on_play_store_with_reason() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        let (_, texts) = draw(&mut v, DeviceKind::PlayStore);
+        assert!(texts.iter().any(|t| t == NEEDS_RESEARCH), "{texts:?}");
+        let out = click(&mut v, DeviceKind::PlayStore, UNPIN_BUTTON);
+        assert!(unpins(&out).is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn unpin_disabled_without_frida_links_to_tab() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        v.tls.frida = Some(frida(false, vec![]));
+        let out = click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        assert!(unpins(&out).is_empty(), "{out:?}");
+        // The reason is a link to the Frida tab.
+        click(&mut v, DeviceKind::Research, DOWNLOAD_FRIDA_FIRST);
+        assert!(v.take_open_frida());
+        assert!(!v.take_open_frida(), "once");
+        // A saved session (or a stopped device) can't unpin.
+        v.tls.frida = Some(frida(true, vec![]));
+        v.running = false;
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == OPEN_LIVE_DEVICE), "{texts:?}");
+    }
+
+    #[test]
+    fn unknown_app_cant_be_unpinned() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        rejected(&s, 2, "x.test", 4);
+        let mut v = tab(&s);
+        let (out, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == APP_NOT_KNOWN), "{texts:?}");
+        assert!(facts_asked(&out).is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn unpin_click_sends_command_and_shows_waiting() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        let out = click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        assert_eq!(unpins(&out), [("d".to_owned(), "com.a".to_owned())]);
+        let (out, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == UnpinOutcome::Waiting.text().as_str()),
+            "{texts:?}"
+        );
+        assert!(unpins(&out).is_empty(), "one click, one command");
+    }
+
+    #[test]
+    fn waiting_until_spawned() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        // The run is listed, not spawned yet; a rejection meanwhile (the
+        // old process) never counts.
+        v.tls.frida = Some(frida(true, vec![unpin_run(7, None, None)]));
+        rejected(&s, 1, "a1.test", 20);
+        v.pull(&s, 1);
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == UnpinOutcome::Waiting.text().as_str()),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == STOP_UNPINNING), "{texts:?}");
+    }
+
+    #[test]
+    fn outcome_updates_to_works_when_a_flow_completes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        v.tls.frida = Some(frida(true, vec![unpin_run(7, Some(10), None)]));
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == UnpinOutcome::Waiting.text().as_str()),
+            "{texts:?}"
+        );
+        decrypted(&s, 1, "a1.test", 20);
+        v.pull(&s, 1);
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        let works = UnpinOutcome::Works("a1.test".into()).text();
+        assert!(texts.contains(&works), "{texts:?}");
+        // Stop unpinning sends StopRun for that run.
+        let out = click(&mut v, DeviceKind::Research, STOP_UNPINNING);
+        assert!(
+            out.iter().any(|c| matches!(
+                c,
+                Command::Frida(FridaCommand::StopRun { device, run }) if device == "d" && *run == RunId(7)
+            )),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn outcome_frozen_after_run_end() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        v.tls.frida = Some(frida(true, vec![unpin_run(7, Some(10), Some(30))]));
+        // After the end: the app reopened without the bypass.
+        rejected(&s, 1, "a1.test", 40);
+        v.pull(&s, 1);
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        let closed = UnpinOutcome::AppClosed.text();
+        assert!(texts.contains(&closed), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == STOP_UNPINNING), "{texts:?}");
+        // Later flows, or the run leaving the view, change nothing.
+        decrypted(&s, 1, "a1.test", 50);
+        v.pull(&s, 1);
+        v.tls.frida = Some(frida(true, vec![]));
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.contains(&closed), "{texts:?}");
+    }
+
+    #[test]
+    fn show_flows_sets_the_filter() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        click(&mut v, DeviceKind::Research, SHOW_FLOWS);
+        assert_eq!(v.mode(), TrafficMode::Flows);
+        assert_eq!(v.query_text(), "is:tls-rejected package:com.a");
+        assert_eq!(v.visible("d").len(), 3);
+        // An unknown app's group filters by its host.
+        assert_eq!(
+            show_flows_query(None, &[("x.test".into(), 1)]),
+            "is:tls-rejected host:x.test"
+        );
+    }
+
+    #[test]
+    fn facts_requested_once_per_package() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        let mut asked = vec![];
+        for _ in 0..4 {
+            asked.extend(facts_asked(&draw(&mut v, DeviceKind::Research).0));
+        }
+        assert_eq!(asked, ["com.a"]);
+        // Answered: nothing more while no new host shows up.
+        v.tls.facts_answered(
+            "com.a",
+            vec![
+                ("a1.test".into(), true, false),
+                ("a2.test".into(), true, false),
+            ],
+        );
+        rejected(&s, 1, "a1.test", 9);
+        v.pull(&s, 1);
+        assert!(facts_asked(&draw(&mut v, DeviceKind::Research).0).is_empty());
+        // A decided reason needs no facts: a device without the CA.
+        let s2 = one_app(&tempfile::tempdir().expect("dir"));
+        let mut w = tab(&s2);
+        w.cert.set_status(DeviceCertView {
+            status: CertStatus::NotTrusted,
+            currency: CertCurrency::Current,
+            identity: None,
+            detail: None,
+        });
+        let (out, texts) = draw(&mut w, DeviceKind::Research);
+        assert!(facts_asked(&out).is_empty(), "{out:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == RejectReason::CaNotInstalled.text()),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn new_host_requests_facts_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        assert_eq!(
+            facts_asked(&draw(&mut v, DeviceKind::Research).0),
+            ["com.a"]
+        );
+        v.tls.facts_answered(
+            "com.a",
+            vec![
+                ("a1.test".into(), true, false),
+                ("a2.test".into(), true, false),
+            ],
+        );
+        rejected(&s, 1, "new.test", 9);
+        v.pull(&s, 1);
+        assert_eq!(
+            facts_asked(&draw(&mut v, DeviceKind::Research).0),
+            ["com.a"]
+        );
+        assert!(facts_asked(&draw(&mut v, DeviceKind::Research).0).is_empty());
+    }
+
+    #[test]
+    fn facts_failure_shows_unknown_reason() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        draw(&mut v, DeviceKind::Research);
+        v.tls.facts_failed(
+            "com.a",
+            &UserError {
+                title: "Couldn't pull the app\u{1b}[31m\u{202e}".into(),
+                next_step: String::new(),
+                details: String::new(),
+            },
+        );
+        let (out, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(facts_asked(&out).is_empty(), "not asked again: {out:?}");
+        assert!(
+            texts.iter().any(|t| t == RejectReason::Unknown.text()),
+            "{texts:?}"
+        );
+        let error = texts
+            .iter()
+            .find(|t| t.contains("Couldn't pull the app"))
+            .unwrap_or_else(|| panic!("{texts:?}"));
+        assert!(
+            !error.contains('\u{1b}') && !error.contains('\u{202e}'),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn long_host_does_not_break_the_card() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let host = format!("{}.test", "h".repeat(400));
+        let package = format!("com.{}", "p".repeat(200));
+        rejected(&s, 1, &host, 1);
+        s.set_package_for_conn("d", 1, package);
+        let mut v = tab(&s);
+        let ctx = egui::Context::default();
+        for width in [1400.0, 420.0] {
+            pass(&ctx, &mut v, DeviceKind::Research, (width, 900.0), vec![]);
+            let (_, texts) = pass(&ctx, &mut v, DeviceKind::Research, (width, 900.0), vec![]);
+            for (t, r) in &texts {
+                assert!(r.right() <= width + 0.5, "{width}: {t:?} at {r:?}");
+            }
+            for label in [SHOW_FLOWS, UNPIN_BUTTON] {
+                assert!(texts.iter().any(|(t, _)| t == label), "{width}: {label}");
+            }
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _)| t.starts_with("hhh") && t.ends_with('…')),
+                "{width}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn groups_built_only_when_rows_change() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        v.tls.every = REBUILD_EVERY;
+        draw(&mut v, DeviceKind::Research);
+        let built = v.tls.built;
+        assert!(built.is_some());
+        draw(&mut v, DeviceKind::Research);
+        assert_eq!(v.tls.built, built, "same rows: no new build");
+    }
+}

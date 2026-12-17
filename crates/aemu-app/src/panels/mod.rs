@@ -47,6 +47,7 @@ pub mod table;
 pub mod terminal;
 pub mod text;
 pub mod timeline;
+pub mod tlsreject;
 pub mod traces;
 pub mod traffic;
 pub mod traffic_filters;
@@ -541,6 +542,21 @@ impl Tools {
         }
     }
 
+    /// Hands the TLS rejections view the device's Frida state (asked for
+    /// once per device run on a running Research device, as the Frida tab
+    /// does).
+    fn feed_tls(&mut self, id: &str, device: DeviceKind, now: f64, out: &mut Vec<Command>) {
+        if self.traffic.mode() != TrafficMode::TlsRejections {
+            return;
+        }
+        if device == DeviceKind::Research && self.traffic.running {
+            self.frida.ask_view(id, now, out);
+        }
+        if self.traffic.tls.frida != self.frida.view {
+            self.traffic.tls.frida = self.frida.view.clone();
+        }
+    }
+
     /// The user clicked the tab `kind`: opens it, and puts the keyboard in
     /// the input of the tabs that have one (a click on the tab is a move
     /// into the panel).
@@ -593,8 +609,12 @@ impl Tools {
             ToolUpdate::AppDetail(detail) => self.apps.set_detail(*detail),
             ToolUpdate::AppReport { id, report, .. } => self.apps.set_report(id, report),
             ToolUpdate::AppReportFailed { id, reason } => self.apps.report_failed(id, reason),
-            // Read by the TLS rejections view (not built yet).
-            ToolUpdate::RejectionFacts { .. } | ToolUpdate::RejectionFactsFailed { .. } => {}
+            ToolUpdate::RejectionFacts { package, rules, .. } => {
+                self.traffic.tls.facts_answered(&package, rules);
+            }
+            ToolUpdate::RejectionFactsFailed { package, error } => {
+                self.traffic.tls.facts_failed(&package, &error);
+            }
             ToolUpdate::BackupWaiting { package } => self.apps.backup_asked = Some(package),
             ToolUpdate::AppDetailFailed { package, error } => {
                 self.apps.detail_failed(&package, error);
@@ -1034,6 +1054,7 @@ impl Tools {
                 }
             });
             self.traffic.set_traces(id, count);
+            self.feed_tls(id, device, now, out);
         }
         if kind == PanelKind::Frida && device == DeviceKind::Research && self.apps.wants_list() {
             // The app choice is the Apps tab's list.
@@ -1084,6 +1105,9 @@ impl Tools {
         }
         if let Some(action) = self.traffic.take_timeline_request() {
             self.timeline_action(action, id, out);
+        }
+        if self.traffic.take_open_frida() {
+            self.open(PanelKind::Frida);
         }
         if let Some(index) = self.logcat.jump_to_traffic.take() {
             self.show_traffic_before(index);
@@ -2606,6 +2630,61 @@ mod tests {
         t.show_traffic_before(2);
         assert_eq!(t.traffic.query_text(), expect("com.example.other"));
         assert_eq!(t.traffic.mode(), TrafficMode::Flows);
+    }
+
+    #[test]
+    fn tls_rejections_view_gets_frida_facts_and_opens_the_frida_tab() {
+        let draw = |t: &mut Tools| {
+            let ctx = egui::Context::default();
+            let mut out = vec![];
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                t.ui(ui, "d", DeviceKind::Research, 1.0, &mut out);
+            });
+            output.textures_delta.clear();
+            out
+        };
+        let mut t = Tools::default();
+        t.open(PanelKind::Traffic);
+        t.traffic.set_mode(TrafficMode::TlsRejections);
+        t.traffic.running = true;
+        // Frida's state is asked for once, before the Frida tab opens.
+        let checks = |out: &[Command]| {
+            out.iter()
+                .filter(|c| {
+                    matches!(c, Command::Frida(aemu_core::FridaCommand::CheckServer(d)) if d == "d")
+                })
+                .count()
+        };
+        assert_eq!(checks(&draw(&mut t)), 1);
+        assert_eq!(checks(&draw(&mut t)), 0);
+        let view = aemu_core::FridaView {
+            support: Ok(aemu_core::FridaAbi::Arm64),
+            installed: None,
+            on_device: false,
+            server: aemu_core::ServerHealth::Stopped,
+            runs: vec![],
+        };
+        t.frida.on_view(view.clone());
+        draw(&mut t);
+        assert_eq!(t.traffic.tls.frida.as_ref(), Some(&view));
+        // The app's facts reach the view.
+        t.traffic.tls.expect_facts("com.a");
+        t.apply(ToolUpdate::RejectionFactsFailed {
+            package: "com.a".into(),
+            error: UserError {
+                title: "Couldn't pull the app".into(),
+                next_step: String::new(),
+                details: String::new(),
+            },
+        });
+        assert_eq!(
+            t.traffic.tls.facts_error("com.a").as_deref(),
+            Some("Couldn't pull the app")
+        );
+        // "Download Frida first" opens the Frida tab.
+        t.traffic.click_open_frida();
+        draw(&mut t);
+        assert_eq!(t.panel, Some(PanelKind::Frida));
     }
 
     #[test]

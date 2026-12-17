@@ -42,9 +42,9 @@ const LIST_SHOWN: usize = 60;
 const NAME_CHARS: usize = 160;
 const ERROR_CHARS: usize = 600;
 
-const NOT_DOWNLOADED: &str = "Download Frida first";
+pub(crate) const NOT_DOWNLOADED: &str = "Download Frida first";
 const NO_APP: &str = "Choose an app first";
-const TOO_MANY: &str = "At most 4 Frida runs at a time. Stop one first.";
+pub(crate) const TOO_MANY: &str = "At most 4 Frida runs at a time. Stop one first.";
 const NO_PRESET: &str = "Choose at least one preset";
 const NOT_RUNNING: &str = "Start the server first";
 const DOWNLOADING: &str = "Frida is being downloaded";
@@ -309,6 +309,16 @@ impl FridaTab {
         }
     }
 
+    /// Asks the core for Frida's state on the device once per device run
+    /// (the tab's first draw, or the TLS rejections view before it).
+    pub fn ask_view(&mut self, id: &str, now: f64, out: &mut Vec<Command>) {
+        if !self.asked {
+            self.asked = true;
+            self.last_check = now;
+            out.push(Command::Frida(FridaCommand::CheckServer(id.to_owned())));
+        }
+    }
+
     fn installed(&self) -> bool {
         self.view.as_ref().is_some_and(|v| v.installed.is_some())
     }
@@ -354,11 +364,7 @@ impl FridaTab {
             }
             return;
         }
-        if !self.asked {
-            self.asked = true;
-            self.last_check = now;
-            out.push(Command::Frida(FridaCommand::CheckServer(id.to_owned())));
-        }
+        self.ask_view(id, now, out);
         if matches!(self.health(), ServerHealth::Running { .. })
             && now - self.last_check >= CHECK_EVERY
         {

@@ -161,7 +161,7 @@ pub fn traffic_before_query(app: Option<&str>, at: OffsetDateTime) -> String {
 }
 
 /// The time of day of `t` in this computer's local time, `HH:MM:SS.mmm`.
-fn time_of_day(t: OffsetDateTime) -> String {
+pub(crate) fn time_of_day(t: OffsetDateTime) -> String {
     let stamp = query_time(t);
     match stamp.split_once(' ') {
         Some((_, time)) => time.to_owned(),
