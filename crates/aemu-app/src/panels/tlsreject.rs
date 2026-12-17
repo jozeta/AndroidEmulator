@@ -18,8 +18,9 @@ use super::traffic_filters as filt;
 use crate::widgets::{self, muted};
 use aemu_core::{
     CertStatus, Command, DeviceKind, FlowSummary, FridaCommand, FridaRunState, FridaView,
-    MAX_RUNS_PER_DEVICE, OffsetDateTime, ReasonFacts, RejectGroup, RejectReason, RunId, RunKind,
-    RunView, ToolCommand, UnpinOutcome, UserError, group_rejections, likely_reason, unpin_outcome,
+    MAX_GROUP_FLOWS, MAX_RUNS_PER_DEVICE, OffsetDateTime, ReasonFacts, RejectGroup, RejectReason,
+    RunId, RunKind, RunView, ToolCommand, UnpinOutcome, UserError, group_rejections, likely_reason,
+    unpin_outcome,
 };
 use egui::{Align, Label, Layout, RichText, ScrollArea, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -55,6 +56,12 @@ pub const EMPTY_LINE: &str =
     "No TLS rejections yet. An app that refuses the proxy's certificate shows here.";
 /// The groups are made again at most this often.
 pub const REBUILD_EVERY: Duration = Duration::from_secs(1);
+/// How long a clicked Unpin waits for its run to be listed.
+pub const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// The outcome line of an Unpin whose device stopped.
+pub const DEVICE_STOPPED: &str = "The device stopped";
+/// The start of the outcome line of an Unpin that never started.
+const NOT_STARTED: &str = "Unpinning didn't start:";
 /// Hosts a card lists before "N more hosts".
 const HOSTS_SHOWN: usize = 3;
 /// Characters kept of a package name or a host (shown cut to the card).
@@ -140,18 +147,23 @@ struct Unpin {
     before: BTreeSet<u64>,
     /// The run, once the core's view lists it.
     run: Option<RunId>,
-    /// The outcome of an ended run (it never changes again).
+    /// When it was clicked (its run must be listed within
+    /// [`START_TIMEOUT`]).
+    clicked: Option<Instant>,
+    /// The outcome once it can no longer change: the run ended, left the
+    /// view or never started.
     frozen: Option<Outcome>,
-    /// The outcome last shown (kept when the run leaves the view).
-    last: Option<Outcome>,
 }
 
 /// The outcome line of a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
     Next(UnpinOutcome),
-    /// The run ended before the app was started: its end text (plain).
+    /// The run ended before the app was started, or never started: what
+    /// happened (plain).
     Failed(String),
+    /// The run ended with its device.
+    Ended(&'static str),
 }
 
 impl Outcome {
@@ -159,6 +171,7 @@ impl Outcome {
         match self {
             Outcome::Next(o) => plain(&o.text(), NAME_CHARS + 80),
             Outcome::Failed(t) => t.clone(),
+            Outcome::Ended(t) => (*t).to_owned(),
         }
     }
 
@@ -167,7 +180,7 @@ impl Outcome {
             Outcome::Next(UnpinOutcome::Works(_)) => p.ok,
             Outcome::Next(UnpinOutcome::StillRejected(_)) | Outcome::Failed(_) => p.bad,
             Outcome::Next(UnpinOutcome::Waiting | UnpinOutcome::NoConnection) => p.warn,
-            Outcome::Next(UnpinOutcome::AppClosed) => p.muted,
+            Outcome::Next(UnpinOutcome::AppClosed) | Outcome::Ended(_) => p.muted,
         }
     }
 }
@@ -208,8 +221,12 @@ pub struct TlsRejectView {
     built: Option<Instant>,
     /// The least time between two builds (tests set zero).
     pub every: Duration,
+    /// How long a clicked Unpin waits for its run (tests shorten it).
+    pub start_timeout: Duration,
     /// The store the facts are of.
     facts_epoch: u64,
+    /// The live traffic of a running device was shown in the last pass.
+    was_live: bool,
     facts: HashMap<String, Facts>,
     /// Unpins started here, by package.
     unpins: HashMap<String, Unpin>,
@@ -226,7 +243,9 @@ impl Default for TlsRejectView {
             key: None,
             built: None,
             every: REBUILD_EVERY,
+            start_timeout: START_TIMEOUT,
             facts_epoch: 0,
+            was_live: false,
             facts: HashMap::new(),
             unpins: HashMap::new(),
             open_hosts: BTreeSet::new(),
@@ -251,9 +270,15 @@ pub fn show_flows_query(package: Option<&str>, hosts: &[(String, u32)]) -> Strin
     format!("is:tls-rejected {token}")
 }
 
-/// "1 rejection", "3 rejections".
-fn rejections(n: usize) -> String {
-    if n == 1 {
+/// Next to "N more hosts" when a hidden host's reason differs.
+pub const OTHER_REASONS: &str = "Other hosts have other reasons";
+
+/// "1 rejection", "3 rejections"; "1000+ rejections" when the group's
+/// list was cut (`capped`).
+fn rejections(n: usize, capped: bool) -> String {
+    if capped {
+        format!("{n}+ rejections")
+    } else if n == 1 {
         "1 rejection".to_owned()
     } else {
         format!("{n} rejections")
@@ -279,6 +304,19 @@ fn cut_label(ui: &mut Ui, text: RichText) -> egui::Response {
 impl TlsRejectView {
     /// The core's facts of `package` (`ToolUpdate::RejectionFacts`). An app
     /// not asked for is left out.
+    /// The device's error notice came (`ToolUpdate::Failed`). A refused
+    /// Unpin comes only this way, naming no app: every Unpin still waiting
+    /// for its run takes it as its refusal. One whose run is listed is
+    /// left alone.
+    pub fn unpin_failed(&mut self, error: &UserError) {
+        let why = plain(&error.title, ERROR_CHARS);
+        for u in self.unpins.values_mut() {
+            if u.run.is_none() && u.frozen.is_none() {
+                u.frozen = Some(Outcome::Failed(format!("{NOT_STARTED} {why}")));
+            }
+        }
+    }
+
     pub fn facts_answered(&mut self, package: &str, rules: Vec<(String, bool, bool)>) {
         let Some(f) = self.facts.get_mut(package) else {
             return;
@@ -321,6 +359,16 @@ impl TlsRejectView {
             self.facts_epoch = cx.store_epoch;
             self.facts.clear();
         }
+        if cx.live && !self.was_live {
+            // A new device run: a failure (say, the device stopped during
+            // the pull) may not hold any more; such apps are asked again.
+            for f in self.facts.values_mut() {
+                if f.error.take().is_some() {
+                    f.asked.clear();
+                }
+            }
+        }
+        self.was_live = cx.live;
         let key = (cx.version, cx.all_devices, cx.id.to_owned());
         if self.key.as_ref() == Some(&key) {
             return None;
@@ -397,6 +445,10 @@ impl TlsRejectView {
         g: &'g RejectGroup,
     ) -> Result<&'g str, Off> {
         let because = |t: &str| Err(Off::Because(t.to_owned()));
+        // Another device's card first: this window's kind isn't its.
+        if g.device != cx.id {
+            return because(OPEN_LIVE_DEVICE);
+        }
         if cx.kind != DeviceKind::Research {
             return because(NEEDS_RESEARCH);
         }
@@ -415,12 +467,12 @@ impl TlsRejectView {
         if view.installed.is_none() {
             return Err(Off::DownloadFrida);
         }
-        if self
-            .unpins
-            .get(package)
-            .and_then(|u| u.run)
-            .is_some_and(|run| view.runs.iter().any(|r| r.run == run && is_active(r)))
-        {
+        // Ours waits for its run, or its run is active.
+        if self.unpins.get(package).is_some_and(|u| {
+            u.frozen.is_none()
+                && u.run
+                    .is_none_or(|run| view.runs.iter().any(|r| r.run == run && is_active(r)))
+        }) {
             return because(UNPINNING);
         }
         if view.runs.iter().filter(|r| is_active(r)).count() >= MAX_RUNS_PER_DEVICE {
@@ -442,6 +494,7 @@ impl TlsRejectView {
             package.to_owned(),
             Unpin {
                 before,
+                clicked: Some(Instant::now()),
                 ..Unpin::default()
             },
         );
@@ -473,13 +526,30 @@ impl TlsRejectView {
                 .max_by_key(|r| (r.started, r.run.0))
                 .map(|r| r.run);
         }
-        let Some(run) = u.run.and_then(|id| runs.iter().find(|r| r.run == id)) else {
-            // Not listed yet, or gone with the device: as last shown.
-            let last = u
-                .last
-                .clone()
-                .unwrap_or(Outcome::Next(UnpinOutcome::Waiting));
-            return Some((last, None));
+        let view_gone = self.frida.is_none();
+        let Some(id) = u.run else {
+            // Not listed yet: the device stopped, or no run came in time
+            // (a refusal comes as `unpin_failed`).
+            let waited = u.clicked.map_or(Duration::MAX, |c| c.elapsed());
+            let outcome = if view_gone {
+                Outcome::Ended(DEVICE_STOPPED)
+            } else if waited >= self.start_timeout {
+                Outcome::Failed(format!("{NOT_STARTED} no response"))
+            } else {
+                return Some((Outcome::Next(UnpinOutcome::Waiting), None));
+            };
+            u.frozen = Some(outcome.clone());
+            return Some((outcome, None));
+        };
+        let Some(run) = runs.iter().find(|r| r.run == id) else {
+            // Gone before its end reached the view.
+            let outcome = if view_gone {
+                Outcome::Ended(DEVICE_STOPPED)
+            } else {
+                Outcome::Next(UnpinOutcome::AppClosed)
+            };
+            u.frozen = Some(outcome.clone());
+            return Some((outcome, None));
         };
         let active = is_active(run);
         let outcome = match (run.spawned, &run.state) {
@@ -494,7 +564,6 @@ impl TlsRejectView {
         if run.ended.is_some() {
             u.frozen = Some(outcome.clone());
         }
-        u.last = Some(outcome.clone());
         Some((outcome, active.then_some(run.run)))
     }
 
@@ -563,12 +632,13 @@ impl TlsRejectView {
         pass: &mut Pass<'_>,
     ) {
         let p = crate::theme::palette_of(ui);
-        let available = self.unpin_availability(cx, g);
+        // The outcome first: it may end a wait, which frees the button.
         let outcome = g
             .package
             .as_deref()
             .filter(|_| g.device == cx.id)
             .and_then(|pkg| self.outcome(cx, pkg, now));
+        let available = self.unpin_availability(cx, g);
         let main = g
             .hosts
             .first()
@@ -614,7 +684,8 @@ impl TlsRejectView {
                     .map(|(_, n)| *n as usize)
                     .sum::<usize>()
                     .max(g.flows.len());
-                muted(ui, rejections(total));
+                let capped = g.flows.len() >= MAX_GROUP_FLOWS && total == g.flows.len();
+                muted(ui, rejections(total, capped));
                 let last = super::timeline::time_of_day(g.last);
                 muted(ui, format!("· last {}", last.get(..8).unwrap_or(&last)));
                 if g.device != cx.id {
@@ -665,9 +736,19 @@ impl TlsRejectView {
                 } else {
                     format!("{} more hosts", g.hosts.len() - HOSTS_SHOWN)
                 };
-                if ui.link(label).clicked() {
-                    hosts_open = !hosts_open;
-                }
+                let hidden_differ = !hosts_open
+                    && g.hosts
+                        .iter()
+                        .skip(HOSTS_SHOWN)
+                        .any(|(h, _)| self.reason(cx, g, h) != main);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.link(label).clicked() {
+                        hosts_open = !hosts_open;
+                    }
+                    if hidden_differ {
+                        muted(ui, OTHER_REASONS);
+                    }
+                });
             }
             if narrow {
                 ui.add_space(4.0);
@@ -714,7 +795,7 @@ impl TlsRejectView {
                 );
             }
         });
-        if let Some((Outcome::Next(UnpinOutcome::Waiting), Some(_))) = &outcome {
+        if let Some((Outcome::Next(UnpinOutcome::Waiting), _)) = &outcome {
             *pass.waiting = true;
         }
         if hosts_open {
@@ -1173,6 +1254,198 @@ mod tests {
         v.tls.frida = Some(frida(true, vec![]));
         let (_, texts) = draw(&mut v, DeviceKind::Research);
         assert!(texts.contains(&closed), "{texts:?}");
+    }
+
+    fn waiting(texts: &[String]) -> bool {
+        texts
+            .iter()
+            .any(|t| t == UnpinOutcome::Waiting.text().as_str())
+    }
+
+    #[test]
+    fn refused_unpin_clears_waiting() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(waiting(&texts), "{texts:?}");
+        // Pending: no second click.
+        assert!(unpins(&click(&mut v, DeviceKind::Research, UNPIN_BUTTON)).is_empty());
+        // The core refused it (its error notice), before any run.
+        v.tls.unpin_failed(&UserError {
+            title: "The app isn't installed\u{1b}".into(),
+            next_step: String::new(),
+            details: String::new(),
+        });
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(!waiting(&texts), "{texts:?}");
+        assert!(
+            texts.iter().any(
+                |t| t.starts_with("Unpinning didn't start: The app isn't installed")
+                    && !t.contains('\u{1b}')
+            ),
+            "{texts:?}"
+        );
+        // The button works again.
+        let out = click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        assert_eq!(unpins(&out), [("d".to_owned(), "com.a".to_owned())]);
+        // An error once a run is listed is that run's business.
+        v.tls.frida = Some(frida(true, vec![unpin_run(9, Some(10), None)]));
+        draw(&mut v, DeviceKind::Research);
+        v.tls.unpin_failed(&UserError {
+            title: "Something else".into(),
+            next_step: String::new(),
+            details: String::new(),
+        });
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(waiting(&texts), "{texts:?}");
+    }
+
+    #[test]
+    fn no_run_within_10s_clears_waiting() {
+        assert_eq!(START_TIMEOUT, Duration::from_secs(10));
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(waiting(&texts), "within 10 s: {texts:?}");
+        v.tls.start_timeout = Duration::ZERO;
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(!waiting(&texts), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Unpinning didn't start: no response"),
+            "{texts:?}"
+        );
+        // A run that shows up late changes nothing; the button works.
+        v.tls.frida = Some(frida(true, vec![unpin_run(7, Some(10), None)]));
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Unpinning didn't start: no response")
+        );
+        v.tls.frida = Some(frida(true, vec![]));
+        let out = click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        assert_eq!(unpins(&out).len(), 1);
+    }
+
+    #[test]
+    fn device_stop_freezes_outcome() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        v.tls.frida = Some(frida(true, vec![unpin_run(7, Some(10), None)]));
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(waiting(&texts), "{texts:?}");
+        // The device stops: the Frida view goes.
+        v.tls.frida = None;
+        v.running = false;
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(!waiting(&texts), "{texts:?}");
+        assert!(texts.iter().any(|t| t == DEVICE_STOPPED), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == STOP_UNPINNING), "{texts:?}");
+        // It boots again: the line stays.
+        v.running = true;
+        v.tls.frida = Some(frida(true, vec![]));
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == DEVICE_STOPPED), "{texts:?}");
+        // A run that leaves the view before it ends: the app closed.
+        click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        v.tls.frida = Some(frida(true, vec![unpin_run(8, Some(10), None)]));
+        draw(&mut v, DeviceKind::Research);
+        v.tls.frida = Some(frida(true, vec![]));
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        let closed = UnpinOutcome::AppClosed.text();
+        assert!(texts.contains(&closed), "{texts:?}");
+        assert!(!waiting(&texts), "{texts:?}");
+    }
+
+    #[test]
+    fn facts_failure_retried_after_device_restart() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        assert_eq!(
+            facts_asked(&draw(&mut v, DeviceKind::Research).0),
+            ["com.a"]
+        );
+        v.tls.facts_failed(
+            "com.a",
+            &UserError {
+                title: "The device stopped".into(),
+                next_step: String::new(),
+                details: String::new(),
+            },
+        );
+        v.running = false;
+        assert!(facts_asked(&draw(&mut v, DeviceKind::Research).0).is_empty());
+        v.running = true;
+        assert_eq!(
+            facts_asked(&draw(&mut v, DeviceKind::Research).0),
+            ["com.a"]
+        );
+    }
+
+    #[test]
+    fn hidden_hosts_with_other_reasons_are_said() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        rejected(&s, 1, "a3.test", 4);
+        rejected(&s, 1, "a4.test", 5);
+        let mut v = tab(&s);
+        v.pull(&s, 1);
+        draw(&mut v, DeviceKind::Research);
+        v.tls.facts_answered(
+            "com.a",
+            vec![
+                ("a1.test".into(), true, true),
+                ("a2.test".into(), true, true),
+                ("a3.test".into(), true, true),
+                ("a4.test".into(), false, false),
+            ],
+        );
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == OTHER_REASONS), "{texts:?}");
+    }
+
+    #[test]
+    fn another_devices_card_says_open_a_live_device() {
+        let g = RejectGroup {
+            device: "e".into(),
+            package: Some("com.a".into()),
+            hosts: vec![("a1.test".into(), 1)],
+            first: at(1),
+            last: at(1),
+            flows: vec![],
+        };
+        let cx = TlsContext {
+            id: "d",
+            kind: DeviceKind::PlayStore,
+            live: true,
+            api: 34,
+            cert: None,
+            rows: &[],
+            version: 0,
+            store_epoch: 1,
+            all_devices: true,
+        };
+        let v = TlsRejectView::default();
+        assert_eq!(
+            v.unpin_availability(&cx, &g),
+            Err(Off::Because(OPEN_LIVE_DEVICE.into()))
+        );
+    }
+
+    #[test]
+    fn a_capped_count_says_so() {
+        assert_eq!(rejections(3, false), "3 rejections");
+        assert_eq!(rejections(1, false), "1 rejection");
+        assert_eq!(rejections(1000, true), "1000+ rejections");
     }
 
     #[test]

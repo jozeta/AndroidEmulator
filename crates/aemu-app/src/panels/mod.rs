@@ -595,6 +595,7 @@ impl Tools {
             ToolUpdate::Failed(e) => {
                 self.adb.clipboard.failed();
                 self.frida.tool_failed();
+                self.traffic.tls.unpin_failed(&e);
                 self.set_notice(Message::error(e));
             }
             ToolUpdate::Clipboard(state) => self.adb.clipboard.answered(state),

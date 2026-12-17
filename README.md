@@ -325,7 +325,7 @@ card) or "The app isn't known for these connections". After the click the card f
 next connection: "Waiting for the app's next connection" until the app has been started again, then
 "Works now: <host>" (a decrypted request went through), "Still rejected: <host>. The app may pin in
 native code.", "No new connection yet. Use the app to make one." after 60 seconds, or "The app
-closed". Only connections of that app on that device made while the bypass runs count, and once the
+closed" (also when the run goes before it ends). If the bypass never starts (the app refused it, or no run within 10 seconds) the line says "Unpinning didn't start: <reason>" (or "no response") and the button works again; if the device stops it says "The device stopped". Only connections of that app on that device made while the bypass runs count, and once the
 run ends the line stays as it was. **Stop unpinning** ends the run. **All devices** shows every
 device's rejections. This view isn't narrowed by the Flows filter, and the view you were on is
 remembered per device.
