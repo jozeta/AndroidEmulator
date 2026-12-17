@@ -6,10 +6,8 @@
 //! and network text (sanitized and cut by the flow store), shown as plain
 //! text only. The groups are capped while they are built.
 
-use crate::state::SharedCore;
 use aemu_apk::{AppReport, EffectiveDomain, EffectiveNsc};
 use aemu_certs::{CertStatus, TrustStore};
-use aemu_frida::RunId;
 use aemu_proxy::{FlowId, FlowState, FlowStore, FlowSummary, Origin};
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
@@ -19,6 +17,9 @@ use time::OffsetDateTime;
 pub const MAX_GROUPS: usize = 200;
 /// The most hosts kept per group.
 pub const MAX_GROUP_HOSTS: usize = 100;
+/// The most hosts counted per group while it is built; the most rejected
+/// [`MAX_GROUP_HOSTS`] of them are kept.
+const MAX_COUNTED_HOSTS: usize = 4 * MAX_GROUP_HOSTS;
 /// The most flow ids kept per group.
 pub const MAX_GROUP_FLOWS: usize = 1000;
 /// How long the outcome of an Unpin waits for the app's next connection.
@@ -42,9 +43,11 @@ pub struct RejectGroup {
 /// Groups the TLS-rejected flows of `flows` (of `device` only, when given)
 /// by device and app; flows of an unknown app are grouped by host. Newest
 /// group first, hosts by count. At most [`MAX_GROUPS`] groups (a full set
-/// drops the group seen longest ago for a newer one), [`MAX_GROUP_HOSTS`]
-/// hosts per group (later hosts aren't added) and [`MAX_GROUP_FLOWS`] flow
-/// ids per group.
+/// drops the group seen longest ago for a newer one; a dropped group that
+/// comes back starts over, with only its later rejections),
+/// [`MAX_GROUP_HOSTS`] hosts per group (the most rejected of the first
+/// `MAX_COUNTED_HOSTS` seen) and [`MAX_GROUP_FLOWS`] flow ids per group
+/// (the last read).
 pub fn group_rejections(flows: &[FlowSummary], device: Option<&str>) -> Vec<RejectGroup> {
     let mut g = Grouper::default();
     for s in flows {
@@ -120,7 +123,7 @@ impl Grouper {
         b.last = b.last.max(s.started);
         if let Some((_, n)) = b.hosts.iter_mut().find(|(h, _)| *h == s.host) {
             *n = n.saturating_add(1);
-        } else if b.hosts.len() < MAX_GROUP_HOSTS {
+        } else if b.hosts.len() < MAX_COUNTED_HOSTS {
             b.hosts.push((s.host.clone(), 1));
         }
         if b.flows.len() >= MAX_GROUP_FLOWS {
@@ -141,6 +144,7 @@ impl Grouper {
                 };
                 b.hosts
                     .sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+                b.hosts.truncate(MAX_GROUP_HOSTS);
                 RejectGroup {
                     device,
                     package,
@@ -201,7 +205,8 @@ pub struct ReasonFacts {
     /// Whether the device trusts our certificate, and where.
     pub cert: CertStatus,
     /// The app's targetSdk as Android applies its defaults (the lowest any
-    /// device configuration gives); `None` when not known.
+    /// device configuration gives); `None` when not known. Shown only:
+    /// `host_rules` already holds its trust default.
     pub target_sdk: Option<u32>,
     /// `(trusts_user, has_pins)` for the host, from the app's network
     /// security config; `None` when the app couldn't be analysed.
@@ -225,15 +230,14 @@ pub fn likely_reason(f: &ReasonFacts) -> RejectReason {
         return RejectReason::Unknown;
     };
     let user_only = f.cert == CertStatus::Trusted(TrustStore::User);
-    // Android 7 (API 24) stopped trusting user CAs by default: only an app
-    // known to target 24 or later is said not to trust them. `host_rules`
-    // already applies the default for lower targets.
-    let targets_24 = f.target_sdk.is_some_and(|t| t >= 24);
-    if user_only && !trusts_user && targets_24 {
+    // `trusts_user` is the only trust input: it already holds Android's
+    // targetSdk default (user CAs trusted up to target 23, from
+    // `exposure_target_sdk`) and every config's anchors. False means the
+    // app leaves user CAs out, whatever its target: never pinning.
+    if user_only && !trusts_user {
         return RejectReason::UserCaNotTrusted;
     }
-    let user_trusted = user_only && (trusts_user || f.target_sdk.is_some_and(|t| t <= 23));
-    if system || user_trusted {
+    if system || user_only {
         return RejectReason::Pinning {
             config_pins: has_pins,
         };
@@ -263,36 +267,31 @@ impl UnpinOutcome {
             UnpinOutcome::AppClosed => "The app closed".into(),
         }
     }
-
-    /// The outcome's name without its host (for the log).
-    pub(crate) fn kind(&self) -> &'static str {
-        match self {
-            UnpinOutcome::Waiting => "waiting",
-            UnpinOutcome::Works(_) => "works",
-            UnpinOutcome::StillRejected(_) => "still rejected",
-            UnpinOutcome::NoConnection => "no connection",
-            UnpinOutcome::AppClosed => "app closed",
-        }
-    }
 }
 
-/// The outcome of an Unpin of `package` on `device` spawned at `since`:
-/// the first flow of that app on that device that starts at or after
-/// `since` and decides (a decrypted request, or a TLS rejection) gives it;
-/// otherwise the run's end, then [`OUTCOME_WINDOW`]. Flows of other apps
-/// and devices never count.
+/// The outcome of an Unpin of `package` on `device` spawned at `since`
+/// (`RunView::spawned`) whose run `ended` (`RunView::ended`; `None` while
+/// it runs). Only the bypassed run's connections count: flows of that app
+/// on that device that start in `[since, ended)`. The first of them that
+/// decides (a decrypted request, or a TLS rejection) gives it; without one,
+/// an ended run is "The app closed" for good, and an active one waits up to
+/// [`OUTCOME_WINDOW`]. Flows of other apps and devices never count.
+///
+/// The brief had `run_ended: bool`; `ended` replaces it (fix round 1) so
+/// that the app reopened without the bypass never decides the outcome.
 pub fn unpin_outcome(
     flows: &[FlowSummary],
     device: &str,
     package: &str,
     since: OffsetDateTime,
     now: OffsetDateTime,
-    run_ended: bool,
+    ended: Option<OffsetDateTime>,
 ) -> UnpinOutcome {
     // The deciding flow that started first (ties: the lower id).
     let mut first: Option<(&FlowSummary, bool)> = None;
     for s in flows {
-        if s.device != device || known_package(s) != Some(package) || s.started < since {
+        let in_run = s.started >= since && ended.is_none_or(|end| s.started < end);
+        if s.device != device || known_package(s) != Some(package) || !in_run {
             continue;
         }
         let Some(works) = decides(s) else {
@@ -305,7 +304,7 @@ pub fn unpin_outcome(
     match first {
         Some((s, true)) => UnpinOutcome::Works(s.host.clone()),
         Some((s, false)) => UnpinOutcome::StillRejected(s.host.clone()),
-        None if run_ended => UnpinOutcome::AppClosed,
+        None if ended.is_some() => UnpinOutcome::AppClosed,
         None => {
             let waited = now - since;
             if waited.is_positive() && waited.unsigned_abs() >= OUTCOME_WINDOW {
@@ -337,7 +336,7 @@ fn decides(s: &FlowSummary) -> Option<bool> {
 /// security config. `certain` is false when the report is incomplete; then,
 /// as when `nsc` itself is incomplete, the most permissive reading: user
 /// certificates trusted, no pins.
-pub fn host_rules(nsc: &EffectiveNsc, certain: bool, host: &str) -> (bool, bool) {
+pub(crate) fn host_rules(nsc: &EffectiveNsc, certain: bool, host: &str) -> (bool, bool) {
     if !certain || !nsc.complete {
         return (true, false);
     }
@@ -420,47 +419,6 @@ pub(crate) fn rejected_hosts(store: &FlowStore, device: &str, package: &str) -> 
         .next()
         .map(|group| group.hosts.into_iter().map(|(h, _)| h).collect())
         .unwrap_or_default()
-}
-
-/// Logs how Unpin run `run` of `package` on `device`, spawned at `since`,
-/// went as it ends (the outcome's kind only, never a host), from the live
-/// traffic.
-pub(crate) fn log_unpin_end(
-    core: &SharedCore,
-    device: &str,
-    package: &str,
-    run: RunId,
-    since: OffsetDateTime,
-) {
-    // Only the deciding row that started first matters.
-    let mut first: Option<FlowSummary> = None;
-    for_each_row(&core.proxy.live_store(), |s| {
-        let counts = s.device == device
-            && known_package(s) == Some(package)
-            && s.started >= since
-            && decides(s).is_some();
-        if counts
-            && first
-                .as_ref()
-                .is_none_or(|f| (s.started, s.id) < (f.started, f.id))
-        {
-            first = Some(s.clone());
-        }
-    });
-    let outcome = unpin_outcome(
-        first.as_slice(),
-        device,
-        package,
-        since,
-        OffsetDateTime::now_utc(),
-        true,
-    );
-    tracing::info!(
-        device,
-        run = run.0,
-        outcome = outcome.kind(),
-        "an Unpin run ended"
-    );
 }
 
 #[cfg(test)]
@@ -626,6 +584,22 @@ mod tests {
         assert_eq!(g.flows.len(), MAX_GROUP_FLOWS);
         assert_eq!(g.flows.last(), Some(&FlowId(id)));
         assert!(g.hosts.windows(2).all(|w| w[0].1 >= w[1].1));
+
+        // A host first seen after MAX_GROUP_HOSTS others, but rejected most,
+        // is kept.
+        let mut flows = Vec::new();
+        for n in 0..MAX_GROUP_HOSTS {
+            id += 1;
+            let host = format!("once{n}.test");
+            flows.push(flow(id, "Pixel", Some("com.late"), &host, 1));
+        }
+        for _ in 0..5 {
+            id += 1;
+            flows.push(flow(id, "Pixel", Some("com.late"), "late.test", 2));
+        }
+        let g = &group_rejections(&flows, None)[0];
+        assert_eq!(g.hosts.len(), MAX_GROUP_HOSTS);
+        assert_eq!(g.hosts[0], ("late.test".to_string(), 5));
     }
 
     #[test]
@@ -707,12 +681,16 @@ mod tests {
             "The app doesn't trust user certificates (targets Android 7 or later without a \
              network security config that allows them)"
         );
-        // Target 23 trusts user certificates by default: then it pins.
-        let f = facts(36, user, Some(23), Some((false, false)));
+        // Target 23 trusts user certificates by default, which `host_rules`
+        // already says: then it pins. A target-23 config that leaves them
+        // out doesn't trust them.
+        let f = facts(36, user.clone(), Some(23), Some((true, false)));
         assert_eq!(
             likely_reason(&f),
             RejectReason::Pinning { config_pins: false }
         );
+        let f = facts(36, user, Some(23), Some((false, false)));
+        assert_eq!(likely_reason(&f), RejectReason::UserCaNotTrusted);
     }
 
     #[test]
@@ -830,17 +808,17 @@ mod tests {
                 ..request(5, "com.a", "plain.test", 11, FlowState::Complete)
             },
         ];
-        let out = unpin_outcome(&flows[1..], "Pixel", "com.a", at(10), at(30), false);
+        let out = unpin_outcome(&flows[1..], "Pixel", "com.a", at(10), at(30), None);
         assert_eq!(out, UnpinOutcome::Works("ok.test".into()));
         assert_eq!(out.text(), "Works now: ok.test");
         // A pending decrypted request works too.
         let pending = [request(6, "com.a", "p.test", 15, FlowState::Pending)];
         assert_eq!(
-            unpin_outcome(&pending, "Pixel", "com.a", at(10), at(30), true),
+            unpin_outcome(&pending, "Pixel", "com.a", at(10), at(30), Some(at(30))),
             UnpinOutcome::Works("p.test".into())
         );
         assert_eq!(
-            unpin_outcome(&flows, "Pixel", "com.a", at(10), at(30), false),
+            unpin_outcome(&flows, "Pixel", "com.a", at(10), at(30), None),
             UnpinOutcome::Works("ok.test".into())
         );
     }
@@ -851,7 +829,7 @@ mod tests {
             flow(1, "Pixel", Some("com.a"), "pinned.test", 11),
             request(2, "com.a", "ok.test", 12, FlowState::Complete),
         ];
-        let out = unpin_outcome(&flows, "Pixel", "com.a", at(10), at(30), false);
+        let out = unpin_outcome(&flows, "Pixel", "com.a", at(10), at(30), None);
         assert_eq!(out, UnpinOutcome::StillRejected("pinned.test".into()));
         assert_eq!(
             out.text(),
@@ -872,7 +850,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            unpin_outcome(&flows, "Pixel", "com.a", at(10), at(20), false),
+            unpin_outcome(&flows, "Pixel", "com.a", at(10), at(20), None),
             UnpinOutcome::Waiting
         );
     }
@@ -884,7 +862,7 @@ mod tests {
             flow(2, "Pixel", Some("com.a"), "x.test", 5),
         ];
         assert_eq!(
-            unpin_outcome(&flows, "Pixel", "com.a", at(10), at(20), false),
+            unpin_outcome(&flows, "Pixel", "com.a", at(10), at(20), None),
             UnpinOutcome::Waiting
         );
         assert_eq!(
@@ -904,11 +882,11 @@ mod tests {
                 "com.a",
                 since,
                 since + window - time::Duration::milliseconds(1),
-                false
+                None
             ),
             UnpinOutcome::Waiting
         );
-        let out = unpin_outcome(&[], "Pixel", "com.a", since, since + window, false);
+        let out = unpin_outcome(&[], "Pixel", "com.a", since, since + window, None);
         assert_eq!(out, UnpinOutcome::NoConnection);
         assert_eq!(
             out.text(),
@@ -916,26 +894,92 @@ mod tests {
         );
         // A clock that went back is still waiting.
         assert_eq!(
-            unpin_outcome(&[], "Pixel", "com.a", since, at(0), false),
+            unpin_outcome(&[], "Pixel", "com.a", since, at(0), None),
             UnpinOutcome::Waiting
         );
     }
 
     #[test]
     fn app_closed_when_run_ended_first() {
-        let out = unpin_outcome(&[], "Pixel", "com.a", at(10), at(20), true);
+        let out = unpin_outcome(&[], "Pixel", "com.a", at(10), at(20), Some(at(20)));
         assert_eq!(out, UnpinOutcome::AppClosed);
         assert_eq!(out.text(), "The app closed");
         // Even after the window: the run's end is what happened.
         assert_eq!(
-            unpin_outcome(&[], "Pixel", "com.a", at(10), at(200), true),
+            unpin_outcome(&[], "Pixel", "com.a", at(10), at(200), Some(at(15))),
             UnpinOutcome::AppClosed
         );
         // A connection that decided before the end still counts.
         let flows = [request(1, "com.a", "ok.test", 11, FlowState::Complete)];
         assert_eq!(
-            unpin_outcome(&flows, "Pixel", "com.a", at(10), at(20), true),
+            unpin_outcome(&flows, "Pixel", "com.a", at(10), at(20), Some(at(20))),
             UnpinOutcome::Works("ok.test".into())
         );
+    }
+
+    #[test]
+    fn flows_after_run_end_never_count() {
+        // The app reopened without the bypass after the run ended.
+        let flows = [
+            flow(1, "Pixel", Some("com.a"), "pinned.test", 20),
+            request(2, "com.a", "ok.test", 25, FlowState::Complete),
+        ];
+        assert_eq!(
+            unpin_outcome(&flows, "Pixel", "com.a", at(10), at(30), Some(at(20))),
+            UnpinOutcome::AppClosed
+        );
+        // Just before the end still counts.
+        let before = [flow(3, "Pixel", Some("com.a"), "pinned.test", 19)];
+        assert_eq!(
+            unpin_outcome(&before, "Pixel", "com.a", at(10), at(30), Some(at(20))),
+            UnpinOutcome::StillRejected("pinned.test".into())
+        );
+    }
+
+    #[test]
+    fn outcome_is_frozen_after_end() {
+        let ended = Some(at(40));
+        let mut flows = Vec::new();
+        // Asked again and again as rows arrive after the end: the same.
+        for (n, now) in [41, 70, 500].into_iter().enumerate() {
+            assert_eq!(
+                unpin_outcome(&flows, "Pixel", "com.a", at(10), at(now), ended),
+                UnpinOutcome::AppClosed
+            );
+            flows.push(request(
+                n as u64,
+                "com.a",
+                "ok.test",
+                now,
+                FlowState::Complete,
+            ));
+            flows.push(flow(100 + n as u64, "Pixel", Some("com.a"), "x.test", now));
+        }
+        // A decision inside the run stays whatever comes later.
+        let mut flows = vec![request(9, "com.a", "ok.test", 15, FlowState::Complete)];
+        for now in [41, 70, 500] {
+            flows.push(flow(now as u64, "Pixel", Some("com.a"), "x.test", now));
+            assert_eq!(
+                unpin_outcome(&flows, "Pixel", "com.a", at(10), at(now), ended),
+                UnpinOutcome::Works("ok.test".into())
+            );
+        }
+    }
+
+    #[test]
+    fn config_without_user_ca_is_not_pinning() {
+        // `trusts_user` already holds Android's targetSdk default: false
+        // means the app leaves user CAs out, whatever its target.
+        let user = CertStatus::Trusted(TrustStore::User);
+        for target in [None, Some(17), Some(23), Some(24), Some(36)] {
+            for pins in [false, true] {
+                let f = facts(36, user.clone(), target, Some((false, pins)));
+                assert_eq!(
+                    likely_reason(&f),
+                    RejectReason::UserCaNotTrusted,
+                    "{target:?}"
+                );
+            }
+        }
     }
 }

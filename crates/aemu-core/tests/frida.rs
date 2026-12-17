@@ -1375,6 +1375,70 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
             assert_eq!(run_view(&h, &id, run).kind, RunKind::Unpin);
         }
 
+        /// A TLS rejection of `PKG` on `device` that started at `at`.
+        fn rejection(device: &str, at: OffsetDateTime) -> FlowSummary {
+            FlowSummary {
+                id: FlowId(1),
+                seq: 1,
+                conn: 1,
+                started: at,
+                device: device.into(),
+                package: Some(PKG.into()),
+                method: "CONNECT".into(),
+                scheme: "https".into(),
+                host: "pinned.test".into(),
+                path: String::new(),
+                status: None,
+                content_type: None,
+                req_size: 0,
+                res_size: 0,
+                duration_ms: None,
+                state: FlowState::TlsRejected,
+                transport: Transport::Tcp,
+                protocol: None,
+                origin: Origin::Device,
+                req_edit: EditMark::default(),
+                res_edit: EditMark::default(),
+                ws_messages: 0,
+            }
+        }
+
+        #[test]
+        fn rejections_between_reserve_and_spawn_never_count() {
+            let (mut h, id, dev) = frida_device(|dev| {
+                // The Unpin waits after the force-stop, before the spawn.
+                std::fs::write(dev.join("hold-secure"), "").unwrap();
+            });
+            unpin(&mut h, &id, PKG);
+            wait_file(&dev, "secure-held");
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            assert!(lines(&dev, "injects").is_empty());
+            // The old process's last retry lands here.
+            let between = OffsetDateTime::now_utc();
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::remove_file(dev.join("hold-secure")).unwrap();
+            let v = wait_view(&mut h, &id, |v| {
+                v.runs
+                    .iter()
+                    .any(|r| r.package == PKG && r.state == FridaRunState::Running)
+            });
+            let run = v.runs.iter().find(|r| r.package == PKG).unwrap();
+            let spawned = run.spawned.expect("the spawn time");
+            assert!(run.started < between && between < spawned);
+            assert_eq!(run.ended, None);
+            let flows = [rejection(&id, between)];
+            assert_eq!(
+                unpin_outcome(&flows, &id, PKG, spawned, spawned, None),
+                UnpinOutcome::Waiting
+            );
+            // One after the spawn decides it.
+            let flows = [rejection(&id, spawned)];
+            assert_eq!(
+                unpin_outcome(&flows, &id, PKG, spawned, spawned, None),
+                UnpinOutcome::StillRejected("pinned.test".into())
+            );
+        }
+
         #[test]
         fn unpin_of_missing_package_is_refused() {
             let (mut h, id, dev) = frida_device(|dev| {

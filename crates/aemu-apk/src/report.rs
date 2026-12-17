@@ -239,6 +239,10 @@ fn parse_date(s: &str) -> Option<Date> {
 }
 
 /// Pins past their date (today counts) or with a date Android can't read.
+/// Deliberately stricter than Android, which still enforces pins on the
+/// expiry day: an expired reading means "no pins", the more exposed one,
+/// so the analysis never claims pins Android might not enforce. Don't
+/// change `<=` to `<`.
 fn expired(expiration: Option<&String>, today: Date) -> bool {
     expiration.is_some_and(|e| parse_date(e).is_none_or(|date| date <= today))
 }

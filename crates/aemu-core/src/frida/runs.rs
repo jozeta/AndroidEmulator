@@ -121,7 +121,16 @@ pub struct RunView {
     pub run: RunId,
     pub package: String,
     pub kind: RunKind,
+    /// When the run was reserved (before an old run's end and the
+    /// force-stop).
     pub started: OffsetDateTime,
+    /// When `aemu-fi` was started (for an Unpin: the spawn, after the old
+    /// run ended and the app was force-stopped); `None` before. An Unpin's
+    /// outcome counts connections from here (`unpin_outcome`'s `since`).
+    pub spawned: Option<OffsetDateTime>,
+    /// When the run ended; `None` while it is active. An Unpin's outcome
+    /// counts connections only before it.
+    pub ended: Option<OffsetDateTime>,
     pub state: RunState,
     pub hooked: Vec<String>,
     pub missing: Vec<String>,
@@ -338,6 +347,8 @@ fn reserve(
             package: package.to_owned(),
             kind,
             started: OffsetDateTime::now_utc(),
+            spawned: None,
+            ended: None,
             state: RunState::Starting,
             hooked: Vec::new(),
             missing: Vec::new(),
@@ -352,7 +363,12 @@ fn reserve(
     Ok((run, rx, d.generation))
 }
 
-/// The active Unpin run of `package` on `device`: its id and start time.
+/// The active Unpin run of `package` on `device`: its id and spawn time
+/// (`None` until the app was spawned: an outcome counts from there).
+#[expect(
+    dead_code,
+    reason = "no core reader since the outcome log was dropped; the UI reads RunView::spawned"
+)]
 pub(crate) fn unpin_started(
     core: &SharedCore,
     device: &str,
@@ -360,8 +376,11 @@ pub(crate) fn unpin_started(
 ) -> Option<(RunId, OffsetDateTime)> {
     let devices = core.frida.devices();
     devices.get(device)?.runs.iter().find_map(|r| {
-        (r.active() && r.view.kind == RunKind::Unpin && r.view.package == package)
-            .then_some((r.view.run, r.view.started))
+        if r.active() && r.view.kind == RunKind::Unpin && r.view.package == package {
+            Some((r.view.run, r.view.spawned?))
+        } else {
+            None
+        }
     })
 }
 
@@ -774,6 +793,11 @@ async fn prepare(
         forget_server(core, device);
     }
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    // The spawn (or attach) time: an Unpin's outcome counts from here,
+    // never the old process's connections before it.
+    with_run(core, device, run, |r| {
+        r.view.spawned = Some(OffsetDateTime::now_utc());
+    });
     match t.adb.shell_lines(&t.serial, &argv, false).await {
         Ok(stream) => Ok(Prepared::Started { t, stream, restart }),
         Err(e) => {
@@ -839,20 +863,8 @@ pub(super) async fn stop_run_on_device(t: &Target, device: &str, run: RunId) {
 
 /// Marks `run` ended with `text` (in the state, if still there) and says so.
 async fn finish(core: &SharedCore, device: &str, run: RunId, text: String) {
-    // An Unpin's outcome goes into the log while the run is still active.
-    let mut unpin = None;
     with_run(core, device, run, |r| {
-        if r.view.kind == RunKind::Unpin {
-            unpin = Some(r.view.package.clone());
-        }
-    });
-    if let Some(package) = unpin
-        && let Some((id, since)) = unpin_started(core, device, &package)
-        && id == run
-    {
-        crate::tlsreject::log_unpin_end(core, device, &package, run, since);
-    }
-    with_run(core, device, run, |r| {
+        r.view.ended.get_or_insert_with(OffsetDateTime::now_utc);
         r.view.state = RunState::Ended(text.clone());
         r.stop = None;
     });

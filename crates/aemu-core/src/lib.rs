@@ -196,8 +196,7 @@ pub use timeline::{
 };
 pub use tlsreject::{
     MAX_GROUP_FLOWS, MAX_GROUP_HOSTS, MAX_GROUPS, OUTCOME_WINDOW, ReasonFacts, RejectGroup,
-    RejectReason, UnpinOutcome, group_rejections, host_rules, likely_reason, report_host_rules,
-    unpin_outcome,
+    RejectReason, UnpinOutcome, group_rejections, likely_reason, report_host_rules, unpin_outcome,
 };
 pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, BACKUP_CAP, BACKUP_KEY_PREFIX,

@@ -993,6 +993,8 @@ mod tests {
             package: "com.example.app".into(),
             kind,
             started: OffsetDateTime::UNIX_EPOCH,
+            spawned: None,
+            ended: None,
             state,
             hooked: vec![],
             missing: vec![],
