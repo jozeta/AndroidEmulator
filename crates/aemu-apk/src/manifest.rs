@@ -68,6 +68,8 @@ pub const MAX_INTENT_FILTERS: u32 = 64;
 pub const MAX_ACTIONS: usize = 16;
 /// Most notes kept.
 pub const MAX_NOTES: usize = 100;
+/// Most `<path-permission>`s kept per provider.
+pub const MAX_PATH_PERMISSIONS: usize = 64;
 /// Most element visits over all parse loops; past it the walk stops with a
 /// note. Every element is visited a few times at most (once per kind of
 /// loop it can be reached from), so real manifests stay far below.
@@ -301,6 +303,30 @@ pub struct Component {
     /// `exported` or `enabled` differs by device configuration (or can't be
     /// read); the more exposed value is shown.
     pub differs_by_config: bool,
+    /// Providers only: the `<path-permission>`s Android keeps, at most
+    /// `MAX_PATH_PERMISSIONS`.
+    pub path_permissions: Vec<PathPermission>,
+    /// False when `MAX_PATH_PERMISSIONS` left some out (then both sides
+    /// count as open; the manifest is incomplete too).
+    pub path_permissions_complete: bool,
+}
+
+/// One `<path-permission>` (ParsedProviderUtils.parsePathPermission): a
+/// caller holding its read or write permission may use the matching paths
+/// on that side, whatever the provider's own permissions say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathPermission {
+    /// The pattern Android uses (pathAdvancedPattern, then pathPattern,
+    /// pathPrefix, pathSuffix, path), for display.
+    pub path: String,
+    /// The side's permission (its own, else `permission`); `None`: this
+    /// element grants nothing on that side.
+    pub read_permission: Option<String>,
+    pub write_permission: Option<String>,
+    /// The side's permission differs by device configuration or can't be
+    /// read: the side counts as open (the exposed reading).
+    pub read_uncertain: bool,
+    pub write_uncertain: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -989,6 +1015,8 @@ impl Builder<'_> {
         let mut filters = Filters {
             count: 0,
             actions: Vec::new(),
+            paths: Vec::new(),
+            paths_cut: false,
         };
         self.walk(el, cond, |b, child, parent, own| {
             b.component_child(child, parent, own, kind, &mut filters)
@@ -1071,6 +1099,8 @@ impl Builder<'_> {
             missing_exported_on_31: false,
             conditional_on_flag: cond_text(cond),
             differs_by_config,
+            path_permissions: filters.paths,
+            path_permissions_complete: !filters.paths_cut,
         };
         if self.r.res.take_capped() {
             self.note(format!("{context}: {NOTE_CAPPED}"));
@@ -1098,13 +1128,79 @@ impl Builder<'_> {
             "meta-data" | "property" => Some(parent.clone()),
             // Activities only (not receivers or aliases).
             "layout" if activity => Some(parent.clone()),
-            "grant-uri-permission" | "path-permission" if kind == ComponentKind::Provider => {
+            "grant-uri-permission" if kind == ComponentKind::Provider => Some(parent.clone()),
+            // Reads no children of its own, like grant-uri-permission.
+            "path-permission" if kind == ComponentKind::Provider => {
+                self.path_permission(el, filters);
                 Some(parent.clone())
             }
             // "preferred" (activities: parsed as a filter but not added to
             // the component's) and unknown tags consume.
             _ => None,
         }
+    }
+
+    /// `ParsedProviderUtils.parsePathPermission`: each side's permission is
+    /// its own, else `permission`; without either side, or without any path
+    /// attribute, Android drops the element. Every value goes through
+    /// `Reader::permission`; an uncertain side counts as open. A path
+    /// attribute that may be set on some device keeps the element (the
+    /// exposed reading).
+    fn path_permission(&mut self, el: &XmlElement, out: &mut Filters) {
+        let own = self.r.permission(el, attrs::PERMISSION);
+        let side = |p: Perm| -> (Option<String>, bool) {
+            match p {
+                Perm::Sure(Some(v)) => (Some(v), false),
+                Perm::Sure(None) => match &own {
+                    Perm::Sure(v) => (v.clone(), false),
+                    Perm::Uncertain => (None, true),
+                },
+                Perm::Uncertain => (None, true),
+            }
+        };
+        let (read_permission, read_uncertain) = side(self.r.permission(el, attrs::READ_PERMISSION));
+        let (write_permission, write_uncertain) =
+            side(self.r.permission(el, attrs::WRITE_PERMISSION));
+        if read_permission.is_none()
+            && write_permission.is_none()
+            && !read_uncertain
+            && !write_uncertain
+        {
+            return;
+        }
+        const PATHS: [u32; 5] = [
+            attrs::PATH_ADVANCED_PATTERN,
+            attrs::PATH_PATTERN,
+            attrs::PATH_PREFIX,
+            attrs::PATH_SUFFIX,
+            attrs::PATH,
+        ];
+        if PATHS.iter().all(|id| self.r.surely_absent(el, *id)) {
+            return;
+        }
+        let path = PATHS
+            .iter()
+            .find_map(|id| self.r.string(el, *id))
+            .unwrap_or_else(|| "(differs by device configuration)".to_string());
+        let p = PathPermission {
+            path,
+            read_permission,
+            write_permission,
+            read_uncertain,
+            write_uncertain,
+        };
+        if out.paths.contains(&p) {
+            return;
+        }
+        if out.paths.len() >= MAX_PATH_PERMISSIONS {
+            out.paths_cut = true;
+            self.incomplete(format!(
+                "Not every path-permission was checked (a provider has more than \
+                 {MAX_PATH_PERMISSIONS})"
+            ));
+            return;
+        }
+        out.paths.push(p);
     }
 
     /// `parseIntentInfo`'s loop; `action`, `category` and `data` don't
@@ -1207,6 +1303,9 @@ impl Builder<'_> {
 struct Filters {
     count: u32,
     actions: Vec<String>,
+    /// Providers' `<path-permission>`s, and whether the cap cut some.
+    paths: Vec<PathPermission>,
+    paths_cut: bool,
 }
 
 /// `FrameworkParsingPackageUtils.validateName(name, true, true)`: dot

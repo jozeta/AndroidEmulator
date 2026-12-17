@@ -7,7 +7,7 @@
 //! configuration, a debuggable flag that may be on), it takes the more
 //! exposed reading and says so in a note.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,15 @@ use crate::{
 
 /// Most bytes of manifest text kept for display.
 pub const MAX_MANIFEST_TEXT: usize = 2 << 20;
+/// Most distinct network security config files read (one per device
+/// configuration that names another); past it the config counts as
+/// unchecked.
+pub const MAX_NSC_CANDIDATES: usize = 16;
+/// Most domains in `EffectiveNsc::domains`; past it the config counts as
+/// unchecked.
+pub const MAX_EFFECTIVE_DOMAINS: usize = 10_000;
+/// Most split APKs read; past it the report is incomplete.
+pub const MAX_SPLITS: usize = 64;
 
 /// Fixed note texts.
 pub const NOTE_DEBUGGABLE: &str =
@@ -38,10 +47,14 @@ pub const NOTE_NSC_DIFFERS: &str =
     "The network security config differs by device configuration (shown: the more exposed reading)";
 pub const NOTE_INCOMPLETE: &str =
     "Report incomplete: part of the app wasn't checked (see the notes below)";
+/// A provider's open side (put after its name, or after "Path <p>: " in
+/// lower case).
+pub const NOTE_READS_OPEN: &str = "Reads not protected";
+pub const NOTE_WRITES_OPEN: &str = "Writes not protected";
+pub const NOTE_BOTH_OPEN: &str = "Reads and writes not protected";
 
-/// Most components named in "protected by a permission another app
-/// defines" notes; the rest are counted.
-const MAX_UNKNOWN_NOTES: usize = 20;
+/// Most notes on single exported components; the rest are counted.
+const MAX_COMPONENT_NOTES: usize = 40;
 /// Most pin expiration dates noted.
 const MAX_EXPIRY_NOTES: usize = 8;
 
@@ -62,9 +75,74 @@ pub struct Note {
 pub struct ExportedComponent {
     pub component: Component,
     /// Exported with no permission, or only with one any app can get (a
-    /// normal level) or define (another app's). Providers: both the read
-    /// and the write side are like that.
+    /// normal level) or define (another app's). Providers: the read or the
+    /// write side is like that, at the provider or on a
+    /// `<path-permission>`.
     pub unprotected: bool,
+}
+
+/// What a set of hosts gets, merged over every candidate config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveRules {
+    pub cleartext: bool,
+    pub trusts_user: bool,
+}
+
+impl EffectiveRules {
+    const OPEN: EffectiveRules = EffectiveRules {
+        cleartext: true,
+        trusts_user: true,
+    };
+
+    fn or(self, o: EffectiveRules) -> EffectiveRules {
+        EffectiveRules {
+            cleartext: self.cleartext || o.cleartext,
+            trusts_user: self.trusts_user || o.trusts_user,
+        }
+    }
+}
+
+/// One domain named by some candidate file, with what every candidate
+/// gives it merged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveDomain {
+    pub domain: String,
+    pub include_subdomains: bool,
+    pub rules: EffectiveRules,
+    /// Every candidate enforces pins here (for subdomains too when
+    /// `include_subdomains`): not expired, not overridden by a trusted
+    /// anchor or by debug-overrides.
+    pub pinned: bool,
+}
+
+/// The network security verdict Android can enforce on some device: the
+/// most exposed reading over every candidate file. Trust and cleartext hold
+/// when any candidate allows them, pins only where every candidate pins.
+/// When `complete` is false (a file couldn't be read or was cut, too many
+/// files or domains, or the manifest couldn't list every file), the
+/// verdict is the most permissive one: everything open, no pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveNsc {
+    pub base: EffectiveRules,
+    /// Sorted by name; look a host up with the most specific match.
+    pub domains: Vec<EffectiveDomain>,
+    /// Distinct candidate files (the platform defaults count as one).
+    pub candidates: usize,
+    pub complete: bool,
+}
+
+impl EffectiveNsc {
+    pub fn cleartext_anywhere(&self) -> bool {
+        self.base.cleartext || self.domains.iter().any(|d| d.rules.cleartext)
+    }
+
+    pub fn trusts_user_anywhere(&self) -> bool {
+        self.base.trusts_user || self.domains.iter().any(|d| d.rules.trusts_user)
+    }
+
+    pub fn pinned_domains(&self) -> usize {
+        self.domains.iter().filter(|d| d.pinned).count()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,11 +150,13 @@ pub struct AppReport {
     pub manifest: Manifest,
     pub permissions: Vec<ClassifiedPermission>,
     pub exported: Vec<ExportedComponent>,
-    /// The network security config of the default configuration, when it
-    /// could be read. When there are several candidate files, or one
-    /// couldn't be read, the notes give the merged, more exposed verdict;
-    /// verdicts come from the notes, not from this alone.
+    /// One file, for display: the default configuration's network security
+    /// config, when it could be read. Never a verdict: other
+    /// configurations may use other files.
     pub nsc: Option<NetworkSecurityConfig>,
+    /// The verdict over every candidate file. Everything that judges trust,
+    /// cleartext or pins (the Apps tab, TLS rejection reasons) uses this.
+    pub nsc_effective: EffectiveNsc,
     /// Warnings first, then information, then the manifest's own notes.
     pub notes: Vec<Note>,
     pub package: PackageFacts,
@@ -97,8 +177,8 @@ pub(crate) enum NscFile {
     /// No file: the platform defaults.
     Defaults,
     Parsed(NetworkSecurityConfig),
-    /// Missing, damaged or not a resource path.
-    Unreadable,
+    /// Missing, damaged or not a resource path; the note to show, if any.
+    Unreadable(Option<String>),
 }
 
 /// What `assess` finds in a manifest and its configs.
@@ -106,6 +186,7 @@ pub(crate) enum NscFile {
 pub(crate) struct Assessment {
     pub permissions: Vec<ClassifiedPermission>,
     pub exported: Vec<ExportedComponent>,
+    pub nsc_effective: EffectiveNsc,
     pub notes: Vec<Note>,
     pub complete: bool,
 }
@@ -157,91 +238,171 @@ fn parse_date(s: &str) -> Option<Date> {
     Some((y, u32::try_from(m).ok()?, u32::try_from(d).ok()?))
 }
 
-/// What one network security config (or the platform defaults) lets
-/// through.
-#[derive(Debug, Clone, Default)]
-struct Trust {
-    cleartext_base: bool,
-    cleartext_any: bool,
-    user: bool,
-    /// Domains (name, includeSubdomains) whose pins Android enforces.
-    pinned: BTreeSet<(String, bool)>,
+/// Pins past their date (today counts) or with a date Android can't read.
+fn expired(expiration: Option<&String>, today: Date) -> bool {
+    expiration.is_some_and(|e| parse_date(e).is_none_or(|date| date <= today))
 }
 
-impl Trust {
-    /// The most permissive reading: what's shown when a config can't be
-    /// checked.
-    fn open() -> Trust {
-        Trust {
-            cleartext_base: true,
-            cleartext_any: true,
-            user: true,
-            pinned: BTreeSet::new(),
+/// Reads one candidate the way the device does: unset values filled as
+/// `NetworkSecurityConfig.getDefaultBuilder` fills them (cleartext below
+/// targetSdk 28, the user store up to 23; with a file, the manifest's
+/// usesCleartextTraffic doesn't apply), `debug-overrides` counted when the
+/// app may be debuggable.
+struct Candidate<'a> {
+    m: &'a Manifest,
+    file: Option<&'a NetworkSecurityConfig>,
+    today: Date,
+}
+
+impl Candidate<'_> {
+    fn rules(&self, r: &DomainRules) -> EffectiveRules {
+        let target = self.m.exposure_target_sdk;
+        let debug_user = self
+            .file
+            .is_some_and(|n| self.m.app.debuggable && n.debug_overrides_user);
+        EffectiveRules {
+            cleartext: r.cleartext.unwrap_or(target < 28),
+            trusts_user: debug_user || r.trusts_user || (!r.anchors_explicit && target <= 23),
+        }
+    }
+
+    fn base(&self) -> EffectiveRules {
+        match self.file {
+            None => EffectiveRules {
+                cleartext: self.m.app.cleartext_allowed,
+                trusts_user: self.m.exposure_target_sdk <= 23,
+            },
+            Some(n) => self.rules(&n.base),
+        }
+    }
+
+    /// The rules and whether pins hold for `name` (and its subdomains when
+    /// `subdomains`).
+    fn domain(&self, name: &str, subdomains: bool) -> (EffectiveRules, bool) {
+        let Some(n) = self.file else {
+            return (self.base(), false);
+        };
+        match n.config_for(name) {
+            None => (self.rules(&n.base), false),
+            Some((c, covers_subdomains)) => {
+                let debug_pins = self.m.app.debuggable && n.debug_overrides_pins;
+                let pinned = c
+                    .pins
+                    .as_ref()
+                    .is_some_and(|p| p.pins > 0 && !expired(p.expiration.as_ref(), self.today))
+                    && !c.rules.overrides_pins
+                    && !debug_pins
+                    && (!subdomains || covers_subdomains);
+                (self.rules(&c.rules), pinned)
+            }
         }
     }
 }
 
-/// The platform defaults (no `networkSecurityConfig`): cleartext as the
-/// manifest flag says, the user store up to targetSdk 23.
-fn default_trust(m: &Manifest) -> Trust {
-    Trust {
-        cleartext_base: m.app.cleartext_allowed,
-        cleartext_any: m.app.cleartext_allowed,
-        user: m.exposure_target_sdk <= 23,
-        pinned: BTreeSet::new(),
-    }
-}
-
-/// One config file, with what it leaves unset filled the way
-/// `NetworkSecurityConfig.getDefaultBuilder` fills it (cleartext below
-/// targetSdk 28, the user store up to 23; the manifest's
-/// usesCleartextTraffic doesn't apply then). `debug-overrides` counts when
-/// the app may be debuggable. Pin expiration dates go into `expiries`
-/// (date -> expired).
-fn file_trust(
+/// Merges `count` candidate files into the effective verdict. `load(i)`
+/// reads candidate `i`; it is called twice per candidate (once for the
+/// domain names, once to fold the rules), and each parsed file is dropped
+/// before the next is read, so memory holds one file at a time. Pin
+/// expiration dates go into `expiries` (date -> expired), the notes of
+/// files that couldn't be read into `notes`.
+fn effective_nsc(
     m: &Manifest,
-    n: &NetworkSecurityConfig,
+    count: usize,
+    load: &mut dyn FnMut(usize) -> NscFile,
     today: Date,
     expiries: &mut BTreeMap<String, bool>,
-) -> Trust {
-    let target = m.exposure_target_sdk;
-    let debug_user = m.app.debuggable && n.debug_overrides_user;
-    let debug_pins = m.app.debuggable && n.debug_overrides_pins;
-    let cleartext = |r: &DomainRules| r.cleartext.unwrap_or(target < 28);
-    let user =
-        |r: &DomainRules| debug_user || r.trusts_user || (!r.anchors_explicit && target <= 23);
-    let mut t = Trust {
-        cleartext_base: cleartext(&n.base),
-        cleartext_any: cleartext(&n.base),
-        user: user(&n.base),
-        pinned: BTreeSet::new(),
-    };
-    for d in &n.domains {
-        t.cleartext_any |= cleartext(&d.rules);
-        t.user |= user(&d.rules);
-        let Some(pins) = d.pins.as_ref().filter(|p| p.pins > 0) else {
-            continue;
-        };
-        let expired = match &pins.expiration {
-            None => false,
-            Some(e) => {
-                let expired = parse_date(e).is_none_or(|date| date <= today);
-                if expiries.len() < MAX_EXPIRY_NOTES || expiries.contains_key(e) {
-                    expiries.insert(e.clone(), expired);
-                }
-                expired
+    notes: &mut Vec<Note>,
+) -> EffectiveNsc {
+    let take = count.min(MAX_NSC_CANDIDATES);
+    let mut complete = m.app.nsc_complete && count > 0 && count <= MAX_NSC_CANDIDATES;
+    // Pass 1: every domain any candidate names.
+    let mut names: BTreeSet<(String, bool)> = BTreeSet::new();
+    for i in 0..take {
+        match load(i) {
+            NscFile::Defaults => {}
+            NscFile::Unreadable(note) => {
+                complete = false;
+                notes.extend(note.map(warn));
             }
-        };
-        // Pins past their date, or overridden by a trusted anchor, don't
-        // hold.
-        if expired || d.rules.overrides_pins || debug_pins {
-            continue;
-        }
-        for (name, sub) in &d.domains {
-            t.pinned.insert((name.clone(), *sub));
+            NscFile::Parsed(n) => {
+                complete &= !n.truncated;
+                for (name, sub) in n.domains.iter().flat_map(|d| d.domains.iter()) {
+                    let key = (name.clone(), *sub);
+                    if names.len() >= MAX_EFFECTIVE_DOMAINS && !names.contains(&key) {
+                        complete = false;
+                        break;
+                    }
+                    names.insert(key);
+                }
+            }
         }
     }
-    t
+    // Pass 2: fold each candidate in.
+    let mut base: Option<EffectiveRules> = None;
+    let mut domains: BTreeMap<(String, bool), (EffectiveRules, bool)> = BTreeMap::new();
+    for i in 0..take {
+        let file = match load(i) {
+            NscFile::Defaults => None,
+            NscFile::Parsed(n) => Some(n),
+            NscFile::Unreadable(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        if let Some(n) = &file {
+            let dates = n
+                .domains
+                .iter()
+                .filter_map(|d| d.pins.as_ref()?.expiration.as_ref());
+            for e in dates {
+                if expiries.len() < MAX_EXPIRY_NOTES || expiries.contains_key(e) {
+                    expiries.insert(e.clone(), expired(Some(e), today));
+                }
+            }
+        }
+        let c = Candidate {
+            m,
+            file: file.as_ref(),
+            today,
+        };
+        let b = c.base();
+        base = Some(base.map_or(b, |a| a.or(b)));
+        for key in &names {
+            let (rules, pinned) = c.domain(&key.0, key.1);
+            domains
+                .entry(key.clone())
+                .and_modify(|(r, p)| {
+                    *r = r.or(rules);
+                    *p &= pinned;
+                })
+                .or_insert((rules, pinned));
+        }
+    }
+    let base = match base {
+        Some(b) if complete => b,
+        _ => EffectiveRules::OPEN,
+    };
+    let domains = domains
+        .into_iter()
+        .map(
+            |((domain, include_subdomains), (rules, pinned))| EffectiveDomain {
+                domain,
+                include_subdomains,
+                rules: if complete {
+                    rules
+                } else {
+                    EffectiveRules::OPEN
+                },
+                pinned: complete && pinned,
+            },
+        )
+        .collect();
+    EffectiveNsc {
+        base,
+        domains,
+        candidates: count,
+        complete,
+    }
 }
 
 fn warn(text: String) -> Note {
@@ -282,39 +443,114 @@ fn weak<'a>(m: &Manifest, perm: Option<&'a String>) -> (bool, Option<&'a str>) {
     }
 }
 
-/// The exported components, and notes for the unprotected ones guarded
-/// only by another app's permission.
+/// The open side text for (reads open, writes open).
+fn sides(read: bool, write: bool) -> Option<&'static str> {
+    match (read, write) {
+        (true, true) => Some(NOTE_BOTH_OPEN),
+        (true, false) => Some(NOTE_READS_OPEN),
+        (false, true) => Some(NOTE_WRITES_OPEN),
+        (false, false) => None,
+    }
+}
+
+/// Whether component `c` is unprotected, and its notes: the open sides of
+/// a provider (at the provider and per `<path-permission>`) and the
+/// permissions another app defines that leave it open.
+fn component_verdict(m: &Manifest, c: &Component) -> (bool, Vec<String>) {
+    let name = quoted(&c.name);
+    let mut notes = Vec::new();
+    let mut others: Vec<&str> = Vec::new();
+    fn check<'a>(m: &Manifest, perm: Option<&'a String>, others: &mut Vec<&'a str>) -> bool {
+        let (open, other) = weak(m, perm);
+        if let (true, Some(o)) = (open, other) {
+            others.push(o);
+        }
+        open
+    }
+    let unprotected = if c.kind == ComponentKind::Provider {
+        // ContentProviderHelper.checkContentProviderPermission and
+        // ContentProvider.enforce{Read,Write}PermissionInner: a side is open
+        // when its permission is weak, or when a matching path permission
+        // for that side is.
+        let read = check(
+            m,
+            c.read_permission.as_ref().or(c.permission.as_ref()),
+            &mut others,
+        );
+        let write = check(
+            m,
+            c.write_permission.as_ref().or(c.permission.as_ref()),
+            &mut others,
+        );
+        if let Some(s) = sides(read, write) {
+            notes.push(format!("{name}: {s}"));
+        }
+        let mut any_read = read;
+        let mut any_write = write;
+        for p in &c.path_permissions {
+            let r = p.read_uncertain
+                || (p.read_permission.is_some()
+                    && check(m, p.read_permission.as_ref(), &mut others));
+            let w = p.write_uncertain
+                || (p.write_permission.is_some()
+                    && check(m, p.write_permission.as_ref(), &mut others));
+            if let Some(s) = sides(r && !read, w && !write) {
+                notes.push(format!(
+                    "{name}: Path {}: {}",
+                    quoted(&p.path),
+                    s.to_lowercase()
+                ));
+            }
+            any_read |= r;
+            any_write |= w;
+        }
+        if !c.path_permissions_complete {
+            notes.push(format!(
+                "{name}: Not every path-permission was checked: {}",
+                NOTE_BOTH_OPEN.to_lowercase()
+            ));
+            any_read = true;
+            any_write = true;
+        }
+        any_read || any_write
+    } else {
+        check(m, c.permission.as_ref(), &mut others)
+    };
+    let mut seen = HashSet::new();
+    for o in others {
+        if seen.insert(o) {
+            notes.push(format!("{name}: {NOTE_UNKNOWN_PERMISSION} ({})", quoted(o)));
+        }
+    }
+    (unprotected, notes)
+}
+
+/// The exported components, and their notes (at most
+/// `MAX_COMPONENT_NOTES`, then a count).
 fn exported_components(m: &Manifest) -> (Vec<ExportedComponent>, Vec<Note>) {
     let mut out = Vec::new();
     let mut notes = Vec::new();
-    let mut unknown = 0usize;
+    let mut cut = 0usize;
     for c in m.components.iter().filter(|c| c.exported.is_exported()) {
-        let (unprotected, other) = if c.kind == ComponentKind::Provider {
-            let (r, ro) = weak(m, c.read_permission.as_ref().or(c.permission.as_ref()));
-            let (w, wo) = weak(m, c.write_permission.as_ref().or(c.permission.as_ref()));
-            (r && w, ro.or(wo))
-        } else {
-            weak(m, c.permission.as_ref())
-        };
-        if let (true, Some(perm)) = (unprotected, other) {
-            if unknown < MAX_UNKNOWN_NOTES {
-                notes.push(warn(format!(
-                    "{}: {NOTE_UNKNOWN_PERMISSION} ({})",
-                    quoted(&c.name),
-                    quoted(perm)
-                )));
+        let (unprotected, texts) = component_verdict(m, c);
+        if unprotected {
+            for t in texts {
+                if notes.len() < MAX_COMPONENT_NOTES {
+                    notes.push(warn(t));
+                } else {
+                    cut += 1;
+                }
             }
-            unknown += 1;
         }
         out.push(ExportedComponent {
             component: c.clone(),
             unprotected,
         });
     }
-    if unknown > MAX_UNKNOWN_NOTES {
+    if cut > 0 {
         notes.push(warn(format!(
-            "… {} more: {NOTE_UNKNOWN_PERMISSION}",
-            count(unknown - MAX_UNKNOWN_NOTES, "component", "components")
+            "… {} on exported components",
+            count(cut, "more note", "more notes")
         )));
     }
     (out, notes)
@@ -325,14 +561,17 @@ fn exported_components(m: &Manifest) -> (Vec<ExportedComponent>, Vec<Note>) {
 /// can use; `Defaults` where it uses none).
 #[cfg(test)]
 pub(crate) fn assess(m: &Manifest, nscs: &[NscFile], today: Date) -> Assessment {
-    assess_with(m, nscs, today, m.complete, Vec::new())
+    let mut load = |i: usize| nscs.get(i).cloned().unwrap_or(NscFile::Unreadable(None));
+    assess_with(m, nscs.len(), &mut load, today, m.complete, Vec::new())
 }
 
-/// `assess` with `complete` (the manifest's and the splits') and the notes
-/// from reading the files (`extra`, shown after the app's warnings).
+/// `assess` over `count` candidates read by `load` (see `effective_nsc`),
+/// with `complete` (the manifest's and the splits') and the notes from
+/// reading the files (`extra`, shown after the app's warnings).
 fn assess_with(
     m: &Manifest,
-    nscs: &[NscFile],
+    count_nsc: usize,
+    load: &mut dyn FnMut(usize) -> NscFile,
     today: Date,
     complete: bool,
     extra: Vec<Note>,
@@ -353,43 +592,18 @@ fn assess_with(
     }
 
     let mut expiries = BTreeMap::new();
-    let mut unchecked = !app.nsc_complete || nscs.is_empty();
-    let mut trusts = Vec::new();
-    for f in nscs {
-        match f {
-            NscFile::Defaults => trusts.push(default_trust(m)),
-            NscFile::Parsed(n) => {
-                unchecked |= n.truncated;
-                trusts.push(file_trust(m, n, today, &mut expiries));
-            }
-            NscFile::Unreadable => unchecked = true,
-        }
-    }
-    // Several files: trusted or permitted if any file trusts or permits it,
-    // pinned only where every file pins.
-    let trust = if unchecked {
-        Trust::open()
-    } else {
-        trusts
-            .into_iter()
-            .reduce(|a, b| Trust {
-                cleartext_base: a.cleartext_base || b.cleartext_base,
-                cleartext_any: a.cleartext_any || b.cleartext_any,
-                user: a.user || b.user,
-                pinned: a.pinned.intersection(&b.pinned).cloned().collect(),
-            })
-            .unwrap_or_else(Trust::open)
-    };
-    if trust.cleartext_base {
+    let mut nsc_notes = Vec::new();
+    let nsc = effective_nsc(m, count_nsc, load, today, &mut expiries, &mut nsc_notes);
+    if nsc.base.cleartext {
         warns.push(warn(NOTE_CLEARTEXT.to_string()));
-    } else if trust.cleartext_any {
+    } else if nsc.cleartext_anywhere() {
         warns.push(warn(NOTE_CLEARTEXT_SOME.to_string()));
     }
-    if trust.user {
+    if nsc.trusts_user_anywhere() {
         warns.push(warn(NOTE_USER_TRUST.to_string()));
     }
 
-    let (exported, unknown_notes) = exported_components(m);
+    let (exported, component_notes) = exported_components(m);
     let open = exported.iter().filter(|e| e.unprotected).count();
     if open > 0 {
         warns.push(warn(format!(
@@ -397,20 +611,21 @@ fn assess_with(
             count(open, "exported component", "exported components")
         )));
     }
-    warns.extend(unknown_notes);
+    warns.extend(component_notes);
     warns.extend(extra);
-    // The manifest model already says so when it couldn't list every file.
-    if unchecked && !m.notes.iter().any(|n| n.contains(NOTE_NSC_INCOMPLETE)) {
+    warns.extend(nsc_notes);
+    if !nsc.complete {
         warns.push(warn(NOTE_NSC_INCOMPLETE.to_string()));
     }
 
-    if nscs.len() > 1 {
+    if nsc.candidates > 1 {
         infos.push(info(NOTE_NSC_DIFFERS.to_string()));
     }
-    if !trust.pinned.is_empty() {
+    let pinned = nsc.pinned_domains();
+    if pinned > 0 {
         infos.push(info(format!(
             "Certificate pins for {}",
-            count(trust.pinned.len(), "domain", "domains")
+            count(pinned, "domain", "domains")
         )));
     }
     for (date, expired) in expiries {
@@ -424,10 +639,18 @@ fn assess_with(
 
     let mut notes = warns;
     notes.extend(infos);
-    notes.extend(m.notes.iter().map(|n| info(n.clone())));
+    // The manifest's own copy of the unchecked-config note is a warning
+    // above.
+    notes.extend(
+        m.notes
+            .iter()
+            .filter(|n| !(n.contains(NOTE_NSC_INCOMPLETE) && !nsc.complete))
+            .map(|n| info(n.clone())),
+    );
     Assessment {
         permissions: classify_permissions(m),
         exported,
+        nsc_effective: nsc,
         notes,
         complete,
     }
@@ -442,14 +665,16 @@ const COMPONENT_TAGS: &[&str] = &[
     "provider",
 ];
 
-/// Whether a manifest tree has a component element anywhere.
+/// Whether a manifest tree has a component element anywhere inside an
+/// `<application>` (a `<provider>` under `<queries>` is no component).
 fn declares_components(root: &XmlElement) -> bool {
-    let mut stack = vec![root];
-    while let Some(el) = stack.pop() {
-        if COMPONENT_TAGS.contains(&el.name.as_str()) {
+    let mut stack = vec![(root, false)];
+    while let Some((el, in_app)) = stack.pop() {
+        if in_app && COMPONENT_TAGS.contains(&el.name.as_str()) {
             return true;
         }
-        stack.extend(el.children.iter());
+        let in_app = in_app || el.name == "application";
+        stack.extend(el.children.iter().map(|c| (c, in_app)));
     }
     false
 }
@@ -468,11 +693,12 @@ fn read_split(path: &Path) -> Result<SplitRead, ApkError> {
 
 /// Builds the report for the base APK at `base` and its `splits`: the
 /// manifest and `resources.arsc` from the base, each network security
-/// config file it can name (at most `MAX_XML_RES_BYTES` each; one that
-/// can't be read is a note, not an error), and the splits' package facts
-/// (a split that can't be read, or one declaring components, which this
-/// report doesn't include, is a note and makes the report incomplete).
-/// Errors come only from the base APK and its manifest.
+/// config file it can name (distinct paths, at most `MAX_NSC_CANDIDATES`,
+/// each at most `MAX_XML_RES_BYTES`; one that can't be read is a note, not
+/// an error), and the splits' package facts (at most `MAX_SPLITS`; a split
+/// that can't be read, or one declaring components, which this report
+/// doesn't include, is a note and makes the report incomplete). Errors come
+/// only from the base APK and its manifest.
 pub fn analyze_apks(base: &Path, splits: &[PathBuf]) -> Result<AppReport, ApkError> {
     analyze_at(base, splits, today())
 }
@@ -494,37 +720,49 @@ fn analyze_at(base: &Path, splits: &[PathBuf], today: Date) -> Result<AppReport,
         }
     };
     let manifest = manifest_from_xml(&root, res.as_ref())?;
+    drop(res);
     let (manifest_text, manifest_cut) = render_xml(&root, MAX_MANIFEST_TEXT);
 
-    let mut files = Vec::new();
-    for candidate in &manifest.app.nsc_candidates {
-        files.push(match candidate {
-            None => NscFile::Defaults,
+    let mut candidates: Vec<&Option<String>> = Vec::new();
+    for c in &manifest.app.nsc_candidates {
+        if !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    }
+    let mut nsc = None;
+    let mut load = |i: usize| -> NscFile {
+        let file = match candidates.get(i) {
+            None => NscFile::Unreadable(None),
+            Some(None) => NscFile::Defaults,
             // An id that names no path: the manifest model notes it.
-            Some(path) if path.starts_with('@') => NscFile::Unreadable,
-            Some(path) => match apk
+            Some(Some(path)) if path.starts_with('@') => NscFile::Unreadable(None),
+            Some(Some(path)) => match apk
                 .read_entry(path, MAX_XML_RES_BYTES)
                 .and_then(|b| parse_axml(&b))
             {
                 Ok(root) => NscFile::Parsed(parse_nsc(&root)),
-                Err(e) => {
-                    extra.push(warn(format!(
-                        "{NOTE_NSC_UNREADABLE} ({}: {e})",
-                        quoted(path)
-                    )));
-                    NscFile::Unreadable
-                }
+                Err(e) => NscFile::Unreadable(Some(format!(
+                    "{NOTE_NSC_UNREADABLE} ({}: {e})",
+                    quoted(path)
+                ))),
             },
-        });
-    }
-    let nsc = match files.first() {
-        Some(NscFile::Parsed(n)) => Some(n.clone()),
-        _ => None,
+        };
+        if let (0, NscFile::Parsed(n), None) = (i, &file, &nsc) {
+            nsc = Some(n.clone());
+        }
+        file
     };
 
     let mut complete = manifest.complete;
     let mut split_facts = Vec::new();
-    for path in splits {
+    let mut split_notes = Vec::new();
+    if splits.len() > MAX_SPLITS {
+        complete = false;
+        split_notes.push(warn(format!(
+            "Not every split was checked (more than {MAX_SPLITS})"
+        )));
+    }
+    for path in splits.iter().take(MAX_SPLITS) {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -536,14 +774,14 @@ fn analyze_at(base: &Path, splits: &[PathBuf], today: Date) -> Result<AppReport,
                 match root {
                     Ok(root) if declares_components(&root) => {
                         complete = false;
-                        extra.push(warn(format!(
+                        split_notes.push(warn(format!(
                             "{name}: declares components this report doesn't include"
                         )));
                     }
                     Ok(_) => {}
                     Err(e) => {
                         complete = false;
-                        extra.push(warn(format!(
+                        split_notes.push(warn(format!(
                             "{name}: couldn't read the split's manifest ({e})"
                         )));
                     }
@@ -551,23 +789,33 @@ fn analyze_at(base: &Path, splits: &[PathBuf], today: Date) -> Result<AppReport,
             }
             Err(e) => {
                 complete = false;
-                extra.push(warn(format!("{name}: couldn't read the split ({e})")));
+                split_notes.push(warn(format!("{name}: couldn't read the split ({e})")));
             }
         }
     }
 
-    let a = assess_with(&manifest, &files, today, complete, extra);
+    extra.extend(split_notes);
+    let a = assess_with(
+        &manifest,
+        candidates.len(),
+        &mut load,
+        today,
+        complete,
+        extra,
+    );
+    drop(load);
     Ok(AppReport {
-        manifest,
         permissions: a.permissions,
         exported: a.exported,
         nsc,
+        nsc_effective: a.nsc_effective,
         notes: a.notes,
         package,
         splits: split_facts,
         manifest_text,
         manifest_cut,
         complete: a.complete,
+        manifest,
     })
 }
 
@@ -580,6 +828,7 @@ mod tests {
     use zip::{CompressionMethod, ZipWriter};
 
     use super::*;
+    use crate::MAX_PATH_PERMISSIONS;
     use crate::arsc::tests::string_table;
     use crate::attrs;
     use crate::testxml::{TestEl, TestVal, axml, s};
@@ -728,10 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_with_read_permission_only_is_protected() {
-        let provider = |name: &str| {
-            exported("provider", name).android("authorities", attrs::AUTHORITIES, s(name))
-        };
+    fn provider_with_read_permission_only_is_unprotected_for_writes() {
         let m = manifest(
             root(34).child(
                 TestEl::new("application")
@@ -757,11 +1003,40 @@ mod tests {
         assert_eq!(
             open,
             vec![
-                ("com.example.app.R", false),
+                ("com.example.app.R", true),
                 ("com.example.app.N", true),
                 ("com.example.app.Z", true),
             ]
         );
+        let t = texts(&a.notes);
+        assert!(
+            t.contains(&"com.example.app.R: Writes not protected"),
+            "{t:?}"
+        );
+        assert!(
+            t.contains(&"com.example.app.N: Reads and writes not protected"),
+            "{t:?}"
+        );
+        // Both sides guarded: protected.
+        let m = manifest(
+            root(34).child(
+                TestEl::new("application").child(
+                    provider("com.example.app.B")
+                        .android(
+                            "readPermission",
+                            attrs::READ_PERMISSION,
+                            s("android.permission.READ_CONTACTS"),
+                        )
+                        .android(
+                            "writePermission",
+                            attrs::WRITE_PERMISSION,
+                            s("android.permission.WRITE_CONTACTS"),
+                        ),
+                ),
+            ),
+        );
+        let a = assess(&m, &[NscFile::Defaults], TODAY);
+        assert!(!verdict(&a, "com.example.app.B"));
     }
 
     #[test]
@@ -865,7 +1140,7 @@ mod tests {
         // One candidate can't be read: the most permissive reading.
         let a = assess(
             &m,
-            &[NscFile::Parsed(strict.clone()), NscFile::Unreadable],
+            &[NscFile::Parsed(strict.clone()), NscFile::Unreadable(None)],
             TODAY,
         );
         let t = texts(&a.notes);
@@ -932,12 +1207,260 @@ mod tests {
         for i in 0..150 {
             assert!(has(&a.notes, &format!("manifest note {i}")), "{i}");
         }
-        // The T3 incomplete-config note isn't repeated.
+        // The unchecked-config note is a warning, once: the manifest's own
+        // copy isn't repeated as information.
         m.notes = vec![format!("<application>: {NOTE_NSC_INCOMPLETE}")];
         m.app.nsc_complete = false;
         let a = assess(&m, &[NscFile::Defaults], TODAY);
-        assert!(!has(&a.notes, NOTE_NSC_INCOMPLETE));
+        let unchecked: Vec<&Note> = a
+            .notes
+            .iter()
+            .filter(|n| n.text.contains(NOTE_NSC_INCOMPLETE))
+            .collect();
+        assert_eq!(unchecked.len(), 1, "{:?}", texts(&a.notes));
+        assert_eq!(unchecked[0].level, NoteLevel::Warn);
         assert!(has(&a.notes, NOTE_USER_TRUST));
+        assert!(!a.nsc_effective.complete);
+    }
+
+    fn provider(name: &str) -> TestEl {
+        exported("provider", name).android("authorities", attrs::AUTHORITIES, s(name))
+    }
+
+    fn path_permission(prefix: &str, attr: &str, id: u32, perm: &str) -> TestEl {
+        TestEl::new("path-permission")
+            .android("pathPrefix", attrs::PATH_PREFIX, s(prefix))
+            .android(attr, id, s(perm))
+    }
+
+    fn verdict(a: &Assessment, name: &str) -> bool {
+        a.exported
+            .iter()
+            .find(|e| e.component.name == name)
+            .unwrap()
+            .unprotected
+    }
+
+    #[test]
+    fn path_permission_with_normal_level_makes_provider_unprotected() {
+        let strong = |p: TestEl| {
+            p.android(
+                "permission",
+                attrs::PERMISSION,
+                s("android.permission.INSTALL_PACKAGES"),
+            )
+        };
+        let m = manifest(
+            root(34).child(
+                TestEl::new("application")
+                    .child(strong(provider("com.example.app.P")).child(path_permission(
+                        "/x",
+                        "writePermission",
+                        attrs::WRITE_PERMISSION,
+                        "android.permission.INTERNET",
+                    )))
+                    .child(strong(provider("com.example.app.S")).child(path_permission(
+                        "/y",
+                        "readPermission",
+                        attrs::READ_PERMISSION,
+                        "android.permission.READ_CONTACTS",
+                    )))
+                    .child(strong(provider("com.example.app.Q")).child(
+                        // `permission` covers both sides.
+                        path_permission(
+                            "/z",
+                            "permission",
+                            attrs::PERMISSION,
+                            "android.permission.INTERNET",
+                        ),
+                    )),
+            ),
+        );
+        let p = &m.components[0].path_permissions;
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].path, "/x");
+        assert_eq!(
+            p[0].write_permission.as_deref(),
+            Some("android.permission.INTERNET")
+        );
+        assert_eq!(p[0].read_permission, None);
+        let a = assess(&m, &[NscFile::Defaults], TODAY);
+        assert!(verdict(&a, "com.example.app.P"));
+        assert!(!verdict(&a, "com.example.app.S"));
+        assert!(verdict(&a, "com.example.app.Q"));
+        let t = texts(&a.notes);
+        assert!(
+            t.contains(&"com.example.app.P: Path /x: writes not protected"),
+            "{t:?}"
+        );
+        assert!(
+            t.contains(&"com.example.app.Q: Path /z: reads and writes not protected"),
+            "{t:?}"
+        );
+        // Without a path Android drops the element.
+        let m = manifest(root(34).child(TestEl::new("application").child(
+            strong(provider("com.example.app.P")).child(TestEl::new("path-permission").android(
+                "readPermission",
+                attrs::READ_PERMISSION,
+                s("android.permission.INTERNET"),
+            )),
+        )));
+        assert!(m.components[0].path_permissions.is_empty());
+        // Past the cap: incomplete, and both sides open.
+        let mut p = strong(provider("com.example.app.P"));
+        for i in 0..=MAX_PATH_PERMISSIONS {
+            p = p.child(path_permission(
+                &format!("/p{i}"),
+                "permission",
+                attrs::PERMISSION,
+                "android.permission.INSTALL_PACKAGES",
+            ));
+        }
+        let m = manifest(root(34).child(TestEl::new("application").child(p)));
+        assert!(!m.complete);
+        assert_eq!(m.components[0].path_permissions.len(), MAX_PATH_PERMISSIONS);
+        assert!(!m.components[0].path_permissions_complete);
+        let a = assess(&m, &[NscFile::Defaults], TODAY);
+        assert!(verdict(&a, "com.example.app.P"));
+    }
+
+    #[test]
+    fn path_permission_with_unknown_permission_is_noted() {
+        let m = manifest(
+            root(34).child(
+                TestEl::new("application").child(
+                    provider("com.example.app.P")
+                        .android(
+                            "permission",
+                            attrs::PERMISSION,
+                            s("android.permission.INSTALL_PACKAGES"),
+                        )
+                        .child(path_permission(
+                            "/files",
+                            "readPermission",
+                            attrs::READ_PERMISSION,
+                            "com.other.READ",
+                        )),
+                ),
+            ),
+        );
+        let a = assess(&m, &[NscFile::Defaults], TODAY);
+        assert!(verdict(&a, "com.example.app.P"));
+        let t = texts(&a.notes);
+        assert!(
+            t.contains(&"com.example.app.P: Path /files: reads not protected"),
+            "{t:?}"
+        );
+        assert!(
+            t.contains(
+                &"com.example.app.P: Protected by a permission another app defines (com.other.READ)"
+            ),
+            "{t:?}"
+        );
+    }
+
+    #[test]
+    fn many_nsc_candidates_stay_bounded() {
+        let m = manifest(root(34).child(TestEl::new("application")));
+        let file =
+            nsc(TestEl::new("network-security-config")
+                .child(pinned_domain("api.example.com", None)));
+        let mut loads = 0usize;
+        let mut load = |_: usize| {
+            loads += 1;
+            NscFile::Parsed(file.clone())
+        };
+        let a = assess_with(&m, 40, &mut load, TODAY, true, Vec::new());
+        drop(load);
+        // Each of the first 16 read twice, one at a time; none past it.
+        assert_eq!(loads, 2 * MAX_NSC_CANDIDATES);
+        let e = &a.nsc_effective;
+        assert!(!e.complete);
+        assert_eq!(e.candidates, 40);
+        assert_eq!(e.base, EffectiveRules::OPEN);
+        assert_eq!(e.pinned_domains(), 0);
+        let t = texts(&a.notes);
+        assert!(
+            t.contains(&NOTE_NSC_INCOMPLETE) && t.contains(&NOTE_USER_TRUST),
+            "{t:?}"
+        );
+        // Within the cap the same file pins.
+        let mut load = |_: usize| NscFile::Parsed(file.clone());
+        let a = assess_with(&m, MAX_NSC_CANDIDATES, &mut load, TODAY, true, Vec::new());
+        assert!(a.nsc_effective.complete);
+        assert_eq!(a.nsc_effective.pinned_domains(), 1);
+    }
+
+    #[test]
+    fn effective_nsc_merges_per_domain() {
+        let m = manifest(root(34).child(TestEl::new("application")));
+        // A pins api and trusts the user store for cdn; B pins api only for
+        // the exact host and allows cleartext for cdn.
+        let a_file = nsc(TestEl::new("network-security-config")
+            .child(pinned_domain("api.example.com", None))
+            .child(
+                TestEl::new("domain-config")
+                    .child(TestEl::new("domain").text("cdn.example.com"))
+                    .child(user_anchors()),
+            ));
+        let b_file = nsc(TestEl::new("network-security-config")
+            .child(
+                TestEl::new("domain-config")
+                    .child(
+                        TestEl::new("domain")
+                            .attr("includeSubdomains", TestVal::Bool(false))
+                            .text("api.example.com"),
+                    )
+                    .child(
+                        TestEl::new("pin-set")
+                            .child(TestEl::new("pin").attr("digest", s("SHA-256")).text("A")),
+                    ),
+            )
+            .child(
+                TestEl::new("domain-config")
+                    .attr("cleartextTrafficPermitted", TestVal::Bool(true))
+                    .child(TestEl::new("domain").text("cdn.example.com")),
+            ));
+        let a = assess(
+            &m,
+            &[NscFile::Parsed(a_file), NscFile::Parsed(b_file)],
+            TODAY,
+        );
+        let e = &a.nsc_effective;
+        assert!(e.complete);
+        assert_eq!(e.candidates, 2);
+        assert!(!e.base.cleartext && !e.base.trusts_user);
+        let d = |name: &str, sub: bool| {
+            e.domains
+                .iter()
+                .find(|d| d.domain == name && d.include_subdomains == sub)
+                .unwrap()
+                .clone()
+        };
+        // Subdomains are pinned only in A: not pinned.
+        assert!(!d("api.example.com", true).pinned);
+        assert!(d("api.example.com", false).pinned);
+        let cdn = d("cdn.example.com", false);
+        assert!(cdn.rules.cleartext && cdn.rules.trusts_user && !cdn.pinned);
+    }
+
+    #[test]
+    fn many_splits_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = write(
+            dir.path(),
+            "base.apk",
+            &[("AndroidManifest.xml", axml(&app_manifest()))],
+        );
+        let split = write(dir.path(), "split.apk", &[("x", b"x".to_vec())]);
+        let splits = vec![split; MAX_SPLITS + 1];
+        let r = analyze_apks(&base, &splits).unwrap();
+        assert!(!r.complete);
+        assert!(r.splits.len() <= MAX_SPLITS);
+        assert!(has(
+            &r.notes,
+            &format!("Not every split was checked (more than {MAX_SPLITS})")
+        ));
     }
 
     #[test]
@@ -1029,6 +1552,10 @@ mod tests {
         );
         assert_eq!(r.exported.len(), 1);
         assert!(r.exported[0].unprotected);
+        assert!(r.nsc_effective.complete);
+        assert_eq!(r.nsc_effective.candidates, 1);
+        assert_eq!(r.nsc_effective.pinned_domains(), 1);
+        assert!(r.nsc_effective.base.trusts_user);
         let nsc = r.nsc.as_ref().unwrap();
         assert!(nsc.base.trusts_user);
         let t = texts(&r.notes);
@@ -1112,6 +1639,8 @@ mod tests {
                         &TestEl::new("manifest")
                             .attr("package", s("com.example.app"))
                             .attr("split", s("config.arm64_v8a"))
+                            // A <provider> under <queries> is no component.
+                            .child(TestEl::new("queries").child(TestEl::new("provider")))
                             .child(TestEl::new("application")),
                     ),
                 ),

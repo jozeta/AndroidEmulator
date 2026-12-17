@@ -129,30 +129,38 @@ impl NetworkSecurityConfig {
     /// Costs one map lookup per label of `host`. The lookup map is built by
     /// `parse_nsc`; `domains` changed afterwards isn't seen.
     pub fn rules_for(&self, host: &str) -> (&DomainRules, Option<&PinSet>) {
+        match self.config_for(host) {
+            Some((c, _)) => (&c.rules, c.pins.as_ref()),
+            None => (&self.base, None),
+        }
+    }
+
+    /// The `domain-config` `rules_for` uses for `host`, and whether the
+    /// matching entry includes subdomains (an exact entry's own flag; a
+    /// parent match always does). `None`: the base.
+    pub fn config_for(&self, host: &str) -> Option<(&DomainConfig, bool)> {
         if host.len() > MAX_HOST_LEN {
-            return (&self.base, None);
+            return None;
         }
         let mut host = host.to_lowercase();
         if host.is_empty() || host.starts_with('.') {
-            return (&self.base, None);
+            return None;
         }
         if host.ends_with('.') {
             host.pop();
         }
-        let config = self.index.get(&host).map(|(i, _)| *i).or_else(|| {
+        let found = self.index.get(&host).copied().or_else(|| {
             // Suffixes after each dot, longest first.
             host.match_indices('.').find_map(|(at, _)| {
                 let suffix = host.get(at + 1..)?;
                 match self.index.get(suffix) {
-                    Some((i, true)) => Some(*i),
+                    Some((i, true)) => Some((*i, true)),
                     _ => None,
                 }
             })
         });
-        match config.and_then(|i| self.domains.get(i)) {
-            Some(c) => (&c.rules, c.pins.as_ref()),
-            None => (&self.base, None),
-        }
+        let (i, subdomains) = found?;
+        self.domains.get(i).map(|c| (c, subdomains))
     }
 }
 

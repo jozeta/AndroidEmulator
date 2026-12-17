@@ -30,9 +30,9 @@ pub use arsc::{ResourceTable, parse_arsc};
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 pub use manifest::{
     AppFlags, Component, ComponentKind, DefinedPermission, Exported, MAX_ACTIONS, MAX_COMPONENTS,
-    MAX_DEFINED_PERMISSIONS, MAX_INTENT_FILTERS, MAX_NOTES, MAX_USES_PERMISSIONS, Manifest,
-    NOTE_CONFIG, NOTE_FLAG, NOTE_NO_ID, NOTE_NSC_INCOMPLETE, NOTE_ORDER, Protection,
-    ProtectionBase, UsesPermission, manifest_from_xml,
+    MAX_DEFINED_PERMISSIONS, MAX_INTENT_FILTERS, MAX_NOTES, MAX_PATH_PERMISSIONS,
+    MAX_USES_PERMISSIONS, Manifest, NOTE_CONFIG, NOTE_FLAG, NOTE_NO_ID, NOTE_NSC_INCOMPLETE,
+    NOTE_ORDER, PathPermission, Protection, ProtectionBase, UsesPermission, manifest_from_xml,
 };
 pub use nsc::{
     DomainConfig, DomainRules, MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, MAX_HOST_LEN,
@@ -43,9 +43,11 @@ pub use permissions::{
     platform_protection,
 };
 pub use report::{
-    AppReport, ExportedComponent, MAX_MANIFEST_TEXT, NOTE_BACKUP, NOTE_CLEARTEXT,
-    NOTE_CLEARTEXT_SOME, NOTE_DEBUGGABLE, NOTE_INCOMPLETE, NOTE_NSC_DIFFERS, NOTE_NSC_UNREADABLE,
-    NOTE_UNKNOWN_PERMISSION, NOTE_USER_TRUST, Note, NoteLevel, analyze_apks,
+    AppReport, EffectiveDomain, EffectiveNsc, EffectiveRules, ExportedComponent,
+    MAX_EFFECTIVE_DOMAINS, MAX_MANIFEST_TEXT, MAX_NSC_CANDIDATES, MAX_SPLITS, NOTE_BACKUP,
+    NOTE_BOTH_OPEN, NOTE_CLEARTEXT, NOTE_CLEARTEXT_SOME, NOTE_DEBUGGABLE, NOTE_INCOMPLETE,
+    NOTE_NSC_DIFFERS, NOTE_NSC_UNREADABLE, NOTE_READS_OPEN, NOTE_UNKNOWN_PERMISSION,
+    NOTE_USER_TRUST, NOTE_WRITES_OPEN, Note, NoteLevel, analyze_apks,
 };
 
 /// Most strings one string pool may hold.

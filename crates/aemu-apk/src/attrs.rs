@@ -26,6 +26,11 @@ pub(crate) const DEBUGGABLE: u32 = 0x0101_000f;
 pub(crate) const EXPORTED: u32 = 0x0101_0010;
 pub(crate) const AUTHORITIES: u32 = 0x0101_0018;
 pub(crate) const GRANT_URI_PERMISSIONS: u32 = 0x0101_001b;
+pub(crate) const PATH: u32 = 0x0101_002a;
+pub(crate) const PATH_PREFIX: u32 = 0x0101_002b;
+pub(crate) const PATH_PATTERN: u32 = 0x0101_002c;
+pub(crate) const PATH_SUFFIX: u32 = 0x0101_061e;
+pub(crate) const PATH_ADVANCED_PATTERN: u32 = 0x0101_0620;
 pub(crate) const TARGET_ACTIVITY: u32 = 0x0101_0202;
 pub(crate) const MIN_SDK: u32 = 0x0101_020c;
 pub(crate) const VERSION_CODE: u32 = 0x0101_021b;
@@ -53,6 +58,11 @@ pub(crate) const KNOWN: &[(u32, &str)] = &[
     (EXPORTED, "exported"),
     (AUTHORITIES, "authorities"),
     (GRANT_URI_PERMISSIONS, "grantUriPermissions"),
+    (PATH, "path"),
+    (PATH_PREFIX, "pathPrefix"),
+    (PATH_PATTERN, "pathPattern"),
+    (PATH_SUFFIX, "pathSuffix"),
+    (PATH_ADVANCED_PATTERN, "pathAdvancedPattern"),
     (TARGET_ACTIVITY, "targetActivity"),
     (MIN_SDK, "minSdkVersion"),
     (VERSION_CODE, "versionCode"),

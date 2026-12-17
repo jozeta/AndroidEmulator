@@ -119,6 +119,11 @@ pub struct ClassifiedPermission {
 /// The class and level of permission `name` for an app defining
 /// `defined`. The platform's definition wins over the app's (Android
 /// ignores an app's redefinition of a platform permission).
+///
+/// The table is Android 16's. A platform permission added after the
+/// device's release doesn't exist on that device, so any app could define
+/// it: on images older than Android 16 such a permission reads safer here
+/// than it is (accepted; the table names no release per permission).
 pub fn classify(
     name: &str,
     defined: &[DefinedPermission],
