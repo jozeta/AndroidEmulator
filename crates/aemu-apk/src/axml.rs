@@ -603,7 +603,7 @@ fn is_name_char(c: char) -> bool {
 /// Unicode format characters (general category Cf: bidi controls, zero-width
 /// characters, tags), line and paragraph separators, and the invisible
 /// fillers and selectors.
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     matches!(c,
         '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
         | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'

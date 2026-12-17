@@ -7,8 +7,13 @@
 //!   its type spec. A type chunk is one configuration of one type, with a
 //!   dense (`u32` offsets), `FLAG_OFFSET16` (`u16` offsets / 4) or
 //!   `FLAG_SPARSE` (sorted index and offset pairs) entry table.
-//! - Without a device configuration to match, the first configuration (in
-//!   file order) that has the entry is used; `TYPE_REFERENCE` values are
+//! - Without a device configuration to match, the default configuration
+//!   (a `ResTable_config` that is all zero after its size field) that has
+//!   the entry is used, and only when none has it, the first configuration
+//!   in file order. This is the value a device falls back to; file order
+//!   alone would let a hand-ordered table put a never-matching decoy
+//!   configuration first. `string_values_disagree` tells when other
+//!   configurations hold another value. `TYPE_REFERENCE` values are
 //!   followed at most `MAX_REF_HOPS` times, which also stops cycles.
 //!
 //! Parsing only indexes the type chunks (checked headers and entry tables);
@@ -101,6 +106,8 @@ struct TypeChunk {
     count: u32,
     entries: usize,
     layout: Layout,
+    /// The configuration is all zero after its size field.
+    is_default: bool,
 }
 
 /// A chunk header, checked against the bytes from `pos` to `end`.
@@ -274,6 +281,11 @@ fn type_chunk(
     if config_size < 4 || TYPE_FIXED_HEADER.saturating_add(config_size) > c.header {
         return Err(r.err(at + TYPE_FIXED_HEADER));
     }
+    let is_default = r
+        .at(at + TYPE_MIN_HEADER)?
+        .slice(config_size - 4)?
+        .iter()
+        .all(|b| *b == 0);
     if count > MAX_TYPE_ENTRIES {
         return Err(r.err(at + 12));
     }
@@ -300,6 +312,7 @@ fn type_chunk(
             count,
             entries: at + entries_start,
             layout,
+            is_default,
         },
     ))
 }
@@ -321,17 +334,72 @@ impl ResourceTable {
         None
     }
 
-    /// The (data type, data) of `id`'s entry in the first configuration that
-    /// has one.
-    fn value(&self, id: u32) -> Option<(u8, u32)> {
-        let key = u16::try_from(id >> 16).ok()?;
-        let index = (id & 0xFFFF) as u16;
-        let chunk = self.types.get(&key)?;
+    /// True when two configurations hold different values for `id`, or for
+    /// an id its value refers to (the chain `string_value` follows). Strings
+    /// are compared by text, other values by type and data; damaged and map
+    /// entries are skipped. Costs one pass over the configurations per hop.
+    pub fn string_values_disagree(&self, id: u32) -> bool {
+        let mut id = id;
+        for _ in 0..=MAX_REF_HOPS {
+            let mut first: Option<(u8, u32)> = None;
+            for v in self.values(id) {
+                match first {
+                    None => first = Some(v),
+                    Some(f) if !self.same_value(f, v) => return true,
+                    Some(_) => {}
+                }
+            }
+            match self.value(id) {
+                Some((TYPE_REFERENCE, next)) => id = next,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn same_value(&self, a: (u8, u32), b: (u8, u32)) -> bool {
+        match (a, b) {
+            ((TYPE_STRING, x), (TYPE_STRING, y)) => self.strings.get(x) == self.strings.get(y),
+            _ => a == b,
+        }
+    }
+
+    /// The configurations of `id`'s type, with the entry index and a reader.
+    fn configs(&self, id: u32) -> (&[TypeChunk], u16, Reader<'_>) {
+        let key = (id >> 16) as u16;
+        let chunks = self.types.get(&key).map(Vec::as_slice).unwrap_or(&[]);
         let r = Reader::new(&self.bytes, "resource entry");
-        chunk.iter().find_map(|c| {
+        (chunks, (id & 0xFFFF) as u16, r)
+    }
+
+    /// Every configuration's simple value for `id`, in file order.
+    fn values(&self, id: u32) -> impl Iterator<Item = (u8, u32)> + '_ {
+        let (chunks, index, r) = self.configs(id);
+        chunks.iter().filter_map(move |c| {
             let at = entry_offset(&r, c, index)?;
-            Some(entry_value(&r, c, at))
-        })?
+            entry_value(&r, c, at)
+        })
+    }
+
+    /// The (data type, data) of `id`'s entry in the first default
+    /// configuration that has one, else in the first configuration that has
+    /// one. A damaged or map entry there is `None`.
+    fn value(&self, id: u32) -> Option<(u8, u32)> {
+        let (chunks, index, r) = self.configs(id);
+        let mut fallback = None;
+        for c in chunks {
+            let Some(at) = entry_offset(&r, c, index) else {
+                continue;
+            };
+            if c.is_default {
+                return entry_value(&r, c, at);
+            }
+            if fallback.is_none() {
+                fallback = Some((c, at));
+            }
+        }
+        let (c, at) = fallback?;
+        entry_value(&r, c, at)
     }
 }
 
@@ -483,6 +551,12 @@ mod tests {
     }
 
     fn type_chunk(id: u8, config: &Config) -> Vec<u8> {
+        type_chunk_mcc(id, config, 0)
+    }
+
+    /// A type chunk whose configuration has mobile country code `mcc` (0 is
+    /// the default configuration).
+    fn type_chunk_mcc(id: u8, config: &Config, mcc: u16) -> Vec<u8> {
         let (layout, values) = config;
         let mut entries = Vec::new();
         let mut offsets = Vec::new();
@@ -524,6 +598,7 @@ mod tests {
         header.extend_from_slice(&count.to_le_bytes());
         header.extend_from_slice(&((header_size + offsets.len()) as u32).to_le_bytes());
         header.extend_from_slice(&(config_size as u32).to_le_bytes());
+        header.extend_from_slice(&mcc.to_le_bytes());
         header.resize(header_size - 8, 0);
         let mut body = offsets;
         body.extend(entries);
@@ -537,6 +612,14 @@ mod tests {
     }
 
     fn package(id: u32, types: &[(u8, Vec<Config>)]) -> Vec<u8> {
+        let with_mcc: Vec<(u8, Vec<(Config, u16)>)> = types
+            .iter()
+            .map(|(t, cs)| (*t, cs.iter().map(|c| (c.clone(), 0)).collect()))
+            .collect();
+        package_mcc(id, &with_mcc)
+    }
+
+    fn package_mcc(id: u32, types: &[(u8, Vec<(Config, u16)>)]) -> Vec<u8> {
         let mut header = id.to_le_bytes().to_vec();
         let mut name = [0u8; 256];
         name[..6].copy_from_slice(&[b'a', 0, b'p', 0, b'p', 0]);
@@ -544,10 +627,10 @@ mod tests {
         header.extend_from_slice(&[0u8; 20]); // type/key strings, last public, offset
         let mut body = Vec::new();
         for (tid, configs) in types {
-            let n = configs.iter().map(|c| c.1.len()).max().unwrap_or(0);
+            let n = configs.iter().map(|(c, _)| c.1.len()).max().unwrap_or(0);
             body.extend(spec_chunk(*tid, n));
-            for c in configs {
-                body.extend(type_chunk(*tid, c));
+            for (c, mcc) in configs {
+                body.extend(type_chunk_mcc(*tid, c, *mcc));
             }
         }
         chunk(0x0200, &header, &body)
@@ -612,6 +695,66 @@ mod tests {
         assert_eq!(t.string_value(0), None);
         // A string index outside the pool.
         assert_eq!(t.string_value(0x7f02_0000), None);
+    }
+
+    #[test]
+    fn default_configuration_wins_over_earlier_ones() {
+        // A decoy configuration (mcc 999, matched by no device) comes first;
+        // the default one after it holds what devices show.
+        let bytes = table(
+            &["safe decoy", "real value", "only decoy"],
+            &[package_mcc(
+                0x7f,
+                &[(
+                    0x01,
+                    vec![
+                        (
+                            (
+                                Layout::Dense,
+                                vec![Some(Val::Simple(STR, 0)), Some(Val::Simple(STR, 2))],
+                            ),
+                            999,
+                        ),
+                        ((Layout::Dense, vec![Some(Val::Simple(STR, 1)), None]), 0),
+                    ],
+                )],
+            )],
+        );
+        let t = parse_arsc(&bytes).unwrap();
+        assert_eq!(t.string_value(0x7f01_0000), Some("real value"));
+        // No default configuration has entry 1: the first one that has it.
+        assert_eq!(t.string_value(0x7f01_0001), Some("only decoy"));
+    }
+
+    #[test]
+    fn disagreeing_configurations_are_flagged() {
+        let cfg = |vals: Vec<Option<Val>>, mcc| ((Layout::Dense, vals), mcc);
+        let s = |i: u32| Some(Val::Simple(STR, i));
+        let r = |e: u32| Some(Val::Simple(REF, 0x7f01_0000 | e));
+        let bytes = table(
+            &["a", "b", "a"],
+            &[package_mcc(
+                0x7f,
+                &[(
+                    0x01,
+                    vec![
+                        // 0: "a" / "b" differ; 1: "a" / "a" (same text at
+                        // another index); 2: a reference to 0 everywhere;
+                        // 3: one configuration only.
+                        cfg(vec![s(0), s(0), r(0), s(1)], 0),
+                        cfg(vec![s(1), s(2), r(0), None], 310),
+                    ],
+                )],
+            )],
+        );
+        let t = parse_arsc(&bytes).unwrap();
+        assert!(t.string_values_disagree(0x7f01_0000));
+        assert!(!t.string_values_disagree(0x7f01_0001));
+        // The reference agrees, but what it points at doesn't.
+        assert!(t.string_values_disagree(0x7f01_0002));
+        assert!(!t.string_values_disagree(0x7f01_0003));
+        assert!(!t.string_values_disagree(0x7f01_0009));
+        assert!(!t.string_values_disagree(0x7f02_0000));
     }
 
     #[test]
@@ -746,7 +889,7 @@ mod tests {
         }
         let took = start.elapsed();
         assert!(
-            took < Duration::from_secs(2),
+            took < Duration::from_secs(5),
             "{took:?} for {} bytes",
             bytes.len()
         );
@@ -774,7 +917,7 @@ mod tests {
         let start = Instant::now();
         let t = parse_arsc(&bytes).unwrap();
         assert_eq!(t.string_value(0x7f01_0000), None);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

@@ -160,6 +160,8 @@ name = "aemu-apk"
 version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
+ "crc32fast",
+ "flate2",
  "tempfile",
  "thiserror 2.0.21",
  "zip",

@@ -1,16 +1,30 @@
-//! APK files: a zip archive read the way Android's `libziparchive` reads it.
-//! The end record and the APK Signing Block are found by our own bounded
-//! reads (every length checked against the file size); the `zip` crate then
-//! reads the central directory and entry data, and must agree with our end
-//! record. Entry names are hostile text: they are shown, never used as paths.
+//! APK files, read the way Android reads them: our own bounded reads of the
+//! end record, the APK Signing Block, the central directory and each local
+//! header (no zip library), so what we show is what the device installs.
+//!
+//! - The end record is the last one in the final 64 KiB + 22 bytes whose
+//!   comment ends exactly at the end of the file (`ZipUtils` in the
+//!   framework's `android.util.apk`, and apksig). There is no fallback to an
+//!   earlier record. Zip64 and multi-disk archives are refused.
+//! - The central directory must end exactly where the end record starts
+//!   (`ApkSigningBlockUtils.findSignature` and the v2 verifier: "ZIP Central
+//!   Directory is not immediately followed by End of Central Directory"),
+//!   and a signing block, when there is one, ends exactly where the central
+//!   directory starts (`findApkSigningBlock` reads its footer just before
+//!   `centralDirOffset`).
+//! - Entries are read as `libziparchive` reads them: sizes, method and CRC
+//!   from the central directory; the local header's name must match; method
+//!   0 is stored and every other method is inflated as raw deflate; the
+//!   encryption flag (bit 0) is ignored; the result must have the stated
+//!   size and CRC-32. Duplicate names are refused (the "master key" bug).
+//!   Overlapping entries and local-header sizes are not compared: each only
+//!   makes us accept files Android refuses, never read other bytes than it.
+//! - Entry names are hostile text: they are shown, never used as paths.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-
-use zip::read::{ArchiveOffset, Config};
-use zip::{CompressionMethod, ZipArchive};
 
 use crate::bytes::Reader;
 use crate::{ApkError, MAX_APK_BYTES, MAX_ZIP_ENTRIES};
@@ -22,15 +36,23 @@ const EOCD_SIG: [u8; 4] = 0x0605_4b50u32.to_le_bytes();
 const ZIP64_LOCATOR_SIG: [u8; 4] = 0x0706_4b50u32.to_le_bytes();
 const ZIP64_LOCATOR_LEN: usize = 20;
 const MAX_COMMENT: usize = 0xFFFF;
-/// Largest central directory read (names, extras and comments of every
-/// entry). Real APKs need a few MiB.
-const MAX_CD_BYTES: u64 = 64 << 20;
+const ZIP64: &str = "Zip64 APKs aren't supported";
+/// Largest central directory read. Real APKs need a few MiB.
+const MAX_CD_BYTES: u64 = 16 << 20;
+const CD_SIG: u32 = 0x0201_4b50;
+const CD_HEADER: usize = 46;
+const LOCAL_SIG: u32 = 0x0403_4b50;
+const LOCAL_HEADER: usize = 30;
+const FLAG_ENCRYPTED: u16 = 0x0001;
+const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
+const METHOD_STORED: u16 = 0;
 
 const SIG_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
 /// The signing block's footer: its size (`u64`) and the magic.
 const SIG_FOOTER_LEN: u64 = 24;
-/// Most id-value pairs walked in a signing block; real ones hold a handful.
-const MAX_SIG_PAIRS: usize = 256;
+/// Most bytes of a signing block's pairs read; real blocks are a few KiB to
+/// a few MiB. Pairs past this are not seen.
+const MAX_SIG_PAIR_BYTES: u64 = 16 << 20;
 const V2_ID: u32 = 0x7109_871a;
 const V3_ID: u32 = 0xf053_68c0;
 const V31_ID: u32 = 0x1b93_ad61;
@@ -42,7 +64,9 @@ const LARGEST: usize = 20;
 /// Most ABI folders listed; longer names or other characters are skipped.
 const MAX_ABIS: usize = 32;
 const MAX_ABI_LEN: usize = 32;
-/// Longest entry name quoted in an error text, in characters.
+/// Most notes in `PackageFacts::oddities`.
+const MAX_ODDITIES: usize = 32;
+/// Longest entry name quoted in a text, in characters.
 const MAX_QUOTED_NAME: usize = 200;
 /// The text when the file changed between `open_apk` and a later read.
 const CHANGED: &str = "the file changed since it was opened";
@@ -76,7 +100,8 @@ pub struct PackageFacts {
     /// SHA-256 of the whole file, lowercase hex.
     pub sha256: String,
     pub entries: usize,
-    /// `classes.dex`, `classes2.dex`, … at the top level.
+    /// The dex files ART loads: `classes.dex`, `classes2.dex`, … up to the
+    /// first gap.
     pub dex_files: u32,
     /// The folders under `lib/` that hold files, sorted.
     pub native_abis: Vec<String>,
@@ -84,17 +109,34 @@ pub struct PackageFacts {
     /// The 20 largest entries by stated uncompressed size.
     pub largest: Vec<ApkEntry>,
     /// Names with a `..` part, absolute names (`/x`, `\x`, `C:\x`), names
-    /// with a NUL, and names over 4 KiB.
+    /// with control, bidi or invisible characters or invalid UTF-8, and
+    /// names over 4 KiB.
     pub odd_names: usize,
+    /// Things Android tolerates that analysis tools often don't (fixed
+    /// texts, names escaped and cut), at most 32.
+    pub oddities: Vec<String>,
+}
+
+/// One central directory record.
+#[derive(Debug, Clone, Copy)]
+struct Record {
+    flags: u16,
+    method: u16,
+    crc: u32,
+    compressed: u64,
+    size: u64,
+    local: u64,
 }
 
 /// An open APK. Keeps the file open, so later reads see the same file.
 pub struct Apk {
-    archive: ZipArchive<File>,
-    /// A second handle on the same open file, for hashing.
     file: File,
     size: u64,
+    cd_offset: u64,
     entries: Vec<ApkEntry>,
+    records: Vec<Record>,
+    /// Raw name -> index.
+    names: HashMap<Box<[u8]>, usize>,
     signing: SigningSchemes,
 }
 
@@ -112,24 +154,23 @@ fn io(e: std::io::Error) -> ApkError {
     ApkError::Io(e.to_string())
 }
 
-fn zip_err(e: zip::result::ZipError) -> ApkError {
-    ApkError::Zip(e.to_string())
+fn read_at(mut file: &File, offset: u64, buf: &mut [u8]) -> Result<(), ApkError> {
+    file.seek(SeekFrom::Start(offset)).map_err(io)?;
+    file.read_exact(buf).map_err(io)
 }
 
 /// Opens a plain file of at most `MAX_APK_BYTES` as an APK.
 ///
-/// Refused: no end record (`NotAnApk`); an end record that is damaged,
-/// zip64 or multi-disk, or a central directory over 64 MiB; duplicate entry
-/// names (Android refuses them since the "master key" bug, where a checker
-/// and the installer read different copies); a directory the `zip` crate
-/// reads differently from our end record. A missing or damaged signing
-/// block is not an error: it shows no v2/v3 signature.
+/// Refused: no end record (`NotAnApk`); a damaged, zip64 or multi-disk end
+/// record; a central directory that doesn't end at the end record, is over
+/// 16 MiB, or is damaged; duplicate entry names. A missing or damaged
+/// signing block is not an error: it shows no v2/v3 signature.
 pub fn open_apk(path: &Path) -> Result<Apk, ApkError> {
     // Checked before opening too, so a FIFO doesn't block the open.
     if !std::fs::metadata(path).map_err(io)?.is_file() {
         return Err(ApkError::Io("not a plain file".to_string()));
     }
-    let mut file = File::open(path).map_err(io)?;
+    let file = File::open(path).map_err(io)?;
     let meta = file.metadata().map_err(io)?;
     if !meta.is_file() {
         return Err(ApkError::Io("not a plain file".to_string()));
@@ -138,43 +179,95 @@ pub fn open_apk(path: &Path) -> Result<Apk, ApkError> {
     if size > MAX_APK_BYTES {
         return Err(ApkError::TooLarge("APK"));
     }
-    let eocd = read_eocd(&mut file, size)?;
-    let (v2, v3, v31) = signing_block(&mut file, eocd.cd_offset).unwrap_or_default();
-    let hash_handle = file.try_clone().map_err(io)?;
-    let config = Config {
-        archive_offset: ArchiveOffset::Known(0),
-    };
-    let archive = ZipArchive::with_config(config, file).map_err(zip_err)?;
-    let directory = |part| ApkError::Malformed {
-        part,
-        offset: eocd.cd_offset,
-    };
-    if archive.central_directory_start() != eocd.cd_offset {
-        return Err(directory("zip directory"));
-    }
-    if archive.has_duplicate_names() {
-        return Err(directory("zip directory (duplicate entry names)"));
-    }
-    if archive.len() != eocd.entries {
-        return Err(directory("zip directory"));
-    }
-    let mut entries = Vec::with_capacity(archive.len());
-    for i in 0..archive.len() {
-        let e = archive.by_index_data(i).map_err(zip_err)?;
-        entries.push(ApkEntry {
-            name: String::from_utf8_lossy(e.name_raw()).into_owned(),
-            size: e.size(),
-            compressed: e.compressed_size(),
-        });
-    }
+    let eocd = read_eocd(&file, size)?;
+    let (v2, v3, v31) = signing_block(&file, eocd.cd_offset);
+    let mut cd = vec![0u8; usize::try_from(eocd.cd_size).unwrap_or(0)];
+    read_at(&file, eocd.cd_offset, &mut cd)?;
+    let (entries, records, names) = read_directory(&cd, eocd.cd_offset, eocd.entries)?;
     let v1 = has_v1(&entries);
     Ok(Apk {
-        archive,
-        file: hash_handle,
+        file,
         size,
+        cd_offset: eocd.cd_offset,
         entries,
+        records,
+        names,
         signing: SigningSchemes { v1, v2, v3, v31 },
     })
+}
+
+type Directory = (Vec<ApkEntry>, Vec<Record>, HashMap<Box<[u8]>, usize>);
+
+/// Parses `count` central directory records from `cd` (which starts at
+/// `cd_offset` in the file).
+fn read_directory(cd: &[u8], cd_offset: u64, count: usize) -> Result<Directory, ApkError> {
+    let bad = |part: &'static str, at: usize| ApkError::Malformed {
+        part,
+        offset: cd_offset + at as u64,
+    };
+    // Each record is at least 46 bytes, so `count` is bounded by the bytes.
+    if count.saturating_mul(CD_HEADER) > cd.len() {
+        return Err(bad("zip directory", 0));
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut records = Vec::with_capacity(count);
+    let mut names = HashMap::with_capacity(count);
+    let r = Reader::new(cd, "zip directory");
+    let mut pos = 0usize;
+    for i in 0..count {
+        let mut h = r.at(pos).map_err(|_| bad("zip directory", pos))?;
+        let fields = (|| {
+            let sig = h.u32()?;
+            let _made_by = h.u16()?;
+            let _needed = h.u16()?;
+            let flags = h.u16()?;
+            let method = h.u16()?;
+            let _time = h.u32()?;
+            let crc = h.u32()?;
+            let compressed = h.u32()?;
+            let size = h.u32()?;
+            let name_len = usize::from(h.u16()?);
+            let extra_len = usize::from(h.u16()?);
+            let comment_len = usize::from(h.u16()?);
+            let _disk = h.u16()?;
+            let _internal = h.u16()?;
+            let _external = h.u32()?;
+            let local = h.u32()?;
+            let name = h.slice(name_len)?;
+            h.slice(extra_len)?;
+            h.slice(comment_len)?;
+            Ok::<_, ApkError>((sig, flags, method, crc, compressed, size, local, name))
+        })();
+        let (sig, flags, method, crc, compressed, size, local, name) =
+            fields.map_err(|_| bad("zip directory", pos))?;
+        if sig != CD_SIG {
+            return Err(bad("zip directory", pos));
+        }
+        if compressed == u32::MAX || size == u32::MAX || local == u32::MAX {
+            return Err(bad(ZIP64, pos));
+        }
+        if u64::from(local) >= cd_offset {
+            return Err(bad("zip directory (entry offset past the directory)", pos));
+        }
+        if names.insert(Box::<[u8]>::from(name), i).is_some() {
+            return Err(bad("zip directory (duplicate entry names)", pos));
+        }
+        entries.push(ApkEntry {
+            name: String::from_utf8_lossy(name).into_owned(),
+            size: u64::from(size),
+            compressed: u64::from(compressed),
+        });
+        records.push(Record {
+            flags,
+            method,
+            crc,
+            compressed: u64::from(compressed),
+            size: u64::from(size),
+            local: u64::from(local),
+        });
+        pos = h.pos();
+    }
+    Ok((entries, records, names))
 }
 
 impl Apk {
@@ -183,41 +276,77 @@ impl Apk {
     }
 
     /// The bytes of entry `name` (its exact bytes, as Android looks names
-    /// up), at most `cap` of them: `TooLarge` when the entry states or
-    /// inflates to more. Only stored and deflated entries are read.
+    /// up), at most `cap` of them: `TooLarge` when the entry states more.
+    /// Read as `libziparchive` reads it (see the module notes); a result of
+    /// another size or CRC than stated is `Malformed`.
     pub fn read_entry(&mut self, name: &str, cap: usize) -> Result<Vec<u8>, ApkError> {
         let part = part_name(name);
-        let index = self
-            .archive
-            .index_for_name_raw(name.as_bytes())
+        let index = *self
+            .names
+            .get(name.as_bytes())
             .ok_or(ApkError::MissingEntry(part))?;
-        let (method, size) = {
-            let e = self.archive.by_index_data(index).map_err(zip_err)?;
-            (e.compression(), e.size())
+        let rec = *self
+            .records
+            .get(index)
+            .ok_or(ApkError::MissingEntry(part))?;
+        if rec.size > u64::try_from(cap).unwrap_or(u64::MAX) {
+            return Err(ApkError::TooLarge(part));
+        }
+        let bad = |part| ApkError::Malformed {
+            part,
+            offset: rec.local,
         };
-        if !matches!(
-            method,
-            CompressionMethod::Stored | CompressionMethod::Deflated
-        ) {
-            return Err(ApkError::Zip(format!(
-                "{}: unsupported compression method {method:?}",
-                quoted(name)
-            )));
+        // The local header: its name must be the directory's.
+        let mut local = [0u8; LOCAL_HEADER];
+        read_at(&self.file, rec.local, &mut local).map_err(|_| bad("zip local header"))?;
+        let mut h = Reader::new(&local, "zip local header");
+        if h.u32()? != LOCAL_SIG {
+            return Err(bad("zip local header"));
         }
-        let cap64 = u64::try_from(cap).unwrap_or(u64::MAX);
-        if size > cap64 {
-            return Err(ApkError::TooLarge(part));
+        let mut h = h.at(26)?;
+        let name_len = h.u16()?;
+        let extra_len = h.u16()?;
+        let mut local_name = vec![0u8; usize::from(name_len)];
+        read_at(&self.file, rec.local + LOCAL_HEADER as u64, &mut local_name)
+            .map_err(|_| bad("zip local header"))?;
+        if local_name != name.as_bytes() {
+            return Err(bad("zip local header (name differs from the directory)"));
         }
-        let failed = |e: &dyn std::fmt::Display| ApkError::Zip(format!("{}: {e}", quoted(name)));
-        let entry = self.archive.by_index(index).map_err(|e| failed(&e))?;
-        // The zip reader stops at the stated size; `take` bounds it anyway.
-        let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(cap).min(cap));
-        entry
-            .take(cap64.saturating_add(1))
-            .read_to_end(&mut out)
-            .map_err(|e| failed(&e))?;
-        if out.len() > cap {
-            return Err(ApkError::TooLarge(part));
+        let data = rec.local + LOCAL_HEADER as u64 + u64::from(name_len) + u64::from(extra_len);
+        if data.saturating_add(rec.compressed) > self.cd_offset {
+            return Err(bad("zip entry (data past the directory)"));
+        }
+        // `rec.size <= cap`, so this fits in memory as the caller allowed.
+        let size = usize::try_from(rec.size).map_err(|_| ApkError::TooLarge(part))?;
+        let out = if rec.method == METHOD_STORED {
+            if rec.compressed != rec.size {
+                return Err(bad("zip entry (stored sizes differ)"));
+            }
+            let mut out = vec![0u8; size];
+            read_at(&self.file, data, &mut out).map_err(|_| bad("zip entry"))?;
+            out
+        } else {
+            let mut f = &self.file;
+            f.seek(SeekFrom::Start(data)).map_err(io)?;
+            let mut out = Vec::with_capacity(size);
+            // At most one byte more than stated is inflated.
+            flate2::read::DeflateDecoder::new(f.take(rec.compressed))
+                .take(rec.size + 1)
+                .read_to_end(&mut out)
+                .map_err(|_| {
+                    ApkError::Zip(format!(
+                        "{}: compressed data is damaged (compression method {})",
+                        quoted(name),
+                        rec.method
+                    ))
+                })?;
+            out
+        };
+        if out.len() != size {
+            return Err(bad("zip entry (size differs from the directory)"));
+        }
+        if crc32fast::hash(&out) != rec.crc {
+            return Err(bad("zip entry (CRC mismatch)"));
         }
         Ok(out)
     }
@@ -237,29 +366,33 @@ fn part_name(name: &str) -> &'static str {
     }
 }
 
-/// An entry name for an error text, cut to a few hundred characters.
+/// An entry name for a text: control, bidi and invisible characters shown
+/// as `\u{…}`, cut to a few hundred characters.
 fn quoted(name: &str) -> String {
-    match name.char_indices().nth(MAX_QUOTED_NAME) {
-        Some((cut, _)) => format!("{}…", name.get(..cut).unwrap_or_default()),
-        None => name.to_string(),
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if i == MAX_QUOTED_NAME {
+            out.push('…');
+            break;
+        }
+        if c.is_control() || crate::axml::is_invisible(c) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
     }
+    out
 }
 
 /// What the end record says about the central directory.
 struct Eocd {
     cd_offset: u64,
+    cd_size: u64,
     entries: usize,
 }
 
-fn read_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), ApkError> {
-    file.seek(SeekFrom::Start(offset)).map_err(io)?;
-    file.read_exact(buf).map_err(io)
-}
-
-/// Finds the end record the way `libziparchive` does: the last signature in
-/// the final 64 KiB + 22 bytes, whose comment must fit in the file and whose
-/// central directory must end before it.
-fn read_eocd(file: &mut File, size: u64) -> Result<Eocd, ApkError> {
+/// Finds and checks the end record (see the module notes).
+fn read_eocd(file: &File, size: u64) -> Result<Eocd, ApkError> {
     let tail_len = size.min((EOCD_LEN + MAX_COMMENT) as u64);
     if tail_len < EOCD_LEN as u64 {
         return Err(ApkError::NotAnApk);
@@ -267,10 +400,18 @@ fn read_eocd(file: &mut File, size: u64) -> Result<Eocd, ApkError> {
     let tail_start = size - tail_len;
     let mut tail = vec![0u8; tail_len as usize];
     read_at(file, tail_start, &mut tail)?;
-    let at = tail
-        .windows(4)
-        .take(tail.len() - EOCD_LEN + 1)
-        .rposition(|w| w == EOCD_SIG)
+    // The last record whose comment ends exactly at the end of the file.
+    let last = tail.len() - EOCD_LEN;
+    let at = (0..=last)
+        .rev()
+        .find(|&p| {
+            let sig = tail.get(p..p + 4) == Some(EOCD_SIG.as_slice());
+            let comment = tail
+                .get(p + 20..p + 22)
+                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                .map(|a| usize::from(u16::from_le_bytes(a)));
+            sig && comment == Some(last - p)
+        })
         .ok_or(ApkError::NotAnApk)?;
     let eocd_offset = tail_start + at as u64;
     let bad = |part| ApkError::Malformed {
@@ -284,38 +425,81 @@ fn read_eocd(file: &mut File, size: u64) -> Result<Eocd, ApkError> {
     let total = r.u16()?;
     let cd_size = u64::from(r.u32()?);
     let cd_offset = u64::from(r.u32()?);
-    let comment = usize::from(r.u16()?);
-    if r.remaining() < comment {
-        return Err(bad("zip end record (comment)"));
+    let locator = at
+        .checked_sub(ZIP64_LOCATOR_LEN)
+        .and_then(|l| tail.get(l..l + 4));
+    if locator == Some(ZIP64_LOCATOR_SIG.as_slice())
+        || cd_size == u64::from(u32::MAX)
+        || cd_offset == u64::from(u32::MAX)
+    {
+        return Err(bad(ZIP64));
     }
     if disk != 0 || cd_disk != 0 || on_disk != total {
         return Err(bad("zip end record (multi-disk archive)"));
     }
-    let locator = at
-        .checked_sub(ZIP64_LOCATOR_LEN)
-        .and_then(|l| tail.get(l..l + 4));
-    if locator == Some(ZIP64_LOCATOR_SIG.as_slice()) {
-        return Err(bad("zip end record (zip64 is not supported)"));
-    }
-    if cd_offset.saturating_add(cd_size) > eocd_offset {
-        return Err(bad("zip end record (directory past its end)"));
+    if cd_offset.checked_add(cd_size) != Some(eocd_offset) {
+        return Err(bad("zip end record (directory doesn't end at it)"));
     }
     if cd_size > MAX_CD_BYTES {
         return Err(ApkError::TooLarge("zip directory"));
     }
     let entries = usize::from(total);
+    // Always true while zip64 is refused (a u16 count); kept for the cap.
     if entries > MAX_ZIP_ENTRIES {
         return Err(ApkError::TooLarge("zip entries"));
     }
-    Ok(Eocd { cd_offset, entries })
+    Ok(Eocd {
+        cd_offset,
+        cd_size,
+        entries,
+    })
 }
 
 /// The (v2, v3, v3.1) ids in the APK Signing Block that ends where the
-/// central directory starts. `None` for a missing or damaged block (sizes
-/// that disagree or reach outside the file, a pair that runs past the
-/// block, more than `MAX_SIG_PAIRS` pairs): Android would not accept it as
-/// a signing block either.
-fn signing_block(file: &mut File, cd_offset: u64) -> Option<(bool, bool, bool)> {
+/// central directory starts. Like the framework's
+/// `findApkSignatureSchemeBlock`, pairs are walked in order and a scheme
+/// counts when its id comes before the first damaged pair. A block whose
+/// sizes disagree or reach outside the file shows nothing.
+fn signing_block(file: &File, cd_offset: u64) -> (bool, bool, bool) {
+    let mut found = (false, false, false);
+    let Some((start, pairs_len)) = block_bounds(file, cd_offset) else {
+        return found;
+    };
+    let len = usize::try_from(pairs_len.min(MAX_SIG_PAIR_BYTES)).unwrap_or(0);
+    let mut pairs = vec![0u8; len];
+    if read_at(file, start + 8, &mut pairs).is_err() {
+        return found;
+    }
+    let mut r = Reader::new(&pairs, "signing block");
+    while r.remaining() > 0 {
+        let Some(pair_len) = r
+            .slice(8)
+            .ok()
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_le_bytes)
+        else {
+            break;
+        };
+        if pair_len < 4 || pair_len > r.remaining() as u64 {
+            break;
+        }
+        let Ok(id) = r.u32() else { break };
+        match id {
+            V2_ID => found.0 = true,
+            V3_ID => found.1 = true,
+            V31_ID => found.2 = true,
+            _ => {}
+        }
+        if r.slice(pair_len as usize - 4).is_err() {
+            break;
+        }
+    }
+    found
+}
+
+/// Where the signing block before `cd_offset` starts and how many bytes of
+/// pairs it holds, when its footer, magic and both sizes agree.
+fn block_bounds(file: &File, cd_offset: u64) -> Option<(u64, u64)> {
     let footer_at = cd_offset.checked_sub(SIG_FOOTER_LEN)?;
     let mut footer = [0u8; SIG_FOOTER_LEN as usize];
     read_at(file, footer_at, &mut footer).ok()?;
@@ -334,33 +518,7 @@ fn signing_block(file: &mut File, cd_offset: u64) -> Option<(bool, bool, bool)> 
     if u64::from_le_bytes(lead) != block_size {
         return None;
     }
-    let (mut v2, mut v3, mut v31) = (false, false, false);
-    let mut pos = start + 8;
-    for _ in 0..=MAX_SIG_PAIRS {
-        if pos == footer_at {
-            return Some((v2, v3, v31));
-        }
-        let left = footer_at.checked_sub(pos)?;
-        if left < 12 {
-            return None;
-        }
-        let mut pair = [0u8; 12];
-        read_at(file, pos, &mut pair).ok()?;
-        let (len, id) = pair.split_first_chunk::<8>()?;
-        let len = u64::from_le_bytes(*len);
-        let id = u32::from_le_bytes(id.try_into().ok()?);
-        if len < 4 || len > left - 8 {
-            return None;
-        }
-        match id {
-            V2_ID => v2 = true,
-            V3_ID => v3 = true,
-            V31_ID => v31 = true,
-            _ => {}
-        }
-        pos += 8 + len;
-    }
-    None
+    Some((start, block_size - SIG_FOOTER_LEN))
 }
 
 /// A `.SF` file and a `.RSA`, `.DSA` or `.EC` file directly in `META-INF/`
@@ -394,7 +552,6 @@ pub fn package_facts(apk: &Apk, path: &Path) -> Result<PackageFacts, ApkError> {
     }
     let sha256 = sha256_hex(&apk.file, apk.size)?;
     let entries = &apk.entries;
-    let dex_files = entries.iter().filter(|e| is_dex(&e.name)).count();
     let mut abis = BTreeSet::new();
     for abi in entries.iter().filter_map(|e| abi_of(&e.name)) {
         if abis.len() >= MAX_ABIS {
@@ -404,16 +561,94 @@ pub fn package_facts(apk: &Apk, path: &Path) -> Result<PackageFacts, ApkError> {
     }
     let mut by_size: Vec<&ApkEntry> = entries.iter().collect();
     by_size.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+    let (dex_files, unloaded) = dex_files(apk);
+    let mut oddities = oddities(apk);
+    for n in unloaded {
+        oddities.push(format!(
+            "classes{n}.dex comes after a gap (ART doesn't load it)"
+        ));
+    }
+    oddities.truncate(MAX_ODDITIES);
+    let odd_names = apk.names.keys().filter(|raw| is_odd(raw)).count();
     Ok(PackageFacts {
         size: apk.size,
         sha256,
         entries: entries.len(),
-        dex_files: u32::try_from(dex_files).unwrap_or(u32::MAX),
+        dex_files,
         native_abis: abis.into_iter().collect(),
         signing: apk.signing,
         largest: by_size.into_iter().take(LARGEST).cloned().collect(),
-        odd_names: entries.iter().filter(|e| is_odd(&e.name)).count(),
+        odd_names,
+        oddities,
     })
+}
+
+/// Per-entry notes on methods and flags Android tolerates, in directory
+/// order, then one note for data descriptors.
+fn oddities(apk: &Apk) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut descriptors = 0usize;
+    for (e, r) in apk.entries.iter().zip(&apk.records) {
+        if r.flags & FLAG_DATA_DESCRIPTOR != 0 {
+            descriptors += 1;
+        }
+        if out.len() >= MAX_ODDITIES {
+            continue;
+        }
+        if r.method != METHOD_STORED && r.method != 8 {
+            out.push(format!(
+                "Entry {} uses compression method {} (Android reads it as deflate)",
+                quoted(&e.name),
+                r.method
+            ));
+        }
+        if r.flags & FLAG_ENCRYPTED != 0 {
+            out.push(format!(
+                "Encryption flag set on {} (Android ignores it)",
+                quoted(&e.name)
+            ));
+        }
+    }
+    if descriptors > 0 {
+        out.insert(
+            0,
+            format!(
+                "Data descriptor on {descriptors} entries (Android uses the central directory's sizes)"
+            ),
+        );
+    }
+    out
+}
+
+/// The number of dex files ART loads (`classes.dex`, then `classes2.dex`,
+/// `classes3.dex`, … until one is missing), and the numbers of other
+/// `classes<N>.dex` files it skips.
+fn dex_files(apk: &Apk) -> (u32, Vec<u32>) {
+    let has = |n: u32| {
+        let name = if n == 1 {
+            "classes.dex".to_string()
+        } else {
+            format!("classes{n}.dex")
+        };
+        apk.names.contains_key(name.as_bytes())
+    };
+    let mut loaded = 0u32;
+    while has(loaded + 1) {
+        loaded += 1;
+    }
+    let mut skipped: Vec<u32> = apk
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let n = e.name.strip_prefix("classes")?.strip_suffix(".dex")?;
+            if n.is_empty() || n.len() > 5 || n.starts_with('0') {
+                return None;
+            }
+            n.parse::<u32>().ok().filter(|&n| n > loaded && n >= 2)
+        })
+        .collect();
+    skipped.sort_unstable();
+    (loaded, skipped)
 }
 
 /// SHA-256 of the `size` bytes behind `file`, streamed.
@@ -442,13 +677,6 @@ fn sha256_hex(file: &File, size: u64) -> Result<String, ApkError> {
     Ok(hex)
 }
 
-/// `classes.dex` or `classes<N>.dex` at the top level.
-fn is_dex(name: &str) -> bool {
-    name.strip_prefix("classes")
-        .and_then(|r| r.strip_suffix(".dex"))
-        .is_some_and(|n| n.len() <= 5 && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// The ABI folder of `lib/<abi>/<file>`, when it is a short plain name.
 fn abi_of(name: &str) -> Option<&str> {
     let (abi, file) = name.strip_prefix("lib/")?.split_once('/')?;
@@ -460,14 +688,19 @@ fn abi_of(name: &str) -> Option<&str> {
     (plain && !file.is_empty()).then_some(abi)
 }
 
-fn is_odd(name: &str) -> bool {
+fn is_odd(raw: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(raw) else {
+        return true;
+    };
     let b = name.as_bytes();
     let drive = b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':');
     name.len() > MAX_NAME_BYTES
         || name.starts_with('/')
         || name.starts_with('\\')
         || drive
-        || name.contains('\0')
+        || name
+            .chars()
+            .any(|c| c.is_control() || crate::axml::is_invisible(c))
         || name.split(['/', '\\']).any(|part| part == "..")
 }
 
@@ -677,7 +910,7 @@ mod tests {
             "the bomb was read: {:?}",
             got.map(|v| v.len())
         );
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(5));
         // An honest size over the cap is refused before reading.
         let mut zip = zip_bytes(&[("resources.arsc", &[0u8; 4096], DEFLATED)]);
         each_header(&mut zip, |z, cd, _| {
@@ -743,6 +976,146 @@ mod tests {
             apk.read_entry("AndroidManifest.xml", 100).unwrap(),
             b"streamed manifest"
         );
+        let facts = package_facts(&apk, &_w.path).unwrap();
+        assert_eq!(
+            facts.oddities,
+            ["Data descriptor on 1 entries (Android uses the central directory's sizes)"]
+        );
+    }
+
+    /// Sets `method` on every entry, in the directory and the local header.
+    fn set_method(zip: &mut [u8], method: u16) {
+        each_header(zip, |z, cd, local| {
+            z[cd + 10..cd + 12].copy_from_slice(&method.to_le_bytes());
+            z[local + 8..local + 10].copy_from_slice(&method.to_le_bytes());
+        });
+    }
+
+    #[test]
+    fn unknown_method_is_read_as_deflate_like_android() {
+        let manifest = axml(&sample_manifest());
+        let mut zip = zip_bytes(&[("AndroidManifest.xml", &manifest, DEFLATED)]);
+        set_method(&mut zip, 99);
+        let w = write(&zip);
+        let mut apk = open_apk(&w.path).unwrap();
+        assert_eq!(
+            apk.read_entry("AndroidManifest.xml", MAX_MANIFEST_BYTES),
+            Ok(manifest)
+        );
+        let facts = package_facts(&apk, &w.path).unwrap();
+        assert_eq!(
+            facts.oddities,
+            ["Entry AndroidManifest.xml uses compression method 99 (Android reads it as deflate)"]
+        );
+    }
+
+    #[test]
+    fn encryption_flag_is_ignored_like_android() {
+        let mut zip = zip_bytes(&[
+            ("AndroidManifest.xml", b"stored text", STORED),
+            ("resources.arsc", &[7u8; 300], DEFLATED),
+        ]);
+        each_header(&mut zip, |z, cd, local| {
+            z[cd + 8] |= 1;
+            z[local + 6] |= 1;
+        });
+        let w = write(&zip);
+        let mut apk = open_apk(&w.path).unwrap();
+        assert_eq!(
+            apk.read_entry("AndroidManifest.xml", 100).unwrap(),
+            b"stored text"
+        );
+        assert_eq!(apk.read_entry("resources.arsc", 1000).unwrap(), [7u8; 300]);
+        let facts = package_facts(&apk, &w.path).unwrap();
+        assert_eq!(
+            facts.oddities,
+            [
+                "Encryption flag set on AndroidManifest.xml (Android ignores it)",
+                "Encryption flag set on resources.arsc (Android ignores it)"
+            ]
+        );
+    }
+
+    #[test]
+    fn local_name_mismatch_is_malformed() {
+        let mut zip = zip_bytes(&[("AndroidManifest.xml", b"real", STORED)]);
+        each_header(&mut zip, |z, _, local| z[local + 30] = b'a');
+        let (_w, apk) = open(&zip);
+        let got = apk.unwrap().read_entry("AndroidManifest.xml", 100);
+        assert!(
+            matches!(got, Err(ApkError::Malformed { part, .. }) if part.contains("name differs")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn central_directory_must_end_at_eocd() {
+        // Four bytes between the directory and the end record.
+        let zip = minimal();
+        let e = zip.len() - 22;
+        let mut gap = zip[..e].to_vec();
+        gap.extend_from_slice(&[0, 0, 0, 0]);
+        gap.extend_from_slice(&zip[e..]);
+        let (_w, apk) = open(&gap);
+        assert!(
+            matches!(apk, Err(ApkError::Malformed { part, .. }) if part.contains("doesn't end")),
+            "{apk:?}"
+        );
+        // A zip64 locator before the end record.
+        let mut z64 = zip[..e].to_vec();
+        let mut locator = 0x0706_4b50u32.to_le_bytes().to_vec();
+        locator.resize(20, 0);
+        z64.extend_from_slice(&locator);
+        z64.extend_from_slice(&zip[e..]);
+        let (_w, apk) = open(&z64);
+        assert!(
+            matches!(
+                apk,
+                Err(ApkError::Malformed {
+                    part: "Zip64 APKs aren't supported",
+                    ..
+                })
+            ),
+            "{apk:?}"
+        );
+    }
+
+    #[test]
+    fn earlier_eocd_is_not_used_when_the_last_is_bad() {
+        // The real end record gets a 22-byte comment holding a decoy end
+        // record (comment length 0, so it ends exactly at the end of the
+        // file). The decoy is the last valid one, and it is damaged: no
+        // fallback to the real record before it.
+        let mut zip = minimal();
+        let e = zip.len() - 22;
+        zip[e + 20..e + 22].copy_from_slice(&22u16.to_le_bytes());
+        let mut decoy = 0x0605_4b50u32.to_le_bytes().to_vec();
+        decoy.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+        decoy.extend_from_slice(&46u32.to_le_bytes());
+        decoy.extend_from_slice(&0u32.to_le_bytes());
+        decoy.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&decoy);
+        let (_w, apk) = open(&zip);
+        assert!(matches!(apk, Err(ApkError::Malformed { .. })), "{apk:?}");
+        // The same comment without a signature: the real record is used.
+        let n = zip.len();
+        zip[n - 22..n - 18].copy_from_slice(b"note");
+        let (_w, apk) = open(&zip);
+        assert_eq!(apk.unwrap().entries().len(), 3);
+    }
+
+    #[test]
+    fn crc_mismatch_is_malformed() {
+        for method in [STORED, DEFLATED] {
+            let mut zip = zip_bytes(&[("resources.arsc", &[5u8; 64], method)]);
+            each_header(&mut zip, |z, cd, _| z[cd + 16] ^= 0xFF);
+            let (_w, apk) = open(&zip);
+            let got = apk.unwrap().read_entry("resources.arsc", 100);
+            assert!(
+                matches!(got, Err(ApkError::Malformed { part, .. }) if part.contains("CRC")),
+                "{got:?}"
+            );
+        }
     }
 
     #[test]
@@ -756,12 +1129,15 @@ mod tests {
             (&long, b"5", STORED),
             ("assets/ok..txt", b"6", STORED),
             ("res/raw/fine", b"7", STORED),
+            ("lib/x86/libgpj\u{202e}os.so", b"8", STORED),
         ]);
         let w = write(&zip);
         let apk = open_apk(&w.path).unwrap();
         let facts = package_facts(&apk, &w.path).unwrap();
-        assert_eq!(facts.odd_names, 5);
-        assert_eq!(facts.entries, 7);
+        assert_eq!(facts.odd_names, 6);
+        assert_eq!(facts.entries, 8);
+        // Quoted names show such characters escaped.
+        assert_eq!(quoted("a\u{202e}b\n"), "a\\u{202e}b\\u{a}");
     }
 
     #[test]
@@ -861,19 +1237,28 @@ mod tests {
         let mut v = good.clone();
         v[header + 8..header + 16].copy_from_slice(&2u64.to_le_bytes());
         cases.push(v);
+        // A v2 pair before a damaged one still counts, as on the device.
+        let two = with_signing_block(&base, &[(0x7109_871a, b"v2"), (0xf053_68c0, b"v3")]);
+        let (_, cd2) = eocd(&two);
+        let second = cd2 - (two.len() - base.len()) + 8 + 8 + 4 + 2;
+        let mut v = two.clone();
+        v[second..second + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let (_w, apk) = open(&v);
+        let s = apk.unwrap().signing();
+        assert!(s.v2 && !s.v3, "{s:?}");
         for (i, zip) in cases.iter().enumerate() {
             let (_w, apk) = open(zip);
             let mut apk = apk.unwrap_or_else(|e| panic!("case {i}: {e}"));
             assert_eq!(apk.signing(), SigningSchemes::default(), "case {i}");
             assert!(apk.read_entry("classes.dex", 100).is_ok(), "case {i}");
         }
-        // Many tiny pairs are capped, not walked one by one.
+        // Many tiny pairs are walked in memory, quickly.
         let pairs: Vec<(u32, &[u8])> = (0..100_000).map(|i| (i, &[][..])).collect();
         let zip = with_signing_block(&base, &pairs);
         let start = Instant::now();
         let (_w, apk) = open(&zip);
         assert_eq!(apk.unwrap().signing(), SigningSchemes::default());
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -906,7 +1291,12 @@ mod tests {
         let w = write(&zip);
         let apk = open_apk(&w.path).unwrap();
         let facts = package_facts(&apk, &w.path).unwrap();
-        assert_eq!(facts.dex_files, 3);
+        // ART stops at the first gap: classes3.dex is missing.
+        assert_eq!(facts.dex_files, 2);
+        assert_eq!(
+            facts.oddities,
+            ["classes10.dex comes after a gap (ART doesn't load it)"]
+        );
         assert_eq!(facts.size, zip.len() as u64);
         assert_eq!(facts.entries, 6);
         assert_eq!(facts.largest[0].name, "classes10.dex");

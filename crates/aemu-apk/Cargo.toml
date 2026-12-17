@@ -7,11 +7,14 @@ publish.workspace = true
 
 [dependencies]
 aws-lc-rs = { workspace = true }
+crc32fast = { workspace = true }
+flate2 = { workspace = true }
 thiserror = { workspace = true }
-zip = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Test APKs are built with `zip::ZipWriter`; reading never uses `zip`.
+zip = { workspace = true }
 
 [lints]
 workspace = true
