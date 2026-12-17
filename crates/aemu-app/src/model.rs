@@ -433,6 +433,35 @@ mod tests {
         assert_eq!(state_text(&d), "Stopped");
     }
 
+    /// The workspace manifest's rule is the app's rule, on the same inputs.
+    #[test]
+    fn snapshot_name_rule_matches_the_workspace_rule() {
+        let long40 = "a".repeat(40);
+        let long41 = "a".repeat(41);
+        for name in [
+            "",
+            "a",
+            "before-update_2",
+            "a b",
+            "../x",
+            "a/b",
+            "a.b",
+            "ÅÄÖ",
+            "a\n",
+            "-",
+            "_",
+            "x\u{202e}y",
+            long40.as_str(),
+            long41.as_str(),
+        ] {
+            assert_eq!(
+                valid_snapshot_name(name),
+                aemu_core::is_snapshot_name(name),
+                "{name:?}"
+            );
+        }
+    }
+
     #[test]
     fn snapshot_names() {
         assert!(valid_snapshot_name("before-update_2"));

@@ -49,6 +49,7 @@ mod traces;
 mod ui_state;
 mod uidmap;
 mod view;
+mod workspace;
 
 pub use aemu_adb::{LINE_LIMIT, LogBufferKind, is_invisible_format, sanitize_line, sanitize_text};
 /// The app analysis types (from `aemu-apk`): the UI reaches the crate only
@@ -221,6 +222,14 @@ pub use ui_state::{
 };
 pub use uidmap::{Assignment, UidCorrelator, package_for};
 pub use view::*;
+pub use workspace::{
+    BUNDLE_EXT, CapturePart, DeviceRef, FridaPlanEntry, IdentityRef, MAX_CAPTURE_PARTS,
+    MAX_FRIDA_PLAN, MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES, MAX_NOTES_BYTES,
+    MAX_SCRIPTS_BYTES, MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, TrafficPart, WORKSPACE_FORMAT,
+    WORKSPACE_VERSION, WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin,
+    WorkspaceProxy, WorkspaceScripts, check_name as check_workspace_name, is_part_name,
+    is_snapshot_name,
+};
 
 /// The read-only SQLite viewer's types (from `aemu-sqlite`): the UI opens a
 /// copy made by `ToolCommand::PullDatabase` with a [`sqlite::DbWorker`] and

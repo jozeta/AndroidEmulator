@@ -33,6 +33,8 @@ pub struct AppPaths {
     pub tmp: PathBuf,
     /// Private keys, one owner-only file each (0700; `FileKeyStore`).
     pub keys: PathBuf,
+    /// Assessment workspaces, one folder each (0700).
+    pub workspaces: PathBuf,
 }
 
 impl AppPaths {
@@ -48,6 +50,7 @@ impl AppPaths {
             captures: root.join("captures"),
             tmp: root.join("tmp"),
             keys: root.join("keys"),
+            workspaces: root.join("workspaces"),
             root,
         }
     }
@@ -67,8 +70,8 @@ impl AppPaths {
         Ok(AppPaths::from_root(dir.join(APP_DIR)))
     }
 
-    /// Create the root and all subfolders; `certs`, `captures`, `tmp` and `keys`
-    /// are made owner-only (0700 on Unix; on Windows they rely on the user
+    /// Create the root and all subfolders; `certs`, `captures`, `tmp`, `workspaces` and
+    /// `keys` are made owner-only (0700 on Unix; on Windows they rely on the user
     /// profile's permissions).
     pub fn ensure_dirs(&self) -> io::Result<()> {
         for dir in [
@@ -81,7 +84,7 @@ impl AppPaths {
         ] {
             std::fs::create_dir_all(dir)?;
         }
-        for dir in [&self.certs, &self.captures, &self.tmp] {
+        for dir in [&self.certs, &self.captures, &self.tmp, &self.workspaces] {
             ensure_private_dir(dir)?;
         }
         crate::keystore::prepare_key_dir(&self.keys)?;
@@ -163,6 +166,7 @@ mod tests {
         assert_eq!(p.captures, root.join("captures"));
         assert_eq!(p.tmp, root.join("tmp"));
         assert_eq!(p.keys, root.join("keys"));
+        assert_eq!(p.workspaces, root.join("workspaces"));
         assert_eq!(p.root, root);
     }
 
@@ -210,8 +214,18 @@ mod tests {
             &p.captures,
             &p.tmp,
             &p.keys,
+            &p.workspaces,
         ] {
             assert!(d.is_dir(), "{d:?} missing");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p.workspaces)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
         }
     }
 
