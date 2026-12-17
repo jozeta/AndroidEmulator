@@ -722,8 +722,11 @@ finding (at most five, then "… N more (see the Findings view)"): the title and
 without Secure · Low"), why that kind matters, and what was seen on this flow (which header, cookie,
 parameter, field or secret rule; names only, never a value). The row the keyboard is on shows the same
 without hover, and the inspector's Overview lists them under **Findings**.
-`is:finding` shows those flows and `finding:<kind>` one kind. The **Findings** view in the strip at
-the top of the Traffic tab groups them by kind (the most severe first) and then by app, with the
+`is:finding` shows those flows and `finding:<kind>` one kind. The **Findings** tab in the strip at
+the top of the Traffic tab carries a badge with the number of findings of Low severity and above
+(Info, technologies included, is not counted), coloured by the most severe one, up to "999+", in the
+same scope as the view (this device or all devices, narrowed by the Flows filter); its hover splits
+the count by severity, and the badge is hidden at zero. The **Findings** view groups them by kind (the most severe first) and then by app, with the
 number of flows and the severity as a word (and a colour); "still checking N flows…" shows while the
 check catches up. Click an app to see its flows in the Flows view (the filter becomes
 `finding:<kind> package:<app>`). **All devices** widens the view from this device's flows to every

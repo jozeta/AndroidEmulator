@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- The **Findings** tab shows how many findings of Low severity and above there are (Info, technologies included, is not counted): a badge coloured by the most severe one, up to "999+", counted in the view's scope and through the Flows filter; the hover splits it by severity, and screen readers hear the count with the tab name.
 - Each finding explains itself where a flow is marked: hovering the Path cell (or the row the keyboard is on) shows every finding on it with its severity, why it matters and what was seen (names only, never values), at most five; the inspector's Overview lists the same.
 - The Traffic tab's **Filters** panel is now **Filters and tools**: besides the filters it holds the quick filters (Errors, TLS rejected, **Clear filter**, All devices, **Clear flows**), **Columns**, the exports (Export HAR…, Save session…, Open session…), **Block QUIC** and **Remove HSTS**, and the notes on app names and host services. The top row keeps only the Proxy switch; the flow count, warnings and export messages stay over the table. The bare × is now **Clear filter** and **Clear** is now **Clear flows** (it still asks first).
 - The Filters panel no longer leaves large empty gaps around the **App** row; on a Play Store device the reason the app picker is off now shows next to it.

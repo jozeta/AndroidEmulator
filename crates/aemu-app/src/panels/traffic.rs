@@ -859,6 +859,101 @@ pub fn filter_banner_id(id: &str) -> Id {
     Id::unique(("traffic-filter-banner", id))
 }
 
+/// How many findings of Low severity and above the Findings tab's badge
+/// counts (Info is left out: it would swamp the count).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BadgeCount {
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+}
+
+impl BadgeCount {
+    pub fn total(self) -> usize {
+        self.high + self.medium + self.low
+    }
+
+    /// The most severe level counted (`None`: nothing counted).
+    pub fn top(self) -> Option<aemu_core::Severity> {
+        use aemu_core::Severity;
+        if self.high > 0 {
+            Some(Severity::High)
+        } else if self.medium > 0 {
+            Some(Severity::Medium)
+        } else if self.low > 0 {
+            Some(Severity::Low)
+        } else {
+            None
+        }
+    }
+
+    /// The number the badge shows ("999+" past 999).
+    pub fn text(self) -> String {
+        badge_text(self.total())
+    }
+
+    /// The hover: "3 high, 5 medium, 12 low (Info not counted)".
+    pub fn breakdown(self) -> String {
+        let parts: Vec<String> = [
+            (self.high, "high"),
+            (self.medium, "medium"),
+            (self.low, "low"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, word)| format!("{n} {word}"))
+        .collect();
+        format!("{} (Info not counted)", parts.join(", "))
+    }
+}
+
+/// A count as the badge shows it: at most "999+".
+pub fn badge_text(n: usize) -> String {
+    if n > 999 {
+        "999+".to_owned()
+    } else {
+        n.to_string()
+    }
+}
+
+/// The badge's fill and text colours for its most severe level (the number
+/// is always written, so colour is never the only sign).
+pub fn badge_colors(
+    top: aemu_core::Severity,
+    p: &crate::theme::Palette,
+) -> (egui::Color32, egui::Color32) {
+    use aemu_core::Severity;
+    match top {
+        Severity::High => (p.bad, p.on_accent),
+        Severity::Medium => (p.warn_text, p.on_accent),
+        Severity::Low | Severity::Info => (p.accent, p.on_accent),
+    }
+}
+
+/// The badge after the Findings tab: a small rounded pill holding the
+/// count, coloured by the most severe level counted.
+fn findings_pill(ui: &mut Ui, badge: BadgeCount) -> egui::Response {
+    let p = crate::theme::palette_of(ui);
+    let top = badge.top().unwrap_or(aemu_core::Severity::Low);
+    let (fill, ink) = badge_colors(top, &p);
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(badge.text(), font, ink);
+    let size = vec2(
+        (galley.size().x + 10.0).max(galley.size().y + 4.0),
+        galley.size().y + 4.0,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(u8::MAX), fill);
+    let at = rect.center() - galley.size() / 2.0;
+    ui.painter().galley(at, galley, ink);
+    response
+}
+
+/// What the badge count was made from: the findings (epoch, version), the
+/// rows, the scope and the Flows filter.
+type BadgeKey = (u64, u64, u64, bool, String, u64, u64);
+
 /// The Intercept view counts as visible this long after it was drawn.
 const SHOWN_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1053,6 +1148,8 @@ pub struct TrafficView {
     findings_seq: u64,
     /// The Findings view.
     findings_view: FindingsView,
+    /// The Findings tab's badge count, and what it was made from.
+    badge: Option<(BadgeKey, BadgeCount)>,
     /// The Map view.
     endpoints_view: EndpointsView,
     /// The Timeline view.
@@ -1221,6 +1318,7 @@ impl Default for TrafficView {
             findings_stale: true,
             findings_seq: 0,
             findings_view: FindingsView::default(),
+            badge: None,
             endpoints_view: EndpointsView::default(),
             timeline: TimelineView::default(),
             timeline_request: None,
@@ -2042,6 +2140,46 @@ impl TrafficView {
         self.errors = errors;
     }
 
+    /// The findings of Low severity and above in the scope the Findings
+    /// view shows (this device or every device, narrowed by the Flows
+    /// filter); counted again only when the findings, the rows, the scope
+    /// or the filter changed.
+    pub fn findings_badge(&mut self, device: &str) -> BadgeCount {
+        let Some(snap) = self.current_findings().cloned() else {
+            return BadgeCount::default();
+        };
+        let key = (
+            snap.epoch,
+            snap.version,
+            self.version,
+            self.all_devices,
+            device.to_owned(),
+            self.query_gen,
+            self.filter_data(),
+        );
+        if let Some((k, count)) = &self.badge
+            && *k == key
+        {
+            return *count;
+        }
+        let mut count = BadgeCount::default();
+        for r in &self.rows {
+            if !(self.all_devices || r.device == device) || !self.passes(r) {
+                continue;
+            }
+            for f in snap.by_flow.get(&r.id).map_or(&[][..], Vec::as_slice) {
+                match f.severity() {
+                    aemu_core::Severity::High => count.high += 1,
+                    aemu_core::Severity::Medium => count.medium += 1,
+                    aemu_core::Severity::Low => count.low += 1,
+                    aemu_core::Severity::Info => {}
+                }
+            }
+        }
+        self.badge = Some((key, count));
+        count
+    }
+
     /// Whether the Flows filter narrows anything (it isn't the default).
     fn filter_on(&self) -> bool {
         let q = self.query_text.trim();
@@ -2752,7 +2890,7 @@ impl TrafficView {
         if !read_only {
             self.session = None;
         }
-        self.strip(ui);
+        self.strip(ui, id);
         if self.mode == TrafficMode::Intercept {
             self.intercept_drawn = Some(Instant::now());
             self.switches(ui, id, kind, true, out);
@@ -3162,19 +3300,32 @@ impl TrafficView {
         }
     }
 
-    /// The view strip at the top: Flows · Intercept (with what waits).
-    fn strip(&mut self, ui: &mut Ui) {
+    /// The view strip at the top: Flows · Intercept (with what waits) and
+    /// Findings with a badge counting its findings (Low and above).
+    fn strip(&mut self, ui: &mut Ui, id: &str) {
+        let badge = self.findings_badge(id);
         ui.horizontal(|ui| {
             for m in self.strip_modes() {
                 let label = match (m, self.intercept.waiting()) {
                     (TrafficMode::Intercept, n) if n > 0 => format!("{} · {n}", m.label()),
                     _ => m.label().to_string(),
                 };
-                if ui
-                    .add(Button::selectable(self.mode == m, label))
-                    .on_hover_text(m.hover())
-                    .clicked()
-                {
+                let selected = self.mode == m;
+                let counted = m == TrafficMode::Findings && badge.total() > 0;
+                let mut response = ui.add(Button::selectable(selected, label));
+                if counted {
+                    let name = format!("{}, {}", m.label(), badge.text());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name)
+                    });
+                    response =
+                        response.on_hover_text(format!("{}\n{}", m.hover(), badge.breakdown()));
+                    // The tab itself is the control; the pill only shows.
+                    findings_pill(ui, badge).on_hover_text(badge.breakdown());
+                } else {
+                    response = response.on_hover_text(m.hover());
+                }
+                if response.clicked() {
                     self.set_mode(m);
                 }
             }
@@ -6479,5 +6630,193 @@ mod tests {
         assert_eq!(tip.text.matches(" · ").count(), 5, "{}", tip.text);
         // Five or fewer: no "more" line.
         assert!(!tip_of(&list[..5]).text.contains("more (see"));
+    }
+
+    /// A tab with flows to a.test and b.test on `d` and one to e.test on
+    /// `e`, and findings: on a.test High, Medium, Low, Info and a
+    /// Technology (Info); on b.test
+    /// Low; on e.test High.
+    fn badge_tab(dir: &tempfile::TempDir) -> TrafficView {
+        use aemu_core::Where;
+        let s = Arc::new(store(dir, 100));
+        let a = begin(&s, "d", "a.test", 1);
+        let b = begin(&s, "d", "b.test", 2);
+        let e = begin(&s, "e", "e.test", 3);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        let f = |kind, rule| finding(kind, Side::Response, Where::Body, rule);
+        v.set_findings(Arc::new(FindingsSnapshot {
+            epoch: 1,
+            version: 1,
+            by_flow: HashMap::from([
+                (
+                    a,
+                    vec![
+                        f(FindingKind::Secret, "aws-access-key"),
+                        f(FindingKind::Cleartext, "cleartext"),
+                        f(FindingKind::CookieNoSecure, "cookie-no-secure"),
+                        f(FindingKind::ServerVersion, "server-version"),
+                        f(FindingKind::Technology, "nginx"),
+                    ],
+                ),
+                (
+                    b,
+                    vec![f(FindingKind::CookieNoHttpOnly, "cookie-no-httponly")],
+                ),
+                (e, vec![f(FindingKind::Secret, "aws-access-key")]),
+            ]),
+            pending: 0,
+        }));
+        v
+    }
+
+    #[test]
+    fn findings_badge_counts_low_and_above() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = badge_tab(&dir);
+        let badge = v.findings_badge("d");
+        assert_eq!(
+            badge,
+            BadgeCount {
+                high: 1,
+                medium: 1,
+                low: 2
+            },
+            "Info and Technology left out, device e left out"
+        );
+        assert_eq!(
+            badge.breakdown(),
+            "1 high, 1 medium, 2 low (Info not counted)"
+        );
+        let texts = drawn(&mut v, DeviceKind::Research);
+        let at = texts.iter().position(|t| t == "Findings").expect("tab");
+        assert_eq!(
+            texts.get(at + 1).map(String::as_str),
+            Some("4"),
+            "{texts:?}"
+        );
+        // Every device: one more High.
+        v.set_all_devices(true);
+        assert_eq!(v.findings_badge("d").total(), 5);
+        // The tab's accessible name carries the count.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut v = badge_tab(&dir);
+        let mut names = vec![];
+        for _ in 0..2 {
+            let input = table::testing::input((1400.0, 900.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                v.ui(ui, "d", DeviceKind::Research, &mut None, &mut vec![]);
+            });
+            output.textures_delta.clear();
+            if let Some(update) = output.platform_output.accesskit_update {
+                names = update
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, n)| n.label().map(str::to_owned))
+                    .collect();
+            }
+        }
+        assert!(names.iter().any(|n| n == "Findings, 4"), "{names:?}");
+    }
+
+    #[test]
+    fn badge_hidden_at_zero() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = badge_tab(&dir);
+        // Only b.test's Low: then a filter leaving only Info.
+        v.set_query("host:nothing.test");
+        assert_eq!(v.findings_badge("d").total(), 0);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        let at = texts.iter().position(|t| t == "Findings").expect("tab");
+        assert_eq!(
+            texts.get(at + 1).map(String::as_str),
+            Some("Map"),
+            "{texts:?}"
+        );
+        // No findings pulled: no badge either.
+        let mut plain = filter_tab(&dir);
+        assert_eq!(plain.findings_badge("d"), BadgeCount::default());
+    }
+
+    #[test]
+    fn badge_colour_follows_highest_severity() {
+        use aemu_core::Severity;
+        for p in [crate::theme::DARK, crate::theme::LIGHT] {
+            assert_eq!(badge_colors(Severity::High, &p), (p.bad, p.on_accent));
+            assert_eq!(
+                badge_colors(Severity::Medium, &p),
+                (p.warn_text, p.on_accent)
+            );
+            assert_eq!(badge_colors(Severity::Low, &p), (p.accent, p.on_accent));
+        }
+        let count = |high, medium, low| BadgeCount { high, medium, low };
+        assert_eq!(count(1, 3, 3).top(), Some(Severity::High));
+        assert_eq!(count(0, 3, 3).top(), Some(Severity::Medium));
+        assert_eq!(count(0, 0, 3).top(), Some(Severity::Low));
+        assert_eq!(count(0, 0, 0).top(), None);
+        // Drawn: the pill's fill is the High colour (dark theme).
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = badge_tab(&dir);
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::dark());
+        let mut fills = vec![];
+        for _ in 0..2 {
+            let input = table::testing::input((1400.0, 900.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                v.ui(ui, "d", DeviceKind::Research, &mut None, &mut vec![]);
+            });
+            output.textures_delta.clear();
+            fills = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) => Some(r.fill),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(fills.contains(&crate::theme::DARK.bad), "{fills:?}");
+    }
+
+    #[test]
+    fn badge_follows_the_flows_filter() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = badge_tab(&dir);
+        assert_eq!(v.findings_badge("d").total(), 4);
+        v.set_query("host:b.test");
+        assert_eq!(
+            v.findings_badge("d"),
+            BadgeCount {
+                high: 0,
+                medium: 0,
+                low: 1
+            }
+        );
+        let texts = drawn(&mut v, DeviceKind::Research);
+        let at = texts.iter().position(|t| t == "Findings").expect("tab");
+        assert_eq!(
+            texts.get(at + 1).map(String::as_str),
+            Some("1"),
+            "{texts:?}"
+        );
+        v.set_query("");
+        assert_eq!(v.findings_badge("d").total(), 4);
+    }
+
+    #[test]
+    fn badge_caps_at_999_plus() {
+        assert_eq!(badge_text(0), "0");
+        assert_eq!(badge_text(999), "999");
+        assert_eq!(badge_text(1000), "999+");
+        assert_eq!(badge_text(123_456), "999+");
+        let big = BadgeCount {
+            high: 0,
+            medium: 600,
+            low: 600,
+        };
+        assert_eq!(big.text(), "999+");
+        assert_eq!(big.breakdown(), "600 medium, 600 low (Info not counted)");
     }
 }
