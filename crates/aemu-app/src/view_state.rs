@@ -557,8 +557,11 @@ impl ViewState {
                 }
             },
             Event::Accel(status) => self.accel = AccelState::Known(status),
-            // Used by the timeline views (the next task).
-            Event::DeviceClock { .. } => {}
+            // For the device's window (its Traffic and Logcat jumps and
+            // the Timeline).
+            Event::DeviceClock { .. } => {
+                self.window_events.push(WindowEvent::Traffic(event));
+            }
             Event::QuitReady => {
                 self.quit.core_ready();
                 return vec![Effect::Close];
@@ -1298,6 +1301,22 @@ mod tests {
         assert!(matches!(
             s.window_events[0],
             WindowEvent::Traffic(Event::FlowsChanged)
+        ));
+    }
+
+    #[test]
+    fn a_device_clock_reaches_the_windows() {
+        let mut s = ViewState::new();
+        s.apply(Event::DeviceClock {
+            device: "d".into(),
+            clock: Ok(aemu_core::DeviceClock {
+                offset_secs: 0,
+                skew_secs: 1,
+            }),
+        });
+        assert!(matches!(
+            s.window_events.as_slice(),
+            [WindowEvent::Traffic(Event::DeviceClock { device, clock: Ok(_) })] if device == "d"
         ));
     }
 

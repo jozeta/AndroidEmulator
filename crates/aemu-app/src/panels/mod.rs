@@ -40,6 +40,7 @@ pub mod shell;
 pub mod table;
 pub mod terminal;
 pub mod text;
+pub mod timeline;
 pub mod traffic;
 pub mod traffic_filters;
 pub mod viewer;
@@ -57,11 +58,13 @@ use crate::device_window::fit_window;
 use crate::pickers::Pick;
 use crate::toolbar::{NAV_BAR_HEIGHT, TOOLBAR_WIDTH};
 use crate::widgets::{self, Message, MessageKind, muted};
-use aemu_core::{Command, DeviceKind, ToolUpdate, UserError};
+use aemu_core::{Command, DeviceClock, DeviceKind, FlowSummary, ToolUpdate, UserError};
 use egui::{Button, Ui, Vec2, vec2};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
+use timeline::TimelineAction;
+use traffic::TrafficMode;
 
 /// Width of the developer panel, in points, until the user changes it.
 pub const DEFAULT_PANEL_WIDTH: f32 = aemu_core::DEFAULT_PANEL_WIDTH as f32;
@@ -250,6 +253,23 @@ pub struct Tools {
     /// How tall the strips over the panel's bottom were in the last pass (0
     /// when there are none): the tab leaves that room at its bottom.
     strip_height: f32,
+    /// The device's clock, read once per device run.
+    pub clock: Option<DeviceClock>,
+    /// A `Command::DeviceClock` is out.
+    clock_asked: bool,
+    /// Reading the clock failed in this run (asked again only on request).
+    clock_failed: bool,
+    /// A jump between Traffic and Logcat waiting for the clock.
+    pending_jump: Option<Jump>,
+}
+
+/// A jump between Traffic and Logcat that needs the device's clock.
+#[derive(Debug, Clone)]
+enum Jump {
+    /// "Show Logcat around this" on this flow.
+    LogcatAround(Box<FlowSummary>),
+    /// "Show traffic before this crash" on the Logcat line numbered so.
+    TrafficBefore(u64),
 }
 
 impl Default for Tools {
@@ -274,6 +294,10 @@ impl Default for Tools {
             context_changed: false,
             pick: None,
             strip_height: 0.0,
+            clock: None,
+            clock_asked: false,
+            clock_failed: false,
+            pending_jump: None,
         }
     }
 }
@@ -312,6 +336,146 @@ impl Tools {
     pub fn open_logcat_for_pid(&mut self, pid: u32) {
         self.logcat.set_query(&format!("pid:{pid}"));
         self.open(PanelKind::Logcat);
+    }
+
+    /// "Show Logcat around this": the Logcat query becomes the flow's app
+    /// (when known) and [`aemu_core::AROUND`] each side of it in the
+    /// device's time, and the Logcat tab opens. Without the device's clock
+    /// it is asked for first; the filter follows when it arrives.
+    pub fn show_logcat_around(&mut self, flow: &FlowSummary, out: &mut Vec<Command>) {
+        match self.clock {
+            Some(clock) => {
+                self.logcat
+                    .set_query(&timeline::logcat_around_query(flow, clock));
+                self.open(PanelKind::Logcat);
+            }
+            None => {
+                self.pending_jump = Some(Jump::LogcatAround(Box::new(flow.clone())));
+                self.ask_clock(&flow.device, out);
+            }
+        }
+    }
+
+    /// "Show traffic before this crash" on Logcat line `line_index` (a
+    /// crash or ANR): Traffic opens on Flows, filtered to the line's app
+    /// and from [`aemu_core::BEFORE_CRASH`] before to
+    /// [`aemu_core::AFTER_CRASH`] after it in this computer's time. Without
+    /// the device's clock it is asked for first (on the next pass).
+    pub fn show_traffic_before(&mut self, line_index: usize) {
+        let Some(seq) = self.logcat.buffer.seq_at(line_index) else {
+            return;
+        };
+        match self.clock {
+            Some(clock) => self.traffic_before(seq, clock),
+            None => self.pending_jump = Some(Jump::TrafficBefore(seq)),
+        }
+    }
+
+    fn traffic_before(&mut self, seq: u64, clock: DeviceClock) {
+        let buffer = &self.logcat.buffer;
+        let Some(index) = buffer.index_of_seq(seq) else {
+            self.set_notice(Message::info("That log line is no longer kept"));
+            return;
+        };
+        let app = buffer.app_at(index).and_then(timeline::filter_app);
+        let at = buffer
+            .line(index)
+            .and_then(|l| aemu_core::parse_log_time_ms(&l.time))
+            .and_then(|ms| {
+                timeline::host_time_of_log(ms, aemu_core::OffsetDateTime::now_utc(), clock)
+            });
+        let Some(at) = at else {
+            self.set_notice(Message::info("That log line has no time to go by"));
+            return;
+        };
+        let query = timeline::traffic_before_query(app, at);
+        self.traffic.set_query(&query);
+        self.traffic.set_mode(TrafficMode::Flows);
+        self.open(PanelKind::Traffic);
+    }
+
+    /// Asks the core for the device's clock unless that is under way.
+    fn ask_clock(&mut self, id: &str, out: &mut Vec<Command>) {
+        if !self.clock_asked {
+            self.clock_asked = true;
+            out.push(Command::DeviceClock(id.to_owned()));
+        }
+    }
+
+    /// The core's answer to `Command::DeviceClock`: a jump waiting for it
+    /// goes on, or says why it can't.
+    pub fn set_clock(&mut self, clock: Result<DeviceClock, UserError>) {
+        self.clock_asked = false;
+        match clock {
+            Ok(c) => {
+                self.clock = Some(c);
+                self.clock_failed = false;
+                match self.pending_jump.take() {
+                    Some(Jump::LogcatAround(flow)) => {
+                        self.logcat
+                            .set_query(&timeline::logcat_around_query(&flow, c));
+                        self.open(PanelKind::Logcat);
+                    }
+                    Some(Jump::TrafficBefore(seq)) => self.traffic_before(seq, c),
+                    None => {}
+                }
+            }
+            Err(e) => {
+                self.clock_failed = true;
+                if self.pending_jump.take().is_some() {
+                    self.set_notice(Message::error(e));
+                }
+            }
+        }
+    }
+
+    /// The device's clock is to be read again (its run changed).
+    fn forget_clock(&mut self) {
+        self.clock = None;
+        self.clock_failed = false;
+        self.pending_jump = None;
+    }
+
+    /// Shows Logcat line `seq` (from the Timeline): Logcat opens with the
+    /// line chosen; a filter that hides it goes.
+    pub fn show_line(&mut self, seq: u64) {
+        self.logcat.show_line(seq);
+        self.open(PanelKind::Logcat);
+    }
+
+    /// What the Timeline view asked for.
+    fn timeline_action(&mut self, action: TimelineAction, id: &str, out: &mut Vec<Command>) {
+        match action {
+            TimelineAction::ShowFlow(flow) => self.traffic.show_flow(id, flow),
+            TimelineAction::ShowLine(seq) => self.show_line(seq),
+            TimelineAction::StartLogcat => self.logcat.start(id, out),
+            TimelineAction::ReadClock => {
+                self.clock_failed = false;
+                self.ask_clock(id, out);
+            }
+        }
+    }
+
+    /// Hands the Timeline view what it needs from the other tabs (Logcat's
+    /// app events only when they changed, at most once a second) and asks
+    /// for the device's clock once per run.
+    fn feed_timeline(&mut self, id: &str, out: &mut Vec<Command>) {
+        if self.traffic.mode() != TrafficMode::Timeline {
+            return;
+        }
+        let context = self.context_package().map(str::to_owned);
+        let t = &mut self.traffic.timeline;
+        t.context = context;
+        t.logcat_running = self.logcat.running;
+        t.clock = self.clock;
+        t.clock_failed = self.clock_failed;
+        let buffer = &self.logcat.buffer;
+        t.offer_logs(std::time::Instant::now(), buffer.version(), || {
+            buffer.markers()
+        });
+        if self.clock.is_none() && !self.clock_failed && self.traffic.running {
+            self.ask_clock(id, out);
+        }
     }
 
     /// The user clicked the tab `kind`: opens it, and puts the keyboard in
@@ -518,6 +682,7 @@ impl Tools {
     pub fn device_reset(&mut self) {
         // The snapshot may not have the app the context names.
         self.clear_context();
+        self.forget_clock();
         self.apps.device_reset();
         self.apps.stale |= self.apps.loaded;
         self.processes.refresh_now();
@@ -549,6 +714,7 @@ impl Tools {
     /// The device stopped: what the tabs showed is out of date.
     pub fn device_stopped(&mut self) {
         self.busy.clear();
+        self.forget_clock();
         self.clear_context();
         self.release_keys();
         self.apps.device_stopped();
@@ -788,6 +954,9 @@ impl Tools {
             None
         };
         let has_path = self.notice_path.is_some();
+        if kind == PanelKind::Traffic {
+            self.feed_timeline(id, out);
+        }
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
         {
             let ui = &mut body;
@@ -819,6 +988,18 @@ impl Tools {
         self.apply_requested_folder(id, out);
         if let Some(pid) = self.processes.jump_to_log.take() {
             self.open_logcat_for_pid(pid);
+        }
+        if let Some(flow) = self.traffic.take_logcat_around() {
+            self.show_logcat_around(&flow, out);
+        }
+        if let Some(action) = self.traffic.take_timeline_request() {
+            self.timeline_action(action, id, out);
+        }
+        if let Some(index) = self.logcat.jump_to_traffic.take() {
+            self.show_traffic_before(index);
+        }
+        if self.pending_jump.is_some() && self.clock.is_none() {
+            self.ask_clock(id, out);
         }
         if self.shell.take_started() {
             self.dismiss_stall_notice();
@@ -2195,5 +2376,205 @@ mod tests {
         assert_eq!(t.panel, None);
         t.toggle();
         assert_eq!(t.panel, Some(PanelKind::Files));
+    }
+
+    const CLOCK: DeviceClock = DeviceClock {
+        offset_secs: 3600,
+        skew_secs: 5,
+    };
+
+    fn logcat_query(t: &Tools) -> &str {
+        &t.logcat.active.filter.query_text
+    }
+
+    fn window(flow: &FlowSummary) -> (String, String) {
+        let ten = std::time::Duration::from_secs(10);
+        (
+            aemu_core::log_time_of(flow.started - ten, CLOCK),
+            aemu_core::log_time_of(flow.started + ten, CLOCK),
+        )
+    }
+
+    #[test]
+    fn around_sets_logcat_query_with_app_and_window() {
+        let mut t = Tools::default();
+        t.set_clock(Ok(CLOCK));
+        let flow = timeline::testing::flow(1, 0, Some("com.example.notes"));
+        let mut out = vec![];
+        t.show_logcat_around(&flow, &mut out);
+        assert!(out.is_empty(), "the clock is known: {out:?}");
+        let (from, to) = window(&flow);
+        assert_eq!(
+            logcat_query(&t),
+            format!("package:com.example.notes after:\"{from}\" before:\"{to}\"")
+        );
+        assert_eq!(t.panel, Some(PanelKind::Logcat));
+        assert!(
+            t.logcat.active.errors().is_empty(),
+            "{:?}",
+            t.logcat.active.errors()
+        );
+    }
+
+    #[test]
+    fn around_without_app_omits_package() {
+        for package in [None, Some("unknown"), Some("not a package")] {
+            let mut t = Tools::default();
+            t.set_clock(Ok(CLOCK));
+            let flow = timeline::testing::flow(1, 0, package);
+            t.show_logcat_around(&flow, &mut vec![]);
+            let (from, to) = window(&flow);
+            assert_eq!(
+                logcat_query(&t),
+                format!("after:\"{from}\" before:\"{to}\""),
+                "{package:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn around_waits_for_the_clock() {
+        let mut t = Tools::default();
+        let flow = timeline::testing::flow(1, 0, Some("com.a"));
+        let mut out = vec![];
+        t.show_logcat_around(&flow, &mut out);
+        assert!(
+            matches!(out.as_slice(), [Command::DeviceClock(d)] if d == "d"),
+            "{out:?}"
+        );
+        assert_eq!(logcat_query(&t), "", "nothing yet");
+        assert_eq!(t.panel, None);
+        // Asked once while the answer is on its way.
+        let mut again = vec![];
+        t.show_logcat_around(&flow, &mut again);
+        assert!(again.is_empty(), "{again:?}");
+        t.set_clock(Ok(CLOCK));
+        assert!(logcat_query(&t).starts_with("package:com.a after:"));
+        assert_eq!(t.panel, Some(PanelKind::Logcat));
+        // A failure says why, and the jump is dropped.
+        let mut t = Tools::default();
+        t.show_logcat_around(&flow, &mut vec![]);
+        t.set_clock(Err(UserError {
+            title: "Couldn't read the device's clock".into(),
+            next_step: String::new(),
+            details: String::new(),
+        }));
+        assert_eq!(logcat_query(&t), "");
+        assert!(
+            t.notice
+                .as_ref()
+                .is_some_and(|m| m.kind == MessageKind::Error)
+        );
+        t.set_clock(Ok(CLOCK));
+        assert_eq!(logcat_query(&t), "", "the failed jump doesn't come back");
+    }
+
+    #[test]
+    fn before_crash_sets_traffic_query() {
+        use aemu_core::{LogLevel, LogLine};
+        let line = |pid: u32, tag: &str, message: &str| LogLine {
+            time: "12-15 10:00:30.250".into(),
+            pid,
+            tid: pid,
+            level: LogLevel::Error,
+            tag: tag.into(),
+            message: message.into(),
+            process: None,
+        };
+        let mut t = Tools::default();
+        t.apply(ToolUpdate::SystemPid(Some(1830)));
+        t.apply(ToolUpdate::Logcat(vec![
+            line(
+                1830,
+                "ActivityManager",
+                "Start proc 4021:com.example.notes/u0a1 for x",
+            ),
+            line(4021, "AndroidRuntime", "FATAL EXCEPTION: main"),
+            line(1830, "ActivityManager", "ANR in com.example.other (pid 77)"),
+        ]));
+        let ms = aemu_core::parse_log_time_ms("12-15 10:00:30.250").expect("time");
+        let now = aemu_core::OffsetDateTime::now_utc();
+        let at = timeline::host_time_of_log(ms, now, CLOCK).expect("a time");
+        let expect = |app: &str| {
+            format!(
+                "package:{app} after:\"{}\" before:\"{}\"",
+                aemu_core::query_time(at - std::time::Duration::from_secs(60)),
+                aemu_core::query_time(at + std::time::Duration::from_secs(2)),
+            )
+        };
+        // Waits for the clock, asked on the next pass.
+        t.show_traffic_before(1);
+        assert_eq!(t.traffic.query_text(), "");
+        t.set_clock(Ok(CLOCK));
+        assert_eq!(t.traffic.query_text(), expect("com.example.notes"));
+        assert_eq!(t.traffic.mode(), TrafficMode::Flows);
+        assert_eq!(t.panel, Some(PanelKind::Traffic));
+        // An ANR's app is the one it names.
+        t.traffic.set_mode(TrafficMode::Map);
+        t.show_traffic_before(2);
+        assert_eq!(t.traffic.query_text(), expect("com.example.other"));
+        assert_eq!(t.traffic.mode(), TrafficMode::Flows);
+    }
+
+    #[test]
+    fn the_log_buffer_lists_app_events() {
+        use aemu_core::{LogLevel, LogLine};
+        use timeline::MarkerKind;
+        let line = |pid: u32, tag: &str, message: &str| LogLine {
+            time: "12-15 10:00:30.250".into(),
+            pid,
+            tid: pid,
+            level: LogLevel::Info,
+            tag: tag.into(),
+            message: message.into(),
+            process: None,
+        };
+        let mut t = Tools::default();
+        t.apply(ToolUpdate::SystemPid(Some(1830)));
+        t.apply(ToolUpdate::Logcat(vec![
+            line(
+                1830,
+                "ActivityManager",
+                "Start proc 4021:com.a:remote/u0a1 for x",
+            ),
+            line(4021, "Notes", "hello"),
+            line(4021, "AndroidRuntime", "FATAL EXCEPTION: main"),
+            line(1830, "ActivityManager", "ANR in com.b"),
+            // Not from system_server: not an event.
+            line(99, "ActivityManager", "Start proc 5:com.evil/u0a1 for x"),
+            line(
+                1830,
+                "ActivityManager",
+                "Process com.a:remote (pid 4021) has died",
+            ),
+        ]));
+        let got: Vec<(MarkerKind, String)> = t
+            .logcat
+            .buffer
+            .markers()
+            .into_iter()
+            .map(|m| (m.kind, m.app))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (MarkerKind::Started, "com.a".to_owned()),
+                (MarkerKind::Crash, "com.a".to_owned()),
+                (MarkerKind::Anr, "com.b".to_owned()),
+                (MarkerKind::Ended, "com.a".to_owned()),
+            ]
+        );
+        let v = t.logcat.buffer.version();
+        t.apply(ToolUpdate::Logcat(vec![line(4021, "Notes", "more")]));
+        assert_ne!(t.logcat.buffer.version(), v, "a new line changes it");
+    }
+
+    #[test]
+    fn the_clock_is_forgotten_when_the_device_stops() {
+        let mut t = Tools::default();
+        t.set_clock(Ok(CLOCK));
+        assert_eq!(t.clock, Some(CLOCK));
+        t.device_stopped();
+        assert_eq!(t.clock, None, "read again in the next run");
     }
 }

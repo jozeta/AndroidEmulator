@@ -20,6 +20,7 @@ use super::listnav::ListNav;
 use super::repeater::RepeaterView;
 use super::rules::{self, RulesSection};
 use super::table::{self, Col, Spec, mono};
+use super::timeline::{TimelineAction, TimelineView};
 use super::traffic_filters::{self as filt, End, Unit};
 use super::{focus_ring, list_background};
 use crate::model::{Availability, format_bytes};
@@ -53,6 +54,8 @@ pub const SESSION_NO_CLEAR: &str = "This is a saved session; close it to clear l
 pub const NOTHING_TO_CLEAR: &str = "No traffic recorded";
 /// The proxy switch of a device that isn't running.
 pub const NOT_RUNNING: &str = "Start the device to use the proxy";
+/// The flow row menu entry that opens Logcat around a request.
+pub const LOGCAT_AROUND: &str = "Show Logcat around this";
 /// The proxy switch while a switch is under way.
 pub const PROXY_WAIT: &str = "Switching the proxy…";
 /// The QUIC switch while the proxy is off.
@@ -619,7 +622,7 @@ fn columns_menu(ui: &mut Ui, on: &[usize]) -> Option<ColAction> {
 /// The views of the Traffic tab (the strip at its top). Only those in
 /// [`TrafficMode::SHOWN`] are offered; the others come with their tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Timeline and Compare come with their tasks.
+#[allow(dead_code)] // Compare comes with its task.
 pub enum TrafficMode {
     #[default]
     Flows,
@@ -633,12 +636,13 @@ pub enum TrafficMode {
 
 impl TrafficMode {
     /// The views the strip offers.
-    pub const SHOWN: [TrafficMode; 5] = [
+    pub const SHOWN: [TrafficMode; 6] = [
         TrafficMode::Flows,
         TrafficMode::Intercept,
         TrafficMode::Repeater,
         TrafficMode::Findings,
         TrafficMode::Map,
+        TrafficMode::Timeline,
     ];
 
     /// The strip's label.
@@ -662,6 +666,9 @@ impl TrafficMode {
             TrafficMode::Repeater => "Edit requests and send them again",
             TrafficMode::Findings => "What passive checks found, by kind and app",
             TrafficMode::Map => "The endpoints seen, by app, host, path and method",
+            TrafficMode::Timeline => {
+                "One app's requests and its app events from Logcat, in time order"
+            }
             _ => "",
         }
     }
@@ -744,6 +751,7 @@ enum RowAction {
     ExportHar,
     PauseLike,
     SendToRepeater,
+    LogcatAround,
 }
 
 #[derive(Debug)]
@@ -881,6 +889,12 @@ pub struct TrafficView {
     findings_view: FindingsView,
     /// The Map view.
     endpoints_view: EndpointsView,
+    /// The Timeline view.
+    pub timeline: TimelineView,
+    /// What the Timeline view asked of the panel (Logcat, the clock).
+    timeline_request: Option<TimelineAction>,
+    /// "Show Logcat around this" was picked on this flow (the panel does it).
+    logcat_around: Option<FlowSummary>,
 }
 
 /// What the table knows from the core: the body search (a row whose
@@ -1037,13 +1051,15 @@ impl Default for TrafficView {
             findings_seq: 0,
             findings_view: FindingsView::default(),
             endpoints_view: EndpointsView::default(),
+            timeline: TimelineView::default(),
+            timeline_request: None,
+            logcat_around: None,
         }
     }
 }
 
 impl TrafficView {
     /// The view shown.
-    #[cfg(test)]
     pub fn mode(&self) -> TrafficMode {
         self.mode
     }
@@ -1133,6 +1149,38 @@ impl TrafficView {
             Ok(()) => self.set_mode(TrafficMode::Repeater),
             Err(why) => self.say(false, why),
         }
+    }
+
+    /// Shows flow `id` in Flows: the view switches, the flow is the one
+    /// chosen and the table scrolls to it. A filter that hides it goes.
+    pub fn show_flow(&mut self, device: &str, id: FlowId) {
+        self.set_mode(TrafficMode::Flows);
+        self.selected = BTreeSet::from([id]);
+        self.focus = Some(id);
+        self.anchor = Some(id);
+        self.follow = false;
+        let shown = |v: &mut TrafficView| {
+            v.visible(device)
+                .iter()
+                .any(|&i| v.rows.get(i).is_some_and(|r| r.id == id))
+        };
+        if !shown(self) {
+            self.set_query(filt::DEFAULT_QUERY);
+            if !shown(self) {
+                self.set_query("");
+            }
+        }
+        self.nav.reveal = true;
+    }
+
+    /// What the Timeline view asked of the panel, once.
+    pub fn take_timeline_request(&mut self) -> Option<TimelineAction> {
+        self.timeline_request.take()
+    }
+
+    /// The flow "Show Logcat around this" was picked on, once.
+    pub fn take_logcat_around(&mut self) -> Option<FlowSummary> {
+        self.logcat_around.take()
     }
 
     /// Forgets every row (another store, or the store was cleared).
@@ -2385,6 +2433,14 @@ impl TrafficView {
             self.hand_off(ui, pick);
             return;
         }
+        if self.mode == TrafficMode::Timeline {
+            if read_only {
+                self.session_banner(ui, out);
+            }
+            self.timeline_ui(ui, id);
+            self.hand_off(ui, pick);
+            return;
+        }
         if read_only {
             self.session_banner(ui, out);
         }
@@ -2666,6 +2722,24 @@ impl TrafficView {
                     device: device.map(str::to_owned),
                 });
             }
+            None => {}
+        }
+    }
+
+    /// The Timeline view: one app's flows on this device and its app events
+    /// from Logcat. Built at most once a second.
+    fn timeline_ui(&mut self, ui: &mut Ui, id: &str) {
+        let now = Instant::now();
+        let wall = aemu_core::OffsetDateTime::now_utc();
+        if let Some(wait) = self
+            .timeline
+            .refresh(now, wall, id, &self.rows, self.version)
+        {
+            ui.ctx().request_repaint_after(wait);
+        }
+        match self.timeline.ui(ui) {
+            Some(TimelineAction::ShowFlow(flow)) => self.show_flow(id, flow),
+            Some(other) => self.timeline_request = Some(other),
             None => {}
         }
     }
@@ -3145,8 +3219,15 @@ impl TrafficView {
                 (RowAction::ExportHar, "Export selected as HAR…"),
                 (RowAction::PauseLike, "Pause requests like this"),
                 (RowAction::SendToRepeater, SEND_TO_REPEATER),
+                (RowAction::LogcatAround, LOGCAT_AROUND),
             ] {
                 if action == RowAction::PauseLike && !live {
+                    continue;
+                }
+                // This device's Logcat only has this device's lines.
+                if action == RowAction::LogcatAround
+                    && !(live && shown.get(row).is_some_and(|&i| rows[i].device == id))
+                {
                     continue;
                 }
                 if action == RowAction::SendToRepeater
@@ -3225,6 +3306,7 @@ impl TrafficView {
                     self.pause_like_this(id, &row, out);
                 }
                 RowAction::SendToRepeater => self.send_to_repeater(flow),
+                RowAction::LogcatAround => self.logcat_around = Some(self.rows[i].clone()),
             }
         }
         self.column_action(col_action, out);
@@ -4940,7 +5022,8 @@ mod tests {
                 TrafficMode::Intercept,
                 TrafficMode::Repeater,
                 TrafficMode::Findings,
-                TrafficMode::Map
+                TrafficMode::Map,
+                TrafficMode::Timeline
             ]
         );
     }

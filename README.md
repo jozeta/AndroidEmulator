@@ -257,6 +257,9 @@ separated by spaces and all must match. Examples:
   package). The app of a line comes from the log itself (the `Start proc` and `has died` lines), so a
   new process is followed from its first line and a reused process id doesn't show up as the old app.
 - `message~:"timeout|refused"` a regular expression (case-insensitive; add `(?-i)` for case).
+- `after:"12-16 10:00:05" before:"12-16 10:00:15.500"` lines from a stretch of time, in the
+  device's own clock as the log shows it (month-day and time, `.mmm` if you like, quoted; both ends
+  included; a line without a readable time is kept).
 
 **Quick filters.** The row under the field has four chips that switch one token of the query on
 and off, leaving the rest of what you typed as it is: **Errors** (`level:error`, errors and
@@ -380,6 +383,8 @@ response), `kind:` (`html`, `script`, `css`, `image`, `font`, `media`, `json`, `
 with `>`, `>=`, `<`, `<=` or `=` and `b`, `k`/`kb` or `m`/`mb` (`size:>100k`), `duration:` in `ms` or
 `s` (`duration:>500`; a request still waiting never matches), `scheme:http`, `https` or `tunnel` (a
 tunnel passed on without being inspected), `proto:h1`, `h2` or `quic`, `device:`, `package:`, `type:`,
+`after:"12-16 10:00:05"` and `before:"12-16 10:00:15.500"` (started at or after, or at or before, a
+time on this computer, as the Time column shows it: month-day and time, `.mmm` if you like, quoted),
 `is:error`, `is:tls-rejected`, `is:tunnel` (a CONNECT tunnel whose TLS was decrypted, as in an opened
 session; the live proxy records only its requests), `is:edited` (a rule or you changed the request or
 response), `is:sent` (sent from the Repeater or the Intruder), `is:finding` (a passive check found
@@ -453,7 +458,7 @@ export, copy or save did, or why it failed, shows right under these buttons.
 
 **Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
 **Flows** (the table), **Intercept** (with the number waiting, such as "Intercept · 3") and
-**Repeater**, **Findings** and **Map** (see below). In the
+**Repeater**, **Findings**, **Map** and **Timeline** (see below). In the
 Intercept view switch **Intercept** on (the device must be running, and only traffic through the
 proxy can be paused): matching requests then wait in the queue instead of going on, each row saying
 what it is, the app and when it goes on by itself ("→ GET host/path · app · forwards in 1:32", a
@@ -618,6 +623,33 @@ bullet per method; every name is a code span, so a hostile host or path can't in
 The map is rebuilt at most once a second. It keeps at most 2,000 hosts and 20,000 path templates (the
 busiest) and says "N more not shown" for the rest; the view draws at most 300 templates per host,
 while the list and the Markdown have them all.
+
+**Traffic and Logcat together.** Three ways to see what an app did on the network next to what its
+log says:
+
+- **Show Logcat around this** (a row's menu in the Flows table, for this device's live flows) opens
+  Logcat filtered to the request's app (when it is known) and the 10 seconds before and after it:
+  `package:com.example.app after:"12-16 10:00:05.250" before:"12-16 10:00:25.250"`.
+- **Show traffic before this crash** (the menu of a crash or ANR line in Logcat, right-click it)
+  opens Traffic on Flows filtered to the app that crashed (for an ANR, the app it names) from 60
+  seconds before the crash to 2 seconds after it.
+- The **Timeline** view in the strip at the top of the Traffic tab merges one app's requests on this
+  device with its app events from Logcat in time order. Pick the app above the list (the app context,
+  else the first app with traffic, is shown first). A request row shows its time, method, path and
+  status; an app event shows its time and a coloured word: **Process started** (green), **Process
+  ended** (grey), **Crash** (red) or **ANR** (amber), with the log line's text. Click a request to see
+  it in Flows, or an event to see its line in Logcat (a filter that hides it is cleared). While
+  Logcat isn't running the view says "Start Logcat to add app events", with a **Start Logcat**
+  button. It keeps the newest 5,000 items and is rebuilt at most once a second.
+
+Each tab keeps its own clock: Logcat's `after:`/`before:` are the device's local time (as its lines
+show it), Traffic's are this computer's local time (as its Time column shows it). To translate, the
+app reads the device's clock and time zone once per device run (`date +%s:%z` over adb) and works
+out how far it is from this computer's; that reading is good to about a second, and it is read again
+when the device restarts or a snapshot is loaded. Log lines carry no year: a line is taken to be
+from this year, or from last year when that would put it more than half a year ahead (a December
+line read in January). If the clock can't be read, the jump says so, and the Timeline shows requests
+only with a **Try again** button.
 
 **Send traffic to Burp, mitmproxy or HTTP Toolkit.** Open **Settings** in the library footer and, under
 **Proxy**, choose the tool as the upstream proxy (Burp Suite and mitmproxy listen on

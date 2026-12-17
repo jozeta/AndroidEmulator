@@ -123,6 +123,9 @@ pub struct LogcatView {
     anchor: Option<u64>,
     /// What the last copy said.
     pub copied: Option<String>,
+    /// "Show traffic before this crash" was picked on this line (its index;
+    /// the panel does it).
+    pub jump_to_traffic: Option<usize>,
 }
 
 impl LogcatView {
@@ -290,6 +293,24 @@ impl LogcatView {
                 self.selected = BTreeSet::from([seq]);
                 self.anchor = Some(seq);
             }
+        }
+    }
+
+    /// Chooses line `seq` and scrolls to it. A query that hides it goes
+    /// (the level stays).
+    pub fn show_line(&mut self, seq: u64) {
+        self.refresh_filter();
+        self.buffer.ensure_filtered(&self.active);
+        if self.row_of_seq(seq).is_none() && self.buffer.index_of_seq(seq).is_some() {
+            self.set_query("");
+            self.buffer.ensure_filtered(&self.active);
+        }
+        match self.row_of_seq(seq) {
+            Some(row) => {
+                self.select_row(row);
+                self.nav.reveal = true;
+            }
+            None => self.clear_selection(),
         }
     }
 
@@ -498,6 +519,7 @@ impl LogcatView {
         let shown = buffer.shown();
         let (selection, keyboard) = (&self.selected, self.nav.focused);
         let mut clicked = None;
+        let mut traffic = None;
         let area = self.nav.scroll(
             ScrollArea::both()
                 .auto_shrink([false, false])
@@ -523,8 +545,11 @@ impl LogcatView {
                         false,
                     )
                 });
-                if hit {
+                if hit.clicked {
                     clicked = Some(row);
+                }
+                if hit.traffic {
+                    traffic = Some(s.index);
                 }
             }
         });
@@ -532,6 +557,9 @@ impl LogcatView {
         if let Some(row) = clicked {
             let extend = ui.input(|i| i.modifiers.shift);
             self.select_click(row, extend);
+        }
+        if traffic.is_some() {
+            self.jump_to_traffic = traffic;
         }
     }
 
@@ -547,6 +575,7 @@ impl LogcatView {
             muted(ui, format!("Wrapping shows the newest {WRAP_ROWS} lines"));
         }
         let mut clicked = None;
+        let mut traffic = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .stick_to_bottom(true)
@@ -555,7 +584,7 @@ impl LogcatView {
                     let Some(s) = shown.get(row) else {
                         continue;
                     };
-                    if draw_row(
+                    let hit = draw_row(
                         ui,
                         buffer,
                         s,
@@ -563,14 +592,21 @@ impl LogcatView {
                         picked(buffer, s, selection),
                         keyboard,
                         true,
-                    ) {
+                    );
+                    if hit.clicked {
                         clicked = Some(row);
+                    }
+                    if hit.traffic {
+                        traffic = Some(s.index);
                     }
                 }
             });
         if let Some(row) = clicked {
             let extend = ui.input(|i| i.modifiers.shift);
             self.select_click(row, extend);
+        }
+        if traffic.is_some() {
+            self.jump_to_traffic = traffic;
         }
     }
 
@@ -687,8 +723,19 @@ fn picked(buffer: &LogBuffer, s: &Shown, selection: &BTreeSet<u64>) -> bool {
         .is_some_and(|seq| selection.contains(&seq))
 }
 
+/// What a row was used for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RowHit {
+    clicked: bool,
+    /// "Show traffic before this crash" was picked in its menu.
+    traffic: bool,
+}
+
+/// The row menu entry of a crash or ANR line.
+pub const TRAFFIC_BEFORE: &str = "Show traffic before this crash";
+
 /// Draws list row `s`: a log line, or the marker above a process start or
-/// end. True when it was clicked.
+/// end.
 fn draw_row(
     ui: &mut Ui,
     buffer: &LogBuffer,
@@ -697,12 +744,15 @@ fn draw_row(
     selected: bool,
     keyboard: bool,
     wrap: bool,
-) -> bool {
+) -> RowHit {
     if let Some(text) = buffer.marker_text(s) {
-        return process_row(ui, &text, p, selected, keyboard);
+        return RowHit {
+            clicked: process_row(ui, &text, p, selected, keyboard),
+            traffic: false,
+        };
     }
     let Some(l) = buffer.line(s.index) else {
-        return false;
+        return RowHit::default();
     };
     let secret = buffer.secret_info(s.index);
     let state = RowState {
@@ -752,8 +802,8 @@ struct RowState {
     wrap: bool,
 }
 
-/// One log row: time, a coloured level badge, the tag and the message. True
-/// when it was clicked. The hover text has the whole line.
+/// One log row: time, a coloured level badge, the tag and the message. The
+/// hover text has the whole line; a crash or ANR line has a menu.
 fn log_row(
     ui: &mut Ui,
     l: &LogLine,
@@ -761,7 +811,7 @@ fn log_row(
     secret: Option<&SecretInfo>,
     p: &theme::Palette,
     state: RowState,
-) -> bool {
+) -> RowHit {
     let RowState {
         selected,
         keyboard,
@@ -862,6 +912,15 @@ fn log_row(
         );
         ui.painter().rect_filled(bar, 1.0, color);
     }
+    let mut traffic = false;
+    if look.opener && look.group.is_some() {
+        response.context_menu(|ui| {
+            if ui.button(TRAFFIC_BEFORE).clicked() {
+                traffic = true;
+                ui.close();
+            }
+        });
+    }
     // The longer text is only built while the pointer is on the row.
     response.clone().on_hover_ui(|ui| {
         if let Some(info) = secret {
@@ -878,7 +937,10 @@ fn log_row(
             );
         }
     });
-    response.clicked()
+    RowHit {
+        clicked: response.clicked(),
+        traffic,
+    }
 }
 
 /// The message as one text, the parts that look like secrets (`hits`, inside

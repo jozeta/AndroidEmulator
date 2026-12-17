@@ -803,7 +803,15 @@ impl DeviceWindow {
 
     /// A traffic or capture event for the Traffic tab.
     pub fn traffic_event(&self, id: &str, event: &aemu_core::Event) {
-        lock(&self.state).tools.traffic.on_event(id, event);
+        let mut state = lock(&self.state);
+        if let aemu_core::Event::DeviceClock { device, clock } = event {
+            // Only this device's clock.
+            if device == id {
+                state.tools.set_clock(clock.clone());
+            }
+            return;
+        }
+        state.tools.traffic.on_event(id, event);
     }
 
     /// The Intercept settings from the live settings.

@@ -7,6 +7,7 @@
 
 use super::logquery_bar::{ActiveFilter, FilterKey};
 use super::text::sanitize;
+use super::timeline::{LogMarker, MarkerKind};
 use crate::widgets::truncate;
 use aemu_core::{
     Annotation, Annotator, IsKey, LineFacts, LineKind, LogLevel, LogLine, PidTracker,
@@ -192,6 +193,51 @@ impl Row {
             self.ann.kind,
             LineKind::ProcessStarted { .. } | LineKind::ProcessEnded { .. }
         )
+    }
+
+    /// See [`LogBuffer::app_at`].
+    fn app(&self) -> Option<&str> {
+        let name = match &self.ann.kind {
+            LineKind::Anr => {
+                let rest = self.line.message.strip_prefix("ANR in ")?;
+                rest.split([' ', '(', ',']).next()?
+            }
+            _ => self.package.as_deref()?,
+        };
+        let name = name.split(':').next().unwrap_or(name);
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// The app event of this line, if it is one.
+    fn marker(&self) -> Option<LogMarker> {
+        let (kind, text) = match &self.ann.kind {
+            LineKind::ProcessStarted { package, pid } if self.ann.verified => {
+                (MarkerKind::Started, format!("{package} ({pid})"))
+            }
+            LineKind::ProcessEnded { package, pid } if self.ann.verified => {
+                (MarkerKind::Ended, format!("{package} ({pid})"))
+            }
+            LineKind::Crash | LineKind::NativeCrash if self.opens_group() => {
+                (MarkerKind::Crash, self.line.message.clone())
+            }
+            LineKind::Anr if self.opens_group() && self.ann.verified => {
+                (MarkerKind::Anr, self.line.message.clone())
+            }
+            _ => return None,
+        };
+        let app = match &self.ann.kind {
+            LineKind::ProcessStarted { package, .. } | LineKind::ProcessEnded { package, .. } => {
+                package.split(':').next().unwrap_or(package).to_owned()
+            }
+            _ => self.app()?.to_owned(),
+        };
+        Some(LogMarker {
+            seq: self.seq,
+            kind,
+            app,
+            time: self.line.time.clone(),
+            text: truncate(&text, ROW_LIMIT),
+        })
     }
 
     /// Whether a drawn marker row goes with this line.
@@ -474,6 +520,28 @@ impl LogBuffer {
     pub fn index_of_seq(&self, seq: u64) -> Option<usize> {
         let index = usize::try_from(seq.checked_sub(self.first_seq())?).ok()?;
         (index < self.live.len()).then_some(index)
+    }
+
+    /// What changes when lines arrive or leave: the numbers of the oldest
+    /// line kept and of the next one.
+    pub fn version(&self) -> (u64, u64) {
+        (self.first_seq(), self.next_seq)
+    }
+
+    /// The app of line `index`: for an ANR the app it names, else the app
+    /// the line had when it arrived (without its `:service` part). Device
+    /// text: check it before using it in a filter.
+    pub fn app_at(&self, index: usize) -> Option<&str> {
+        self.live.get(index).and_then(Row::app)
+    }
+
+    /// The app events of the live queue (process start and end, crash, ANR),
+    /// oldest first, at most the newest [`aemu_core::MAX_TIMELINE`].
+    pub fn markers(&self) -> Vec<LogMarker> {
+        let mut all: Vec<LogMarker> = self.live.iter().filter_map(Row::marker).collect();
+        let over = all.len().saturating_sub(aemu_core::MAX_TIMELINE);
+        all.drain(..over);
+        all
     }
 
     /// What drawing line `index` needs when it looks like a secret.
