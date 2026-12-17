@@ -187,21 +187,6 @@ struct Editing {
 }
 
 impl Editing {
-    /// A copy of the edit (what `forward` reads).
-    fn clone_of(e: &Editing) -> Editing {
-        Editing {
-            id: e.id,
-            kind: e.kind,
-            editor: e.editor.clone(),
-            head0: Arc::clone(&e.head0),
-            body0: e.body0.clone(),
-            loading: e.loading,
-            invisible: e.invisible,
-            title: e.title.clone(),
-            forwards_in: e.forwards_in,
-        }
-    }
-
     fn of(h: &HeldView) -> Self {
         let editor = editor_for(h);
         let mut e = Editing {
@@ -518,6 +503,7 @@ impl InterceptView {
         self.sent = None;
         self.stash.clear();
         self.bulk.clear();
+        self.bulk_failed = None;
     }
 
     /// The edits made to held items (the open one and those kept), as the
@@ -528,23 +514,24 @@ impl InterceptView {
     /// these two do: the other ways out (proxy off, window close, device
     /// stop, quit) release every held item unchanged, in the core.
     fn pending_edits(&mut self, device: &str) -> Vec<Command> {
-        let mut edits: Vec<Editing> = self.stash.drain().map(|(_, e)| e).collect();
+        let mut edits: Vec<(HeldId, InterceptCommand)> = self
+            .stash
+            .drain()
+            .filter(|(_, e)| e.changed())
+            .map(|(id, e)| (id, e.forward(device)))
+            .collect();
         if let Some(e) = &self.editing
             && self.sent != Some(e.id)
             && e.changed()
         {
-            edits.push(Editing::clone_of(e));
+            edits.push((e.id, e.forward(device)));
         }
-        edits.sort_by_key(|e| e.id.0);
-        self.bulk.clear();
+        edits.sort_by_key(|(id, _)| id.0);
+        self.bulk = edits.iter().map(|(id, _)| *id).collect();
         self.bulk_failed = None;
         edits
-            .iter()
-            .filter(|e| e.changed())
-            .map(|e| {
-                self.bulk.insert(e.id);
-                Command::Intercept(e.forward(device))
-            })
+            .into_iter()
+            .map(|(_, c)| Command::Intercept(c))
             .collect()
     }
 

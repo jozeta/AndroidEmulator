@@ -391,10 +391,11 @@ is missing or `application/octet-stream`. **Columns** in the **Filters and tools
 right-click on a column title) turns columns on and off, with **Reset columns** to show them all again and **Reset this device's view** to forget this device's own view settings; at least one stays
 on, the choice is the same for every device and is kept across restarts, and a narrow panel leaves
 out some of the columns that are on. Click a column title to sort by it (again: the other way). **Follow newest**, at the right edge
-right above the filter field's ⓘ, keeps the last row in view as flows arrive (on by default; with
-Time ascending that is the newest flow, with any other sort it is the last row). Scroll up and the
+right above the filter field's ⓘ, keeps the newest flow in view as flows arrive (on by default): at
+the bottom with Time ascending, at the top with Time descending. Scroll away from that end and the
 list stays where you are, the box still checked with a quiet "paused" next to it, until you scroll
-back to the bottom; uncheck it and new flows never move the list. The choice is kept per device. Click a row to select
+back. With any other sort the list never jumps: the newest flow lands where the sort puts it, and
+"paused" shows while it is out of view. Uncheck the box and new flows never move the list. The choice is kept per device. Click a row to select
 it, Shift-click for a range, ⌘-click (Ctrl-click on Windows) to add or remove one; the arrow keys
 move the selection once a row was clicked, and Escape gives the keyboard back to the device. The
 **App (inferred)** column is a best guess: on a Research device the app reads the device's connection
@@ -637,8 +638,10 @@ was dropped to save memory, it is highlighted as a whole ("Body changed"), and t
 in its slot ("Binary, 4 bytes", "Original body not kept (dropped to save memory)", "Too many changes
 to compare line by line", or the text). Headers the proxy sets or drops itself (Connection,
 Keep-Alive, Transfer-Encoding, Content-Length and the like) and Cookie headers it joins into one are
-not counted as changes. A flow with one edited side opens on that side (Request or Response), so
-its highlights are in view; your own pick of a side then stays. Its
+not counted as changes. A flow where you edited one side in Intercept opens on that side (Request
+or Response), so its highlights are in view; this is for that flow only, and the next flow opens on
+the side you chose (which is the one remembered). Rule and Remove HSTS edits never move the side,
+and a side you pick on the edited flow stays. Its
 inspector says "Edited by rules: <names>" or "Edited by you" (an Intercept edit), what happened at
 a pause ("Request auto-forwarded after 2 min"), and on the Headers, Cookies, Body and Raw tabs an
 **Original** / **Edited** switch per side shows what the device or server sent and what went on.

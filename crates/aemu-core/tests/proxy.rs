@@ -2052,6 +2052,37 @@ mod intercept {
     }
 
     #[test]
+    fn an_edit_then_intercept_off_goes_on_edited() {
+        // The switch going off sends the user's edit first: it is decided
+        // before Off releases the rest.
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let _client = request(port, "/off");
+        let items = held(&r, 1);
+        let item = &items[0];
+        let head = item.head.replace("GET /off ", "GET /edited ");
+        send(
+            &r,
+            InterceptCommand::ForwardEdited {
+                device: r.id.clone(),
+                id: item.id,
+                head,
+                body: None,
+            },
+        );
+        send(&r, InterceptCommand::Off(r.id.clone()));
+        assert_eq!(state(&mut r), (false, None));
+        let store = r.h.handle().flows().0;
+        eventually("the edit", || {
+            outcome(&store, item.flow) == Some(HoldOutcome::Edited)
+        });
+        let d = store.detail(item.flow).unwrap();
+        assert_eq!(d.summary.path, "/edited");
+        assert!(d.summary.req_edit.hand);
+    }
+
+    #[test]
     fn window_close_still_releases_unchanged() {
         // Only Forward all and the switch send the user's edits; a closed
         // window releases what is held as it came.

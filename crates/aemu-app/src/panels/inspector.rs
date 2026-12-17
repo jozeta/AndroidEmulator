@@ -752,9 +752,13 @@ pub struct Inspector {
     /// What changed on the side shown against its original, marked on its
     /// views (made again when the flow, side or body page changes).
     changes: Option<ChangeCache>,
-    /// The flow whose edited side was last brought into view: a flow with
-    /// one edited side opens on it once, then the user's pick stays.
+    /// The flow whose hand-edited side was last brought into view: a flow
+    /// with one side edited in Intercept opens on it once, then the user's
+    /// pick stays.
     edited_side_shown: Option<FlowId>,
+    /// The side the user chose, while that flow shows its edited side
+    /// instead: it comes back on the next flow and is what is saved.
+    chosen: Option<Side>,
     /// The Intercept auto-forward time, for "Auto-forwarded after N min".
     pub auto_forward_secs: u16,
     /// The findings of the flow shown (set by the tab each pass), explained
@@ -809,6 +813,7 @@ impl Default for Inspector {
             original: [false; 2],
             original_view: None,
             edited_side_shown: None,
+            chosen: None,
             changes: None,
             auto_forward_secs: aemu_core::InterceptSettings::default().auto_forward_secs,
             findings: Vec::new(),
@@ -914,8 +919,11 @@ impl Inspector {
     pub fn sync(&mut self, store: &FlowStore, store_epoch: u64, focus: Option<FlowId>) {
         let key = (store_epoch, store.version().0);
         if focus != self.flow {
-            // Another flow starts on what was sent.
+            // Another flow starts on what was sent, on the user's side.
             self.original = [false; 2];
+            if let Some(side) = self.chosen.take() {
+                self.side = side;
+            }
         }
         if key.0 != self.key.0 {
             // Another store (a session was opened): its flows are others.
@@ -943,25 +951,44 @@ impl Inspector {
         }
     }
 
-    /// Brings a flow's edited side into view, once per flow: the side a
-    /// rule or an Intercept edit changed, when only one side was (its
-    /// highlights are there). A flow picked while still held switches when
-    /// the edit arrives; after that the user's pick of a side stays.
+    /// Brings a flow's hand-edited side into view, once per flow: the side
+    /// the user changed in Intercept, when only that one was (its
+    /// highlights are there). Rule and Remove HSTS edits never move the
+    /// side. The move is for this flow only: the user's chosen side comes
+    /// back on the next one and is the one saved. A flow picked while still
+    /// held switches when the edit arrives; a side the user picks on the
+    /// flow wins.
     fn show_edited_side(&mut self, d: &FlowDetail) {
         if self.edited_side_shown == Some(d.summary.id) {
             return;
         }
-        let side = match (d.req_original.is_some(), d.res_original.is_some()) {
+        let s = &d.summary;
+        let side = match (s.req_edit.hand, s.res_edit.hand) {
             (true, false) => Side::Request,
             (false, true) => Side::Response,
             (true, true) => {
-                self.edited_side_shown = Some(d.summary.id);
+                self.edited_side_shown = Some(s.id);
                 return;
             }
             (false, false) => return,
         };
-        self.edited_side_shown = Some(d.summary.id);
+        self.edited_side_shown = Some(s.id);
+        if side != self.side {
+            self.chosen.get_or_insert(self.side);
+            self.side = side;
+        }
+    }
+
+    /// The side the user chose (an edited flow may show the other one for
+    /// a while): what the per-device state keeps.
+    pub fn chosen_side(&self) -> Side {
+        self.chosen.unwrap_or(self.side)
+    }
+
+    /// The user picks `side`: it is theirs from now on.
+    pub fn pick_side(&mut self, side: Side) {
         self.side = side;
+        self.chosen = None;
     }
 
     /// The table's row of the flow shown is at `seq`: a newer row (a
@@ -1288,7 +1315,7 @@ impl Inspector {
                         .add(Button::selectable(self.side == side, label))
                         .clicked()
                     {
-                        self.side = side;
+                        self.pick_side(side);
                     }
                 }
                 if original_of(&d, self.side).is_some() {
@@ -4784,62 +4811,110 @@ mod tests {
         assert!(changes::capped(&wide).ends_with("… (cut)"));
     }
 
-    #[test]
-    fn a_request_edit_is_highlighted_where_the_inspector_opens() {
-        // The user edits a held request's header and forwards it, then
-        // picks the row and the Headers tab: the edited side is the one
-        // shown, with its highlight.
-        let dir = tempfile::tempdir().expect("dir");
-        let s = store(&dir);
-        let id = edited(&s);
-        s.respond(id, 200, vec![h("Content-Type", "text/plain")]);
-        let mut v = view(&s, 1);
-        let shown = v.visible("d");
-        v.click_row(&shown, 0, Modifiers::NONE);
-        v.inspector.tab = InspectTab::Headers;
-        let (on, _) = hover_then_away(
-            &mut v,
-            "User-Agent: AndroidEmulator-test",
-            egui::pos2(5.0, 5.0),
-        );
-        assert!(on.iter().any(|t| t == "Original:"), "{on:?}");
-        // The user's own pick of a side stays.
-        v.inspector.side = Side::Response;
-        let texts = drawn(&mut v);
-        assert!(
-            texts.iter().any(|t| t == "Content-Type: text/plain"),
-            "{texts:?}"
-        );
-        // A response edit opens on the response side.
-        let dir = tempfile::tempdir().expect("dir");
-        let s = store(&dir);
-        let other = begin(&s, "b.test", vec![h("Accept", "*/*")]);
-        s.respond(other, 200, vec![h("X-A", "1")]);
-        s.edit_response(
-            other,
-            &aemu_core::ResponseHead {
-                status: 200,
-                reason: "OK".into(),
-                headers: vec![h("X-A", "2")],
+    /// A flow whose request (`hand`: in Intercept, else by a rule) changed
+    /// `User-Agent: device` to `User-Agent: mine`, with a response.
+    fn request_edited(s: &FlowStore, host: &str, hand: bool) -> FlowId {
+        let id = begin(s, host, vec![h("User-Agent", "device")]);
+        s.edit_request(
+            id,
+            &aemu_core::RequestHead {
+                method: "GET".into(),
+                target: "/x?q=1".into(),
+                headers: vec![h("User-Agent", "mine")],
             },
-            aemu_core::EditMark {
-                rules: false,
-                hand: true,
-            },
+            aemu_core::EditMark { rules: !hand, hand },
             Some(aemu_core::Original {
-                head: "HTTP/1.1 200 OK\r\nX-A: 1\r\n".into(),
+                head: "GET /x?q=1 HTTP/1.1\r\nUser-Agent: device\r\n".into(),
                 body: None,
                 body_changed: false,
             }),
             &[],
         );
+        s.respond(id, 200, vec![h("Content-Type", "text/plain")]);
+        id
+    }
+
+    /// Picks the `row`-th flow shown and draws the tab once.
+    fn pick_row(v: &mut TrafficView, row: usize) {
+        let shown = v.visible("d");
+        v.click_row(&shown, row, Modifiers::NONE);
+        drawn(v);
+    }
+
+    #[test]
+    fn a_request_edit_is_highlighted_where_the_inspector_opens() {
+        // The user edits a held request's header in Intercept and forwards
+        // it, then picks the row and the Headers tab: the edited side is
+        // the one shown, with its highlight.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        request_edited(&s, "a.test", true);
         let mut v = view(&s, 1);
-        v.inspector.side = Side::Request;
+        assert_eq!(v.inspector.side, Side::Response);
         let shown = v.visible("d");
         v.click_row(&shown, 0, Modifiers::NONE);
         v.inspector.tab = InspectTab::Headers;
-        let (on, _) = hover_then_away(&mut v, "X-A: 2", egui::pos2(5.0, 5.0));
-        assert!(on.iter().any(|t| t == "X-A: 1"), "{on:?}");
+        let (on, _) = hover_then_away(&mut v, "User-Agent: mine", egui::pos2(5.0, 5.0));
+        assert!(on.iter().any(|t| t == "User-Agent: device"), "{on:?}");
+        assert_eq!(v.inspector.side, Side::Request);
+    }
+
+    #[test]
+    fn rule_edit_does_not_switch_the_side() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        request_edited(&s, "a.test", false);
+        let mut v = view(&s, 1);
+        pick_row(&mut v, 0);
+        assert_eq!(
+            v.inspector.side,
+            Side::Response,
+            "a rule edit leaves the side"
+        );
+    }
+
+    #[test]
+    fn hand_edit_switch_is_not_saved_and_reverts_on_next_flow() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        request_edited(&s, "a.test", true);
+        let plain = begin(&s, "b.test", vec![h("Accept", "*/*")]);
+        s.respond(plain, 200, vec![h("Content-Type", "text/plain")]);
+        let mut v = view(&s, 1);
+        pick_row(&mut v, 0);
+        assert_eq!(v.inspector.side, Side::Request, "shown for the edited flow");
+        // Never saved: the device keeps the user's side.
+        assert_eq!(v.ui_state().inspector_side.as_deref(), Some("Response"));
+        // The next flow opens on the user's side again.
+        pick_row(&mut v, 1);
+        assert_eq!(v.inspector.side, Side::Response);
+        assert_eq!(v.ui_state().inspector_side.as_deref(), Some("Response"));
+    }
+
+    #[test]
+    fn user_pick_on_edited_flow_wins() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        request_edited(&s, "a.test", true);
+        let plain = begin(&s, "b.test", vec![h("Accept", "*/*")]);
+        s.respond(plain, 200, vec![h("Content-Type", "text/plain")]);
+        let mut v = view(&s, 1);
+        pick_row(&mut v, 0);
+        v.inspector.tab = InspectTab::Headers;
+        assert_eq!(v.inspector.side, Side::Request);
+        // The user picks Response on the edited flow: theirs, kept, saved.
+        click(&mut v, "Response");
+        assert_eq!(v.inspector.side, Side::Response);
+        drawn(&mut v);
+        assert_eq!(v.inspector.side, Side::Response, "not switched back");
+        pick_row(&mut v, 1);
+        assert_eq!(v.inspector.side, Side::Response);
+        // Picking Request there makes Request theirs for the next flows.
+        pick_row(&mut v, 0);
+        click(&mut v, "Request");
+        pick_row(&mut v, 1);
+        assert_eq!(v.inspector.side, Side::Request);
+        assert_eq!(v.ui_state().inspector_side.as_deref(), Some("Request"));
     }
 
     #[test]
