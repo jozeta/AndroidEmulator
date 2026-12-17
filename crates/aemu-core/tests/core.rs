@@ -121,6 +121,50 @@ mod unix {
         true
     }
 
+    fn workspaces(h: &mut Harness, what: &str, n: usize) -> Vec<WorkspaceSummary> {
+        match h.wait_for(what, |e| matches!(e, Event::Workspaces(l) if l.len() == n)) {
+            Event::Workspaces(list) => list,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn workspace_commands_answer_with_events() {
+        let mut h = Harness::new();
+        let id = h.create("Phone");
+        h.start(h.options(RUN_FOREVER));
+        workspaces(&mut h, "the list at start", 0);
+        h.send(Command::Workspace(WorkspaceCommand::Create {
+            name: "Bank app".into(),
+            device: Some(id.clone()),
+            snapshot: Some("clean_start".into()),
+        }));
+        let list = workspaces(&mut h, "the list after create", 1);
+        let ws = &list[0];
+        assert_eq!(ws.name, "Bank app");
+        assert_eq!(
+            ws.device.as_ref().map(|d| d.avd_id.as_str()),
+            Some(id.as_str())
+        );
+        assert!(ws.device_present && !ws.damaged && !ws.imported);
+        assert_eq!(ws.open_on, None);
+        assert!(ws.bytes > 0);
+        h.send(Command::Workspace(WorkspaceCommand::SetNotes {
+            id: ws.id.clone(),
+            text: "Login uses 2FA".into(),
+        }));
+        let notes = h.wait_for("the notes", |e| matches!(e, Event::WorkspaceNotes { .. }));
+        assert!(matches!(
+            notes,
+            Event::WorkspaceNotes { text, cut: false, .. } if text == "Login uses 2FA"
+        ));
+        h.send(Command::Workspace(WorkspaceCommand::Delete("../x".into())));
+        h.wait_error("Couldn't delete the workspace");
+        h.send(Command::Workspace(WorkspaceCommand::Delete(ws.id.clone())));
+        workspaces(&mut h, "the list after delete", 0);
+        h.quit(false);
+    }
+
     #[test]
     fn create_then_list_device() {
         let mut h = Harness::new();

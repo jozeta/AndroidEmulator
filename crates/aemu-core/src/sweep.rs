@@ -8,13 +8,14 @@ use std::time::{Duration, SystemTime};
 
 /// The prefixes of the temporary folders in `<data>/tmp` that the start-up
 /// sweeper removes old leftovers of: database copies, flow spill folders,
-/// loaded sessions and app analysis runs.
-pub(crate) fn swept_prefixes() -> [&'static str; 4] {
+/// loaded sessions, app analysis runs and workspace imports.
+pub(crate) fn swept_prefixes() -> [&'static str; 5] {
     [
         crate::tools::DB_COPY_PREFIX,
         "flows-",
         crate::proxy::SESSION_PREFIX,
         crate::apkscan::APK_DIR_PREFIX,
+        crate::workspace::IMPORT_PREFIX,
     ]
 }
 
@@ -53,6 +54,29 @@ pub(crate) fn sweep_stale_at(dir: &Path, prefixes: &[&str], older_than: Duration
             tracing::warn!(error = %e, "could not remove an old temporary folder");
         }
     }
+}
+
+/// How old a half-made or half-deleted workspace folder must be before the
+/// sweeper removes it (no create or delete takes that long).
+pub(crate) const WORKSPACE_LEFTOVER_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Removes the `.deleting-<id>` and `.creating-<id>` folders a crash left
+/// in `<data>/workspaces`. Blocking.
+pub(crate) fn sweep_workspaces(paths: &aemu_platform::AppPaths) {
+    sweep_workspaces_at(paths, SystemTime::now());
+}
+
+/// [`sweep_workspaces`] as if it were `now`.
+pub(crate) fn sweep_workspaces_at(paths: &aemu_platform::AppPaths, now: SystemTime) {
+    sweep_stale_at(
+        &paths.workspaces,
+        &[
+            crate::workspace::DELETING_PREFIX,
+            crate::workspace::CREATING_PREFIX,
+        ],
+        WORKSPACE_LEFTOVER_AGE,
+        now,
+    );
 }
 
 /// `prefix` plus nothing, or plus lower-hex digits and `-`.

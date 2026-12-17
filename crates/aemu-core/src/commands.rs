@@ -143,6 +143,8 @@ pub enum Command {
     Intruder(crate::IntruderCommand),
     /// A Frida command (see [`crate::FridaCommand`]).
     Frida(crate::FridaCommand),
+    /// A workspace command (see [`crate::WorkspaceCommand`]).
+    Workspace(crate::WorkspaceCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
     /// send `Event::QuitReady`.
     Quit,
@@ -353,6 +355,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::Repeater(cmd) => crate::repeater::handle(core, cmd),
         Command::Intruder(cmd) => crate::intruder::handle(core, cmd),
         Command::Frida(cmd) => crate::frida::handle(core, cmd),
+        Command::Workspace(cmd) => crate::workspace::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}
     }

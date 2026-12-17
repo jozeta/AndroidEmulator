@@ -458,6 +458,10 @@ pub(crate) struct Core {
     pub(crate) frida: crate::frida::Frida,
     /// The Frida trace runs' recorded calls (shared with the UI's handle).
     pub(crate) traces: Arc<crate::TraceStore>,
+    /// The workspace folders (one change at a time per workspace).
+    pub workspaces: crate::WorkspaceStore,
+    /// Which workspace is open on which device (in memory only).
+    pub(crate) open_workspaces: crate::workspace::OpenWorkspaces,
 }
 
 impl Core {

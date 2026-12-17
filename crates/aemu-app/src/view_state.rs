@@ -605,6 +605,8 @@ impl ViewState {
             Event::DeviceClock { .. } => {
                 self.window_events.push(WindowEvent::Traffic(event));
             }
+            // Shown by the library and the Workspace tab (later tasks).
+            Event::Workspaces(_) | Event::WorkspaceNotes { .. } => {}
             Event::QuitReady => {
                 self.quit.core_ready();
                 return vec![Effect::Close];

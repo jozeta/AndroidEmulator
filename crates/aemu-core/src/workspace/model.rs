@@ -77,7 +77,6 @@ impl WorkspaceId {
     }
 
     /// A new random id (`aws_lc_rs::rand`, the OS CSPRNG).
-    #[allow(dead_code)] // The store (a later task) makes the ids.
     pub(crate) fn random() -> Result<WorkspaceId, WorkspaceError> {
         let mut bytes = [0u8; 8];
         aws_lc_rs::rand::fill(&mut bytes)

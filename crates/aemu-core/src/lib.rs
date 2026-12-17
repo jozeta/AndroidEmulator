@@ -225,10 +225,11 @@ pub use view::*;
 pub use workspace::{
     BUNDLE_EXT, CapturePart, DeviceRef, FridaPlanEntry, IdentityRef, MAX_CAPTURE_PARTS,
     MAX_FRIDA_PLAN, MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES, MAX_NOTES_BYTES,
-    MAX_SCRIPTS_BYTES, MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, TrafficPart, WORKSPACE_FORMAT,
-    WORKSPACE_VERSION, WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin,
-    WorkspaceProxy, WorkspaceScripts, check_name as check_workspace_name, is_part_name,
-    is_snapshot_name,
+    MAX_SCRIPTS_BYTES, MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, MAX_WORKSPACES, NewWorkspace,
+    StoredWorkspace, TrafficPart, WORKSPACE_FORMAT, WORKSPACE_VERSION, WorkspaceCommand,
+    WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin, WorkspaceProxy,
+    WorkspaceScripts, WorkspaceStore, WorkspaceSummary, check_name as check_workspace_name,
+    is_part_name, is_snapshot_name,
 };
 
 /// The read-only SQLite viewer's types (from `aemu-sqlite`): the UI opens a
@@ -573,6 +574,15 @@ pub enum Event {
         run: RunId,
         update: RunUpdate,
     },
+    /// Every workspace (at start and after every change).
+    Workspaces(Vec<WorkspaceSummary>),
+    /// Workspace `id`'s notes as saved (after `WorkspaceCommand::SetNotes`);
+    /// `cut`: they were cut at `MAX_NOTES_BYTES`.
+    WorkspaceNotes {
+        id: String,
+        text: String,
+        cut: bool,
+    },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,
@@ -791,6 +801,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let searches = Arc::clone(&proxy.searches);
     let findings = Arc::clone(&proxy.findings);
     let traces = Arc::new(TraceStore::default());
+    let workspaces = WorkspaceStore::new(&paths);
     let core = Arc::new(Core {
         paths,
         host,
@@ -822,6 +833,8 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         capture_job: Mutex::default(),
         frida: frida::Frida::default(),
         traces: Arc::clone(&traces),
+        workspaces,
+        open_workspaces: workspace::OpenWorkspaces::default(),
     });
     let thread_core = core.clone();
     let thread = match std::thread::Builder::new()
@@ -967,6 +980,15 @@ async fn run(
     tokio::task::spawn_blocking(move || {
         sweep::sweep_stale(&tmp, &sweep::swept_prefixes(), tools::STALE_DB_AGE);
     });
+    // Half-made and half-deleted workspace folders, then the list.
+    {
+        let c = core.clone();
+        tokio::spawn(async move {
+            let paths = c.paths.clone();
+            let _ = tokio::task::spawn_blocking(move || sweep::sweep_workspaces(&paths)).await;
+            workspace::emit_list(&c).await;
+        });
+    }
 
     loop {
         match rx.recv().await {

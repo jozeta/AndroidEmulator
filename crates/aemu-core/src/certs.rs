@@ -495,7 +495,7 @@ async fn set_installed(mut avd: aemu_avd::Avd, on: bool) -> Result<(), String> {
 /// Runs `f` on the identity store on a blocking thread, opening the store
 /// first if needed. After a failure the store is read again from disk, so
 /// what is listed next is what was saved.
-async fn store<T: Send + 'static>(
+pub(crate) async fn store<T: Send + 'static>(
     core: &SharedCore,
     f: impl FnOnce(&mut CertStore) -> Result<T, CertError> + Send + 'static,
 ) -> Result<T, CertError> {

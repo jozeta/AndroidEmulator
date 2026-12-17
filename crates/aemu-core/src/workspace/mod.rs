@@ -1,8 +1,267 @@
 //! Assessment workspaces: one folder per assessment holding a device's
 //! manifest, its traffic, captures, scripts and notes, and a bundle form to
-//! move one between machines. This module is the data model; the store and
-//! the commands build on it.
+//! move one between machines. `model` is the data model, `store` keeps the
+//! folders; this module answers the UI's workspace commands.
 
 mod model;
+mod store;
+
+use std::collections::HashSet;
+use std::fmt;
+
+use aemu_sdk::UserError;
+use time::OffsetDateTime;
+
+use crate::Event;
+use crate::state::{Core, SharedCore, uerr};
 
 pub use model::*;
+pub use store::*;
+
+/// A workspace as the library shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceSummary {
+    pub id: String,
+    /// Empty for a damaged workspace.
+    pub name: String,
+    pub device: Option<DeviceRef>,
+    /// Whether the recorded device exists on this computer.
+    pub device_present: bool,
+    /// The AVD id of the device it is open on.
+    pub open_on: Option<String>,
+    pub traffic_parts: usize,
+    pub captures: usize,
+    /// The folder's size on disk.
+    pub bytes: u64,
+    pub updated: Option<OffsetDateTime>,
+    pub imported: bool,
+    pub damaged: bool,
+}
+
+/// A workspace command (`Command::Workspace`). Answered with
+/// `Event::Workspaces` after every change (and for `List`),
+/// `Event::WorkspaceNotes` after `SetNotes`, or `Event::Error`.
+#[derive(Clone)]
+pub enum WorkspaceCommand {
+    /// Send the list again.
+    List,
+    /// Make a workspace; with a device, it records the device's facts, its
+    /// certificate identity, whether the CA is installed and its proxy is
+    /// on, and the current proxy, rules and Intercept settings.
+    Create {
+        name: String,
+        device: Option<String>,
+        snapshot: Option<String>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    /// Refused while the workspace is open on a device.
+    Delete(String),
+    /// Save the notes (cut at `MAX_NOTES_BYTES`).
+    SetNotes {
+        id: String,
+        text: String,
+    },
+}
+
+/// Lengths only for the texts the user typed.
+impl fmt::Debug for WorkspaceCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = |s: &str| format!("<{} bytes>", s.len());
+        match self {
+            WorkspaceCommand::List => f.write_str("List"),
+            WorkspaceCommand::Create {
+                name,
+                device,
+                snapshot,
+            } => f
+                .debug_struct("Create")
+                .field("name", &len(name))
+                .field("device", device)
+                .field("snapshot", snapshot)
+                .finish(),
+            WorkspaceCommand::Rename { id, name } => f
+                .debug_struct("Rename")
+                .field("id", &len(id))
+                .field("name", &len(name))
+                .finish(),
+            WorkspaceCommand::Delete(id) => f.debug_tuple("Delete").field(&len(id)).finish(),
+            WorkspaceCommand::SetNotes { id, text } => f
+                .debug_struct("SetNotes")
+                .field("id", &len(id))
+                .field("text", &len(text))
+                .finish(),
+        }
+    }
+}
+
+/// Handles a workspace command in the background (file work on a blocking
+/// thread); a failure becomes `Event::Error`.
+pub(crate) fn handle(core: &SharedCore, cmd: WorkspaceCommand) {
+    let c = core.clone();
+    tokio::spawn(async move {
+        if let Err(e) = run(&c, cmd).await {
+            c.error(e);
+        }
+    });
+}
+
+/// A user-facing error for a refused workspace action.
+fn werr(title: &str, e: &WorkspaceError) -> UserError {
+    uerr(title, e.to_string(), "")
+}
+
+/// Runs `f` with the core on a blocking thread.
+async fn blocking<T: Send + 'static>(
+    core: &SharedCore,
+    f: impl FnOnce(&Core) -> Result<T, WorkspaceError> + Send + 'static,
+) -> Result<T, WorkspaceError> {
+    let c = core.clone();
+    tokio::task::spawn_blocking(move || f(&c))
+        .await
+        .unwrap_or_else(|e| Err(WorkspaceError::Io(e.to_string())))
+}
+
+async fn run(core: &SharedCore, cmd: WorkspaceCommand) -> Result<(), UserError> {
+    match cmd {
+        WorkspaceCommand::List => {}
+        WorkspaceCommand::Create {
+            name,
+            device,
+            snapshot,
+        } => {
+            let title = "Couldn't create the workspace";
+            let settings = core.settings();
+            let proxy_on = device
+                .as_deref()
+                .is_some_and(|d| crate::proxy::is_on(core, d));
+            let identity_id = device
+                .as_deref()
+                .and_then(|d| crate::certs::identity_for(&settings, d))
+                .map(str::to_owned);
+            let identity = match identity_id {
+                Some(id) => crate::certs::store(core, move |s| Ok(identity_of(s, &id)))
+                    .await
+                    .map_err(|e| {
+                        uerr(
+                            title,
+                            "The certificate identities couldn't be read; check them under \
+                             Certificates, then try again.",
+                            e.to_string(),
+                        )
+                    })?
+                    .map_err(|e| werr(title, &e))?,
+                None => None,
+            };
+            blocking(core, move |c| {
+                let avds = match device {
+                    Some(_) => aemu_avd::list_avds(&c.paths.avd_home),
+                    None => Vec::new(),
+                };
+                let init = new_workspace_from(
+                    &settings,
+                    &avds,
+                    device.as_deref(),
+                    snapshot,
+                    proxy_on,
+                    identity,
+                )?;
+                c.workspaces.create(&name, init).map(drop)
+            })
+            .await
+            .map_err(|e| werr(title, &e))?;
+        }
+        WorkspaceCommand::Rename { id, name } => {
+            blocking(core, move |c| c.workspaces.rename(&parse_id(&id)?, &name))
+                .await
+                .map_err(|e| werr("Couldn't rename the workspace", &e))?;
+        }
+        WorkspaceCommand::Delete(id) => {
+            blocking(core, move |c| {
+                c.workspaces
+                    .delete_closed(&parse_id(&id)?, &c.open_workspaces)
+            })
+            .await
+            .map_err(|e| werr("Couldn't delete the workspace", &e))?;
+        }
+        WorkspaceCommand::SetNotes { id, text } => {
+            let (id, text, cut) = blocking(core, move |c| {
+                let wid = parse_id(&id)?;
+                let cut = c.workspaces.set_notes(&wid, &text)?;
+                Ok((id, c.workspaces.notes(&wid)?, cut))
+            })
+            .await
+            .map_err(|e| werr("Couldn't save the notes", &e))?;
+            core.emit(Event::WorkspaceNotes { id, text, cut });
+            // Notes change nothing the list shows.
+            return Ok(());
+        }
+    }
+    emit_list(core).await;
+    Ok(())
+}
+
+/// Sends `Event::Workspaces` (read on a blocking thread).
+pub(crate) async fn emit_list(core: &SharedCore) {
+    match blocking(core, |c| Ok(summaries(c))).await {
+        Ok(list) => core.emit(Event::Workspaces(list)),
+        Err(e) => core.error(werr("Couldn't list the workspaces", &e)),
+    }
+}
+
+/// The library's view of every listed workspace.
+fn summaries(core: &Core) -> Vec<WorkspaceSummary> {
+    let present: HashSet<String> = aemu_avd::list_avds(&core.paths.avd_home)
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    core.workspaces
+        .list()
+        .into_iter()
+        .map(|stored| summary(&core.workspaces, &core.open_workspaces, &present, stored))
+        .collect()
+}
+
+fn summary(
+    store: &WorkspaceStore,
+    open: &OpenWorkspaces,
+    present: &HashSet<String>,
+    stored: StoredWorkspace,
+) -> WorkspaceSummary {
+    let id = stored.id().clone();
+    let bytes = store.size_of(&id);
+    let open_on = open.device_of(&id);
+    match stored {
+        StoredWorkspace::Ready(m) => WorkspaceSummary {
+            id: id.to_string(),
+            device_present: m
+                .device
+                .as_ref()
+                .is_some_and(|d| present.contains(&d.avd_id)),
+            name: m.name,
+            device: m.device,
+            open_on,
+            traffic_parts: m.traffic.len(),
+            captures: m.captures.len(),
+            bytes,
+            updated: Some(m.updated),
+            imported: matches!(m.origin, WorkspaceOrigin::Imported { .. }),
+            damaged: false,
+        },
+        StoredWorkspace::Damaged { .. } => WorkspaceSummary {
+            id: id.to_string(),
+            name: String::new(),
+            device: None,
+            device_present: false,
+            open_on,
+            traffic_parts: 0,
+            captures: 0,
+            bytes,
+            updated: None,
+            imported: false,
+            damaged: true,
+        },
+    }
+}
