@@ -119,6 +119,9 @@ pub struct TrafficUi {
     /// Timeline: the app picked (a package name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_app: Option<String>,
+    /// Flows: "Follow newest" is checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_newest: Option<bool>,
 }
 
 /// The Logcat tab's choices.
