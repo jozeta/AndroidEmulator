@@ -41,6 +41,9 @@ fn avd_id_is_sanitized_and_unique() {
     assert_eq!(avd_id_for("CON", &[]), "D_CON");
     assert_eq!(avd_id_for("com1", &[]), "D_com1");
     assert_eq!(avd_id_for("lpt9.txt", &[]), "D_lpt9.txt");
+    assert_eq!(avd_id_for("COM0", &[]), "D_COM0");
+    assert_eq!(avd_id_for("lpt0.ini", &[]), "D_lpt0.ini");
+    assert!(!aemu_avd::is_safe_id("COM0") && !aemu_avd::is_safe_id("LPT0"));
     assert_eq!(avd_id_for("", &[]), "Device");
     assert_eq!(avd_id_for("  __ ", &[]), "Device");
     assert_eq!(avd_id_for("..", &[]), "Device");

@@ -133,21 +133,24 @@ impl LogcatView {
     /// pause and the lines are not choices.
     pub fn ui_state(&self) -> aemu_core::LogcatUi {
         aemu_core::LogcatUi {
-            query: self.active.filter.query_text.clone(),
+            query: Some(self.active.filter.query_text.clone()),
             level: Some(self.active.filter.min_level.as_char().to_string()),
-            wrap: self.wrap,
-            buffers: self
-                .buffers
-                .iter()
-                .map(|b| b.as_arg().to_string())
-                .collect(),
+            wrap: Some(self.wrap),
+            buffers: Some(
+                self.buffers
+                    .iter()
+                    .map(|b| b.as_arg().to_string())
+                    .collect(),
+            ),
         }
     }
 
     /// Takes back the kept choices (the window opens, before Logcat
     /// starts); an unknown level or buffer is left out.
     pub fn restore_ui(&mut self, s: &aemu_core::LogcatUi) {
-        self.set_query(&s.query);
+        if let Some(q) = &s.query {
+            self.set_query(q);
+        }
         if let Some(level) = s
             .level
             .as_deref()
@@ -156,14 +159,18 @@ impl LogcatView {
         {
             self.active.filter.min_level = level;
         }
-        self.wrap = s.wrap;
-        let mut buffers: Vec<LogBufferKind> = Vec::new();
-        for b in s.buffers.iter().filter_map(|b| LogBufferKind::from_arg(b)) {
-            if BUFFER_CHOICES.iter().any(|(k, _)| *k == b) && !buffers.contains(&b) {
-                buffers.push(b);
-            }
+        if let Some(w) = s.wrap {
+            self.wrap = w;
         }
-        self.buffers = buffers;
+        if let Some(kept) = &s.buffers {
+            let mut buffers: Vec<LogBufferKind> = Vec::new();
+            for b in kept.iter().filter_map(|b| LogBufferKind::from_arg(b)) {
+                if BUFFER_CHOICES.iter().any(|(k, _)| *k == b) && !buffers.contains(&b) {
+                    buffers.push(b);
+                }
+            }
+            self.buffers = buffers;
+        }
         self.refresh_filter();
     }
 

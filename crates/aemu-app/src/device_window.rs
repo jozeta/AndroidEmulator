@@ -794,9 +794,11 @@ impl DeviceWindow {
     pub fn with_ui_store(self, store: aemu_core::UiStateStore) -> Self {
         {
             let mut st = lock(&self.state);
-            let (saver, saved) = aemu_core::UiStateSaver::open(store, &self.id);
+            let (mut saver, saved) = aemu_core::UiStateSaver::open(store, &self.id);
             let kind = st.device.kind;
             st.tools.restore_ui(&saved, kind);
+            // Restored is the starting point: only later changes are saved.
+            saver.start(&st.tools.ui_state());
             st.ui_saver = Some(saver);
         }
         self
@@ -806,6 +808,12 @@ impl DeviceWindow {
     /// away, the app quits).
     pub fn flush_ui_state(&self) {
         flush_ui(&mut lock(&self.state));
+    }
+
+    /// Drops the view settings' saver without writing (the device was
+    /// deleted).
+    pub fn discard_ui_state(&self) {
+        lock(&self.state).ui_saver = None;
     }
 
     /// The saved log queries, for the Logcat tab's menu.
@@ -1043,7 +1051,8 @@ impl DeviceWindow {
 
 impl Drop for DeviceWindow {
     /// The last change of the view settings is written however the window
-    /// goes (closed, its device deleted, the app quitting).
+    /// goes (closed, the app quitting); a deleted device's is dropped
+    /// unwritten first ([`DeviceWindow::discard_ui_state`]).
     fn drop(&mut self) {
         self.flush_ui_state();
     }
@@ -1093,10 +1102,15 @@ fn save_ui(ctx: &Context, st: &mut WindowState) {
     if st.ui_saver.is_none() || st.closed {
         return;
     }
+    let reset = st.tools.traffic.take_reset_view();
     let state = st.tools.ui_state();
-    if let Some(saver) = &mut st.ui_saver
-        && let Some(due) = saver.update(&state, std::time::Instant::now())
-    {
+    let Some(saver) = &mut st.ui_saver else {
+        return;
+    };
+    if reset {
+        // "Reset this device's view": its kept choices go now.
+        saver.reset(&state);
+    } else if let Some(due) = saver.update(&state, std::time::Instant::now()) {
         ctx.request_repaint_after(due);
     }
 }
@@ -3575,6 +3589,213 @@ mod tests {
         w.open_panel(PanelKind::Traffic);
         pass(&ctx, &w, vec![]);
         assert_eq!(lock(&w.state).tools.traffic.query_text(), "host:a.test");
+    }
+
+    /// The shared settings hiding the Device column.
+    fn shared_without_device() -> aemu_core::TrafficPrefs {
+        aemu_core::TrafficPrefs {
+            columns: Some(vec!["nodevice".into()]),
+            filters_open: false,
+        }
+    }
+
+    fn column(name: &str) -> usize {
+        crate::panels::traffic::COLUMN_NAMES
+            .iter()
+            .position(|n| *n == name)
+            .expect("column")
+    }
+
+    #[test]
+    fn opening_a_window_writes_no_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = aemu_core::UiStateStore::new(dir.path());
+        let file = store.path_for("d").expect("name");
+        {
+            let ctx = Context::default();
+            let w = stored_window(&ctx, store.clone());
+            w.set_traffic_prefs(&shared_without_device());
+            for _ in 0..3 {
+                pass(&ctx, &w, vec![]);
+                save_ui(&ctx, &mut lock(&w.state));
+            }
+            assert!(!lock(&w.state).ui_saver.as_ref().unwrap().is_pending());
+            // The window goes: still nothing to write.
+        }
+        assert!(!file.exists());
+        // A device with a file: restoring it writes nothing either.
+        store
+            .save("d", &{
+                let mut s = aemu_core::DeviceUiState::default();
+                s.traffic.query = Some("host:a.test".into());
+                s
+            })
+            .expect("save");
+        let before = std::fs::read(&file).expect("file");
+        {
+            let ctx = Context::default();
+            let w = stored_window(&ctx, store.clone());
+            pass(&ctx, &w, vec![]);
+            save_ui(&ctx, &mut lock(&w.state));
+            assert!(!lock(&w.state).ui_saver.as_ref().unwrap().is_pending());
+        }
+        assert_eq!(std::fs::read(&file).expect("file"), before);
+    }
+
+    #[test]
+    fn a_deleted_device_s_window_writes_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = aemu_core::UiStateStore::new(dir.path());
+        let ctx = Context::default();
+        let w = stored_window(&ctx, store.clone());
+        lock(&w.state).tools.traffic.set_query("host:gone.test");
+        w.discard_ui_state();
+        drop(w);
+        assert!(!store.path_for("d").expect("name").exists());
+    }
+
+    #[test]
+    fn untouched_device_follows_shared_columns() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = aemu_core::UiStateStore::new(dir.path());
+        let device_col = column("device");
+        let ctx = Context::default();
+        let w = stored_window(&ctx, store.clone());
+        // Another window changes the shared columns: this one follows.
+        w.set_traffic_prefs(&shared_without_device());
+        pass(&ctx, &w, vec![]);
+        assert!(
+            !lock(&w.state)
+                .tools
+                .traffic
+                .columns_on()
+                .contains(&device_col)
+        );
+        w.set_traffic_prefs(&aemu_core::TrafficPrefs::default());
+        pass(&ctx, &w, vec![]);
+        assert!(
+            lock(&w.state)
+                .tools
+                .traffic
+                .columns_on()
+                .contains(&device_col)
+        );
+        // A change elsewhere in the window doesn't make the columns its own.
+        lock(&w.state).tools.traffic.set_query("host:b.test");
+        w.flush_ui_state();
+        let kept = store.load("d");
+        assert_eq!(kept.traffic.query.as_deref(), Some("host:b.test"));
+        assert_eq!(kept.traffic.hidden_columns, None);
+        assert_eq!(kept.traffic.filters_open, None);
+        drop(w);
+        // Next run: still the shared columns, whatever they are now.
+        let ctx = Context::default();
+        let w = stored_window(&ctx, store);
+        w.set_traffic_prefs(&shared_without_device());
+        assert!(
+            !lock(&w.state)
+                .tools
+                .traffic
+                .columns_on()
+                .contains(&device_col)
+        );
+    }
+
+    #[test]
+    fn device_override_wins_over_shared() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = aemu_core::UiStateStore::new(dir.path());
+        let device_col = column("device");
+        let ctx = Context::default();
+        let w = stored_window(&ctx, store.clone());
+        w.set_traffic_prefs(&aemu_core::TrafficPrefs::default());
+        pass(&ctx, &w, vec![]);
+        // The column is hidden in this window: the device's own now.
+        let mut out = vec![];
+        lock(&w.state)
+            .tools
+            .traffic
+            .set_column(device_col, false, &mut out);
+        assert!(matches!(out.as_slice(), [Command::SetTrafficPrefs(_)]));
+        // Another window shows every column again: this one keeps its own.
+        w.set_traffic_prefs(&aemu_core::TrafficPrefs {
+            columns: None,
+            filters_open: true,
+        });
+        assert!(
+            !lock(&w.state)
+                .tools
+                .traffic
+                .columns_on()
+                .contains(&device_col)
+        );
+        drop(w);
+        assert!(
+            store
+                .load("d")
+                .traffic
+                .hidden_columns
+                .is_some_and(|h| h == ["device"])
+        );
+        let ctx = Context::default();
+        let w = stored_window(&ctx, store);
+        w.set_traffic_prefs(&aemu_core::TrafficPrefs::default());
+        assert!(
+            !lock(&w.state)
+                .tools
+                .traffic
+                .columns_on()
+                .contains(&device_col)
+        );
+    }
+
+    #[test]
+    fn reset_device_view_returns_to_shared() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = aemu_core::UiStateStore::new(dir.path());
+        let file = store.path_for("d").expect("name");
+        let device_col = column("device");
+        let ctx = Context::default();
+        let w = stored_window(&ctx, store.clone());
+        w.set_traffic_prefs(&shared_without_device());
+        pass(&ctx, &w, vec![]);
+        {
+            let mut st = lock(&w.state);
+            let t = &mut st.tools.traffic;
+            t.set_column(device_col, true, &mut vec![]);
+            t.set_query("host:c.test");
+        }
+        w.flush_ui_state();
+        assert!(file.exists());
+        assert!(
+            lock(&w.state)
+                .tools
+                .traffic
+                .columns_on()
+                .contains(&device_col)
+        );
+        // Reset: the file goes, the columns follow the shared settings.
+        lock(&w.state).tools.traffic.reset_device_view();
+        save_ui(&ctx, &mut lock(&w.state));
+        assert!(!file.exists());
+        assert!(
+            !lock(&w.state)
+                .tools
+                .traffic
+                .columns_on()
+                .contains(&device_col)
+        );
+        // Untouched again: the shared settings apply as they change.
+        w.set_traffic_prefs(&aemu_core::TrafficPrefs::default());
+        assert!(
+            lock(&w.state)
+                .tools
+                .traffic
+                .columns_on()
+                .contains(&device_col)
+        );
+        drop(w);
+        assert!(!file.exists());
     }
 
     #[test]

@@ -72,6 +72,7 @@ impl Default for DeviceUiState {
 #[serde(default)]
 pub struct WindowUi {
     /// The tab the panel opens with (its label, e.g. `"Traffic"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
 }
 
@@ -80,30 +81,43 @@ pub struct WindowUi {
 #[serde(default)]
 pub struct TrafficUi {
     /// The view (`"Flows"`, `"Findings"`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
     /// The filter text (`None`: the tab's default).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     /// The "Filters and tools" section is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub filters_open: Option<bool>,
     /// The columns turned off, by name (`None`: the settings' choice).
     /// Hidden ones are kept rather than shown ones, so a column a later
     /// version adds shows for a device saved earlier.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden_columns: Option<Vec<String>>,
     /// The sort column's name, and whether from the biggest.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
-    pub sort_descending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sort_descending: Option<bool>,
     /// "All devices" is on.
-    pub all_devices: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_devices: Option<bool>,
     /// The list's share of the height above the inspector.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub split: Option<f32>,
     /// The inspector's tab and side (`"Request"`, `"Response"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inspector_tab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inspector_side: Option<String>,
     /// Findings: the Technologies table sorted by category.
-    pub findings_by_category: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub findings_by_category: Option<bool>,
     /// Map: the "Find a path" text.
-    pub map_find: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_find: Option<String>,
     /// Timeline: the app picked (a package name).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeline_app: Option<String>,
 }
 
@@ -111,31 +125,42 @@ pub struct TrafficUi {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogcatUi {
-    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     /// The lowest level shown (`"V"`, `"D"`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
-    pub wrap: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<bool>,
     /// The log buffers read (`"main"`, `"crash"`, ...; empty: the default).
-    pub buffers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffers: Option<Vec<String>>,
 }
 
 /// The Apps tab's choices.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppsUi {
-    pub filter: String,
-    pub include_system: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_system: Option<bool>,
 }
 
 /// The Processes tab's choices.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProcessesUi {
-    pub filter: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
-    pub descending: bool,
-    pub tree: bool,
-    pub this_app_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descending: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub this_app_only: Option<bool>,
 }
 
 /// The Files tab's choices.
@@ -143,10 +168,14 @@ pub struct ProcessesUi {
 #[serde(default)]
 pub struct FilesUi {
     /// The folder shown (checked again by the tab before it is used).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
-    pub descending: bool,
-    pub show_columns: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub descending: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_columns: Option<bool>,
 }
 
 /// `s` cut to at most `max` bytes on a character boundary.
@@ -194,14 +223,16 @@ impl DeviceUiState {
         finite(&mut t.split);
         cut_opt(&mut t.inspector_tab, MAX_NAME);
         cut_opt(&mut t.inspector_side, MAX_NAME);
-        cut(&mut t.map_find, MAX_TEXT);
+        cut_opt(&mut t.map_find, MAX_TEXT);
         cut_opt(&mut t.timeline_app, MAX_NAME * 4);
         let l = &mut self.logcat;
-        cut(&mut l.query, MAX_TEXT);
+        cut_opt(&mut l.query, MAX_TEXT);
         cut_opt(&mut l.level, MAX_NAME);
-        cut_list(&mut l.buffers);
-        cut(&mut self.apps.filter, MAX_TEXT);
-        cut(&mut self.processes.filter, MAX_TEXT);
+        if let Some(b) = &mut l.buffers {
+            cut_list(b);
+        }
+        cut_opt(&mut self.apps.filter, MAX_TEXT);
+        cut_opt(&mut self.processes.filter, MAX_TEXT);
         cut_opt(&mut self.processes.sort, MAX_NAME);
         cut_opt(&mut self.files.path, MAX_TEXT);
         cut_opt(&mut self.files.sort, MAX_NAME);
@@ -318,6 +349,9 @@ impl UiStateStore {
         let tmp = PathBuf::from(tmp);
         crate::settings::write_private_new(&tmp, &text)
             .and_then(|()| crate::tools::make_private(&tmp))
+            // On disk before the rename, so a power loss can't leave an
+            // empty file under the name.
+            .and_then(|()| std::fs::File::open(&tmp)?.sync_all())
             .and_then(|()| std::fs::rename(&tmp, &path))
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
@@ -346,9 +380,7 @@ impl UiStateStore {
         for entry in std::fs::read_dir(&self.dir)?.flatten() {
             let f = entry.file_name();
             let f = f.to_string_lossy();
-            let ours = *f == *name
-                || *f == format!("{name}.bad")
-                || (f.starts_with(&format!("{name}.")) && f.ends_with(".tmp"));
+            let ours = *f == *name || *f == format!("{name}.bad") || is_tmp_of(&name, &f);
             if ours
                 && let Err(e) = std::fs::remove_file(entry.path())
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -374,6 +406,32 @@ impl UiStateStore {
         }
         let state = self.load(from);
         self.save(to, &state)
+    }
+
+    /// Removes temporary files a crash left in the folder (at start; no
+    /// window writes then). A failure is ignored.
+    pub fn sweep(&self) {
+        if !std::fs::symlink_metadata(&self.dir).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let f = e.file_name();
+            let f = f.to_string_lossy();
+            let stem = f
+                .strip_suffix(".tmp")
+                .and_then(|r| r.rsplit_once('.'))
+                .map(|(stem, _)| stem)
+                .filter(|stem| stem.ends_with(".json"));
+            if let Some(stem) = stem
+                && is_tmp_of(stem, &f)
+                && e.file_type().is_ok_and(|t| t.is_file())
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 
     /// The folder, created owner-only; never a link.
@@ -404,6 +462,20 @@ impl UiStateStore {
         }
         Ok(())
     }
+}
+
+/// Whether `f` is a temporary file of `name` (`<name>.<pid>-<n>.tmp`).
+fn is_tmp_of(name: &str, f: &str) -> bool {
+    let Some(mid) = f
+        .strip_prefix(name)
+        .and_then(|r| r.strip_prefix('.'))
+        .and_then(|r| r.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    mid.split_once('-')
+        .is_some_and(|(pid, n)| digits(pid) && digits(n))
 }
 
 enum Refused {
@@ -444,45 +516,120 @@ fn keep_bad(path: &Path) {
     }
 }
 
-/// Saves one device's settings a while after they change: a change waits
-/// [`UI_SAVE_DELAY`] (more changes meanwhile go with it), so the file is
-/// written at most once a second; [`UiStateSaver::flush`] writes at once
-/// (the window closes, the app quits).
+/// Saves what the user changed in one device's window, a while after the
+/// change: a change waits [`UI_SAVE_DELAY`] (more changes meanwhile go
+/// with it), so the file is written at most once a second;
+/// [`UiStateSaver::flush`] writes at once (the window closes, the app
+/// quits).
+///
+/// The file holds only the device's own choices: a value is saved when it
+/// differs from what the window showed when it opened (its baseline), or
+/// when the file already held it. Opening a window, and restoring it,
+/// therefore writes nothing; everything left unset follows the shared
+/// settings or the tab's default.
 #[derive(Debug)]
 pub struct UiStateSaver {
     store: UiStateStore,
     id: String,
-    /// What the file holds.
+    /// What the file holds (the device's own choices).
     saved: DeviceUiState,
+    /// What the window showed after it was restored; `None` until the
+    /// first [`UiStateSaver::update`].
+    baseline: Option<serde_json::Value>,
     /// A newer state waiting, and since when.
     pending: Option<(DeviceUiState, Instant)>,
+    /// A failed save was logged (the next ones aren't, until one works).
+    warned: bool,
+}
+
+/// The device's choices: every value of `cur` that differs from `base` or
+/// that `saved` holds (a leaf is any non-object value).
+fn merge(
+    base: &serde_json::Value,
+    cur: &serde_json::Value,
+    saved: &serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::{Map, Value};
+    if !(base.is_object() || cur.is_object() || saved.is_object()) {
+        // Changed here, or kept before (then what is shown now, so going
+        // back to the default is kept too).
+        return if cur != base || !saved.is_null() {
+            cur.clone()
+        } else {
+            Value::Null
+        };
+    }
+    let empty = Map::new();
+    let (b, c, s) = (
+        base.as_object().unwrap_or(&empty),
+        cur.as_object().unwrap_or(&empty),
+        saved.as_object().unwrap_or(&empty),
+    );
+    let mut keys: Vec<&String> = b.keys().chain(c.keys()).chain(s.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let null = Value::Null;
+    let mut out = Map::new();
+    for k in keys {
+        let v = merge(
+            b.get(k).unwrap_or(&null),
+            c.get(k).unwrap_or(&null),
+            s.get(k).unwrap_or(&null),
+        );
+        if !v.is_null() {
+            out.insert(k.clone(), v);
+        }
+    }
+    Value::Object(out)
 }
 
 impl UiStateSaver {
-    /// Loads device `id`'s settings; returns the saver and what to restore.
+    /// Loads device `id`'s choices; returns the saver and what to restore.
     pub fn open(store: UiStateStore, id: &str) -> (UiStateSaver, DeviceUiState) {
         let state = store.load(id);
         let saver = UiStateSaver {
             store,
             id: id.to_string(),
             saved: state.clone(),
+            baseline: None,
             pending: None,
+            warned: false,
         };
         (saver, state)
     }
 
-    /// Takes the window's current settings at `now`, and writes them when
-    /// a change has waited long enough. Returns how long until the next
-    /// write is due (the window wakes up then), or `None` when nothing waits.
-    pub fn update(&mut self, state: &DeviceUiState, now: Instant) -> Option<Duration> {
-        if *state == self.saved {
+    /// Notes what the window shows once restored (before any change): only
+    /// what differs from it later is the device's own. Without this the
+    /// first [`UiStateSaver::update`] takes it.
+    pub fn start(&mut self, shown: &DeviceUiState) {
+        self.baseline = serde_json::to_value(shown).ok();
+    }
+
+    /// What the window shows now, as the device's choices (see the type).
+    fn choices(&mut self, shown: &DeviceUiState) -> DeviceUiState {
+        let cur = serde_json::to_value(shown).unwrap_or_default();
+        let base = self.baseline.get_or_insert_with(|| cur.clone());
+        let saved = serde_json::to_value(&self.saved).unwrap_or_default();
+        let mut out: DeviceUiState =
+            serde_json::from_value(merge(base, &cur, &saved)).unwrap_or_default();
+        out.version = UI_STATE_VERSION;
+        out
+    }
+
+    /// Takes what the window shows at `now`, and writes the device's
+    /// choices when a change has waited long enough. The first call only
+    /// notes what the window showed. Returns how long until the next write
+    /// is due (the window wakes up then), or `None` when nothing waits.
+    pub fn update(&mut self, shown: &DeviceUiState, now: Instant) -> Option<Duration> {
+        let state = self.choices(shown);
+        if state == self.saved {
             self.pending = None;
             return None;
         }
         match &mut self.pending {
-            Some((s, _)) if s == state => {}
-            Some((s, _)) => *s = state.clone(),
-            None => self.pending = Some((state.clone(), now)),
+            Some((s, _)) if *s == state => {}
+            Some((s, _)) => *s = state,
+            None => self.pending = Some((state, now)),
         }
         let since = self.pending.as_ref().map_or(now, |(_, t)| *t);
         let waited = now.saturating_duration_since(since);
@@ -491,6 +638,15 @@ impl UiStateSaver {
             return self.pending.as_ref().map(|_| UI_SAVE_DELAY);
         }
         Some(UI_SAVE_DELAY - waited)
+    }
+
+    /// Forgets the device's choices ("Reset this device's view"): the
+    /// file goes now, and `shown` (the window after its reset) is the new
+    /// baseline.
+    pub fn reset(&mut self, shown: &DeviceUiState) {
+        self.baseline = serde_json::to_value(shown).ok();
+        self.pending = Some((DeviceUiState::default(), Instant::now()));
+        self.write(Instant::now());
     }
 
     /// Writes a waiting change now.
@@ -507,15 +663,26 @@ impl UiStateSaver {
         let Some((state, _)) = self.pending.take() else {
             return;
         };
-        match self.store.save(&self.id, &state) {
-            Ok(()) => self.saved = state,
+        // No choices left: no file.
+        let result = if state == DeviceUiState::default() {
+            self.store.remove(&self.id)
+        } else {
+            self.store.save(&self.id, &state)
+        };
+        match result {
+            Ok(()) => {
+                self.saved = state;
+                self.warned = false;
+            }
             Err(e) => {
-                tracing::warn!(
-                    "couldn't save the view settings of {}: {}",
-                    self.id,
-                    e.kind()
-                );
-                // Tried again a second later.
+                if !std::mem::replace(&mut self.warned, true) {
+                    tracing::warn!(
+                        "couldn't save the view settings of {}: {}",
+                        self.id,
+                        e.kind()
+                    );
+                }
+                // Tried again a second later (quietly).
                 self.pending = Some((state, now));
             }
         }
@@ -550,12 +717,12 @@ mod tests {
         s.traffic.query = Some("host:a.test -method:connect".into());
         s.traffic.hidden_columns = Some(vec!["device".into(), "duration".into()]);
         s.traffic.sort = Some("size".into());
-        s.traffic.sort_descending = true;
-        s.traffic.all_devices = true;
+        s.traffic.sort_descending = Some(true);
+        s.traffic.all_devices = Some(true);
         s.traffic.split = Some(0.4);
-        s.logcat.query = "tag:Foo".into();
+        s.logcat.query = Some("tag:Foo".into());
         s.logcat.level = Some("W".into());
-        s.apps.include_system = true;
+        s.apps.include_system = Some(true);
         s.processes.sort = Some("cpu".into());
         s.files.path = Some("/sdcard/Download".into());
         s
@@ -625,7 +792,8 @@ mod tests {
         let long = format!("{{\"logcat\": {{\"query\": \"{}\"}}}}", "é".repeat(5000));
         std::fs::write(ui.join("Phone.json"), long).unwrap();
         let s = store.load("Phone");
-        assert!(s.logcat.query.len() <= MAX_TEXT && !s.logcat.query.is_empty());
+        let q = s.logcat.query.unwrap_or_default();
+        assert!(q.len() <= MAX_TEXT && !q.is_empty());
     }
 
     #[test]
@@ -642,7 +810,7 @@ mod tests {
         .unwrap();
         let s = store.load("Phone");
         assert_eq!(s.traffic.query.as_deref(), Some("host:a"));
-        assert!(s.apps.include_system);
+        assert_eq!(s.apps.include_system, Some(true));
         // Missing ones take their defaults.
         assert_eq!(s.logcat, LogcatUi::default());
         assert_eq!(s.version, UI_STATE_VERSION);
@@ -679,29 +847,29 @@ mod tests {
         // Nothing changed: nothing to write.
         assert_eq!(saver.update(&restored, t0), None);
         let mut s = restored.clone();
-        s.apps.filter = "a".into();
+        s.apps.filter = Some("a".into());
         assert_eq!(saver.update(&s, t0), Some(UI_SAVE_DELAY));
-        s.apps.filter = "ab".into();
+        s.apps.filter = Some("ab".into());
         let due = saver.update(&s, t0 + Duration::from_millis(400));
         assert_eq!(due, Some(Duration::from_millis(600)));
         assert!(!file.exists(), "written before a second passed");
-        s.apps.filter = "abc".into();
+        s.apps.filter = Some("abc".into());
         assert_eq!(saver.update(&s, t0 + Duration::from_millis(1000)), None);
-        assert_eq!(store.load("Phone").apps.filter, "abc");
+        assert_eq!(store.load("Phone").apps.filter.as_deref(), Some("abc"));
         // Back to what was saved: nothing waits.
-        s.apps.filter = "abcd".into();
+        s.apps.filter = Some("abcd".into());
         saver.update(&s, t0 + Duration::from_millis(1100));
         assert!(saver.is_pending());
-        s.apps.filter = "abc".into();
+        s.apps.filter = Some("abc".into());
         assert_eq!(saver.update(&s, t0 + Duration::from_millis(1200)), None);
         assert!(!saver.is_pending());
         // A change just made is written at once on close.
-        s.apps.filter = "last".into();
+        s.apps.filter = Some("last".into());
         saver.update(&s, t0 + Duration::from_millis(1300));
-        assert_eq!(store.load("Phone").apps.filter, "abc");
+        assert_eq!(store.load("Phone").apps.filter.as_deref(), Some("abc"));
         saver.flush();
         assert!(!saver.is_pending());
-        assert_eq!(store.load("Phone").apps.filter, "last");
+        assert_eq!(store.load("Phone").apps.filter.as_deref(), Some("last"));
     }
 
     #[test]
@@ -765,6 +933,74 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["Copy.json", "Phone_2.json"]);
+    }
+
+    #[test]
+    fn only_changed_values_are_saved_and_reset_removes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path());
+        let file = store.path_for("Phone").unwrap();
+        // What a window shows: every value, set or not by the user.
+        let mut shown = DeviceUiState::default();
+        shown.apps.filter = Some(String::new());
+        shown.apps.include_system = Some(false);
+        shown.window.tab = Some("Apps".into());
+        let (mut saver, _) = UiStateSaver::open(store.clone(), "Phone");
+        let t0 = Instant::now();
+        // Opening: nothing is written, nothing waits.
+        assert_eq!(saver.update(&shown, t0), None);
+        saver.flush();
+        assert!(!file.exists());
+        // One change: only it is saved.
+        shown.apps.include_system = Some(true);
+        saver.update(&shown, t0);
+        saver.flush();
+        let saved = store.load("Phone");
+        let mut want = DeviceUiState::default();
+        want.apps.include_system = Some(true);
+        assert_eq!(saved, want);
+        // Next run: restored, then unchanged: nothing is written again,
+        // and the choice stays.
+        let (mut saver, restored) = UiStateSaver::open(store.clone(), "Phone");
+        assert_eq!(restored, want);
+        saver.update(&shown, t0);
+        shown.window.tab = Some("Logcat".into());
+        saver.update(&shown, t0);
+        saver.flush();
+        want.window.tab = Some("Logcat".into());
+        assert_eq!(store.load("Phone"), want);
+        // Reset: the file goes.
+        saver.reset(&shown);
+        assert!(!file.exists());
+        assert!(!saver.is_pending());
+        saver.update(&shown, t0);
+        saver.flush();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn temporary_files_are_swept_and_matched_exactly() {
+        assert!(is_tmp_of("Phone.json", "Phone.json.12-3.tmp"));
+        assert!(!is_tmp_of("Phone.json", "Phone.json.json.12-3.tmp"));
+        assert!(!is_tmp_of("Phone.json", "Phone.json.x-3.tmp"));
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path());
+        store.save("Phone", &sample()).unwrap();
+        let ui = dir.path().join("ui");
+        std::fs::write(ui.join("Phone.json.12-3.tmp"), "x").unwrap();
+        std::fs::write(ui.join("Phone.json.json.1-2.tmp"), "x").unwrap();
+        std::fs::write(ui.join("notes.tmp"), "x").unwrap();
+        store.sweep();
+        let mut left: Vec<String> = std::fs::read_dir(&ui)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Phone.json", "notes.tmp"]);
+        // Remove takes only this device's own temporary files.
+        std::fs::write(ui.join("Phone.json.json.1-2.tmp"), "x").unwrap();
+        store.remove("Phone").unwrap();
+        assert!(ui.join("Phone.json.json.1-2.tmp").exists());
     }
 
     #[cfg(unix)]

@@ -555,22 +555,32 @@ impl ProcessesView {
     /// The choices kept for the device (see `aemu_core::ui_state`).
     pub fn ui_state(&self) -> aemu_core::ProcessesUi {
         aemu_core::ProcessesUi {
-            filter: self.filter.clone(),
+            filter: Some(self.filter.clone()),
             sort: Some(format!("{:?}", self.sort)),
-            descending: self.descending,
-            tree: self.tree,
-            this_app_only: self.this_app_only,
+            descending: Some(self.descending),
+            tree: Some(self.tree),
+            this_app_only: Some(self.this_app_only),
         }
     }
 
     /// Takes back the kept choices (the window opens); an unknown sort
     /// stays the default.
     pub fn restore_ui(&mut self, s: &aemu_core::ProcessesUi) {
-        self.filter.clone_from(&s.filter);
-        self.sort = super::named(&ProcSort::ALL, s.sort.as_deref()).unwrap_or_default();
-        self.descending = s.descending;
-        self.set_tree(s.tree);
-        self.this_app_only = s.this_app_only;
+        if let Some(f) = &s.filter {
+            self.filter.clone_from(f);
+        }
+        if let Some(sort) = super::named(&ProcSort::ALL, s.sort.as_deref()) {
+            self.sort = sort;
+        }
+        if let Some(d) = s.descending {
+            self.descending = d;
+        }
+        if let Some(t) = s.tree {
+            self.set_tree(t);
+        }
+        if let Some(only) = s.this_app_only {
+            self.this_app_only = only;
+        }
     }
 
     fn sort_key(&self) -> SortKey {

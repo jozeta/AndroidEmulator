@@ -65,15 +65,20 @@ impl AppsView {
     /// The choices kept for the device (see `aemu_core::ui_state`).
     pub fn ui_state(&self) -> aemu_core::AppsUi {
         aemu_core::AppsUi {
-            filter: self.filter.clone(),
-            include_system: self.include_system,
+            filter: Some(self.filter.clone()),
+            include_system: Some(self.include_system),
         }
     }
 
-    /// Takes back the kept choices (the window opens).
+    /// Takes back the kept choices (the window opens); what isn't kept
+    /// stays the default.
     pub fn restore_ui(&mut self, s: &aemu_core::AppsUi) {
-        self.filter.clone_from(&s.filter);
-        self.include_system = s.include_system;
+        if let Some(f) = &s.filter {
+            self.filter.clone_from(f);
+        }
+        if let Some(on) = s.include_system {
+            self.include_system = on;
+        }
     }
 
     /// The apps whose package contains the filter (case-insensitive).

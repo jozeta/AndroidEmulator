@@ -128,7 +128,7 @@ fn is_reserved(id: &str) -> bool {
         || stem
             .strip_prefix("COM")
             .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+            .is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']))
 }
 
 /// Derives a file-system safe AVD id from a display name.

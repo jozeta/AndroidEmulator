@@ -263,8 +263,8 @@ impl FilesView {
         aemu_core::FilesUi {
             path,
             sort: Some(format!("{:?}", self.sort)),
-            descending: self.descending,
-            show_columns: self.show_columns,
+            descending: Some(self.descending),
+            show_columns: Some(self.show_columns),
         }
     }
 
@@ -273,9 +273,15 @@ impl FilesView {
     /// device can't list it the tab quietly starts in its usual folder.
     pub fn restore_ui(&mut self, s: &aemu_core::FilesUi) {
         self.restored = s.path.clone().filter(|p| restorable_path(p));
-        self.sort = super::named(&FileSort::ALL, s.sort.as_deref()).unwrap_or_default();
-        self.descending = s.descending;
-        self.show_columns = s.show_columns;
+        if let Some(sort) = super::named(&FileSort::ALL, s.sort.as_deref()) {
+            self.sort = sort;
+        }
+        if let Some(d) = s.descending {
+            self.descending = d;
+        }
+        if let Some(c) = s.show_columns {
+            self.show_columns = c;
+        }
     }
 
     /// Asks for the folder `path` and makes it the one on show.
@@ -2373,8 +2379,8 @@ mod tests {
         let kept = |path: &str| aemu_core::FilesUi {
             path: Some(path.into()),
             sort: Some("Size".into()),
-            descending: true,
-            show_columns: true,
+            descending: Some(true),
+            show_columns: Some(true),
         };
         // A kept folder is asked for when the tab first opens.
         let mut v = FilesView::default();

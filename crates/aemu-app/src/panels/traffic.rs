@@ -783,11 +783,18 @@ pub fn kind_label(kind: FlowKind) -> &'static str {
     }
 }
 
+/// The Columns menu's button that forgets the device's own view settings.
+pub const RESET_DEVICE_VIEW: &str = "Reset this device's view";
+const RESET_DEVICE_VIEW_HOVER: &str = "Forget the view settings saved for this device: the columns \
+     and the Filters panel follow the shared settings again";
+
 /// What the Columns menu asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColAction {
     Set(usize, bool),
     Reset,
+    /// "Reset this device's view": the device's own choices go.
+    ResetDevice,
 }
 
 /// The Columns menu (the toolbar's button and a right-click on a column
@@ -808,6 +815,14 @@ fn columns_menu(ui: &mut Ui, on: &[usize]) -> Option<ColAction> {
     ui.separator();
     if ui.button("Reset columns").clicked() {
         action = Some(ColAction::Reset);
+        ui.close();
+    }
+    if ui
+        .button(RESET_DEVICE_VIEW)
+        .on_hover_text(RESET_DEVICE_VIEW_HOVER)
+        .clicked()
+    {
+        action = Some(ColAction::ResetDevice);
         ui.close();
     }
     action
@@ -1136,9 +1151,12 @@ pub struct TrafficView {
     /// The settings' choices last taken in (taken in again only when they
     /// change: the tab's own changes come back the same).
     prefs_in: Option<TrafficPrefs>,
-    /// The columns and the Filters panel came from this device's own saved
-    /// view settings: the settings' (shared) choices no longer replace them.
+    /// The columns and the Filters panel are this device's own (changed in
+    /// its window, or kept from an earlier run): the settings' (shared)
+    /// choices no longer replace them, and they are kept for the device.
     device_prefs: bool,
+    /// "Reset this device's view" was clicked; the window takes it.
+    reset_view: bool,
     /// A Filters text field being typed in, and its text (kept as typed;
     /// the query gets it trimmed).
     editing: Option<(&'static str, String)>,
@@ -1365,6 +1383,7 @@ impl Default for TrafficView {
             prefs: TrafficPrefs::default(),
             prefs_in: None,
             device_prefs: false,
+            reset_view: false,
             editing: None,
             units: [Unit::B; 4],
             source: None,
@@ -1794,19 +1813,22 @@ impl TrafficView {
         let view = TrafficMode::SHOWN
             .contains(&self.mode)
             .then(|| format!("{:?}", self.mode));
+        // The columns and Filters panel only once they are the device's
+        // own; until then they follow the shared settings.
+        let own = self.device_prefs;
         aemu_core::TrafficUi {
             view,
             query: Some(self.query_text.clone()),
-            filters_open: Some(self.prefs.filters_open),
-            hidden_columns: Some(hidden),
+            filters_open: own.then_some(self.prefs.filters_open),
+            hidden_columns: own.then_some(hidden),
             sort: Some(format!("{:?}", self.sort.0)),
-            sort_descending: self.sort.1,
-            all_devices: self.all_devices,
+            sort_descending: Some(self.sort.1),
+            all_devices: Some(self.all_devices),
             split: Some(self.split),
             inspector_tab: Some(format!("{:?}", self.inspector.tab)),
             inspector_side: Some(format!("{:?}", self.inspector.side)),
-            findings_by_category: self.findings_view.by_category(),
-            map_find: self.endpoints_view.find_text().to_owned(),
+            findings_by_category: Some(self.findings_view.by_category()),
+            map_find: Some(self.endpoints_view.find_text().to_owned()),
             timeline_app: self.timeline.picked.clone(),
         }
     }
@@ -1839,9 +1861,14 @@ impl TrafficView {
         }
         let keys: Vec<SortKey> = SORT_KEYS.iter().flatten().copied().collect();
         if let Some(key) = super::named(&keys, s.sort.as_deref()) {
-            self.sort = (key, s.sort_descending);
+            self.sort.0 = key;
         }
-        self.all_devices = s.all_devices;
+        if let Some(d) = s.sort_descending {
+            self.sort.1 = d;
+        }
+        if let Some(all) = s.all_devices {
+            self.all_devices = all;
+        }
         if let Some(split) = s.split.filter(|x| x.is_finite()) {
             self.split = split.clamp(MIN_SPLIT, MAX_SPLIT);
         }
@@ -1857,8 +1884,12 @@ impl TrafficView {
         ) {
             self.inspector.side = side;
         }
-        self.findings_view.set_by_category(s.findings_by_category);
-        self.endpoints_view.set_find_text(&s.map_find);
+        if let Some(by) = s.findings_by_category {
+            self.findings_view.set_by_category(by);
+        }
+        if let Some(find) = &s.map_find {
+            self.endpoints_view.set_find_text(find);
+        }
         self.timeline.picked = s
             .timeline_app
             .as_deref()
@@ -1871,8 +1902,26 @@ impl TrafficView {
         self.prefs.filters_open
     }
 
-    fn save_prefs(&self, out: &mut Vec<Command>) {
+    /// A column or Filters-panel change made here: it becomes the device's
+    /// own, and the shared settings' choice (what a device without its own
+    /// starts with).
+    fn save_prefs(&mut self, out: &mut Vec<Command>) {
+        self.device_prefs = true;
         out.push(Command::SetTrafficPrefs(self.prefs.clone()));
+    }
+
+    /// "Reset this device's view": the columns and the Filters panel follow
+    /// the shared settings again, and the window forgets the device's kept
+    /// choices (see [`TrafficView::take_reset_view`]).
+    pub fn reset_device_view(&mut self) {
+        self.device_prefs = false;
+        self.prefs = self.prefs_in.clone().unwrap_or_default();
+        self.reset_view = true;
+    }
+
+    /// Whether "Reset this device's view" was clicked since last asked.
+    pub fn take_reset_view(&mut self) -> bool {
+        std::mem::take(&mut self.reset_view)
     }
 
     /// The columns that are on (indices into [`columns`], in order). The
@@ -1937,6 +1986,7 @@ impl TrafficView {
         match action {
             Some(ColAction::Set(col, on)) => self.set_column(col, on, out),
             Some(ColAction::Reset) => self.reset_columns(out),
+            Some(ColAction::ResetDevice) => self.reset_device_view(),
             None => {}
         }
     }
@@ -5997,8 +6047,9 @@ mod tests {
         v.reset_columns(&mut out);
         assert_eq!(v.columns_on().len(), 15);
         assert_eq!(saved_prefs(&out).map(|p| p.columns), Some(None));
-        // From the settings: unknown names are ignored; none known is the
-        // default.
+        // From the settings (a window whose columns aren't its own):
+        // unknown names are ignored; none known is the default.
+        let mut v = TrafficView::default();
         v.set_prefs(&TrafficPrefs {
             columns: Some(vec!["status".into(), "bogus".into(), "path".into()]),
             ..TrafficPrefs::default()

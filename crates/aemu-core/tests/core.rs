@@ -794,7 +794,7 @@ mod unix {
         let id = h.create("Phone");
         let store = UiStateStore::new(&h.paths.root);
         let mut ui = DeviceUiState::default();
-        ui.apps.include_system = true;
+        ui.apps.include_system = Some(true);
         store.save(&id, &ui).unwrap();
         store.save("Other", &ui).unwrap();
         let file = store.path_for(&id).unwrap();

@@ -191,6 +191,8 @@ impl App {
             ..aemu_core::CoreOptions::default()
         };
         let ui_store = aemu_core::UiStateStore::new(&paths.root);
+        // Temporary files a crash left (no window writes yet).
+        ui_store.sweep();
         let core = aemu_core::start_with(paths, core_waker(ctx), options);
         let mut app = App {
             core,
@@ -399,7 +401,13 @@ impl App {
                 ctx.request_repaint_of(w.viewport());
             }
             if !keep {
-                w.flush_ui_state();
+                if device.is_some() {
+                    w.flush_ui_state();
+                } else {
+                    // The device is gone (deleted): its file went with it,
+                    // and a waiting change mustn't bring it back.
+                    w.discard_ui_state();
+                }
                 // A gone core is reported elsewhere.
                 let _ = commands.send(Command::CloseStream(id.clone()));
                 // Ends the window's logcat and shell sessions.
@@ -477,6 +485,13 @@ impl App {
             Action::Send(command) => {
                 if let Command::StartDevice { id, .. } = &command {
                     self.open_when_running.insert(id.clone());
+                }
+                // A clone copies the view settings from disk: write the
+                // source window's waiting change first.
+                if let Command::CloneDevice { id, .. } = &command
+                    && let Some(w) = self.windows.get(id)
+                {
+                    w.flush_ui_state();
                 }
                 self.send(command);
             }
