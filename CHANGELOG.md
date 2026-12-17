@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- The Flows filter now narrows the Findings, Map and Timeline views too (the Timeline's Logcat events stay). While a filter is on, a banner at the top of those views says so ("Filter on: … · showing N of M flows"); click it, or press Enter, to see the filter in Flows with the Filters panel open, or click **Clear filter** to show every flow again. Intercept, Repeater and Compare are never filtered.
 - The manifest, permissions, exported components and package facts of an app: **App analysis** in the Apps tab's detail view, and **Analyze an APK file...** for an APK on this computer. Incomplete reports and unchecked network security configs are said in words; the manifest opens as text with Find.
 - A clearer HTTP/2 tab: a connection timeline you can click, and gRPC status at a glance.
 - A clearer Map view: one aligned row per endpoint with a method tag, its path (ids greyed), a count bar, status chips such as "200 ×118", and errors and findings in words. Click a row, or press Enter, to see its flows; **Find a path** narrows the rows.

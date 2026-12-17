@@ -256,8 +256,9 @@ pub enum EndpointsAction {
     SaveMarkdown,
 }
 
-/// The scope a map was made for: the device, and whether every device.
-pub type Scope = (String, bool);
+/// The scope a map was made for: the device, whether every device, and the
+/// Flows filter's generation (a new filter is shown at once).
+pub type Scope = (String, bool, u64);
 
 #[derive(Debug)]
 struct Cached {
@@ -1332,6 +1333,52 @@ mod tests {
     }
 
     #[test]
+    fn map_shows_only_flows_matching_the_filter() {
+        let f = fixture();
+        let mut v = tab(&f);
+        v.set_query("host:cdn.test");
+        let texts = texts_of(&mut v);
+        assert!(texts.iter().any(|t| t == "/logo.png"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "/users/{id}"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("api.test")), "{texts:?}");
+        // The device scope still applies: every device's matching rows.
+        v.set_query("method:get");
+        v.set_all_devices(true);
+        let texts = texts_of(&mut v);
+        assert!(texts.iter().any(|t| t == "/logo.png"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.starts_with("com.e")), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "/users/{id}"), "{texts:?}");
+        v.set_query("-host:e.test");
+        let texts = texts_of(&mut v);
+        assert!(!texts.iter().any(|t| t.starts_with("com.e")), "{texts:?}");
+    }
+
+    #[test]
+    fn map_rebuilds_when_the_query_changes() {
+        let f = fixture();
+        let mut v = tab(&f);
+        let ctx = egui::Context::default();
+        let texts = |ctx: &egui::Context, v: &mut TrafficView| -> Vec<String> {
+            pass(ctx, v, vec![]);
+            pass(ctx, v, vec![]).2.into_iter().map(|t| t.0).collect()
+        };
+        let all = texts(&ctx, &mut v);
+        assert!(all.iter().any(|t| t == "/users/{id}"), "{all:?}");
+        // At once, well within the second the map waits for new data.
+        v.set_query("host:cdn.test");
+        let narrow = texts(&ctx, &mut v);
+        assert!(!narrow.iter().any(|t| t == "/users/{id}"), "{narrow:?}");
+        assert!(narrow.iter().any(|t| t == "/logo.png"), "{narrow:?}");
+        v.set_query("");
+        let again = texts(&ctx, &mut v);
+        assert!(again.iter().any(|t| t == "/users/{id}"), "{again:?}");
+        // A new flow still waits its second.
+        begin(&f.store, "d", 1, "GET", "new.test", "/fresh");
+        let late = texts(&ctx, &mut v);
+        assert!(!late.iter().any(|t| t == "/fresh"), "{late:?}");
+    }
+
+    #[test]
     fn endpoint_row_click_sets_the_filter() {
         let f = fixture();
         let mut v = tab(&f);
@@ -1820,7 +1867,7 @@ mod tests {
     fn map_is_rebuilt_at_most_once_a_second() {
         let mut view = EndpointsView::default();
         let t0 = std::time::Instant::now();
-        let scope = ("d".to_owned(), false);
+        let scope = ("d".to_owned(), false, 0);
         let mut builds = 0;
         let build = |n: &mut i32| {
             *n += 1;
@@ -1863,16 +1910,24 @@ mod tests {
         // Another scope is built at once.
         view.map(
             t0 + std::time::Duration::from_millis(5100),
-            ("d".to_owned(), true),
+            ("d".to_owned(), true, 0),
             2,
             || build(&mut builds),
         );
         view.map(
             t0 + std::time::Duration::from_millis(5200),
-            ("e".to_owned(), true),
+            ("e".to_owned(), true, 0),
             2,
             || build(&mut builds),
         );
         assert_eq!(builds, 4);
+        // So is another filter.
+        view.map(
+            t0 + std::time::Duration::from_millis(5300),
+            ("e".to_owned(), true, 1),
+            2,
+            || build(&mut builds),
+        );
+        assert_eq!(builds, 5);
     }
 }

@@ -53,15 +53,25 @@ pub struct KindCount {
 /// The findings of `snap` on `rows` (of `device`, or every device),
 /// grouped by kind (most severe first) and then by app (most flows first).
 /// Callers check that `snap` is of the store the rows came from.
+#[cfg(test)]
 pub fn group(
     snap: &FindingsSnapshot,
     rows: &[FlowSummary],
     device: Option<&str>,
 ) -> Vec<KindCount> {
+    group_where(snap, rows, &|r| device.is_none_or(|d| r.device == d))
+}
+
+/// The findings of `snap` on the rows `keep` takes, grouped as by [`group`].
+pub fn group_where(
+    snap: &FindingsSnapshot,
+    rows: &[FlowSummary],
+    keep: &dyn Fn(&FlowSummary) -> bool,
+) -> Vec<KindCount> {
     let mut kinds: BTreeMap<FindingKind, BTreeMap<String, (usize, Severity)>> = BTreeMap::new();
     let mut ranges: BTreeMap<FindingKind, (Severity, Severity)> = BTreeMap::new();
     for r in rows {
-        if device.is_some_and(|d| r.device != d) {
+        if !keep(r) {
             continue;
         }
         let Some(list) = snap.by_flow.get(&r.id) else {
@@ -191,8 +201,9 @@ pub enum FindingsAction {
 }
 
 /// What the grouping was made for: the snapshot (epoch, version), the
-/// rows' version and whether every device was in scope.
-type GroupsKey = (u64, u64, u64, bool);
+/// rows' version, whether every device was in scope and the Flows filter
+/// (a number that changes whenever the filter or what it matches does).
+type GroupsKey = (u64, u64, u64, bool, u64);
 
 /// The grouping as last made, and for which snapshot, rows and scope.
 #[derive(Debug, Default)]
@@ -201,25 +212,36 @@ pub struct FindingsView {
 }
 
 impl FindingsView {
-    /// The groups for `snap` on `rows`; made again only when the snapshot
-    /// (`version`), the rows (`rows_version`) or the scope changed.
+    /// The groups for `snap` on the `rows` of `device` (or every device)
+    /// that the Flows filter `filter` keeps; made again only when the
+    /// snapshot (`version`), the rows (`rows_version`), the scope or the
+    /// filter (its key) changed.
     pub fn groups(
         &mut self,
         snap: &FindingsSnapshot,
         rows: &[FlowSummary],
         rows_version: u64,
         device: Option<&str>,
+        filter: (u64, &dyn Fn(&FlowSummary) -> bool),
     ) -> (Vec<KindCount>, usize) {
-        let key = (snap.epoch, snap.version, rows_version, device.is_none());
+        let (filter_key, matches) = filter;
+        let key = (
+            snap.epoch,
+            snap.version,
+            rows_version,
+            device.is_none(),
+            filter_key,
+        );
         if let Some((k, v)) = &self.cache
             && *k == key
         {
             return v.clone();
         }
-        let groups = group(snap, rows, device);
+        let keep = |r: &FlowSummary| device.is_none_or(|d| r.device == d) && matches(r);
+        let groups = group_where(snap, rows, &keep);
         let with = rows
             .iter()
-            .filter(|r| device.is_none_or(|d| r.device == d))
+            .filter(|r| keep(r))
             .filter(|r| snap.by_flow.get(&r.id).is_some_and(|l| !l.is_empty()))
             .count();
         self.cache = Some((key, (groups.clone(), with)));
@@ -439,7 +461,7 @@ mod tests {
         assert_eq!(all[1].apps[1].app, "com.e");
         // The view draws them in that order, with counts.
         let mut v = FindingsView::default();
-        let (groups, with) = v.groups(&f.snap, &f.rows, 1, Some("d"));
+        let (groups, with) = v.groups(&f.snap, &f.rows, 1, Some("d"), (0, &|_| true));
         assert_eq!(with, 3);
         let texts = draw(&mut v, &groups, with, 2);
         let at = |t: &str| {
@@ -569,6 +591,42 @@ mod tests {
         assert_eq!(shown.len(), 2, "{shown:?}");
         let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
         assert!(texts.iter().any(|t| t == "⚑ /x"), "{texts:?}");
+    }
+
+    #[test]
+    fn findings_follow_the_filter() {
+        let f = fixture();
+        let mut v = tab(&f);
+        let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("3 flows with findings, 2 kinds")),
+            "{texts:?}"
+        );
+        v.set_query("host:a1.test");
+        let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("1 flow with findings, 2 kinds")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.starts_with("com.b")), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "com.a · 1 flow"), "{texts:?}");
+        // A filter on findings themselves.
+        v.set_query("finding:secret");
+        let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("2 flows with findings, 2 kinds")),
+            "{texts:?}"
+        );
+        // Nothing matches: nothing listed.
+        v.set_query("host:nothing.test");
+        let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
+        assert!(texts.iter().any(|t| t == EMPTY_LINE), "{texts:?}");
     }
 
     #[test]

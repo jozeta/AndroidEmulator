@@ -199,8 +199,23 @@ fn apps_of(flows: &[FlowSummary], device: &str) -> Vec<String> {
 /// The rows of `app`'s timeline on `device`: its flows and (with the
 /// device's clock) its app events, oldest first, at most the newest
 /// [`MAX_TIMELINE`].
+#[cfg(test)]
 pub fn build_rows(
     flows: &[FlowSummary],
+    device: &str,
+    app: &str,
+    markers: &[LogMarker],
+    clock: Option<DeviceClock>,
+    now: OffsetDateTime,
+) -> Vec<TimelineRow> {
+    build_rows_where(flows, &|_| true, device, app, markers, clock, now)
+}
+
+/// [`build_rows`] with only the flows `keep` takes (the Flows filter); the
+/// app events are never filtered.
+fn build_rows_where(
+    flows: &[FlowSummary],
+    keep: &dyn Fn(&FlowSummary) -> bool,
     device: &str,
     app: &str,
     markers: &[LogMarker],
@@ -210,7 +225,8 @@ pub fn build_rows(
     let by_flow: HashMap<FlowId, &FlowSummary> = flows
         .iter()
         .filter(|f| {
-            f.device == device
+            keep(f)
+                && f.device == device
                 && f.package
                     .as_deref()
                     .and_then(filter_app)
@@ -274,6 +290,8 @@ pub fn build_rows(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BuildKey {
     flows: u64,
+    /// The Flows filter's generation (a new one rebuilds at once).
+    filter: u64,
     logs: Option<(u64, u64)>,
     device: String,
     app: Option<String>,
@@ -333,6 +351,9 @@ impl TimelineView {
 
     /// Builds the rows again when what they come from changed, at most once
     /// every [`REBUILD_EVERY`]. Returns how long to wait when a change waits.
+    /// `filter` is the Flows filter: its generation (a new one is shown at
+    /// once, like another app) and which flows it keeps. The app list and
+    /// the app events are never filtered.
     pub fn refresh(
         &mut self,
         now: Instant,
@@ -340,9 +361,12 @@ impl TimelineView {
         device: &str,
         flows: &[FlowSummary],
         flows_version: u64,
+        filter: (u64, &dyn Fn(&FlowSummary) -> bool),
     ) -> Option<Duration> {
+        let (generation, keep) = filter;
         let key = BuildKey {
             flows: flows_version,
+            filter: generation,
             logs: self.logs,
             device: device.to_owned(),
             app: self.picked.clone().or_else(|| self.context.clone()),
@@ -352,8 +376,11 @@ impl TimelineView {
             return None;
         }
         // Another app picked is shown at once; new data waits its turn.
-        let same_app = self.key.as_ref().is_some_and(|k| k.app == key.app);
-        if same_app && !self.due(now) {
+        let same_view = self
+            .key
+            .as_ref()
+            .is_some_and(|k| k.app == key.app && k.filter == key.filter);
+        if same_view && !self.due(now) {
             let since = self
                 .built_at
                 .map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
@@ -370,7 +397,9 @@ impl TimelineView {
             .or_else(|| known(&self.context))
             .or_else(|| self.apps.first().cloned());
         self.rows = match &app {
-            Some(app) => build_rows(flows, device, app, &self.markers, self.clock, wall),
+            Some(app) => {
+                build_rows_where(flows, keep, device, app, &self.markers, self.clock, wall)
+            }
             None => vec![],
         };
         if app != self.app {
@@ -784,10 +813,10 @@ mod tests {
         let mut v = tab(&f, true);
         let t0 = Instant::now();
         let wall = at(1_800_000_100);
-        let rows = v.timeline.refresh(t0, wall, "d", &[], 1);
+        let rows = v.timeline.refresh(t0, wall, "d", &[], 1, (0, &|_| true));
         assert_eq!(rows, None);
         let flows = [flow(1, 0, Some("com.a"))];
-        let wait = v.timeline.refresh(t0, wall, "d", &flows, 2);
+        let wait = v.timeline.refresh(t0, wall, "d", &flows, 2, (0, &|_| true));
         assert!(wait.is_some(), "waits for the next second");
         assert!(
             v.timeline
@@ -796,8 +825,44 @@ mod tests {
                 .all(|r| !matches!(r, TimelineRow::Flow { .. }))
         );
         let later = t0 + REBUILD_EVERY;
-        assert_eq!(v.timeline.refresh(later, wall, "d", &flows, 2), None);
+        assert_eq!(
+            v.timeline
+                .refresh(later, wall, "d", &flows, 2, (0, &|_| true)),
+            None
+        );
         assert!(kinds(v.timeline.rows()).contains(&"/item/1".to_owned()));
+    }
+
+    #[test]
+    fn timeline_follows_the_filter() {
+        let f = fixture();
+        let mut v = tab(&f, true);
+        let ctx = egui::Context::default();
+        texts_of(&ctx, &mut v);
+        assert_eq!(
+            kinds(v.timeline.rows()),
+            ["/first", "Process started", "Crash", "/second", "ANR"]
+        );
+        // At once; the app's Logcat events stay.
+        v.set_query("-path:/first");
+        texts_of(&ctx, &mut v);
+        assert_eq!(
+            kinds(v.timeline.rows()),
+            ["Process started", "Crash", "/second", "ANR"]
+        );
+        // No flow matches: the app is still offered, its events still show.
+        v.set_query("host:nothing.test");
+        texts_of(&ctx, &mut v);
+        assert_eq!(
+            kinds(v.timeline.rows()),
+            ["Process started", "Crash", "ANR"]
+        );
+        v.set_query("");
+        texts_of(&ctx, &mut v);
+        assert_eq!(
+            kinds(v.timeline.rows()),
+            ["/first", "Process started", "Crash", "/second", "ANR"]
+        );
     }
 
     #[test]

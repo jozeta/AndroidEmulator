@@ -705,6 +705,27 @@ pub fn like_this_query(s: &FlowSummary) -> String {
     q
 }
 
+/// The banner's button that clears the Flows filter.
+pub const CLEAR_FILTER: &str = "Clear filter";
+
+/// The banner's hover text (what a click does; Enter does the same).
+pub const FILTER_BANNER_HOVER: &str = "Show this filter in Flows, with the Filters panel open";
+/// The most characters of the query the banner shows.
+pub const BANNER_QUERY_CHARS: usize = 80;
+
+/// The banner over Findings, Map and Timeline while the Flows filter is
+/// on: the query (made plain and cut) and how many flows pass it.
+pub fn filter_banner_text(query: &str, shown: usize, total: usize) -> String {
+    let query = sanitize_line(&truncate(query.trim(), BANNER_QUERY_CHARS), false);
+    format!("Filter on: {query} · showing {shown} of {total} flows")
+}
+
+/// The filter banner's widget id in window `id` (it takes the keyboard
+/// focus).
+pub fn filter_banner_id(id: &str) -> Id {
+    Id::unique(("traffic-filter-banner", id))
+}
+
 /// The Intercept view counts as visible this long after it was drawn.
 const SHOWN_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -776,6 +797,9 @@ pub struct TrafficView {
     flow_epoch: u64,
     query_text: String,
     query: FlowQuery,
+    /// Bumped whenever the query changes (the Findings, Map and Timeline
+    /// views follow it and are built again at once).
+    query_gen: u64,
     errors: Vec<QueryError>,
     /// The sort key and whether descending.
     sort: (SortKey, bool),
@@ -1002,6 +1026,7 @@ impl Default for TrafficView {
             flow_epoch: 0,
             query_text: filt::DEFAULT_QUERY.to_string(),
             query: FlowQuery::parse(filt::DEFAULT_QUERY).0,
+            query_gen: 0,
             errors: Vec::new(),
             sort: (SortKey::Time, false),
             all_devices: false,
@@ -1780,7 +1805,40 @@ impl TrafficView {
         let (query, errors) = FlowQuery::parse(text);
         self.query_text = text.to_string();
         self.query = query;
+        self.query_gen += 1;
         self.errors = errors;
+    }
+
+    /// Whether the Flows filter narrows anything (it isn't the default).
+    fn filter_on(&self) -> bool {
+        let q = self.query_text.trim();
+        !q.is_empty() && q != filt::DEFAULT_QUERY
+    }
+
+    /// A number that changes whenever what the filter matches on (the body
+    /// search, the findings) changes; the query itself is `query_gen`.
+    fn filter_data(&self) -> u64 {
+        let search = if self.search_asked.is_some() {
+            self.search_seq
+        } else {
+            0
+        };
+        let findings = if self.query.names_findings() {
+            self.findings_seq
+        } else {
+            0
+        };
+        search.wrapping_mul(1_000_003).wrapping_add(findings)
+    }
+
+    /// Whether row `r` passes the Flows filter (the device scope aside),
+    /// as the table decides it.
+    fn passes(&self, r: &FlowSummary) -> bool {
+        let facts = TableFacts {
+            search: self.current_search(),
+            findings: self.current_tags(),
+        };
+        self.query.matches_with(r, &facts)
     }
 
     /// Asks the core to search for the query's content tokens when they
@@ -2518,6 +2576,7 @@ impl TrafficView {
             if read_only {
                 self.session_banner(ui, out);
             }
+            self.filter_banner(ui, id, out);
             self.findings_ui(ui, id);
             self.hand_off(ui, pick);
             return;
@@ -2526,6 +2585,7 @@ impl TrafficView {
             if read_only {
                 self.session_banner(ui, out);
             }
+            self.filter_banner(ui, id, out);
             self.endpoints_ui(ui, id);
             self.hand_off(ui, pick);
             return;
@@ -2534,6 +2594,7 @@ impl TrafficView {
             if read_only {
                 self.session_banner(ui, out);
             }
+            self.filter_banner(ui, id, out);
             self.timeline_ui(ui, id);
             self.hand_off(ui, pick);
             return;
@@ -2740,9 +2801,20 @@ impl TrafficView {
         let empty = FindingsSnapshot::default();
         let snap = self.current_findings().cloned();
         let snap_ref = snap.as_deref().unwrap_or(&empty);
-        let (groups, with) = self
-            .findings_view
-            .groups(snap_ref, &self.rows, self.version, device);
+        // Only the flows that pass the Flows filter.
+        let filter_key = self
+            .query_gen
+            .wrapping_mul(1_000_003)
+            .wrapping_add(self.filter_data());
+        let mut view = std::mem::take(&mut self.findings_view);
+        let (groups, with) = view.groups(
+            snap_ref,
+            &self.rows,
+            self.version,
+            device,
+            (filter_key, &|r| self.passes(r)),
+        );
+        self.findings_view = view;
         let mut every = self.all_devices;
         let action = self.findings_view.ui(
             ui,
@@ -2772,7 +2844,8 @@ impl TrafficView {
     }
 
     /// The Map view: the endpoints of the store shown, this device's flows
-    /// or every device's. Built at most once a second.
+    /// or every device's, that pass the Flows filter. Built at most once a
+    /// second (another scope or filter at once).
     fn endpoints_ui(&mut self, ui: &mut Ui, id: &str) {
         if let Some((ok, text)) = &self.action {
             let p = crate::theme::palette_of(ui);
@@ -2785,21 +2858,23 @@ impl TrafficView {
         let data = self
             .version
             .wrapping_mul(1_000_003)
-            .wrapping_add(self.findings_seq);
-        let rows = &self.rows;
-        let (map, stale) =
-            self.endpoints_view
-                .map(now, (id.to_owned(), self.all_devices), data, || {
-                    aemu_core::build_map_where(
-                        rows,
-                        &|r| device.is_none_or(|d| r.device == d),
-                        &|flow| {
-                            snap.as_ref()
-                                .and_then(|s| s.by_flow.get(&flow))
-                                .map_or(0, Vec::len)
-                        },
-                    )
-                });
+            .wrapping_add(self.findings_seq)
+            .wrapping_mul(1_000_003)
+            .wrapping_add(self.filter_data());
+        let scope = (id.to_owned(), self.all_devices, self.query_gen);
+        let mut view = std::mem::take(&mut self.endpoints_view);
+        let (map, stale) = view.map(now, scope, data, || {
+            aemu_core::build_map_where(
+                &self.rows,
+                &|r| device.is_none_or(|d| r.device == d) && self.passes(r),
+                &|flow| {
+                    snap.as_ref()
+                        .and_then(|s| s.by_flow.get(&flow))
+                        .map_or(0, Vec::len)
+                },
+            )
+        });
+        self.endpoints_view = view;
         if stale {
             ui.ctx()
                 .request_repaint_after(self.endpoints_view.wait(now));
@@ -2830,15 +2905,27 @@ impl TrafficView {
         }
     }
 
-    /// The Timeline view: one app's flows on this device and its app events
-    /// from Logcat. Built at most once a second.
+    /// The Timeline view: one app's flows on this device that pass the
+    /// Flows filter, and its app events from Logcat (never filtered). Built
+    /// at most once a second (another app or filter at once).
     fn timeline_ui(&mut self, ui: &mut Ui, id: &str) {
         let now = Instant::now();
         let wall = aemu_core::OffsetDateTime::now_utc();
-        if let Some(wait) = self
-            .timeline
-            .refresh(now, wall, id, &self.rows, self.version)
-        {
+        let data = self
+            .version
+            .wrapping_mul(1_000_003)
+            .wrapping_add(self.filter_data());
+        let mut view = std::mem::take(&mut self.timeline);
+        let wait = view.refresh(
+            now,
+            wall,
+            id,
+            &self.rows,
+            data,
+            (self.query_gen, &|r| self.passes(r)),
+        );
+        self.timeline = view;
+        if let Some(wait) = wait {
             ui.ctx().request_repaint_after(wait);
         }
         match self.timeline.ui(ui) {
@@ -2874,6 +2961,80 @@ impl TrafficView {
             egui::Stroke::new(1.0, p.border),
         );
         ui.add_space(2.0);
+    }
+
+    /// The banner over Findings, Map and Timeline while the Flows filter is
+    /// on: what it is and how many flows pass. A click (or Enter) shows it
+    /// in Flows with the Filters panel open; Clear filter clears it and
+    /// stays.
+    fn filter_banner(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        if !self.filter_on() {
+            return;
+        }
+        let shown = self.shown(id).len();
+        let text = filter_banner_text(&self.query_text, shown, self.rows.len());
+        let p = crate::theme::palette_of(ui);
+        let (mut open, mut clear) = (false, false);
+        egui::Frame::new()
+            .fill(p.elevated)
+            .stroke(egui::Stroke::new(1.0, p.accent))
+            .corner_radius(crate::theme::card_radius())
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                let height = ui.spacing().interact_size.y.max(24.0);
+                let size = vec2(ui.available_width(), height);
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    clear = ui
+                        .button(CLEAR_FILTER)
+                        .on_hover_text("Show every flow again in every view")
+                        .clicked();
+                    ui.add_space(6.0);
+                    // The rest of the line is one control: the glyph and
+                    // the text.
+                    let (rect, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), height),
+                        egui::Sense::hover(),
+                    );
+                    let response = ui.interact(rect, filter_banner_id(id), egui::Sense::click());
+                    response
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
+                    let painter = ui.painter_at(rect);
+                    if response.hovered() || response.has_focus() {
+                        painter.rect_filled(rect, crate::theme::control_radius(), p.surface);
+                    }
+                    focus_ring(ui, rect, response.has_focus());
+                    // An info glyph, drawn: a ring with an "i".
+                    let c = egui::pos2(rect.left() + 12.0, rect.center().y);
+                    let stroke = egui::Stroke::new(1.5, p.accent);
+                    painter.circle_stroke(c, 7.0, stroke);
+                    painter.circle_filled(c - vec2(0.0, 3.5), 1.2, p.accent);
+                    painter.line_segment([c - vec2(0.0, 1.0), c + vec2(0.0, 4.0)], stroke);
+                    let left = rect.left() + 26.0;
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        text.clone(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        p.text,
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(
+                        (rect.right() - left - 4.0).max(0.0),
+                    );
+                    let galley = painter.layout_job(job);
+                    let y = rect.center().y - galley.size().y / 2.0;
+                    painter.galley(egui::pos2(left, y), galley, p.text);
+                    open = response.on_hover_text(FILTER_BANNER_HOVER).clicked();
+                });
+            });
+        ui.add_space(4.0);
+        if clear {
+            self.set_query(filt::DEFAULT_QUERY);
+        } else if open {
+            self.set_mode(TrafficMode::Flows);
+            if !self.prefs.filters_open {
+                self.prefs.filters_open = true;
+                self.save_prefs(out);
+            }
+        }
     }
 
     /// The banner over a saved session: its name, read-only, and the way
@@ -5337,5 +5498,161 @@ mod tests {
             out.as_slice(),
             [Command::Intercept(InterceptCommand::SetSettings(_))]
         ));
+    }
+
+    /// A tab on a store with flows to `a.test` and `b.test` on device `d`.
+    fn filter_tab(dir: &tempfile::TempDir) -> TrafficView {
+        let s = Arc::new(store(dir, 100));
+        begin(&s, "d", "a.test", 1);
+        begin(&s, "d", "b.test", 2);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        v
+    }
+
+    fn has_banner(texts: &[String]) -> bool {
+        texts.iter().any(|t| t.starts_with("Filter on:"))
+    }
+
+    #[test]
+    fn banner_shows_only_with_an_active_filter() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = filter_tab(&dir);
+        let views = [
+            TrafficMode::Findings,
+            TrafficMode::Map,
+            TrafficMode::Timeline,
+        ];
+        for m in views {
+            v.set_mode(m);
+            let texts = drawn(&mut v, DeviceKind::Research);
+            assert!(!has_banner(&texts), "{m:?}: {texts:?}");
+            assert!(!texts.iter().any(|t| t == CLEAR_FILTER), "{m:?}");
+        }
+        v.set_query("host:a.test");
+        for m in views {
+            v.set_mode(m);
+            let texts = drawn(&mut v, DeviceKind::Research);
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == "Filter on: host:a.test · showing 1 of 2 flows"),
+                "{m:?}: {texts:?}"
+            );
+            assert!(texts.iter().any(|t| t == CLEAR_FILTER), "{m:?}");
+        }
+        // Not in Flows: the filter bar is there.
+        v.set_mode(TrafficMode::Flows);
+        assert!(!has_banner(&drawn(&mut v, DeviceKind::Research)));
+        // A blank query is no filter.
+        v.set_query("   ");
+        v.set_mode(TrafficMode::Map);
+        assert!(!has_banner(&drawn(&mut v, DeviceKind::Research)));
+        // The query is made plain and cut.
+        let text = filter_banner_text(&format!("host:\u{1b}x\u{202e}{}", "y".repeat(300)), 0, 9);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text}"
+        );
+        assert!(text.contains('…'), "{text}");
+        assert!(text.chars().count() < 140, "{text}");
+        assert!(text.ends_with(" · showing 0 of 9 flows"), "{text}");
+    }
+
+    #[test]
+    fn banner_click_opens_flows_with_filters_expanded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = filter_tab(&dir);
+        v.set_query("host:a.test");
+        v.set_mode(TrafficMode::Map);
+        assert!(!v.filters_open());
+        let out = click_text(
+            &mut v,
+            DeviceKind::Research,
+            "Filter on: host:a.test · showing 1 of 2 flows",
+        );
+        assert_eq!(v.mode(), TrafficMode::Flows);
+        assert!(v.filters_open());
+        assert_eq!(v.query_text(), "host:a.test", "the filter stays");
+        assert!(
+            out.iter()
+                .any(|c| matches!(c, Command::SetTrafficPrefs(p) if p.filters_open)),
+            "{out:?}"
+        );
+        // By keyboard: Tab to the banner, then Enter.
+        let mut v = filter_tab(&dir);
+        v.set_query("host:a.test");
+        v.set_mode(TrafficMode::Timeline);
+        let ctx = egui::Context::default();
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let focused_pass = |v: &mut TrafficView, events| {
+            let mut out = vec![];
+            let mut input = table::testing::input((1400.0, 900.0), events);
+            input.focused = true;
+            let mut output = ctx.run_ui(input, |ui| {
+                v.ui(ui, "d", DeviceKind::Research, &mut None, &mut out)
+            });
+            output.textures_delta.clear();
+            out
+        };
+        focused_pass(&mut v, vec![]);
+        focused_pass(&mut v, vec![]);
+        let mut reached = false;
+        for _ in 0..30 {
+            focused_pass(&mut v, vec![key(egui::Key::Tab, true)]);
+            focused_pass(&mut v, vec![key(egui::Key::Tab, false)]);
+            if ctx.memory(|m| m.focused()) == Some(filter_banner_id("d")) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "the banner takes the keyboard focus");
+        let out = focused_pass(&mut v, vec![key(egui::Key::Enter, true)]);
+        assert_eq!(v.mode(), TrafficMode::Flows);
+        assert!(v.filters_open());
+        assert!(
+            out.iter()
+                .any(|c| matches!(c, Command::SetTrafficPrefs(p) if p.filters_open)),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn clear_filter_button_clears_and_stays() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = filter_tab(&dir);
+        v.set_query("host:a.test");
+        v.set_mode(TrafficMode::Map);
+        click_text(&mut v, DeviceKind::Research, CLEAR_FILTER);
+        assert_eq!(v.query_text(), filt::DEFAULT_QUERY);
+        assert_eq!(v.mode(), TrafficMode::Map, "the view stays");
+        assert!(!v.filters_open(), "the Filters panel is left as it was");
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(!has_banner(&texts), "{texts:?}");
+    }
+
+    #[test]
+    fn intercept_and_repeater_ignore_the_filter() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = filter_tab(&dir);
+        v.set_held(three_held(), Instant::now());
+        v.set_mode(TrafficMode::Intercept);
+        let before = drawn(&mut v, DeviceKind::Research);
+        assert!(before.iter().any(|t| t.contains("api.test")), "{before:?}");
+        // A filter that matches none of the held items hides none of them.
+        v.set_query("host:nothing.test");
+        let after = drawn(&mut v, DeviceKind::Research);
+        assert!(!has_banner(&after), "{after:?}");
+        let held = |texts: &[String]| texts.iter().filter(|t| t.contains("api.test")).count();
+        assert_eq!(held(&after), held(&before), "{after:?}");
+        v.set_mode(TrafficMode::Repeater);
+        assert!(!has_banner(&drawn(&mut v, DeviceKind::Research)));
     }
 }

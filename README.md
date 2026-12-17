@@ -517,7 +517,12 @@ SETTINGS, flow control, priorities and stream ids aren't shown, and the tab says
 **Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
 **Flows** (the table), **Intercept** (with the number waiting, such as "Intercept · 3") and
 **Repeater**, **Findings**, **Map** and **Timeline**, plus **Compare** while a comparison is open
-(see below). In the
+(see below). **Findings**, **Map** and **Timeline** follow the Flows filter: they show only the flows
+that pass it (with the same **All devices** scope; the Timeline's Logcat events are never filtered).
+While a filter is on, a banner at the top of those three views says so, such as "Filter on:
+host:api.example.com · showing 12 of 340 flows". Click the banner (or press Enter on it) to go to
+Flows with the Filters panel open, or click **Clear filter** to show every flow again and stay in the
+view. Intercept, Repeater and Compare are never filtered: held items always show. In the
 Intercept view switch **Intercept** on (the device must be running, and only traffic through the
 proxy can be paused): matching requests then wait in the queue instead of going on, each row saying
 what it is, the app and when it goes on by itself ("→ GET host/path · app · forwards in 1:32", a
