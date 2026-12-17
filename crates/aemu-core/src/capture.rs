@@ -188,7 +188,7 @@ pub(crate) struct InUse {
     pub unknown: Vec<String>,
 }
 
-fn in_use(core: &SharedCore) -> InUse {
+pub(crate) fn in_use(core: &SharedCore) -> InUse {
     let mut u = InUse::default();
     for (id, l) in core.live().iter().filter(|(_, l)| is_active(&l.state)) {
         if let Some(name) = l.capture.as_ref().and_then(|c| c.file_name()) {

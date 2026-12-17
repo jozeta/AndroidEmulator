@@ -226,10 +226,10 @@ pub use workspace::{
     BUNDLE_EXT, CapturePart, DeviceRef, FridaPlanEntry, IdentityRef, MAX_CAPTURE_PARTS,
     MAX_FRIDA_PLAN, MAX_MANIFEST_BYTES as MAX_WORKSPACE_MANIFEST_BYTES, MAX_NOTES_BYTES,
     MAX_SCRIPTS_BYTES, MAX_TRAFFIC_PARTS, MAX_WORKSPACE_NAME, MAX_WORKSPACES, NewWorkspace,
-    StoredWorkspace, TrafficPart, WORKSPACE_FORMAT, WORKSPACE_VERSION, WorkspaceCommand,
-    WorkspaceError, WorkspaceId, WorkspaceManifest, WorkspaceOrigin, WorkspaceProxy,
-    WorkspaceScripts, WorkspaceStore, WorkspaceSummary, check_name as check_workspace_name,
-    is_part_name, is_snapshot_name,
+    NotesText, SaveReport, StoredWorkspace, TrafficPart, UnsavedCounts, WORKSPACE_FORMAT,
+    WORKSPACE_VERSION, WorkspaceCommand, WorkspaceError, WorkspaceId, WorkspaceManifest,
+    WorkspaceOrigin, WorkspaceProxy, WorkspaceScripts, WorkspaceStore, WorkspaceSummary,
+    check_name as check_workspace_name, is_part_name, is_snapshot_name,
 };
 
 /// The read-only SQLite viewer's types (from `aemu-sqlite`): the UI opens a
@@ -580,8 +580,20 @@ pub enum Event {
     /// `cut`: they were cut at `MAX_NOTES_BYTES`.
     WorkspaceNotes {
         id: String,
-        text: String,
+        text: NotesText,
         cut: bool,
+    },
+    /// What a Save of device `device`'s workspace wrote (after
+    /// `WorkspaceCommand::Save`).
+    WorkspaceSaved {
+        device: String,
+        report: SaveReport,
+    },
+    /// What device `device` has that its workspace doesn't hold yet (after
+    /// `FlowsChanged`, at most once a second per device, and after a Save).
+    WorkspaceUnsaved {
+        device: String,
+        counts: UnsavedCounts,
     },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
@@ -773,69 +785,19 @@ pub fn start(paths: AppPaths, repaint: Waker) -> CoreHandle {
 }
 
 /// Starts the core on its own thread with a multi-thread tokio runtime.
-pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> CoreHandle {
+pub fn start_with(paths: AppPaths, repaint: Waker, opts: CoreOptions) -> CoreHandle {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Command>();
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Event>();
-    let frames = FrameStore::default();
-    let emitter = Emitter::new(ev_tx, repaint);
-    let host = Host::current();
-    let (settings, warning) = Settings::load(&paths.settings_file);
-    let knobs = Knobs::from_options(&mut opts);
-    let keys: Arc<dyn KeyStore> = opts
-        .keystore
-        .take()
-        .unwrap_or_else(|| Arc::new(RefusingKeyStore));
-    let sources = opts
-        .sources
-        .take()
-        .unwrap_or_else(default_component_sources);
-    let manager =
-        ComponentManager::new(paths.clone(), host, sources).with_channel_max(settings.channel);
-    let (devices_tx, devices_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (certs_tx, certs_rx) = tokio::sync::mpsc::unbounded_channel();
-    let proxy = proxy::Proxy::new(&paths.tmp, paths.root.join("proxy"));
-    let flows = proxy.shown();
-    let proxy_ports = proxy.bound_ports();
-    let intercept = proxy.hub();
-    let hsts = proxy.hsts_switches();
-    let searches = Arc::clone(&proxy.searches);
-    let findings = Arc::clone(&proxy.findings);
-    let traces = Arc::new(TraceStore::default());
-    let workspaces = WorkspaceStore::new(&paths);
-    let core = Arc::new(Core {
-        paths,
-        host,
-        knobs,
-        settings: Mutex::new(settings.clone()),
-        settings_write: tokio::sync::Mutex::new(()),
-        history_write: tokio::sync::Mutex::new(()),
-        history_queue: Mutex::default(),
-        adb_port_setting: settings.adb_port,
-        adb_port: std::sync::atomic::AtomicU16::new(settings.adb_port),
-        emitter,
-        frames: frames.clone(),
-        live: Mutex::default(),
-        components: tokio::sync::RwLock::new(manager),
-        installs: Mutex::default(),
-        adb: tokio::sync::Mutex::new(None),
-        devices_tx,
-        busy: Mutex::default(),
-        root_lock: tokio::sync::Mutex::new(()),
-        keys,
-        certs: Mutex::new(None),
-        certs_tx,
-        cert_ops: Mutex::default(),
-        chrome_fix: chrome_fix::ChromeFixState::default(),
-        clocks: timeline::ClockCache::default(),
-        apk_cache: Mutex::default(),
-        apk_running: apkscan::run_slots(),
-        proxy,
-        capture_job: Mutex::default(),
-        frida: frida::Frida::default(),
-        traces: Arc::clone(&traces),
-        workspaces,
-        open_workspaces: workspace::OpenWorkspaces::default(),
-    });
+    let (core, devices_rx, certs_rx, warning) =
+        build_core(paths, Emitter::new(ev_tx, repaint), opts);
+    let frames = core.frames.clone();
+    let flows = core.proxy.shown();
+    let proxy_ports = core.proxy.bound_ports();
+    let intercept = core.proxy.hub();
+    let hsts = core.proxy.hsts_switches();
+    let searches = Arc::clone(&core.proxy.searches);
+    let findings = Arc::clone(&core.proxy.findings);
+    let traces = Arc::clone(&core.traces);
     let thread_core = core.clone();
     let thread = match std::thread::Builder::new()
         .name("aemu-core".into())
@@ -861,6 +823,88 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         traces,
         thread,
     }
+}
+
+/// The core's state and the receivers of its device and certificate
+/// workers, and the settings' load warning (nothing runs yet).
+fn build_core(
+    paths: AppPaths,
+    emitter: Emitter,
+    mut opts: CoreOptions,
+) -> (
+    Arc<Core>,
+    tokio::sync::mpsc::UnboundedReceiver<state::DevMsg>,
+    tokio::sync::mpsc::UnboundedReceiver<CertCommand>,
+    Option<String>,
+) {
+    let host = Host::current();
+    let (settings, warning) = Settings::load(&paths.settings_file);
+    let knobs = Knobs::from_options(&mut opts);
+    let keys: Arc<dyn KeyStore> = opts
+        .keystore
+        .take()
+        .unwrap_or_else(|| Arc::new(RefusingKeyStore));
+    let sources = opts
+        .sources
+        .take()
+        .unwrap_or_else(default_component_sources);
+    let manager =
+        ComponentManager::new(paths.clone(), host, sources).with_channel_max(settings.channel);
+    let (devices_tx, devices_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (certs_tx, certs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let proxy = proxy::Proxy::new(&paths.tmp, paths.root.join("proxy"));
+    let traces = Arc::new(TraceStore::default());
+    let workspaces = WorkspaceStore::new(&paths);
+    let core = Arc::new(Core {
+        paths,
+        host,
+        knobs,
+        settings: Mutex::new(settings.clone()),
+        settings_write: tokio::sync::Mutex::new(()),
+        history_write: tokio::sync::Mutex::new(()),
+        history_queue: Mutex::default(),
+        adb_port_setting: settings.adb_port,
+        adb_port: std::sync::atomic::AtomicU16::new(settings.adb_port),
+        emitter,
+        frames: FrameStore::default(),
+        live: Mutex::default(),
+        components: tokio::sync::RwLock::new(manager),
+        installs: Mutex::default(),
+        adb: tokio::sync::Mutex::new(None),
+        devices_tx,
+        busy: Mutex::default(),
+        root_lock: tokio::sync::Mutex::new(()),
+        keys,
+        certs: Mutex::new(None),
+        certs_tx,
+        cert_ops: Mutex::default(),
+        chrome_fix: chrome_fix::ChromeFixState::default(),
+        clocks: timeline::ClockCache::default(),
+        apk_cache: Mutex::default(),
+        apk_running: apkscan::run_slots(),
+        proxy,
+        capture_job: Mutex::default(),
+        frida: frida::Frida::default(),
+        traces,
+        workspaces,
+        open_workspaces: workspace::OpenWorkspaces::default(),
+    });
+    (core, devices_rx, certs_rx, warning)
+}
+
+/// A core for unit tests: nothing runs, no component source, a memory key
+/// store; its events arrive on the receiver.
+#[cfg(test)]
+pub(crate) fn test_core(paths: AppPaths) -> (state::SharedCore, std::sync::mpsc::Receiver<Event>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opts = CoreOptions {
+        sources: Some(Vec::new()),
+        check_accel: false,
+        keystore: Some(Arc::new(aemu_platform::MemoryKeyStore::default())),
+        ..CoreOptions::default()
+    };
+    let (core, _, _, _) = build_core(paths, Emitter::new(tx, Box::new(|_| {})), opts);
+    (core, rx)
 }
 
 fn startup_error(details: String) -> UserError {

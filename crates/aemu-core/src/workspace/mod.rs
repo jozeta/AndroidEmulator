@@ -4,10 +4,12 @@
 //! folders; this module answers the UI's workspace commands.
 
 mod model;
+mod parts;
 mod store;
 
 use std::collections::HashSet;
 use std::fmt;
+use std::path::PathBuf;
 
 use aemu_sdk::UserError;
 use time::OffsetDateTime;
@@ -16,6 +18,8 @@ use crate::Event;
 use crate::state::{Core, SharedCore, uerr};
 
 pub use model::*;
+pub(crate) use parts::flows_changed;
+pub use parts::{SaveReport, UnsavedCounts};
 pub use store::*;
 
 /// A workspace as the library shows it.
@@ -59,11 +63,63 @@ pub enum WorkspaceCommand {
     },
     /// Refused while the workspace is open on a device.
     Delete(String),
-    /// Save the notes (cut at `MAX_NOTES_BYTES`).
+    /// Save the notes (cut at `MAX_NOTES_BYTES`); moves the workspace's
+    /// `updated` (the list is not sent again).
     SetNotes {
         id: String,
         text: String,
     },
+    /// Save device `device`'s new flows, traces and captures into the
+    /// workspace open on it (answered with `Event::WorkspaceSaved`).
+    Save {
+        device: String,
+    },
+    /// Remove part `part` (`t-…` or `c-…`) and its file.
+    RemovePart {
+        id: String,
+        part: String,
+    },
+    /// Add the session file `src` as a traffic part.
+    AddTrafficFile {
+        id: String,
+        src: PathBuf,
+    },
+    /// Show traffic part `part` as the session (answered as Open session
+    /// is, with `Event::SessionLoaded`).
+    OpenTraffic {
+        id: String,
+        part: String,
+    },
+}
+
+/// Notes text in an event: `Debug` shows its length only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NotesText(pub String);
+
+impl fmt::Debug for NotesText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
+}
+
+impl PartialEq<str> for NotesText {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for NotesText {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl std::ops::Deref for NotesText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Lengths only for the texts the user typed.
@@ -79,8 +135,8 @@ impl fmt::Debug for WorkspaceCommand {
             } => f
                 .debug_struct("Create")
                 .field("name", &len(name))
-                .field("device", device)
-                .field("snapshot", snapshot)
+                .field("device", &device.as_deref().map(len))
+                .field("snapshot", &snapshot.as_deref().map(len))
                 .finish(),
             WorkspaceCommand::Rename { id, name } => f
                 .debug_struct("Rename")
@@ -92,6 +148,25 @@ impl fmt::Debug for WorkspaceCommand {
                 .debug_struct("SetNotes")
                 .field("id", &len(id))
                 .field("text", &len(text))
+                .finish(),
+            WorkspaceCommand::Save { device } => f
+                .debug_struct("Save")
+                .field("device", &len(device))
+                .finish(),
+            WorkspaceCommand::RemovePart { id, part } => f
+                .debug_struct("RemovePart")
+                .field("id", &len(id))
+                .field("part", &len(part))
+                .finish(),
+            WorkspaceCommand::AddTrafficFile { id, src } => f
+                .debug_struct("AddTrafficFile")
+                .field("id", &len(id))
+                .field("src", &format!("<{} bytes>", src.as_os_str().len()))
+                .finish(),
+            WorkspaceCommand::OpenTraffic { id, part } => f
+                .debug_struct("OpenTraffic")
+                .field("id", &len(id))
+                .field("part", &len(part))
                 .finish(),
         }
     }
@@ -194,8 +269,47 @@ async fn run(core: &SharedCore, cmd: WorkspaceCommand) -> Result<(), UserError> 
             })
             .await
             .map_err(|e| werr("Couldn't save the notes", &e))?;
-            core.emit(Event::WorkspaceNotes { id, text, cut });
-            // Notes change nothing the list shows.
+            core.emit(Event::WorkspaceNotes {
+                id,
+                text: NotesText(text),
+                cut,
+            });
+            // Only `updated` changed: the list is refreshed when next sent.
+            return Ok(());
+        }
+        WorkspaceCommand::Save { device } => {
+            let report = parts::save_parts(core, &device, aemu_platform::free_space).await?;
+            core.emit(Event::WorkspaceSaved {
+                device: device.clone(),
+                report,
+            });
+            parts::send_unsaved(core, device);
+        }
+        WorkspaceCommand::RemovePart { id, part } => {
+            blocking(core, move |c| {
+                parts::remove_part(&c.workspaces, &parse_id(&id)?, &part)
+            })
+            .await
+            .map_err(|e| werr("Couldn't remove the part", &e))?;
+        }
+        WorkspaceCommand::AddTrafficFile { id, src } => {
+            blocking(core, move |c| {
+                parts::add_traffic_file(&c.workspaces, &parse_id(&id)?, &src, &c.paths.tmp)
+                    .map(drop)
+            })
+            .await
+            .map_err(|e| werr("Couldn't add the traffic recording", &e))?;
+        }
+        WorkspaceCommand::OpenTraffic { id, part } => {
+            let wid = parse_id(&id).map_err(|e| werr("Couldn't open the traffic recording", &e))?;
+            let (file, report, traces) = parts::open_traffic(core, &wid, &part).await?;
+            core.emit(Event::SessionLoaded {
+                file,
+                flows: report.flows,
+                skipped: report.skipped + traces.left_out,
+                traces: traces.traces,
+                trace_lines_skipped: report.trace_lines_skipped + traces.lines_skipped,
+            });
             return Ok(());
         }
     }

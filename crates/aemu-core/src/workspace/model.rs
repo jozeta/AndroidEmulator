@@ -62,6 +62,9 @@ pub enum WorkspaceError {
     NotFound,
     #[error("The workspace could not be read or written: {0}")]
     Io(String),
+    /// Refused, with the reason and the next step.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// A workspace's id: 16 lower-hex digits, also its folder name.
@@ -265,7 +268,7 @@ pub fn is_snapshot_name(name: &str) -> bool {
 }
 
 /// A display string made plain and cut to [`MAX_DISPLAY`] characters.
-fn display(text: &str) -> String {
+pub(crate) fn display(text: &str) -> String {
     sanitize_line(text, false)
         .chars()
         .take(MAX_DISPLAY)

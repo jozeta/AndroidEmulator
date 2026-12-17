@@ -84,12 +84,17 @@ pub(crate) struct OpenLink {
     pub epoch: u64,
     /// The newest flow saved into a part during this open.
     pub saved_through: Option<FlowId>,
+    /// The live store's epoch `saved_through` belongs to (a store cleared
+    /// since has another epoch, and the mark no longer counts).
+    pub saved_epoch: u64,
 }
 
 /// Which workspace is open on which device: at most one each way.
 #[derive(Debug, Default)]
 pub(crate) struct OpenWorkspaces {
     links: Mutex<HashMap<String, OpenLink>>,
+    /// The saves running and the unsaved counts sent (see `parts`).
+    pub(crate) parts: super::parts::PartsState,
 }
 
 impl OpenWorkspaces {
@@ -106,16 +111,28 @@ impl OpenWorkspaces {
     }
 
     /// The link of `device`, if a workspace is open on it.
-    #[allow(dead_code)] // Saving parts (a later task) reads it.
     pub(crate) fn link(&self, device: &str) -> Option<OpenLink> {
         self.links().get(device).cloned()
     }
 
-    /// Opens workspace `id` on `device`; refused (`Busy`) when the device
-    /// has a workspace open or the workspace is open elsewhere. Returns the
-    /// link's epoch.
+    /// The devices with a workspace open.
+    pub(crate) fn devices(&self) -> Vec<String> {
+        self.links().keys().cloned().collect()
+    }
+
+    /// Opens workspace `id` of `store` on `device`; refused (`Busy`) when
+    /// the device has a workspace open, the workspace is open elsewhere, or
+    /// another change of it runs (its turn is held while it opens, so a
+    /// Delete can't remove it meanwhile). Returns the link's epoch.
     #[allow(dead_code)] // Reopening (a later task) opens links.
-    pub(crate) fn open(&self, device: &str, id: &WorkspaceId) -> Result<u64, WorkspaceError> {
+    pub(crate) fn open(
+        &self,
+        store: &WorkspaceStore,
+        device: &str,
+        id: &WorkspaceId,
+    ) -> Result<u64, WorkspaceError> {
+        let _turn = store.lock(id)?;
+        store.folder(id)?;
         let mut links = self.links();
         if links.contains_key(device) {
             return Err(WorkspaceError::Busy(
@@ -134,14 +151,33 @@ impl OpenWorkspaces {
                 id: id.clone(),
                 epoch,
                 saved_through: None,
+                saved_epoch: 0,
             },
         );
         Ok(epoch)
     }
 
+    /// Moves `device`'s mark to `through` in the live store at
+    /// `store_epoch`, if its link is still the one opened at `link_epoch`.
+    pub(crate) fn set_mark(
+        &self,
+        device: &str,
+        link_epoch: u64,
+        store_epoch: u64,
+        through: FlowId,
+    ) {
+        if let Some(l) = self.links().get_mut(device)
+            && l.epoch == link_epoch
+        {
+            l.saved_through = Some(through);
+            l.saved_epoch = store_epoch;
+        }
+    }
+
     /// Ends `device`'s link.
     #[allow(dead_code)] // The device window's close (a later task) ends it.
     pub(crate) fn close(&self, device: &str) -> Option<OpenLink> {
+        self.parts.forget(device);
         self.links().remove(device)
     }
 }
@@ -169,7 +205,7 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
-fn io(e: &std::io::Error) -> WorkspaceError {
+pub(super) fn io(e: &std::io::Error) -> WorkspaceError {
     WorkspaceError::Io(e.kind().to_string())
 }
 
@@ -181,7 +217,7 @@ pub(crate) fn parse_id(text: &str) -> Result<WorkspaceId, WorkspaceError> {
 
 /// Whether `path` is a real folder (not a link). `NotFound` when nothing is
 /// there.
-fn plain_dir(path: &Path) -> Result<(), WorkspaceError> {
+pub(super) fn plain_dir(path: &Path) -> Result<(), WorkspaceError> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(()),
         Ok(_) => Err(WorkspaceError::Io(
@@ -194,7 +230,7 @@ fn plain_dir(path: &Path) -> Result<(), WorkspaceError> {
 
 /// Opens a plain file for reading, never through a link (and never
 /// blocking on a FIFO).
-fn open_plain(path: &Path) -> std::io::Result<std::fs::File> {
+pub(super) fn open_plain(path: &Path) -> std::io::Result<std::fs::File> {
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.is_file() {
         return Err(std::io::Error::other("not a plain file"));
@@ -322,7 +358,7 @@ impl WorkspaceStore {
 
     /// Workspace `id`'s folder, checked: the store folder and it are real
     /// folders, not links.
-    fn folder(&self, id: &WorkspaceId) -> Result<PathBuf, WorkspaceError> {
+    pub(super) fn folder(&self, id: &WorkspaceId) -> Result<PathBuf, WorkspaceError> {
         plain_dir(&self.dir)?;
         let path = self.dir_of(id);
         plain_dir(&path)?;
@@ -387,7 +423,9 @@ impl WorkspaceStore {
         self.write_manifest(m)
     }
 
-    fn write_manifest(&self, m: &WorkspaceManifest) -> Result<(), WorkspaceError> {
+    /// Writes the manifest with `updated` set to now; the caller holds the
+    /// workspace's turn.
+    pub(super) fn write_manifest(&self, m: &WorkspaceManifest) -> Result<(), WorkspaceError> {
         let folder = self.folder(&m.id)?;
         let mut m = m.clone();
         m.updated = OffsetDateTime::now_utc();
@@ -548,12 +586,16 @@ impl WorkspaceStore {
     }
 
     /// Saves the notes, cut at [`MAX_NOTES_BYTES`] on a character
-    /// boundary. Returns whether they were cut.
+    /// boundary, and moves the manifest's `updated` to now (a damaged
+    /// manifest is left as it is). Returns whether they were cut.
     pub fn set_notes(&self, id: &WorkspaceId, text: &str) -> Result<bool, WorkspaceError> {
         let _turn = self.lock(id)?;
         let folder = self.folder(id)?;
         let (kept, cut) = cut_at(text, MAX_NOTES_BYTES);
         write_atomic(&folder, NOTES_FILE, kept.as_bytes())?;
+        if let Ok(m) = self.load(id) {
+            self.write_manifest(&m)?;
+        }
         Ok(cut)
     }
 
@@ -1113,7 +1155,7 @@ mod tests {
         let (_d, _p, store) = setup();
         let m = store.create("Open", plain()).unwrap();
         let open = OpenWorkspaces::default();
-        open.open("research_1", &m.id).unwrap();
+        open.open(&store, "research_1", &m.id).unwrap();
         assert_eq!(open.device_of(&m.id).as_deref(), Some("research_1"));
         assert!(matches!(
             store.delete_closed(&m.id, &open),
@@ -1122,8 +1164,8 @@ mod tests {
         assert!(store.dir_of(&m.id).is_dir());
         // One workspace per device and one device per workspace.
         let other = store.create("Other", plain()).unwrap();
-        assert!(open.open("research_1", &other.id).is_err());
-        assert!(open.open("play_1", &m.id).is_err());
+        assert!(open.open(&store, "research_1", &other.id).is_err());
+        assert!(open.open(&store, "play_1", &m.id).is_err());
         // An operation in progress makes another one wait its turn.
         {
             let _held = store.lock(&m.id).unwrap();
@@ -1244,13 +1286,69 @@ mod tests {
         let cmd = WorkspaceCommand::Create {
             name: "Bank secret".into(),
             device: Some("research_1".into()),
-            snapshot: None,
+            snapshot: Some("clean_boot".into()),
+        };
+        let shown = format!("{cmd:?}");
+        assert!(!shown.contains("Bank"), "{shown}");
+        assert!(!shown.contains("research_1"), "{shown}");
+        assert!(!shown.contains("clean_boot"), "{shown}");
+        let cmd = WorkspaceCommand::AddTrafficFile {
+            id: "0123456789abcdef".into(),
+            src: "/Users/someone/Bank.aemutraffic".into(),
         };
         assert!(!format!("{cmd:?}").contains("Bank"));
+        let cmd = WorkspaceCommand::OpenTraffic {
+            id: "0123456789abcdef".into(),
+            part: "t-20261217-101500".into(),
+        };
+        assert!(!format!("{cmd:?}").contains("t-2026"));
+        // The notes event shows a length, never the text.
+        let event = crate::Event::WorkspaceNotes {
+            id: "0123456789abcdef".into(),
+            text: crate::NotesText("password=hunter2".into()),
+            cut: false,
+        };
+        let shown = format!("{event:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("<16 bytes>"), "{shown}");
         let cmd = WorkspaceCommand::Rename {
             id: "0123456789abcdef".into(),
             name: "Bank secret".into(),
         };
         assert!(!format!("{cmd:?}").contains("Bank"));
+    }
+
+    #[test]
+    fn open_waits_for_the_workspaces_turn() {
+        let (_d, _p, store) = setup();
+        let m = store.create("Turn", plain()).unwrap();
+        let open = OpenWorkspaces::default();
+        {
+            // A Delete (or any change) holds the turn: no open meanwhile.
+            let _held = store.lock(&m.id).unwrap();
+            assert!(matches!(
+                open.open(&store, "research_1", &m.id),
+                Err(WorkspaceError::Busy(_))
+            ));
+        }
+        assert_eq!(open.device_of(&m.id), None);
+        // A deleted workspace can't be opened.
+        store.delete(&m.id).unwrap();
+        assert!(matches!(
+            open.open(&store, "research_1", &m.id),
+            Err(WorkspaceError::NotFound)
+        ));
+        assert_eq!(open.device_of(&m.id), None);
+    }
+
+    #[test]
+    fn set_notes_moves_updated() {
+        let (_d, _p, store) = setup();
+        let m = store.create("Notes", plain()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        store.set_notes(&m.id, "a note").unwrap();
+        let after = store.load(&m.id).unwrap();
+        assert!(after.updated > m.updated, "{} {}", after.updated, m.updated);
+        assert_eq!(after.name, m.name);
     }
 }

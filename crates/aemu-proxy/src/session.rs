@@ -302,6 +302,10 @@ pub enum SessionError {
     BadTraceName,
 }
 
+/// The largest session file read (the caps' `file`): a larger one is
+/// refused before it is opened as a zip.
+pub const MAX_SESSION_FILE: u64 = 4 * 1024 * 1024 * 1024 + 32 * 1024 * 1024 + FILE_SLACK;
+
 /// The caps on a session file. `Default` is the design's values.
 #[derive(Debug, Clone)]
 pub(crate) struct Caps {
@@ -3249,5 +3253,10 @@ mod tests {
             assert!(matches!(err, SessionError::TooLarge(_)), "{i}: {err:?}");
             assert!(!spill.exists(), "{i}");
         }
+    }
+
+    #[test]
+    fn max_session_file_matches_caps() {
+        assert_eq!(MAX_SESSION_FILE, Caps::default().file);
     }
 }

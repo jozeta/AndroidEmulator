@@ -23,7 +23,7 @@ use aemu_proxy::{
     is_attachment_name,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use time::OffsetDateTime;
 
@@ -283,15 +283,36 @@ impl TraceStore {
     /// [`attachments`](Self::attachments) within `cap` bytes.
     pub(crate) fn attachments_within(&self, device: &str, cap: usize) -> (Vec<Attachment>, usize) {
         let names: Vec<String> = self.traces(device).into_iter().map(|m| m.name).collect();
-        build_attachments(&names, cap, |name| {
-            let state = self.lock();
-            let t = state
-                .devices
-                .get(device)?
-                .iter()
-                .find(|t| t.meta.name == name)?;
-            Some((t.meta.clone(), t.events.clone()))
+        build_attachments(&names, cap, |name| self.recorded(device, name))
+    }
+
+    /// [`attachments`](Self::attachments) of the traces of `device` whose
+    /// names are not in `saved` (those a workspace holds already).
+    pub(crate) fn attachments_except(
+        &self,
+        device: &str,
+        saved: &HashSet<String>,
+    ) -> (Vec<Attachment>, usize) {
+        let names: Vec<String> = self
+            .traces(device)
+            .into_iter()
+            .map(|m| m.name)
+            .filter(|n| !saved.contains(n))
+            .collect();
+        build_attachments(&names, MAX_ATTACHMENTS_TOTAL, |name| {
+            self.recorded(device, name)
         })
+    }
+
+    /// A copy of the details and events of `device`'s trace `name`.
+    fn recorded(&self, device: &str, name: &str) -> Option<(TraceMeta, Vec<TraceEvent>)> {
+        let state = self.lock();
+        let t = state
+            .devices
+            .get(device)?
+            .iter()
+            .find(|t| t.meta.name == name)?;
+        Some((t.meta.clone(), t.events.clone()))
     }
 
     /// The open session's traces as attachments, with their origin, when

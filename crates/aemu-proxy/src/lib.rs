@@ -84,8 +84,9 @@ pub use sender::{
 };
 pub use session::{
     Attachment, FlowRecord, LoadReport, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_LINE,
-    MAX_ATTACHMENT_META, MAX_ATTACHMENTS, MAX_ATTACHMENTS_TOTAL, SESSION_FORMAT, SESSION_VERSION,
-    SessionError, is_attachment_name, load_session, save_session, save_session_with,
+    MAX_ATTACHMENT_META, MAX_ATTACHMENTS, MAX_ATTACHMENTS_TOTAL, MAX_SESSION_FILE, SESSION_FORMAT,
+    SESSION_VERSION, SessionError, is_attachment_name, load_session, save_session,
+    save_session_with,
 };
 pub use store::{FlowStore, StoreError};
 pub use tee::tee_body;

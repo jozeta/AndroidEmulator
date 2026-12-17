@@ -2225,6 +2225,7 @@ pub(crate) async fn flows_worker(core: SharedCore) {
     let c = core.clone();
     watch_changes(version, busy, &core.proxy.wake, FLOWS_EVERY, move || {
         c.emit(Event::FlowsChanged);
+        crate::workspace::flows_changed(&c);
     })
     .await;
 }

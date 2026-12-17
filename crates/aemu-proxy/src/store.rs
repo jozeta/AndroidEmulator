@@ -1302,6 +1302,17 @@ impl FlowStore {
             .collect()
     }
 
+    /// The ids of the flows kept from `device`, oldest first.
+    pub fn ids_of_device(&self, device: &str) -> Vec<FlowId> {
+        self.inner
+            .read()
+            .flows
+            .iter()
+            .filter(|(_, f)| f.summary.device == device)
+            .map(|(&id, _)| FlowId(id))
+            .collect()
+    }
+
     /// Flows dropped because the store was full (since the last `clear`).
     pub fn dropped(&self) -> u64 {
         self.inner.read().dropped
@@ -3505,5 +3516,27 @@ mod tests {
         let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
         store.push_ws(FlowId(99), ws_msg(WsDir::ToServer, vec![1]));
         assert_eq!(store.ws_page(FlowId(99), 0, 10), WsPage::default());
+    }
+
+    #[test]
+    fn ids_of_device_filters_and_orders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FlowStore::new(spill_dir(&tmp), StoreLimits::default());
+        let other = |conn| NewFlow {
+            device: "other-device".into(),
+            ..new_flow(conn)
+        };
+        let a = store.begin(new_flow(1), vec![]);
+        let x = store.begin(other(2), vec![]);
+        let b = store.begin(new_flow(3), vec![]);
+        // A later change to `a` doesn't move it.
+        store.respond(a, 200, vec![]);
+        store.finish(a, FlowState::Complete);
+        let c = store.begin(new_flow(4), vec![]);
+        assert_eq!(store.ids_of_device(DEVICE), vec![a, b, c]);
+        assert_eq!(store.ids_of_device("other-device"), vec![x]);
+        assert!(store.ids_of_device("nobody").is_empty());
+        store.clear();
+        assert!(store.ids_of_device(DEVICE).is_empty());
     }
 }
