@@ -2073,7 +2073,9 @@ impl TrafficView {
             | Event::InterceptRefused { .. }
             | Event::InterceptSettings(_) => self.intercept.on_event(device, event),
             Event::RulesState { .. } | Event::RuleTest { .. } => self.rules.on_event(event),
-            Event::RepeaterResult { .. } => self.repeater.on_event(device, event),
+            Event::RepeaterResult { .. } | Event::IntruderProgress { .. } => {
+                self.repeater.on_event(device, event)
+            }
             Event::Captures { .. }
             | Event::CaptureRecorder { .. }
             | Event::CaptureSummary { .. }
@@ -2494,6 +2496,9 @@ impl TrafficView {
             }
             if let Some(view) = self.repeater.take_compare() {
                 self.open_compare(view, TrafficMode::Repeater);
+            }
+            if let Some(p) = self.repeater.take_pick() {
+                self.pick = Some(p);
             }
             self.hand_off(ui, pick);
             return;

@@ -987,6 +987,13 @@ impl DeviceWindow {
             if let Some(pick) = pick {
                 let paths = pickers::run_pick(&pick);
                 let refused = pickers::refusal(&pick, &paths);
+                if let Some((tab, path)) = pickers::payload_file(&pick, &paths) {
+                    lock(&state)
+                        .tools
+                        .traffic
+                        .repeater
+                        .payload_file_chosen(tab, path);
+                }
                 if pick.is_traffic() {
                     lock(&state)
                         .tools

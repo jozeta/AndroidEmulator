@@ -609,6 +609,43 @@ sends"), request bodies up to 1 MiB, responses kept up to 4 MiB (older bodies in
 go past 8 MiB; the flow keeps them). Tabs live in memory only: they are gone when the window closes or
 the app quits, which also cancels their sends.
 
+**Send variations of a request (Intruder-lite).** Only test systems you own or have permission to
+test. In a Repeater tab with a text body, **Attack…** switches the tab to Intruder mode (**Back to
+Repeater** returns). Select a value in the head or the body and click **Add §** to mark it as a
+position (`§42§`); **Clear §** removes every marker, and the toolbar counts the positions (at most
+20, never in the Target field: only the Target names the server, so a payload can't change where the
+request goes).
+
+| Setting | Default | What it does |
+|---|---|---|
+| Attack | Sniper | **Sniper**: one position at a time (each payload in position 1, then in position 2, …; the other positions keep their text), so positions × payloads requests. **Battering ram**: the same payload everywhere, one request per payload |
+| Payloads | List | **List**: one payload per line (blank lines skipped). **Numbers**: from, to and step (1 to 10 by 1). **File**: **Load file…** picks a text file of at most 1 MiB, one payload per line, read when the run starts. At most 10,000 payloads of at most 4,096 characters |
+| Rate | 2 per second | Requests per second, 1 to 10 |
+| At once | 1 | Requests in flight at once, 1 to 4 |
+
+**Start…** checks the plan (a problem shows under it) and asks, every run, in a dialog that names the
+target's `host:port` from the Target field, the request count and the rate ("Send 6 requests to
+api.example.com:443 at 2 per second."; for a file, "up to 10000"), with the box **I own this system or
+have permission to test it**; **Start** stays off until it is ticked, and **Cancel** closes it.
+Nothing is remembered: the next run asks again with the box clear, and the core refuses a run whose
+confirmed host isn't exactly the target. While it runs, a coloured line says "Intruder is sending to
+<host:port> · 120 of 400" with **Stop**; afterwards it says how it ended ("Finished", "Stopped", "The
+target stopped answering" after 20 errors in a row, or "Not started: <reason>"). The results table
+has #, Payload, Status (or Error, Not sent), Length, ms and Anomaly; click a title to sort (rows are
+sorted when they arrive or the sort changes). Anomaly is shown as dots and a number ("●●○ 2"): +2 for a
+status unlike most, +1 for a length off the median by more than 10 % (at least 64 bytes), +1 for a
+time over three times the median, +1 for an error. Click a row to see its first 4 KiB as plain text
+(with the whole body's SHA-256), and **Send to Repeater** (or the row's menu) opens its
+request, with its payload filled in, in a new Repeater tab. A payload with a line break or another
+control character in the head is never sent ("Not sent: invalid header").
+
+Limits: at most 10,000 requests per run, one run per window and two in the whole app, 15 s per
+request; a tab keeps at most 16 MiB of previews (later rows keep none). Requests go through the
+proxy's own connection code (the same refused hosts, upstream proxy and certificate checks as the
+Repeater) and are **not** recorded as flows. Intruder-lite doesn't do cluster-bomb or pitchfork
+attacks, payload processing or encoding, grep-match or extract rules, resource pools, or saved
+attacks; a run ends when its window closes or the app quits, and its results live in the tab only.
+
 **Compare two requests.** In the Flows table choose exactly two rows (⌘/Ctrl-click the second),
 right-click one of them and choose **Compare**; in a Repeater tab, **Compare with previous** (next
 to **Copy as cURL**) compares the response of the send shown with the one before it (both must have

@@ -34,6 +34,10 @@ pub enum Pick {
     /// Where to save the endpoint map of the store at `epoch`, for
     /// `device`'s flows or every device's.
     SaveEndpoints { epoch: u64, device: Option<String> },
+    /// A payload file for Repeater tab `tab`'s Intruder. Only the path goes
+    /// back to the tab; the core reads and checks the file (size, regular
+    /// file) when a run starts.
+    PayloadFile { tab: u64 },
 }
 
 impl Pick {
@@ -88,6 +92,10 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .add_filter("Markdown", &["md"])
             .set_file_name("endpoints.md")
             .save_file()
+            .map(|p| vec![p]),
+        Pick::PayloadFile { .. } => dialog
+            .set_title("Load payload file")
+            .pick_file()
             .map(|p| vec![p]),
     };
     chosen.unwrap_or_default()
@@ -179,6 +187,17 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                 })
             })
             .collect(),
+        // The chosen path goes to the tab (`payload_file`), not to a command.
+        Pick::PayloadFile { .. } => vec![],
+    }
+}
+
+/// The payload file chosen in `pick` for its Repeater tab: the tab and the
+/// path (none: cancelled), or `None` for another picker.
+pub fn payload_file(pick: &Pick, paths: &[PathBuf]) -> Option<(u64, Option<PathBuf>)> {
+    match pick {
+        Pick::PayloadFile { tab } => Some((*tab, paths.first().cloned())),
+        _ => None,
     }
 }
 

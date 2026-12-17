@@ -15,8 +15,10 @@
 use super::compare::{CompareSource, CompareView, ResponseCopy};
 use super::inspector::{is_http_request, is_text, plain_body};
 use super::intercept::{invisible_count, invisible_note};
+use super::intruder::{ATTACK, Intruder, NEEDS_TEXT_BODY};
 use super::rawedit::RawEditor;
 use crate::model::format_bytes;
+use crate::pickers::Pick;
 use crate::theme;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
@@ -152,6 +154,9 @@ pub struct RepeaterTab {
     opened: RepeaterRequest,
     /// "Compare with previous" was clicked (the view opens it).
     compare_asked: bool,
+    /// The tab is in Intruder mode ("Attack…").
+    pub attacking: bool,
+    pub intruder: Intruder,
 }
 
 /// Lengths only: the request may hold credentials.
@@ -164,6 +169,8 @@ impl fmt::Debug for RepeaterTab {
             .field("stored", &self.stored)
             .field("busy", &self.busy)
             .field("history", &self.history.len())
+            .field("attacking", &self.attacking)
+            .field("intruder", &self.intruder)
             .finish_non_exhaustive()
     }
 }
@@ -207,6 +214,8 @@ impl RepeaterTab {
             at: None,
             view: None,
             compare_asked: false,
+            attacking: false,
+            intruder: Intruder::default(),
             opened: RepeaterRequest {
                 target: String::new(),
                 head: String::new(),
@@ -219,10 +228,10 @@ impl RepeaterTab {
         t
     }
 
-    /// Closing asks first: the tab has sends, or a request changed from
-    /// how it opened.
+    /// Closing asks first: the tab has sends or Intruder results, or a
+    /// request changed from how it opened.
     fn asks_before_closing(&self) -> bool {
-        !self.history.is_empty() || self.request() != self.opened
+        !self.history.is_empty() || self.intruder.has_results() || self.request() != self.opened
     }
 
     /// The request as the tab holds it now.
@@ -658,6 +667,11 @@ pub struct RepeaterView {
     compare: Option<CompareView>,
     /// The last send's token (each send has its own).
     sends: u64,
+    /// The highest Intruder run number given to a tab (an older run's late
+    /// events never go to a new run).
+    runs_seen: u64,
+    /// The payload file picker asked for.
+    pick: Option<Pick>,
 }
 
 impl RepeaterView {
@@ -698,6 +712,28 @@ impl RepeaterView {
         self.open = self.tabs.len() - 1;
         self.refusal = None;
         Ok(())
+    }
+
+    /// The picker a tab asked for (once).
+    pub fn take_pick(&mut self) -> Option<Pick> {
+        self.pick.take()
+    }
+
+    /// The payload file chosen for tab `tab` (none: cancelled).
+    pub fn payload_file_chosen(&mut self, tab: u64, path: Option<std::path::PathBuf>) {
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+            t.intruder.file_chosen(path);
+        }
+    }
+
+    /// A new Repeater tab with an Intruder result's request (target, head
+    /// and text body), named after its tab.
+    fn open_expanded(&mut self, name: &str, (target, head, body): (String, String, String)) {
+        let mut tab = RepeaterTab::new(0, truncate(name, NAME_CHARS));
+        tab.target = target;
+        tab.editor.head = head;
+        tab.editor.body = Some(body);
+        let _ = self.add(tab);
     }
 
     /// Opens an empty tab.
@@ -792,6 +828,7 @@ impl RepeaterView {
             return;
         };
         self.tabs[i].cancel(window, out);
+        self.tabs[i].intruder.stop(window, out);
         self.tabs.remove(i);
         if self.open > i || self.open >= self.tabs.len() {
             self.open = self.open.saturating_sub(1);
@@ -807,16 +844,35 @@ impl RepeaterView {
 
     /// A core event for this window (`device`).
     pub fn on_event(&mut self, device: &str, e: &Event) {
-        if let Event::RepeaterResult {
-            window,
-            tab,
-            send_id,
-            result,
-        } = e
-            && window == device
-            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == *tab)
-        {
-            t.answer(*send_id, result);
+        match e {
+            Event::RepeaterResult {
+                window,
+                tab,
+                send_id,
+                result,
+            } if window == device => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == *tab) {
+                    t.answer(*send_id, result);
+                }
+            }
+            // A window runs one attack at a time: a run's events go to the
+            // tab that has its number, a new run's first event (or a
+            // refusal, run 0) to the tab that waits for one.
+            Event::IntruderProgress { window, run, .. } if window == device => {
+                if let Some(t) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| *run != 0 && t.intruder.run_id() == Some(*run))
+                {
+                    t.intruder.on_progress(e);
+                } else if (*run == 0 || *run > self.runs_seen)
+                    && let Some(t) = self.tabs.iter_mut().find(|t| t.intruder.awaiting())
+                {
+                    self.runs_seen = self.runs_seen.max(*run);
+                    t.intruder.on_progress(e);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -833,14 +889,27 @@ impl RepeaterView {
             ui.add(Label::new(RichText::new(NO_TABS).color(theme::palette_of(ui).muted)).wrap());
             return;
         }
-        let Some(t) = self.tabs.get_mut(self.open) else {
+        let open = self.open;
+        let other_runs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .any(|(i, t)| i != open && t.intruder.running());
+        let Some(t) = self.tabs.get_mut(open) else {
             return;
         };
-        if let Some(parts) = tab_ui(ui, window, t, &mut self.sends, out) {
+        if let Some(parts) = tab_ui(ui, window, t, &mut self.sends, other_runs, out) {
             self.curl = Some(parts);
         }
         if std::mem::take(&mut t.compare_asked) {
             self.compare = t.compare_previous();
+        }
+        if t.intruder.take_want_file() {
+            self.pick = Some(Pick::PayloadFile { tab: t.id });
+        }
+        if let Some(request) = t.intruder.take_to_repeater() {
+            let name = format!("{} · result", t.name);
+            self.open_expanded(&name, request);
         }
     }
 
@@ -902,7 +971,7 @@ impl RepeaterView {
                     }
                     continue;
                 }
-                let label = if t.busy {
+                let label = if t.busy || t.intruder.running() {
                     format!("{} …", t.name)
                 } else {
                     t.name.clone()
@@ -970,6 +1039,7 @@ fn tab_ui(
     window: &str,
     t: &mut RepeaterTab,
     sends: &mut u64,
+    other_runs: bool,
     out: &mut Vec<Command>,
 ) -> Option<CurlParts> {
     let p = theme::palette_of(ui);
@@ -984,6 +1054,7 @@ fn tab_ui(
         f == ids.0 || f == RawEditor::head_id(ids.1) || f == RawEditor::body_id(ids.1)
     });
     let shortcut = !t.busy
+        && !t.attacking
         && in_tab
         && ui.input_mut(|i| {
             let alone = i.events.iter().any(|e| {
@@ -1004,7 +1075,9 @@ fn tab_ui(
                 .hint_text(TARGET_HINT)
                 .desired_width(width),
         );
-        if t.busy {
+        if t.attacking {
+            // Intruder mode: its own Start… below.
+        } else if t.busy {
             if ui
                 .button("Cancel")
                 .on_hover_text("Stop waiting (the server may have received it)")
@@ -1030,24 +1103,47 @@ fn tab_ui(
     if let Some(line) = host_mismatch(target, &t.editor.head) {
         ui.add(Label::new(RichText::new(line).color(p.warn_text).small()).wrap());
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.add_enabled(
-            !t.busy,
-            egui::Checkbox::new(&mut t.update_length, "Update Content-Length"),
-        )
-        .on_hover_text("Set Content-Length to the body's length when sending");
-        ui.label("Timeout");
-        ui.add_enabled(
-            !t.busy,
-            egui::DragValue::new(&mut t.timeout_secs)
-                .range(1..=MAX_TIMEOUT)
-                .suffix(" s"),
-        );
-    });
+    if t.attacking {
+        if t.intruder.toolbar_ui(ui, &mut t.editor, ids.1) {
+            t.attacking = false;
+        }
+    } else {
+        let mut attack = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled(
+                !t.busy,
+                egui::Checkbox::new(&mut t.update_length, "Update Content-Length"),
+            )
+            .on_hover_text("Set Content-Length to the body's length when sending");
+            ui.label("Timeout");
+            ui.add_enabled(
+                !t.busy,
+                egui::DragValue::new(&mut t.timeout_secs)
+                    .range(1..=MAX_TIMEOUT)
+                    .suffix(" s"),
+            );
+            let can_attack = !t.busy && t.stored.is_none();
+            if ui
+                .add_enabled(can_attack, Button::new(ATTACK))
+                .on_hover_text("Intruder-lite: send variations of this request")
+                .clicked()
+            {
+                attack = true;
+            }
+            if t.stored.is_some() {
+                muted(ui, NEEDS_TEXT_BODY);
+            }
+        });
+        if attack {
+            t.attacking = true;
+        }
+    }
     ui.add_space(2.0);
-    // The request takes the upper part, the response the rest.
+    // The request takes the upper part, the response (or the attack) the
+    // rest.
     let room = ui.available_height();
-    let request_height = (room * 0.42).max(80.0);
+    let share = if t.attacking { 0.3 } else { 0.42 };
+    let request_height = (room * share).max(80.0);
     let mut text_body = false;
     ScrollArea::vertical()
         .id_salt(("repeater-request", window, t.id))
@@ -1077,6 +1173,12 @@ fn tab_ui(
         t.use_text_body();
     }
     ui.separator();
+    if t.attacking {
+        let body = t.editor.body.clone().unwrap_or_default();
+        let request = (t.target.as_str(), t.editor.head.as_str(), body.as_str());
+        t.intruder.ui(ui, (window, t.id), request, other_runs, out);
+        return None;
+    }
     let curl = response_ui(ui, window, t);
     if cancel {
         t.cancel(window, out);

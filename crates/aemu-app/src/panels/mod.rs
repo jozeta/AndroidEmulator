@@ -27,6 +27,7 @@ pub mod highlight;
 pub mod imagepreview;
 pub mod inspector;
 pub mod intercept;
+pub mod intruder;
 pub mod keys;
 pub mod lines;
 pub mod listnav;
