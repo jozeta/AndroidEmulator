@@ -266,9 +266,14 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
                 runs::unpin(&c, &device, package).await.map(|_| ())
             }
             FridaCommand::StopRun { device, run } => runs::stop_run(&c, &device, run),
-            FridaCommand::Trace { .. } => {
-                Err(uerr("This Frida action isn't available yet", "", ""))
-            }
+            FridaCommand::Trace {
+                device,
+                package,
+                presets,
+                spawn,
+            } => runs::trace(&c, &device, package, presets, spawn)
+                .await
+                .map(|_| ()),
         };
         if let Err(e) = result {
             c.device_error(&device, e);

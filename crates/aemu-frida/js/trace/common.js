@@ -299,7 +299,9 @@ export function hookWhenLoaded (specs, onDone) {
   round();
 }
 
-// Installs the chosen presets, each on its own.
+// Installs the chosen presets, each on its own, then reports once that the
+// script runs (the host then takes a later error for a hook's, not for
+// Frida failing to start the script).
 export function start (presets) {
   for (const install of presets) {
     try {
@@ -308,4 +310,5 @@ export function start (presets) {
       // One preset failing leaves the others running.
     }
   }
+  sendReport({ kind: 'ready' });
 }

@@ -76,7 +76,20 @@ fn send_event_parses_unpin_ready() {
         parse_inject_line(&send(r#"{"aemu":1,"kind":"dropped","n":17}"#)),
         InjectLine::Event(ScriptEvent::Dropped(17))
     );
+    // The trace script's load report (extra fields are ignored).
+    for ready in [
+        r#"{"aemu":1,"kind":"ready"}"#,
+        r#"{"aemu":1,"kind":"ready","x":2}"#,
+    ] {
+        assert_eq!(
+            parse_inject_line(&send(ready)),
+            InjectLine::Event(ScriptEvent::Ready),
+            "{ready}"
+        );
+    }
     for bad in [
+        r#"{"aemu":2,"kind":"ready"}"#,
+        r#"{"kind":"ready"}"#,
         r#"{"aemu":1,"kind":"dropped","n":-1}"#,
         r#"{"aemu":1,"kind":"dropped"}"#,
         r#"{"aemu":1,"kind":"unpin","hooked":"x","missing":[]}"#,

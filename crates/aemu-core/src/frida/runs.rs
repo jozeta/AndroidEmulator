@@ -364,26 +364,23 @@ pub(crate) fn unpin_started(
     })
 }
 
-/// Unpin and restart: `package` must be installed; an active run of it is
-/// stopped first, the app is force-stopped, then it is spawned with our
-/// certificate-pinning bypass.
-pub(crate) async fn unpin(
-    core: &SharedCore,
-    device: &str,
-    package: String,
-) -> Result<RunId, UserError> {
-    supported(core, device)?;
-    if !aemu_adb::valid_package_name(&package) {
-        return Err(uerr(
+fn check_package(package: &str) -> Result<(), UserError> {
+    if aemu_adb::valid_package_name(package) {
+        Ok(())
+    } else {
+        Err(uerr(
             "Not a valid package name",
             "Check the app's package name.",
             "",
-        ));
+        ))
     }
-    let t = crate::tools::target(core, device).await?;
+}
+
+/// Refuses a package that isn't installed on the device.
+async fn check_installed(t: &Target, package: &str) -> Result<(), UserError> {
     let paths = t
         .adb
-        .apk_paths(&t.serial, &package)
+        .apk_paths(&t.serial, package)
         .await
         .map_err(|e| super::adb_failed("Couldn't check the app", e))?;
     if paths.is_empty() {
@@ -393,12 +390,141 @@ pub(crate) async fn unpin(
             "",
         ));
     }
+    Ok(())
+}
+
+/// Unpin and restart: `package` must be installed; an active run of it is
+/// stopped first, the app is force-stopped, then it is spawned with our
+/// certificate-pinning bypass.
+pub(crate) async fn unpin(
+    core: &SharedCore,
+    device: &str,
+    package: String,
+) -> Result<RunId, UserError> {
+    supported(core, device)?;
+    check_package(&package)?;
+    let t = crate::tools::target(core, device).await?;
+    check_installed(&t, &package).await?;
     // The slot first (this also tells a run of the app to stop, and
     // refuses a second Unpin of it), then the old run's end, then the
     // app's force-stop: a refused or cancelled Unpin never touches the app.
-    let (run, mut stop_rx, generation) = reserve(core, device, &package, RunKind::Unpin, true)?;
-    emit_update(core, device, run, RunUpdate::State(RunState::Starting));
+    let reserved = reserve(core, device, &package, RunKind::Unpin, true)?;
+    emit_update(
+        core,
+        device,
+        reserved.0,
+        RunUpdate::State(RunState::Starting),
+    );
     emit_view(core, device).await;
+    spawn_reserved(
+        core,
+        device,
+        &t,
+        reserved,
+        package,
+        aemu_frida::unpin_bundle(),
+    )
+    .await
+}
+
+/// Records API calls of `package` with the trace presets `presets`
+/// (`RunKind::Trace`). With `spawn` the installed app is force-stopped and
+/// spawned (reserved first, as Unpin: a refusal never touches the app);
+/// otherwise Frida attaches to its running process (`pidof`). A Trace never
+/// replaces another run of the app: it is refused while one is active.
+pub(crate) async fn trace(
+    core: &SharedCore,
+    device: &str,
+    package: String,
+    presets: Vec<Preset>,
+    spawn: bool,
+) -> Result<RunId, UserError> {
+    supported(core, device)?;
+    check_package(&package)?;
+    let presets = crate::traces::chosen(&presets);
+    if presets.is_empty() {
+        return Err(uerr(
+            "Choose at least one preset to trace",
+            "Pick what to record, then start again.",
+            "",
+        ));
+    }
+    let script = aemu_frida::trace_bundle(&presets);
+    let kind = RunKind::Trace(presets);
+    let t = crate::tools::target(core, device).await?;
+    if !spawn {
+        let pid = app_pid(&t, &package).await?;
+        return start_run(core, device, package, InjectTarget::Pid(pid), script, kind).await;
+    }
+    check_installed(&t, &package).await?;
+    let reserved = reserve(core, device, &package, kind, false)?;
+    emit_update(
+        core,
+        device,
+        reserved.0,
+        RunUpdate::State(RunState::Starting),
+    );
+    emit_view(core, device).await;
+    spawn_reserved(core, device, &t, reserved, package, script).await
+}
+
+/// The pid of `package`'s running process, from `pidof` (exactly one
+/// process of that name; the output is the device's, so it is read
+/// strictly).
+async fn app_pid(t: &Target, package: &str) -> Result<u32, UserError> {
+    let not_running = || {
+        uerr(
+            "The app isn't running",
+            "Open the app first, or trace it from its start.",
+            "",
+        )
+    };
+    let out = match t.adb.shell(&t.serial, &["pidof", package]).await {
+        Ok(out) => out,
+        // `pidof` exits with 1 when no process has the name.
+        Err(aemu_adb::AdbError::Failed {
+            code: Some(1),
+            stderr,
+        }) if stderr.is_empty() => return Err(not_running()),
+        Err(e) => return Err(super::adb_failed("Couldn't check the app", e)),
+    };
+    let mut words = out.split_whitespace();
+    let Some(first) = words.next() else {
+        return Err(not_running());
+    };
+    if words.next().is_some() {
+        return Err(uerr(
+            "The app runs in more than one process of that name",
+            "Trace it from its start instead.",
+            "",
+        ));
+    }
+    match first.parse::<u32>() {
+        Ok(pid) if pid > 0 && first.bytes().all(|b| b.is_ascii_digit()) => Ok(pid),
+        _ => Err(uerr(
+            "The app's process couldn't be found",
+            "Try again, or trace it from its start.",
+            "",
+        )),
+    }
+}
+
+/// A run reserved (and announced) by [`reserve`]: its id, end receiver and
+/// device generation.
+type Reserved = (RunId, oneshot::Receiver<End>, u64);
+
+/// After the reserve: waits for a replaced run of `package` to end, force-
+/// stops the app, then spawns it with `script`. A cancel or a failure ends
+/// the reserved run first.
+async fn spawn_reserved(
+    core: &SharedCore,
+    device: &str,
+    t: &Target,
+    reserved: Reserved,
+    package: String,
+    script: String,
+) -> Result<RunId, UserError> {
+    let (run, mut stop_rx, generation) = reserved;
     let deadline = Instant::now() + REPLACE_WAIT;
     loop {
         if let Some(o) = aborted(core, device, generation, &mut stop_rx) {
@@ -436,7 +562,7 @@ pub(crate) async fn unpin(
         run,
         stop_rx,
         InjectTarget::Spawn(package),
-        aemu_frida::unpin_bundle(),
+        script,
     )
     .await
 }
@@ -469,7 +595,6 @@ fn aborted(
 /// `aemu-fi` was started (or the run was ended by an exit hook meanwhile);
 /// a run that couldn't start ends with "Frida couldn't start: …" and the
 /// error is returned.
-#[expect(dead_code, reason = "Trace runs (T14) start through it")]
 pub(crate) async fn start_run(
     core: &SharedCore,
     device: &str,
@@ -479,13 +604,7 @@ pub(crate) async fn start_run(
     kind: RunKind,
 ) -> Result<RunId, UserError> {
     supported(core, device)?;
-    if !aemu_adb::valid_package_name(&package) {
-        return Err(uerr(
-            "Not a valid package name",
-            "Check the app's package name.",
-            "",
-        ));
-    }
+    check_package(&package)?;
     let (run, stop_rx, _) = reserve(core, device, &package, kind, false)?;
     emit_update(core, device, run, RunUpdate::State(RunState::Starting));
     emit_view(core, device).await;
@@ -504,11 +623,19 @@ async fn start_reserved(
     let prepared = prepare(core, device, run, &target, &script, &mut stop_rx).await;
     match prepared {
         Ok(Prepared::Started { t, stream, restart }) => {
+            let mut trace = None;
             with_run(core, device, run, |r| {
                 if r.view.state == RunState::Starting {
                     r.view.state = RunState::Running;
                 }
+                if let RunKind::Trace(presets) = &r.view.kind {
+                    trace = Some((r.view.package.clone(), presets.clone(), r.view.started));
+                }
             });
+            // A trace run's store entry exists before its first event.
+            if let Some((package, presets, started)) = trace {
+                core.traces.begin(device, run, &package, &presets, started);
+            }
             emit_update(core, device, run, RunUpdate::State(RunState::Running));
             emit_view(core, device).await;
             let (c, d) = (core.clone(), device.to_owned());
@@ -715,6 +842,7 @@ async fn finish(core: &SharedCore, device: &str, run: RunId, text: String) {
         r.view.state = RunState::Ended(text.clone());
         r.stop = None;
     });
+    core.traces.end(device, run);
     emit_update(core, device, run, RunUpdate::State(RunState::Ended(text)));
     emit_view(core, device).await;
 }
@@ -904,6 +1032,9 @@ impl Pump {
                 }
             }
             ScriptEvent::Dropped(n) => self.drop_some(n),
+            // The trace script loaded: `seen_event` is set, so later errors
+            // are a hook's and don't end the run.
+            ScriptEvent::Ready => {}
         }
     }
 
@@ -912,10 +1043,12 @@ impl Pump {
     fn flush(&mut self, core: &SharedCore, device: &str, run: RunId) {
         if !self.batch.is_empty() {
             let batch = std::mem::take(&mut self.batch);
+            core.traces.push(device, run, &batch);
             emit_update(core, device, run, RunUpdate::Trace(batch));
         }
         if self.dropped != self.dropped_sent {
             self.dropped_sent = self.dropped;
+            core.traces.run_dropped(device, run, self.dropped);
             emit_update(core, device, run, RunUpdate::Dropped(self.dropped));
         }
         if self.dirty {

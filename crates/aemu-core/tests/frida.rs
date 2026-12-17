@@ -43,6 +43,12 @@ mod frida {
                 r#"for a; do p=$a; done
 if [ -f '{d}'/"missing-$p" ]; then :; else echo "package:/data/app/$p/base.apk"; fi"#
             )),
+            // `pidof <pkg>`: the contents of `pid-<pkg>`, else exit 1
+            // (not running), as `pidof` does.
+            AdbRule::ok("*\"'pidof'\"*", "").then(&format!(
+                r#"for a; do p=$a; done
+if [ -f '{d}'/"pid-$p" ]; then cat '{d}'/"pid-$p"; else exit 1; fi"#
+            )),
             // `am force-stop <pkg>`.
             AdbRule::ok("*\"'am' 'force-stop'\"*", "")
                 .then(&format!(r#"for a; do p=$a; done; echo "$p" >> '{d}/force-stops'"#)),
@@ -739,8 +745,39 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
         /// Starts an unpin run of `package` and waits until it runs and a
         /// view lists it.
         fn run_started(h: &mut Harness, id: &str, package: &str) -> RunId {
+            started_by(h, id, package, |h| unpin(h, id, package))
+        }
+
+        fn trace(h: &mut Harness, id: &str, package: &str, presets: &[Preset], spawn: bool) {
+            h.send(Command::Frida(FridaCommand::Trace {
+                device: id.to_owned(),
+                package: package.to_owned(),
+                presets: presets.to_vec(),
+                spawn,
+            }));
+        }
+
+        /// Starts a trace run of `package` and waits until it runs.
+        fn trace_started(
+            h: &mut Harness,
+            id: &str,
+            package: &str,
+            presets: &[Preset],
+            spawn: bool,
+        ) -> RunId {
+            started_by(h, id, package, |h| trace(h, id, package, presets, spawn))
+        }
+
+        /// Sends what `start` sends and waits until a run of `package`
+        /// runs and a view lists it.
+        fn started_by(
+            h: &mut Harness,
+            id: &str,
+            package: &str,
+            start: impl FnOnce(&mut Harness),
+        ) -> RunId {
             let before = h.seen.len();
-            unpin(h, id, package);
+            start(h);
             let deadline = Instant::now() + WAIT;
             loop {
                 let found = h.seen.iter().skip(before).find_map(|e| match e {
@@ -1278,9 +1315,14 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
                 .unwrap();
             });
             let run = run_started(&mut h, &id, PKG);
-            let v = wait_view(&mut h, &id, |v| {
-                v.runs.iter().any(|r| r.run == run && !r.hooked.is_empty())
-            });
+            // (The view may have arrived while `run_started` waited.)
+            let want = id.clone();
+            let Event::Frida { view: v, .. } = seen_or_wait(&mut h, "the hooked view", |e| {
+                matches!(e, Event::Frida { device, view } if *device == want
+                    && view.runs.iter().any(|r| r.run == run && !r.hooked.is_empty()))
+            }) else {
+                unreachable!()
+            };
             let r = v.runs.iter().find(|r| r.run == run).unwrap();
             assert_eq!(r.hooked, ["okhttp3.CertificatePinner", "TrustManagerImpl"]);
             assert_eq!(r.missing, ["TrustKit"]);
@@ -1547,6 +1589,185 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
                 .status()
                 .unwrap();
             assert_eq!(ended_of(&mut h, &id, run), "The device stopped");
+        }
+
+        const READY: &str = r#"{"type":"send","payload":{"aemu":1,"kind":"ready"}}"#;
+
+        #[test]
+        fn trace_spawn_force_stops_first() {
+            let (mut h, id, dev) = frida_device(|dev| {
+                let mut out = String::new();
+                for n in 0..3 {
+                    out.push_str(&trace_line(n));
+                    out.push('\n');
+                }
+                std::fs::write(dev.join("inject-out"), out).unwrap();
+            });
+            let presets = [Preset::Prefs, Preset::Crypto];
+            let run = trace_started(&mut h, &id, PKG, &presets, true);
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            assert_eq!(
+                wait_lines(&dev, "injects", 1),
+                [format!("{} -f {PKG}", run.0)]
+            );
+            let adb = adb_text(&h);
+            let stop = adb.find("'am' 'force-stop'").unwrap();
+            let inject = adb
+                .find("# shellcheck shell=sh\n# aemu-frida inject wrapper")
+                .unwrap();
+            assert!(stop < inject);
+            // The trace bundle of the chosen presets was pushed.
+            assert_eq!(
+                std::fs::read_to_string(dev.join(format!("{}.js", run.0))).unwrap(),
+                aemu_frida::trace_bundle(&presets)
+            );
+            assert_eq!(
+                run_view(&h, &id, run).kind,
+                RunKind::Trace(vec![Preset::Crypto, Preset::Prefs])
+            );
+            // The trace is in the store, its events too.
+            let traces = h.handle().traces();
+            let deadline = Instant::now() + WAIT;
+            while traces.traces(&id).first().is_none_or(|m| m.events < 3) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the events never reached the store"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let metas = traces.traces(&id);
+            assert_eq!(metas.len(), 1);
+            let m = &metas[0];
+            assert_eq!((m.package.as_str(), m.device.as_str()), (PKG, id.as_str()));
+            assert_eq!(m.presets, [Preset::Crypto, Preset::Prefs]);
+            assert!(
+                m.name.starts_with("com-example-app-crypto-prefs-"),
+                "{}",
+                m.name
+            );
+            let page = traces.trace_page(&id, &m.name, 1, 10);
+            assert_eq!(page.len(), 2);
+            assert_eq!(page[0].args, ["AES/GCM", "1"]);
+            // A package that isn't installed is refused before any stop.
+            std::fs::write(dev.join("missing-com.example.gone"), "").unwrap();
+            trace(&mut h, &id, "com.example.gone", &[Preset::File], true);
+            device_error(&mut h, &id, "That app isn't installed");
+            h.drain(Duration::from_millis(200));
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            // No preset: nothing to trace.
+            trace(&mut h, &id, "com.example.other", &[], true);
+            device_error(&mut h, &id, "preset");
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+        }
+
+        #[test]
+        fn trace_attach_needs_a_running_app() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            trace(&mut h, &id, PKG, &[Preset::Network], false);
+            let e = device_error(&mut h, &id, "The app isn't running");
+            assert_eq!(e.title, "The app isn't running");
+            h.drain(Duration::from_millis(200));
+            assert!(lines(&dev, "pushes").is_empty());
+            assert!(lines(&dev, "injects").is_empty());
+            // Running: attached to its pid, never force-stopped.
+            std::fs::write(dev.join(format!("pid-{PKG}")), "4321\n").unwrap();
+            let run = trace_started(&mut h, &id, PKG, &[Preset::Network], false);
+            assert_eq!(
+                wait_lines(&dev, "injects", 1),
+                [format!("{} -p 4321", run.0)]
+            );
+            assert!(lines(&dev, "force-stops").is_empty());
+            // Hostile or ambiguous answers are refused.
+            for (pkg, answer) in [
+                ("com.example.two", "4321 4322\n"),
+                ("com.example.junk", "12ab\n"),
+                ("com.example.zero", "0\n"),
+            ] {
+                std::fs::write(dev.join(format!("pid-{pkg}")), answer).unwrap();
+                trace(&mut h, &id, pkg, &[Preset::Network], false);
+                device_error(&mut h, &id, "The app");
+            }
+            h.drain(Duration::from_millis(200));
+            assert_eq!(lines(&dev, "injects").len(), 1);
+        }
+
+        #[test]
+        fn trace_error_before_first_call_does_not_end_after_ready() {
+            let (mut h, id, _dev) = frida_device(|dev| {
+                let out = format!(
+                    "{READY}\n{}\n{}\n",
+                    r#"{"type":"error","description":"TypeError: not a function"}"#,
+                    trace_line(5)
+                );
+                std::fs::write(dev.join("inject-out"), out).unwrap();
+            });
+            let run = trace_started(&mut h, &id, PKG, &[Preset::Crypto], true);
+            wait_run(
+                &mut h,
+                &id,
+                "the script error",
+                |u| matches!(u, RunUpdate::ScriptError(t) if t == "TypeError: not a function"),
+            );
+            wait_run(&mut h, &id, "the trace", |u| {
+                matches!(u, RunUpdate::Trace(_))
+            });
+            h.drain(Duration::from_millis(200));
+            h.send(Command::Frida(FridaCommand::CheckServer(id.clone())));
+            wait_view(&mut h, &id, |_| true);
+            let v = run_view(&h, &id, run);
+            assert_eq!(v.state, FridaRunState::Running);
+            assert_eq!((v.errors, v.events), (1, 1));
+        }
+
+        #[test]
+        fn trace_for_a_package_with_an_active_run_is_refused() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let unpinned = run_started(&mut h, &id, PKG);
+            trace(&mut h, &id, PKG, &[Preset::Crypto], true);
+            let e = device_error(&mut h, &id, "already has a Frida run");
+            assert_eq!(e.title, "This app already has a Frida run");
+            h.drain(Duration::from_millis(300));
+            // Refused before the app was touched; the Unpin run goes on.
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+            assert_eq!(lines(&dev, "injects").len(), 1);
+            assert_eq!(run_view(&h, &id, unpinned).state, FridaRunState::Running);
+            // A Trace run refuses a second Trace too.
+            std::fs::write(dev.join("pid-com.example.other"), "99\n").unwrap();
+            trace_started(&mut h, &id, "com.example.other", &[Preset::File], false);
+            trace(&mut h, &id, "com.example.other", &[Preset::File], true);
+            device_error(&mut h, &id, "already has a Frida run");
+            h.drain(Duration::from_millis(200));
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+        }
+
+        #[test]
+        fn refused_trace_never_force_stops() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            for n in 0..MAX_RUNS_PER_DEVICE {
+                run_started(&mut h, &id, &format!("com.example.app{n}"));
+            }
+            trace(&mut h, &id, "com.example.fifth", &[Preset::Crypto], true);
+            device_error(&mut h, &id, "Frida runs");
+            h.drain(Duration::from_millis(300));
+            let stops = lines(&dev, "force-stops");
+            assert_eq!(stops.len(), 4, "{stops:?}");
+            assert!(!stops.contains(&"com.example.fifth".to_owned()));
+            // No trace was recorded for it.
+            assert!(h.handle().traces().traces(&id).is_empty());
+        }
+
+        #[test]
+        fn unpin_replaces_an_active_trace_run() {
+            let (mut h, id, dev) = frida_device(|_| {});
+            let traced = trace_started(&mut h, &id, PKG, &[Preset::Crypto], true);
+            let unpinned = run_started(&mut h, &id, PKG);
+            assert_eq!(ended_of(&mut h, &id, traced), "Stopped");
+            assert!(lines(&dev, "run-stops").contains(&traced.0.to_string()));
+            assert_eq!(lines(&dev, "force-stops"), [PKG, PKG]);
+            let v = run_view(&h, &id, unpinned);
+            assert_eq!((v.state, v.kind), (FridaRunState::Running, RunKind::Unpin));
+            // The ended trace stays in the store.
+            assert_eq!(h.handle().traces().traces(&id).len(), 1);
         }
     }
 }

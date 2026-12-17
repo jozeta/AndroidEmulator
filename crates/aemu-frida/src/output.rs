@@ -55,6 +55,9 @@ pub enum ScriptEvent {
         host: Option<String>,
     },
     Trace(TraceEvent),
+    /// The trace script loaded and installed its presets (sent once, at
+    /// load): Frida started it, so a later error is a hook's, not Frida's.
+    Ready,
     /// The script dropped this many events over its rate.
     Dropped(u64),
 }
@@ -164,6 +167,7 @@ fn event(payload: &Value) -> Option<ScriptEvent> {
             },
         }),
         "dropped" => Some(ScriptEvent::Dropped(p.get("n")?.as_u64()?)),
+        "ready" => Some(ScriptEvent::Ready),
         "trace" => trace(p).map(ScriptEvent::Trace),
         _ => None,
     }

@@ -454,6 +454,8 @@ pub(crate) struct Core {
     /// Frida per device: our servers (their tokens), verified binaries and
     /// runs.
     pub(crate) frida: crate::frida::Frida,
+    /// The Frida trace runs' recorded calls (shared with the UI's handle).
+    pub(crate) traces: Arc<crate::TraceStore>,
 }
 
 impl Core {

@@ -653,6 +653,11 @@ fn script_events_parse_on_the_host() {
         parse_inject_line(&dropped),
         InjectLine::Event(ScriptEvent::Dropped(37))
     );
+    let ready = sent(r#"{"aemu":1,"kind":"ready"}"#);
+    assert_eq!(
+        parse_inject_line(&ready),
+        InjectLine::Event(ScriptEvent::Ready)
+    );
 
     // The scripts send these kinds and fields.
     let unpin_js = script("unpin.js");
@@ -797,6 +802,29 @@ fn prefs_booleans_stay_booleans() {
     let prefs = strip_comments(&script("trace/prefs.js"));
     assert!(prefs.contains("traced(P, PREFS, 'contains', keyOnly, bool)"));
     assert!(prefs.contains("traced(P, EDITOR, 'commit', none, bool)"));
+}
+
+#[test]
+fn trace_start_reports_ready_after_installing_presets() {
+    // `start` (the trace bundle's entry calls it at load) sends one `ready`
+    // outside the rate cap once every preset was installed, so a hook's
+    // later error isn't taken for Frida failing to start the script.
+    let common = strip_comments(&script("trace/common.js"));
+    let body = common
+        .split("export function start (presets) {")
+        .nth(1)
+        .unwrap_or_default();
+    let install = body.find("install();").unwrap_or(usize::MAX);
+    let ready = body
+        .find("sendReport({ kind: 'ready' });")
+        .unwrap_or_default();
+    assert!(install < ready, "start must report ready after installing");
+    // The entry calls start once, and unpin.js never sends ready.
+    let pkg = trace_bundle(&[Preset::File]);
+    let assets = check_package(&pkg, "/trace/main.js");
+    let main = assets.first().map(|a| a.data.as_str()).unwrap_or_default();
+    assert_eq!(main.matches("start([").count(), 1);
+    assert!(!script("unpin.js").contains("'ready'"));
 }
 
 #[test]

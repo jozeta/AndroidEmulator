@@ -44,6 +44,7 @@ mod sweep;
 mod technology;
 mod timeline;
 mod tools;
+mod traces;
 mod ui_state;
 mod uidmap;
 mod view;
@@ -202,6 +203,10 @@ pub use tools::{
     ShellId, ToolCommand, ToolUpdate, backup_key, format_threadtime, keys, log_too_big,
     parse_grep_hits, protected_path, same_place, valid_app_op, valid_entry_name,
     valid_package_name, valid_permission,
+};
+pub use traces::{
+    MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, TRACE_NAME_MAX, TraceMeta, TraceStore,
+    trace_query,
 };
 pub use ui_state::{
     AppsUi, DeviceUiState, FilesUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,
@@ -639,6 +644,7 @@ pub struct CoreHandle {
     hsts: aemu_proxy::HstsSwitches,
     searches: Arc<flowsearch::Searches>,
     findings: Arc<findings::Findings>,
+    traces: Arc<TraceStore>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -689,6 +695,12 @@ impl CoreHandle {
     /// one [`flows`](Self::flows) gives.
     pub fn findings(&self) -> Arc<FindingsSnapshot> {
         self.findings.snapshot()
+    }
+
+    /// The Frida trace runs' recorded calls, per device (pull them after
+    /// `RunUpdate::Trace` events). Their text is untrusted: plain text only.
+    pub fn traces(&self) -> Arc<TraceStore> {
+        Arc::clone(&self.traces)
     }
 
     /// Whether Remove HSTS is on for device `device` now.
@@ -754,6 +766,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let hsts = proxy.hsts_switches();
     let searches = Arc::clone(&proxy.searches);
     let findings = Arc::clone(&proxy.findings);
+    let traces = Arc::new(TraceStore::default());
     let core = Arc::new(Core {
         paths,
         host,
@@ -784,6 +797,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         proxy,
         capture_job: Mutex::default(),
         frida: frida::Frida::default(),
+        traces: Arc::clone(&traces),
     });
     let thread_core = core.clone();
     let thread = match std::thread::Builder::new()
@@ -807,6 +821,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         hsts,
         searches,
         findings,
+        traces,
         thread,
     }
 }
