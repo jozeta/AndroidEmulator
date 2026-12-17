@@ -130,15 +130,28 @@ impl NetworkSecurityConfig {
     /// `parse_nsc`; `domains` changed afterwards isn't seen.
     pub fn rules_for(&self, host: &str) -> (&DomainRules, Option<&PinSet>) {
         match self.config_for(host) {
-            Some((c, _)) => (&c.rules, c.pins.as_ref()),
+            Some(c) => (&c.rules, c.pins.as_ref()),
             None => (&self.base, None),
         }
     }
 
-    /// The `domain-config` `rules_for` uses for `host`, and whether the
-    /// matching entry includes subdomains (an exact entry's own flag; a
-    /// parent match always does). `None`: the base.
-    pub fn config_for(&self, host: &str) -> Option<(&DomainConfig, bool)> {
+    /// The `domain-config` `rules_for` uses for `host`; `None`: the base.
+    pub fn config_for(&self, host: &str) -> Option<&DomainConfig> {
+        self.lookup(host, false)
+    }
+
+    /// The `domain-config` `rules_for` uses for a subdomain of `name` that
+    /// the config doesn't list itself: `name`'s own entry when it includes
+    /// subdomains, else the nearest parent entry that does; `None`: the
+    /// base. (A listed subdomain is its own entry, looked up by name.)
+    pub fn subdomain_config_for(&self, name: &str) -> Option<&DomainConfig> {
+        self.lookup(name, true)
+    }
+
+    /// `ApplicationConfig.getConfigForHostname` on `host` (`below`: on an
+    /// unlisted child of `host`, so `host`'s own entry needs
+    /// includeSubdomains too).
+    fn lookup(&self, host: &str, below: bool) -> Option<&DomainConfig> {
         if host.len() > MAX_HOST_LEN {
             return None;
         }
@@ -149,18 +162,21 @@ impl NetworkSecurityConfig {
         if host.ends_with('.') {
             host.pop();
         }
-        let found = self.index.get(&host).copied().or_else(|| {
+        let own = match self.index.get(&host) {
+            Some((i, sub)) if *sub || !below => Some(*i),
+            _ => None,
+        };
+        let found = own.or_else(|| {
             // Suffixes after each dot, longest first.
             host.match_indices('.').find_map(|(at, _)| {
                 let suffix = host.get(at + 1..)?;
                 match self.index.get(suffix) {
-                    Some((i, true)) => Some((*i, true)),
+                    Some((i, true)) => Some(*i),
                     _ => None,
                 }
             })
         });
-        let (i, subdomains) = found?;
-        self.domains.get(i).map(|c| (c, subdomains))
+        found.and_then(|i| self.domains.get(i))
     }
 }
 

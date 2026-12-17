@@ -282,20 +282,34 @@ impl Candidate<'_> {
         let Some(n) = self.file else {
             return (self.base(), false);
         };
-        match n.config_for(name) {
-            None => (self.rules(&n.base), false),
-            Some((c, covers_subdomains)) => {
-                let debug_pins = self.m.app.debuggable && n.debug_overrides_pins;
-                let pinned = c
-                    .pins
-                    .as_ref()
-                    .is_some_and(|p| p.pins > 0 && !expired(p.expiration.as_ref(), self.today))
-                    && !c.rules.overrides_pins
-                    && !debug_pins
-                    && (!subdomains || covers_subdomains);
-                (self.rules(&c.rules), pinned)
-            }
+        // What the device enforces on `name` itself and, for a key that
+        // covers subdomains, on an unlisted subdomain of it (that may be
+        // another entry or the base): the more exposed of both.
+        let (rules, pinned) = self.enforced(n, n.config_for(name));
+        if !subdomains {
+            return (rules, pinned);
         }
+        let (sub_rules, sub_pinned) = self.enforced(n, n.subdomain_config_for(name));
+        (rules.or(sub_rules), pinned && sub_pinned)
+    }
+
+    /// The rules of entry `c` (`None`: the base) and whether its pins hold.
+    fn enforced(
+        &self,
+        n: &NetworkSecurityConfig,
+        c: Option<&crate::DomainConfig>,
+    ) -> (EffectiveRules, bool) {
+        let Some(c) = c else {
+            return (self.rules(&n.base), false);
+        };
+        let debug_pins = self.m.app.debuggable && n.debug_overrides_pins;
+        let pinned = c
+            .pins
+            .as_ref()
+            .is_some_and(|p| p.pins > 0 && !expired(p.expiration.as_ref(), self.today))
+            && !c.rules.overrides_pins
+            && !debug_pins;
+        (self.rules(&c.rules), pinned)
     }
 }
 
@@ -1442,6 +1456,87 @@ mod tests {
         assert!(d("api.example.com", false).pinned);
         let cdn = d("cdn.example.com", false);
         assert!(cdn.rules.cleartext && cdn.rules.trusts_user && !cdn.pinned);
+    }
+
+    fn domain_el(name: &str, subdomains: bool) -> TestEl {
+        TestEl::new("domain")
+            .attr("includeSubdomains", TestVal::Bool(subdomains))
+            .text(name)
+    }
+
+    fn effective_domain(e: &EffectiveNsc, name: &str, sub: bool) -> EffectiveDomain {
+        e.domains
+            .iter()
+            .find(|d| d.domain == name && d.include_subdomains == sub)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn rr_subdomain_rules_from_exact_only_candidate() {
+        let m = manifest(root(34).child(TestEl::new("application")));
+        // A: cleartext in the base, x.com (exact only) without it.
+        let a = nsc(TestEl::new("network-security-config")
+            .child(
+                TestEl::new("base-config").attr("cleartextTrafficPermitted", TestVal::Bool(true)),
+            )
+            .child(
+                TestEl::new("domain-config")
+                    .attr("cleartextTrafficPermitted", TestVal::Bool(false))
+                    .child(domain_el("x.com", false)),
+            ));
+        // B: x.com and its subdomains without cleartext.
+        let b = nsc(TestEl::new("network-security-config").child(
+            TestEl::new("domain-config")
+                .attr("cleartextTrafficPermitted", TestVal::Bool(false))
+                .child(domain_el("x.com", true)),
+        ));
+        assert!(a.rules_for("sub.x.com").0.cleartext == Some(true));
+        let r = assess(&m, &[NscFile::Parsed(a), NscFile::Parsed(b)], TODAY);
+        let e = &r.nsc_effective;
+        assert!(effective_domain(e, "x.com", true).rules.cleartext);
+        assert!(!effective_domain(e, "x.com", false).rules.cleartext);
+    }
+
+    #[test]
+    fn subdomain_key_uses_each_candidates_enforced_rules() {
+        let m = manifest(root(34).child(TestEl::new("application")));
+        // A: api.x.com exact only and pinned; its subdomains fall to the
+        // parent x.com entry, which trusts user certificates.
+        let a = nsc(TestEl::new("network-security-config")
+            .child(
+                TestEl::new("domain-config")
+                    .child(domain_el("x.com", true))
+                    .child(user_anchors()),
+            )
+            .child(
+                TestEl::new("domain-config")
+                    .child(domain_el("api.x.com", false))
+                    .child(
+                        TestEl::new("pin-set")
+                            .child(TestEl::new("pin").attr("digest", s("SHA-256")).text("A")),
+                    ),
+            ));
+        // B: api.x.com and its subdomains pinned, system store only.
+        let b = nsc(TestEl::new("network-security-config").child(pinned_domain("api.x.com", None)));
+        let r = assess(&m, &[NscFile::Parsed(a.clone()), NscFile::Parsed(b)], TODAY);
+        let e = &r.nsc_effective;
+        let sub = effective_domain(e, "api.x.com", true);
+        // On A's device a subdomain of api.x.com gets x.com's rules: user
+        // trust, no pins.
+        assert!(sub.rules.trusts_user && !sub.pinned, "{sub:?}");
+        // The host itself: pinned on both, user store trusted on neither.
+        let exact = effective_domain(e, "api.x.com", false);
+        assert!(exact.pinned && !exact.rules.trusts_user, "{exact:?}");
+        // A alone: the subdomain lookup is the parent entry; a domain
+        // without any covering entry falls to the base.
+        assert_eq!(
+            a.subdomain_config_for("api.x.com")
+                .map(|c| c.domains.clone()),
+            Some(vec![("x.com".to_string(), true)])
+        );
+        assert!(a.subdomain_config_for("other.org").is_none());
+        assert!(a.config_for("api.x.com").is_some_and(|c| c.pins.is_some()));
     }
 
     #[test]
