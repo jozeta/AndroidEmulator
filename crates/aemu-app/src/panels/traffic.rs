@@ -1164,7 +1164,7 @@ pub struct TrafficView {
     pulled: bool,
     /// Bumped whenever `rows` changes.
     version: u64,
-    /// Rows were added since the table was last drawn.
+    /// Rows were added or updated since the table was last drawn.
     new_rows: bool,
     /// The newest flow the table showed in its last pass: Auto scroll moves
     /// only when the rows shown have a newer one (not for flows another
@@ -1718,6 +1718,11 @@ impl TrafficView {
                     Ok(i) => {
                         if self.rows[i].seq != row.seq {
                             self.rows[i] = row;
+                            // An update can make a flow match the filter
+                            // (its response came): Auto scroll looks again,
+                            // and moves only if the newest row shown is
+                            // another one now.
+                            self.new_rows = true;
                             changed = true;
                         }
                     }
@@ -5383,6 +5388,37 @@ mod tests {
         v.pull(&s, 1);
         let texts = Browse::new().settle(&mut v);
         assert!(has(&texts, "new.test"));
+    }
+
+    #[test]
+    fn auto_scroll_follows_a_flow_that_starts_matching() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir, 500);
+        for n in 0..120 {
+            let id = begin(&s, "d", &format!("h{n:03}.test"), n);
+            s.respond(id, 500, vec![]);
+        }
+        let mut v = TrafficView::default();
+        v.set_query("status:500");
+        let (before, after, texts) = arrival_while_scrolled_up(&mut v, &s, |s| {
+            begin(s, "d", "late.test", 500);
+        });
+        // Pending, it doesn't match yet: the table stays.
+        assert_eq!(before, after);
+        assert!(!has(&texts, "late.test"));
+        // Its 500 arrives (an update, not a new row): now it matches, and
+        // the table follows it.
+        let late = s
+            .summaries_since(0, 1000)
+            .rows
+            .iter()
+            .find(|r| r.host == "late.test")
+            .map(|r| r.id)
+            .expect("late flow");
+        s.respond(late, 500, vec![]);
+        v.pull(&s, 1);
+        let texts = Browse::new().settle(&mut v);
+        assert!(has(&texts, "late.test"), "{texts:?}");
     }
 
     #[test]

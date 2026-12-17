@@ -14,9 +14,12 @@
 //! (per device, never saved), the Repeater tabs (memory only), and anything
 //! secret: no flow data, no bodies, no device output. Command history has
 //! its own strict store (`history.rs`). None of these has a field here, so
-//! no file can bring them back.
+//! no file can bring them back. A free text (a filter, a find text, a query,
+//! a folder) that holds a secret (a pasted token) is dropped on save and on
+//! load; the rest of the view is kept.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -233,11 +236,34 @@ fn finite(v: &mut Option<f32>) {
     }
 }
 
+/// Drops a text that holds a secret (a match of any secret rule, or a PEM
+/// private key): a filter with a pasted token just isn't remembered.
+fn without_secret(s: &mut Option<String>) {
+    if s.as_deref()
+        .is_some_and(|t| matches!(crate::secrets::redact_secrets(t), Cow::Owned(_)))
+    {
+        *s = None;
+    }
+}
+
 impl DeviceUiState {
     /// Caps every text and list (a hand-edited file can't make a view hold
-    /// more than it would itself).
+    /// more than it would itself), and drops every free text that holds a
+    /// secret, on save and on load.
     fn bounded(mut self) -> DeviceUiState {
         self.version = UI_STATE_VERSION;
+        for text in [
+            &mut self.traffic.query,
+            &mut self.traffic.map_find,
+            &mut self.traffic.timeline_app,
+            &mut self.logcat.query,
+            &mut self.apps.filter,
+            &mut self.processes.filter,
+            &mut self.files.path,
+            &mut self.frida.trace_filter,
+        ] {
+            without_secret(text);
+        }
         cut_opt(&mut self.window.tab, MAX_NAME);
         let t = &mut self.traffic;
         cut_opt(&mut t.view, MAX_NAME);
@@ -771,6 +797,71 @@ mod tests {
         s.processes.sort = Some("cpu".into());
         s.files.path = Some("/sdcard/Download".into());
         s
+    }
+
+    /// A fake AWS key: matches a secret rule.
+    const FAKE_KEY: &str = "AKIAABCDEFGHIJKLMNOP"; // secret-scan:allow
+
+    #[test]
+    fn filter_with_secret_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path());
+        let mut s = sample();
+        s.traffic.query = Some(format!("body:\"{FAKE_KEY}\""));
+        store.save("Pixel_9", &s).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("ui").join("Pixel_9.json")).unwrap();
+        assert!(!text.contains(FAKE_KEY), "{text}");
+        // The filter just isn't remembered; the rest of the view is.
+        let loaded = store.load("Pixel_9");
+        assert_eq!(loaded.traffic.query, None);
+        let mut want = sample();
+        want.traffic.query = None;
+        assert_eq!(loaded, want);
+    }
+
+    #[test]
+    fn every_saved_text_with_a_secret_is_dropped() {
+        let secret = format!("x {FAKE_KEY}");
+        type Field = fn(&mut DeviceUiState) -> &mut Option<String>;
+        let fields: [(&str, Field); 7] = [
+            ("flows filter", |s| &mut s.traffic.query),
+            ("map find", |s| &mut s.traffic.map_find),
+            ("logcat query", |s| &mut s.logcat.query),
+            ("apps filter", |s| &mut s.apps.filter),
+            ("processes filter", |s| &mut s.processes.filter),
+            ("files path", |s| &mut s.files.path),
+            ("trace filter", |s| &mut s.frida.trace_filter),
+        ];
+        for (name, field) in fields {
+            let mut s = sample();
+            *field(&mut s) = Some(secret.clone());
+            let mut b = s.clone().bounded();
+            assert_eq!(*field(&mut b), None, "{name}");
+            // The other fields stay.
+            *field(&mut s) = None;
+            assert_eq!(b, s.bounded(), "{name}");
+            // Text without a secret stays as it is.
+            let mut s = sample();
+            *field(&mut s) = Some("host:api.example.com".into());
+            assert_eq!(
+                field(&mut s.clone().bounded()).as_deref(),
+                Some("host:api.example.com"),
+                "{name}"
+            );
+        }
+        // A file that holds one (written by hand, or by an older version)
+        // loads without it.
+        let dir = tempfile::tempdir().unwrap();
+        let ui = dir.path().join("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(
+            ui.join("Pixel_9.json"),
+            format!(r#"{{"logcat": {{"query": "{FAKE_KEY}", "level": "W"}}}}"#),
+        )
+        .unwrap();
+        let loaded = UiStateStore::new(dir.path()).load("Pixel_9");
+        assert_eq!(loaded.logcat.query, None);
+        assert_eq!(loaded.logcat.level.as_deref(), Some("W"));
     }
 
     #[test]

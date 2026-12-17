@@ -60,6 +60,8 @@ done, so screenshots of the new views are not in the README yet.
 - App analysis waits for a free slot (up to a minute) while two analyses run, instead of failing with "An analysis is still finishing". A TLS rejections card whose app couldn't be checked asks again after 10 seconds.
 - A Frida run that couldn't start (the app couldn't be spawned or attached to, or the script didn't load) now ends with "Frida couldn't start: <reason>" in Frida's own words, made plain, instead of "The app closed".
 - A Frida server start that times out or answers unexpectedly stops the server again before it says so, and **Run the server** replaces a server of this app left running unrecorded (it no longer fails with "already running" until the device restarts). Only our own server binary is ever stopped.
+- **Auto scroll** also follows a flow that starts matching the filter when its response arrives (with a filter such as `status:>=400`), not only a flow that arrives already matching.
+- A device's view settings never keep a filter, find text, query or folder that holds a secret (anything the secret rules match, such as a pasted token): that text just isn't remembered, and the rest of the view still is.
 - A refused Unpin now names its app, so only that app's TLS rejections card says "Unpinning didn't start"; other errors on the device no longer end a card's wait.
 
 ## 1.1.0 (2026-12-17), milestone M3b: traffic power tools
