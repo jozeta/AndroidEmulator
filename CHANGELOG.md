@@ -5,6 +5,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 ## Unreleased
 
 - A clearer HTTP/2 tab: a connection timeline you can click, and gRPC status at a glance.
+- A clearer Map view: one aligned row per endpoint with a method tag, its path (ids greyed), a count bar, status chips such as "200 ×118", and errors and findings in words. Click a row, or press Enter, to see its flows; **Find a path** narrows the rows.
 
 ## 1.1.0 (2026-12-17), milestone M3b: traffic power tools
 

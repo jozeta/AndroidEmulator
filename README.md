@@ -712,9 +712,11 @@ is cleared or another session is shown.
 groups the traffic shown by app, then host, then path template, then method. A path segment that is
 all digits, a UUID, hex of 16 or more characters, or a token of 20 or more characters mixing letters
 and digits becomes `{id}` (so `/users/42` and `/users/43` are one endpoint, `/users/{id}`), and the
-query is left out. Each method shows its number of flows, its status classes (2xx, 4xx, ...), how
-many flows ended in an error and, as `⚑ n`, how many findings those flows have (counted only while
-the findings are of the traffic shown). Click a method to see its flows in the Flows view (the filter
+query is left out. Each endpoint (path template and method) is one row: a method tag, the path with
+its placeholders greyed, a bar for its number of flows, status chips such as `200 ×118`, and how many
+flows ended in an error and how many findings those flows have, in words (findings are counted only
+while they are of the traffic shown). **Find a path** narrows the rows by path or host. Click a row,
+or press Enter on it, to see its flows in the Flows view (the filter
 becomes `package:` `host:` `method:` and `path:` up to the first `{id}`). **All devices** widens the
 map from this device's flows to every device's. **Copy list** puts the map on the clipboard as an
 indented plain list and **Save as Markdown...** writes it as a file (a heading per app and host, one
