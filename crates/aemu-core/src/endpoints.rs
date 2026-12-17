@@ -64,7 +64,8 @@ fn is_uuid(b: &[u8]) -> bool {
         })
 }
 
-/// Three base64url parts separated by dots (a JWT).
+/// Three base64url parts separated by dots (a JWT), or two when the first
+/// starts `eyJ` (a token without its signature part).
 fn is_jwt_shaped(seg: &str) -> bool {
     let part = |p: &str| {
         !p.is_empty()
@@ -72,7 +73,12 @@ fn is_jwt_shaped(seg: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     };
     let parts: Vec<&str> = seg.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| part(p))
+    match parts.as_slice() {
+        [a, b, c] => part(a) && part(b) && part(c),
+        // An unsigned token has two parts; the header always starts `eyJ` (`{"`).
+        [a, b] => a.starts_with("eyJ") && part(a) && part(b),
+        _ => false,
+    }
 }
 
 /// `path` without its query and fragment, matrix parameters (`;...`) and
@@ -92,9 +98,15 @@ pub fn template_path(path: &str) -> String {
         if i > 0 {
             out.push('/');
         }
+        // A percent-encoded `;` or `=` hides a matrix parameter or a
+        // `name=value` from the checks below, so those are masked whole.
+        let decoded = crate::findings::percent_decode(seg, false);
+        let hidden = decoded != seg && decoded.contains([';', '=']);
         // Matrix parameters (`;jsessionid=...`) are dropped.
         let seg = seg.split(';').next().unwrap_or_default();
-        if is_jwt_shaped(seg) {
+        if hidden {
+            out.push_str(REDACTED_SEGMENT);
+        } else if is_jwt_shaped(seg) {
             out.push_str(ID_SEGMENT);
         } else if seg.contains('=') || crate::secrets::has_secret(seg) {
             // Any `name=value` (which covers token parameters) or what the
@@ -699,6 +711,25 @@ mod tests {
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl";
         assert_eq!(template_path(&format!("/v1/{jwt}/x")), "/v1/{id}/x");
         assert_eq!(template_path("/a.b/c.d.e.f"), "/a.b/c.d.e.f");
+    }
+
+    #[test]
+    fn percent_encoded_secret_segments_are_masked() {
+        assert_eq!(
+            template_path("/a/app%3Bjsessionid%3DSECRETVALUE/x"),
+            "/a/{redacted}/x"
+        );
+        assert_eq!(template_path("/a/password%3dhunter2/x"), "/a/{redacted}/x");
+        assert_eq!(template_path("/a/user%3Dbob/x"), "/a/{redacted}/x");
+        assert_eq!(template_path("/a/caf%C3%A9/x"), "/a/caf%C3%A9/x");
+    }
+
+    #[test]
+    fn two_part_jwt_segments_are_masked() {
+        let two = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjMifQ";
+        assert_eq!(template_path(&format!("/v1/{two}/x")), "/v1/{id}/x");
+        assert_eq!(template_path("/a.b/eyJ.x"), "/a.b/{id}");
+        assert_eq!(template_path("/a.b/c.d"), "/a.b/c.d");
     }
 
     #[test]

@@ -503,7 +503,7 @@ fn plain_name(name: &str) -> String {
 
 /// `%XX` decoded (other bytes as they are; `+` is a space when `plus`),
 /// then lossy UTF-8.
-fn percent_decode(text: &str, plus: bool) -> String {
+pub(crate) fn percent_decode(text: &str, plus: bool) -> String {
     let b = text.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let hex = |c: &u8| char::from(*c).to_digit(16);
