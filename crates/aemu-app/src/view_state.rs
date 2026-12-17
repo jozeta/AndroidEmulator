@@ -385,6 +385,18 @@ impl ViewState {
                         .push(WindowEvent::Traffic(Event::SearchProgress { window }));
                 }
             }
+            // The findings changed (for every window); several in a batch
+            // need one pull.
+            Event::FindingsChanged => {
+                let again = self
+                    .window_events
+                    .iter()
+                    .any(|w| matches!(w, WindowEvent::Traffic(Event::FindingsChanged)));
+                if !again {
+                    self.window_events
+                        .push(WindowEvent::Traffic(Event::FindingsChanged));
+                }
+            }
             Event::ComponentProgress(ev) => self.on_component_event(ev),
             Event::InstallRejected { path, error } => {
                 self.finished_installs.push((path, false));
@@ -422,6 +434,7 @@ impl ViewState {
                 if what == aemu_core::SAVED_HAR
                     || what == aemu_core::SAVED_HAR_LEFT_OUT
                     || what == aemu_core::SAVED_SESSION
+                    || what == aemu_core::SAVED_FINDINGS
                 {
                     self.window_events
                         .push(WindowEvent::Traffic(Event::Saved { what, path }));
@@ -434,6 +447,7 @@ impl ViewState {
             Event::Error(e) => {
                 if e.title == aemu_core::SESSION_SAVE_FAILED
                     || e.title == aemu_core::SESSION_OPEN_FAILED
+                    || e.title == aemu_core::FINDINGS_SAVE_FAILED
                 {
                     self.window_events
                         .push(WindowEvent::Traffic(Event::Error(e.clone())));
@@ -1350,6 +1364,28 @@ mod tests {
                     WindowEvent::Traffic(Event::SearchProgress { window: a }),
                     WindowEvent::Traffic(Event::SearchProgress { window: b }),
                 ] if a == "d" && b == "e"
+            ),
+            "{:?}",
+            s.window_events
+        );
+    }
+
+    #[test]
+    fn findings_changes_and_report_answers_reach_the_traffic_tabs() {
+        let mut s = ViewState::new();
+        s.apply(Event::FindingsChanged);
+        s.apply(Event::FindingsChanged);
+        s.apply(Event::Saved {
+            what: aemu_core::SAVED_FINDINGS.into(),
+            path: "/tmp/f.md".into(),
+        });
+        assert!(
+            matches!(
+                s.window_events.as_slice(),
+                [
+                    WindowEvent::Traffic(Event::FindingsChanged),
+                    WindowEvent::Traffic(Event::Saved { .. }),
+                ]
             ),
             "{:?}",
             s.window_events

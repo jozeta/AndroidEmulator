@@ -26,6 +26,9 @@
 //!   [`is_decrypted_tunnel`]).
 //! - `is:edited` (a rule or the owner changed the request or response),
 //!   `is:sent` (the owner sent it from the Repeater or the Intruder).
+//! - `is:finding` (a passive check found something) and `finding:<kind>`
+//!   (`FindingKind::id`, e.g. `finding:token-in-url`): decided by the
+//!   [`FlowFacts`] source; a flow not checked yet has none.
 //! - Content keys: `body:x` (either body), `header:x` (any header line,
 //!   `name: value`), `req:x` and `res:x` (headers and body of one side):
 //!   substring, ignoring case, over at most 1 MiB of a body (gzip and
@@ -41,6 +44,7 @@
 
 #[cfg(test)]
 use crate::analysis::body_text;
+use crate::findings::FindingKind;
 use crate::logquery::{MAX_QUERY_CHARS, QueryError, Token, tokenize};
 use aemu_proxy::{FlowId, FlowState, FlowSummary, Header, Origin, Protocol, Transport};
 use std::cmp::Ordering;
@@ -303,6 +307,9 @@ enum Test {
     Sent,
     /// Text in the body or headers; decided by [`ContentQuery`].
     Content(ContentTest),
+    /// `is:finding` (`None`: any kind) or `finding:<kind-id>`; decided by
+    /// the [`FlowFacts`] source (a flow not checked yet has none).
+    Finding(Option<&'static str>),
 }
 
 /// Which message a content key looks at.
@@ -354,7 +361,8 @@ pub struct FlowContent<'a> {
     pub res_body: BodyText<'a>,
 }
 
-/// A finding on a flow (filled in by the Findings task).
+/// A kind of finding a flow has: its id (`FindingKind::id`, what
+/// `finding:` takes). See `FindingsSnapshot::tags`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FindingTag(pub &'static str);
 
@@ -365,6 +373,8 @@ pub trait FlowFacts {
     fn content_match(&self, _id: FlowId) -> Option<bool> {
         None
     }
+    /// The kinds of finding the flow has (each once); `None` when it has
+    /// none or wasn't checked (yet).
     fn findings(&self, _id: FlowId) -> Option<&[FindingTag]> {
         None
     }
@@ -493,14 +503,21 @@ enum Proto {
     Quic,
 }
 
-const KEYS: [&str; 18] = [
+const KEYS: [&str; 19] = [
     "host", "path", "method", "status", "kind", "size", "reqsize", "duration", "scheme", "proto",
-    "device", "package", "type", "is", "body", "header", "req", "res",
+    "device", "package", "type", "is", "body", "header", "req", "res", "finding",
 ];
 /// The keys the filter knows (for its help).
-pub const FLOW_QUERY_KEYS: [&str; 18] = KEYS;
+pub const FLOW_QUERY_KEYS: [&str; 19] = KEYS;
 /// What `is:` takes.
-pub const FLOW_IS_VALUES: [&str; 5] = ["error", "tls-rejected", "tunnel", "edited", "sent"];
+pub const FLOW_IS_VALUES: [&str; 6] = [
+    "error",
+    "tls-rejected",
+    "tunnel",
+    "edited",
+    "sent",
+    "finding",
+];
 
 /// Whether `s` is a CONNECT tunnel whose TLS was decrypted: it ended
 /// normally and is not a raw (uninspected) tunnel. A rejected (`TlsRejected`), refused
@@ -563,7 +580,11 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                         .map(|v| format!("is:{v}"))
                         .collect::<Vec<_>>()
                         .join("  "),
-                    "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are rows of their own); changed by a rule or by hand; sent by you from the Repeater or the Intruder",
+                    "failed in the proxy or upstream; the app refused the proxy's certificate; a CONNECT tunnel that was decrypted (its requests are rows of their own); changed by a rule or by hand; sent by you from the Repeater or the Intruder; has a passive finding",
+                ),
+                "finding" => (
+                    "finding:token-in-url  finding:cleartext".into(),
+                    "has a passive finding of this kind (see the Findings view for the kinds)",
                 ),
                 "body" => (
                     "body:\"access_token\"".into(),
@@ -637,13 +658,26 @@ impl FlowQuery {
             .any(|c| matches!(c.test, Test::Package(_)))
     }
 
+    /// Whether a condition looks at the flow's findings (`is:finding`,
+    /// `finding:`, also negated).
+    pub fn names_findings(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|c| matches!(c.test, Test::Finding(_)))
+    }
+
     /// Whether `s` passes every condition except the content ones, which
-    /// are left out.
+    /// are left out. Finding conditions count the flow as having none.
     pub fn matches_meta(&self, s: &FlowSummary) -> bool {
+        self.meta_with(s, &NoFacts)
+    }
+
+    /// The conditions but the content ones, findings decided by `facts`.
+    fn meta_with(&self, s: &FlowSummary, facts: &dyn FlowFacts) -> bool {
         self.conditions
             .iter()
             .filter(|c| !matches!(c.test, Test::Content(_)))
-            .all(|c| c.test.holds(s) != c.negated)
+            .all(|c| c.test.holds_with(s, facts) != c.negated)
     }
 
     /// The content conditions (`body:`, `header:`, `req:`, `res:`), when
@@ -663,7 +697,7 @@ impl FlowQuery {
     /// Whether `s` passes every condition; the content ones are decided
     /// by `facts`, and a row whose content is not known is hidden.
     pub fn matches_with(&self, s: &FlowSummary, facts: &dyn FlowFacts) -> bool {
-        self.matches_meta(s)
+        self.meta_with(s, facts)
             && (self.content().is_none() || facts.content_match(s.id) == Some(true))
     }
 
@@ -680,6 +714,20 @@ fn contains(field: &str, lower: &str) -> bool {
 }
 
 impl Test {
+    /// [`holds`](Self::holds), with findings from `facts`.
+    fn holds_with(&self, s: &FlowSummary, facts: &dyn FlowFacts) -> bool {
+        match self {
+            Test::Finding(kind) => {
+                let tags = facts.findings(s.id).unwrap_or_default();
+                match kind {
+                    None => !tags.is_empty(),
+                    Some(k) => tags.iter().any(|t| t.0 == *k),
+                }
+            }
+            other => other.holds(s),
+        }
+    }
+
     fn holds(&self, s: &FlowSummary) -> bool {
         match self {
             Test::Url(v) => contains(&s.url(), v),
@@ -712,8 +760,8 @@ impl Test {
             Test::Tunnel => is_decrypted_tunnel(s),
             Test::Edited => s.req_edit.is_edited() || s.res_edit.is_edited(),
             Test::Sent => s.origin != Origin::Device,
-            // Decided on the content, never on the summary.
-            Test::Content(_) => false,
+            // Decided on the content or the findings, never on the summary.
+            Test::Content(_) | Test::Finding(_) => false,
         }
     }
 }
@@ -903,7 +951,17 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
             "tunnel" => Test::Tunnel,
             "edited" => Test::Edited,
             "sent" => Test::Sent,
+            "finding" => Test::Finding(None),
             _ => return Err(format!("is: is one of {}", FLOW_IS_VALUES.join(", "))),
+        },
+        "finding" => match FindingKind::from_id(&lower) {
+            Some(kind) => Test::Finding(Some(kind.id())),
+            None => {
+                return Err(format!(
+                    "finding is one of {}",
+                    FindingKind::ALL.map(FindingKind::id).join(", ")
+                ));
+            }
         },
         _ => return Err("unknown key".into()),
     })

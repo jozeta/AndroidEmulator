@@ -382,7 +382,8 @@ with `>`, `>=`, `<`, `<=` or `=` and `b`, `k`/`kb` or `m`/`mb` (`size:>100k`), `
 tunnel passed on without being inspected), `proto:h1`, `h2` or `quic`, `device:`, `package:`, `type:`,
 `is:error`, `is:tls-rejected`, `is:tunnel` (a CONNECT tunnel whose TLS was decrypted, as in an opened
 session; the live proxy records only its requests), `is:edited` (a rule or you changed the request or
-response), `is:sent` (sent from the Repeater or the Intruder), `-` to leave rows out,
+response), `is:sent` (sent from the Repeater or the Intruder), `is:finding` (a passive check found
+something; see **Findings** below) and `finding:<kind>` (one kind, such as `finding:token-in-url`), `-` to leave rows out,
 quotes for values with spaces, and bare words that match the URL; a token it can't use is named under
 the field in red and the rest still applies. Four keys look inside the messages: `body:x` (either
 body), `header:x` (any header line of either side, as `name: value`), and `req:x` and `res:x` (the
@@ -452,7 +453,7 @@ export, copy or save did, or why it failed, shows right under these buttons.
 
 **Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
 **Flows** (the table), **Intercept** (with the number waiting, such as "Intercept · 3") and
-**Repeater** (see below). In the
+**Repeater** and **Findings** (see below). In the
 Intercept view switch **Intercept** on (the device must be running, and only traffic through the
 proxy can be paused): matching requests then wait in the queue instead of going on, each row saying
 what it is, the app and when it goes on by itself ("→ GET host/path · app · forwards in 1:32", a
@@ -565,6 +566,43 @@ at most 4 at once per window and at least 250 ms between a window's sends ("Wait
 sends"), request bodies up to 1 MiB, responses kept up to 4 MiB (older bodies in a tab's history are let
 go past 8 MiB; the flow keeps them). Tabs live in memory only: they are gone when the window closes or
 the app quits, which also cancels their sends.
+
+**Find weak spots in an app's traffic (Findings).** Every completed flow of the traffic shown (live
+or an opened session) is checked once in the background by passive checks: they only read the URL,
+headers and bodies (the first 1 MiB of each, gzip and deflate decoded), and never send or change
+anything. A flow with findings gets **⚑** at the start of its Path cell (the hover names the kinds),
+`is:finding` shows those flows and `finding:<kind>` one kind. The **Findings** view in the strip at
+the top of the Traffic tab groups them by kind (the most severe first) and then by app, with the
+number of flows and the severity as a word (and a colour); "still checking N flows…" shows while the
+check catches up. Click an app to see its flows in the Flows view (the filter becomes
+`finding:<kind> package:<app>`). **All devices** widens the view from this device's flows to every
+device's. **Save report…** writes a Markdown report: the date, the scope, a summary table (kind,
+severity, flows, apps), then per kind its advice and per app the flows (method, URL, status and
+where; 50 per app, then "and N more"). Findings never hold the matched text: they name where
+something is (the URL, a query parameter, header or cookie name, the body), never its value, and
+the report's URLs are masked as in a HAR export without credentials (token and session parameters
+and anything the secret rules flag become `[redacted]`). At most 32 findings are kept per flow (the
+most severe). The checks, their `finding:` names and severities:
+
+| Check | `finding:` | Severity |
+|---|---|---|
+| Secret or personal data (the secret rules: provider and private keys; a password, bearer token or JWT, which logins expect, is Info; email addresses are not reported) | `secret` | High (keys) or Info |
+| JWT with `alg: none` (an unsigned token) | `jwt-alg-none` | High |
+| CORS reflects another site's Origin and allows credentials | `cors-reflected-with-credentials` | High |
+| Cleartext HTTP | `cleartext` | Medium |
+| Token or key in the URL | `token-in-url` | Medium |
+| CORS allows the `null` origin | `cors-null-origin` | Medium with credentials, else Low |
+| Verbose error (stack trace or SQL error in a response) | `verbose-error` | Low |
+| Cookie without Secure (set over HTTPS) | `cookie-no-secure` | Low |
+| Cookie without HttpOnly | `cookie-no-httponly` | Low |
+| SameSite=None cookie without Secure | `cookie-samesite-none-insecure` | Low |
+| GraphQL introspection answered | `graphql-introspection` | Low |
+| JWT without expiry (no `exp`) | `jwt-no-expiry` | Info |
+| Server version revealed (`Server`, `X-Powered-By`, `X-AspNet-Version`) | `server-version` | Info |
+| CORS `*` with credentials (browsers refuse it) | `cors-any-with-credentials` | Info |
+
+Browser-only headers (CSP, X-Frame-Options) aren't checked. The findings start over when the traffic
+is cleared or another session is shown.
 
 **Send traffic to Burp, mitmproxy or HTTP Toolkit.** Open **Settings** in the library footer and, under
 **Proxy**, choose the tool as the upstream proxy (Burp Suite and mitmproxy listen on

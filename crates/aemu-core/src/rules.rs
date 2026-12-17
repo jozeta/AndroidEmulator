@@ -118,6 +118,15 @@ fn scope_query(scope: &str) -> Result<Option<FlowQuery>, String> {
                 .into(),
         );
     }
+    // Findings are known only after a flow completes, never while a rule
+    // runs on it.
+    if query.names_findings() {
+        return Err(
+            "The scope can only name what a flow is (host, path, method, app, …), not \
+             its findings"
+                .into(),
+        );
+    }
     Ok(Some(query))
 }
 

@@ -1,0 +1,644 @@
+//! The Traffic tab's Findings view: the passive findings of the traffic
+//! shown, grouped by kind and then by app, with counts and the severity as
+//! a word (and a colour). Clicking an app shows its flows of that kind in
+//! the Flows view (`finding:<kind> package:<app>`); "Save report…" writes
+//! the Markdown report (`ProxyCommand::ExportFindings`).
+//!
+//! Findings hold no matched text: the view shows kinds, apps and counts
+//! only. App names came from the device and are drawn cut and made plain.
+
+use super::traffic_filters as filt;
+use crate::widgets::{muted, truncate};
+use aemu_core::{FindingKind, FindingsSnapshot, FlowSummary, Severity, sanitize_line};
+use egui::{Button, CollapsingHeader, Label, RichText, Ui};
+use std::collections::BTreeMap;
+
+/// The view's button that saves the report.
+pub const SAVE_REPORT: &str = "Save report…";
+/// Under the buttons: what the checks are, and that no value is shown.
+pub const ABOUT_LINE: &str = "Passive checks of completed flows: nothing is sent or changed, and no matched value is shown or saved.";
+/// What clicking an app does (said, not only on hover).
+pub const CLICK_HINT: &str = "Click an app to see its flows in the Flows view.";
+/// Nothing found (yet).
+pub const EMPTY_LINE: &str = "No findings yet. Flows are checked as they complete.";
+/// Why "Save report…" is off.
+pub const NOTHING_TO_REPORT: &str = "No findings to report yet";
+/// Characters of an app name shown at most.
+const APP_CHARS: usize = 120;
+
+/// One app's flows of a kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppCount {
+    /// The app (inferred; `unknown` when not known), plain text.
+    pub app: String,
+    /// Its package label as the filter takes it (as recorded).
+    pub package: String,
+    pub flows: usize,
+    /// The most severe finding of the kind among them.
+    pub severity: Severity,
+}
+
+/// One kind of finding in the traffic shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KindCount {
+    pub kind: FindingKind,
+    /// The least and most severe finding of this kind.
+    pub lo: Severity,
+    pub hi: Severity,
+    pub flows: usize,
+    /// The apps, most flows first.
+    pub apps: Vec<AppCount>,
+}
+
+/// The findings of `snap` on `rows` (of `device`, or every device),
+/// grouped by kind (most severe first) and then by app (most flows first).
+/// Callers check that `snap` is of the store the rows came from.
+pub fn group(
+    snap: &FindingsSnapshot,
+    rows: &[FlowSummary],
+    device: Option<&str>,
+) -> Vec<KindCount> {
+    let mut kinds: BTreeMap<FindingKind, BTreeMap<String, (usize, Severity)>> = BTreeMap::new();
+    let mut ranges: BTreeMap<FindingKind, (Severity, Severity)> = BTreeMap::new();
+    for r in rows {
+        if device.is_some_and(|d| r.device != d) {
+            continue;
+        }
+        let Some(list) = snap.by_flow.get(&r.id) else {
+            continue;
+        };
+        for kind in FindingKind::ALL {
+            let Some(worst) = list
+                .iter()
+                .filter(|f| f.kind == kind)
+                .map(|f| f.severity())
+                .max()
+            else {
+                continue;
+            };
+            let least = list
+                .iter()
+                .filter(|f| f.kind == kind)
+                .map(|f| f.severity())
+                .min()
+                .unwrap_or(worst);
+            let app = kinds
+                .entry(kind)
+                .or_default()
+                .entry(r.package_label().to_owned())
+                .or_insert((0, worst));
+            app.0 += 1;
+            app.1 = app.1.max(worst);
+            let range = ranges.entry(kind).or_insert((least, worst));
+            *range = (range.0.min(least), range.1.max(worst));
+        }
+    }
+    let mut out: Vec<KindCount> = kinds
+        .into_iter()
+        .map(|(kind, apps)| {
+            let (lo, hi) = ranges
+                .get(&kind)
+                .copied()
+                .unwrap_or((kind.severity(), kind.severity()));
+            let mut apps: Vec<AppCount> = apps
+                .into_iter()
+                .map(|(package, (flows, severity))| AppCount {
+                    app: sanitize_line(&truncate(&package, APP_CHARS), false),
+                    package,
+                    flows,
+                    severity,
+                })
+                .collect();
+            apps.sort_by(|a, b| b.flows.cmp(&a.flows).then_with(|| a.app.cmp(&b.app)));
+            KindCount {
+                kind,
+                lo,
+                hi,
+                flows: apps.iter().map(|a| a.flows).sum(),
+                apps,
+            }
+        })
+        .collect();
+    out.sort_by_key(|k| (std::cmp::Reverse(k.hi), k.kind));
+    out
+}
+
+/// The Flows filter for an app's flows of `kind`.
+pub fn filter_query(kind: FindingKind, package: &str) -> String {
+    format!(
+        "finding:{} {}",
+        kind.id(),
+        filt::token(false, "package", package)
+    )
+}
+
+/// The severity in words: one word, or "Info to High".
+pub fn severity_text(lo: Severity, hi: Severity) -> String {
+    if lo == hi {
+        hi.label().to_owned()
+    } else {
+        format!("{} to {}", lo.label(), hi.label())
+    }
+}
+
+fn flows(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "flow" } else { "flows" })
+}
+
+/// The line over the groups: how many flows have findings, and whether
+/// some are still being checked.
+pub fn status_line(groups: &[KindCount], with_findings: usize, pending: usize) -> String {
+    let found = if groups.is_empty() {
+        "No findings".to_owned()
+    } else {
+        format!(
+            "{} with findings, {} {}",
+            flows(with_findings),
+            groups.len(),
+            if groups.len() == 1 { "kind" } else { "kinds" }
+        )
+    };
+    if pending > 0 {
+        format!("{found} · still checking {}…", flows(pending))
+    } else {
+        found
+    }
+}
+
+/// A muted line that wraps.
+fn note(ui: &mut Ui, text: &str) {
+    let color = crate::theme::palette_of(ui).muted;
+    ui.add(Label::new(RichText::new(text).color(color)).wrap());
+}
+
+/// The colour that goes with a severity (always next to its word).
+fn severity_color(s: Severity, p: &crate::theme::Palette) -> egui::Color32 {
+    match s {
+        Severity::High => p.bad_text,
+        Severity::Medium => p.warn_text,
+        Severity::Low => p.text,
+        Severity::Info => p.muted,
+    }
+}
+
+/// What the view asks of the tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindingsAction {
+    /// Show the Flows view with this filter.
+    Filter(String),
+    /// Ask where to save the report.
+    SaveReport,
+}
+
+/// What the grouping was made for: the snapshot (epoch, version), the
+/// rows' version and whether every device was in scope.
+type GroupsKey = (u64, u64, u64, bool);
+
+/// The grouping as last made, and for which snapshot, rows and scope.
+#[derive(Debug, Default)]
+pub struct FindingsView {
+    cache: Option<(GroupsKey, (Vec<KindCount>, usize))>,
+}
+
+impl FindingsView {
+    /// The groups for `snap` on `rows`; made again only when the snapshot
+    /// (`version`), the rows (`rows_version`) or the scope changed.
+    pub fn groups(
+        &mut self,
+        snap: &FindingsSnapshot,
+        rows: &[FlowSummary],
+        rows_version: u64,
+        device: Option<&str>,
+    ) -> (Vec<KindCount>, usize) {
+        let key = (snap.epoch, snap.version, rows_version, device.is_none());
+        if let Some((k, v)) = &self.cache
+            && *k == key
+        {
+            return v.clone();
+        }
+        let groups = group(snap, rows, device);
+        let with = rows
+            .iter()
+            .filter(|r| device.is_none_or(|d| r.device == d))
+            .filter(|r| snap.by_flow.get(&r.id).is_some_and(|l| !l.is_empty()))
+            .count();
+        self.cache = Some((key, (groups.clone(), with)));
+        (groups, with)
+    }
+
+    /// The view. `every_device` is the tab's scope switch.
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        groups: &[KindCount],
+        with_findings: usize,
+        pending: usize,
+        every_device: &mut bool,
+    ) -> Option<FindingsAction> {
+        let mut action = None;
+        let p = crate::theme::palette_of(ui);
+        ui.horizontal_wrapped(|ui| {
+            let save = ui.add_enabled(!groups.is_empty(), Button::new(SAVE_REPORT));
+            if groups.is_empty() {
+                save.on_disabled_hover_text(NOTHING_TO_REPORT);
+            } else if save
+                .on_hover_text("Save these findings as a Markdown report (no values, masked URLs)")
+                .clicked()
+            {
+                action = Some(FindingsAction::SaveReport);
+            }
+            ui.checkbox(every_device, "All devices")
+                .on_hover_text("Findings of every device's flows, not only this device's");
+        });
+        muted(ui, status_line(groups, with_findings, pending));
+        note(ui, ABOUT_LINE);
+        if groups.is_empty() {
+            ui.add_space(8.0);
+            ui.label(EMPTY_LINE);
+            return action;
+        }
+        note(ui, CLICK_HINT);
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("findings-view", id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for g in groups {
+                    let severity = severity_text(g.lo, g.hi);
+                    let mut title = egui::text::LayoutJob::default();
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    title.append(
+                        g.kind.title(),
+                        0.0,
+                        egui::TextFormat::simple(font.clone(), p.text),
+                    );
+                    title.append(" · ", 0.0, egui::TextFormat::simple(font.clone(), p.muted));
+                    title.append(
+                        &severity,
+                        0.0,
+                        egui::TextFormat::simple(font.clone(), severity_color(g.hi, &p)),
+                    );
+                    title.append(
+                        &format!(" · {}", flows(g.flows)),
+                        0.0,
+                        egui::TextFormat::simple(font, p.muted),
+                    );
+                    CollapsingHeader::new(title)
+                        .id_salt(("finding-kind", id, g.kind.id()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            note(ui, g.kind.advice());
+                            for a in &g.apps {
+                                ui.horizontal(|ui| {
+                                    let label = format!("{} · {}", a.app, flows(a.flows));
+                                    if ui
+                                        .button(label)
+                                        .on_hover_text("Show these flows in the Flows view")
+                                        .clicked()
+                                    {
+                                        action = Some(FindingsAction::Filter(filter_query(
+                                            g.kind, &a.package,
+                                        )));
+                                    }
+                                    if g.lo != g.hi {
+                                        ui.label(
+                                            RichText::new(a.severity.label())
+                                                .color(severity_color(a.severity, &p)),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                }
+            });
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::table;
+    use crate::panels::traffic::{TrafficMode, TrafficView};
+    use crate::pickers::Pick;
+    use aemu_core::{
+        Command, DeviceKind, Finding, FlowId, FlowStore, NewFlow, OffsetDateTime, Protocol,
+        ProxyCommand, Side, StoreLimits, Transport, Where,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn finding(kind: FindingKind, rule: &'static str, at: Where) -> Finding {
+        Finding {
+            kind,
+            side: Side::Response,
+            at,
+            rule,
+        }
+    }
+
+    fn begin(s: &FlowStore, device: &str, conn: u64, host: &str) -> FlowId {
+        s.begin(
+            NewFlow {
+                started: OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time"),
+                device: device.into(),
+                conn,
+                method: "GET".into(),
+                scheme: "https".into(),
+                host: host.into(),
+                path: "/x".into(),
+                protocol: Some(Protocol::Http1),
+                transport: Transport::Tcp,
+                origin: aemu_core::Origin::Device,
+            },
+            vec![],
+        )
+    }
+
+    /// A store with flows of two apps on device `d` and one on `e`, and
+    /// findings on them: two kinds on `com.a`, one on `com.b`.
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        store: Arc<FlowStore>,
+        snap: FindingsSnapshot,
+        rows: Vec<FlowSummary>,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Arc::new(FlowStore::new(
+            dir.path().join("spill"),
+            StoreLimits::default(),
+        ));
+        let a1 = begin(&store, "d", 1, "a1.test");
+        let a2 = begin(&store, "d", 1, "a2.test");
+        let b1 = begin(&store, "d", 2, "b1.test");
+        let e1 = begin(&store, "e", 1, "e1.test");
+        // Apps as the uid map names them.
+        store.set_package_for_conn("d", 1, "com.a".into());
+        store.set_package_for_conn("d", 2, "com.b".into());
+        store.set_package_for_conn("e", 1, "com.e".into());
+        let rows = store.summaries_since(0, 100).rows;
+        let cleartext = finding(FindingKind::Cleartext, "cleartext", Where::Url);
+        let secret = finding(FindingKind::Secret, "aws-access-key", Where::Body);
+        let info_secret = finding(FindingKind::Secret, "jwt", Where::Body);
+        let snap = FindingsSnapshot {
+            epoch: 1,
+            version: 3,
+            by_flow: HashMap::from([
+                (a1, vec![secret.clone(), cleartext.clone()]),
+                (a2, vec![cleartext.clone()]),
+                (b1, vec![info_secret]),
+                (e1, vec![cleartext]),
+            ]),
+            pending: 2,
+        };
+        Fixture {
+            _dir: dir,
+            store,
+            snap,
+            rows,
+        }
+    }
+
+    #[test]
+    fn findings_view_groups_by_kind_then_app() {
+        let f = fixture();
+        let groups = group(&f.snap, &f.rows, Some("d"));
+        let kinds: Vec<FindingKind> = groups.iter().map(|g| g.kind).collect();
+        assert_eq!(
+            kinds,
+            [FindingKind::Secret, FindingKind::Cleartext],
+            "most severe first"
+        );
+        let secret = &groups[0];
+        assert_eq!(
+            (secret.lo, secret.hi, secret.flows),
+            (Severity::Info, Severity::High, 2)
+        );
+        let apps: Vec<(&str, usize, Severity)> = secret
+            .apps
+            .iter()
+            .map(|a| (a.app.as_str(), a.flows, a.severity))
+            .collect();
+        assert_eq!(
+            apps,
+            [("com.a", 1, Severity::High), ("com.b", 1, Severity::Info)]
+        );
+        let cleartext = &groups[1];
+        assert_eq!(cleartext.flows, 2);
+        assert_eq!(cleartext.apps.len(), 1, "device e left out");
+        assert_eq!(
+            (cleartext.apps[0].app.as_str(), cleartext.apps[0].flows),
+            ("com.a", 2)
+        );
+        // Every device.
+        let all = group(&f.snap, &f.rows, None);
+        assert_eq!(all[1].flows, 3);
+        assert_eq!(all[1].apps[1].app, "com.e");
+        // The view draws them in that order, with counts.
+        let mut v = FindingsView::default();
+        let (groups, with) = v.groups(&f.snap, &f.rows, 1, Some("d"));
+        assert_eq!(with, 3);
+        let texts = draw(&mut v, &groups, with, 2);
+        let at = |t: &str| {
+            texts
+                .iter()
+                .position(|x| x.contains(t))
+                .unwrap_or_else(|| panic!("{t} in {texts:?}"))
+        };
+        assert!(at("Secret or personal data") < at("Cleartext HTTP"));
+        assert!(at("com.a · 2 flows") > at("Cleartext HTTP"));
+        assert!(texts.iter().any(|t| t == "com.b · 1 flow"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == CLICK_HINT));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "3 flows with findings, 2 kinds · still checking 2 flows…"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn severity_shown_as_text() {
+        let f = fixture();
+        let groups = group(&f.snap, &f.rows, Some("d"));
+        let texts = draw(&mut FindingsView::default(), &groups, 3, 0);
+        let joined = texts.join("\n");
+        // The header carries the words, not only a colour.
+        assert!(
+            joined.contains("Secret or personal data · Info to High · 2 flows"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("Cleartext HTTP · Medium · 2 flows"),
+            "{joined}"
+        );
+        // A mixed kind says each app's severity in words too.
+        assert!(texts.iter().any(|t| t == "High"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Info"), "{texts:?}");
+        assert_eq!(severity_text(Severity::Low, Severity::Low), "Low");
+        // An empty view says so.
+        let texts = draw(&mut FindingsView::default(), &[], 0, 0);
+        assert!(texts.iter().any(|t| t == EMPTY_LINE), "{texts:?}");
+    }
+
+    /// A Traffic tab on the fixture's store, showing the Findings view.
+    fn tab(f: &Fixture) -> TrafficView {
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&f.store), 1);
+        v.pull(&f.store, 1);
+        v.set_findings(Arc::new(f.snap.clone()));
+        v.set_mode(TrafficMode::Findings);
+        v
+    }
+
+    /// The tab's second pass (the first lays it out).
+    fn two_passes(v: &mut TrafficView) -> (Vec<Command>, Option<Pick>, Vec<(String, egui::Rect)>) {
+        let ctx = egui::Context::default();
+        pass(&ctx, v, vec![]);
+        pass(&ctx, v, vec![])
+    }
+
+    /// One pass of the tab: its commands, the picker it asked for and the
+    /// texts drawn (with where).
+    fn pass(
+        ctx: &egui::Context,
+        v: &mut TrafficView,
+        events: Vec<egui::Event>,
+    ) -> (Vec<Command>, Option<Pick>, Vec<(String, egui::Rect)>) {
+        let mut out = vec![];
+        let mut pick = None;
+        let input = table::testing::input((1400.0, 900.0), events);
+        let mut output = ctx.run_ui(input, |ui| {
+            v.ui(ui, "d", DeviceKind::Research, &mut pick, &mut out)
+        });
+        output.textures_delta.clear();
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        (out, pick, texts)
+    }
+
+    /// Clicks the text `label`; the commands sent and the picker asked for.
+    fn click(v: &mut TrafficView, label: &str) -> (Vec<Command>, Option<Pick>) {
+        let ctx = egui::Context::default();
+        pass(&ctx, v, vec![]);
+        let (_, _, texts) = pass(&ctx, v, vec![]);
+        let at = texts
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("{label} in {texts:?}"))
+            .1
+            .center();
+        let [down, up] = table::testing::click_at(at);
+        let (mut out, mut pick, _) = pass(&ctx, v, down);
+        let (more, later, _) = pass(&ctx, v, up);
+        out.extend(more);
+        pick = pick.or(later);
+        (out, pick)
+    }
+
+    #[test]
+    fn click_filters_flows() {
+        let f = fixture();
+        let mut v = tab(&f);
+        let (out, pick) = click(&mut v, "com.a · 2 flows");
+        assert!(pick.is_none());
+        assert!(
+            out.iter()
+                .all(|c| !matches!(c, Command::Proxy(ProxyCommand::ExportFindings { .. }))),
+            "{out:?}"
+        );
+        assert_eq!(v.mode(), TrafficMode::Flows);
+        assert_eq!(v.query_text(), "finding:cleartext package:com.a");
+        assert_eq!(
+            filter_query(FindingKind::TokenInUrl, "com.example app"),
+            "finding:token-in-url package:\"com.example app\""
+        );
+        // Only the flows with that finding show (and the ⚑ mark).
+        let shown = v.visible("d");
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
+        assert!(texts.iter().any(|t| t == "⚑ /x"), "{texts:?}");
+    }
+
+    #[test]
+    fn save_report_opens_a_picker() {
+        let f = fixture();
+        let mut v = tab(&f);
+        let (out, pick) = click(&mut v, SAVE_REPORT);
+        assert!(out.is_empty(), "{out:?}");
+        let pick = pick.expect("a picker");
+        assert_eq!(
+            pick,
+            Pick::SaveFindings {
+                epoch: 1,
+                device: Some("d".into())
+            }
+        );
+        assert!(pick.is_traffic());
+        let cmds = crate::pickers::commands_for("d", &pick, vec!["/tmp/f.md".into()]);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [Command::Proxy(ProxyCommand::ExportFindings { epoch: 1, device: Some(d), dest })]
+                    if d == "d" && dest == &std::path::PathBuf::from("/tmp/f.md")
+            ),
+            "{cmds:?}"
+        );
+        // Its answer is said by the view.
+        v.after_pick(&pick, true, None);
+        v.on_event(
+            "d",
+            &aemu_core::Event::Saved {
+                what: aemu_core::SAVED_FINDINGS.into(),
+                path: "/tmp/f.md".into(),
+            },
+        );
+        let (ok, line) = v.action_line().expect("said");
+        assert!(ok && line.contains("Findings report"), "{line}");
+        // A snapshot of another store is not used.
+        let mut other = f.snap.clone();
+        other.epoch = 9;
+        v.set_findings(Arc::new(other));
+        let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
+        assert!(texts.iter().any(|t| t == EMPTY_LINE), "{texts:?}");
+    }
+
+    /// The texts the view draws (after a first pass that lays it out).
+    fn draw(
+        v: &mut FindingsView,
+        groups: &[KindCount],
+        with: usize,
+        pending: usize,
+    ) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut texts = vec![];
+        for _ in 0..2 {
+            let input = table::testing::input((1000.0, 900.0), vec![]);
+            let mut every = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                v.ui(ui, "d", groups, with, pending, &mut every);
+            });
+            output.textures_delta.clear();
+            texts = output
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    }
+}

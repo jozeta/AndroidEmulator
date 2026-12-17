@@ -9,6 +9,7 @@
 
 use super::capture::CaptureView;
 use super::certs::{CertSection, DeviceFacts};
+use super::findings::{FindingsAction, FindingsView};
 use super::inspector::{
     CRED_FOUND, CRED_UNCHECKED, CredAction, CredChoice, CredDialog, GONE, Inspector, QUIC_LABEL,
     SEND_TO_REPEATER, is_http_request,
@@ -25,10 +26,11 @@ use crate::pickers::Pick;
 use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
     BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
-    DeviceKind, Event, FlowFacts, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary,
-    HAR_EXPORT_FAILED, HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand,
-    InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings, Origin, ProxyCommand,
-    QUIC_NEEDS_ROOT, QueryError, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED,
+    DeviceKind, Event, FINDINGS_SAVE_FAILED, FindingKind, FindingTag, FindingsSnapshot, FlowFacts,
+    FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary, HAR_EXPORT_FAILED,
+    HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand, InterceptSettings,
+    MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings, Origin, ProxyCommand, QUIC_NEEDS_ROOT,
+    QueryError, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED,
     SESSION_SAVE_FAILED, SearchSnapshot, Side, SortKey, TrafficPrefs, Transport, UserError,
     flow_kind, flow_token, flows_credential_check, has_secret, query_tokens, sanitize_line,
     sort_flows, tls_rejected_label, to_curl_checked,
@@ -429,9 +431,9 @@ fn plain(text: &str) -> String {
 }
 
 /// The marks at the start of a Path cell (Decision 25): `✎` a side was
-/// edited (by rules or by hand), `↻` sent by you (Repeater, Intruder);
-/// each followed by a space.
-pub fn path_marks(s: &FlowSummary) -> String {
+/// edited (by rules or by hand), `↻` sent by you (Repeater, Intruder), `⚑`
+/// a passive check found something (`flagged`); each followed by a space.
+pub fn path_marks(s: &FlowSummary, flagged: bool) -> String {
     let mut marks = String::new();
     if s.req_edit.is_edited() || s.res_edit.is_edited() {
         marks.push_str("✎ ");
@@ -439,30 +441,58 @@ pub fn path_marks(s: &FlowSummary) -> String {
     if s.origin != Origin::Device {
         marks.push_str("↻ ");
     }
+    if flagged {
+        marks.push_str("⚑ ");
+    }
     marks
 }
 
-/// What a Path cell's marks mean, for its hover.
-fn mark_meaning(s: &FlowSummary) -> Option<String> {
+/// What a Path cell's marks mean, for its hover; `findings` are the kinds
+/// found on the flow.
+fn mark_meaning(s: &FlowSummary, findings: &[FindingTag]) -> Option<String> {
     let mut parts = Vec::new();
     if s.req_edit.is_edited() || s.res_edit.is_edited() {
-        parts.push("✎ Edited before it went on (the inspector shows the original)");
+        parts.push("✎ Edited before it went on (the inspector shows the original)".to_string());
     }
     if s.origin != Origin::Device {
-        parts.push("↻ Sent by you");
+        parts.push("↻ Sent by you".to_string());
+    }
+    if !findings.is_empty() {
+        let titles: Vec<&str> = findings
+            .iter()
+            .filter_map(|t| FindingKind::from_id(t.0).map(FindingKind::title))
+            .collect();
+        parts.push(format!(
+            "⚑ Findings: {} (see the Findings view)",
+            titles.join(", ")
+        ));
     }
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-/// The text of column `col` (in [`columns`] order) for one flow.
+/// The text of column `col` (in [`columns`] order) for one flow, without
+/// the findings mark (tests).
+#[cfg(test)]
 pub fn cell_text(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> String {
+    cell_text_marked(s, col, api, system_trusted, false)
+}
+
+/// [`cell_text`], the Path cell marked `⚑` when `flagged` (the flow has
+/// findings).
+pub fn cell_text_marked(
+    s: &FlowSummary,
+    col: usize,
+    api: u32,
+    system_trusted: bool,
+    flagged: bool,
+) -> String {
     match col {
         0 => clock(s),
         1 => plain(&s.device),
         2 => plain(s.package_label()),
         3 => plain(&s.method),
         4 => plain(&s.host),
-        5 => format!("{}{}", path_marks(s), plain(&s.path)),
+        5 => format!("{}{}", path_marks(s, flagged), plain(&s.path)),
         6 => status_text(s, api, system_trusted),
         7 => kind_label(flow_kind(s)).to_string(),
         8 => s.content_type.as_deref().map(plain).unwrap_or_default(),
@@ -478,8 +508,15 @@ pub fn cell_text(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) ->
     }
 }
 
-/// The hover text of a cell, where the cell may be cut or says more.
-fn cell_hover(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> Option<String> {
+/// The hover text of a cell, where the cell may be cut or says more;
+/// `findings` are the kinds found on the flow.
+fn cell_hover(
+    s: &FlowSummary,
+    col: usize,
+    api: u32,
+    system_trusted: bool,
+    findings: &[FindingTag],
+) -> Option<String> {
     let long = |t: &str| sanitize_line(&truncate(t, HOVER_CHARS), false);
     match col {
         2 => Some(format!(
@@ -487,7 +524,7 @@ fn cell_hover(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> Op
             long(s.package_label())
         )),
         4 => Some(long(&s.host)),
-        5 => Some(match mark_meaning(s) {
+        5 => Some(match mark_meaning(s, findings) {
             Some(meaning) => format!("{}\n{meaning}", long(&s.url())),
             None => long(&s.url()),
         }),
@@ -581,7 +618,7 @@ fn columns_menu(ui: &mut Ui, on: &[usize]) -> Option<ColAction> {
 /// The views of the Traffic tab (the strip at its top). Only those in
 /// [`TrafficMode::SHOWN`] are offered; the others come with their tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Findings and the rest come with their tasks.
+#[allow(dead_code)] // Map and the rest come with their tasks.
 pub enum TrafficMode {
     #[default]
     Flows,
@@ -595,10 +632,11 @@ pub enum TrafficMode {
 
 impl TrafficMode {
     /// The views the strip offers.
-    pub const SHOWN: [TrafficMode; 3] = [
+    pub const SHOWN: [TrafficMode; 4] = [
         TrafficMode::Flows,
         TrafficMode::Intercept,
         TrafficMode::Repeater,
+        TrafficMode::Findings,
     ];
 
     /// The strip's label.
@@ -620,6 +658,7 @@ impl TrafficMode {
             TrafficMode::Flows => "The recorded requests and responses",
             TrafficMode::Intercept => "Paused requests, to edit, forward or drop",
             TrafficMode::Repeater => "Edit requests and send them again",
+            TrafficMode::Findings => "What passive checks found, by kind and app",
             _ => "",
         }
     }
@@ -680,6 +719,8 @@ struct ShownKey {
     device: String,
     /// Bumped whenever the search results change.
     search: u64,
+    /// Bumped whenever the findings change (0 while the query names none).
+    findings: u64,
 }
 
 /// An export or session action sent to the core (after its picker).
@@ -688,6 +729,7 @@ enum Awaiting {
     Har,
     SaveSession,
     OpenSession,
+    Findings,
 }
 
 /// An entry of a row's context menu.
@@ -823,15 +865,35 @@ pub struct TrafficView {
     search_seq: u64,
     /// The store epoch the search was asked for.
     search_epoch: u64,
+    /// The core's findings as last pulled (`CoreHandle::findings`), and
+    /// the kinds of each flow from them.
+    findings: Option<Arc<FindingsSnapshot>>,
+    finding_tags: HashMap<FlowId, Vec<FindingTag>>,
+    /// `Event::FindingsChanged` came: pull the findings again.
+    findings_stale: bool,
+    /// Bumped whenever the findings change.
+    findings_seq: u64,
+    /// The Findings view.
+    findings_view: FindingsView,
 }
 
-/// What the table knows from the core's body search: a row whose content
-/// isn't known (yet) is hidden.
-struct SearchFacts<'a>(Option<&'a SearchSnapshot>);
+/// What the table knows from the core: the body search (a row whose
+/// content isn't known (yet) is hidden) and the findings (of the store
+/// shown only; a flow not checked yet has none).
+struct TableFacts<'a> {
+    search: Option<&'a SearchSnapshot>,
+    findings: Option<&'a HashMap<FlowId, Vec<FindingTag>>>,
+}
 
-impl FlowFacts for SearchFacts<'_> {
+impl FlowFacts for TableFacts<'_> {
     fn content_match(&self, id: FlowId) -> Option<bool> {
-        self.0.filter(|s| s.matched.contains(&id)).map(|_| true)
+        self.search
+            .filter(|s| s.matched.contains(&id))
+            .map(|_| true)
+    }
+
+    fn findings(&self, id: FlowId) -> Option<&[FindingTag]> {
+        self.findings?.get(&id).map(Vec::as_slice)
     }
 }
 
@@ -962,6 +1024,12 @@ impl Default for TrafficView {
             search_stale: false,
             search_seq: 0,
             search_epoch: 0,
+            findings: None,
+            finding_tags: HashMap::new(),
+            // A new window pulls the findings there are at once.
+            findings_stale: true,
+            findings_seq: 0,
+            findings_view: FindingsView::default(),
         }
     }
 }
@@ -1139,7 +1207,10 @@ impl TrafficView {
     /// table order: this device's (or every device's) rows that pass the
     /// query, sorted stably.
     pub fn visible(&self, device: &str) -> Vec<usize> {
-        let facts = SearchFacts(self.current_search());
+        let facts = TableFacts {
+            search: self.current_search(),
+            findings: self.current_tags(),
+        };
         let picked: Vec<usize> = (0..self.rows.len())
             .filter(|&i| {
                 let r = &self.rows[i];
@@ -1175,6 +1246,11 @@ impl TrafficView {
             all_devices: self.all_devices,
             device: device.to_string(),
             search: self.search_seq,
+            findings: if self.query.names_findings() {
+                self.findings_seq
+            } else {
+                0
+            },
         };
         if let Some((k, rows)) = &self.shown
             && *k == key
@@ -1610,6 +1686,37 @@ impl TrafficView {
         std::mem::take(&mut self.search_stale)
     }
 
+    /// The core's findings, pulled after `Event::FindingsChanged`; used
+    /// only while their epoch is the store shown's.
+    pub fn set_findings(&mut self, snap: Arc<FindingsSnapshot>) {
+        self.finding_tags = snap.tags();
+        self.findings = Some(snap);
+        self.findings_seq += 1;
+    }
+
+    /// Whether the findings are to be pulled again (once per change).
+    pub fn take_findings_stale(&mut self) -> bool {
+        std::mem::take(&mut self.findings_stale)
+    }
+
+    /// The findings, when they are of the store shown.
+    fn current_findings(&self) -> Option<&Arc<FindingsSnapshot>> {
+        self.findings
+            .as_ref()
+            .filter(|s| self.pulled && s.epoch == self.store_epoch)
+    }
+
+    /// The kinds of each flow, when the findings are of the store shown.
+    fn current_tags(&self) -> Option<&HashMap<FlowId, Vec<FindingTag>>> {
+        self.current_findings().map(|_| &self.finding_tags)
+    }
+
+    /// The filter text (tests).
+    #[cfg(test)]
+    pub fn query_text(&self) -> &str {
+        &self.query_text
+    }
+
     /// The search results for the query shown, if the core has them.
     /// Only for the query asked and the store shown: flow ids name other
     /// flows in another store.
@@ -1827,6 +1934,7 @@ impl TrafficView {
                 self.cert.chrome_hsts(result.clone());
             }
             Event::SearchProgress { window } if window == device => self.search_stale = true,
+            Event::FindingsChanged => self.findings_stale = true,
             Event::InterceptState { .. }
             | Event::InterceptChanged { .. }
             | Event::InterceptRefused { .. }
@@ -2139,6 +2247,7 @@ impl TrafficView {
             Pick::SaveHar { .. } => Awaiting::Har,
             Pick::SaveSession { .. } => Awaiting::SaveSession,
             Pick::OpenSession => Awaiting::OpenSession,
+            Pick::SaveFindings { .. } => Awaiting::Findings,
             _ => return,
         };
         self.awaiting = None;
@@ -2179,6 +2288,12 @@ impl TrafficView {
                 self.say(false, error_line(e));
             }
             (Awaiting::OpenSession, Event::SessionLoaded { .. }) => self.action = None,
+            (Awaiting::Findings, Event::Saved { what, path }) if what == SAVED_FINDINGS => {
+                self.say(true, saved_line(what, path));
+            }
+            (Awaiting::Findings, Event::Error(e)) if e.title == FINDINGS_SAVE_FAILED => {
+                self.say(false, error_line(e));
+            }
             _ => return,
         }
         self.awaiting = None;
@@ -2237,6 +2352,14 @@ impl TrafficView {
                 Some(Err(why)) => self.say(false, &why),
                 None => {}
             }
+            self.hand_off(ui, pick);
+            return;
+        }
+        if self.mode == TrafficMode::Findings {
+            if read_only {
+                self.session_banner(ui, out);
+            }
+            self.findings_ui(ui, id);
             self.hand_off(ui, pick);
             return;
         }
@@ -2420,6 +2543,49 @@ impl TrafficView {
         }
         if let Some(p) = self.pick.take() {
             *pick = Some(p);
+        }
+    }
+
+    /// The Findings view: the findings of the store shown, this device's
+    /// flows or every device's; a click on an app shows its flows.
+    fn findings_ui(&mut self, ui: &mut Ui, id: &str) {
+        if let Some((ok, text)) = &self.action {
+            let p = crate::theme::palette_of(ui);
+            let color = if *ok { p.muted } else { p.bad_text };
+            ui.add(Label::new(RichText::new(text.as_str()).color(color)).wrap());
+        }
+        let device = (!self.all_devices).then_some(id);
+        let empty = FindingsSnapshot::default();
+        let snap = self.current_findings().cloned();
+        let snap_ref = snap.as_deref().unwrap_or(&empty);
+        let (groups, with) = self
+            .findings_view
+            .groups(snap_ref, &self.rows, self.version, device);
+        let mut every = self.all_devices;
+        let action = self.findings_view.ui(
+            ui,
+            id,
+            &groups,
+            with,
+            snap.as_ref().map_or(0, |s| s.pending),
+            &mut every,
+        );
+        self.all_devices = every;
+        match action {
+            Some(FindingsAction::Filter(query)) => {
+                self.set_query(&query);
+                self.set_mode(TrafficMode::Flows);
+            }
+            Some(FindingsAction::SaveReport) => {
+                if let Some(s) = &snap {
+                    self.action = None;
+                    self.pick = Some(Pick::SaveFindings {
+                        epoch: s.epoch,
+                        device: device.map(str::to_owned),
+                    });
+                }
+            }
+            None => {}
         }
     }
 
@@ -2880,6 +3046,13 @@ impl TrafficView {
             scroll_bottom: self.scroll_to_end(),
         };
         let (rows, api, trusted) = (&self.rows, self.api, self.system_trusted);
+        let tags = self
+            .current_findings()
+            .is_some()
+            .then_some(&self.finding_tags);
+        let tags_of = |id: FlowId| -> &[FindingTag] {
+            tags.and_then(|t| t.get(&id)).map_or(&[], Vec::as_slice)
+        };
         let p = crate::theme::palette_of(ui);
         let mut picked: Option<(RowAction, usize)> = None;
         // A saved session's rows aren't this device's live traffic.
@@ -2925,7 +3098,8 @@ impl TrafficView {
                         let Some(&col) = map.get(col) else {
                             return;
                         };
-                        let text = cell_text(s, col, api, trusted);
+                        let flagged = !tags_of(s.id).is_empty();
+                        let text = cell_text_marked(s, col, api, trusted, flagged);
                         let rich = match col {
                             0 | 10 | 11 | 12 => mono(text),
                             2 if s.package.as_deref().is_none_or(|p| p == "unknown") => {
@@ -2943,7 +3117,7 @@ impl TrafficView {
                     },
                     |row, col| {
                         let s = shown.get(row).map(|&i| &rows[i])?;
-                        cell_hover(s, *map.get(col)?, api, trusted)
+                        cell_hover(s, *map.get(col)?, api, trusted, tags_of(s.id))
                     },
                     Some(&mut menu),
                     Some(&mut header_menu),
@@ -4395,7 +4569,7 @@ mod tests {
         // The hover says what the marks mean (they are in none of egui's
         // own fonts; eframe's system fonts draw them, as the shortcuts'
         // arrows).
-        let hover = cell_hover(&both, 5, 34, false).expect("hover");
+        let hover = cell_hover(&both, 5, 34, false, &[]).expect("hover");
         assert!(hover.contains("Edited"), "{hover}");
         assert!(hover.contains("Sent by you"), "{hover}");
     }
@@ -4683,7 +4857,8 @@ mod tests {
             [
                 TrafficMode::Flows,
                 TrafficMode::Intercept,
-                TrafficMode::Repeater
+                TrafficMode::Repeater,
+                TrafficMode::Findings
             ]
         );
     }

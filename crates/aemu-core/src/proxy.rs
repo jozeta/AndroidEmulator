@@ -115,6 +115,20 @@ pub enum ProxyCommand {
     Search { window: String, query: String },
     /// Stop window `window`'s search; what it found so far stays.
     StopSearch { window: String },
+    /// Write the findings of the store shown (of `device`'s flows, or
+    /// every device's) as a Markdown report at `dest` (a path the user
+    /// chose; an existing file is replaced whole). `epoch` is the store
+    /// epoch the findings were shown for (`FindingsSnapshot::epoch`): when
+    /// another store is shown, nothing is written and the error says
+    /// [`TRAFFIC_CHANGED_SAVE`]. The report quotes no value (see
+    /// `findings_report`). Runs on a blocking worker; answered with
+    /// `Event::Saved` ([`SAVED_FINDINGS`]), or `Event::Error`
+    /// ([`FINDINGS_SAVE_FAILED`]).
+    ExportFindings {
+        epoch: u64,
+        device: Option<String>,
+        dest: PathBuf,
+    },
 }
 
 /// How a HAR export treats credentials (headers such as `Authorization`
@@ -179,6 +193,11 @@ pub const TRAFFIC_CHANGED_EXPORT: &str = "The traffic changed; export again";
 pub const TRAFFIC_CHANGED_SAVE: &str = "The traffic changed; save again";
 /// `Event::Saved`'s `what` for a saved traffic session.
 pub const SAVED_SESSION: &str = "Traffic session";
+/// `Event::Saved`'s `what` for a saved findings report.
+pub const SAVED_FINDINGS: &str = "Findings report";
+/// The title of the error when a findings report couldn't be saved
+/// (`Event::Error`).
+pub const FINDINGS_SAVE_FAILED: &str = "Couldn't save the findings report";
 /// A loaded session's spill folder in `<data>/tmp`: this and random hex.
 pub(crate) const SESSION_PREFIX: &str = "session-";
 
@@ -241,6 +260,8 @@ pub(crate) struct Proxy {
     pub(crate) searches: Arc<crate::flowsearch::Searches>,
     /// Each window's Repeater sends.
     pub(crate) repeaters: Arc<crate::repeater::Repeaters>,
+    /// The passive findings of the store shown.
+    pub(crate) findings: Arc<crate::findings::Findings>,
 }
 
 impl Proxy {
@@ -272,6 +293,7 @@ impl Proxy {
             rules: crate::rules::Switch::default(),
             searches: Arc::default(),
             repeaters: Arc::default(),
+            findings: Arc::default(),
         }
     }
 
@@ -569,6 +591,31 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                 c.emit(Event::SearchProgress { window });
             }
         }
+        ProxyCommand::ExportFindings {
+            epoch,
+            device,
+            dest,
+        } => {
+            let snap = c.proxy.findings.snapshot();
+            let shown = c.proxy.shown();
+            tokio::spawn(async move {
+                match export_findings(shown, snap, epoch, device, dest).await {
+                    Ok(path) => c.emit(Event::Saved {
+                        what: SAVED_FINDINGS.into(),
+                        path,
+                    }),
+                    Err(why) => c.emit(Event::Error(uerr(
+                        FINDINGS_SAVE_FAILED,
+                        next_step(
+                            &why,
+                            TRAFFIC_CHANGED_SAVE,
+                            "Check that the folder is writable and has enough space.",
+                        ),
+                        why,
+                    ))),
+                }
+            });
+        }
         ProxyCommand::CloseSession => {
             tokio::spawn(async move {
                 close_session(&c.proxy).await;
@@ -699,6 +746,61 @@ fn write_har_file(
 ) -> Result<(), String> {
     #[cfg(test)]
     lock(&EXPORT_THREADS).push((dest.to_path_buf(), std::thread::current().id()));
+    write_replacing(dest, |out| {
+        aemu_proxy::write_har_checked(store, ids, mode, &crate::has_secret, out)
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// Writes the findings of `snap` on the store `shown` (of `device`, or
+/// every device) as a Markdown report at `dest` on a blocking worker; the
+/// path written. Refused, writing nothing, when the store shown or the
+/// findings are no longer of `epoch`.
+pub(crate) async fn export_findings(
+    shown: Shown,
+    snap: Arc<crate::findings::FindingsSnapshot>,
+    epoch: u64,
+    device: Option<String>,
+    dest: PathBuf,
+) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || {
+        let (store, shown_epoch) = lock(&shown).clone();
+        if shown_epoch != epoch || snap.epoch != epoch {
+            return Err(TRAFFIC_CHANGED_SAVE.to_owned());
+        }
+        let mut rows = Vec::new();
+        let mut seq = 0;
+        loop {
+            let pull = store.summaries_since(seq, 2000);
+            let full = pull.rows.len() >= 2000;
+            seq = pull.next_seq;
+            rows.extend(pull.rows);
+            if !full {
+                break;
+            }
+        }
+        let md = crate::findings::findings_report(
+            &snap,
+            &rows,
+            device.as_deref(),
+            aemu_platform::app_version(),
+        );
+        write_replacing(&dest, |out| {
+            std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
+        })
+        .map(|()| dest)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+/// Writes a new owner-only temporary file next to `dest` with `write`,
+/// then renames it over `dest` (a link there is replaced, never followed).
+/// Blocking. The error text names the file, never its content.
+fn write_replacing(
+    dest: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+) -> Result<(), String> {
     let name = dest
         .file_name()
         .ok_or_else(|| format!("{} is not a file name", dest.display()))?;
@@ -710,16 +812,14 @@ fn write_har_file(
     let file =
         aemu_platform::create_private_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let mut out = std::io::BufWriter::new(file);
-    let written = aemu_proxy::write_har_checked(store, ids, mode, &crate::has_secret, &mut out)
-        .map_err(|e| e.to_string())
-        .and_then(|()| {
-            let file = out.into_inner().map_err(|e| e.error().to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-            drop(file);
-            // Windows can't rename onto a file that is open elsewhere; the
-            // error then says so.
-            std::fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))
-        });
+    let written = write(&mut out).and_then(|()| {
+        let file = out.into_inner().map_err(|e| e.error().to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        // Windows can't rename onto a file that is open elsewhere; the
+        // error then says so.
+        std::fs::rename(&tmp, dest).map_err(|e| format!("{}: {e}", dest.display()))
+    });
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1313,6 +1413,7 @@ pub(crate) fn device_gone(core: &SharedCore, device: &str) {
 pub(crate) async fn quit(core: &SharedCore) {
     core.proxy.closing.store(true, Ordering::SeqCst);
     core.proxy.searches.quit().await;
+    core.proxy.findings.quit().await;
     core.proxy.repeaters.quit().await;
     // Every held item is released before any listener stops.
     crate::intercept::quit(core);

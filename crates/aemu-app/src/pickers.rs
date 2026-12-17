@@ -28,6 +28,9 @@ pub enum Pick {
     SaveSession { epoch: u64 },
     /// A session file to open.
     OpenSession,
+    /// Where to save the findings report of the store at `epoch` (the
+    /// findings' epoch), for `device`'s flows or every device's.
+    SaveFindings { epoch: u64, device: Option<String> },
 }
 
 impl Pick {
@@ -35,7 +38,10 @@ impl Pick {
     pub fn is_traffic(&self) -> bool {
         matches!(
             self,
-            Pick::SaveHar { .. } | Pick::SaveSession { .. } | Pick::OpenSession
+            Pick::SaveHar { .. }
+                | Pick::SaveSession { .. }
+                | Pick::OpenSession
+                | Pick::SaveFindings { .. }
         )
     }
 }
@@ -66,6 +72,12 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .set_title("Open traffic session")
             .add_filter("Traffic session", &["aemutraffic"])
             .pick_file()
+            .map(|p| vec![p]),
+        Pick::SaveFindings { .. } => dialog
+            .set_title("Save findings report")
+            .add_filter("Markdown", &["md"])
+            .set_file_name("findings.md")
+            .save_file()
             .map(|p| vec![p]),
     };
     chosen.unwrap_or_default()
@@ -134,6 +146,17 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
             .into_iter()
             .take(1)
             .map(|p| Command::Proxy(ProxyCommand::LoadSession(p)))
+            .collect(),
+        Pick::SaveFindings { epoch, device } => paths
+            .into_iter()
+            .take(1)
+            .map(|dest| {
+                Command::Proxy(ProxyCommand::ExportFindings {
+                    epoch: *epoch,
+                    device: device.clone(),
+                    dest,
+                })
+            })
             .collect(),
     }
 }

@@ -339,6 +339,11 @@ impl App {
                 window.set_search(self.core.flow_search(id));
                 changed = true;
             }
+            // The findings, after `FindingsChanged` (one snapshot for all).
+            if window.take_findings_stale() {
+                window.set_findings(self.core.findings());
+                changed = true;
+            }
             if changed {
                 ctx.request_repaint_of(window.viewport());
             }

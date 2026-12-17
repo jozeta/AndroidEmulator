@@ -848,6 +848,17 @@ impl DeviceWindow {
         lock(&self.state).tools.traffic.take_search_stale()
     }
 
+    /// Whether the Traffic tab's findings are to be pulled again (once per
+    /// `Event::FindingsChanged`).
+    pub fn take_findings_stale(&self) -> bool {
+        lock(&self.state).tools.traffic.take_findings_stale()
+    }
+
+    /// The core's passive findings of the store shown.
+    pub fn set_findings(&self, snap: Arc<aemu_core::FindingsSnapshot>) {
+        lock(&self.state).tools.traffic.set_findings(snap);
+    }
+
     /// The core's body search for this window (`None`: it has none).
     pub fn set_search(&self, snap: Option<aemu_core::SearchSnapshot>) {
         lock(&self.state).tools.traffic.set_search(snap);

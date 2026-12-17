@@ -85,7 +85,10 @@ pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use chrome_fix::{CHROME_FIX_FOREIGN, CHROME_FIX_NEEDS_ROOT, CHROME_FIX_RESTART};
 pub use commands::Command;
 pub use content::Content;
-pub use findings::{Finding, FindingKind, MAX_FINDINGS_PER_FLOW, Severity, Where};
+pub use findings::{
+    Finding, FindingKind, FindingsSnapshot, MAX_FINDINGS_PER_FLOW, REPORT_GROUP_FLOWS, Severity,
+    Where, findings_report,
+};
 pub use flowquery::{
     BodyText, COMMON_METHODS, ContentQuery, FLOW_IS_VALUES, FLOW_QUERY_KEYS, FindingTag,
     FlowContent, FlowFacts, FlowKind, FlowQuery, FlowToken, MAX_SEARCH_BYTES, NoFacts, SortKey,
@@ -102,10 +105,10 @@ pub use logquery::{
     TokenMeaning, log_query_help, parse_log_time_ms, query_tokens, token_meaning,
 };
 pub use proxy::{
-    CREDENTIALS_LEFT_OUT, DECODE_FAILED, HAR_EXPORT_FAILED, HarCredentials, HostIsolation,
-    ProxyCommand, QUIC_NEEDS_ROOT, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION,
-    SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, TRAFFIC_CHANGED_EXPORT, TRAFFIC_CHANGED_SAVE,
-    is_our_proxy_value,
+    CREDENTIALS_LEFT_OUT, DECODE_FAILED, FINDINGS_SAVE_FAILED, HAR_EXPORT_FAILED, HarCredentials,
+    HostIsolation, ProxyCommand, QUIC_NEEDS_ROOT, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT,
+    SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, TRAFFIC_CHANGED_EXPORT,
+    TRAFFIC_CHANGED_SAVE, is_our_proxy_value,
 };
 pub use repeater::{
     BodyDecoding, CUT_NOT_DECODED, MAX_REPEATER_BODY, MAX_WINDOW_SENDS, MIN_SEND_GAP,
@@ -346,6 +349,9 @@ pub enum Event {
     SearchProgress {
         window: String,
     },
+    /// The passive findings of the store shown changed (at most every
+    /// 500 ms): pull them with [`CoreHandle::findings`].
+    FindingsChanged,
     /// A verdict on held item `id` wasn't taken: the item is gone, or the
     /// edit was refused (then it stays held). `reason` names the line,
     /// never the edited text.
@@ -515,6 +521,7 @@ pub struct CoreHandle {
     intercept: Arc<aemu_proxy::InterceptHub>,
     hsts: aemu_proxy::HstsSwitches,
     searches: Arc<flowsearch::Searches>,
+    findings: Arc<findings::Findings>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -558,6 +565,13 @@ impl CoreHandle {
     /// `Event::SearchProgress`), if it has one.
     pub fn flow_search(&self, window: &str) -> Option<SearchSnapshot> {
         self.searches.snapshot(window)
+    }
+
+    /// The passive findings of the store shown (after
+    /// `Event::FindingsChanged`): use them only while their `epoch` is the
+    /// one [`flows`](Self::flows) gives.
+    pub fn findings(&self) -> Arc<FindingsSnapshot> {
+        self.findings.snapshot()
     }
 
     /// Whether Remove HSTS is on for device `device` now.
@@ -614,6 +628,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let intercept = proxy.hub();
     let hsts = proxy.hsts_switches();
     let searches = Arc::clone(&proxy.searches);
+    let findings = Arc::clone(&proxy.findings);
     let core = Arc::new(Core {
         paths,
         host,
@@ -662,6 +677,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         intercept,
         hsts,
         searches,
+        findings,
         thread,
     }
 }
@@ -738,6 +754,15 @@ async fn run(
     tokio::spawn(proxy::flows_worker(core.clone()));
     tokio::spawn(proxy::accept_worker(core.clone()));
     tokio::spawn(intercept::changes_worker(core.clone()));
+    {
+        let weak = Arc::downgrade(&core);
+        let emit: findings::FindingsEmit = Arc::new(move || {
+            if let Some(core) = weak.upgrade() {
+                core.emit(Event::FindingsChanged);
+            }
+        });
+        core.proxy.findings.start(core.proxy.shown(), emit);
+    }
     if let Err(e) = core.paths.ensure_dirs() {
         core.error(uerr(
             "Couldn't create the app's data folder",

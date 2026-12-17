@@ -7,14 +7,26 @@
 //! id of the rule that matched. Names are cut to 64 characters and made
 //! plain; a name the secret rules flag is `[redacted]`. Every check runs in
 //! linear time on bounded input; malformed input is ignored, never a panic.
+//!
+//! The [`Findings`] worker checks every completed flow of the store shown
+//! once, in batches on blocking workers (never on the command loop), and
+//! publishes a [`FindingsSnapshot`] tagged with the store's epoch (a cleared
+//! or another store starts over). [`findings_report`] writes them as
+//! Markdown without any value.
 
-use crate::analysis::AnalysisBody;
+use crate::analysis::{AnalysisBody, body_with_info};
+use crate::flowquery::FindingTag;
+use crate::proxy::Shown;
 use crate::secrets;
-use aemu_proxy::{FlowDetail, FlowSummary, Header, REDACTED, Side};
+use aemu_proxy::{FlowDetail, FlowId, FlowState, FlowStore, FlowSummary, Header, REDACTED, Side};
 use base64::Engine as _;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
-use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 /// At most this many findings are kept per flow (the most severe first).
 pub const MAX_FINDINGS_PER_FLOW: usize = 32;
@@ -272,8 +284,6 @@ const MAX_PER_KIND: usize = 8;
 /// [`MAX_FINDINGS_PER_FLOW`]. `req_body` and `res_body` are the bodies as
 /// the analysis reads them (`analysis::body_for_analysis`); an unsearchable
 /// body is skipped.
-// The findings worker (Task 15) calls this; until then only the tests do.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn check_flow(
     d: &FlowDetail,
     req_body: &AnalysisBody,
@@ -825,6 +835,631 @@ fn graphql(s: &FlowSummary, req: Option<&str>, res: Option<&str>, c: &mut Collec
             "graphql-introspection",
         );
     }
+}
+
+// ---- The findings of the store shown ----
+
+/// Flows checked per blocking step.
+const BATCH: usize = 200;
+/// `Event::FindingsChanged` comes at most this often.
+pub(crate) const CHANGED_EVERY: Duration = Duration::from_millis(500);
+/// How often the worker looks for new or completed flows when idle.
+const POLL: Duration = Duration::from_millis(250);
+/// Rows per pull from the store (its own cap).
+const PULL: usize = 2000;
+/// How long quit waits for the worker to end.
+const QUIT_WAIT: Duration = Duration::from_secs(3);
+
+/// The findings of the store shown, as the worker last published them.
+#[derive(Debug, Clone, Default)]
+pub struct FindingsSnapshot {
+    /// The epoch of the store checked (`CoreHandle::flows`): flow ids name
+    /// other flows in another store, so these apply only while that store
+    /// is shown.
+    pub epoch: u64,
+    /// New with each published snapshot.
+    pub version: u64,
+    /// The flows with at least one finding (the most severe first).
+    pub by_flow: HashMap<FlowId, Vec<Finding>>,
+    /// Completed flows not checked yet.
+    pub pending: usize,
+}
+
+impl FindingsSnapshot {
+    /// The kinds each flow has, once each, in [`FindingKind::ALL`] order
+    /// (for `is:finding` and `finding:`).
+    pub fn tags(&self) -> HashMap<FlowId, Vec<FindingTag>> {
+        self.by_flow
+            .iter()
+            .map(|(id, list)| {
+                let tags = FindingKind::ALL
+                    .into_iter()
+                    .filter(|k| list.iter().any(|f| f.kind == *k))
+                    .map(|k| FindingTag(k.id()))
+                    .collect();
+                (*id, tags)
+            })
+            .collect()
+    }
+}
+
+/// Says the findings changed (sends `Event::FindingsChanged`).
+pub(crate) type FindingsEmit = Arc<dyn Fn() + Send + Sync>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The findings worker: one for the app, over whichever store is shown.
+#[derive(Default)]
+pub(crate) struct Findings {
+    snap: Mutex<Arc<FindingsSnapshot>>,
+    versions: AtomicU64,
+    cancel: CancellationToken,
+    task: Mutex<Option<JoinHandle<()>>>,
+    running: Arc<AtomicUsize>,
+    /// Quit has begun: the worker doesn't start (again).
+    closed: AtomicBool,
+    /// Every flow checked, in order (tests).
+    #[cfg(test)]
+    checked: Arc<Mutex<Vec<FlowId>>>,
+}
+
+/// Counts the worker task while it lives.
+struct Running(Arc<AtomicUsize>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Findings {
+    /// The findings as last published.
+    pub(crate) fn snapshot(&self) -> Arc<FindingsSnapshot> {
+        Arc::clone(&lock(&self.snap))
+    }
+
+    /// Starts the worker over the store `shown` (once; not after quit).
+    /// Needs a tokio runtime.
+    pub(crate) fn start(self: &Arc<Self>, shown: Shown, emit: FindingsEmit) {
+        let mut task = lock(&self.task);
+        if task.is_some() || self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let running = Running(Arc::clone(&self.running));
+        let job = Job {
+            findings: Arc::downgrade(self),
+            shown,
+            cancel: self.cancel.clone(),
+            emit,
+            #[cfg(test)]
+            log: Arc::clone(&self.checked),
+        };
+        *task = Some(tokio::spawn(async move {
+            let _running = running;
+            job.run().await;
+        }));
+    }
+
+    /// Quit: the worker ends (waited for, at most [`QUIT_WAIT`]) and
+    /// doesn't start again.
+    pub(crate) async fn quit(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+        let task = lock(&self.task).take();
+        if let Some(task) = task
+            && tokio::time::timeout(QUIT_WAIT, task).await.is_err()
+        {
+            tracing::warn!("the findings worker took too long to end");
+        }
+    }
+
+    /// Worker tasks still running (tests).
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Every flow checked so far, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn checked_log(&self) -> Vec<FlowId> {
+        lock(&self.checked).clone()
+    }
+
+    fn publish(&self, w: &Work) {
+        let version = self.versions.fetch_add(1, Ordering::SeqCst) + 1;
+        *lock(&self.snap) = Arc::new(FindingsSnapshot {
+            epoch: w.shown_epoch,
+            version,
+            by_flow: w.by_flow.clone(),
+            pending: w.queue.len(),
+        });
+    }
+}
+
+/// The worker task.
+struct Job {
+    findings: Weak<Findings>,
+    shown: Shown,
+    cancel: CancellationToken,
+    emit: FindingsEmit,
+    #[cfg(test)]
+    log: Arc<Mutex<Vec<FlowId>>>,
+}
+
+impl Job {
+    async fn run(self) {
+        let mut work: Option<Work> = None;
+        let mut last_emit: Option<Instant> = None;
+        let mut dirty = false;
+        loop {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let (store, shown_epoch) = {
+                let shown = lock(&self.shown);
+                (Arc::clone(&shown.0), shown.1)
+            };
+            let w = match work.take() {
+                Some(w) if w.shown_epoch == shown_epoch => w,
+                // The first store, or another one: everything starts over
+                // (the snapshot of the old epoch is ignored meanwhile).
+                _ => {
+                    dirty = true;
+                    self.new_work(store, shown_epoch)
+                }
+            };
+            if !w.busy() {
+                work = Some(w);
+                if dirty {
+                    // Events at most every CHANGED_EVERY.
+                    let wait = last_emit.map_or(Duration::ZERO, |t| {
+                        CHANGED_EVERY.saturating_sub(t.elapsed())
+                    });
+                    if !wait.is_zero() && !self.sleep(wait).await {
+                        return;
+                    }
+                    let Some(w) = &work else { return };
+                    if self.stale(w) {
+                        continue;
+                    }
+                    if !self.publish(w) {
+                        return;
+                    }
+                    last_emit = Some(Instant::now());
+                    dirty = false;
+                    continue;
+                }
+                if !self.sleep(POLL).await {
+                    return;
+                }
+                continue;
+            }
+            let cancel = self.cancel.clone();
+            let mut w = w;
+            let step = tokio::task::spawn_blocking(move || {
+                w.step(&cancel);
+                w
+            });
+            let Ok(mut w) = step.await else {
+                tracing::warn!("a findings step failed; findings stop until the app restarts");
+                return;
+            };
+            if self.stale(&w) {
+                // Another store is shown now: this step's ids name other
+                // flows there. Dropped; the loop starts over.
+                work = Some(w);
+                continue;
+            }
+            dirty |= std::mem::take(&mut w.changed);
+            if dirty && last_emit.is_none_or(|t| t.elapsed() >= CHANGED_EVERY) {
+                if !self.publish(&w) {
+                    return;
+                }
+                last_emit = Some(Instant::now());
+                dirty = false;
+            }
+            work = Some(w);
+        }
+    }
+
+    /// Sleeps `d`; `false` when cancelled meanwhile.
+    async fn sleep(&self, d: Duration) -> bool {
+        tokio::select! {
+            () = self.cancel.cancelled() => false,
+            () = tokio::time::sleep(d) => true,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_work(&self, store: Arc<FlowStore>, shown_epoch: u64) -> Work {
+        Work::new(store, shown_epoch, Arc::clone(&self.log))
+    }
+
+    #[cfg(not(test))]
+    fn new_work(&self, store: Arc<FlowStore>, shown_epoch: u64) -> Work {
+        Work::new(store, shown_epoch)
+    }
+
+    /// Whether another store is shown than the one `w` checked.
+    fn stale(&self, w: &Work) -> bool {
+        lock(&self.shown).1 != w.shown_epoch
+    }
+
+    /// Publishes `w`'s findings and says so; `false` when the worker is to
+    /// end (quit, or the core is gone).
+    fn publish(&self, w: &Work) -> bool {
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        let Some(findings) = self.findings.upgrade() else {
+            return false;
+        };
+        findings.publish(w);
+        (self.emit)();
+        true
+    }
+}
+
+/// The checks of one store; moved into each blocking step.
+struct Work {
+    store: Arc<FlowStore>,
+    /// The epoch of the store shown (`CoreHandle::flows`).
+    shown_epoch: u64,
+    /// The store's own epoch (new when it is cleared).
+    flow_epoch: Option<u64>,
+    next_seq: u64,
+    /// `FlowStore::version` at the last pull.
+    seen_version: Option<(u64, u64)>,
+    /// Completed flows taken in (checked or queued).
+    seen: HashSet<FlowId>,
+    /// Flows to check, oldest first (taken from the end).
+    queue: Vec<FlowId>,
+    by_flow: HashMap<FlowId, Vec<Finding>>,
+    /// The store's oldest flow at the last pull.
+    oldest: FlowId,
+    /// Something to publish since the last step.
+    changed: bool,
+    #[cfg(test)]
+    log: Arc<Mutex<Vec<FlowId>>>,
+}
+
+impl Work {
+    fn new(
+        store: Arc<FlowStore>,
+        shown_epoch: u64,
+        #[cfg(test)] log: Arc<Mutex<Vec<FlowId>>>,
+    ) -> Work {
+        Work {
+            store,
+            shown_epoch,
+            flow_epoch: None,
+            next_seq: 0,
+            seen_version: None,
+            seen: HashSet::new(),
+            queue: Vec::new(),
+            by_flow: HashMap::new(),
+            oldest: FlowId(0),
+            changed: true,
+            #[cfg(test)]
+            log,
+        }
+    }
+
+    /// Whether there is anything to do: flows queued, or the store changed.
+    fn busy(&self) -> bool {
+        !self.queue.is_empty() || self.seen_version != Some(self.store.version())
+    }
+
+    /// Takes in the flows that completed since the last pull; a cleared
+    /// store starts over, and flows the store dropped are forgotten.
+    /// Blocking.
+    fn pull(&mut self) {
+        let version = self.store.version();
+        if self.seen_version == Some(version) {
+            return;
+        }
+        let mut added = false;
+        loop {
+            let mut pull = self.store.summaries_since(self.next_seq, PULL);
+            if self.flow_epoch != Some(pull.epoch) {
+                if self.flow_epoch.is_some() {
+                    self.next_seq = 0;
+                    self.seen.clear();
+                    self.queue.clear();
+                    self.by_flow.clear();
+                    self.oldest = FlowId(0);
+                    self.changed = true;
+                    pull = self.store.summaries_since(0, PULL);
+                }
+                self.flow_epoch = Some(pull.epoch);
+            }
+            let full = pull.rows.len() >= PULL;
+            for row in pull.rows {
+                if row.state != FlowState::Pending && self.seen.insert(row.id) {
+                    self.queue.push(row.id);
+                    added = true;
+                }
+            }
+            self.next_seq = self.next_seq.max(pull.next_seq);
+            // Flows the store dropped (its caps) are forgotten.
+            let oldest = pull.oldest_id;
+            if oldest > self.oldest {
+                self.oldest = oldest;
+                let before = self.by_flow.len();
+                self.by_flow.retain(|id, _| *id >= oldest);
+                self.seen.retain(|id| *id >= oldest);
+                self.changed |= self.by_flow.len() != before;
+            }
+            if !full {
+                break;
+            }
+        }
+        if added {
+            self.queue.sort_unstable();
+            self.changed = true;
+        }
+        self.seen_version = Some(version);
+    }
+
+    /// Pulls, then checks up to [`BATCH`] flows, newest first. Blocking.
+    fn step(&mut self, cancel: &CancellationToken) {
+        self.pull();
+        if self.queue.is_empty() {
+            return;
+        }
+        // Bytes still queued for the spill writer must be on disk first.
+        self.store.sync();
+        for _ in 0..BATCH {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Some(id) = self.queue.pop() else {
+                break;
+            };
+            self.check(id);
+            self.changed = true;
+        }
+    }
+
+    /// Checks flow `id` (once).
+    fn check(&mut self, id: FlowId) {
+        #[cfg(test)]
+        lock(&self.log).push(id);
+        let Some(d) = self.store.detail(id) else {
+            // Dropped from the store meanwhile.
+            return;
+        };
+        let req = body_with_info(&self.store, id, Side::Request, &d.req_body);
+        let res = body_with_info(&self.store, id, Side::Response, &d.res_body);
+        let found = check_flow(&d, &req, &res);
+        if !found.is_empty() {
+            self.by_flow.insert(id, found);
+        }
+    }
+}
+
+/// Flows listed per kind and app in the report; the rest are counted.
+pub const REPORT_GROUP_FLOWS: usize = 50;
+/// Apps named per kind in the report's summary.
+const REPORT_SUMMARY_APPS: usize = 5;
+/// URLs in the report are cut to this many characters.
+const REPORT_URL_CHARS: usize = 300;
+
+/// What the report's URLs mask: what the secret rules flag, and token
+/// parameter names (their values go with them).
+fn report_secret(text: &str) -> bool {
+    secrets::has_secret(text) || aemu_proxy::is_token_param(text)
+}
+
+/// `text` as a Markdown code span: control characters dropped, backticks
+/// made quotes, `|` escaped (for table cells), at most `max` characters.
+fn md_code(text: &str, max: usize) -> String {
+    let mut out = String::from("`");
+    for c in text.chars().filter(|c| !c.is_control()).take(max) {
+        match c {
+            '`' => out.push('\''),
+            '|' => out.push_str("\\|"),
+            c => out.push(c),
+        }
+    }
+    out.push('`');
+    out
+}
+
+/// Where a finding is, in words; names as code, never a value.
+fn where_words(f: &Finding) -> String {
+    let side = match f.side {
+        Side::Request => "request",
+        Side::Response => "response",
+    };
+    match &f.at {
+        Where::Url => "URL".to_owned(),
+        Where::Query(n) => format!("query parameter {}", md_code(n, NAME_LIMIT)),
+        Where::Header(n) => format!("{side} header {}", md_code(n, NAME_LIMIT)),
+        Where::Cookie(n) => format!("{side} cookie {}", md_code(n, NAME_LIMIT)),
+        Where::Body => format!("{side} body"),
+    }
+}
+
+/// `lo` alone, or "`lo` to `hi`".
+fn severity_words(lo: Severity, hi: Severity) -> String {
+    if lo == hi {
+        hi.label().to_owned()
+    } else {
+        format!("{} to {}", lo.label(), hi.label())
+    }
+}
+
+fn flows_word(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "flow" } else { "flows" })
+}
+
+/// One kind's flows: by app (package label), each flow with its findings
+/// of that kind.
+type KindGroup<'a> = BTreeMap<String, Vec<(&'a FlowSummary, Vec<&'a Finding>)>>;
+
+/// The findings of `snap` on the flows `rows` (of `device`, or every
+/// device), as Markdown: a title, the date, the scope, a summary table
+/// (kind · severity · flows · apps), then per kind and app the flows as
+/// `METHOD` and URL (masked as in a HAR export without credentials),
+/// status and where, [`REPORT_GROUP_FLOWS`] per group, then "and N more".
+/// Names only, never a value.
+pub fn findings_report(
+    snap: &FindingsSnapshot,
+    rows: &[FlowSummary],
+    device: Option<&str>,
+    app_version: &str,
+) -> String {
+    let rows: Vec<&FlowSummary> = rows
+        .iter()
+        .filter(|r| device.is_none_or(|d| r.device == d))
+        .collect();
+    let mut groups: BTreeMap<FindingKind, KindGroup<'_>> = BTreeMap::new();
+    let mut with_findings = 0;
+    for r in &rows {
+        let Some(list) = snap.by_flow.get(&r.id).filter(|l| !l.is_empty()) else {
+            continue;
+        };
+        with_findings += 1;
+        for kind in FindingKind::ALL {
+            let of_kind: Vec<&Finding> = list.iter().filter(|f| f.kind == kind).collect();
+            if !of_kind.is_empty() {
+                groups
+                    .entry(kind)
+                    .or_default()
+                    .entry(r.package_label().to_owned())
+                    .or_default()
+                    .push((r, of_kind));
+            }
+        }
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let mut md = String::from("# Findings report\n\n");
+    md.push_str(&format!(
+        "- Saved: {:04}-{:02}-{:02} {:02}:{:02} UTC\n",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute()
+    ));
+    md.push_str(&format!(
+        "- App: AndroidEmulator {}\n",
+        md_code(app_version, 32)
+    ));
+    let scope = match device {
+        Some(d) => format!("device {}", md_code(d, 128)),
+        None => "every device".to_owned(),
+    };
+    md.push_str(&format!(
+        "- Scope: {scope} · {} · {} with findings\n",
+        flows_word(rows.len()),
+        with_findings
+    ));
+    if snap.pending > 0 {
+        md.push_str(&format!(
+            "- Still being checked when saved: {} (not in this report)\n",
+            flows_word(snap.pending)
+        ));
+    }
+    md.push_str(
+        "\nPassive checks of the recorded traffic: nothing was sent or changed. Each finding \
+         names where it is, never a value; URLs are masked as in a HAR export without \
+         credentials.\n\n## Summary\n\n",
+    );
+    if groups.is_empty() {
+        md.push_str("No findings.\n");
+        return md;
+    }
+    // The most severe kinds first, then in the usual order.
+    let mut kinds: Vec<(FindingKind, Severity, Severity)> = groups
+        .iter()
+        .map(|(kind, apps)| {
+            let all = apps
+                .values()
+                .flatten()
+                .flat_map(|(_, f)| f.iter().map(|f| f.severity()));
+            let (lo, hi) = all.fold((Severity::High, Severity::Info), |(lo, hi), s| {
+                (lo.min(s), hi.max(s))
+            });
+            (*kind, lo, hi)
+        })
+        .collect();
+    kinds.sort_by_key(|(kind, _, hi)| (std::cmp::Reverse(*hi), *kind));
+    md.push_str("| Finding | Severity | Flows | Apps |\n| --- | --- | ---: | --- |\n");
+    for (kind, lo, hi) in &kinds {
+        let Some(apps) = groups.get(kind) else {
+            continue;
+        };
+        let count: usize = apps.values().map(Vec::len).sum();
+        let mut names: Vec<String> = apps
+            .keys()
+            .take(REPORT_SUMMARY_APPS)
+            .map(|a| md_code(a, 128))
+            .collect();
+        if apps.len() > REPORT_SUMMARY_APPS {
+            names.push(format!("and {} more", apps.len() - REPORT_SUMMARY_APPS));
+        }
+        md.push_str(&format!(
+            "| {} | {} | {count} | {} |\n",
+            kind.title(),
+            severity_words(*lo, *hi),
+            names.join(", ")
+        ));
+    }
+    for (kind, lo, hi) in &kinds {
+        let Some(apps) = groups.get(kind) else {
+            continue;
+        };
+        md.push_str(&format!(
+            "\n## {}\n\nSeverity: {}. {}\n",
+            kind.title(),
+            severity_words(*lo, *hi),
+            kind.advice()
+        ));
+        for (app, flows) in apps {
+            md.push_str(&format!(
+                "\n### {} ({})\n\n",
+                md_code(app, 128),
+                flows_word(flows.len())
+            ));
+            for (s, found) in flows.iter().take(REPORT_GROUP_FLOWS) {
+                let url = crate::redacted_url(s, &report_secret);
+                let status = s
+                    .status
+                    .map_or_else(|| "no response".to_owned(), |c| c.to_string());
+                let mut wheres: Vec<String> = Vec::new();
+                for f in found {
+                    let w = where_words(f);
+                    if !wheres.contains(&w) {
+                        wheres.push(w);
+                    }
+                }
+                let severity = found
+                    .iter()
+                    .map(|f| f.severity())
+                    .max()
+                    .unwrap_or(kind.severity());
+                md.push_str(&format!(
+                    "- {} {} · {status} · {} · {}\n",
+                    md_code(&s.method, 16),
+                    md_code(&url, REPORT_URL_CHARS),
+                    wheres.join(", "),
+                    severity.label()
+                ));
+            }
+            if flows.len() > REPORT_GROUP_FLOWS {
+                md.push_str(&format!(
+                    "- and {} more\n",
+                    flows.len() - REPORT_GROUP_FLOWS
+                ));
+            }
+        }
+    }
+    md
 }
 
 #[cfg(test)]
@@ -1553,5 +2188,423 @@ mod tests {
                 &b[..12]
             );
         }
+    }
+
+    // ---- Task 15: the worker, the filter keys and the report ----
+
+    use crate::analysis::testing::{add_flow, finish, header};
+    use crate::flowquery::{FindingTag, FlowFacts, FlowQuery};
+    use crate::proxy::Shown;
+    use aemu_proxy::{FlowStore, StoreLimits};
+    use std::sync::{Arc, Mutex};
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        store: Arc<FlowStore>,
+        shown: Shown,
+        findings: Arc<Findings>,
+        emitted: Arc<Mutex<Vec<Instant>>>,
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(FlowStore::new(
+                dir.path().join("flows"),
+                StoreLimits::default(),
+            ));
+            let shown: Shown = Arc::new(Mutex::new((Arc::clone(&store), 1)));
+            Rig {
+                _dir: dir,
+                store,
+                shown,
+                findings: Arc::new(Findings::default()),
+                emitted: Arc::default(),
+            }
+        }
+
+        fn start(&self) {
+            let log = Arc::clone(&self.emitted);
+            let emit: FindingsEmit = Arc::new(move || log.lock().unwrap().push(Instant::now()));
+            self.findings.start(Arc::clone(&self.shown), emit);
+        }
+
+        /// Waits (at most 30 s) until the snapshot passes `ok`.
+        async fn until(&self, ok: impl Fn(&FindingsSnapshot) -> bool) -> Arc<FindingsSnapshot> {
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                let s = self.findings.snapshot();
+                if ok(&s) {
+                    return s;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "epoch {} version {} pending {} flows {}",
+                    s.epoch,
+                    s.version,
+                    s.pending,
+                    s.by_flow.len()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// A completed flow whose response names a server version (a finding).
+    fn leaky(store: &FlowStore, host: &str) -> FlowId {
+        add_flow(
+            store,
+            host,
+            b"",
+            vec![header("server", "nginx/1.18.0")],
+            b"",
+            false,
+        )
+    }
+
+    fn settled(s: &FindingsSnapshot, ids: &[FlowId]) -> bool {
+        s.pending == 0 && ids.iter().all(|id| s.by_flow.contains_key(id))
+    }
+
+    #[tokio::test]
+    async fn each_completed_flow_is_checked_once() {
+        let rig = Rig::new();
+        let a = leaky(&rig.store, "a.test");
+        let b = leaky(&rig.store, "b.test");
+        let clean = add_flow(&rig.store, "c.test", b"", vec![], b"", false);
+        rig.start();
+        // A second start is ignored: one worker.
+        rig.start();
+        let s = rig.until(|s| settled(s, &[a, b])).await;
+        assert!(!s.by_flow.contains_key(&clean), "a clean flow has none");
+        assert_eq!(s.epoch, 1);
+        assert!(
+            s.by_flow[&a]
+                .iter()
+                .any(|f| f.kind == FindingKind::ServerVersion)
+        );
+        let later = leaky(&rig.store, "d.test");
+        rig.until(|s| settled(s, &[a, b, later])).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let mut checked = rig.findings.checked_log();
+        checked.sort_unstable();
+        assert_eq!(checked, vec![a, b, clean, later], "each once");
+        // FindingsChanged at most every 500 ms.
+        let times = rig.emitted.lock().unwrap().clone();
+        assert!(!times.is_empty());
+        for w in times.windows(2) {
+            assert!(
+                w[1] - w[0] >= Duration::from_millis(450),
+                "{:?}",
+                w[1] - w[0]
+            );
+        }
+        rig.findings.quit().await;
+        assert_eq!(rig.findings.running(), 0);
+        rig.start();
+        assert_eq!(rig.findings.running(), 0, "none after quit");
+    }
+
+    #[tokio::test]
+    async fn pending_flows_are_checked_when_complete() {
+        let rig = Rig::new();
+        let done = leaky(&rig.store, "a.test");
+        let open = add_flow(&rig.store, "b.test", b"", vec![], b"", true);
+        rig.start();
+        let s = rig.until(|s| settled(s, &[done])).await;
+        assert!(!s.by_flow.contains_key(&open), "still under way");
+        assert!(!rig.findings.checked_log().contains(&open));
+        finish(
+            &rig.store,
+            open,
+            vec![header("x-powered-by", "PHP/8.1.2")],
+            b"",
+        );
+        let s = rig.until(|s| settled(s, &[done, open])).await;
+        assert!(
+            s.by_flow[&open]
+                .iter()
+                .any(|f| f.kind == FindingKind::ServerVersion)
+        );
+    }
+
+    #[tokio::test]
+    async fn store_epoch_change_resets_findings() {
+        let rig = Rig::new();
+        let old = leaky(&rig.store, "a.test");
+        rig.start();
+        rig.until(|s| settled(s, &[old])).await;
+        // A cleared store: what was found goes.
+        rig.store.clear();
+        let new = leaky(&rig.store, "b.test");
+        let s = rig
+            .until(|s| settled(s, &[new]) && !s.by_flow.contains_key(&old))
+            .await;
+        assert_eq!(s.by_flow.len(), 1);
+        assert_eq!(s.epoch, 1);
+        // Another store shown (a loaded session): results of its epoch only.
+        let dir = tempfile::tempdir().unwrap();
+        let other = Arc::new(FlowStore::new(dir.path().join("s"), StoreLimits::default()));
+        let theirs = leaky(&other, "c.test");
+        add_flow(&other, "d.test", b"", vec![], b"", false);
+        let version = s.version;
+        *rig.shown.lock().unwrap() = (Arc::clone(&other), 2);
+        let s = rig.until(|s| s.epoch == 2 && settled(s, &[theirs])).await;
+        assert!(s.version > version);
+        assert_eq!(s.by_flow.keys().copied().collect::<Vec<_>>(), [theirs]);
+    }
+
+    /// The worker runs on blocking workers: the runtime's one thread keeps
+    /// answering other work while 50 000 flows are checked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn findings_worker_is_off_the_command_loop() {
+        let rig = Rig::new();
+        let mut leaks = Vec::new();
+        for i in 0..50_000 {
+            if i % 100 == 0 {
+                leaks.push(leaky(&rig.store, &format!("h{i}.test")));
+            } else {
+                add_flow(&rig.store, &format!("h{i}.test"), b"q", vec![], b"q", false);
+            }
+        }
+        let t = Instant::now();
+        rig.start();
+        assert!(
+            t.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            t.elapsed()
+        );
+        let answered = tokio::spawn(async { "answered" });
+        assert_eq!(answered.await.unwrap(), "answered");
+        let s = rig.findings.snapshot();
+        assert!(s.pending > 0 || s.version == 0, "not done yet");
+        let s = rig.until(|s| settled(s, &leaks)).await;
+        assert_eq!(s.by_flow.len(), 500);
+    }
+
+    struct Tags(HashMap<FlowId, Vec<FindingTag>>);
+
+    impl FlowFacts for Tags {
+        fn findings(&self, id: FlowId) -> Option<&[FindingTag]> {
+            self.0.get(&id).map(Vec::as_slice)
+        }
+    }
+
+    fn finding(kind: FindingKind, side: Side, at: Where) -> Finding {
+        Finding {
+            kind,
+            side,
+            at,
+            rule: kind.id(),
+        }
+    }
+
+    fn summary(id: u64, scheme: &str, path: &str) -> FlowSummary {
+        let mut s = flow(scheme, path, &[], &[]).summary;
+        s.id = FlowId(id);
+        s.seq = id;
+        s
+    }
+
+    #[test]
+    fn is_finding_and_finding_kind_filter() {
+        let snap = FindingsSnapshot {
+            epoch: 1,
+            version: 1,
+            by_flow: HashMap::from([
+                (
+                    FlowId(1),
+                    vec![finding(
+                        FindingKind::ServerVersion,
+                        Side::Response,
+                        Where::Header("server".into()),
+                    )],
+                ),
+                (
+                    FlowId(2),
+                    vec![
+                        finding(FindingKind::Cleartext, Side::Request, Where::Url),
+                        finding(
+                            FindingKind::CookieNoSecure,
+                            Side::Response,
+                            Where::Cookie("a".into()),
+                        ),
+                        finding(
+                            FindingKind::CookieNoSecure,
+                            Side::Response,
+                            Where::Cookie("b".into()),
+                        ),
+                    ],
+                ),
+            ]),
+            pending: 0,
+        };
+        let tags = Tags(snap.tags());
+        assert_eq!(
+            tags.0[&FlowId(2)],
+            [FindingTag("cleartext"), FindingTag("cookie-no-secure")],
+            "one tag per kind"
+        );
+        let rows = [
+            summary(1, "https", "/a"),
+            summary(2, "http", "/b"),
+            summary(3, "https", "/c"),
+        ];
+        let hits = |text: &str, facts: &dyn FlowFacts| -> Vec<u64> {
+            let (q, errors) = FlowQuery::parse(text);
+            assert!(errors.is_empty(), "{text}: {errors:?}");
+            rows.iter()
+                .filter(|r| q.matches_with(r, facts))
+                .map(|r| r.id.0)
+                .collect()
+        };
+        assert_eq!(hits("is:finding", &tags), [1, 2]);
+        assert_eq!(hits("-is:finding", &tags), [3]);
+        assert_eq!(hits("finding:cleartext", &tags), [2]);
+        assert_eq!(hits("finding:Server-Version", &tags), [1]);
+        assert_eq!(hits("-finding:cleartext", &tags), [1, 3]);
+        assert_eq!(hits("finding:cookie-no-secure path:/b", &tags), [2]);
+        assert_eq!(hits("is:finding", &crate::NoFacts), Vec::<u64>::new());
+        let (_, errors) = FlowQuery::parse("finding:nope");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].reason.contains("cleartext"), "{errors:?}");
+        assert!(crate::FLOW_QUERY_KEYS.contains(&"finding"));
+        assert!(crate::FLOW_IS_VALUES.contains(&"finding"));
+    }
+
+    fn snap_of(flows: &[(&FlowDetail, Vec<Finding>)]) -> FindingsSnapshot {
+        FindingsSnapshot {
+            epoch: 1,
+            version: 1,
+            by_flow: flows
+                .iter()
+                .map(|(d, f)| (d.summary.id, f.clone()))
+                .collect(),
+            pending: 0,
+        }
+    }
+
+    #[test]
+    fn report_has_no_secret_values() {
+        let mut d = flow(
+            "https",
+            "/v1/login?access_token=tokVALUE9f8e7d6c5b&page=1", // secret-scan:allow
+            &[("Cookie", "sessionid=CKVALUE1234567")],          // secret-scan:allow
+            &[
+                ("Set-Cookie", "sid=SETCKVALUE98765; Path=/"), // secret-scan:allow
+                ("Server", "nginx/1.18.0"),
+            ],
+        );
+        d.summary.package = Some("com.example.leaky".into());
+        let res = r#"{"k":"AKIAQWERTYUIOPASDFGH"}"#; // secret-scan:allow
+        let found = check(&d, "", res);
+        for kind in [
+            FindingKind::Secret,
+            FindingKind::TokenInUrl,
+            FindingKind::CookieNoSecure,
+            FindingKind::ServerVersion,
+        ] {
+            assert!(found.iter().any(|f| f.kind == kind), "{kind:?}: {found:?}");
+        }
+        let snap = snap_of(&[(&d, found)]);
+        let md = findings_report(&snap, std::slice::from_ref(&d.summary), None, "9.8.7");
+        for value in [
+            "tokVALUE9f8e7d6c5b",   // secret-scan:allow
+            "CKVALUE1234567",       // secret-scan:allow
+            "SETCKVALUE98765",      // secret-scan:allow
+            "AKIAQWERTYUIOPASDFGH", // secret-scan:allow
+            "nginx/1.18.0",
+        ] {
+            assert!(!md.contains(value), "{value} in\n{md}");
+        }
+        assert!(md.starts_with("# Findings report\n"), "{md}");
+        for part in [
+            "9.8.7",
+            "| Finding | Severity | Flows | Apps |",
+            "Secret or personal data",
+            "Token in the URL",
+            "High",
+            "Medium",
+            "`com.example.leaky`",
+            "`POST`",
+            "https://api.example.com/v1/login?",
+            "page=1",
+            "cookie `sid`",
+        ] {
+            assert!(md.contains(part), "{part} not in\n{md}");
+        }
+        // Another device's report has none of them.
+        let md = findings_report(
+            &snap,
+            std::slice::from_ref(&d.summary),
+            Some("Tablet"),
+            "9.8.7",
+        );
+        assert!(md.contains("No findings"), "{md}");
+        assert!(!md.contains("com.example.leaky"), "{md}");
+    }
+
+    #[tokio::test]
+    async fn export_findings_writes_the_report_of_the_store_shown() {
+        let rig = Rig::new();
+        let id = leaky(&rig.store, "a.test");
+        rig.start();
+        let snap = rig.until(|s| settled(s, &[id])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("findings.md");
+        let path = crate::proxy::export_findings(
+            Arc::clone(&rig.shown),
+            Arc::clone(&snap),
+            1,
+            Some("Phone".into()),
+            dest.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, dest);
+        let md = std::fs::read_to_string(&dest).unwrap();
+        assert!(md.contains("Server version revealed"), "{md}");
+        assert!(md.contains("device `Phone`"), "{md}");
+        // Another store shown: nothing is written.
+        let other = dir.path().join("other.md");
+        let err =
+            crate::proxy::export_findings(Arc::clone(&rig.shown), snap, 2, None, other.clone())
+                .await
+                .unwrap_err();
+        assert_eq!(err, crate::TRAFFIC_CHANGED_SAVE);
+        assert!(!other.exists());
+        rig.findings.quit().await;
+    }
+
+    #[test]
+    fn report_caps_groups_at_50() {
+        let flows: Vec<FlowDetail> = (1..=60)
+            .map(|i| {
+                let mut d = flow("http", &format!("/p{i}"), &[], &[]);
+                d.summary.id = FlowId(i);
+                d.summary.package = Some("com.example.app".into());
+                d
+            })
+            .collect();
+        let pairs: Vec<(&FlowDetail, Vec<Finding>)> =
+            flows.iter().map(|d| (d, check(d, "", ""))).collect();
+        assert!(
+            pairs
+                .iter()
+                .all(|(_, f)| f.iter().any(|f| f.kind == FindingKind::Cleartext))
+        );
+        let snap = snap_of(&pairs);
+        let rows: Vec<FlowSummary> = flows.iter().map(|d| d.summary.clone()).collect();
+        let md = findings_report(&snap, &rows, Some("Phone"), "1.0.0");
+        let lines = md
+            .lines()
+            .filter(|l| l.starts_with("- `POST` `http://api.example.com/p"))
+            .count();
+        assert_eq!(lines, 50, "{md}");
+        assert!(md.contains("- and 10 more"), "{md}");
+        assert!(
+            md.contains("| Cleartext HTTP | Medium | 60 | `com.example.app` |"),
+            "{md}"
+        );
     }
 }
