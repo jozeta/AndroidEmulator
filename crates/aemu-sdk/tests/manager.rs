@@ -388,7 +388,7 @@ async fn installs_a_sha256_xz_package() {
         .mount(&server)
         .await;
     let sha = hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body).as_ref());
-    let mut p = pkg("frida;17.0.0;arm64", 17, Channel::Stable);
+    let mut p = pkg("xz;sample", 17, Channel::Stable);
     p.archives[0] = Archive {
         host_os: None,
         host_arch: None,
@@ -404,7 +404,7 @@ async fn installs_a_sha256_xz_package() {
     m.refresh().await.unwrap();
     let (tx, rx) = mpsc::channel(256);
     let c = m
-        .install("frida;17.0.0;arm64", tx, CancellationToken::new())
+        .install("xz;sample", tx, CancellationToken::new())
         .await
         .unwrap();
     drop(drain(rx).await);

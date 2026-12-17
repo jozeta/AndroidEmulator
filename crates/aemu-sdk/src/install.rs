@@ -377,8 +377,9 @@ fn swap_with(
 }
 
 /// Install `pkg` from the downloaded archive `src` (whose `checksum` is already verified)
-/// into `sdk_root`, unpacking it as `format` says. The old version, if any, stays usable
-/// until the new one is fully in place.
+/// into `sdk_root`, unpacking it as `format` says. A Frida package (`frida;…`) must also
+/// unpack to an ELF binary for its ABI ([`crate::check_elf`]), checked before the swap.
+/// The old version, if any, stays usable until the new one is fully in place.
 pub fn install_atomically(
     src: &Path,
     sdk_root: &Path,
@@ -401,7 +402,9 @@ pub fn install_atomically(
             unpack_xz(src, &staging, file_name, MAX_XZ_UNPACKED_BYTES).map(|_| ())
         }
     };
+    // Checked in staging: a refused binary never reaches the target (staging is removed below).
     let result = unpacked
+        .and_then(|()| crate::frida::check_unpacked(&pkg.path, format, &staging))
         .and_then(|()| write_marker(&staging, pkg, checksum))
         .and_then(|()| swap_into_place(&staging, &target));
 

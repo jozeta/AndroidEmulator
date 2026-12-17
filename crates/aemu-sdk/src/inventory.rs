@@ -33,7 +33,7 @@ pub(crate) struct Marker {
 }
 
 /// Parse the `Display` form of a [`Revision`] (`1.2.3` or `1.2.3-rc4`).
-fn parse_revision(text: &str) -> Option<Revision> {
+pub(crate) fn parse_revision(text: &str) -> Option<Revision> {
     let (nums, preview) = match text.split_once("-rc") {
         Some((n, p)) => (n, Some(p.parse().ok()?)),
         None => (text, None),

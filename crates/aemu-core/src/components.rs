@@ -5,7 +5,8 @@ use crate::state::{SharedCore, uerr};
 use crate::{ComponentsView, Event, ImageChoice};
 use aemu_avd::{DeviceKind, android_version_name};
 use aemu_emulator::emulator_env;
-use aemu_sdk::{ComponentEvent, License, LicenseStore, UserError};
+use aemu_platform::Host;
+use aemu_sdk::{Channel, ComponentEvent, ComponentManager, License, LicenseStore, UserError};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -16,9 +17,24 @@ const ACCEL_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn view(core: &SharedCore) -> ComponentsView {
     let m = core.components.read().await;
-    let channel = core.settings().channel;
+    view_of(&m, core.settings().channel, &core.host)
+}
+
+/// Frida's packages: offered only from the Frida tab, never in first run.
+fn is_frida(path: &str) -> bool {
+    path.split(';').next() == Some("frida")
+}
+
+/// The view of `m`. Frida's packages are left out of `licenses_pending`, `missing_base` and
+/// `images` (first run never asks for Frida's license); they still appear in `installed`
+/// and `updates`.
+fn view_of(m: &ComponentManager, channel: Channel, host: &Host) -> ComponentsView {
     let installed = m.installed();
-    let missing_base = m.missing(&BASE_COMPONENTS);
+    let missing_base: Vec<String> = m
+        .missing(&BASE_COMPONENTS)
+        .into_iter()
+        .filter(|p| !is_frida(p))
+        .collect();
     let updates = m
         .updates()
         .into_iter()
@@ -27,6 +43,9 @@ pub(crate) async fn view(core: &SharedCore) -> ComponentsView {
 
     let mut pending: Vec<License> = vec![];
     let mut add_licenses = |path: &str| {
+        if is_frida(path) {
+            return;
+        }
         for l in m.required_licenses(path) {
             if !pending.iter().any(|p| p.id == l.id) {
                 pending.push(l.clone());
@@ -41,7 +60,8 @@ pub(crate) async fn view(core: &SharedCore) -> ComponentsView {
     for kind in [DeviceKind::PlayStore, DeviceKind::Research] {
         for p in m.system_images(kind.tag_id(), channel) {
             let Some(sys) = &p.sys_img else { continue };
-            if !is_base_image(&p.path, &sys.api_level, &sys.tags, kind.tag_id())
+            if is_frida(&p.path)
+                || !is_base_image(&p.path, &sys.api_level, &sys.tags, kind.tag_id())
                 || images.iter().any(|i| i.package_path == p.path)
             {
                 continue;
@@ -57,7 +77,7 @@ pub(crate) async fn view(core: &SharedCore) -> ComponentsView {
                 package_path: p.path.clone(),
                 abi: sys.abi.clone(),
                 installed: is_installed,
-                size: p.archive_for(&core.host).map_or(0, |a| a.size),
+                size: p.archive_for(host).map_or(0, |a| a.size),
                 channel: p.channel,
                 // Tablets come from device profiles; no tablet images in M1.
                 tablet_image: false,
@@ -532,5 +552,130 @@ mod install_event_tests {
             as_requested(progress, "x"),
             ComponentEvent::Progress { path, .. } if path == "platform-tools"
         ));
+    }
+}
+
+#[cfg(test)]
+mod frida_tests {
+    use super::*;
+    use aemu_platform::{AppPaths, Host};
+    use aemu_sdk::{
+        Archive, ArchiveFormat, Channel, Checksum, ComponentManager, ComponentSource,
+        FRIDA_LICENSE_ID, FridaSource, RemotePackage, Repository, SdkError, SysImgDetails,
+    };
+    use futures::future::BoxFuture;
+
+    /// Google's side: the base components and one Research image, all under one license.
+    struct Google(String);
+
+    impl ComponentSource for Google {
+        fn name(&self) -> &str {
+            "google"
+        }
+        fn fetch<'a>(
+            &'a self,
+            _client: &'a reqwest::Client,
+        ) -> BoxFuture<'a, Result<Repository, SdkError>> {
+            let pkg = |path: &str, sys_img: Option<SysImgDetails>| RemotePackage {
+                path: path.into(),
+                display_name: path.into(),
+                revision: aemu_sdk::Revision {
+                    major: 1,
+                    ..Default::default()
+                },
+                channel: Channel::Stable,
+                license_ref: Some("android-sdk-license".into()),
+                dependencies: vec![],
+                archives: vec![Archive {
+                    host_os: None,
+                    host_arch: None,
+                    size: 10,
+                    checksum: Checksum::Sha1("a".repeat(40)),
+                    format: ArchiveFormat::Zip,
+                    url: "https://dl.google.com/android/repository/x.zip".into(),
+                }],
+                sys_img,
+                obsolete: false,
+            };
+            let image = pkg(
+                &format!("system-images;android-36;google_apis;{}", self.0),
+                Some(SysImgDetails {
+                    api_level: "36".into(),
+                    tags: vec!["google_apis".into()],
+                    abi: self.0.clone(),
+                    extension_level: None,
+                }),
+            );
+            let repo = Repository {
+                licenses: vec![License {
+                    id: "android-sdk-license".into(),
+                    text: "Terms".into(),
+                }],
+                packages: vec![pkg("emulator", None), pkg("platform-tools", None), image],
+            };
+            Box::pin(async move { Ok(repo) })
+        }
+    }
+
+    #[tokio::test]
+    async fn frida_license_not_in_first_run_pending() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(d.path().to_path_buf());
+        let host = Host::current();
+        let sources: Vec<Box<dyn ComponentSource>> = vec![
+            Box::new(Google(host.image_abi().to_string())),
+            Box::new(FridaSource),
+        ];
+        let mut m = ComponentManager::new(paths.clone(), host, sources);
+        m.refresh().await.unwrap();
+        // The Frida license is known to the manager and not accepted...
+        assert!(m.licenses().iter().any(|l| l.id == FRIDA_LICENSE_ID));
+        assert!(!m.required_licenses("frida;server;android-arm64").is_empty());
+
+        let v = view_of(&m, Channel::Stable, &host);
+        // ...but first run asks only for Google's.
+        let ids: Vec<&str> = v.licenses_pending.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["android-sdk-license"]);
+        assert_eq!(v.missing_base, ["emulator", "platform-tools"]);
+        assert_eq!(v.images.len(), 1);
+        assert!(
+            v.images
+                .iter()
+                .all(|i| !i.package_path.starts_with("frida;"))
+        );
+
+        // An installed older Frida still shows in `installed` and `updates`.
+        let dir = paths.sdk.join("frida/server/android-arm64");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(aemu_sdk::MARKER_FILE),
+            "path = \"frida;server;android-arm64\"\nrevision = \"17.0.0\"\n",
+        )
+        .unwrap();
+        let v = view_of(&m, Channel::Stable, &host);
+        assert!(
+            v.installed
+                .iter()
+                .any(|c| c.path == "frida;server;android-arm64")
+        );
+        assert!(
+            v.updates
+                .iter()
+                .any(|(p, old, new)| p == "frida;server;android-arm64"
+                    && old.to_string() == "17.0.0"
+                    && new.to_string() == aemu_sdk::FRIDA_VERSION)
+        );
+        let ids: Vec<&str> = v.licenses_pending.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["android-sdk-license"]);
+    }
+
+    #[test]
+    fn default_component_sources_include_frida() {
+        let names: Vec<String> = crate::default_component_sources()
+            .iter()
+            .map(|s| s.name().to_string())
+            .collect();
+        assert_eq!(names.last().map(String::as_str), Some("frida"));
+        assert!(names.len() > 1, "{names:?}");
     }
 }

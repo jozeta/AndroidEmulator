@@ -105,8 +105,8 @@ pub use aemu_proxy::{
     WsPage,
 };
 pub use aemu_sdk::{
-    Channel, ComponentEvent, ComponentSource, InstalledComponent, License, Phase, Revision,
-    UserError,
+    Channel, ComponentEvent, ComponentSource, FRIDA_LICENSE_ID, FRIDA_VERSION, FridaAbi, FridaTool,
+    InstalledComponent, License, Phase, Revision, UserError, frida_package_path,
 };
 pub use analysis::{ANALYSIS_BODY, AnalysisBody};
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
@@ -206,7 +206,7 @@ pub mod sqlite {
 }
 
 use aemu_platform::{Host, KeyStore, RefusingKeyStore};
-use aemu_sdk::{ComponentManager, GoogleRepoSource};
+use aemu_sdk::{ComponentManager, FridaSource, GoogleRepoSource};
 use state::{Core, Emitter, Knobs, uerr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -540,7 +540,7 @@ pub struct CoreOptions {
     pub console_token_home: Option<PathBuf>,
     /// Run `emulator -accel-check` at startup (default true).
     pub check_accel: bool,
-    /// Component sources (default: Google's repository).
+    /// Component sources (default: [`default_component_sources`]).
     pub sources: Option<Vec<Box<dyn ComponentSource>>>,
     /// Picks a device's console and gRPC ports, given the ports already in
     /// use (default: the first free pair from 5554/8554). Tests use it to
@@ -676,6 +676,14 @@ impl CoreHandle {
 /// for every other event. Called from the core's threads.
 pub type Waker = Box<dyn Fn(Option<&str>) + Send + Sync>;
 
+/// The component sources the app uses: Google's repository indexes, then Frida's pinned
+/// device binaries (listed without any network request).
+pub fn default_component_sources() -> Vec<Box<dyn ComponentSource>> {
+    let mut sources = GoogleRepoSource::default_sources();
+    sources.push(Box::new(FridaSource));
+    sources
+}
+
 /// Starts the core with default options. `repaint` is called after every
 /// event so the UI wakes up.
 pub fn start(paths: AppPaths, repaint: Waker) -> CoreHandle {
@@ -698,7 +706,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
     let sources = opts
         .sources
         .take()
-        .unwrap_or_else(GoogleRepoSource::default_sources);
+        .unwrap_or_else(default_component_sources);
     let manager =
         ComponentManager::new(paths.clone(), host, sources).with_channel_max(settings.channel);
     let (devices_tx, devices_rx) = tokio::sync::mpsc::unbounded_channel();

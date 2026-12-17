@@ -165,14 +165,14 @@ fn xz_install_writes_the_file_and_a_sha256_marker() {
     let c = install_atomically(
         &src,
         &sdk,
-        &pkg("frida;17.0.0;arm64", 17),
+        &pkg("xz;sample", 17),
         &Checksum::Sha256(sha.clone()),
         &ArchiveFormat::Xz {
             file_name: "frida-server".into(),
         },
     )
     .unwrap();
-    assert_eq!(c.dir, sdk.join("frida/17.0.0/arm64"));
+    assert_eq!(c.dir, sdk.join("xz/sample"));
     assert_eq!(
         fs::read(c.dir.join("frida-server")).unwrap(),
         b"server binary"
@@ -181,6 +181,34 @@ fn xz_install_writes_the_file_and_a_sha256_marker() {
     assert!(marker.contains(&format!("sha256 = \"{sha}\"")), "{marker}");
     assert!(!marker.contains("sha1"), "{marker}");
     assert!(!sdk.join(".staging").exists());
+}
+
+#[test]
+fn frida_packages_are_checked_before_the_swap() {
+    let d = tempfile::tempdir().unwrap();
+    let sdk = d.path().join("sdk");
+    let src = d.path().join("f.xz");
+    make_xz(&src, b"not an elf");
+    let sha = Checksum::Sha256("ab".repeat(32));
+    let xz = |name: &str| ArchiveFormat::Xz {
+        file_name: name.into(),
+    };
+    // Not an ELF; an unknown Frida path; the wrong file name; a zip.
+    let cases = [
+        ("frida;server;android-arm64", xz("aemu-fs")),
+        ("frida;17.0.0;arm64", xz("aemu-fs")),
+        ("frida;server;android-arm64", xz("aemu-fi")),
+        ("frida;server;android-arm64", ArchiveFormat::Zip),
+    ];
+    for (path, format) in cases {
+        let err = install_atomically(&src, &sdk, &pkg(path, 17), &sha, &format).unwrap_err();
+        assert!(
+            matches!(err, SdkError::UnexpectedBinary(_)) || matches!(format, ArchiveFormat::Zip),
+            "{path} {format:?}: {err:?}"
+        );
+        assert!(!sdk.join("frida").exists(), "{path} {format:?}");
+        assert!(!sdk.join(".staging").exists(), "{path} {format:?}");
+    }
 }
 
 enum Entry<'a> {

@@ -1,0 +1,2 @@
+# Vendored license texts are compiled in and hashed: keep their bytes on every checkout.
+crates/aemu-sdk/src/frida/COPYING -text

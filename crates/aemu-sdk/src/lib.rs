@@ -3,6 +3,7 @@
 
 pub mod download;
 pub mod error;
+pub mod frida;
 pub mod install;
 pub mod inventory;
 pub mod license;
@@ -13,6 +14,10 @@ pub mod user_error;
 
 pub use download::{DownloadProgress, download_verified, http_client};
 pub use error::SdkError;
+pub use frida::{
+    FRIDA_ASSETS, FRIDA_DOWNLOAD_BASE, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_VERSION,
+    FridaAbi, FridaAsset, FridaSource, FridaTool, MAX_FRIDA_BINARY, check_elf, frida_package_path,
+};
 pub use install::{MAX_XZ_UNPACKED_BYTES, install_atomically, install_dir, unpack_xz, unpack_zip};
 pub use inventory::{InstalledComponent, MARKER_FILE, scan_installed};
 pub use license::{LicenseStore, license_hash};
