@@ -1,15 +1,18 @@
 //! Android framework attribute resource ids, verified against AOSP
 //! `frameworks/base/core/res/res/values/public-final.xml` (android16-release),
-//! and the lookup that finds them on an element.
-//!
-//! Android reads framework attributes by resource id only
-//! (`Resources.obtainAttributes` matches the binary XML's resource map,
-//! never the name), so an attribute's name can't override its id.
+//! and the two ways Android finds an attribute on an element:
+//! - Framework attributes, through `Resources.obtainAttributes`, by resource
+//!   id only, with `RetrieveAttributes` (`AttributeResolution.cpp`): a walk
+//!   that expects the attributes sorted by id, as aapt2 writes them (`attr`).
+//!   An attribute with no resource id is never one of them, whatever its
+//!   name.
+//! - Plain lookups, through `XmlBlock.getAttributeValue(namespace, name)`, by
+//!   exact namespace and name, reading the raw string first (`xml_attr`,
+//!   `xml_value`).
 
-use crate::{AttrValue, XmlElement};
+use crate::axml::ANDROID_NS;
+use crate::{AttrValue, XmlAttr, XmlElement};
 
-/// Kept with the others for the report and later tasks.
-#[allow(dead_code)]
 pub(crate) const LABEL: u32 = 0x0101_0001;
 pub(crate) const NAME: u32 = 0x0101_0003;
 pub(crate) const PERMISSION: u32 = 0x0101_0006;
@@ -23,8 +26,6 @@ pub(crate) const DEBUGGABLE: u32 = 0x0101_000f;
 pub(crate) const EXPORTED: u32 = 0x0101_0010;
 pub(crate) const AUTHORITIES: u32 = 0x0101_0018;
 pub(crate) const GRANT_URI_PERMISSIONS: u32 = 0x0101_001b;
-/// Kept with the others for the report and later tasks.
-#[allow(dead_code)]
 pub(crate) const TARGET_ACTIVITY: u32 = 0x0101_0202;
 pub(crate) const MIN_SDK: u32 = 0x0101_020c;
 pub(crate) const VERSION_CODE: u32 = 0x0101_021b;
@@ -37,29 +38,130 @@ pub(crate) const USES_CLEARTEXT: u32 = 0x0101_04ec;
 pub(crate) const NETWORK_SECURITY_CONFIG: u32 = 0x0101_0527;
 pub(crate) const COMPILE_SDK: u32 = 0x0101_0572;
 
-/// The framework attribute `id` (`name` is its name without the `android:`
-/// prefix) on `el`: the first attribute with that resource id, else the
-/// first `android:<name>` attribute that has no resource id at all.
-///
-/// An attribute that carries a resource id is only ever that id's
-/// attribute: a decoy named `android:debuggable` with `allowBackup`'s id (or
-/// an app's own id) is `allowBackup` (or nothing), as on the device. The
-/// name fallback is for files without a resource map, which Android itself
-/// would not match; it reports what the file says rather than nothing.
-pub(crate) fn attr<'a>(el: &'a XmlElement, id: u32, name: &str) -> Option<&'a AttrValue> {
-    if let Some(a) = el.attrs.iter().find(|a| a.res_id == Some(id)) {
-        return Some(&a.value);
-    }
+/// Every id above with its name, for notes.
+pub(crate) const KNOWN: &[(u32, &str)] = &[
+    (LABEL, "label"),
+    (NAME, "name"),
+    (PERMISSION, "permission"),
+    (READ_PERMISSION, "readPermission"),
+    (WRITE_PERMISSION, "writePermission"),
+    (PROTECTION_LEVEL, "protectionLevel"),
+    (PERMISSION_GROUP, "permissionGroup"),
+    (SHARED_USER_ID, "sharedUserId"),
+    (ENABLED, "enabled"),
+    (DEBUGGABLE, "debuggable"),
+    (EXPORTED, "exported"),
+    (AUTHORITIES, "authorities"),
+    (GRANT_URI_PERMISSIONS, "grantUriPermissions"),
+    (TARGET_ACTIVITY, "targetActivity"),
+    (MIN_SDK, "minSdkVersion"),
+    (VERSION_CODE, "versionCode"),
+    (VERSION_NAME, "versionName"),
+    (TARGET_SDK, "targetSdkVersion"),
+    (MAX_SDK, "maxSdkVersion"),
+    (TEST_ONLY, "testOnly"),
+    (ALLOW_BACKUP, "allowBackup"),
+    (USES_CLEARTEXT, "usesCleartextTraffic"),
+    (NETWORK_SECURITY_CONFIG, "networkSecurityConfig"),
+    (COMPILE_SDK, "compileSdkVersion"),
+];
+
+/// The name of a known id.
+pub(crate) fn name_of(id: u32) -> &'static str {
+    KNOWN.iter().find(|(k, _)| *k == id).map_or("?", |(_, n)| n)
+}
+
+/// The framework attribute `id` on `el`, as `RetrieveAttributes` finds it:
+/// the first attribute whose resource id is at least `id` (an attribute
+/// without one counts as 0), used only when its id is exactly `id`. On the
+/// sorted attributes aapt2 writes this is the attribute with that id; on a
+/// crafted order an attribute with a higher id placed first hides it, on
+/// the device and here. The walk's position carrying over between the ids
+/// of one styleable gives the same answer, since everything it skipped had
+/// a smaller id.
+pub(crate) fn attr(el: &XmlElement, id: u32) -> Option<&XmlAttr> {
     el.attrs
         .iter()
-        .find(|a| a.res_id.is_none() && a.name.strip_prefix("android:") == Some(name))
-        .map(|a| &a.value)
+        .find(|a| a.res_id.unwrap_or(0) >= id)
+        .filter(|a| a.res_id == Some(id))
+}
+
+/// An attribute with `id` is on `el`, but the device's walk doesn't reach
+/// it (`attr` gives nothing).
+pub(crate) fn hidden_by_order(el: &XmlElement, id: u32) -> bool {
+    attr(el, id).is_none() && el.attrs.iter().any(|a| a.res_id == Some(id))
+}
+
+/// Names of attributes on `el` written as `android:<known name>` without a
+/// resource id: Android ignores them.
+pub(crate) fn ignored_names(el: &XmlElement) -> impl Iterator<Item = &str> {
+    el.attrs.iter().filter_map(|a| {
+        let local = a.local();
+        (a.res_id.is_none()
+            && a.namespace.as_deref() == Some(ANDROID_NS)
+            && KNOWN.iter().any(|(_, n)| *n == local))
+        .then_some(local)
+    })
+}
+
+/// `XmlBlock.getAttributeValue(ns, name)` (`ResXMLParser::indexOfAttribute`):
+/// the first attribute whose namespace is exactly `ns` (`None`: no
+/// namespace) and whose name string is `name`.
+pub(crate) fn xml_attr<'a>(
+    el: &'a XmlElement,
+    ns: Option<&str>,
+    name: &str,
+) -> Option<&'a XmlAttr> {
+    el.attrs
+        .iter()
+        .find(|a| a.namespace.as_deref() == ns && a.local() == name)
+}
+
+/// The string `XmlBlock.getAttributeValue` returns for `a`: the raw string
+/// when there is one, else the typed value as `TypedValue.coerceToString`
+/// writes it (`None` for a typed string without a raw one, or `TYPE_NULL`).
+pub(crate) fn xml_value(a: &XmlAttr) -> Option<String> {
+    if let Some(raw) = &a.raw {
+        return Some(raw.clone());
+    }
+    coerce(&a.value)
+}
+
+/// `TypedValue.coerceToString` for a typed value (integers in decimal: the
+/// parsed value doesn't keep whether the file wrote hex).
+pub(crate) fn coerce(v: &AttrValue) -> Option<String> {
+    match v {
+        AttrValue::Str(_) => None,
+        AttrValue::Int(n) => Some((*n as i32).to_string()),
+        AttrValue::Bool(b) => Some(b.to_string()),
+        AttrValue::Ref(id) => Some(format!("@{}", *id as i32)),
+        AttrValue::Other { kind, data } => match kind {
+            0x00 | 0x03 => None,
+            0x02 => Some(format!("?{}", *data as i32)),
+            0x04 => Some(f32::from_bits(*data).to_string()),
+            0x1c..=0x1f => Some(format!("#{data:x}")),
+            0x10..=0x1b => Some((*data as i32).to_string()),
+            // Dimensions, fractions and other types: some text that is
+            // neither empty nor a boolean.
+            _ => Some(format!("0x{data:08x}")),
+        },
+    }
+}
+
+/// `XmlBlock.getAttributeBooleanValue(ns, name, default)`: integer types
+/// only (the raw string is not read), non-zero is true.
+pub(crate) fn xml_bool(el: &XmlElement, ns: Option<&str>, name: &str) -> Option<bool> {
+    match &xml_attr(el, ns, name)?.value {
+        AttrValue::Bool(b) => Some(*b),
+        AttrValue::Int(n) => Some(*n != 0),
+        AttrValue::Other { kind, data } if (0x10..=0x1f).contains(kind) => Some(*data != 0),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::XmlAttr;
 
     fn el(attrs: Vec<(&str, Option<u32>, AttrValue)>) -> XmlElement {
         XmlElement {
@@ -69,7 +171,9 @@ mod tests {
                 .into_iter()
                 .map(|(name, res_id, value)| XmlAttr {
                     name: name.into(),
+                    namespace: name.starts_with("android:").then(|| ANDROID_NS.into()),
                     res_id,
+                    raw: None,
                     value,
                 })
                 .collect(),
@@ -86,9 +190,9 @@ mod tests {
             Some(ALLOW_BACKUP),
             AttrValue::Bool(true),
         )]);
-        assert_eq!(attr(&e, DEBUGGABLE, "debuggable"), None);
+        assert!(attr(&e, DEBUGGABLE).is_none());
         assert_eq!(
-            attr(&e, ALLOW_BACKUP, "allowBackup"),
+            attr(&e, ALLOW_BACKUP).map(|a| &a.value),
             Some(&AttrValue::Bool(true))
         );
         // An app's own id under a framework name is not the framework one.
@@ -97,26 +201,89 @@ mod tests {
             Some(0x7f01_0000),
             AttrValue::Bool(true),
         )]);
-        assert_eq!(attr(&e, DEBUGGABLE, "debuggable"), None);
-        // The id wins over an earlier attribute that only has the name.
+        assert!(attr(&e, DEBUGGABLE).is_none());
+        // The id is found even when the name is empty or another one.
         let e = el(vec![
             ("android:debuggable", None, AttrValue::Bool(false)),
             ("", Some(DEBUGGABLE), AttrValue::Bool(true)),
         ]);
         assert_eq!(
-            attr(&e, DEBUGGABLE, "debuggable"),
+            attr(&e, DEBUGGABLE).map(|a| &a.value),
             Some(&AttrValue::Bool(true))
         );
-        // Without any id, the android-namespaced name is read; a plain or
-        // other-namespace name is not.
+        // A name without a resource id is never read, only reported.
+        let e = el(vec![("android:debuggable", None, AttrValue::Bool(true))]);
+        assert!(attr(&e, DEBUGGABLE).is_none());
+        assert_eq!(ignored_names(&e).collect::<Vec<_>>(), vec!["debuggable"]);
+    }
+
+    #[test]
+    fn unsorted_attributes_resolve_like_android() {
+        // Sorted: each id is found.
         let e = el(vec![
-            ("debuggable", None, AttrValue::Bool(false)),
-            ("x:debuggable", None, AttrValue::Bool(false)),
-            ("android:debuggable", None, AttrValue::Bool(true)),
+            ("android:name", Some(NAME), AttrValue::Str(".X".into())),
+            ("android:exported", Some(EXPORTED), AttrValue::Bool(false)),
+            ("app:foo", Some(0x7f01_0000), AttrValue::Int(1)),
         ]);
+        assert!(attr(&e, NAME).is_some() && attr(&e, EXPORTED).is_some());
+        // An app attribute (higher id) before exported hides it: the walk
+        // stops at the first id >= exported's.
+        let e = el(vec![
+            ("android:name", Some(NAME), AttrValue::Str(".X".into())),
+            ("app:foo", Some(0x7f01_0000), AttrValue::Int(1)),
+            ("android:exported", Some(EXPORTED), AttrValue::Bool(false)),
+        ]);
+        assert!(attr(&e, NAME).is_some());
+        assert!(attr(&e, EXPORTED).is_none());
+        assert!(hidden_by_order(&e, EXPORTED));
+        assert!(!hidden_by_order(&e, NAME));
+        // A lower framework id after a higher one is hidden too.
+        let e = el(vec![
+            ("android:exported", Some(EXPORTED), AttrValue::Bool(true)),
+            ("android:name", Some(NAME), AttrValue::Str(".X".into())),
+        ]);
+        assert!(attr(&e, NAME).is_none());
+        assert!(attr(&e, EXPORTED).is_some());
+        // Attributes without an id count as 0 and are walked past.
+        let e = el(vec![
+            ("package", None, AttrValue::Str("p".into())),
+            ("android:exported", Some(EXPORTED), AttrValue::Bool(true)),
+        ]);
+        assert!(attr(&e, EXPORTED).is_some());
+    }
+
+    #[test]
+    fn xml_lookups_need_the_exact_namespace_and_prefer_raw() {
+        let mut e = el(vec![]);
+        e.attrs.push(XmlAttr {
+            name: "?:package".into(),
+            namespace: Some("urn:other".into()),
+            res_id: None,
+            raw: Some("com.decoy".into()),
+            value: AttrValue::Str("com.decoy".into()),
+        });
+        e.attrs.push(XmlAttr {
+            name: "package".into(),
+            namespace: None,
+            res_id: None,
+            raw: Some("com.real".into()),
+            value: AttrValue::Str("com.typed".into()),
+        });
+        let a = xml_attr(&e, None, "package").unwrap();
+        assert_eq!(xml_value(a).as_deref(), Some("com.real"));
+        assert!(xml_attr(&e, Some(ANDROID_NS), "package").is_none());
+        let typed_only = XmlAttr {
+            name: "n".into(),
+            namespace: None,
+            res_id: None,
+            raw: None,
+            value: AttrValue::Str("x".into()),
+        };
+        assert_eq!(xml_value(&typed_only), None);
+        assert_eq!(coerce(&AttrValue::Bool(true)).as_deref(), Some("true"));
         assert_eq!(
-            attr(&e, DEBUGGABLE, "debuggable"),
-            Some(&AttrValue::Bool(true))
+            coerce(&AttrValue::Ref(0x7f01_0000)).as_deref(),
+            Some("@2130771968")
         );
     }
 }

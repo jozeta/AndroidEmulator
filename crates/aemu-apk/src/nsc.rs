@@ -13,13 +13,17 @@
 //!   when set, the trust anchors when the config has a `trust-anchors`
 //!   element (even an empty one), the pin set when it has a `pin-set`.
 //! - Config attributes are found by local name in any namespace
-//!   (`getAttributeName(i)`, the last one wins); `src`, `expiration` and
-//!   `includeSubdomains` only without a namespace (`getAttributeValue(null,
-//!   ..)`). Booleans are read from integer types only
-//!   (`XmlBlock.getAttributeBooleanValue`); any other type is the default,
-//!   which for `cleartextTrafficPermitted` is "permitted".
-//! - A `domain` is its trimmed, lower-cased text; each domain counts once
-//!   (AOSP refuses a repeated one; the first is kept here).
+//!   (`getAttributeName(i)`, the last one wins). `src` and `expiration` are
+//!   read as `XmlBlock.getAttributeValue(null, ..)` reads them: no namespace,
+//!   the raw string first; `src` is a resource when its typed value is a
+//!   reference (`getAttributeResourceValue`). Booleans (`includeSubdomains`,
+//!   `overridePins`, `cleartextTrafficPermitted`) are read from integer
+//!   types only (`XmlBlock.getAttributeBooleanValue`, which never reads the
+//!   raw string); any other type is the default, which for
+//!   `cleartextTrafficPermitted` is "permitted".
+//! - A `domain` is its text trimmed as Java's `String.trim()` does (characters
+//!   up to U+0020) and lower-cased; each domain counts once (AOSP refuses a
+//!   repeated one; the first is kept here).
 //!
 //! What AOSP refuses outright (a second `base-config`, a `pin` with a bad
 //! digest, an unknown `src`) makes the app's network stack fail to start; it
@@ -31,7 +35,11 @@
 
 use std::collections::HashMap;
 
+use crate::attrs::{xml_attr, xml_bool, xml_value};
 use crate::{AttrValue, XmlElement};
+
+/// Longest host name `rules_for` looks up (a DNS name has at most 253).
+pub const MAX_HOST_LEN: usize = 253;
 
 /// Most `domain-config` elements kept (nested ones included).
 pub const MAX_DOMAIN_CONFIGS: usize = 500;
@@ -50,6 +58,13 @@ pub struct DomainRules {
     pub trusts_user: bool,
     /// `certificates` entries naming a resource (`@raw/…`).
     pub custom_anchors: u32,
+    /// The anchors come from a `trust-anchors` element in the chain, not the
+    /// platform default (which for apps targeting Android 6 or lower also
+    /// trusts the user store).
+    pub anchors_explicit: bool,
+    /// One of the anchors has `overridePins`: certificates it trusts skip
+    /// the pin set.
+    pub overrides_pins: bool,
 }
 
 impl Default for DomainRules {
@@ -59,6 +74,8 @@ impl Default for DomainRules {
             trusts_system: true,
             trusts_user: false,
             custom_anchors: 0,
+            anchors_explicit: false,
+            overrides_pins: false,
         }
     }
 }
@@ -88,6 +105,9 @@ pub struct NetworkSecurityConfig {
     /// is debuggable (`XmlConfigSource` skips it otherwise), and then to
     /// every config.
     pub debug_overrides_user: bool,
+    /// One of the `debug-overrides` anchors overrides pins (their default is
+    /// true there).
+    pub debug_overrides_pins: bool,
     /// Every domain -> (index in `domains`, includeSubdomains), built by
     /// `parse_nsc`.
     index: HashMap<String, (usize, bool)>,
@@ -98,11 +118,15 @@ impl NetworkSecurityConfig {
     /// `ApplicationConfig.getConfigForHostname`): lower-cased, one trailing
     /// dot dropped; an exact domain first, else the longest domain with
     /// `includeSubdomains` that `host` is a subdomain of, else the base. A
-    /// host starting with a dot (Android throws) gets the base.
+    /// host starting with a dot (Android throws) gets the base, and so does
+    /// one longer than `MAX_HOST_LEN`.
     ///
     /// Costs one map lookup per label of `host`. The lookup map is built by
     /// `parse_nsc`; `domains` changed afterwards isn't seen.
     pub fn rules_for(&self, host: &str) -> (&DomainRules, Option<&PinSet>) {
+        if host.len() > MAX_HOST_LEN {
+            return (&self.base, None);
+        }
         let mut host = host.to_lowercase();
         if host.is_empty() || host.starts_with('.') {
             return (&self.base, None);
@@ -135,13 +159,13 @@ pub fn parse_nsc(root: &XmlElement) -> NetworkSecurityConfig {
         return out;
     }
     if let Some(base) = child(root, "base-config") {
-        out.base = rules(base, &DomainRules::default());
+        out.base = rules(base, &DomainRules::default(), false);
     }
-    if let Some(anchors) = child(root, "debug-overrides").and_then(|d| child(d, "trust-anchors")) {
-        out.debug_overrides_user = anchors.children.iter().any(|c| {
-            c.name == "certificates"
-                && matches!(plain(c, "src"), Some(AttrValue::Str(s)) if s == "user")
-        });
+    if let Some(debug) = child(root, "debug-overrides") {
+        // defaultOverridePins is true for debug-overrides.
+        let rules = rules(debug, &DomainRules::default(), true);
+        out.debug_overrides_user = rules.anchors_explicit && rules.trusts_user;
+        out.debug_overrides_pins = rules.anchors_explicit && rules.overrides_pins;
     }
     let base = out.base.clone();
     for config in root.children.iter().filter(|c| c.name == "domain-config") {
@@ -162,7 +186,7 @@ fn add_domain_configs(top: &XmlElement, base: &DomainRules, out: &mut NetworkSec
         if out.domains.len() >= MAX_DOMAIN_CONFIGS {
             return;
         }
-        let rules = rules(el, &parent);
+        let rules = rules(el, &parent, false);
         let pins = child(el, "pin-set").map(pin_set).or(parent_pins);
         // The index this config gets if it has a domain.
         let at = out.domains.len();
@@ -177,9 +201,7 @@ fn add_domain_configs(top: &XmlElement, base: &DomainRules, out: &mut NetworkSec
             if out.index.contains_key(&name) {
                 continue;
             }
-            let subdomains = plain(d, "includeSubdomains")
-                .and_then(int_bool)
-                .unwrap_or(false);
+            let subdomains = xml_bool(d, None, "includeSubdomains").unwrap_or(false);
             out.index.insert(name.clone(), (at, subdomains));
             domains.push((name, subdomains));
         }
@@ -202,13 +224,13 @@ fn child<'a>(el: &'a XmlElement, name: &str) -> Option<&'a XmlElement> {
     el.children.iter().find(|c| c.name == name)
 }
 
-/// `el`'s own rules over `parent`'s.
-fn rules(el: &XmlElement, parent: &DomainRules) -> DomainRules {
+/// `el`'s own rules over `parent`'s. `debug`: `debug-overrides`, where
+/// anchors override pins unless they say otherwise.
+fn rules(el: &XmlElement, parent: &DomainRules, debug: bool) -> DomainRules {
     let mut out = parent.clone();
     // Every attribute in order, by local name; the last one wins.
     for a in &el.attrs {
-        let local = a.name.rsplit_once(':').map_or(a.name.as_str(), |(_, l)| l);
-        if local == "cleartextTrafficPermitted" {
+        if a.local() == "cleartextTrafficPermitted" {
             out.cleartext = Some(int_bool(&a.value).unwrap_or(true));
         }
     }
@@ -216,16 +238,34 @@ fn rules(el: &XmlElement, parent: &DomainRules) -> DomainRules {
         out.trusts_system = false;
         out.trusts_user = false;
         out.custom_anchors = 0;
+        out.anchors_explicit = true;
+        out.overrides_pins = false;
         for c in anchors.children.iter().filter(|c| c.name == "certificates") {
-            match plain(c, "src") {
-                // getAttributeResourceValue: a reference is a resource.
-                Some(AttrValue::Ref(_)) => {
-                    out.custom_anchors = out.custom_anchors.saturating_add(1);
+            let Some(src) = xml_attr(c, None, "src") else {
+                // AOSP refuses a certificates element without src.
+                continue;
+            };
+            let known = if matches!(src.value, AttrValue::Ref(_)) {
+                // getAttributeResourceValue: a typed reference is a resource.
+                out.custom_anchors = out.custom_anchors.saturating_add(1);
+                true
+            } else {
+                match xml_value(src).as_deref() {
+                    Some("system") => {
+                        out.trusts_system = true;
+                        true
+                    }
+                    Some("user") => {
+                        out.trusts_user = true;
+                        true
+                    }
+                    Some("wfa") => true,
+                    // Unknown: Android refuses the file.
+                    _ => false,
                 }
-                Some(AttrValue::Str(s)) if s == "system" => out.trusts_system = true,
-                Some(AttrValue::Str(s)) if s == "user" => out.trusts_user = true,
-                // "wfa" (Wi-Fi provisioning) or unknown (refused by Android).
-                _ => {}
+            };
+            if known && xml_bool(c, None, "overridePins").unwrap_or(debug) {
+                out.overrides_pins = true;
             }
         }
     }
@@ -234,10 +274,7 @@ fn rules(el: &XmlElement, parent: &DomainRules) -> DomainRules {
 
 fn pin_set(el: &XmlElement) -> PinSet {
     let pins = el.children.iter().filter(|c| c.name == "pin").count();
-    let expiration = match plain(el, "expiration") {
-        Some(AttrValue::Str(s)) => Some(s.clone()),
-        _ => None,
-    };
+    let expiration = xml_attr(el, None, "expiration").and_then(xml_value);
     PinSet {
         pins: u32::try_from(pins).unwrap_or(u32::MAX),
         expiration,
@@ -250,13 +287,8 @@ fn domain_name(d: &XmlElement) -> Option<String> {
     if !d.children.is_empty() {
         return None;
     }
-    let name = d.text.trim();
+    let name = d.text.trim_matches(|c: char| c <= ' ');
     (!name.is_empty()).then(|| name.to_lowercase())
-}
-
-/// The first attribute named `name` with no namespace.
-fn plain<'a>(el: &'a XmlElement, name: &str) -> Option<&'a AttrValue> {
-    el.attrs.iter().find(|a| a.name == name).map(|a| &a.value)
 }
 
 /// `XmlBlock.getAttributeBooleanValue`: integer types only
@@ -277,7 +309,7 @@ mod tests {
 
     use super::*;
     use crate::parse_axml;
-    use crate::testxml::{TestEl, TestVal, axml, s};
+    use crate::testxml::{TestAttr, TestEl, TestVal, axml, s};
 
     fn nsc(root: TestEl) -> NetworkSecurityConfig {
         parse_nsc(&parse_axml(&axml(&root)).unwrap())
@@ -334,6 +366,8 @@ mod tests {
             trusts_system: true,
             trusts_user: true,
             custom_anchors: 1,
+            anchors_explicit: true,
+            overrides_pins: false,
         };
         assert_eq!(c.base, want);
         assert_eq!(c.rules_for("api.example.com"), (&want, None));
@@ -575,5 +609,42 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn nsc_reads_raw_values_and_android_bounds() {
+        // src is read raw (getAttributeValue(null, "src")): the raw string
+        // wins over a typed one, and a src in a namespace isn't read.
+        let mut raw = TestAttr::new("src", false, None, s("system"));
+        raw.raw = Some("user".into());
+        let mut namespaced = TestAttr::new("src", false, None, s("user"));
+        namespaced.ns = Some("urn:x".into());
+        let mut a = TestEl::new("certificates");
+        a.attrs.push(raw);
+        let mut b = TestEl::new("certificates");
+        b.attrs.push(namespaced);
+        let c = nsc(root().child(TestEl::new("base-config").child(anchors(vec![a, b]))));
+        assert!(c.base.trusts_user && !c.base.trusts_system);
+        assert!(c.base.anchors_explicit);
+        // overridePins: false by default, true by default in debug-overrides.
+        let c = nsc(root()
+            .child(TestEl::new("base-config").child(anchors(vec![certs(s("system"))])))
+            .child(TestEl::new("debug-overrides").child(anchors(vec![certs(s("user"))]))));
+        assert!(!c.base.overrides_pins);
+        assert!(c.debug_overrides_user && c.debug_overrides_pins);
+        let c = nsc(root().child(TestEl::new("base-config").child(anchors(vec![
+            certs(s("user")).attr("overridePins", TestVal::Bool(true)),
+        ]))));
+        assert!(c.base.overrides_pins);
+        // Java's trim strips control characters too; a host past 253 bytes
+        // gets the base rules.
+        let c = nsc(root().child(
+            TestEl::new("domain-config")
+                .attr("cleartextTrafficPermitted", TestVal::Bool(true))
+                .child(domain("\u{1}example.com\u{1f}", false)),
+        ));
+        assert_eq!(c.rules_for("example.com").0.cleartext, Some(true));
+        let long = format!("{}.example.com", "a".repeat(250));
+        assert_eq!(c.rules_for(&long).0.cleartext, None);
     }
 }

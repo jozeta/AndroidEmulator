@@ -16,6 +16,7 @@ mod axml;
 mod bytes;
 mod manifest;
 mod nsc;
+mod resolve;
 mod strings;
 #[cfg(test)]
 pub(crate) mod testxml;
@@ -25,12 +26,13 @@ pub use arsc::{ResourceTable, parse_arsc};
 pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
 pub use manifest::{
     AppFlags, Component, ComponentKind, DefinedPermission, Exported, MAX_ACTIONS, MAX_COMPONENTS,
-    MAX_DEFINED_PERMISSIONS, MAX_INTENT_FILTERS, MAX_USES_PERMISSIONS, Manifest, Protection,
-    ProtectionBase, UsesPermission, manifest_from_xml,
+    MAX_DEFINED_PERMISSIONS, MAX_INTENT_FILTERS, MAX_NOTES, MAX_USES_PERMISSIONS, Manifest,
+    NOTE_CONFIG, NOTE_FLAG, NOTE_NO_ID, NOTE_ORDER, Protection, ProtectionBase, UsesPermission,
+    manifest_from_xml,
 };
 pub use nsc::{
-    DomainConfig, DomainRules, MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, NetworkSecurityConfig,
-    PinSet, parse_nsc,
+    DomainConfig, DomainRules, MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, MAX_HOST_LEN,
+    NetworkSecurityConfig, PinSet, parse_nsc,
 };
 
 /// Most strings one string pool may hold.

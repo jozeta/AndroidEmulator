@@ -69,7 +69,24 @@ const TYPE_INT_HEX: u8 = 0x11;
 const TYPE_INT_BOOLEAN: u8 = 0x12;
 
 /// Most references followed from one id.
-const MAX_REF_HOPS: usize = 4;
+/// Most references followed from one id: AOSP `AssetManager2::ResolveReference`
+/// (`kMaxIterations` 20, so 21 lookups).
+pub(crate) const MAX_REF_HOPS: usize = 20;
+/// Most distinct values kept per entry by `entry_info`.
+pub(crate) const MAX_ENTRY_VALUES: usize = 16;
+
+/// What `ResourceTable::entry_info` found for one id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EntryInfo {
+    /// The default configuration's simple value, else the first
+    /// configuration's (as `value` picks it). `None` when that entry is
+    /// damaged or a map, or no configuration has the entry.
+    pub default: Option<(u8, u32)>,
+    /// Every distinct simple value over all configurations.
+    pub all: Vec<(u8, u32)>,
+    /// Configurations that have the entry.
+    pub configs: u32,
+}
 /// Most type chunks (configurations of all types) in one table. Real apps
 /// have a few thousand; the cap bounds what one lookup can cost.
 const MAX_TYPE_CHUNKS: usize = 65_536;
@@ -361,30 +378,54 @@ impl ResourceTable {
         false
     }
 
-    /// The value `id` resolves to after following references (at most
-    /// `MAX_REF_HOPS`), as the typed attribute value it stands in for: a
-    /// string, an integer type, or `Other`. `None` when the id is missing,
-    /// damaged, or the hops run out. Used where a manifest attribute is a
-    /// reference such as `@bool/debug` (AOSP `TypedArray` resolves those).
-    pub(crate) fn resolve(&self, id: u32) -> Option<AttrValue> {
-        let mut id = id;
-        for _ in 0..=MAX_REF_HOPS {
-            let (kind, data) = self.value(id)?;
-            match kind {
-                TYPE_REFERENCE => id = data,
-                TYPE_STRING => {
-                    return self
-                        .strings
-                        .get(data)
-                        .map(|s| AttrValue::Str(s.to_string()));
-                }
-                TYPE_INT_DEC => return Some(AttrValue::Int(i64::from(data as i32))),
-                TYPE_INT_HEX => return Some(AttrValue::Int(i64::from(data))),
-                TYPE_INT_BOOLEAN => return Some(AttrValue::Bool(data != 0)),
-                kind => return Some(AttrValue::Other { kind, data }),
+    /// One pass over the configurations of `id`'s type: the value a device
+    /// with no special configuration gets (as `value`), every distinct value
+    /// (at most `MAX_ENTRY_VALUES`), and how many configurations have the
+    /// entry (more than one means `TypedArray` sees it as changing with the
+    /// configuration). Used by `resolve::Resolver`, which memoizes it.
+    pub(crate) fn entry_info(&self, id: u32) -> EntryInfo {
+        let (chunks, index, r) = self.configs(id);
+        let mut info = EntryInfo::default();
+        // (first default configuration's value, first configuration's value)
+        let mut default = None;
+        let mut first = None;
+        for c in chunks {
+            let Some(at) = entry_offset(&r, c, index) else {
+                continue;
+            };
+            info.configs = info.configs.saturating_add(1);
+            let v = entry_value(&r, c, at);
+            if first.is_none() {
+                first = Some(v);
+            }
+            if c.is_default && default.is_none() {
+                default = Some(v);
+            }
+            if let Some(v) = v
+                && info.all.len() < MAX_ENTRY_VALUES
+                && !info.all.iter().any(|w| self.same_value(*w, v))
+            {
+                info.all.push(v);
             }
         }
-        None
+        info.default = default.or(first).flatten();
+        info
+    }
+
+    /// A simple value as the typed attribute value it stands for (a
+    /// reference stays `Ref`).
+    pub(crate) fn typed(&self, (kind, data): (u8, u32)) -> AttrValue {
+        match kind {
+            TYPE_REFERENCE => AttrValue::Ref(data),
+            TYPE_STRING => match self.strings.get(data) {
+                Some(s) => AttrValue::Str(s.to_string()),
+                None => AttrValue::Other { kind, data },
+            },
+            TYPE_INT_DEC => AttrValue::Int(i64::from(data as i32)),
+            TYPE_INT_HEX => AttrValue::Int(i64::from(data)),
+            TYPE_INT_BOOLEAN => AttrValue::Bool(data != 0),
+            kind => AttrValue::Other { kind, data },
+        }
     }
 
     fn same_value(&self, a: (u8, u32), b: (u8, u32)) -> bool {
@@ -587,6 +628,12 @@ pub(crate) mod tests {
     /// A type chunk whose configuration has mobile country code `mcc` (0 is
     /// the default configuration).
     fn type_chunk_mcc(id: u8, config: &Config, mcc: u16) -> Vec<u8> {
+        type_chunk_cfg(id, config, mcc, 0)
+    }
+
+    /// A type chunk whose configuration has mobile country code `mcc` and
+    /// platform version `sdk` (`values-v<sdk>`); both 0 is the default.
+    fn type_chunk_cfg(id: u8, config: &Config, mcc: u16, sdk: u16) -> Vec<u8> {
         let (layout, values) = config;
         let mut entries = Vec::new();
         let mut offsets = Vec::new();
@@ -630,6 +677,9 @@ pub(crate) mod tests {
         header.extend_from_slice(&(config_size as u32).to_le_bytes());
         header.extend_from_slice(&mcc.to_le_bytes());
         header.resize(header_size - 8, 0);
+        // ResTable_config.sdkVersion is at byte 24 of the configuration,
+        // which starts 20 bytes into the header (12 after the chunk header).
+        header[12 + 24..12 + 26].copy_from_slice(&sdk.to_le_bytes());
         let mut body = offsets;
         body.extend(entries);
         chunk(0x0201, &header, &body)
@@ -699,6 +749,28 @@ pub(crate) mod tests {
         table(&strings, &[package_mcc(0x7f, &[(type_id, typed)])])
     }
 
+    /// A table of one package (0x7f) with one type `type_id` whose
+    /// configurations are (sdkVersion, entries as (data type, data)); sdk 0
+    /// is the default configuration.
+    /// One configuration (its sdkVersion) and its entries' typed values.
+    pub(crate) type SdkConfig = (u16, Vec<Option<(u8, u32)>>);
+
+    pub(crate) fn config_table(type_id: u8, configs: &[SdkConfig]) -> Vec<u8> {
+        let n = configs.iter().map(|c| c.1.len()).max().unwrap_or(0);
+        let mut body = spec_chunk(type_id, n);
+        for (sdk, entries) in configs {
+            let vals = entries
+                .iter()
+                .map(|e| e.map(|(t, d)| Val::Simple(t, d)))
+                .collect();
+            body.extend(type_chunk_cfg(type_id, &(Layout::Dense, vals), 0, *sdk));
+        }
+        let mut header = 0x7fu32.to_le_bytes().to_vec();
+        header.extend_from_slice(&[0u8; 256]);
+        header.extend_from_slice(&[0u8; 20]);
+        table(&[], &[chunk(0x0200, &header, &body)])
+    }
+
     /// A table of one package (0x7f) with one type `type_id` in the default
     /// configuration, entries given as (data type, data) over `strings`.
     pub(crate) fn typed_table(type_id: u8, strings: &[&str], entries: &[(u8, u32)]) -> Vec<u8> {
@@ -713,35 +785,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn resolve_follows_references_to_typed_values() {
+    fn entry_info_reads_every_configuration_once() {
         let t = parse_arsc(&sample()).unwrap();
-        assert_eq!(t.resolve(0x7f0c_0003), Some(AttrValue::Int(5)));
+        let info = t.entry_info(0x7f0c_0001);
+        // Two default configurations: the first wins.
+        assert_eq!(info.configs, 2);
+        assert_eq!(info.default, Some((STR, 0)));
+        assert_eq!(info.all, vec![(STR, 0), (STR, 1)]);
+        assert_eq!(t.typed((STR, 1)), AttrValue::Str("Mon appli".into()));
+        assert_eq!(t.typed((REF, 7)), AttrValue::Ref(7));
+        assert_eq!(t.typed((0x12, 1)), AttrValue::Bool(true));
+        assert_eq!(t.typed((0x11, 0xffff_ffff)), AttrValue::Int(0xffff_ffff));
         assert_eq!(
-            t.resolve(0x7f0c_0002),
-            Some(AttrValue::Str("My app".into()))
+            t.typed((STR, 99)),
+            AttrValue::Other {
+                kind: STR,
+                data: 99
+            }
         );
-        assert_eq!(t.resolve(0x7f0c_0004), None);
-        assert_eq!(t.resolve(0x7f0c_0009), None);
-        let t = parse_arsc(&typed_table(
-            0x01,
-            &[],
-            &[
-                (0x12, 1),
-                (0x12, 0),
-                (0x11, 0xffff_ffff),
-                (0x04, 7),
-                (REF, 0x7f01_0000),
-            ],
-        ))
-        .unwrap();
-        assert_eq!(t.resolve(0x7f01_0000), Some(AttrValue::Bool(true)));
-        assert_eq!(t.resolve(0x7f01_0001), Some(AttrValue::Bool(false)));
-        assert_eq!(t.resolve(0x7f01_0002), Some(AttrValue::Int(0xffff_ffff)));
-        assert_eq!(
-            t.resolve(0x7f01_0003),
-            Some(AttrValue::Other { kind: 4, data: 7 })
-        );
-        assert_eq!(t.resolve(0x7f01_0004), Some(AttrValue::Bool(true)));
+        assert_eq!(t.entry_info(0x7f0c_0009), EntryInfo::default());
+        // A map entry has no simple value.
+        assert_eq!(t.entry_info(0x7f0c_0004).default, None);
     }
 
     fn sample() -> Vec<u8> {
@@ -886,29 +950,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reference_cycle_stops_after_4_hops() {
-        // 1 -> 2 -> 1 (a cycle), and chains of 4 and 5 hops to a string.
+    fn reference_cycle_stops_after_20_hops() {
+        // 1 -> 2 -> 1 (a cycle), an entry pointing at itself, and chains
+        // of 20 and 21 references to a string (AOSP kMaxIterations 20).
         let r = |e: u32| Some(Val::Simple(REF, 0x7f01_0000 | e));
-        let values = vec![
+        let mut values = vec![
             Some(Val::Simple(STR, 0)), // 0: the string
             r(2),                      // 1 -> 2
             r(1),                      // 2 -> 1
-            r(0),                      // 3: 1 hop
-            r(3),                      // 4: 2 hops
-            r(4),                      // 5: 3 hops
-            r(5),                      // 6: 4 hops
-            r(6),                      // 7: 5 hops
-            r(8),                      // 8: points at itself
+            r(3),                      // 3: points at itself
+            r(0),                      // 4: 1 reference
         ];
+        // 5..=23: each points at the one before, so entry 4 + k holds k + 1
+        // references.
+        for e in 5..=24 {
+            values.push(r(e - 1));
+        }
         let bytes = table(
             &["end"],
             &[package(0x7f, &[(0x01, vec![(Layout::Dense, values)])])],
         );
         let t = parse_arsc(&bytes).unwrap();
         assert_eq!(t.string_value(0x7f01_0001), None);
-        assert_eq!(t.string_value(0x7f01_0008), None);
-        assert_eq!(t.string_value(0x7f01_0006), Some("end"));
-        assert_eq!(t.string_value(0x7f01_0007), None);
+        assert_eq!(t.string_value(0x7f01_0003), None);
+        assert_eq!(t.string_value(0x7f01_0004), Some("end"));
+        assert_eq!(t.string_value(0x7f01_0017), Some("end")); // 20 references
+        assert_eq!(t.string_value(0x7f01_0018), None); // 21
     }
 
     #[test]

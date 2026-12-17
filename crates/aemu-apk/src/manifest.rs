@@ -1,44 +1,59 @@
 //! The manifest model: what `AndroidManifest.xml` declares, read the way the
 //! device's package parser reads it (AOSP android-16.0.0_r1
 //! `ParsingPackageUtils`, `ParsedActivityUtils`, `ParsedServiceUtils`,
-//! `ParsedProviderUtils`, `ParsedPermissionUtils`, `ParsedMainComponentUtils`
-//! and `TypedArray`), so the report shows what the device does:
-//! - Framework attributes by resource id (`attrs::attr`), references
-//!   followed through `resources.arsc` as `TypedArray` does.
-//! - Booleans as `TypedArray.getBoolean`: integer types by value; strings
-//!   "1", "true" and "TRUE" are true, other strings false, an empty or
-//!   missing string the default; other types (a float, a reference that
-//!   can't be followed) false, because their text isn't "true".
-//! - `package` by name with no namespace on the root
-//!   (`ApkLiteParseUtils.parsePackageSplitNames`).
-//! - Only direct children of `<manifest>` count, in document order; only
-//!   the first `<application>` (later ones are skipped with a warning); every
-//!   `<uses-sdk>` overwrites the one before. `targetSdkVersion` defaults to
-//!   `minSdkVersion` (and both to the defaults 1 and 0); a string is a
-//!   preview codename, not a number.
-//! - Component names: ".X", and "X" with no dot, get the package prefixed
-//!   (`ParsingUtils.buildClassName`); a component without a name (which
-//!   Android refuses) isn't listed. Defined permission names likewise.
-//! - Export rules (plan Decision 16, as AOSP has them): an explicit
-//!   `android:exported` wins; otherwise activities, aliases, services and
-//!   receivers are exported when they have an intent-filter (for
-//!   activities, aliases and receivers a filter without an `<action>` is
-//!   dropped, `failOnNoActions`), and the "missing android:exported" install
-//!   error applies from targetSdk 31. Providers are exported by default when
-//!   targetSdk < 17, using the targetSdk known when `<application>` is
-//!   parsed (a `<uses-sdk>` written after it doesn't count there; the
-//!   Android 12 check uses the final one).
-//! - Permissions: activities, services and receivers inherit the
-//!   application's `android:permission`; aliases don't; a provider's read
-//!   and write permissions fall back to its `permission`, then the
-//!   application's.
+//! `ParsedProviderUtils`, `ParsedIntentInfoUtils`, `ParsedPermissionUtils`,
+//! `ParsedMainComponentUtils`, `ParseTypeImpl`, `AconfigFlags`, `TypedArray`,
+//! `XmlBlock` and `AttributeResolution.cpp`), so that a crafted APK can't hide
+//! what Android enforces. Where the device's choice can't be known here (a
+//! feature flag, a device configuration, a missing `resources.arsc`), the
+//! more exposed reading is shown and flagged.
 //!
-//! The walk is fixed-depth (manifest, application, component, filter,
-//! action) with no recursion, and every list is capped.
+//! **The walk.** Each AOSP parse loop (`while (parser.next() …)` over the
+//! manifest, the application, a component, an intent-filter) visits every
+//! descendant start tag, not only the children: a handler that reads its
+//! own children (a component, `intent-filter`, `uses-sdk`, an unknown tag,
+//! which `ParsingUtils.unknownTag` skips) consumes its subtree, but one that
+//! doesn't (`meta-data`, `protected-broadcast`, `action`, `category`, …)
+//! leaves its children to the same loop, as if they were siblings. `walk`
+//! emulates that with an explicit stack; the handler tables below say which
+//! tags consume.
+//!
+//! **Feature flags.** Every loop first asks `AconfigFlags.skipCurrentElement`
+//! whether `android:featureFlag` turns the element off (an undefined flag
+//! counts as off), and then `continue`s without consuming it, so its
+//! children are visited by the same loop. The flag values aren't knowable
+//! here, so both outcomes are read: the element is handled and marked
+//! conditional, and its children are also visited as if it were skipped.
+//!
+//! **Attributes.** Framework attributes by resource id with
+//! `RetrieveAttributes`'s ordered walk (`attrs::attr`); references followed
+//! as `AssetManager2` does (`resolve`); booleans as `TypedArray.getBoolean`
+//! (integer types by value; strings "1", "true", "TRUE" true, other strings
+//! false, an empty one the default; other types false, their text isn't
+//! "true"); `package`, `featureFlag` and action names as
+//! `XmlBlock.getAttributeValue(namespace, name)` reads them (raw string
+//! first, exact namespace).
+//!
+//! **Rules** (plan Decision 16, as AOSP has them): an explicit
+//! `android:exported` wins; otherwise activities, aliases, services and
+//! receivers are exported when they have an intent-filter (activities,
+//! aliases and receivers drop a filter without an `<action>`,
+//! `failOnNoActions`); providers use `getBoolean(exported, targetSdk < 17)`
+//! with the targetSdk known when `<application>` is parsed. The Android 12
+//! "missing android:exported" install error follows `ParseTypeImpl`'s
+//! deferred-error checks. Activities, services and receivers inherit the
+//! application's `android:permission`; aliases don't; a provider's read and
+//! write permissions fall back to its `permission`, then the application's.
+//! Component and permission names get `ParsingUtils.buildClassName`.
+//!
+//! Every list is capped, the walk visits each element a bounded number of
+//! times, and resource lookups are memoized and budgeted (`resolve`).
 
 use std::collections::HashSet;
 
-use crate::attrs::{self, attr};
+use crate::attrs::{self, attr, coerce, hidden_by_order, ignored_names, xml_attr, xml_value};
+use crate::axml::ANDROID_NS;
+use crate::resolve::{Final, Resolver};
 use crate::{ApkError, AttrValue, ResourceTable, XmlElement};
 
 /// Most `uses-permission` entries kept.
@@ -51,6 +66,12 @@ pub const MAX_COMPONENTS: usize = 10_000;
 pub const MAX_INTENT_FILTERS: u32 = 64;
 /// Most intent-filter actions kept per component.
 pub const MAX_ACTIONS: usize = 16;
+/// Most notes kept.
+pub const MAX_NOTES: usize = 100;
+/// Most element visits over all parse loops; past it the walk stops with a
+/// note. Every element is visited a few times at most (once per kind of
+/// loop it can be reached from), so real manifests stay far below.
+const MAX_VISITS: usize = 1_000_000;
 
 /// `Build.VERSION_CODES.JELLY_BEAN_MR1`: providers of apps targeting less
 /// are exported by default.
@@ -61,9 +82,16 @@ const EXPORTED_REQUIRED_FROM: i64 = 31;
 /// What a preview codename counts as (`Build.VERSION_CODES.CUR_DEVELOPMENT`).
 const CODENAME_SDK: i64 = 10_000;
 
-// `Res_value` data types (AOSP `ResourceTypes.h`).
-const TYPE_NULL: u8 = 0x00;
-const TYPE_STRING: u8 = 0x03;
+/// Most feature-flag conditions kept per element, and the longest flag name
+/// shown (in bytes).
+const MAX_CONDS: usize = 4;
+const MAX_FLAG_LEN: usize = 128;
+
+/// Note texts (the context is put in front).
+pub const NOTE_FLAG: &str = "Depends on feature flag";
+pub const NOTE_CONFIG: &str = "Differs by device configuration (shown: the more exposed value)";
+pub const NOTE_ORDER: &str = "Attributes out of order: Android ignores";
+pub const NOTE_NO_ID: &str = "has no resource id; Android ignores it";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtectionBase {
@@ -118,6 +146,10 @@ pub struct AppFlags {
     /// network security config (only the default one is read).
     pub nsc_differs_by_config: bool,
     pub test_only: bool,
+    /// `debuggable`, `allowBackup` or `usesCleartextTraffic` differs by
+    /// device configuration (or can't be read); the more exposed value is
+    /// shown.
+    pub differs_by_config: bool,
 }
 
 impl Default for AppFlags {
@@ -129,6 +161,7 @@ impl Default for AppFlags {
             network_security_config: None,
             nsc_differs_by_config: false,
             test_only: false,
+            differs_by_config: false,
         }
     }
 }
@@ -138,6 +171,9 @@ impl Default for AppFlags {
 pub struct UsesPermission {
     pub name: String,
     pub max_sdk: Option<u32>,
+    /// The feature flags it depends on ("flag", "!flag", joined with
+    /// " and "); `None` when it's always there.
+    pub conditional_on_flag: Option<String>,
 }
 
 /// A `<permission>` this app defines.
@@ -155,6 +191,18 @@ pub enum ComponentKind {
     Service,
     Receiver,
     Provider,
+}
+
+impl ComponentKind {
+    fn tag(self) -> &'static str {
+        match self {
+            ComponentKind::Activity => "activity",
+            ComponentKind::ActivityAlias => "activity-alias",
+            ComponentKind::Service => "service",
+            ComponentKind::Receiver => "receiver",
+            ComponentKind::Provider => "provider",
+        }
+    }
 }
 
 /// Whether a component is exported, and whether the manifest said so or
@@ -192,9 +240,16 @@ pub struct Component {
     pub intent_filters: u32,
     /// Their actions, at most `MAX_ACTIONS`.
     pub actions: Vec<String>,
-    /// No explicit `android:exported`, intent-filters, and targetSdk ≥ 31:
-    /// Android 12 and later refuse to install the app.
+    /// No explicit `android:exported`, intent-filters, and a targetSdk of 31
+    /// or more when Android checks: Android 12 and later refuse to install
+    /// the app.
     pub missing_exported_on_31: bool,
+    /// The feature flags it depends on ("flag", "!flag", joined with
+    /// " and "); `None` when it's always there.
+    pub conditional_on_flag: Option<String>,
+    /// `exported` or `enabled` differs by device configuration (or can't be
+    /// read); the more exposed value is shown.
+    pub differs_by_config: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,6 +265,9 @@ pub struct Manifest {
     pub uses_permissions: Vec<UsesPermission>,
     pub defined_permissions: Vec<DefinedPermission>,
     pub components: Vec<Component>,
+    /// Plain-text notes on what Android reads differently from what the
+    /// file seems to say (at most `MAX_NOTES`).
+    pub notes: Vec<String>,
 }
 
 /// Builds the manifest model from `AndroidManifest.xml`'s element tree;
@@ -222,107 +280,664 @@ pub fn manifest_from_xml(
     if root.name != "manifest" {
         return Err(ApkError::MissingEntry("<manifest> root element"));
     }
-    let package = root
-        .attrs
-        .iter()
-        .find(|a| a.name == "package")
-        .and_then(|a| match &a.value {
-            AttrValue::Str(s) if !s.is_empty() => Some(s.clone()),
-            _ => None,
-        })
+    // ApkLiteParseUtils.parsePackageSplitNames: getAttributeValue(null,
+    // "package"), no namespace, raw string first.
+    let package = xml_attr(root, None, "package")
+        .and_then(xml_value)
+        .filter(|s| valid_package(s))
         .ok_or(ApkError::MissingEntry("manifest package name"))?;
-    let r = Typed { res };
-    let mut m = Manifest {
-        version_code: r
-            .int(root, attrs::VERSION_CODE, "versionCode")
-            .map(|v| u64::from(v as u32)),
-        version_name: r.string(root, attrs::VERSION_NAME, "versionName"),
-        min_sdk: None,
-        target_sdk: None,
-        compile_sdk: r
-            .int(root, attrs::COMPILE_SDK, "compileSdkVersion")
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|v| *v > 0),
-        shared_user_id: r
-            .string(root, attrs::SHARED_USER_ID, "sharedUserId")
-            .filter(|s| !s.is_empty()),
-        app: AppFlags::default(),
-        uses_permissions: Vec::new(),
-        defined_permissions: Vec::new(),
-        components: Vec::new(),
-        package,
+    let mut b = Builder {
+        r: Reader {
+            res: Resolver::new(res),
+        },
+        m: Manifest {
+            version_code: None,
+            version_name: None,
+            min_sdk: None,
+            target_sdk: None,
+            compile_sdk: None,
+            shared_user_id: None,
+            app: AppFlags::default(),
+            uses_permissions: Vec::new(),
+            defined_permissions: Vec::new(),
+            components: Vec::new(),
+            notes: Vec::new(),
+            package,
+        },
+        target_now: 0,
+        deferred: Deferred::default(),
+        apps: Vec::new(),
+        seen_uses: HashSet::new(),
+        visits: 0,
+        missing_exported: Vec::new(),
     };
-    // ParsingUtils.DEFAULT_TARGET_SDK_VERSION until a uses-sdk says more.
-    let mut target_now: i64 = 0;
-    let mut seen_uses = HashSet::new();
-    let mut found_app = false;
-    for el in &root.children {
+    b.root(root);
+    Ok(b.finish())
+}
+
+/// The feature-flag conditions on the path to an element.
+type Cond = Vec<String>;
+
+fn cond_text(c: &Cond) -> Option<String> {
+    (!c.is_empty()).then(|| c.join(" and "))
+}
+
+/// `android:featureFlag` as `AconfigFlags.skipCurrentElement` reads it
+/// (android namespace, raw string first, stripped, a leading '!' negates),
+/// written "flag" or "!flag".
+fn feature_flag(el: &XmlElement) -> Option<String> {
+    let v = xml_attr(el, Some(ANDROID_NS), "featureFlag").and_then(xml_value)?;
+    let v = v.trim();
+    let flag = match v.strip_prefix('!') {
+        Some(rest) => format!("!{}", rest.trim()),
+        None => v.to_string(),
+    };
+    Some(cut(flag, MAX_FLAG_LEN))
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, marked "…".
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
+fn negate(flag: &str) -> String {
+    match flag.strip_prefix('!') {
+        Some(rest) => rest.to_string(),
+        None => format!("!{flag}"),
+    }
+}
+
+/// `c` and `flag`. At most `MAX_CONDS` conditions are kept, then "…", so
+/// cloning a path's conditions stays cheap on deep crafted nesting.
+fn with(c: &Cond, flag: String) -> Cond {
+    let mut c = c.clone();
+    if c.len() < MAX_CONDS {
+        c.push(flag);
+    } else if c.len() == MAX_CONDS {
+        c.push("…".to_string());
+    }
+    c
+}
+
+/// `ParseTypeImpl`'s state for the MISSING_EXPORTED_FLAG deferred error.
+#[derive(Default)]
+struct Deferred {
+    /// The error was deferred or checked once (the key is in the map).
+    key: bool,
+    /// The targetSdk once a `uses-sdk` called `enableDeferredError`.
+    target: Option<i64>,
+    /// The install fails with it.
+    fails: bool,
+}
+
+impl Deferred {
+    /// `deferError(MISSING_EXPORTED_FLAG)`.
+    fn defer(&mut self) {
+        if let Some(t) = self.target
+            && !self.key
+            && t >= EXPORTED_REQUIRED_FROM
+        {
+            self.fails = true;
+        }
+        self.key = true;
+    }
+
+    /// `enableDeferredError(targetSdk)`, from each `uses-sdk`.
+    fn enable(&mut self, target: i64) {
+        self.target = Some(target);
+        if self.key && target >= EXPORTED_REQUIRED_FROM {
+            self.fails = true;
+        }
+    }
+}
+
+/// What a loop does with an element: `None` consumes it (and its subtree),
+/// `Some(cond)` lets the loop visit its children with `cond`.
+type Next = Option<Cond>;
+
+struct Builder<'a> {
+    r: Reader<'a>,
+    m: Manifest,
+    /// The targetSdk the device has at this point of the walk
+    /// (DEFAULT_TARGET_SDK_VERSION 0 until a uses-sdk).
+    target_now: i64,
+    deferred: Deferred,
+    /// Conditions of the `<application>`s handled so far.
+    apps: Vec<Cond>,
+    seen_uses: HashSet<String>,
+    visits: usize,
+    /// Indexes of components that defer the missing-exported error.
+    missing_exported: Vec<usize>,
+}
+
+impl Builder<'_> {
+    fn note(&mut self, text: String) {
+        if self.m.notes.len() < MAX_NOTES && !self.m.notes.contains(&text) {
+            self.m.notes.push(text);
+        }
+    }
+
+    /// Notes for the ids read on `el`: attributes the ordered walk doesn't
+    /// reach, and android names without a resource id.
+    fn check_attrs(&mut self, el: &XmlElement, ids: &[u32], context: &str) {
+        for &id in ids {
+            if hidden_by_order(el, id) {
+                let name = attrs::name_of(id);
+                self.note(format!("{context}: {NOTE_ORDER} android:{name} here"));
+            }
+        }
+        let ignored: Vec<String> = ignored_names(el).map(str::to_string).collect();
+        for name in ignored {
+            self.note(format!("{context}: android:{name} {NOTE_NO_ID}"));
+        }
+    }
+
+    /// One AOSP parse loop over the descendants of `top`. `handle` gets each
+    /// element, the conditions on its parent's path and its own (with its
+    /// feature flag), and says whether the loop goes into its children.
+    fn walk<'x>(
+        &mut self,
+        top: &'x XmlElement,
+        cond: &Cond,
+        mut handle: impl FnMut(&mut Self, &'x XmlElement, &Cond, &Cond) -> Next,
+    ) {
+        let mut stack: Vec<(std::slice::Iter<'x, XmlElement>, Cond)> =
+            vec![(top.children.iter(), cond.clone())];
+        while let Some((iter, c)) = stack.last_mut() {
+            let Some(el) = iter.next() else {
+                stack.pop();
+                continue;
+            };
+            let parent = c.clone();
+            self.visits += 1;
+            if self.visits > MAX_VISITS {
+                self.note("The manifest is too large to read completely".to_string());
+                return;
+            }
+            let flag = feature_flag(el);
+            let own = match &flag {
+                Some(f) => with(&parent, f.clone()),
+                None => parent.clone(),
+            };
+            let next = match handle(self, el, &parent, &own) {
+                Some(c) => Some(c),
+                // Skipped by its flag: the loop goes on into its children.
+                None => flag.map(|f| with(&parent, negate(&f))),
+            };
+            if let Some(c) = next
+                && !el.children.is_empty()
+            {
+                stack.push((el.children.iter(), c));
+            }
+        }
+    }
+
+    fn root(&mut self, root: &XmlElement) {
+        self.check_attrs(
+            root,
+            &[
+                attrs::VERSION_CODE,
+                attrs::VERSION_NAME,
+                attrs::COMPILE_SDK,
+                attrs::SHARED_USER_ID,
+            ],
+            "<manifest>",
+        );
+        self.m.version_code = self
+            .r
+            .int(root, attrs::VERSION_CODE)
+            .map(|v| u64::from(v as u32));
+        self.m.version_name = self.r.string(root, attrs::VERSION_NAME, false);
+        self.m.compile_sdk = self
+            .r
+            .int(root, attrs::COMPILE_SDK)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v > 0);
+        self.m.shared_user_id = self
+            .r
+            .string(root, attrs::SHARED_USER_ID, false)
+            .filter(|s| !s.is_empty());
+        self.walk(root, &Vec::new(), |b, el, parent, own| {
+            b.manifest_child(el, parent, own)
+        });
+    }
+
+    /// `parseBaseApkTags` / `parseBaseApkTag`.
+    fn manifest_child(&mut self, el: &XmlElement, parent: &Cond, own: &Cond) -> Next {
+        if let Some(flag) = cond_text(own).filter(|_| own.len() > parent.len()) {
+            self.note(format!("<{}>: {NOTE_FLAG} {flag}", el.name));
+        }
         match el.name.as_str() {
+            "application" => {
+                // The first <application> is parsed; later ones only log a
+                // warning and aren't consumed. While every one so far is
+                // conditional, this one may be the device's first.
+                let taken = self.apps.iter().any(Vec::is_empty);
+                if taken {
+                    return Some(parent.clone());
+                }
+                let mut cond = own.clone();
+                for earlier in &self.apps {
+                    if let Some(c) = cond_text(earlier) {
+                        cond.push(format!("!({c})"));
+                    }
+                }
+                if !self.apps.is_empty() {
+                    self.note(
+                        "Several <application> elements depend on feature flags; all are shown"
+                            .to_string(),
+                    );
+                }
+                self.application(el, &cond);
+                self.apps.push(own.clone());
+                // In the world where an earlier one was taken, this one's
+                // children are the manifest loop's.
+                if self.apps.len() > 1 {
+                    Some(parent.clone())
+                } else {
+                    None
+                }
+            }
             "uses-sdk" => {
-                let (min, target, effective) = r.uses_sdk(el);
-                m.min_sdk = min;
-                m.target_sdk = target;
-                target_now = effective;
+                self.uses_sdk(el);
+                None
             }
             "uses-permission" | "uses-permission-sdk-23" | "uses-permission-sdk-m" => {
-                if m.uses_permissions.len() >= MAX_USES_PERMISSIONS {
-                    continue;
-                }
-                // getNonResourceString: a literal string only.
-                let Some(name) = r.literal(el, attrs::NAME, "name") else {
-                    continue;
-                };
-                let max_sdk = r
-                    .int(el, attrs::MAX_SDK, "maxSdkVersion")
-                    .and_then(|v| u32::try_from(v).ok());
-                if seen_uses.insert(name.clone()) {
-                    m.uses_permissions.push(UsesPermission { name, max_sdk });
-                }
+                self.uses_permission(el, own);
+                None
             }
             "permission" => {
-                if m.defined_permissions.len() >= MAX_DEFINED_PERMISSIONS {
-                    continue;
-                }
-                let Some(name) = r.string(el, attrs::NAME, "name").filter(|n| !n.is_empty()) else {
-                    continue;
-                };
-                let level = r
-                    .int(el, attrs::PROTECTION_LEVEL, "protectionLevel")
-                    .unwrap_or(0);
-                m.defined_permissions.push(DefinedPermission {
-                    name: class_name(&m.package, &name),
-                    protection: Protection::from_level(level as u32),
-                    group: r.literal(el, attrs::PERMISSION_GROUP, "permissionGroup"),
-                });
+                self.permission(el);
+                Some(parent.clone())
             }
-            "application" if !found_app => {
-                found_app = true;
-                m.app = r.app_flags(el);
-                let app_permission = r.string(el, attrs::PERMISSION, "permission");
-                for c in &el.children {
-                    if m.components.len() >= MAX_COMPONENTS {
-                        break;
-                    }
-                    if let Some(c) =
-                        r.component(c, &m.package, app_permission.as_deref(), target_now)
-                    {
-                        m.components.push(c);
-                    }
-                }
-            }
-            _ => {}
+            // Handlers that don't read or skip their children.
+            "overlay"
+            | "permission-group"
+            | "permission-tree"
+            | "uses-configuration"
+            | "uses-feature"
+            | "support-screens"
+            | "protected-broadcast"
+            | "instrumentation"
+            | "original-package"
+            | "adopt-permissions"
+            | "restrict-update"
+            | "install-constraints" => Some(parent.clone()),
+            // key-sets, feature-group, queries, attribution, the skipped
+            // tags, and unknown tags (ParsingUtils.unknownTag) consume.
+            _ => None,
         }
     }
-    // The Android 12 check is a deferred error, decided with the final
-    // targetSdk.
-    if target_now >= EXPORTED_REQUIRED_FROM {
-        for c in &mut m.components {
-            c.missing_exported_on_31 = matches!(c.exported, Exported::Implicit(_))
-                && c.kind != ComponentKind::Provider
-                && c.intent_filters > 0;
+
+    fn uses_sdk(&mut self, el: &XmlElement) {
+        self.check_attrs(el, &[attrs::MIN_SDK, attrs::TARGET_SDK], "<uses-sdk>");
+        let (min, target, effective) = self.r.uses_sdk(el);
+        self.m.min_sdk = min;
+        self.m.target_sdk = target;
+        self.target_now = effective;
+        self.deferred.enable(effective);
+    }
+
+    fn uses_permission(&mut self, el: &XmlElement, own: &Cond) {
+        self.check_attrs(el, &[attrs::NAME, attrs::MAX_SDK], "<uses-permission>");
+        // getNonResourceString: a literal string only.
+        let Some(name) = self.r.literal(el, attrs::NAME) else {
+            return;
+        };
+        let conditional_on_flag = cond_text(own);
+        if !self.seen_uses.insert(name.clone()) {
+            // Listed once; an unconditional copy makes it unconditional.
+            if conditional_on_flag.is_none()
+                && let Some(u) = self.m.uses_permissions.iter_mut().find(|u| u.name == name)
+            {
+                u.conditional_on_flag = None;
+            }
+            return;
+        }
+        if self.m.uses_permissions.len() >= MAX_USES_PERMISSIONS {
+            return;
+        }
+        // parseMinOrMaxSdkVersion: integer types only.
+        let max_sdk = self
+            .r
+            .int(el, attrs::MAX_SDK)
+            .and_then(|v| u32::try_from(v).ok());
+        self.m.uses_permissions.push(UsesPermission {
+            name,
+            max_sdk,
+            conditional_on_flag,
+        });
+    }
+
+    fn permission(&mut self, el: &XmlElement) {
+        self.check_attrs(
+            el,
+            &[
+                attrs::NAME,
+                attrs::PROTECTION_LEVEL,
+                attrs::PERMISSION_GROUP,
+            ],
+            "<permission>",
+        );
+        if self.m.defined_permissions.len() >= MAX_DEFINED_PERMISSIONS {
+            return;
+        }
+        let Some(name) = self
+            .r
+            .string(el, attrs::NAME, false)
+            .filter(|n| !n.is_empty())
+        else {
+            return;
+        };
+        let level = self.r.get_int(el, attrs::PROTECTION_LEVEL).unwrap_or(0);
+        let permission = DefinedPermission {
+            name: class_name(&self.m.package, &name),
+            protection: Protection::from_level(level as u32),
+            group: self.r.literal(el, attrs::PERMISSION_GROUP),
+        };
+        self.m.defined_permissions.push(permission);
+    }
+
+    /// `parseBaseApplication`: the flags, then its loop.
+    fn application(&mut self, app: &XmlElement, cond: &Cond) {
+        self.check_attrs(
+            app,
+            &[
+                attrs::PERMISSION,
+                attrs::DEBUGGABLE,
+                attrs::TEST_ONLY,
+                attrs::ALLOW_BACKUP,
+                attrs::USES_CLEARTEXT,
+                attrs::NETWORK_SECURITY_CONFIG,
+            ],
+            "<application>",
+        );
+        let flags = self.r.app_flags(app);
+        if flags.differs_by_config {
+            self.note(format!("<application>: {NOTE_CONFIG}"));
+        }
+        if self.apps.is_empty() {
+            self.m.app = flags;
+        } else {
+            // Another possible first <application>: the more exposed of both.
+            let a = &mut self.m.app;
+            a.debuggable |= flags.debuggable;
+            a.allow_backup |= flags.allow_backup;
+            a.test_only |= flags.test_only;
+            a.uses_cleartext = match (a.uses_cleartext, flags.uses_cleartext) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (x, None) => x,
+                (None, y) => y,
+                (x, _) => x,
+            };
+            if a.network_security_config.is_none() {
+                a.network_security_config = flags.network_security_config;
+            } else if flags.network_security_config.is_some()
+                && flags.network_security_config != a.network_security_config
+            {
+                a.nsc_differs_by_config = true;
+            }
+            a.differs_by_config |= flags.differs_by_config;
+        }
+        let app_permission = self.r.string(app, attrs::PERMISSION, true);
+        let target = self.target_now;
+        self.walk(app, cond, |b, el, parent, own| {
+            b.application_child(el, parent, own, app_permission.as_deref(), target)
+        });
+    }
+
+    /// `parseBaseApplication`'s loop and `parseBaseAppChildTag`.
+    fn application_child(
+        &mut self,
+        el: &XmlElement,
+        parent: &Cond,
+        own: &Cond,
+        app_permission: Option<&str>,
+        target: i64,
+    ) -> Next {
+        let kind = match el.name.as_str() {
+            "activity" => ComponentKind::Activity,
+            "activity-alias" => ComponentKind::ActivityAlias,
+            "service" => ComponentKind::Service,
+            "receiver" => ComponentKind::Receiver,
+            "provider" => ComponentKind::Provider,
+            "meta-data"
+            | "property"
+            | "sdk-library"
+            | "static-library"
+            | "library"
+            | "uses-sdk-library"
+            | "uses-static-library"
+            | "uses-library"
+            | "uses-native-library"
+            | "uses-package"
+            | "profileable"
+            | "apex-system-service" => return Some(parent.clone()),
+            // processes and unknown tags consume.
+            _ => return None,
+        };
+        if self.m.components.len() < MAX_COMPONENTS {
+            self.component(el, kind, own, app_permission, target);
+        }
+        None
+    }
+
+    fn component(
+        &mut self,
+        el: &XmlElement,
+        kind: ComponentKind,
+        cond: &Cond,
+        app_permission: Option<&str>,
+        target: i64,
+    ) {
+        let Some(name) = self
+            .r
+            .string(el, attrs::NAME, false)
+            .filter(|n| !n.is_empty())
+        else {
+            return;
+        };
+        let name = class_name(&self.m.package, &name);
+        let context = format!("<{} {name}>", kind.tag());
+        let mut ids = vec![
+            attrs::NAME,
+            attrs::EXPORTED,
+            attrs::ENABLED,
+            attrs::PERMISSION,
+        ];
+        if kind == ComponentKind::Provider {
+            ids.extend([
+                attrs::READ_PERMISSION,
+                attrs::WRITE_PERMISSION,
+                attrs::AUTHORITIES,
+                attrs::GRANT_URI_PERMISSIONS,
+            ]);
+        }
+        self.check_attrs(el, &ids, &context);
+        if let Some(flag) = cond_text(cond) {
+            self.note(format!("{context}: {NOTE_FLAG} {flag}"));
+        }
+
+        let mut filters = Filters {
+            count: 0,
+            actions: Vec::new(),
+        };
+        self.walk(el, cond, |b, child, parent, own| {
+            b.component_child(child, parent, own, kind, &mut filters)
+        });
+
+        let (exported, exported_differs) = self.r.exported(el, kind, filters.count, target);
+        let (enabled, enabled_differs) = self.r.flag(el, attrs::ENABLED, true);
+        let differs_by_config = exported_differs || enabled_differs;
+        if differs_by_config {
+            self.note(format!("{context}: {NOTE_CONFIG}"));
+        }
+        if kind != ComponentKind::Provider
+            && !self.r.present(el, attrs::EXPORTED)
+            && filters.count > 0
+        {
+            self.deferred.defer();
+            self.missing_exported.push(self.m.components.len());
+        }
+        let own_perm = self.r.string(el, attrs::PERMISSION, true);
+        let inherited = || {
+            own_perm
+                .clone()
+                .or_else(|| app_permission.map(str::to_string))
+        };
+        let (permission, read_permission, write_permission) = match kind {
+            // makeAlias doesn't copy the target's permission.
+            ComponentKind::ActivityAlias => (own_perm.clone(), None, None),
+            ComponentKind::Provider => {
+                let read = self.r.string(el, attrs::READ_PERMISSION, true);
+                let write = self.r.string(el, attrs::WRITE_PERMISSION, true);
+                (
+                    inherited(),
+                    read.or_else(inherited),
+                    write.or_else(inherited),
+                )
+            }
+            _ => (inherited(), None, None),
+        };
+        let provider = kind == ComponentKind::Provider;
+        let component = Component {
+            kind,
+            name,
+            exported,
+            enabled,
+            permission,
+            read_permission,
+            write_permission,
+            authorities: provider
+                .then(|| self.r.string(el, attrs::AUTHORITIES, false))
+                .flatten(),
+            grant_uri: provider && self.r.flag(el, attrs::GRANT_URI_PERMISSIONS, false).0,
+            intent_filters: filters.count,
+            actions: filters.actions,
+            missing_exported_on_31: false,
+            conditional_on_flag: cond_text(cond),
+            differs_by_config,
+        };
+        self.m.components.push(component);
+    }
+
+    /// A component's loop (`parseActivityOrAlias`, `parseService`,
+    /// `parseProviderTags`).
+    fn component_child(
+        &mut self,
+        el: &XmlElement,
+        parent: &Cond,
+        own: &Cond,
+        kind: ComponentKind,
+        filters: &mut Filters,
+    ) -> Next {
+        let activity = kind == ComponentKind::Activity;
+        match el.name.as_str() {
+            "intent-filter" => {
+                self.intent_filter(el, own, kind, filters);
+                None
+            }
+            "meta-data" | "property" => Some(parent.clone()),
+            // Activities only (not receivers or aliases).
+            "layout" if activity => Some(parent.clone()),
+            "grant-uri-permission" | "path-permission" if kind == ComponentKind::Provider => {
+                Some(parent.clone())
+            }
+            // "preferred" (activities: parsed as a filter but not added to
+            // the component's) and unknown tags consume.
+            _ => None,
         }
     }
-    Ok(m)
+
+    /// `parseIntentInfo`'s loop; `action`, `category` and `data` don't
+    /// consume their children.
+    fn intent_filter(
+        &mut self,
+        f: &XmlElement,
+        cond: &Cond,
+        kind: ComponentKind,
+        out: &mut Filters,
+    ) {
+        if out.count >= MAX_INTENT_FILTERS {
+            return;
+        }
+        let mut actions = Vec::new();
+        let mut has_action = false;
+        self.walk(f, cond, |_, el, parent, _| match el.name.as_str() {
+            "action" => {
+                // getAttributeValue(ANDROID_RES_NAMESPACE, "name"); without
+                // one Android refuses the app.
+                if let Some(name) = xml_attr(el, Some(ANDROID_NS), "name").and_then(xml_value) {
+                    has_action = true;
+                    if actions.len() < MAX_ACTIONS {
+                        actions.push(name);
+                    }
+                }
+                Some(parent.clone())
+            }
+            "category" | "data" => Some(parent.clone()),
+            _ => None,
+        });
+        // ParsedMainComponentUtils.parseIntentFilter: activities, aliases
+        // and receivers drop a filter without actions (failOnNoActions).
+        let needs_actions = matches!(
+            kind,
+            ComponentKind::Activity | ComponentKind::ActivityAlias | ComponentKind::Receiver
+        );
+        if needs_actions && !has_action {
+            return;
+        }
+        out.count += 1;
+        let room = MAX_ACTIONS.saturating_sub(out.actions.len());
+        out.actions.extend(actions.into_iter().take(room));
+    }
+
+    fn finish(mut self) -> Manifest {
+        if self.deferred.fails {
+            for &i in &self.missing_exported {
+                if let Some(c) = self.m.components.get_mut(i) {
+                    c.missing_exported_on_31 = true;
+                }
+            }
+        }
+        if self.r.res.over_budget.get() {
+            self.note("Too many resource references; some values couldn't be read".to_string());
+        }
+        self.m
+    }
+}
+
+struct Filters {
+    count: u32,
+    actions: Vec<String>,
+}
+
+/// `FrameworkParsingPackageUtils.validateName(name, true, true)`: dot
+/// separated parts of ASCII letters, then letters, digits and '_', with at
+/// least one dot. Android refuses any other package name.
+fn valid_package(name: &str) -> bool {
+    let mut front = true;
+    let mut separator = false;
+    for c in name.chars() {
+        if c.is_ascii_alphabetic() {
+            front = false;
+        } else if !front && (c.is_ascii_digit() || c == '_') {
+        } else if c == '.' {
+            separator = true;
+            front = true;
+        } else {
+            return false;
+        }
+    }
+    separator && name.len() <= 255
 }
 
 /// `ParsingUtils.buildClassName`.
@@ -336,101 +951,145 @@ fn class_name(package: &str, name: &str) -> String {
     }
 }
 
-/// An attribute's value as `TypedArray` sees it.
-enum Value {
-    Str(String),
-    /// An integer type (`TYPE_FIRST_INT..=TYPE_LAST_INT`): its data.
-    Int(i32),
-    /// A reference that couldn't be followed (no table, a missing entry, or
-    /// too many hops).
-    Ref,
-    /// `TYPE_STRING` with no string behind its index.
-    NoString,
-    /// Any other type (float, dimension, fraction, theme attribute).
-    Other,
+/// Reads framework attribute values as `TypedArray` sees them.
+struct Reader<'a> {
+    res: Resolver<'a>,
 }
 
-/// Reads typed attribute values, following references through `res`.
-struct Typed<'a> {
-    res: Option<&'a ResourceTable>,
-}
+/// One possible outcome of a boolean attribute: `None` when it has no value
+/// (`hasValue` false), else what `getBoolean` returns.
+type Outcome = Option<bool>;
 
-impl Typed<'_> {
-    /// `None` when the attribute is absent or `TYPE_NULL` (`hasValue` false).
-    fn value(&self, el: &XmlElement, id: u32, name: &str) -> Option<Value> {
-        let resolved;
-        let v = match attr(el, id, name)? {
-            AttrValue::Ref(rid) => match self.res.and_then(|t| t.resolve(*rid)) {
-                Some(v) => {
-                    resolved = v;
-                    &resolved
-                }
-                None => return Some(Value::Ref),
-            },
-            v => v,
+impl Reader<'_> {
+    /// The value in the default configuration; `None` when absent or null.
+    fn value(&self, el: &XmlElement, id: u32) -> Option<Final> {
+        let f = self.res.resolve(&attr(el, id)?.value);
+        (f != Final::Null).then_some(f)
+    }
+
+    /// `TypedArray.hasValue`.
+    fn present(&self, el: &XmlElement, id: u32) -> bool {
+        self.value(el, id).is_some()
+    }
+
+    /// Every outcome of `getBoolean(id, default)` over the device
+    /// configurations; an unknowable value gives both.
+    fn outcomes(&self, el: &XmlElement, id: u32, default: bool) -> Vec<Outcome> {
+        let Some(a) = attr(el, id) else {
+            return vec![None];
         };
-        Some(match v {
-            AttrValue::Str(s) => Value::Str(s.clone()),
-            // Int holds the 32-bit data (sign-extended for decimal).
-            AttrValue::Int(n) => Value::Int(*n as i32),
-            // aapt writes true as 0xffffffff.
-            AttrValue::Bool(b) => Value::Int(if *b { -1 } else { 0 }),
-            AttrValue::Ref(_) => Value::Ref,
-            AttrValue::Other {
-                kind: TYPE_NULL, ..
-            } => return None,
-            AttrValue::Other {
-                kind: TYPE_STRING, ..
-            } => Value::NoString,
-            AttrValue::Other { kind, data } if (0x10..=0x1f).contains(kind) => {
-                Value::Int(*data as i32)
-            }
-            AttrValue::Other { .. } => Value::Other,
-        })
-    }
-
-    fn present(&self, el: &XmlElement, id: u32, name: &str) -> bool {
-        self.value(el, id, name).is_some()
-    }
-
-    /// `TypedArray.getBoolean` and `XmlUtils.convertValueToBoolean`.
-    fn bool(&self, el: &XmlElement, id: u32, name: &str, default: bool) -> bool {
-        match self.value(el, id, name) {
-            None | Some(Value::NoString) => default,
-            Some(Value::Int(d)) => d != 0,
-            Some(Value::Str(s)) if s.is_empty() => default,
-            Some(Value::Str(s)) => matches!(s.as_str(), "1" | "true" | "TRUE"),
-            Some(Value::Ref | Value::Other) => false,
-        }
-    }
-
-    /// `TypedArray.getInt`/`getInteger` for integer types.
-    fn int(&self, el: &XmlElement, id: u32, name: &str) -> Option<i32> {
-        match self.value(el, id, name)? {
-            Value::Int(d) => Some(d),
-            _ => None,
-        }
-    }
-
-    /// `TypedArray.getNonConfigurationString(attr, 0)`: a literal string,
-    /// or a reference to a string that is the same in every configuration.
-    fn string(&self, el: &XmlElement, id: u32, name: &str) -> Option<String> {
-        match attr(el, id, name)? {
-            AttrValue::Str(s) => Some(s.clone()),
-            AttrValue::Ref(rid) => {
-                let t = self.res?;
-                if t.string_values_disagree(*rid) {
-                    return None;
+        let mut out = Vec::new();
+        for f in self.res.candidates(&a.value) {
+            let outcomes: &[Outcome] = match f {
+                Final::Null => &[None],
+                Final::Value(v) => {
+                    if bool_of(&v, default) {
+                        &[Some(true)]
+                    } else {
+                        &[Some(false)]
+                    }
                 }
-                t.string_value(*rid).map(str::to_string)
+                // coerceToString gives "@…", which isn't "true".
+                Final::Unresolved(_) => &[Some(false)],
+                Final::Unknown(_) => &[Some(true), Some(false)],
+            };
+            for o in outcomes {
+                if !out.contains(o) {
+                    out.push(*o);
+                }
             }
+        }
+        out
+    }
+
+    /// A flag where `true` is the exposed value: (the value, whether it
+    /// differs by configuration or can't be known).
+    fn flag(&self, el: &XmlElement, id: u32, default: bool) -> (bool, bool) {
+        let values: Vec<bool> = self
+            .outcomes(el, id, default)
+            .into_iter()
+            .map(|o| o.unwrap_or(default))
+            .collect();
+        let any = values.iter().any(|v| *v);
+        let all = values.iter().all(|v| *v);
+        (any, any && !all)
+    }
+
+    /// `android:exported`, the more exposed outcome when they differ.
+    fn exported(
+        &self,
+        el: &XmlElement,
+        kind: ComponentKind,
+        filters: u32,
+        target: i64,
+    ) -> (Exported, bool) {
+        let (implicit, default) = if kind == ComponentKind::Provider {
+            // getBoolean(exported, targetSdk < 17), without hasValue.
+            let d = target < PROVIDER_EXPORT_BELOW;
+            (d, d)
+        } else {
+            // hasValue ? getBoolean(exported, false) : has intent-filters.
+            (filters > 0, false)
+        };
+        let all: Vec<Exported> = self
+            .outcomes(el, attrs::EXPORTED, default)
+            .into_iter()
+            .map(|o| match o {
+                Some(b) => Exported::Explicit(b),
+                None => Exported::Implicit(implicit),
+            })
+            .collect();
+        let differs = all.iter().any(|e| e.is_exported()) && all.iter().any(|e| !e.is_exported());
+        let shown = all
+            .iter()
+            .copied()
+            .find(|e| e.is_exported())
+            .or_else(|| all.first().copied())
+            .unwrap_or(Exported::Implicit(implicit));
+        (shown, differs)
+    }
+
+    /// `getInt`/`getInteger` for integer types (in the default
+    /// configuration).
+    fn int(&self, el: &XmlElement, id: u32) -> Option<i32> {
+        match self.value(el, id)? {
+            Final::Value(v) => int_data(&v),
             _ => None,
         }
     }
 
-    /// `TypedArray.getNonResourceString`: a literal string only.
-    fn literal(&self, el: &XmlElement, id: u32, name: &str) -> Option<String> {
-        match attr(el, id, name)? {
+    /// `TypedArray.getInt`: integer types, or a string through
+    /// `XmlUtils.convertValueToInt`.
+    fn get_int(&self, el: &XmlElement, id: u32) -> Option<i32> {
+        match self.value(el, id)? {
+            Final::Value(AttrValue::Str(s)) => convert_int(&s),
+            Final::Value(v) => int_data(&v),
+            _ => None,
+        }
+    }
+
+    /// `TypedArray.getNonConfigurationString(id, 0)`: `None` when the value
+    /// changes with the configuration (Android gives null then). A value
+    /// that can't be known is `None` when `unknown_is_none` (for
+    /// permissions: unprotected is the exposed reading), else its "@0x…".
+    fn string(&self, el: &XmlElement, id: u32, unknown_is_none: bool) -> Option<String> {
+        let a = attr(el, id)?;
+        if self.res.varies(&a.value) {
+            return None;
+        }
+        match self.res.resolve(&a.value) {
+            Final::Null => None,
+            Final::Value(AttrValue::Str(s)) => Some(s),
+            Final::Value(v) => coerce(&v),
+            Final::Unresolved(r) => Some(format!("@{}", r as i32)),
+            Final::Unknown(_) if unknown_is_none => None,
+            Final::Unknown(r) => Some(format!("@0x{r:08x}")),
+        }
+    }
+
+    /// `TypedArray.getNonResourceString`: a string written in the XML only.
+    fn literal(&self, el: &XmlElement, id: u32) -> Option<String> {
+        match &attr(el, id)?.value {
             AttrValue::Str(s) => Some(s.clone()),
             _ => None,
         }
@@ -444,13 +1103,15 @@ impl Typed<'_> {
             Num(i32),
             Code,
         }
-        let read = |id, name| match self.value(el, id, name) {
-            Some(Value::Str(_)) => Some(Sdk::Code),
-            Some(Value::Int(d)) => Some(Sdk::Num(d)),
-            _ => None,
+        let read = |id| match self.value(el, id)? {
+            Final::Value(AttrValue::Str(_)) => Some(Sdk::Code),
+            // "If it's not a string, it's an integer": val.data.
+            Final::Value(v) => Some(Sdk::Num(data_of(&v))),
+            Final::Unresolved(r) => Some(Sdk::Num(r as i32)),
+            Final::Unknown(_) | Final::Null => None,
         };
-        let min = read(attrs::MIN_SDK, "minSdkVersion");
-        let target = read(attrs::TARGET_SDK, "targetSdkVersion");
+        let min = read(attrs::MIN_SDK);
+        let target = read(attrs::TARGET_SDK);
         let number = |s: &Option<Sdk>| match s {
             Some(Sdk::Num(d)) => u32::try_from(*d).ok(),
             _ => None,
@@ -468,146 +1129,114 @@ impl Typed<'_> {
 
     fn app_flags(&self, app: &XmlElement) -> AppFlags {
         let (network_security_config, nsc_differs_by_config) =
-            match attr(app, attrs::NETWORK_SECURITY_CONFIG, "networkSecurityConfig") {
-                // TypedArray.getResourceId: only a reference names a resource.
-                Some(AttrValue::Ref(id)) if *id != 0 => {
-                    let path = self.res.and_then(|t| t.string_value(*id));
-                    let differs = self.res.is_some_and(|t| t.string_values_disagree(*id));
-                    (
-                        Some(path.map_or_else(|| format!("@0x{id:08x}"), str::to_string)),
-                        differs,
-                    )
-                }
+            match attr(app, attrs::NETWORK_SECURITY_CONFIG).map(|a| &a.value) {
+                // TypedArray.getResourceId: a reference names a resource;
+                // @null is no value.
+                Some(AttrValue::Ref(id)) if *id != 0 => match self.res.table() {
+                    Some(t) => (
+                        Some(
+                            t.string_value(*id)
+                                .map_or_else(|| format!("@0x{id:08x}"), str::to_string),
+                        ),
+                        t.string_values_disagree(*id),
+                    ),
+                    None => (Some(format!("@0x{id:08x}")), false),
+                },
                 _ => (None, false),
             };
+        let (debuggable, d1) = self.flag(app, attrs::DEBUGGABLE, false);
+        let (allow_backup, d2) = self.flag(app, attrs::ALLOW_BACKUP, true);
+        let cleartext = self.outcomes(app, attrs::USES_CLEARTEXT, false);
+        let uses_cleartext = if cleartext.contains(&Some(true)) {
+            Some(true)
+        } else {
+            cleartext.first().copied().flatten()
+        };
+        let d3 = cleartext.len() > 1 && cleartext.contains(&Some(true));
         AppFlags {
-            debuggable: self.bool(app, attrs::DEBUGGABLE, "debuggable", false),
-            allow_backup: self.bool(app, attrs::ALLOW_BACKUP, "allowBackup", true),
-            uses_cleartext: self
-                .present(app, attrs::USES_CLEARTEXT, "usesCleartextTraffic")
-                .then(|| self.bool(app, attrs::USES_CLEARTEXT, "usesCleartextTraffic", false)),
+            debuggable,
+            allow_backup,
+            uses_cleartext,
             network_security_config,
             nsc_differs_by_config,
-            test_only: self.bool(app, attrs::TEST_ONLY, "testOnly", false),
+            test_only: self.flag(app, attrs::TEST_ONLY, false).0,
+            differs_by_config: d1 || d2 || d3,
         }
-    }
-
-    /// One child of `<application>`, or `None` when it isn't a component
-    /// or has no name. `target` is the targetSdk known at `<application>`.
-    fn component(
-        &self,
-        el: &XmlElement,
-        package: &str,
-        app_permission: Option<&str>,
-        target: i64,
-    ) -> Option<Component> {
-        let kind = match el.name.as_str() {
-            "activity" => ComponentKind::Activity,
-            "activity-alias" => ComponentKind::ActivityAlias,
-            "service" => ComponentKind::Service,
-            "receiver" => ComponentKind::Receiver,
-            "provider" => ComponentKind::Provider,
-            _ => return None,
-        };
-        let name = self
-            .string(el, attrs::NAME, "name")
-            .filter(|n| !n.is_empty())?;
-        // ParsedMainComponentUtils.parseIntentFilter: activities, aliases
-        // and receivers drop a filter without actions.
-        let needs_actions = matches!(
-            kind,
-            ComponentKind::Activity | ComponentKind::ActivityAlias | ComponentKind::Receiver
-        );
-        let mut intent_filters = 0u32;
-        let mut actions = Vec::new();
-        for f in el.children.iter().filter(|c| c.name == "intent-filter") {
-            if intent_filters >= MAX_INTENT_FILTERS {
-                break;
-            }
-            // Only the kept names are copied.
-            let mut has_action = false;
-            let named = f
-                .children
-                .iter()
-                .filter(|a| a.name == "action")
-                .filter_map(|a| attr(a, attrs::NAME, "name"));
-            for v in named {
-                has_action = true;
-                if actions.len() >= MAX_ACTIONS {
-                    break;
-                }
-                actions.push(action_text(v));
-            }
-            if needs_actions && !has_action {
-                continue;
-            }
-            intent_filters += 1;
-        }
-        let exported = if self.present(el, attrs::EXPORTED, "exported") {
-            Exported::Explicit(self.bool(el, attrs::EXPORTED, "exported", false))
-        } else if kind == ComponentKind::Provider {
-            Exported::Implicit(target < PROVIDER_EXPORT_BELOW)
-        } else {
-            Exported::Implicit(intent_filters > 0)
-        };
-        let own = self.string(el, attrs::PERMISSION, "permission");
-        let inherited = || own.clone().or_else(|| app_permission.map(str::to_string));
-        let (permission, read_permission, write_permission) = match kind {
-            ComponentKind::ActivityAlias => (own.clone(), None, None),
-            ComponentKind::Provider => {
-                let read = self.string(el, attrs::READ_PERMISSION, "readPermission");
-                let write = self.string(el, attrs::WRITE_PERMISSION, "writePermission");
-                (
-                    inherited(),
-                    read.or_else(inherited),
-                    write.or_else(inherited),
-                )
-            }
-            _ => (inherited(), None, None),
-        };
-        let provider = kind == ComponentKind::Provider;
-        Some(Component {
-            kind,
-            name: class_name(package, &name),
-            exported,
-            enabled: self.bool(el, attrs::ENABLED, "enabled", true),
-            permission,
-            read_permission,
-            write_permission,
-            authorities: provider
-                .then(|| self.string(el, attrs::AUTHORITIES, "authorities"))
-                .flatten(),
-            grant_uri: provider
-                && self.bool(
-                    el,
-                    attrs::GRANT_URI_PERMISSIONS,
-                    "grantUriPermissions",
-                    false,
-                ),
-            intent_filters,
-            actions,
-            missing_exported_on_31: false,
-        })
     }
 }
 
-/// An action's name as `XmlBlock.getAttributeValue` gives it: the string,
-/// or the value's text for other types (Android counts any value).
-fn action_text(v: &AttrValue) -> String {
+/// `getBoolean` on a resolved value (`XmlUtils.convertValueToBoolean` for
+/// strings).
+fn bool_of(v: &AttrValue, default: bool) -> bool {
     match v {
-        AttrValue::Str(s) => s.clone(),
-        AttrValue::Int(n) => (*n as i32).to_string(),
-        AttrValue::Bool(b) => b.to_string(),
-        AttrValue::Ref(id) => format!("@0x{id:08x}"),
-        AttrValue::Other { .. } => String::new(),
+        AttrValue::Str(s) if s.is_empty() => default,
+        AttrValue::Str(s) => matches!(s.as_str(), "1" | "true" | "TRUE"),
+        AttrValue::Int(n) => (*n as i32) != 0,
+        AttrValue::Bool(b) => *b,
+        // TYPE_STRING without a string: coerceToString is null, the default.
+        AttrValue::Other { kind: 0x03, .. } | AttrValue::Other { kind: 0x00, .. } => default,
+        AttrValue::Other { kind, data } if (0x10..=0x1f).contains(kind) => *data != 0,
+        AttrValue::Other { .. } | AttrValue::Ref(_) => false,
     }
+}
+
+/// The data of an integer-typed value.
+fn int_data(v: &AttrValue) -> Option<i32> {
+    match v {
+        AttrValue::Int(n) => Some(*n as i32),
+        // aapt writes true as 0xffffffff.
+        AttrValue::Bool(b) => Some(if *b { -1 } else { 0 }),
+        AttrValue::Other { kind, data } if (0x10..=0x1f).contains(kind) => Some(*data as i32),
+        _ => None,
+    }
+}
+
+/// Any value's data (`TypedValue.data`).
+fn data_of(v: &AttrValue) -> i32 {
+    match v {
+        AttrValue::Str(_) => 0,
+        AttrValue::Int(n) => *n as i32,
+        AttrValue::Bool(b) => {
+            if *b {
+                -1
+            } else {
+                0
+            }
+        }
+        AttrValue::Ref(r) => *r as i32,
+        AttrValue::Other { data, .. } => *data as i32,
+    }
+}
+
+/// `XmlUtils.convertValueToInt`: optional '-', then "0x"/"0X" hex, "#"
+/// hex, "0" octal, or decimal; `None` when it isn't a number.
+fn convert_int(s: &str) -> Option<i32> {
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let (digits, radix) =
+        if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            (h, 16)
+        } else if let Some(h) = body.strip_prefix('#') {
+            (h, 16)
+        } else if body.len() > 1 && body.starts_with('0') {
+            (body.get(1..)?, 8)
+        } else {
+            (body, 10)
+        };
+    let v = i64::from_str_radix(digits, radix).ok()?;
+    let v = if neg { -v } else { v };
+    // Integer.parseInt(…, radix) for hex accepts up to 0xffffffff here
+    // (Long.parseLong then cast).
+    Some(v as i32)
 }
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::arsc::tests::{string_table, typed_table};
+    use crate::arsc::tests::{config_table, string_table, typed_table};
     use crate::attrs;
     use crate::testxml::{Opts, TestAttr, TestEl, TestVal, axml, axml_with, s};
     use crate::{AttrValue, XmlAttr, parse_arsc, parse_axml, parse_nsc};
@@ -733,15 +1362,18 @@ mod tests {
             vec![
                 UsesPermission {
                     name: "android.permission.CAMERA".into(),
-                    max_sdk: None
+                    max_sdk: None,
+                    conditional_on_flag: None,
                 },
                 UsesPermission {
                     name: "android.permission.READ_EXTERNAL_STORAGE".into(),
-                    max_sdk: Some(28)
+                    max_sdk: Some(28),
+                    conditional_on_flag: None,
                 },
                 UsesPermission {
                     name: "android.permission.READ_CONTACTS".into(),
-                    max_sdk: None
+                    max_sdk: None,
+                    conditional_on_flag: None,
                 },
             ]
         );
@@ -841,9 +1473,15 @@ mod tests {
         ))))
         .unwrap();
         assert!(manifest_from_xml(&x, Some(&table)).unwrap().app.debuggable);
-        // Without the table the reference can't be read: its text "@…" is
-        // not "true".
-        assert!(!manifest_from_xml(&x, None).unwrap().app.debuggable);
+        // Without the table the device's value can't be known: the more
+        // exposed reading is shown and flagged.
+        let m = manifest_from_xml(&x, None).unwrap();
+        assert!(m.app.debuggable && m.app.differs_by_config);
+        // A reference that resources.arsc can't resolve stays a reference on
+        // the device too: its text "@…" is not "true".
+        let other = parse_arsc(&typed_table(0x03, &[], &[(0x12, 1)])).unwrap();
+        let m = manifest_from_xml(&x, Some(&other)).unwrap();
+        assert!(!m.app.debuggable && !m.app.differs_by_config);
 
         // Only the first <application> counts.
         let m = manifest(
@@ -1126,16 +1764,19 @@ mod tests {
         assert_eq!(m.uses_permissions[0].name, "android.permission.INTERNET");
         let c = component(&m, "com.example.app.Main");
         assert_eq!(c.exported, Exported::Explicit(true));
-        assert_eq!(c.actions, vec!["a.MAIN".to_string()]);
+        // Action names are read by name (getAttributeValue(ANDROID_NS,
+        // "name")): without one Android refuses the app, and here the filter
+        // has no actions.
+        assert!(c.actions.is_empty());
 
         // A decoy name on another attribute's id is that other attribute.
         let mut app_el = TestEl::new("application");
-        app_el.attrs.push(TestAttr {
-            name: "debuggable".into(),
-            android: true,
-            res_id: Some(attrs::ALLOW_BACKUP),
-            value: TestVal::Bool(false),
-        });
+        app_el.attrs.push(TestAttr::new(
+            "debuggable",
+            true,
+            Some(attrs::ALLOW_BACKUP),
+            TestVal::Bool(false),
+        ));
         let m = manifest(root().child(app_el));
         assert!(!m.app.debuggable);
         assert!(!m.app.allow_backup);
@@ -1345,9 +1986,13 @@ mod tests {
                     };
                     (name, Some(id))
                 };
+                let namespace = name.starts_with("android:").then(|| ANDROID_NS.into());
+                let raw = (rng.below(3) == 0).then(|| TEXTS[rng.below(TEXTS.len())].to_string());
                 attrs_v.push(XmlAttr {
                     name,
+                    namespace,
                     res_id,
+                    raw,
                     value: random_value(rng),
                 });
             }
@@ -1419,7 +2064,9 @@ mod tests {
     fn name_attr(name: String) -> Vec<XmlAttr> {
         vec![XmlAttr {
             name: "android:name".into(),
+            namespace: Some(ANDROID_NS.into()),
             res_id: Some(attrs::NAME),
+            raw: Some(name.clone()),
             value: AttrValue::Str(name),
         }]
     }
@@ -1440,12 +2087,388 @@ mod tests {
         children.push(xel("application", vec![], services));
         let package = vec![XmlAttr {
             name: "package".into(),
+            namespace: None,
             res_id: None,
+            raw: Some(PKG.into()),
             value: AttrValue::Str(PKG.into()),
         }];
         let m = manifest_from_xml(&xel("manifest", package, children), None).unwrap();
         assert_eq!(m.uses_permissions.len(), MAX_USES_PERMISSIONS);
         assert_eq!(m.defined_permissions.len(), MAX_DEFINED_PERMISSIONS);
         assert_eq!(m.components.len(), MAX_COMPONENTS);
+    }
+
+    fn plus(mut el: TestEl, a: TestAttr) -> TestEl {
+        el.attrs.push(a);
+        el
+    }
+
+    fn flagged(el: TestEl, flag: &str) -> TestEl {
+        plus(el, TestAttr::new("featureFlag", true, None, s(flag)))
+    }
+
+    fn has_note(m: &Manifest, part: &str) -> bool {
+        m.notes.iter().any(|n| n.contains(part))
+    }
+
+    #[test]
+    fn component_nested_under_meta_data_is_found_like_android() {
+        // The parse loops visit every descendant; meta-data, property,
+        // protected-broadcast, action and the like don't consume theirs.
+        let main = named("activity", ".Main")
+            .child(TestEl::new("meta-data").child(filter(&["a.VIEW"])))
+            .child(filter(&["a.MAIN"]).child(
+                // An unknown tag inside a filter consumes its subtree.
+                TestEl::new("odd").child(named("action", "a.NOT")),
+            ));
+        let application = app(vec![
+            TestEl::new("meta-data").child(with(named("activity", ".Hidden"), exported(true))),
+            TestEl::new("property").child(named("receiver", ".Rec").child(filter(&["a.B"]))),
+            main,
+            // An unknown tag consumes: nothing under it is parsed.
+            TestEl::new("unknown").child(named("activity", ".NotSeen")),
+            named("service", ".Svc").child(TestEl::new("odd").child(named("activity", ".Deep"))),
+        ]);
+        let m = manifest(
+            root()
+                .child(
+                    TestEl::new("protected-broadcast")
+                        .child(named("uses-permission", "android.permission.CAMERA"))
+                        .child(application),
+                )
+                .child(TestEl::new("queries").child(named("uses-permission", "p.QUERIES"))),
+        );
+        assert_eq!(m.uses_permissions.len(), 1);
+        assert_eq!(m.uses_permissions[0].name, "android.permission.CAMERA");
+        let hidden = component(&m, "com.example.app.Hidden");
+        assert_eq!(hidden.exported, Exported::Explicit(true));
+        let rec = component(&m, "com.example.app.Rec");
+        assert_eq!(rec.exported, Exported::Implicit(true));
+        let main = component(&m, "com.example.app.Main");
+        assert_eq!(main.intent_filters, 2);
+        assert_eq!(
+            main.actions,
+            vec!["a.VIEW".to_string(), "a.MAIN".to_string()]
+        );
+        assert_eq!(main.exported, Exported::Implicit(true));
+        assert!(m.components.iter().all(|c| !c.name.ends_with("NotSeen")));
+        assert!(m.components.iter().all(|c| !c.name.ends_with("Deep")));
+        // A second <application> isn't parsed, and its children aren't
+        // consumed: the manifest loop sees them.
+        let m =
+            manifest(root().child(app(vec![named("activity", ".A")])).child(
+                app(vec![named("activity", ".B")]).child(named("uses-permission", "p.LATE")),
+            ));
+        assert_eq!(m.components.len(), 1);
+        assert_eq!(m.uses_permissions[0].name, "p.LATE");
+    }
+
+    #[test]
+    fn feature_flagged_component_is_marked() {
+        let m = manifest(
+            root()
+                .child(flagged(named("uses-permission", "p.FLAGGED"), "com.x.flag"))
+                .child(app(vec![
+                    flagged(
+                        with(named("activity", ".Beta"), exported(true)),
+                        "com.x.beta",
+                    ),
+                    named("activity", ".Plain"),
+                    // Its children are read when the flag is off.
+                    flagged(TestEl::new("activity"), "!com.x.gone")
+                        .child(with(named("service", ".Inner"), exported(true))),
+                ])),
+        );
+        assert_eq!(
+            m.uses_permissions[0].conditional_on_flag.as_deref(),
+            Some("com.x.flag")
+        );
+        let beta = component(&m, "com.example.app.Beta");
+        assert_eq!(beta.conditional_on_flag.as_deref(), Some("com.x.beta"));
+        assert!(beta.exported.is_exported());
+        assert_eq!(
+            component(&m, "com.example.app.Plain").conditional_on_flag,
+            None
+        );
+        let inner = component(&m, "com.example.app.Inner");
+        assert_eq!(inner.conditional_on_flag.as_deref(), Some("com.x.gone"));
+        assert!(has_note(&m, "Depends on feature flag com.x.beta"));
+        // An unconditional copy of a permission makes it unconditional.
+        let m = manifest(
+            root()
+                .child(flagged(named("uses-permission", "p.P"), "f"))
+                .child(named("uses-permission", "p.P")),
+        );
+        assert_eq!(m.uses_permissions[0].conditional_on_flag, None);
+    }
+
+    #[test]
+    fn unsorted_attributes_resolve_like_android() {
+        let unsorted = |el: &TestEl| {
+            let bytes = axml_with(
+                el,
+                Opts {
+                    keep_order: true,
+                    ..Opts::default()
+                },
+            );
+            manifest_from_xml(&parse_axml(&bytes).unwrap(), None).unwrap()
+        };
+        // exported(false) after an attribute with a higher id: Android's
+        // walk never reaches it, and the filter exports the activity.
+        let activity = named("activity", ".Main")
+            .android("label", attrs::LABEL, s("x"))
+            .android("targetActivity", attrs::TARGET_ACTIVITY, s(".T"))
+            .android("exported", attrs::EXPORTED, TestVal::Bool(false))
+            .child(filter(&["a.MAIN"]));
+        let m = unsorted(&root().child(app(vec![activity])));
+        let c = component(&m, "com.example.app.Main");
+        assert_eq!(c.exported, Exported::Implicit(true));
+        assert!(has_note(
+            &m,
+            "Attributes out of order: Android ignores android:exported here"
+        ));
+        // Sorted, the same attributes give exported false.
+        let activity = named("activity", ".Main")
+            .android("exported", attrs::EXPORTED, TestVal::Bool(false))
+            .android("targetActivity", attrs::TARGET_ACTIVITY, s(".T"))
+            .child(filter(&["a.MAIN"]));
+        let m = unsorted(&root().child(app(vec![activity])));
+        assert_eq!(
+            component(&m, "com.example.app.Main").exported,
+            Exported::Explicit(false)
+        );
+        assert!(m.notes.is_empty(), "{:?}", m.notes);
+    }
+
+    #[test]
+    fn android_name_without_resource_id_is_ignored_and_noted() {
+        let el = plus(
+            TestEl::new("application"),
+            TestAttr::new("debuggable", true, None, TestVal::Bool(true)),
+        );
+        let m = manifest(root().child(el));
+        assert!(!m.app.debuggable);
+        assert!(has_note(
+            &m,
+            "android:debuggable has no resource id; Android ignores it"
+        ));
+    }
+
+    #[test]
+    fn bool_in_values_v23_only_is_seen() {
+        // @bool/exp: false by default, true in values-v23.
+        let table = parse_arsc(&config_table(
+            0x02,
+            &[(0, vec![Some((0x12, 0))]), (23, vec![Some((0x12, 1))])],
+        ))
+        .unwrap();
+        let el = root().child(
+            TestEl::new("application")
+                .android("debuggable", attrs::DEBUGGABLE, TestVal::Ref(0x7f02_0000))
+                .child(with(
+                    named("provider", ".P"),
+                    ("exported", attrs::EXPORTED, TestVal::Ref(0x7f02_0000)),
+                )),
+        );
+        let x = parse_axml(&axml(&el)).unwrap();
+        let m = manifest_from_xml(&x, Some(&table)).unwrap();
+        assert!(m.app.debuggable && m.app.differs_by_config);
+        let p = component(&m, "com.example.app.P");
+        assert_eq!(p.exported, Exported::Explicit(true));
+        assert!(p.differs_by_config);
+        assert!(has_note(&m, NOTE_CONFIG));
+        // @null is no value: the provider default applies.
+        let el = root().child(sdk(Some(21), Some(30))).child(app(vec![with(
+            named("provider", ".P"),
+            ("exported", attrs::EXPORTED, TestVal::Ref(0)),
+        )]));
+        let m = manifest(el);
+        let p = component(&m, "com.example.app.P");
+        assert_eq!(p.exported, Exported::Implicit(false));
+    }
+
+    #[test]
+    fn crafted_resource_graph_resolves_quickly() {
+        // 200 entries in 16 configurations, each referencing the next two:
+        // every attribute names entry 0, whose graph reaches all of them.
+        let n = 200u32;
+        let configs: Vec<crate::arsc::tests::SdkConfig> = (0..16u16)
+            .map(|c| {
+                let entries = (0..n)
+                    .map(|i| {
+                        let to = (i + 1 + u32::from(c % 2)) % n;
+                        Some((0x01, 0x7f02_0000 | to))
+                    })
+                    .collect();
+                (c, entries)
+            })
+            .collect();
+        let table = parse_arsc(&config_table(0x02, &configs)).unwrap();
+        let components: Vec<XmlElement> = (0..3_000)
+            .map(|i| XmlElement {
+                name: "activity".into(),
+                namespace: None,
+                attrs: vec![
+                    name_attr(format!(".A{i}")).remove(0),
+                    XmlAttr {
+                        name: "android:enabled".into(),
+                        namespace: Some(ANDROID_NS.into()),
+                        res_id: Some(attrs::ENABLED),
+                        raw: None,
+                        value: AttrValue::Ref(0x7f02_0000),
+                    },
+                    XmlAttr {
+                        name: "android:exported".into(),
+                        namespace: Some(ANDROID_NS.into()),
+                        res_id: Some(attrs::EXPORTED),
+                        raw: None,
+                        value: AttrValue::Ref(0x7f02_0000),
+                    },
+                ],
+                children: Vec::new(),
+                text: String::new(),
+            })
+            .collect();
+        let package = vec![XmlAttr {
+            name: "package".into(),
+            namespace: None,
+            res_id: None,
+            raw: Some(PKG.into()),
+            value: AttrValue::Str(PKG.into()),
+        }];
+        let root = xel(
+            "manifest",
+            package,
+            vec![xel("application", vec![], components)],
+        );
+        let start = std::time::Instant::now();
+        let m = manifest_from_xml(&root, Some(&table)).unwrap();
+        let took = start.elapsed();
+        assert_eq!(m.components.len(), 3_000);
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn package_is_read_raw_without_namespace_and_validated() {
+        // The raw string wins over the typed one.
+        let mut pkg = TestAttr::new("package", false, None, s("com.typed"));
+        pkg.raw = Some("com.raw".into());
+        let m = manifest(plus(TestEl::new("manifest"), pkg));
+        assert_eq!(m.package, "com.raw");
+        // A package in another namespace is not the package.
+        let mut other = TestAttr::new("package", false, None, s("com.decoy"));
+        other.ns = Some("urn:decoy".into());
+        let el = plus(TestEl::new("manifest"), other).attr("package", s("com.real"));
+        assert_eq!(manifest(el).package, "com.real");
+        let el = plus(
+            TestEl::new("manifest"),
+            TestAttr {
+                ns: Some("urn:decoy".into()),
+                ..TestAttr::new("package", false, None, s("com.decoy"))
+            },
+        );
+        assert!(manifest_from_xml(&parse_axml(&axml(&el)).unwrap(), None).is_err());
+        for bad in ["nodot", "1a.b", "a.b-c", "a._b"] {
+            let el = TestEl::new("manifest").attr("package", s(bad));
+            assert!(
+                manifest_from_xml(&parse_axml(&axml(&el)).unwrap(), None).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn uses_sdk_reads_data_of_other_types() {
+        // A float or dimension isn't a string: Android takes its data.
+        let el = TestEl::new("uses-sdk")
+            .android(
+                "minSdkVersion",
+                attrs::MIN_SDK,
+                TestVal::Raw {
+                    kind: 0x05,
+                    data: 21,
+                },
+            )
+            .android(
+                "targetSdkVersion",
+                attrs::TARGET_SDK,
+                TestVal::Raw {
+                    kind: 0x05,
+                    data: 33,
+                },
+            );
+        let m = manifest(
+            root()
+                .child(el)
+                .child(app(vec![named("activity", ".A").child(filter(&["a.X"]))])),
+        );
+        assert_eq!(m.min_sdk, Some(21));
+        assert_eq!(m.target_sdk, Some(33));
+        assert!(component(&m, "com.example.app.A").missing_exported_on_31);
+        // A codename is a preview SDK: the checks apply.
+        let el =
+            TestEl::new("uses-sdk").android("targetSdkVersion", attrs::TARGET_SDK, s("Baklava"));
+        let m = manifest(
+            root()
+                .child(app(vec![named("activity", ".A").child(filter(&["a.X"]))]))
+                .child(el),
+        );
+        assert_eq!(m.target_sdk, None);
+        assert!(component(&m, "com.example.app.A").missing_exported_on_31);
+    }
+
+    #[test]
+    fn deep_flagged_nesting_keeps_conditions_short() {
+        // 500 nested unknown tags in <application>, each with a 32 KiB flag
+        // (an unknown tag consumes its children, but a flag that skips it
+        // leaves them to the loop), and an activity at the bottom.
+        // A flag on meta-data doesn't matter: its children are visited
+        // either way.
+        let flag = |i: usize| XmlAttr {
+            name: "android:featureFlag".into(),
+            namespace: Some(ANDROID_NS.into()),
+            res_id: None,
+            raw: Some(format!("{i}{}", "f".repeat(32 * 1024))),
+            value: AttrValue::Str(String::new()),
+        };
+        let mut el = xel("activity", name_attr(".Deep".into()), vec![]);
+        for i in 0..500 {
+            el = xel("odd", vec![flag(i)], vec![el]);
+        }
+        let package = vec![XmlAttr {
+            name: "package".into(),
+            namespace: None,
+            res_id: None,
+            raw: Some(PKG.into()),
+            value: AttrValue::Str(PKG.into()),
+        }];
+        let root = xel(
+            "manifest",
+            package,
+            vec![xel("application", vec![], vec![el])],
+        );
+        let start = std::time::Instant::now();
+        let m = manifest_from_xml(&root, None).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        let deep = component(&m, "com.example.app.Deep");
+        let cond = deep.conditional_on_flag.as_deref().unwrap();
+        assert!(cond.len() < 4 * 140 + 10, "{}", cond.len());
+        assert!(cond.ends_with('…') && cond.starts_with("!499"));
+        let root = xel(
+            "manifest",
+            vec![root.attrs[0].clone()],
+            vec![xel(
+                "application",
+                vec![],
+                vec![xel(
+                    "meta-data",
+                    vec![flag(0)],
+                    vec![xel("activity", name_attr(".M".into()), vec![])],
+                )],
+            )],
+        );
+        let m = manifest_from_xml(&root, None).unwrap();
+        assert_eq!(component(&m, "com.example.app.M").conditional_on_flag, None);
     }
 }

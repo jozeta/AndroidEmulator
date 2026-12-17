@@ -22,6 +22,24 @@ pub(crate) struct TestAttr {
     pub android: bool,
     pub res_id: Option<u32>,
     pub value: TestVal,
+    /// A raw string other than the typed one (`Some`), written as
+    /// `rawValue`; by default a string value is also the raw one.
+    pub raw: Option<String>,
+    /// Another namespace URI (no prefix is declared for it).
+    pub ns: Option<String>,
+}
+
+impl TestAttr {
+    pub(crate) fn new(name: &str, android: bool, res_id: Option<u32>, value: TestVal) -> TestAttr {
+        TestAttr {
+            name: name.to_string(),
+            android,
+            res_id,
+            value,
+            raw: None,
+            ns: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -44,23 +62,14 @@ impl TestEl {
 
     /// A plain attribute (no namespace, no resource id).
     pub(crate) fn attr(mut self, name: &str, value: TestVal) -> TestEl {
-        self.attrs.push(TestAttr {
-            name: name.to_string(),
-            android: false,
-            res_id: None,
-            value,
-        });
+        self.attrs.push(TestAttr::new(name, false, None, value));
         self
     }
 
     /// An `android:` attribute with its resource id.
     pub(crate) fn android(mut self, name: &str, res_id: u32, value: TestVal) -> TestEl {
-        self.attrs.push(TestAttr {
-            name: name.to_string(),
-            android: true,
-            res_id: Some(res_id),
-            value,
-        });
+        self.attrs
+            .push(TestAttr::new(name, true, Some(res_id), value));
         self
     }
 
@@ -85,6 +94,9 @@ pub(crate) struct Opts {
     pub res_map: bool,
     /// Attribute names that have a resource id are written as "".
     pub empty_names: bool,
+    /// Write attributes in the order given; otherwise sorted by resource
+    /// id (no id first) as aapt2 writes them.
+    pub keep_order: bool,
 }
 
 impl Default for Opts {
@@ -93,6 +105,7 @@ impl Default for Opts {
             utf8: false,
             res_map: true,
             empty_names: false,
+            keep_order: false,
         }
     }
 }
@@ -192,8 +205,22 @@ fn write_el(el: &TestEl, pool: &mut Pool, opts: Opts, android_uri: u32, out: &mu
     let ns = el.ns.as_deref().map_or(u32::MAX, |n| pool.index(n));
     let name = pool.index(&el.name);
     let mut attrs = Vec::new();
-    for a in &el.attrs {
-        let a_ns = if a.android { android_uri } else { u32::MAX };
+    let mut ordered: Vec<&TestAttr> = el.attrs.iter().collect();
+    if !opts.keep_order {
+        ordered.sort_by_key(|a| {
+            if opts.res_map {
+                a.res_id.unwrap_or(0)
+            } else {
+                0
+            }
+        });
+    }
+    for a in ordered {
+        let a_ns = match (&a.ns, a.android) {
+            (Some(uri), _) => pool.index(uri),
+            (None, true) => android_uri,
+            (None, false) => u32::MAX,
+        };
         let a_name = match a.res_id {
             Some(id) if opts.res_map => {
                 let n = if opts.empty_names { "" } else { &a.name };
@@ -201,7 +228,7 @@ fn write_el(el: &TestEl, pool: &mut Pool, opts: Opts, android_uri: u32, out: &mu
             }
             _ => pool.index(&a.name),
         };
-        let (kind, data, raw) = match &a.value {
+        let (kind, data, mut raw) = match &a.value {
             TestVal::Str(t) => {
                 let i = pool.index(t);
                 (0x03u8, i, i)
@@ -212,6 +239,9 @@ fn write_el(el: &TestEl, pool: &mut Pool, opts: Opts, android_uri: u32, out: &mu
             TestVal::Ref(r) => (0x01, *r, u32::MAX),
             TestVal::Raw { kind, data } => (*kind, *data, u32::MAX),
         };
+        if let Some(r) = &a.raw {
+            raw = pool.index(r);
+        }
         attrs.push((a_ns, a_name, raw, kind, data));
     }
     let mut ext = Vec::new();

@@ -2,6 +2,9 @@
 //! `AndroidManifest.xml`: chunks read through `Reader`, the element tree built
 //! with an explicit stack.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::bytes::Reader;
 use crate::strings::StringPool;
 use crate::{ApkError, MAX_ATTRS, MAX_DEPTH, MAX_ELEMENT_TEXT, MAX_ELEMENTS};
@@ -44,16 +47,48 @@ pub struct XmlElement {
     pub namespace: Option<String>,
     pub attrs: Vec<XmlAttr>,
     pub children: Vec<XmlElement>,
-    /// Text (CDATA) directly inside this element, joined, at most
-    /// `MAX_ELEMENT_TEXT` bytes. Empty when there is none.
+    /// Text (CDATA) directly inside this element, joined, without leading
+    /// characters up to U+0020, at most `MAX_ELEMENT_TEXT` bytes. Empty when
+    /// there is none.
     pub text: String,
 }
 
+/// A binary XML attribute.
+///
+/// `name` is for display: the local name, prefixed with `android:` in the
+/// android namespace, with the declared prefix in another namespace, or with
+/// `?:` when the namespace has no usable prefix (none declared, empty, or
+/// not a plain name). A prefix never contains ':', so `local` splits it off
+/// exactly. Lookups that Android does by namespace and name (`XmlBlock`'s
+/// `getAttributeValue(ns, name)`) compare `namespace` and `local()`, never
+/// the display prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XmlAttr {
     pub name: String,
+    /// The namespace URI (`None` without one, or when its index names no
+    /// string, as `ResXMLParser::getAttributeNamespace` gives null then).
+    /// Shared between the attributes that name the same pool string, so a
+    /// long URI on many attributes is copied (and charged) once.
+    pub namespace: Option<Arc<str>>,
     pub res_id: Option<u32>,
+    /// The raw string (`rawValue`), which `XmlBlock.getAttributeValue`
+    /// prefers over the typed value. `None` when the file has none or its
+    /// index names no string.
+    pub raw: Option<String>,
     pub value: AttrValue,
+}
+
+impl XmlAttr {
+    /// The name without its display prefix.
+    pub fn local(&self) -> &str {
+        match self.namespace {
+            Some(_) => self
+                .name
+                .split_once(':')
+                .map_or(self.name.as_str(), |(_, l)| l),
+            None => &self.name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +123,8 @@ struct Doc {
     /// Open namespace declarations as string indexes: (prefix, uri). Kept as
     /// indexes so an attribute's namespace is found with integer compares.
     namespaces: Vec<(u32, u32)>,
+    /// Attribute namespace URIs copied so far, by pool index.
+    ns_uris: HashMap<u32, Arc<str>>,
     /// Open elements, innermost last, and their indexes.
     stack: Vec<XmlElement>,
     open: Vec<Open>,
@@ -203,6 +240,7 @@ impl Doc {
             pool,
             res_map,
             namespaces: Vec::new(),
+            ns_uris: HashMap::new(),
             stack: Vec::new(),
             open: Vec::new(),
             root: None,
@@ -210,7 +248,7 @@ impl Doc {
             text: 0,
             // Every string copied into the tree comes from the file, but one
             // string can be referenced many times: bound the copies.
-            text_cap: size.saturating_mul(4).saturating_add(1 << 20),
+            text_cap: size.saturating_mul(8).saturating_add(1 << 20),
         })
     }
 
@@ -244,8 +282,8 @@ impl Doc {
     }
 
     /// Text (`ResXMLTree_cdataExt`): the string its `data` index names
-    /// (AOSP `ResXMLParser::getText`), joined onto the open element, cut at
-    /// `MAX_ELEMENT_TEXT` bytes. Text outside any element, or an index
+    /// (AOSP `ResXMLParser::getText`), joined onto the open element without
+    /// its leading spaces and controls, cut at `MAX_ELEMENT_TEXT` bytes. Text outside any element, or an index
     /// outside the pool (no text on the device either), is skipped.
     fn cdata(&mut self, header: usize, chunk: &[u8]) -> Result<(), ApkError> {
         let index = Reader::new(chunk, "text").at(header)?.u32()?;
@@ -254,6 +292,13 @@ impl Doc {
         };
         let Some(el) = self.stack.last_mut() else {
             return Ok(());
+        };
+        // Leading characters Java's String.trim() drops (U+0000..=U+0020)
+        // aren't kept, so padding can't push the content past the cap.
+        let text = if el.text.is_empty() {
+            text.trim_start_matches(|c: char| c <= ' ')
+        } else {
+            text
         };
         let room = MAX_ELEMENT_TEXT.saturating_sub(el.text.len());
         let mut end = text.len().min(room);
@@ -357,7 +402,7 @@ impl Doc {
         let mut r = Reader::new(chunk, "attribute").at(at)?;
         let ns = r.u32()?;
         let name_index = r.u32()?;
-        let _raw = r.u32()?;
+        let raw_index = r.u32()?;
         let _value_size = r.u16()?;
         let _res0 = r.u8()?;
         let kind = r.u8()?;
@@ -374,9 +419,21 @@ impl Doc {
         } else {
             self.text(name_index, "attribute name", at + 4)?
         };
-        let name = if local.is_empty() || ns == NONE {
+        let namespace = match ns {
+            NONE => None,
+            i if self.pool.get(i).is_some() => Some(match self.ns_uris.get(&i) {
+                Some(uri) => Arc::clone(uri),
+                None => {
+                    let uri: Arc<str> = self.text(i, "attribute namespace", at)?.into();
+                    self.ns_uris.insert(i, Arc::clone(&uri));
+                    uri
+                }
+            }),
+            _ => None,
+        };
+        let name = if local.is_empty() || namespace.is_none() {
             local
-        } else if self.pool.get(ns) == Some(ANDROID_NS) {
+        } else if namespace.as_deref() == Some(ANDROID_NS) {
             self.charge("android:".len())?;
             format!("android:{local}")
         } else {
@@ -390,15 +447,23 @@ impl Doc {
                 .map(|(prefix, _)| *prefix);
             match prefix
                 .and_then(|p| self.pool.get(p))
-                .filter(|p| !p.is_empty())
+                .filter(|p| !p.is_empty() && p.chars().all(|c| c != ':' && is_name_char(c)))
             {
                 Some(p) => {
                     let named = format!("{p}:{local}");
                     self.charge(p.len() + 1)?;
                     named
                 }
-                None => local,
+                None => {
+                    self.charge(2)?;
+                    format!("?:{local}")
+                }
             }
+        };
+        let raw = match raw_index {
+            NONE => None,
+            i if self.pool.get(i).is_some() => Some(self.text(i, "attribute raw value", at + 8)?),
+            _ => None,
         };
         let value = match kind {
             // The typed value's index only, as Android reads it; an invalid
@@ -415,7 +480,9 @@ impl Doc {
         };
         Ok(XmlAttr {
             name,
+            namespace,
             res_id,
+            raw,
             value,
         })
     }
@@ -582,6 +649,10 @@ impl Out {
             match (a.name.is_empty(), a.res_id) {
                 (true, Some(id)) => self.push(&format!("attr_0x{id:08x}")),
                 (true, None) => self.push("attr"),
+                // Without a namespace a ':' would read as a prefix.
+                (false, _) if a.namespace.is_none() && a.name.contains(':') => {
+                    self.name(&a.name.replace(':', "\u{FFFD}"))
+                }
                 (false, _) => self.name(&a.name),
             }
             self.push("=\"");
@@ -669,7 +740,11 @@ mod tests {
         let x = parse_axml(&axml(&el)).unwrap();
         assert_eq!(x.text, "");
         assert_eq!(x.children[0].text, "");
-        assert_eq!(x.children[0].children[0].text, " Example.com ");
+        assert_eq!(x.children[0].children[0].text, "Example.com ");
+        // Padding before the text doesn't use up the cap.
+        let padded = format!("{}\t\nexample.org", " ".repeat(2 * crate::MAX_ELEMENT_TEXT));
+        let x = parse_axml(&axml(&TestEl::new("domain").text(&padded))).unwrap();
+        assert_eq!(x.text, "example.org");
         // Long text is cut on a character boundary.
         let long = format!("{}\u{e9}", "a".repeat(crate::MAX_ELEMENT_TEXT - 1));
         let x = parse_axml(&axml(&TestEl::new("pin").text(&long))).unwrap();
@@ -1091,7 +1166,8 @@ mod tests {
         let took = start.elapsed();
         assert_eq!(root.children.len(), n);
         assert_eq!(root.children[0].attrs[0].name, "p:n");
-        assert_eq!(root.children[0].attrs[1].name, "n");
+        // The other uri is never declared: no usable prefix.
+        assert_eq!(root.children[0].attrs[1].name, "?:n");
         assert!(
             took < Duration::from_secs(2),
             "{took:?} for {} bytes",
@@ -1187,9 +1263,9 @@ mod tests {
         doc[4..8].copy_from_slice(&len.to_le_bytes());
         bytes = doc;
         let root = parse_axml(&bytes).unwrap();
-        assert_eq!(root.attrs[0].name, "q=\"1\" z:n");
+        assert_eq!(root.attrs[0].name, "?:n");
         let (text, _) = render_xml(&root, 1 << 20);
-        assert_eq!(text, "<r q\u{FFFD}\u{FFFD}1\u{FFFD}\u{FFFD}z:n=\"v\" />\n");
+        assert_eq!(text, "<r \u{FFFD}:n=\"v\" />\n");
     }
 
     #[test]
