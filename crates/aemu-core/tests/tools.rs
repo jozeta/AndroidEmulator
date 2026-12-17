@@ -762,14 +762,24 @@ fn app_detail_failures_name_the_package_and_a_bad_name_never_reaches_adb() {
     )]);
     let id = h.running(DeviceKind::Research);
     tool(&h, &id, ToolCommand::AppDetail("com.example.gone".into()));
-    let u = h.wait_tool(&id, any_update);
+    let u = h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::AppDetail(_) | ToolUpdate::AppDetailFailed { .. }
+        )
+    });
     assert!(
         matches!(&u, ToolUpdate::AppDetailFailed { package, .. } if package == "com.example.gone"),
         "{u:?}"
     );
     let before = argv(&h.adb_log).len();
     tool(&h, &id, ToolCommand::AppDetail("a b; reboot".into()));
-    let u = h.wait_tool(&id, any_update);
+    let u = h.wait_tool(&id, |u| {
+        matches!(
+            u,
+            ToolUpdate::AppDetail(_) | ToolUpdate::AppDetailFailed { .. }
+        )
+    });
     assert!(matches!(u, ToolUpdate::AppDetailFailed { .. }), "{u:?}");
     assert!(!argv(&h.adb_log)[before..].join(" ").contains("dumpsys"));
     h.quit(true);

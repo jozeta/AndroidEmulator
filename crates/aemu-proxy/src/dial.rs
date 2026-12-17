@@ -469,6 +469,30 @@ mod tests {
         addr
     }
 
+    /// A loopback address that refuses connections. Tests that bind port 0
+    /// are only handed ephemeral ports (49152 and up on macOS and Windows,
+    /// 32768 and up on Linux), so a port below that range can't be taken by
+    /// another test while this one runs. A bound socket that never listens
+    /// does not do: macOS drops the SYN instead of refusing it. The port is
+    /// only used when a connect to it is refused right now.
+    fn shut_addr() -> SocketAddr {
+        (20_000u16..30_000)
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .find(|addr| {
+                matches!(
+                    std::net::TcpStream::connect_timeout(addr, Duration::from_millis(500)),
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused
+                )
+            })
+            .expect("a refused loopback port")
+    }
+
+    #[test]
+    fn the_shut_address_refuses_connections() {
+        let shut = shut_addr();
+        assert!(std::net::TcpStream::connect(shut).is_err());
+    }
+
     fn loopback_policy() -> Arc<Policy> {
         let p = Policy::default();
         p.set_allow_loopback(true);
@@ -479,10 +503,7 @@ mod tests {
     async fn relays_to_the_first_address_that_answers() {
         let policy = loopback_policy();
         let up = echo().await;
-        let shut = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        let shut = shut_addr();
         let dial = Dialer::new(Arc::clone(&policy))
             .open(vec![shut, up])
             .await
@@ -514,10 +535,7 @@ mod tests {
     #[tokio::test]
     async fn a_failure_is_kept_and_cancel_closes_the_port() {
         let policy = loopback_policy();
-        let shut = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        let shut = shut_addr();
         let dial = Dialer::new(Arc::clone(&policy))
             .open(vec![shut])
             .await
@@ -703,10 +721,7 @@ mod tests {
     async fn at_most_four_addresses_are_tried() {
         let policy = loopback_policy();
         let dialer = Dialer::new(Arc::clone(&policy));
-        let shut = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        let shut = shut_addr();
         let up = echo().await;
         let dial = dialer.open(vec![shut, shut, shut, shut, up]).await.unwrap();
         let mut tcp = TcpStream::connect(dial.addr()).await.unwrap();

@@ -27,8 +27,8 @@ rest of the security toolbox (Frida, assessment workspace) comes in later milest
   starts off every time.
 - **Repeater and Intruder-lite:** send a flow again, edit and resend, compare with the previous
   send; mark positions with **§** and send payloads (a list, numbers or a file) at 2 requests a
-  second, after a consent that names the target. Sends are refused for hosts the proxy refuses and
-  are not recorded as flows.
+  second, after a consent that names the target. Sends are refused for hosts the proxy refuses.
+  Repeater sends are recorded as flows (↻, `is:sent`); Intruder requests are not.
 - **Search and findings:** the filter's `body:`, `header:`, `req:` and `res:` keys search messages
   in the background; passive **Findings** per app (secrets, cleartext, tokens in URLs, JWT
   `alg: none`, verbose errors, cookie flags, CORS, GraphQL introspection) with a Markdown report
