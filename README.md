@@ -240,7 +240,7 @@ characters made visible, cut to a safe length. If two analyses are already runni
 again in a moment.
 
 **Download Frida.** Frida works on Research devices only (a Play Store device's **Frida** tab says
-"Frida needs root. Use a Research device." and offers nothing else). Open the **Frida** tab and click
+"Frida needs root. Use a Research device." and offers no buttons). Open the **Frida** tab and click
 **Download Frida 17.32.1…**. Frida's license (wxWindows Library Licence 3.1) opens in full in a box
 you can scroll; **Accept and download** unlocks after a short moment, and **Cancel** closes it without
 downloading anything. Accepting records the license like the Android licenses, then downloads Frida's
@@ -249,7 +249,8 @@ against its pinned size and SHA-256 before it is unpacked, and shows the progres
 ("Downloading Frida…" until both have ended; the button stays away meanwhile). The status line then
 says "Frida 17.32.1 downloaded". Nothing is put on the device until you use it. The tab's sections
 (Frida, Server, Apps, Runs) fold away with a click on their titles, and the trace view below keeps
-its pager and the selected call on screen in a short window.
+its pager and the selected call on screen in a short window. **How to use Frida**, at the top of the
+tab (closed until you click it, also on a Play Store device), walks through these steps in the app.
 
 **Run Frida's server.** In the **Frida** tab's **Server** section turn on **Run the server**. The app
 copies the server to the device (root-owned, checked by hash), starts it on a random port on the

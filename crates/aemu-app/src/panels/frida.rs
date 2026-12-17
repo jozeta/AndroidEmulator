@@ -34,6 +34,8 @@ pub const TOKEN_WARNING: &str =
     "Anyone with this token and access to this device can control every app on it.";
 /// The confirm dialog's copy button.
 pub const COPY_LABEL: &str = "Copy";
+/// The help's title, at the top of the tab.
+pub const HELP_TITLE: &str = "How to use Frida";
 /// Seconds between health checks while the server runs and the tab shows.
 const CHECK_EVERY: f64 = 10.0;
 /// Most entries of a hooked or missing list shown.
@@ -90,7 +92,99 @@ pub struct FridaTab {
     last_error: HashMap<u64, String>,
     /// Runs whose details are open.
     open_runs: BTreeSet<u64>,
+    /// "How to use Frida" is open (closed at first; never saved).
+    help_open: bool,
     pub traces: TraceView,
+}
+
+/// The help's steps: a title and its plain text (never Markdown), naming
+/// the tab's real labels.
+pub fn help_steps() -> Vec<(&'static str, String)> {
+    let presets: Vec<&str> = Preset::ALL.iter().map(|p| p.label()).collect();
+    vec![
+        (
+            "What Frida does here",
+            "Frida hooks into apps on Research devices, to switch off an app's certificate \
+             pinning or to record the APIs it calls."
+                .to_owned(),
+        ),
+        (
+            "What you need",
+            format!(
+                "A Research device. Frida needs root, and Play Store devices can't be rooted \
+                 (Google signs their images for release), so their Frida tab only says \
+                 \"{FRIDA_NEEDS_ROOT}\" Frida {FRIDA_VERSION} is downloaded once, after you \
+                 accept its license."
+            ),
+        ),
+        (
+            "1. Download Frida",
+            format!(
+                "Under Frida, click \"{}\", read the license, then click \"{ACCEPT_LABEL}\". The \
+                 server and inject tool come from Frida's GitHub releases and are checked against \
+                 pinned hashes. Nothing goes on the device until you use it.",
+                download_label()
+            ),
+        ),
+        (
+            "2. Bypass certificate pinning",
+            format!(
+                "Under Apps, choose the app, then click \"{UNPIN_LABEL}\". The app is force-stopped \
+                 and started again with pinning switched off (OkHttp, TrustKit, Conscrypt, WebView \
+                 and the network security config). With the proxy on and the certificate installed, \
+                 its HTTPS traffic then shows in the Traffic tab. Starting from Traffic's TLS \
+                 rejections view instead, its \"Unpin and restart this app\" does the same and then \
+                 says whether the app's next connection works. Pinning in native code, as in Flutter \
+                 apps, is not bypassed: the card then says \"Still rejected\"."
+            ),
+        ),
+        (
+            "3. Trace an app's API calls",
+            format!(
+                "Under Apps, choose the app and click \"{TRACE_LABEL}\". Tick the presets ({}), \
+                 then pick \"Start the app\" (force-stops it and traces it from its first call) or \
+                 \"Attach to it\" (it must be running), and click \"{START_TRACE_LABEL}\". The calls \
+                 show in the trace view below: time, preset, API, arguments and return value, 500 a \
+                 page. Type in the filter to keep the calls whose API, arguments or return value \
+                 contain the text, and click a call to see it in full. Each device keeps its last 8 \
+                 traces until the app quits; to keep them, use \"Save session…\" in Traffic with \
+                 \"Include Frida traces\" ticked (arguments may hold secrets). Only Java calls are \
+                 traced.",
+                presets.join(", ")
+            ),
+        ),
+        (
+            "4. The server and your own tools",
+            format!(
+                "Unpin and Trace don't need the server. Turn on \"{SERVER_LABEL}\" only to use \
+                 Frida's own tools on this computer with this device: it runs on the device's own \
+                 127.0.0.1 with a fresh token and stops with the switch, the window, the device or \
+                 the app. \"{TOOLS_LABEL}\" copies the adb forward command and the token to the \
+                 clipboard; the token is never shown. {TOKEN_WARNING}"
+            ),
+        ),
+        (
+            "5. Runs",
+            format!(
+                "Each Unpin or Trace is a run with a row under Runs: its state, the hits (pinning \
+                 checks bypassed) or calls, and \"Stop\" to end it. At most {MAX_RUNS_PER_DEVICE} \
+                 runs can be active per device, and a new Unpin of an app replaces its earlier one. \
+                 Click the app's name to see \"Hooked\", the hooks that were placed, and \"Not \
+                 found\", the classes or methods the app doesn't have (usual for libraries it \
+                 doesn't use)."
+            ),
+        ),
+        (
+            "If something doesn't work",
+            format!(
+                "\"{RUN_COULDNT_START}: …\": the app couldn't be started or attached to, or the \
+                 script didn't load. For \"Attach to it\", open the app first, or use \"Start the \
+                 app\". \"{TOO_MANY}\": click \"Stop\" on a run you no longer need. \"Not \
+                 responding: …\": click \"Restart\" next to it. No HTTPS in Traffic after \
+                 unpinning: check that the proxy is on and the certificate is installed."
+            ),
+        ),
+    ]
 }
 
 impl Default for FridaTab {
@@ -111,6 +205,7 @@ impl Default for FridaTab {
             installs_ended: 0,
             last_error: HashMap::new(),
             open_runs: BTreeSet::new(),
+            help_open: false,
             traces: TraceView::default(),
         }
     }
@@ -358,6 +453,7 @@ impl FridaTab {
         if device == DeviceKind::PlayStore {
             // No buttons: Frida needs root.
             ui.label(RichText::new(FRIDA_NEEDS_ROOT).strong());
+            self.help(ui, id);
             if let (true, Some(t)) = (has_loaded, traces) {
                 ui.add_space(8.0);
                 self.traces.ui(ui, id, t, now);
@@ -394,15 +490,18 @@ impl FridaTab {
             .id_salt(("frida-tab", id))
             .max_height(top)
             .auto_shrink([false, true])
-            .show(ui, |ui| match &supported {
-                Err(why) => {
-                    ui.label(RichText::new(why.as_str()).strong());
-                }
-                Ok(abi) => {
-                    section(ui, id, "Frida", |ui| self.status(ui, *abi));
-                    section(ui, id, "Server", |ui| self.server(ui, id, out));
-                    section(ui, id, "Apps", |ui| self.apps(ui, id, apps, out));
-                    section(ui, id, "Runs", |ui| self.runs(ui, id, out));
+            .show(ui, |ui| {
+                self.help(ui, id);
+                match &supported {
+                    Err(why) => {
+                        ui.label(RichText::new(why.as_str()).strong());
+                    }
+                    Ok(abi) => {
+                        section(ui, id, "Frida", |ui| self.status(ui, *abi));
+                        section(ui, id, "Server", |ui| self.server(ui, id, out));
+                        section(ui, id, "Apps", |ui| self.apps(ui, id, apps, out));
+                        section(ui, id, "Runs", |ui| self.runs(ui, id, out));
+                    }
                 }
             });
         if let (true, Some(t)) = (show_traces, traces) {
@@ -414,6 +513,24 @@ impl FridaTab {
         }
         self.license_dialog(ui, id, now, out);
         self.copy_dialog(ui, id, out);
+    }
+
+    /// "How to use Frida": closed until clicked, kept open or shut while
+    /// the window lives (not saved).
+    fn help(&mut self, ui: &mut Ui, id: &str) {
+        let response = egui::CollapsingHeader::new(HELP_TITLE)
+            .id_salt(("frida-help", id))
+            .open(Some(self.help_open))
+            .show(ui, |ui| {
+                for (title, body) in help_steps() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(title).strong());
+                    ui.add(Label::new(body).wrap());
+                }
+            });
+        if response.header_response.clicked() {
+            self.help_open = !self.help_open;
+        }
     }
 
     /// Frida's state on this computer, and the download.
@@ -1511,6 +1628,105 @@ mod tests {
             matches!(not_check(&out).as_slice(), [FridaCommand::StopRun { device, run }] if device == "d" && run.0 == 5),
             "{out:?}"
         );
+    }
+
+    /// Whether some drawn text contains `part`.
+    fn shows(shown: &[String], part: &str) -> bool {
+        shown.iter().any(|t| t.contains(part))
+    }
+
+    /// Opens the help (the fold is animated over a few frames).
+    fn open_help(b: &mut Bench) -> Vec<String> {
+        let out = b.click(HELP_TITLE);
+        assert!(not_check(&out).is_empty(), "{out:?}");
+        for _ in 0..30 {
+            b.pass(vec![]);
+        }
+        b.drawn()
+    }
+
+    #[test]
+    fn frida_help_is_closed_by_default() {
+        let mut b = Bench::research();
+        assert!(!b.tab.help_open);
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == HELP_TITLE), "{shown:?}");
+        for (title, _) in help_steps() {
+            assert!(!shown.iter().any(|t| *t == title), "{title} in {shown:?}");
+        }
+        // It is the tab's own state, never saved with the view settings.
+        assert!(
+            !format!("{:?}", b.tab.ui_state())
+                .to_lowercase()
+                .contains("help")
+        );
+    }
+
+    #[test]
+    fn frida_help_opens_and_lists_steps() {
+        let mut b = Bench::research();
+        let shown = open_help(&mut b);
+        assert!(b.tab.help_open);
+        for (title, body) in help_steps() {
+            assert!(shown.iter().any(|t| *t == title), "{title} in {shown:?}");
+            assert!(shown.contains(&body), "{body} in {shown:?}");
+        }
+        // The steps name the real buttons.
+        for label in [
+            UNPIN_LABEL,
+            TRACE_LABEL,
+            START_TRACE_LABEL,
+            SERVER_LABEL,
+            TOOLS_LABEL,
+            ACCEPT_LABEL,
+            download_label().as_str(),
+            TOKEN_WARNING,
+            TOO_MANY,
+        ] {
+            assert!(
+                shows(&shown, &format!("\"{label}\"")) || shows(&shown, label),
+                "{label}"
+            );
+        }
+        assert!(shows(&shown, &format!("\"{UNPIN_LABEL}\"")));
+        assert!(shows(&shown, &format!("\"{TRACE_LABEL}\"")));
+        assert!(shows(&shown, FRIDA_VERSION));
+        // Plain text: no Markdown markers.
+        for (title, body) in help_steps() {
+            for t in [title, body.as_str()] {
+                assert!(
+                    !t.contains("**") && !t.contains('`') && !t.contains("# "),
+                    "{t}"
+                );
+            }
+        }
+        // A click on the title closes it again.
+        b.click(HELP_TITLE);
+        assert!(!b.tab.help_open);
+    }
+
+    #[test]
+    fn frida_help_shows_on_play_store_devices_too() {
+        let mut b = Bench::new(DeviceKind::PlayStore);
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == FRIDA_NEEDS_ROOT), "{shown:?}");
+        assert!(shown.iter().any(|t| t == HELP_TITLE), "{shown:?}");
+        let mut all = vec![];
+        let shown = open_help(&mut b);
+        all.extend(b.pass(vec![]).0);
+        // Why Frida isn't available there.
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.contains("Play Store") && t.contains("root")),
+            "{shown:?}"
+        );
+        assert!(shows(&shown, &format!("\"{UNPIN_LABEL}\"")));
+        // Still no buttons and nothing asked of the core.
+        for label in [SERVER_LABEL, TOOLS_LABEL, UNPIN_LABEL, TRACE_LABEL] {
+            assert!(!shown.iter().any(|t| t == label), "{label} in {shown:?}");
+        }
+        assert!(all.is_empty(), "{all:?}");
     }
 
     #[test]
