@@ -16,7 +16,7 @@ use crate::widgets::{self, muted, primary_button};
 use aemu_core::{
     Command, DeviceKind, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT, FRIDA_VERSION,
     FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, MAX_RUNS_PER_DEVICE, PackageInfo,
-    Preset, RunId, RunKind, RunUpdate, RunView, ServerHealth,
+    Preset, RUN_COULDNT_START, RunId, RunKind, RunUpdate, RunView, ServerHealth,
 };
 use egui::{Id, Label, Modal, ProgressBar, RichText, ScrollArea, Ui};
 use std::collections::{BTreeSet, HashMap};
@@ -48,6 +48,11 @@ const TOO_MANY: &str = "At most 4 Frida runs at a time. Stop one first.";
 const NO_PRESET: &str = "Choose at least one preset";
 const NOT_RUNNING: &str = "Start the server first";
 const DOWNLOADING: &str = "Frida is being downloaded";
+/// What the status says while Frida's download runs.
+const DOWNLOADING_TEXT: &str = "Downloading Frida…";
+/// Frida's packages for one device (its server and its inject tool): an
+/// install ends once each of them has ended (installed, failed or refused).
+const FRIDA_PACKAGES: u64 = 2;
 
 /// The tab's state for one device window.
 #[derive(Debug)]
@@ -73,8 +78,10 @@ pub struct FridaTab {
     license: Option<Option<f64>>,
     /// The "Use with my tools" confirmation is open.
     confirm_copy: bool,
-    /// "Accept and download" was clicked and that install hasn't ended.
-    downloading: bool,
+    /// The install started by "Accept and download", while it runs: the
+    /// count of ended Frida installs when it began. It is one job for both
+    /// packages, so the download button stays away until both have ended.
+    install_job: Option<u64>,
     /// The download's bytes so far and in all, while it runs.
     progress: Option<(u64, u64)>,
     /// Frida installs that ended so far (the app counts them).
@@ -99,7 +106,7 @@ impl Default for FridaTab {
             trace_open: false,
             license: None,
             confirm_copy: false,
-            downloading: false,
+            install_job: None,
             progress: None,
             installs_ended: 0,
             last_error: HashMap::new(),
@@ -107,6 +114,18 @@ impl Default for FridaTab {
             traces: TraceView::default(),
         }
     }
+}
+
+/// The least height of the sections above the trace view.
+const UPPER_MIN: f32 = 96.0;
+
+/// One of the tab's sections under a header that folds it away (open at
+/// first; egui keeps the choice while the app runs).
+fn section(ui: &mut Ui, id: &str, name: &str, add: impl FnOnce(&mut Ui)) {
+    egui::CollapsingHeader::new(RichText::new(name).strong())
+        .id_salt(("frida-section", name, id))
+        .default_open(true)
+        .show(ui, add);
 }
 
 /// The download button: "Download Frida <pinned version>…".
@@ -179,8 +198,8 @@ impl FridaTab {
             .retain(|run, _| view.runs.iter().any(|r| r.run.0 == *run));
         self.open_runs
             .retain(|run| view.runs.iter().any(|r| r.run.0 == *run));
-        if view.installed.is_some() && self.progress.is_none() {
-            self.downloading = false;
+        if view.installed.as_deref() == Some(FRIDA_VERSION) && self.progress.is_none() {
+            self.install_job = None;
         }
         self.view = Some(view);
     }
@@ -213,27 +232,36 @@ impl FridaTab {
     }
 
     /// The Frida download's progress (`None`: none runs) and how many
-    /// Frida installs have ended; an install that ended means a new view.
+    /// Frida installs have ended; a package that ended means a new view.
+    /// The tab's install job ends once both of its packages have ended and
+    /// nothing downloads any more.
     pub fn set_install(&mut self, progress: Option<(u64, u64)>, ended: u64) -> bool {
         let mut changed = self.progress != progress;
         self.progress = progress;
         if ended != self.installs_ended {
             self.installs_ended = ended;
-            self.downloading = false;
             self.asked = false;
+            changed = true;
+        }
+        if let Some(start) = self.install_job
+            && ended.saturating_sub(start) >= FRIDA_PACKAGES
+            && progress.is_none()
+        {
+            self.install_job = None;
             changed = true;
         }
         changed
     }
 
-    /// The device's error notice came (a Frida command failed): a
-    /// download that hadn't begun won't, so the tab stops waiting for it.
-    /// (A download that runs keeps its progress.)
+    /// The device's error notice came. A server switch waiting for its
+    /// answer stops waiting; an install doesn't (the core ends each of its
+    /// packages, even when it fails before downloading).
     pub fn tool_failed(&mut self) {
-        if self.progress.is_none() {
-            self.downloading = false;
-        }
         self.server_pending = None;
+    }
+
+    fn installing(&self) -> bool {
+        self.install_job.is_some() || self.progress.is_some()
     }
 
     /// The device stopped: its server and runs are gone.
@@ -348,8 +376,11 @@ impl FridaTab {
         };
         let has_device_traces = traces.is_some_and(|t| !t.traces(id).is_empty());
         let show_traces = traces.is_some() && (has_loaded || has_device_traces);
+        // The trace view keeps the height it needs (its pager and the
+        // selected call stay on screen); the sections above scroll in the
+        // rest, and each folds away.
         let top = if show_traces {
-            (ui.available_height() * 0.5).max(160.0)
+            (ui.available_height() - super::traces::VIEW_MIN).max(UPPER_MIN)
         } else {
             f32::INFINITY
         };
@@ -362,13 +393,10 @@ impl FridaTab {
                     ui.label(RichText::new(why.as_str()).strong());
                 }
                 Ok(abi) => {
-                    self.status(ui, *abi);
-                    ui.separator();
-                    self.server(ui, id, out);
-                    ui.separator();
-                    self.apps(ui, id, apps, out);
-                    ui.separator();
-                    self.runs(ui, id, out);
+                    section(ui, id, "Frida", |ui| self.status(ui, *abi));
+                    section(ui, id, "Server", |ui| self.server(ui, id, out));
+                    section(ui, id, "Apps", |ui| self.apps(ui, id, apps, out));
+                    section(ui, id, "Runs", |ui| self.runs(ui, id, out));
                 }
             });
         if let (true, Some(t)) = (show_traces, traces) {
@@ -406,12 +434,13 @@ impl FridaTab {
             } else {
                 0.0
             };
-            ui.add(ProgressBar::new(fraction.clamp(0.0, 1.0)).text(format!(
-                "Downloading Frida… {}",
-                crate::model::format_bytes(done)
-            )));
-        } else if self.downloading {
-            muted(ui, "Starting the download…");
+            let mut text = format!("{DOWNLOADING_TEXT} {}", crate::model::format_bytes(done));
+            if total > 0 {
+                text.push_str(&format!(" of {}", crate::model::format_bytes(total)));
+            }
+            ui.add(ProgressBar::new(fraction.clamp(0.0, 1.0)).text(text));
+        } else if self.install_job.is_some() {
+            muted(ui, DOWNLOADING_TEXT);
         } else if !current {
             ui.horizontal_wrapped(|ui| {
                 if primary_button(ui, true, &download_label())
@@ -431,12 +460,11 @@ impl FridaTab {
 
     /// The server switch, its health and "Use with my tools".
     fn server(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
-        ui.label(RichText::new("Server").strong());
         let health = self.health();
         let on = !matches!(health, ServerHealth::Stopped);
         let available: Availability = if !self.installed() {
             Err(NOT_DOWNLOADED)
-        } else if self.downloading || self.progress.is_some() {
+        } else if self.installing() {
             Err(DOWNLOADING)
         } else {
             Ok(())
@@ -511,7 +539,6 @@ impl FridaTab {
 
     /// The app choice and its actions.
     fn apps(&mut self, ui: &mut Ui, id: &str, apps: &[PackageInfo], out: &mut Vec<Command>) {
-        ui.label(RichText::new("Apps").strong());
         let selected = self
             .package
             .as_deref()
@@ -646,12 +673,9 @@ impl FridaTab {
             .unwrap_or_default();
         runs.sort_by_key(|r| std::cmp::Reverse(r.started));
         let active = runs.iter().filter(|r| is_active(r)).count();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Runs").strong());
-            if active > 0 {
-                muted(ui, format!("{active} active"));
-            }
-        });
+        if active > 0 {
+            muted(ui, format!("{active} active"));
+        }
         if runs.is_empty() {
             muted(ui, "No runs yet. Unpin or trace an app to start one.");
             return;
@@ -674,7 +698,7 @@ impl FridaTab {
             let dot = match &r.state {
                 FridaRunState::Running => p.ok,
                 FridaRunState::Starting => p.warn,
-                FridaRunState::Ended(t) if t.starts_with("Frida couldn't start") => p.bad,
+                FridaRunState::Ended(t) if t.starts_with(RUN_COULDNT_START) => p.bad,
                 FridaRunState::Ended(_) => p.muted,
             };
             widgets::status_dot(ui, dot);
@@ -777,7 +801,7 @@ impl FridaTab {
                 ui.label("frida.re");
             });
             ui.add_space(4.0);
-            crate::dialogs::license_box(ui, FRIDA_LICENSE_TEXT, "frida-license-text", 300.0);
+            crate::dialogs::text_box(ui, FRIDA_LICENSE_TEXT, "frida-license-text", 300.0);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let accept = primary_button(ui, armed, ACCEPT_LABEL);
@@ -787,7 +811,7 @@ impl FridaTab {
                     out.push(Command::Frida(FridaCommand::AcceptAndInstall {
                         device: id.to_owned(),
                     }));
-                    self.downloading = true;
+                    self.install_job = Some(self.installs_ended);
                     close = true;
                 }
                 if ui.button("Cancel").clicked() {
@@ -872,6 +896,8 @@ mod tests {
         apps: Vec<PackageInfo>,
         traces: Option<FakeTraces>,
         now: f64,
+        /// The window's size.
+        size: (f32, f32),
     }
 
     impl Bench {
@@ -886,6 +912,7 @@ mod tests {
                 }],
                 traces: None,
                 now: 1.0,
+                size: (900.0, 1400.0),
             }
         }
 
@@ -901,11 +928,9 @@ mod tests {
             let mut out = vec![];
             let (tab, device, apps, now) = (&mut self.tab, self.device, &self.apps, self.now);
             let traces = self.traces.as_ref().map(|t| t as &dyn TraceSource);
-            let mut output = self
-                .ctx
-                .run_ui(input::input((900.0, 1400.0), events), |ui| {
-                    tab.ui(ui, "d", device, apps, traces, now, &mut out);
-                });
+            let mut output = self.ctx.run_ui(input::input(self.size, events), |ui| {
+                tab.ui(ui, "d", device, apps, traces, now, &mut out);
+            });
             output.textures_delta.clear();
             (out, output)
         }
@@ -1056,34 +1081,128 @@ mod tests {
         // It closed, and the download's progress shows.
         let shown = b.drawn();
         assert!(!shown.iter().any(|t| t == "Frida's license"));
-        assert!(
-            shown.iter().any(|t| t == "Starting the download…"),
-            "{shown:?}"
-        );
+        assert!(shown.iter().any(|t| t == "Downloading Frida…"), "{shown:?}");
         b.tab.set_install(Some((512, 2048)), 0);
         assert!(
             b.drawn()
                 .iter()
                 .any(|t| t.starts_with("Downloading Frida…"))
         );
-        // The install ended: the view is asked for again.
+        // A package ended: the view is asked for again.
         assert!(b.tab.set_install(None, 1));
         let (out, _) = b.pass(vec![]);
         assert!(matches!(
             frida(&out).as_slice(),
             [FridaCommand::CheckServer(_)]
         ));
-        // A download refused before it began (the device's error notice)
-        // doesn't leave the tab waiting for it.
-        b.tab.set_install(None, 1);
+        // Both failed (each package ends once, whatever went wrong): the
+        // button is back for another try.
+        b.tab.set_install(None, 2);
+        let shown = b.drawn();
+        assert!(!shown.iter().any(|t| t == "Downloading Frida…"));
+        assert!(shown.iter().any(|t| *t == download_label()), "{shown:?}");
+    }
+
+    #[test]
+    fn download_button_stays_hidden_between_packages() {
+        let mut b = Bench::new(DeviceKind::Research);
+        b.pass(vec![]);
+        b.tab.on_view(view(None, ServerHealth::Stopped, vec![]));
         b.click(&download_label());
         b.now += crate::view_state::LICENSE_ARM_AFTER + 0.5;
-        b.click(ACCEPT_LABEL);
-        assert!(b.drawn().iter().any(|t| t == "Starting the download…"));
+        let out = b.click(ACCEPT_LABEL);
+        assert_eq!(not_check(&out).len(), 1, "{out:?}");
+        let waiting = |b: &mut Bench| {
+            let shown = b.drawn();
+            assert!(!shown.iter().any(|t| *t == download_label()), "{shown:?}");
+            assert!(
+                shown.iter().any(|t| t.starts_with("Downloading Frida…")),
+                "{shown:?}"
+            );
+        };
+        // The core's view, sent as the job starts, has no Frida yet.
+        b.tab.on_view(view(None, ServerHealth::Stopped, vec![]));
+        waiting(&mut b);
+        // The server package downloads and ends; the inject package
+        // hasn't begun, and the view asked for meanwhile has no Frida.
+        b.tab.set_install(Some((10, 100)), 0);
+        waiting(&mut b);
+        b.tab.set_install(None, 1);
+        b.pass(vec![]);
+        b.tab.on_view(view(None, ServerHealth::Stopped, vec![]));
+        waiting(&mut b);
+        // Another tool's failure on the device doesn't end it either.
         b.tab.tool_failed();
+        waiting(&mut b);
+        // The second package runs and ends: Frida is there.
+        b.tab.set_install(Some((5, 50)), 1);
+        waiting(&mut b);
+        b.tab.set_install(None, 2);
+        b.tab
+            .on_view(view(Some(FRIDA_VERSION), ServerHealth::Stopped, vec![]));
         let shown = b.drawn();
-        assert!(!shown.iter().any(|t| t == "Starting the download…"));
-        assert!(shown.iter().any(|t| *t == download_label()), "{shown:?}");
+        assert!(!shown.iter().any(|t| t.starts_with("Downloading Frida…")));
+        assert!(!shown.iter().any(|t| *t == download_label()));
+        assert!(
+            shown
+                .iter()
+                .any(|t| *t == format!("Frida {FRIDA_VERSION} downloaded")),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn trace_pager_and_detail_visible_in_a_600px_window() {
+        let mut b = Bench::research();
+        b.size = (900.0, 600.0);
+        b.tab.package = Some("com.example.app".into());
+        let mut runs = vec![];
+        for id in 1..=3 {
+            let mut r = run(
+                id,
+                RunKind::Trace(vec![Preset::Crypto]),
+                FridaRunState::Running,
+            );
+            r.hooked = (0..40).map(|i| format!("a.B.hooked{i}")).collect();
+            runs.push(r);
+        }
+        b.tab.on_view(view(Some(FRIDA_VERSION), running(), runs));
+        b.tab.open_runs.extend([1, 2, 3]);
+        let calls: Vec<_> = (0..1200)
+            .map(|i| call(&format!("a.B.m{i}"), &["x"], None))
+            .collect();
+        b.traces = Some(FakeTraces::with_device("t1", calls));
+        b.click("a.B.m0");
+        b.pass(vec![]);
+        let shown = texts(&b.pass(vec![]).1);
+        let rect = |what: &str| {
+            shown
+                .iter()
+                .find(|(t, _)| t == what)
+                .unwrap_or_else(|| panic!("{what} in {shown:?}"))
+                .1
+        };
+        // The pager's buttons and the selected call's details are on screen.
+        for label in ["Next", "Previous"] {
+            assert!(rect(label).bottom() <= 600.0, "{label}: {:?}", rect(label));
+        }
+        let detail = super::super::traces::detail_text(&call("a.B.m0", &["x"], None));
+        let r = rect(&detail);
+        assert!(r.top() >= 0.0 && r.bottom() <= 600.0, "{r:?}");
+        // The upper sections fold away.
+        for header in ["Server", "Apps", "Runs"] {
+            assert!(shown.iter().any(|(t, _)| t == header), "{header}");
+        }
+        b.click("Runs");
+        // (The fold is animated over a few frames.)
+        for _ in 0..30 {
+            b.pass(vec![]);
+        }
+        let shown = b.drawn();
+        assert!(
+            !shown.iter().any(|t| t.starts_with("Trace: Crypto")),
+            "{shown:?}"
+        );
     }
 
     #[test]

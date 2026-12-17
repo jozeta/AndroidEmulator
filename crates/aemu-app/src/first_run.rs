@@ -124,7 +124,7 @@ pub fn license_step(
         ui.label(format!("License: {}", truncate(&license.id, 80)));
         // Untrusted text: read-only plain text, never markup. (Its size is
         // already bounded by the core.)
-        crate::dialogs::license_box(ui, &license.text, "license-text", 280.0);
+        crate::dialogs::text_box(ui, &license.text, "license-text", 280.0);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let accept = primary_button(ui, armed, "Accept");

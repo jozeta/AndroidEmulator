@@ -144,7 +144,7 @@ pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
 pub use frida::{
     FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, HOST_LINES_PER_SECOND,
-    MAX_RUNS_PER_DEVICE, RunKind, RunState as FridaRunState, RunUpdate, RunView,
+    MAX_RUNS_PER_DEVICE, RUN_COULDNT_START, RunKind, RunState as FridaRunState, RunUpdate, RunView,
     SERVER_ACCESS_COPIED, SecretText,
 };
 pub use h2view::{

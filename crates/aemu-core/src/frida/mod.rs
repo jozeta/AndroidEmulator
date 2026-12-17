@@ -18,7 +18,10 @@
 
 mod runs;
 
-pub use runs::{HOST_LINES_PER_SECOND, MAX_RUNS_PER_DEVICE, RunKind, RunState, RunUpdate, RunView};
+pub use runs::{
+    COULDNT_START as RUN_COULDNT_START, HOST_LINES_PER_SECOND, MAX_RUNS_PER_DEVICE, RunKind,
+    RunState, RunUpdate, RunView,
+};
 
 use crate::state::{SharedCore, uerr};
 use crate::tools::Target;
@@ -392,14 +395,36 @@ pub(crate) async fn emit_view(core: &SharedCore, device: &str) {
 }
 
 /// Installs both binaries for the device's ABI through the component
-/// pipeline (its progress and failures arrive as `ComponentProgress`). An
-/// unaccepted license is one `Failed` (`LicenseNotAccepted`) for the server
-/// package, and nothing is downloaded. `accept`: the user accepted Frida's
-/// license with this click; it is recorded (through the components'
-/// license store) once the component list knows it, before the check.
+/// pipeline (its progress and failures arrive as `ComponentProgress`).
+/// Each package ends once, whatever happens (installed, failed or refused
+/// as already installing), so the window waits for one job: an install that
+/// can't begin (Frida not offered, the license not recorded or not
+/// accepted) is one `Failed` with the same error for each package, and
+/// nothing is downloaded. `accept`: the user accepted Frida's license with
+/// this click; it is recorded (through the components' license store) once
+/// the component list knows it, before the check.
 async fn install(core: &SharedCore, device: &str, accept: bool) -> Result<(), UserError> {
     let abi = supported(core, device)?;
     let paths: Vec<String> = TOOLS.iter().map(|t| frida_package_path(*t, abi)).collect();
+    let began = can_install(core, &paths, accept).await;
+    for path in paths {
+        let ended = match &began {
+            Ok(()) => crate::components::install(core, path.clone()),
+            Err(e) => Err(e.clone()),
+        };
+        if let Err(error) = ended {
+            core.emit(Event::ComponentProgress(ComponentEvent::Failed {
+                path,
+                error,
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the install can begin (Frida offered, its license recorded with
+/// `accept` and accepted), or why not.
+async fn can_install(core: &SharedCore, paths: &[String], accept: bool) -> Result<(), UserError> {
     let known = |m: &aemu_sdk::ComponentManager| {
         let offered = m.available(aemu_sdk::Channel::Canary);
         paths.iter().all(|p| offered.iter().any(|o| o.path == *p))
@@ -426,18 +451,13 @@ async fn install(core: &SharedCore, device: &str, accept: bool) -> Result<(), Us
                 .map(|l| (p.clone(), l.id.clone()))
         })
     };
-    if let Some((path, id)) = pending {
-        let error = UserError::for_component(&SdkError::LicenseNotAccepted { id }, &path);
-        core.emit(Event::ComponentProgress(ComponentEvent::Failed {
-            path,
-            error,
-        }));
-        return Ok(());
+    match pending {
+        Some((path, id)) => Err(UserError::for_component(
+            &SdkError::LicenseNotAccepted { id },
+            &path,
+        )),
+        None => Ok(()),
     }
-    for p in paths {
-        crate::components::install(core, p)?;
-    }
-    Ok(())
 }
 
 fn adb_failed(title: &str, e: aemu_adb::AdbError) -> UserError {

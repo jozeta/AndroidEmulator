@@ -637,9 +637,9 @@ fn edit_dialog(
     close
 }
 
-/// A license's full text in a fixed-height box that scrolls: read-only
-/// plain text, never markup (`salt` keeps its scroll place apart).
-pub fn license_box(ui: &mut Ui, text: &str, salt: &str, height: f32) {
+/// Plain text (a license, a trace call) in a fixed-height box that scrolls:
+/// read-only, never markup (`salt` keeps its scroll place apart).
+pub fn text_box(ui: &mut Ui, text: &str, salt: &str, height: f32) {
     let p = theme::palette_of(ui);
     egui::Frame::new()
         .fill(p.code)

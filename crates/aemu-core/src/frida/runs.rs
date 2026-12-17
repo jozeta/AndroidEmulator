@@ -67,7 +67,9 @@ const REPLACE_WAIT: Duration = Duration::from_secs(5);
 const END_STOPPED: &str = "Stopped";
 const END_APP_CLOSED: &str = "The app closed";
 const END_DEVICE_STOPPED: &str = "The device stopped";
-const COULDNT_START: &str = "Frida couldn't start";
+/// How the end text of a run that couldn't start begins (the UI shows
+/// such runs in red).
+pub const COULDNT_START: &str = "Frida couldn't start";
 /// Longest reason after [`COULDNT_START`] in an end text, in bytes.
 const END_REASON_MAX: usize = 1024;
 

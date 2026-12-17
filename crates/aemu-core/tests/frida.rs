@@ -285,13 +285,27 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
         };
         assert_eq!(error.title, "License not accepted");
         h.drain(Duration::from_millis(500));
-        // Nothing was downloaded or installed, and only one failure came.
-        let failed = h
+        // Nothing was downloaded or installed, and each package ended once
+        // (the window waits for both), with the same error.
+        let failed: Vec<(&str, &str)> = h
             .seen
             .iter()
-            .filter(|e| matches!(e, Event::ComponentProgress(ComponentEvent::Failed { .. })))
-            .count();
-        assert_eq!(failed, 1, "{:#?}", h.seen);
+            .filter_map(|e| match e {
+                Event::ComponentProgress(ComponentEvent::Failed { path, error }) => {
+                    Some((path.as_str(), error.title.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                ("frida;server;android-arm64", "License not accepted"),
+                ("frida;inject;android-arm64", "License not accepted"),
+            ],
+            "{:#?}",
+            h.seen
+        );
         assert!(!h.seen.iter().any(|e| matches!(
             e,
             Event::ComponentProgress(
@@ -355,6 +369,39 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
             };
             Box::pin(async move { Ok(repo) })
         }
+    }
+
+    #[test]
+    fn install_that_cannot_begin_ends_each_package() {
+        let mut h = Harness::new();
+        let id = h.create_kind("Phone", DeviceKind::Research);
+        let mut opts = h.options(RUN_FOREVER);
+        // No source offers Frida.
+        opts.sources = Some(vec![]);
+        h.start(opts);
+        h.send(Command::Frida(FridaCommand::Install { device: id.clone() }));
+        h.wait_for("the second package's end", |e| {
+            matches!(e, Event::ComponentProgress(ComponentEvent::Failed { path, .. })
+                if path == "frida;inject;android-arm64")
+        });
+        let failed: Vec<(&str, &str)> = h
+            .seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::ComponentProgress(ComponentEvent::Failed { path, error }) => {
+                    Some((path.as_str(), error.title.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        let title = "Frida isn't offered for this device";
+        assert_eq!(
+            failed,
+            [
+                ("frida;server;android-arm64", title),
+                ("frida;inject;android-arm64", title),
+            ]
+        );
     }
 
     #[test]

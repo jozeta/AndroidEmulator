@@ -251,8 +251,11 @@ again in a moment.
 you can scroll; **Accept and download** unlocks after a short moment, and **Cancel** closes it without
 downloading anything. Accepting records the license like the Android licenses, then downloads Frida's
 server and inject tool for the device's ABI from Frida's GitHub releases (frida.re), checks each
-against its pinned size and SHA-256 before it is unpacked, and shows the progress in the tab. The
-status line then says "Frida 17.32.1 downloaded". Nothing is put on the device until you use it.
+against its pinned size and SHA-256 before it is unpacked, and shows the progress in the tab
+("Downloading Frida…" until both have ended; the button stays away meanwhile). The status line then
+says "Frida 17.32.1 downloaded". Nothing is put on the device until you use it. The tab's sections
+(Frida, Server, Apps, Runs) fold away with a click on their titles, and the trace view below keeps
+its pager and the selected call on screen in a short window.
 
 **Run Frida's server.** In the **Frida** tab's **Server** section turn on **Run the server**. The app
 copies the server to the device (root-owned, checked by hash), starts it on a random port on the
@@ -279,7 +282,8 @@ calls, what was dropped over the rate or size limits ("3 dropped (2 lines too lo
 errors (the latest is in the row's details). The **trace view** below lists the calls: time, preset,
 API, arguments and return value, 500 rows a page with **Previous** and **Next**; a thin accent line
 above it shows while runs are active. Type in the filter to keep the calls whose API, arguments or
-return value contain the text (any case). Click a call to see it in full as plain text. Each device
+return value contain the text (any case); a long trace says "Filtering…" while it is checked, and
+calls that arrive later are checked as they come. Click a call to see it in full as plain text. Each device
 keeps its last 8 traces (20,000 calls each) until the app quits. **Save session…** in the Traffic
 tab offers **Include Frida traces (N)**, ticked by default, to save them with the traffic (as
 recorded: arguments may hold secrets); a session you open shows its traces in the trace view under

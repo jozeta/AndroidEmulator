@@ -11,12 +11,13 @@
 use super::listnav::ListNav;
 use super::table::{self, Col, Spec, mono};
 use crate::widgets::{muted, truncate};
-use aemu_core::{Preset, TraceEvent, TraceMeta, TraceStore, sanitize_line, trace_query};
+use aemu_core::{Preset, TraceEvent, TraceMeta, TraceStore, sanitize_line};
 use egui::{ComboBox, Id, Label, RichText, TextEdit, Ui, vec2};
 
 /// Calls in one page of the table.
 pub const PAGE_ROWS: usize = 500;
-/// Calls read at a time while filtering.
+/// Calls read and checked in one frame while filtering (a new filter is
+/// checked over several frames, "Filtering…" meanwhile).
 const SCAN_CHUNK: usize = 2000;
 /// Least time between two reads of a trace that is still growing.
 const REFRESH_EVERY: f64 = 0.25;
@@ -26,8 +27,14 @@ const CELL_CHARS: usize = 200;
 const DETAIL_CHARS: usize = 4096;
 /// Longest filter, in characters.
 const FILTER_CHARS: usize = 200;
-/// Height of the selected call's text.
+/// Height of the selected call's text, where there is room.
 const DETAIL_HEIGHT: f32 = 140.0;
+/// The least height of the selected call's text and of the table.
+const DETAIL_MIN: f32 = 56.0;
+const TABLE_MIN: f32 = 72.0;
+/// The least height the trace view needs: its controls, the pager, a few
+/// rows and the selected call (the tab keeps this much for it).
+pub const VIEW_MIN: f32 = 320.0;
 
 /// No trace to show yet.
 pub const NO_TRACES: &str = "No traces yet. Trace an app to record its API calls here.";
@@ -89,6 +96,27 @@ struct Fetched {
     from_file: Option<String>,
 }
 
+/// A filtered trace: which of its calls match. Each call is read and
+/// checked once per filter; a trace only grows, so a running one is checked
+/// from where the last check ended.
+#[derive(Debug)]
+struct Scan {
+    key: TraceKey,
+    from_file: Option<String>,
+    /// The filter as typed (trimmed).
+    filter: String,
+    /// The filter lowercased, once.
+    needle: Vec<char>,
+    /// Calls checked so far, from the trace's start.
+    scanned: usize,
+    /// The indices of the calls that match, in order.
+    found: Vec<usize>,
+    /// The whole trace (as it was) has been checked once.
+    caught_up: bool,
+    /// The page the rows were collected for.
+    page: usize,
+}
+
 /// The trace view's state (kept while the panel is closed).
 #[derive(Debug, Default)]
 pub struct TraceView {
@@ -102,6 +130,8 @@ pub struct TraceView {
     matches: usize,
     fetched: Option<Fetched>,
     fetched_at: f64,
+    /// The filtered trace's matches (`None` without a filter).
+    scan: Option<Scan>,
     nav: ListNav,
 }
 
@@ -219,19 +249,19 @@ impl TraceView {
         }
     }
 
-    /// Reads the page again when the trace, the filter or the page changed,
-    /// or (at most every [`REFRESH_EVERY`]) when the trace grew. Returns
-    /// whether a read is still due (the caller asks for a pass).
+    /// Brings the rows up to date: reads the page again when the trace, the
+    /// filter or the page changed, or (at most every [`REFRESH_EVERY`]) when
+    /// the trace grew. With a filter, only calls not checked yet are read,
+    /// at most [`SCAN_CHUNK`] a frame. Returns when to look again, if a read
+    /// is still due.
     fn refresh(
         &mut self,
         source: &dyn TraceSource,
         device: &str,
         meta: &TraceMeta,
         now: f64,
-    ) -> bool {
-        let Some(key) = self.selected.clone() else {
-            return false;
-        };
+    ) -> Option<f64> {
+        let key = self.selected.clone()?;
         let want = Fetched {
             key: key.clone(),
             filter: self.filter.trim().to_owned(),
@@ -239,48 +269,78 @@ impl TraceView {
             events: meta.events,
             from_file: meta.from_file.clone(),
         };
-        if self.fetched.as_ref() == Some(&want) {
-            return false;
+        let caught_up = self.scan.as_ref().is_none_or(|s| s.caught_up);
+        if self.fetched.as_ref() == Some(&want) && caught_up {
+            return None;
         }
         let same_view = self
             .fetched
             .as_ref()
             .is_some_and(|f| f.key == want.key && f.filter == want.filter && f.page == want.page);
-        if same_view && now - self.fetched_at < REFRESH_EVERY {
-            return true;
+        let waited = now - self.fetched_at;
+        // A trace that only grew is read again now and then, not every frame.
+        if same_view && caught_up && waited < REFRESH_EVERY {
+            return Some(REFRESH_EVERY - waited);
         }
         let read = |from: usize, n: usize| match &key {
             TraceKey::Device(name) => source.page(device, name, from, n),
             TraceKey::Loaded(name) => source.loaded_page(name, from, n),
         };
+        let mut again = None;
         if want.filter.is_empty() {
+            self.scan = None;
             self.rows = read(self.page * PAGE_ROWS, PAGE_ROWS);
             self.matches = usize::try_from(meta.events).unwrap_or(usize::MAX);
         } else {
-            let skip = self.page * PAGE_ROWS;
-            let mut rows = Vec::new();
-            let mut found = 0usize;
-            let mut from = 0usize;
-            loop {
-                let chunk = read(from, SCAN_CHUNK);
-                if chunk.is_empty() {
-                    break;
-                }
-                from += chunk.len();
-                for e in chunk {
-                    if trace_query(&e, &want.filter) {
-                        if found >= skip && rows.len() < PAGE_ROWS {
-                            rows.push(e);
+            let fresh = self.scan.as_ref().is_none_or(|s| {
+                s.key != want.key || s.filter != want.filter || s.from_file != want.from_file
+            });
+            if fresh {
+                self.scan = Some(Scan {
+                    key: key.clone(),
+                    from_file: want.from_file.clone(),
+                    filter: want.filter.clone(),
+                    needle: needle(&want.filter),
+                    scanned: 0,
+                    found: Vec::new(),
+                    caught_up: false,
+                    page: self.page,
+                });
+                self.rows.clear();
+            }
+            let scan = self.scan.as_mut()?;
+            if scan.page != self.page {
+                scan.page = self.page;
+                self.rows = page_of(&read, &scan.found, self.page * PAGE_ROWS);
+            }
+            let total = usize::try_from(meta.events)
+                .unwrap_or(usize::MAX)
+                .min(aemu_core::MAX_TRACE_EVENTS);
+            if scan.scanned < total {
+                let from = scan.scanned;
+                let chunk = read(from, SCAN_CHUNK.min(total - from));
+                let got = chunk.len();
+                let first = self.page * PAGE_ROWS;
+                for (i, e) in chunk.into_iter().enumerate() {
+                    if matches(&e, &scan.needle) {
+                        let n = scan.found.len();
+                        if n >= first && self.rows.len() < PAGE_ROWS {
+                            self.rows.push(e);
                         }
-                        found += 1;
+                        scan.found.push(from + i);
                     }
                 }
-                if from >= aemu_core::MAX_TRACE_EVENTS {
-                    break;
+                scan.scanned = from + got;
+                // A short read: the trace is gone or smaller than it said.
+                if got == 0 || scan.scanned >= total {
+                    scan.caught_up = true;
+                } else {
+                    again = Some(0.0);
                 }
+            } else {
+                scan.caught_up = true;
             }
-            self.rows = rows;
-            self.matches = found;
+            self.matches = scan.found.len();
         }
         if !same_view {
             self.nav = ListNav::default();
@@ -292,11 +352,11 @@ impl TraceView {
         self.fetched_at = now;
         // A page past the end (the filter narrowed it): back to the last.
         let pages = self.matches.div_ceil(PAGE_ROWS).max(1);
-        if self.page >= pages {
+        if self.page >= pages && again.is_none() {
             self.page = pages - 1;
-            return true;
+            return Some(0.0);
         }
-        false
+        again
     }
 
     /// The view: the trace choice, the filter, the table, the pages and the
@@ -323,15 +383,24 @@ impl TraceView {
                 self.page = 0;
             }
         });
-        if self.refresh(source, id, &meta, now) {
+        if let Some(after) = self.refresh(source, id, &meta, now) {
             ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(REFRESH_EVERY));
+                .request_repaint_after(std::time::Duration::from_secs_f64(after));
         }
-        self.table(ui, id);
-        self.pager(ui);
-        if let Some(e) = self.selected_row().cloned() {
+        // The pager above the table and the selected call below it, both in
+        // the view's own height: the table takes what is left.
+        self.pager(ui, &meta);
+        let selected = self.selected_row().cloned();
+        let rest = ui.available_height();
+        let detail = selected
+            .as_ref()
+            .map_or(0.0, |_| (rest * 0.4).clamp(DETAIL_MIN, DETAIL_HEIGHT));
+        // The detail box's frame and the space above it.
+        let framing = if selected.is_some() { 24.0 } else { 0.0 };
+        self.table(ui, id, (rest - detail - framing).max(TABLE_MIN));
+        if let Some(e) = selected {
             ui.add_space(4.0);
-            crate::dialogs::license_box(ui, &detail_text(&e), "frida-trace-detail", DETAIL_HEIGHT);
+            crate::dialogs::text_box(ui, &detail_text(&e), "frida-trace-detail", detail);
         }
     }
 
@@ -406,7 +475,7 @@ impl TraceView {
         }
     }
 
-    fn table(&mut self, ui: &mut Ui, id: &str) {
+    fn table(&mut self, ui: &mut Ui, id: &str, height: f32) {
         let fit = table::fit(ui, &COLUMNS);
         let spec = Spec {
             id: Id::unique(("frida-trace-table", id)),
@@ -419,13 +488,6 @@ impl TraceView {
             scroll_bottom: false,
             scroll_row: None,
         };
-        let below = 32.0
-            + if self.selected_row().is_some() {
-                DETAIL_HEIGHT + 30.0
-            } else {
-                0.0
-            };
-        let height = (ui.available_height() - below).max(120.0);
         let rows = &self.rows;
         let mut nav = std::mem::take(&mut self.nav);
         let out = ui
@@ -472,11 +534,21 @@ impl TraceView {
     }
 
     /// Which calls show, and the way to the other pages.
-    fn pager(&mut self, ui: &mut Ui) {
+    fn pager(&mut self, ui: &mut Ui, meta: &TraceMeta) {
         let total = self.matches;
         let filtered = !self.filter.trim().is_empty();
+        let checking = self
+            .scan
+            .as_ref()
+            .filter(|s| !s.caught_up)
+            .map(|s| s.scanned);
         ui.horizontal(|ui| {
-            let text = if total == 0 {
+            let text = if let Some(scanned) = checking {
+                format!(
+                    "Filtering… {scanned} of {} calls checked, {total} match so far",
+                    meta.events
+                )
+            } else if total == 0 {
                 if filtered {
                     "No calls match the filter".to_owned()
                 } else {
@@ -508,6 +580,71 @@ impl TraceView {
     }
 }
 
+/// The calls of one page of a filtered trace: the matches from the
+/// `first`th on, read in chunks between the first and the last of them
+/// (only when the page changes).
+fn page_of(
+    read: &dyn Fn(usize, usize) -> Vec<TraceEvent>,
+    found: &[usize],
+    first: usize,
+) -> Vec<TraceEvent> {
+    let wanted = found.get(first..).unwrap_or_default();
+    let wanted = wanted.get(..PAGE_ROWS).unwrap_or(wanted);
+    let (Some(&low), Some(&high)) = (wanted.first(), wanted.last()) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::with_capacity(wanted.len());
+    let mut next = wanted.iter().copied().peekable();
+    let mut from = low;
+    while from <= high {
+        let chunk = read(from, SCAN_CHUNK.min(high + 1 - from));
+        let got = chunk.len();
+        for (i, e) in chunk.into_iter().enumerate() {
+            if next.peek() == Some(&(from + i)) {
+                rows.push(e);
+                next.next();
+            }
+        }
+        if got == 0 {
+            break;
+        }
+        from += got;
+    }
+    rows
+}
+
+/// A filter as [`matches`] wants it: lowercased once.
+fn needle(filter: &str) -> Vec<char> {
+    filter.to_lowercase().chars().collect()
+}
+
+/// Whether `hay` contains `needle` (lowercased) in any case, without
+/// allocating.
+fn contains_folded(hay: &str, needle: &[char]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut rest = hay.chars();
+    loop {
+        let mut folded = rest.clone().flat_map(char::to_lowercase);
+        if needle.iter().all(|n| folded.next() == Some(*n)) {
+            return true;
+        }
+        if rest.next().is_none() {
+            return false;
+        }
+    }
+}
+
+/// Whether a call passes the filter (as `aemu_core::trace_query` decides,
+/// with the filter lowercased once): its API, an argument or its return
+/// value contains it, in any case.
+fn matches(e: &TraceEvent, needle: &[char]) -> bool {
+    contains_folded(&e.api, needle)
+        || e.args.iter().any(|a| contains_folded(a, needle))
+        || e.ret.as_deref().is_some_and(|r| contains_folded(r, needle))
+}
+
 /// "From <file>" for a session's traces.
 pub fn from_file(file: &str) -> String {
     format!("From {}", plain(file, 120))
@@ -526,6 +663,8 @@ pub mod testing {
         /// `(meta, calls)` of the device's traces.
         pub device: Mutex<Vec<(TraceMeta, Vec<TraceEvent>)>>,
         pub loaded: Mutex<Vec<(TraceMeta, Vec<TraceEvent>)>>,
+        /// Every page read: where it began and how many calls it gave.
+        pub reads: Mutex<Vec<(usize, usize)>>,
     }
 
     fn page(
@@ -551,7 +690,9 @@ pub mod testing {
                 .collect()
         }
         fn page(&self, _device: &str, name: &str, from: usize, n: usize) -> Vec<TraceEvent> {
-            page(&self.device.lock().unwrap(), name, from, n)
+            let got = page(&self.device.lock().unwrap(), name, from, n);
+            self.reads.lock().unwrap().push((from, got.len()));
+            got
         }
         fn loaded(&self) -> Vec<TraceMeta> {
             self.loaded
@@ -562,7 +703,9 @@ pub mod testing {
                 .collect()
         }
         fn loaded_page(&self, name: &str, from: usize, n: usize) -> Vec<TraceEvent> {
-            page(&self.loaded.lock().unwrap(), name, from, n)
+            let got = page(&self.loaded.lock().unwrap(), name, from, n);
+            self.reads.lock().unwrap().push((from, got.len()));
+            got
         }
     }
 
@@ -668,11 +811,8 @@ mod tests {
         );
         let ctx = egui::Context::default();
         let mut v = TraceView::default();
+        pass(&ctx, &mut v, &src, vec![], 1.0);
         let shown = pass(&ctx, &mut v, &src, vec![], 1.0);
-        let shown = {
-            let _ = shown;
-            pass(&ctx, &mut v, &src, vec![], 1.0)
-        };
         let all: Vec<&str> = shown.iter().map(|(t, _)| t.as_str()).collect();
         assert!(
             all.iter()
@@ -846,5 +986,117 @@ mod tests {
             shown.iter().any(|(t, _)| t == "501–1000 of 1201 calls"),
             "{shown:?}"
         );
+    }
+
+    /// `n` calls; every `every`th has "Login" in its argument.
+    fn calls_with_login(n: usize, every: usize) -> Vec<TraceEvent> {
+        (0..n)
+            .map(|i| {
+                let arg = if i % every == 0 { "user=Login" } else { "x" };
+                call(&format!("a.B.m{i}"), &[arg], None)
+            })
+            .collect()
+    }
+
+    fn calls_read(src: &FakeTraces) -> usize {
+        src.reads.lock().unwrap().iter().map(|r| r.1).sum()
+    }
+
+    #[test]
+    fn filter_scans_only_new_events_while_running() {
+        let src = FakeTraces::with_device("t1", calls_with_login(3000, 2));
+        let ctx = egui::Context::default();
+        let mut v = TraceView {
+            filter: "login".into(),
+            ..TraceView::default()
+        };
+        for _ in 0..4 {
+            pass(&ctx, &mut v, &src, vec![], 1.0);
+        }
+        let shown = pass(&ctx, &mut v, &src, vec![], 1.0);
+        assert!(
+            shown
+                .iter()
+                .any(|(t, _)| t == "1–500 of 1500 matching calls"),
+            "{shown:?}"
+        );
+        // The run records 10 more calls: only those are read and checked.
+        src.reads.lock().unwrap().clear();
+        {
+            let mut d = src.device.lock().unwrap();
+            for i in 0..10 {
+                d[0].1.push(call(&format!("a.B.new{i}"), &["LOGIN"], None));
+            }
+            d[0].0.events += 10;
+        }
+        let shown = pass(&ctx, &mut v, &src, vec![], 1.5);
+        let reads = src.reads.lock().unwrap().clone();
+        assert!(
+            !reads.is_empty() && reads.iter().all(|(from, _)| *from >= 3000),
+            "{reads:?}"
+        );
+        assert_eq!(calls_read(&src), 10, "{reads:?}");
+        assert!(
+            shown
+                .iter()
+                .any(|(t, _)| t == "1–500 of 1510 matching calls"),
+            "{shown:?}"
+        );
+        // The rows on screen are still page one's.
+        assert_eq!(v.rows().len(), PAGE_ROWS);
+        assert_eq!(v.rows().first().map(|e| e.api.as_str()), Some("a.B.m0"));
+    }
+
+    #[test]
+    fn filter_change_rescans_once() {
+        let src = FakeTraces::with_device("t1", calls_with_login(5000, 10));
+        let ctx = egui::Context::default();
+        let mut v = TraceView::default();
+        pass(&ctx, &mut v, &src, vec![], 1.0);
+        src.reads.lock().unwrap().clear();
+        // A new filter: the trace is checked over a few frames, and says so.
+        v.filter = "login".into();
+        let shown = pass(&ctx, &mut v, &src, vec![], 1.0);
+        assert!(
+            shown.iter().any(|(t, _)| t.starts_with("Filtering…")),
+            "{shown:?}"
+        );
+        for _ in 0..5 {
+            pass(&ctx, &mut v, &src, vec![], 1.0);
+        }
+        let shown = pass(&ctx, &mut v, &src, vec![], 1.0);
+        assert_eq!(calls_read(&src), 5000);
+        assert!(
+            shown
+                .iter()
+                .any(|(t, _)| t == "1–500 of 500 matching calls"),
+            "{shown:?}"
+        );
+        assert!(!shown.iter().any(|(t, _)| t.starts_with("Filtering…")));
+        // Nothing changed: nothing is read again.
+        src.reads.lock().unwrap().clear();
+        for now in [2.0, 3.0, 4.0] {
+            pass(&ctx, &mut v, &src, vec![], now);
+        }
+        assert!(src.reads.lock().unwrap().is_empty());
+        // Another filter: one more scan, once.
+        v.filter = "m4999".into();
+        for _ in 0..6 {
+            pass(&ctx, &mut v, &src, vec![], 5.0);
+        }
+        assert_eq!(calls_read(&src), 5000);
+        assert_eq!(v.rows().len(), 1);
+    }
+
+    #[test]
+    fn folded_search_agrees_with_the_core_filter() {
+        let e = call("Okhttp3.Call", &["ÅSA=Ü", "x"], Some("RET"));
+        for text in ["okhttp", "åsa=ü", "ret", "CALL", "nope", "x", "a=ü"] {
+            assert_eq!(
+                matches(&e, &needle(text)),
+                aemu_core::trace_query(&e, text),
+                "{text}"
+            );
+        }
     }
 }
