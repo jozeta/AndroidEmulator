@@ -1256,7 +1256,7 @@ fn report_secret(text: &str) -> bool {
 
 /// `text` as a Markdown code span: control characters dropped, backticks
 /// made quotes, `|` escaped (for table cells), at most `max` characters.
-fn md_code(text: &str, max: usize) -> String {
+pub(crate) fn md_code(text: &str, max: usize) -> String {
     let mut out = String::from("`");
     for c in text.chars().filter(|c| !c.is_control()).take(max) {
         match c {

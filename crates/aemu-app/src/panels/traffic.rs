@@ -9,6 +9,7 @@
 
 use super::capture::CaptureView;
 use super::certs::{CertSection, DeviceFacts};
+use super::endpoints::{EndpointsAction, EndpointsView};
 use super::findings::{FindingsAction, FindingsView};
 use super::inspector::{
     CRED_FOUND, CRED_UNCHECKED, CredAction, CredChoice, CredDialog, GONE, Inspector, QUIC_LABEL,
@@ -26,14 +27,14 @@ use crate::pickers::Pick;
 use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
     BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
-    DeviceKind, Event, FINDINGS_SAVE_FAILED, FindingKind, FindingTag, FindingsSnapshot, FlowFacts,
-    FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary, HAR_EXPORT_FAILED,
-    HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand, InterceptSettings,
-    MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings, Origin, ProxyCommand, QUIC_NEEDS_ROOT,
-    QueryError, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION, SESSION_OPEN_FAILED,
-    SESSION_SAVE_FAILED, SearchSnapshot, Side, SortKey, TrafficPrefs, Transport, UserError,
-    flow_kind, flow_token, flows_credential_check, has_secret, query_tokens, sanitize_line,
-    sort_flows, tls_rejected_label, to_curl_checked,
+    DeviceKind, ENDPOINTS_SAVE_FAILED, Event, FINDINGS_SAVE_FAILED, FindingKind, FindingTag,
+    FindingsSnapshot, FlowFacts, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary,
+    HAR_EXPORT_FAILED, HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand,
+    InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings, Origin, ProxyCommand,
+    QUIC_NEEDS_ROOT, QueryError, SAVED_ENDPOINTS, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT,
+    SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, SearchSnapshot, Side, SortKey,
+    TrafficPrefs, Transport, UserError, flow_kind, flow_token, flows_credential_check, has_secret,
+    query_tokens, sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -618,7 +619,7 @@ fn columns_menu(ui: &mut Ui, on: &[usize]) -> Option<ColAction> {
 /// The views of the Traffic tab (the strip at its top). Only those in
 /// [`TrafficMode::SHOWN`] are offered; the others come with their tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // Map and the rest come with their tasks.
+#[allow(dead_code)] // Timeline and Compare come with their tasks.
 pub enum TrafficMode {
     #[default]
     Flows,
@@ -632,11 +633,12 @@ pub enum TrafficMode {
 
 impl TrafficMode {
     /// The views the strip offers.
-    pub const SHOWN: [TrafficMode; 4] = [
+    pub const SHOWN: [TrafficMode; 5] = [
         TrafficMode::Flows,
         TrafficMode::Intercept,
         TrafficMode::Repeater,
         TrafficMode::Findings,
+        TrafficMode::Map,
     ];
 
     /// The strip's label.
@@ -659,6 +661,7 @@ impl TrafficMode {
             TrafficMode::Intercept => "Paused requests, to edit, forward or drop",
             TrafficMode::Repeater => "Edit requests and send them again",
             TrafficMode::Findings => "What passive checks found, by kind and app",
+            TrafficMode::Map => "The endpoints seen, by app, host, path and method",
             _ => "",
         }
     }
@@ -730,6 +733,7 @@ enum Awaiting {
     SaveSession,
     OpenSession,
     Findings,
+    Endpoints,
 }
 
 /// An entry of a row's context menu.
@@ -875,6 +879,8 @@ pub struct TrafficView {
     findings_seq: u64,
     /// The Findings view.
     findings_view: FindingsView,
+    /// The Map view.
+    endpoints_view: EndpointsView,
 }
 
 /// What the table knows from the core: the body search (a row whose
@@ -1030,6 +1036,7 @@ impl Default for TrafficView {
             findings_stale: true,
             findings_seq: 0,
             findings_view: FindingsView::default(),
+            endpoints_view: EndpointsView::default(),
         }
     }
 }
@@ -2248,6 +2255,7 @@ impl TrafficView {
             Pick::SaveSession { .. } => Awaiting::SaveSession,
             Pick::OpenSession => Awaiting::OpenSession,
             Pick::SaveFindings { .. } => Awaiting::Findings,
+            Pick::SaveEndpoints { .. } => Awaiting::Endpoints,
             _ => return,
         };
         self.awaiting = None;
@@ -2292,6 +2300,12 @@ impl TrafficView {
                 self.say(true, saved_line(what, path));
             }
             (Awaiting::Findings, Event::Error(e)) if e.title == FINDINGS_SAVE_FAILED => {
+                self.say(false, error_line(e));
+            }
+            (Awaiting::Endpoints, Event::Saved { what, path }) if what == SAVED_ENDPOINTS => {
+                self.say(true, saved_line(what, path));
+            }
+            (Awaiting::Endpoints, Event::Error(e)) if e.title == ENDPOINTS_SAVE_FAILED => {
                 self.say(false, error_line(e));
             }
             _ => return,
@@ -2360,6 +2374,14 @@ impl TrafficView {
                 self.session_banner(ui, out);
             }
             self.findings_ui(ui, id);
+            self.hand_off(ui, pick);
+            return;
+        }
+        if self.mode == TrafficMode::Map {
+            if read_only {
+                self.session_banner(ui, out);
+            }
+            self.endpoints_ui(ui, id);
             self.hand_off(ui, pick);
             return;
         }
@@ -2584,6 +2606,62 @@ impl TrafficView {
                         device: device.map(str::to_owned),
                     });
                 }
+            }
+            None => {}
+        }
+    }
+
+    /// The Map view: the endpoints of the store shown, this device's flows
+    /// or every device's. Built at most once a second.
+    fn endpoints_ui(&mut self, ui: &mut Ui, id: &str) {
+        if let Some((ok, text)) = &self.action {
+            let p = crate::theme::palette_of(ui);
+            let color = if *ok { p.muted } else { p.bad_text };
+            ui.add(Label::new(RichText::new(text.as_str()).color(color)).wrap());
+        }
+        let device = (!self.all_devices).then_some(id);
+        let snap = self.current_findings().cloned();
+        let now = Instant::now();
+        let data = self
+            .version
+            .wrapping_mul(1_000_003)
+            .wrapping_add(self.findings_seq);
+        let rows = &self.rows;
+        let (map, stale) =
+            self.endpoints_view
+                .map(now, (id.to_owned(), self.all_devices), data, || {
+                    aemu_core::build_map_where(
+                        rows,
+                        &|r| device.is_none_or(|d| r.device == d),
+                        &|flow| {
+                            snap.as_ref()
+                                .and_then(|s| s.by_flow.get(&flow))
+                                .map_or(0, Vec::len)
+                        },
+                    )
+                });
+        if stale {
+            ui.ctx()
+                .request_repaint_after(self.endpoints_view.wait(now));
+        }
+        let mut every = self.all_devices;
+        let action = self.endpoints_view.ui(ui, id, &map, &mut every);
+        self.all_devices = every;
+        match action {
+            Some(EndpointsAction::Filter(query)) => {
+                self.set_query(&query);
+                self.set_mode(TrafficMode::Flows);
+            }
+            Some(EndpointsAction::Copy(text)) => {
+                self.copy = Some(text);
+                self.say(true, "Endpoint list copied");
+            }
+            Some(EndpointsAction::SaveMarkdown) => {
+                self.action = None;
+                self.pick = Some(Pick::SaveEndpoints {
+                    epoch: self.store_epoch,
+                    device: device.map(str::to_owned),
+                });
             }
             None => {}
         }
@@ -4858,7 +4936,8 @@ mod tests {
                 TrafficMode::Flows,
                 TrafficMode::Intercept,
                 TrafficMode::Repeater,
-                TrafficMode::Findings
+                TrafficMode::Findings,
+                TrafficMode::Map
             ]
         );
     }

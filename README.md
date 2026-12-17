@@ -453,7 +453,7 @@ export, copy or save did, or why it failed, shows right under these buttons.
 
 **Pause and edit requests (Intercept).** The strip at the top of the Traffic tab switches between
 **Flows** (the table), **Intercept** (with the number waiting, such as "Intercept · 3") and
-**Repeater** and **Findings** (see below). In the
+**Repeater**, **Findings** and **Map** (see below). In the
 Intercept view switch **Intercept** on (the device must be running, and only traffic through the
 proxy can be paused): matching requests then wait in the queue instead of going on, each row saying
 what it is, the app and when it goes on by itself ("→ GET host/path · app · forwards in 1:32", a
@@ -603,6 +603,21 @@ most severe). The checks, their `finding:` names and severities:
 
 Browser-only headers (CSP, X-Frame-Options) aren't checked. The findings start over when the traffic
 is cleared or another session is shown.
+
+**Map an app's endpoints (Endpoint map).** The **Map** view in the strip at the top of the Traffic tab
+groups the traffic shown by app, then host, then path template, then method. A path segment that is
+all digits, a UUID, hex of 16 or more characters, or a token of 20 or more characters mixing letters
+and digits becomes `{id}` (so `/users/42` and `/users/43` are one endpoint, `/users/{id}`), and the
+query is left out. Each method shows its number of flows, its status classes (2xx, 4xx, ...), how
+many flows ended in an error and, as `⚑ n`, how many findings those flows have (counted only while
+the findings are of the traffic shown). Click a method to see its flows in the Flows view (the filter
+becomes `package:` `host:` `method:` and `path:` up to the first `{id}`). **All devices** widens the
+map from this device's flows to every device's. **Copy list** puts the map on the clipboard as an
+indented plain list and **Save as Markdown...** writes it as a file (a heading per app and host, one
+bullet per method; every name is a code span, so a hostile host or path can't inject a link or HTML).
+The map is rebuilt at most once a second. It keeps at most 2,000 hosts and 20,000 path templates (the
+busiest) and says "N more not shown" for the rest; the view draws at most 300 templates per host,
+while the list and the Markdown have them all.
 
 **Send traffic to Burp, mitmproxy or HTTP Toolkit.** Open **Settings** in the library footer and, under
 **Proxy**, choose the tool as the upstream proxy (Burp Suite and mitmproxy listen on

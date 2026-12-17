@@ -17,6 +17,7 @@ mod commands;
 mod components;
 mod content;
 mod devices;
+mod endpoints;
 mod findings;
 mod flowquery;
 mod flowsearch;
@@ -85,6 +86,10 @@ pub use certs::{CERT_CHECK_FAILED, CertCommand, IdentityView, identity_for};
 pub use chrome_fix::{CHROME_FIX_FOREIGN, CHROME_FIX_NEEDS_ROOT, CHROME_FIX_RESTART};
 pub use commands::Command;
 pub use content::Content;
+pub use endpoints::{
+    AppNode, EndpointMap, HostNode, MAX_HOSTS, MAX_TEMPLATES, MethodNode, PathNode, build_map,
+    build_map_where, is_id_segment, map_list, map_markdown, method_facts, template_path,
+};
 pub use findings::{
     Finding, FindingKind, FindingsSnapshot, MAX_FINDINGS_PER_FLOW, REPORT_GROUP_FLOWS, Severity,
     Where, findings_report,
@@ -105,10 +110,11 @@ pub use logquery::{
     TokenMeaning, log_query_help, parse_log_time_ms, query_tokens, token_meaning,
 };
 pub use proxy::{
-    CREDENTIALS_LEFT_OUT, DECODE_FAILED, FINDINGS_SAVE_FAILED, HAR_EXPORT_FAILED, HarCredentials,
-    HostIsolation, ProxyCommand, QUIC_NEEDS_ROOT, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT,
-    SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, TRAFFIC_CHANGED_EXPORT,
-    TRAFFIC_CHANGED_SAVE, is_our_proxy_value,
+    CREDENTIALS_LEFT_OUT, DECODE_FAILED, ENDPOINTS_SAVE_FAILED, FINDINGS_SAVE_FAILED,
+    HAR_EXPORT_FAILED, HarCredentials, HostIsolation, ProxyCommand, QUIC_NEEDS_ROOT,
+    SAVED_ENDPOINTS, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION,
+    SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, TRAFFIC_CHANGED_EXPORT, TRAFFIC_CHANGED_SAVE,
+    is_our_proxy_value,
 };
 pub use repeater::{
     BodyDecoding, CUT_NOT_DECODED, MAX_REPEATER_BODY, MAX_WINDOW_SENDS, MIN_SEND_GAP,

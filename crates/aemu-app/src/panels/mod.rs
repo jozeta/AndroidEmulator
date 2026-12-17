@@ -18,6 +18,7 @@ pub mod certs;
 pub mod clipboard;
 pub mod context;
 pub mod database;
+pub mod endpoints;
 pub mod files;
 pub mod find;
 pub mod findings;

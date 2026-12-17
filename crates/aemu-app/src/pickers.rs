@@ -31,6 +31,9 @@ pub enum Pick {
     /// Where to save the findings report of the store at `epoch` (the
     /// findings' epoch), for `device`'s flows or every device's.
     SaveFindings { epoch: u64, device: Option<String> },
+    /// Where to save the endpoint map of the store at `epoch`, for
+    /// `device`'s flows or every device's.
+    SaveEndpoints { epoch: u64, device: Option<String> },
 }
 
 impl Pick {
@@ -42,6 +45,7 @@ impl Pick {
                 | Pick::SaveSession { .. }
                 | Pick::OpenSession
                 | Pick::SaveFindings { .. }
+                | Pick::SaveEndpoints { .. }
         )
     }
 }
@@ -77,6 +81,12 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .set_title("Save findings report")
             .add_filter("Markdown", &["md"])
             .set_file_name("findings.md")
+            .save_file()
+            .map(|p| vec![p]),
+        Pick::SaveEndpoints { .. } => dialog
+            .set_title("Save endpoint map")
+            .add_filter("Markdown", &["md"])
+            .set_file_name("endpoints.md")
             .save_file()
             .map(|p| vec![p]),
     };
@@ -152,6 +162,17 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
             .take(1)
             .map(|dest| {
                 Command::Proxy(ProxyCommand::ExportFindings {
+                    epoch: *epoch,
+                    device: device.clone(),
+                    dest,
+                })
+            })
+            .collect(),
+        Pick::SaveEndpoints { epoch, device } => paths
+            .into_iter()
+            .take(1)
+            .map(|dest| {
+                Command::Proxy(ProxyCommand::ExportEndpoints {
                     epoch: *epoch,
                     device: device.clone(),
                     dest,

@@ -435,6 +435,7 @@ impl ViewState {
                     || what == aemu_core::SAVED_HAR_LEFT_OUT
                     || what == aemu_core::SAVED_SESSION
                     || what == aemu_core::SAVED_FINDINGS
+                    || what == aemu_core::SAVED_ENDPOINTS
                 {
                     self.window_events
                         .push(WindowEvent::Traffic(Event::Saved { what, path }));
@@ -448,6 +449,7 @@ impl ViewState {
                 if e.title == aemu_core::SESSION_SAVE_FAILED
                     || e.title == aemu_core::SESSION_OPEN_FAILED
                     || e.title == aemu_core::FINDINGS_SAVE_FAILED
+                    || e.title == aemu_core::ENDPOINTS_SAVE_FAILED
                 {
                     self.window_events
                         .push(WindowEvent::Traffic(Event::Error(e.clone())));

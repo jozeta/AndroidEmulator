@@ -129,6 +129,17 @@ pub enum ProxyCommand {
         device: Option<String>,
         dest: PathBuf,
     },
+    /// Write the endpoint map of the store shown (of `device`'s flows, or
+    /// every device's) as Markdown at `dest`, with the findings counted
+    /// per endpoint. `epoch` is the store epoch the map was shown for (as
+    /// for `ExportFindings`; the error then says [`TRAFFIC_CHANGED_SAVE`]).
+    /// Answered with `Event::Saved` ([`SAVED_ENDPOINTS`]), or `Event::Error`
+    /// ([`ENDPOINTS_SAVE_FAILED`]).
+    ExportEndpoints {
+        epoch: u64,
+        device: Option<String>,
+        dest: PathBuf,
+    },
 }
 
 /// How a HAR export treats credentials (headers such as `Authorization`
@@ -198,6 +209,11 @@ pub const SAVED_FINDINGS: &str = "Findings report";
 /// The title of the error when a findings report couldn't be saved
 /// (`Event::Error`).
 pub const FINDINGS_SAVE_FAILED: &str = "Couldn't save the findings report";
+/// `Event::Saved`'s `what` for a saved endpoint map.
+pub const SAVED_ENDPOINTS: &str = "Endpoint map";
+/// The title of the error when an endpoint map couldn't be saved
+/// (`Event::Error`).
+pub const ENDPOINTS_SAVE_FAILED: &str = "Couldn't save the endpoint map";
 /// A loaded session's spill folder in `<data>/tmp`: this and random hex.
 pub(crate) const SESSION_PREFIX: &str = "session-";
 
@@ -616,6 +632,31 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                 }
             });
         }
+        ProxyCommand::ExportEndpoints {
+            epoch,
+            device,
+            dest,
+        } => {
+            let snap = c.proxy.findings.snapshot();
+            let shown = c.proxy.shown();
+            tokio::spawn(async move {
+                match export_endpoints(shown, snap, epoch, device, dest).await {
+                    Ok(path) => c.emit(Event::Saved {
+                        what: SAVED_ENDPOINTS.into(),
+                        path,
+                    }),
+                    Err(why) => c.emit(Event::Error(uerr(
+                        ENDPOINTS_SAVE_FAILED,
+                        next_step(
+                            &why,
+                            TRAFFIC_CHANGED_SAVE,
+                            "Check that the folder is writable and has enough space.",
+                        ),
+                        why,
+                    ))),
+                }
+            });
+        }
         ProxyCommand::CloseSession => {
             tokio::spawn(async move {
                 close_session(&c.proxy).await;
@@ -768,23 +809,69 @@ pub(crate) async fn export_findings(
         if shown_epoch != epoch || snap.epoch != epoch {
             return Err(TRAFFIC_CHANGED_SAVE.to_owned());
         }
-        let mut rows = Vec::new();
-        let mut seq = 0;
-        loop {
-            let pull = store.summaries_since(seq, 2000);
-            let full = pull.rows.len() >= 2000;
-            seq = pull.next_seq;
-            rows.extend(pull.rows);
-            if !full {
-                break;
-            }
-        }
+        let rows = all_rows(&store);
         let md = crate::findings::findings_report(
             &snap,
             &rows,
             device.as_deref(),
             aemu_platform::app_version(),
         );
+        write_replacing(&dest, |out| {
+            std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
+        })
+        .map(|()| dest)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+/// Every row of `store`, in order.
+fn all_rows(store: &aemu_proxy::FlowStore) -> Vec<aemu_proxy::FlowSummary> {
+    let mut rows = Vec::new();
+    let mut seq = 0;
+    loop {
+        let pull = store.summaries_since(seq, 2000);
+        let full = pull.rows.len() >= 2000;
+        seq = pull.next_seq;
+        rows.extend(pull.rows);
+        if !full {
+            break;
+        }
+    }
+    rows
+}
+
+/// Writes the endpoint map of the store shown (of `device`'s flows, or
+/// every device's) as Markdown at `dest` on a blocking worker; the path
+/// written. Refused, writing nothing, when the store shown or the findings
+/// are no longer of `epoch`.
+pub(crate) async fn export_endpoints(
+    shown: Shown,
+    snap: Arc<crate::findings::FindingsSnapshot>,
+    epoch: u64,
+    device: Option<String>,
+    dest: PathBuf,
+) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || {
+        let (store, shown_epoch) = lock(&shown).clone();
+        if shown_epoch != epoch {
+            return Err(TRAFFIC_CHANGED_SAVE.to_owned());
+        }
+        // Findings are counted only when they are of the store shown.
+        let current = snap.epoch == epoch;
+        let rows = all_rows(&store);
+        let map = crate::endpoints::build_map_where(
+            &rows,
+            &|r| device.as_deref().is_none_or(|d| r.device == d),
+            &|id| {
+                if current {
+                    snap.by_flow.get(&id).map_or(0, Vec::len)
+                } else {
+                    0
+                }
+            },
+        );
+        let md = crate::endpoints::map_markdown(&map);
         write_replacing(&dest, |out| {
             std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
         })
