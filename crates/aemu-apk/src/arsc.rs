@@ -114,6 +114,11 @@ pub(crate) struct EntryInfo {
     /// `ActivityInfo.activityInfoConfigNativeToJava` maps, so not
     /// `SPEC_PUBLIC` or `SPEC_STAGED_API`).
     pub spec_config: u32,
+    /// More than one package chunk has the id's package id. Every chunk's
+    /// configurations and type-spec flags are read, but `LoadedArsc`'s
+    /// handling of such tables isn't confirmed here, so the read is
+    /// incomplete.
+    pub shared_package: bool,
 }
 
 /// The native configuration bits `ActivityInfo.CONFIG_NATIVE_BITS` maps
@@ -124,6 +129,8 @@ const SPEC_CONFIG_MASK: u32 = 0x0003_FFFF;
 const MAX_TYPE_CHUNKS: usize = 65_536;
 /// Most entries in one type chunk (AOSP refuses more).
 const MAX_TYPE_ENTRIES: u32 = 0xFFFF;
+/// Most type specs kept per type (over every package chunk with its id).
+const MAX_SPECS_PER_TYPE: usize = 64;
 
 /// A resource table, indexed for string lookups.
 pub struct ResourceTable {
@@ -131,9 +138,15 @@ pub struct ResourceTable {
     strings: StringPool,
     /// (package id << 8 | type id) -> its configurations, in file order.
     types: HashMap<u16, Vec<TypeChunk>>,
-    /// (package id << 8 | type id) -> its first type spec's entry flags:
-    /// (position, count).
-    specs: HashMap<u16, (usize, u32)>,
+    /// (package id << 8 | type id) -> every type spec's entry flags, over
+    /// every package chunk with that id: (position, count). At most
+    /// `MAX_SPECS_PER_TYPE`; past it the type is in `spec_overflow`.
+    specs: HashMap<u16, Vec<(usize, u32)>>,
+    /// Types with more type specs than `MAX_SPECS_PER_TYPE`: every entry
+    /// counts as changing with the configuration.
+    spec_overflow: HashSet<u16>,
+    /// Package ids that more than one package chunk has.
+    shared_packages: HashSet<u8>,
 }
 
 impl std::fmt::Debug for ResourceTable {
@@ -204,7 +217,10 @@ pub fn parse_arsc(bytes: &[u8]) -> Result<ResourceTable, ApkError> {
     let r = Reader::new(table, "resource table");
     let mut strings: Option<StringPool> = None;
     let mut types: HashMap<u16, Vec<TypeChunk>> = HashMap::new();
-    let mut specs: HashMap<u16, (usize, u32)> = HashMap::new();
+    let mut specs: HashMap<u16, Vec<(usize, u32)>> = HashMap::new();
+    let mut spec_overflow = HashSet::new();
+    let mut package_ids = HashSet::new();
+    let mut shared_packages = HashSet::new();
     let mut type_chunks = 0usize;
     let mut packages = 0u32;
     let mut pos = header;
@@ -223,7 +239,18 @@ pub fn parse_arsc(bytes: &[u8]) -> Result<ResourceTable, ApkError> {
                         offset: pos as u64,
                     });
                 }
-                parse_package(table, pos, &c, &mut types, &mut specs, &mut type_chunks)?;
+                let id = parse_package(
+                    table,
+                    pos,
+                    &c,
+                    &mut types,
+                    &mut specs,
+                    &mut spec_overflow,
+                    &mut type_chunks,
+                )?;
+                if !package_ids.insert(id) {
+                    shared_packages.insert(id);
+                }
             }
             _ => {} // Later string pools and unknown chunks are skipped.
         }
@@ -234,18 +261,26 @@ pub fn parse_arsc(bytes: &[u8]) -> Result<ResourceTable, ApkError> {
         strings: strings.unwrap_or_default(),
         types,
         specs,
+        spec_overflow,
+        shared_packages,
     })
 }
 
-/// Indexes the type chunks of the package chunk at `pos`.
+/// Indexes the type chunks of the package chunk at `pos`; returns its
+/// package id. Several package chunks with one id are all kept, as
+/// `AssetManager2` puts every package of that id into one package group
+/// (AssetManager2.cpp:207-235) and ORs every package's type-spec flags
+/// (`FindEntryInternal`, 944-948). Every type spec is kept, so no flag of
+/// any chunk is ignored.
 fn parse_package(
     table: &[u8],
     pos: usize,
     c: &Chunk,
     types: &mut HashMap<u16, Vec<TypeChunk>>,
-    specs: &mut HashMap<u16, (usize, u32)>,
+    specs: &mut HashMap<u16, Vec<(usize, u32)>>,
+    spec_overflow: &mut HashSet<u16>,
     type_chunks: &mut usize,
-) -> Result<(), ApkError> {
+) -> Result<u8, ApkError> {
     let r = Reader::new(table, "resource package");
     if c.header < PACKAGE_MIN_HEADER {
         return Err(r.err(pos));
@@ -272,7 +307,12 @@ fn parse_package(
                     *seen = true;
                 }
                 let key = (u16::from(package) << 8) | u16::from(id);
-                specs.entry(key).or_insert((at + child.header, count));
+                let list = specs.entry(key).or_default();
+                if list.len() < MAX_SPECS_PER_TYPE {
+                    list.push((at + child.header, count));
+                } else {
+                    spec_overflow.insert(key);
+                }
             }
             RES_TABLE_TYPE_TYPE => {
                 let (id, chunk) = type_chunk(&r, at, &child, type_id_offset)?;
@@ -293,7 +333,7 @@ fn parse_package(
         }
         at += child.len;
     }
-    Ok(())
+    Ok(package)
 }
 
 /// The resource type id (1..=255) of a chunk's own id plus the package's
@@ -468,22 +508,38 @@ impl ResourceTable {
         info.may_be_missing = default.is_none();
         info.default = default.or(first).flatten();
         info.spec_config = self.spec_flags(id) & SPEC_CONFIG_MASK;
+        info.shared_package = self.shared_packages.contains(&package);
         info
     }
 
-    /// The type-spec flags of `id`'s entry (0 without a spec entry).
+    /// The type-spec flags of `id`'s entry, ORed over every type spec of
+    /// its type in every package chunk with its id (0 without a spec
+    /// entry; every bit past `MAX_SPECS_PER_TYPE`).
     fn spec_flags(&self, id: u32) -> u32 {
         let key = (id >> 16) as u16;
+        if self.spec_overflow.contains(&key) {
+            return u32::MAX;
+        }
         let index = id & 0xFFFF;
-        match self.specs.get(&key) {
-            Some(&(at, count)) if index < count => {
-                let r = Reader::new(&self.bytes, "resource type spec");
+        let r = Reader::new(&self.bytes, "resource type spec");
+        self.specs
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|&&(_, count)| index < count)
+            .map(|&(at, _)| {
                 r.at(at + 4 * index as usize)
                     .and_then(|mut h| h.u32())
                     .unwrap_or(0)
-            }
-            _ => 0,
-        }
+            })
+            .fold(0, |a, f| a | f)
+    }
+
+    /// Package ids that more than one package chunk has, ascending.
+    pub(crate) fn shared_packages(&self) -> Vec<u8> {
+        let mut ids: Vec<u8> = self.shared_packages.iter().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// A simple value as the typed attribute value it stands for (a
@@ -889,6 +945,32 @@ pub(crate) mod tests {
         table(strings, &[chunk(0x0200, &header, &body)])
     }
 
+    /// Two package chunks with the same id 0x7f in one table (AssetManager2
+    /// puts both in one package group). Each package is (spec flags of
+    /// entry 0, its configurations).
+    pub(crate) fn two_package_table(
+        type_id: u8,
+        strings: &[&str],
+        packages: &[(u32, Vec<SdkConfig>)],
+    ) -> Vec<u8> {
+        let mut chunks = Vec::new();
+        for (flags, configs) in packages {
+            let mut body = spec_chunk_flags(type_id, 1, *flags);
+            for (sdk, entries) in configs {
+                let vals = entries
+                    .iter()
+                    .map(|e| e.map(|(t, d)| Val::Simple(t, d)))
+                    .collect();
+                body.extend(type_chunk_cfg(type_id, &(Layout::Dense, vals), 0, *sdk));
+            }
+            let mut header = 0x7fu32.to_le_bytes().to_vec();
+            header.extend_from_slice(&[0u8; 256]);
+            header.extend_from_slice(&[0u8; 20]);
+            chunks.push(chunk(0x0200, &header, &body));
+        }
+        table(strings, &chunks)
+    }
+
     /// A table of one package (0x7f) with one type `type_id` in the default
     /// configuration, entries given as (data type, data) over `strings`.
     pub(crate) fn typed_table(type_id: u8, strings: &[&str], entries: &[(u8, u32)]) -> Vec<u8> {
@@ -940,6 +1022,21 @@ pub(crate) mod tests {
         assert!(!info.may_be_missing && !info.unreadable);
         // Another package's id: nothing is known.
         assert!(t.entry_info(0x0101_0000).foreign);
+        // Two package chunks with one id: both specs' flags count.
+        let two = parse_arsc(&two_package_table(
+            0x02,
+            &[],
+            &[
+                (0, vec![(0, vec![Some((0x12, 0))])]),
+                (0x0400, vec![(23, vec![Some((0x12, 0))])]),
+            ],
+        ))
+        .unwrap();
+        let e = two.entry_info(0x7f02_0000);
+        assert_eq!(e.spec_config, 0x0400);
+        assert!(e.shared_package);
+        assert_eq!(two.shared_packages(), vec![0x7f]);
+        assert!(!t.entry_info(0x7f0c_0001).shared_package);
     }
 
     fn sample() -> Vec<u8> {

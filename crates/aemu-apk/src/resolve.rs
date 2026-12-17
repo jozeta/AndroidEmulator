@@ -19,6 +19,7 @@
 //! "not found". Every outcome any device can have is in the set unless
 //! `complete` is false, and `complete` is false for every reason a value
 //! can't be known: no table, a framework or other foreign package, a
+//! package id that several package chunks share, a
 //! dynamic reference, `MAX_ENTRY_VALUES`, `MAX_FINALS`, the id budget
 //! `MAX_IDS`, or the work budgets `MAX_READ_WORK` and `MAX_TOTAL_WORK`.
 //! Nothing is dropped silently. Consumers pick the exposed outcome, and the
@@ -258,6 +259,11 @@ impl<'a> Resolver<'a> {
     fn fill(&self, s: &mut State, e: &EntryInfo, id: u32, hop: usize, limit: usize) {
         if e.truncated {
             s.cut();
+        }
+        // Several package chunks with this id: every one's values and flags
+        // are read, but not which one the device prefers.
+        if e.shared_package {
+            s.complete = false;
         }
         s.changing = e.spec_config != 0;
         if e.may_be_missing || e.unreadable {

@@ -108,6 +108,11 @@ pub struct NetworkSecurityConfig {
     /// One of the `debug-overrides` anchors overrides pins (their default is
     /// true there).
     pub debug_overrides_pins: bool,
+    /// `MAX_DOMAIN_CONFIGS` or `MAX_DOMAINS_PER_CONFIG` left a domain out,
+    /// so a host may get the base rules here but its own on the device.
+    /// T4 treats this like `AppFlags::nsc_complete` false: it shows
+    /// `NOTE_NSC_INCOMPLETE` and the most permissive trust.
+    pub truncated: bool,
     /// Every domain -> (index in `domains`, includeSubdomains), built by
     /// `parse_nsc`.
     index: HashMap<String, (usize, bool)>,
@@ -170,6 +175,7 @@ pub fn parse_nsc(root: &XmlElement) -> NetworkSecurityConfig {
     let base = out.base.clone();
     for config in root.children.iter().filter(|c| c.name == "domain-config") {
         if out.domains.len() >= MAX_DOMAIN_CONFIGS {
+            out.truncated = true;
             break;
         }
         add_domain_configs(config, &base, &mut out);
@@ -184,6 +190,7 @@ fn add_domain_configs(top: &XmlElement, base: &DomainRules, out: &mut NetworkSec
         vec![(top, base.clone(), None)];
     while let Some((el, parent, parent_pins)) = stack.pop() {
         if out.domains.len() >= MAX_DOMAIN_CONFIGS {
+            out.truncated = true;
             return;
         }
         let rules = rules(el, &parent, false);
@@ -193,6 +200,7 @@ fn add_domain_configs(top: &XmlElement, base: &DomainRules, out: &mut NetworkSec
         let mut domains = Vec::new();
         for d in el.children.iter().filter(|c| c.name == "domain") {
             if domains.len() >= MAX_DOMAINS_PER_CONFIG {
+                out.truncated = true;
                 break;
             }
             let Some(name) = domain_name(d) else {
@@ -538,6 +546,7 @@ mod tests {
         }
         let c = nsc(r);
         assert_eq!(c.domains.len(), MAX_DOMAIN_CONFIGS);
+        assert!(c.truncated, "a dropped domain config is flagged");
         assert!(c.rules_for("a.d499.example").1.is_some());
         assert!(c.rules_for("a.d500.example").1.is_none());
         // Many lookups stay fast (no scan over every domain per host).
@@ -562,6 +571,13 @@ mod tests {
         }
         let c = nsc(root().child(cfg));
         assert_eq!(c.domains[0].domains.len(), MAX_DOMAINS_PER_CONFIG);
+        assert!(c.truncated, "a dropped domain is flagged");
+        // Exactly at the caps nothing is dropped.
+        let mut cfg = TestEl::new("domain-config");
+        for i in 0..MAX_DOMAINS_PER_CONFIG {
+            cfg = cfg.child(domain(&format!("h{i}.example"), false));
+        }
+        assert!(!nsc(root().child(cfg)).truncated);
     }
 
     #[test]

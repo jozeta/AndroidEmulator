@@ -289,7 +289,7 @@ pub struct Component {
     pub grant_uri: bool,
     /// Intent-filters that count (at most `MAX_INTENT_FILTERS`).
     pub intent_filters: u32,
-    /// Their actions, at most `MAX_ACTIONS`.
+    /// Their distinct actions, at most `MAX_ACTIONS`.
     pub actions: Vec<String>,
     /// No explicit `android:exported`, intent-filters, and a targetSdk of 31
     /// or more when Android checks: Android 12 and later refuse to install
@@ -327,9 +327,18 @@ pub struct Manifest {
     pub defined_permissions: Vec<DefinedPermission>,
     pub components: Vec<Component>,
     /// Plain-text notes on what Android reads differently from what the
-    /// file seems to say: notes on the whole app first, then at most
-    /// `MAX_NOTES` on single elements.
+    /// file seems to say. Notes on the whole app, caps, budgets and
+    /// incomplete reads come first and are always kept; then at most
+    /// `MAX_NOTES` notes on single elements, the last one "… N more notes"
+    /// when some were cut.
     pub notes: Vec<String>,
+    /// Every element that can matter was read. False when a list cap
+    /// (`MAX_COMPONENTS`, `MAX_USES_PERMISSIONS`, `MAX_DEFINED_PERMISSIONS`,
+    /// `MAX_INTENT_FILTERS`, `MAX_ACTIONS`, the flag-gated `<application>`
+    /// cap), the walk limit, or a `resources.arsc` with several package
+    /// chunks of one id left something unchecked; a kept note says which.
+    /// T4 shows the report as incomplete.
+    pub complete: bool,
 }
 
 /// Builds the manifest model from `AndroidManifest.xml`'s element tree;
@@ -365,18 +374,25 @@ pub fn manifest_from_xml(
             defined_permissions: Vec::new(),
             components: Vec::new(),
             notes: Vec::new(),
+            complete: true,
             package,
         },
         target_now: 0,
         sdk_seen: false,
-        global_notes: Vec::new(),
-        notes_left_out: false,
+        kept_notes: Vec::new(),
+        notes_cut: HashSet::new(),
         deferred: Deferred::default(),
         apps: Vec::new(),
         seen_uses: HashSet::new(),
         visits: 0,
         missing_exported: Vec::new(),
     };
+    for id in res.map(ResourceTable::shared_packages).unwrap_or_default() {
+        b.incomplete(format!(
+            "resources.arsc has more than one package with id 0x{id:02x}; values are read from \
+             all of them (shown: the more exposed value)"
+        ));
+    }
     b.root(root);
     Ok(b.finish())
 }
@@ -477,9 +493,11 @@ struct Builder<'a> {
     target_now: i64,
     /// A `<uses-sdk>` was read.
     sdk_seen: bool,
-    /// Notes on the whole app, and whether element notes were left out.
-    global_notes: Vec<String>,
-    notes_left_out: bool,
+    /// Notes that are always kept: the whole app, caps, budgets and
+    /// incomplete reads. Each has a fixed text, so there are few.
+    kept_notes: Vec<String>,
+    /// Hashes of the element notes cut past `MAX_NOTES`.
+    notes_cut: HashSet<u64>,
     deferred: Deferred,
     /// Conditions of the `<application>`s handled so far.
     apps: Vec<Cond>,
@@ -490,8 +508,8 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// A note on one element (at most `MAX_NOTES`; past that one marker
-    /// says some were left out).
+    /// A note on one element (at most `MAX_NOTES`; the ones past that are
+    /// counted for the closing "… N more notes").
     fn note(&mut self, text: String) {
         if self.m.notes.contains(&text) {
             return;
@@ -499,17 +517,27 @@ impl Builder<'_> {
         if self.m.notes.len() < MAX_NOTES {
             self.m.notes.push(text);
         } else {
-            self.notes_left_out = true;
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut h);
+            self.notes_cut.insert(h.finish());
         }
     }
 
-    /// A note on the whole app (`<manifest>`, `<uses-sdk>`,
-    /// `<application>`, caps), kept apart so element notes can't crowd it
-    /// out; shown first.
-    fn note_global(&mut self, text: String) {
-        if self.global_notes.len() < MAX_NOTES && !self.global_notes.contains(&text) {
-            self.global_notes.push(text);
+    /// A note that is always kept (the whole app, caps, budgets,
+    /// incomplete reads), shown first. Only fixed texts go here, so the
+    /// list stays short however crafted the manifest is.
+    fn note_kept(&mut self, text: String) {
+        if !self.kept_notes.contains(&text) {
+            self.kept_notes.push(text);
         }
+    }
+
+    /// A cap or limit left something unchecked: a kept note, and the
+    /// manifest is marked incomplete.
+    fn incomplete(&mut self, text: String) {
+        self.m.complete = false;
+        self.note_kept(text);
     }
 
     /// Notes for the ids read on `el`: attributes the ordered walk doesn't
@@ -546,7 +574,7 @@ impl Builder<'_> {
             let parent = c.clone();
             self.visits += 1;
             if self.visits > MAX_VISITS {
-                self.note_global("The manifest is too large to read completely".to_string());
+                self.incomplete("The manifest is too large to read completely".to_string());
                 return;
             }
             let flag = feature_flag(el);
@@ -617,7 +645,7 @@ impl Builder<'_> {
                 // unconditional one is the device's first when every
                 // earlier one is off, so it is always read.
                 if self.apps.len() >= MAX_APPLICATIONS && !own.is_empty() {
-                    self.note_global(format!(
+                    self.incomplete(format!(
                         "More than {MAX_APPLICATIONS} <application> elements depend on feature \
                          flags; later flag-gated ones are not read"
                     ));
@@ -630,7 +658,7 @@ impl Builder<'_> {
                     }
                 }
                 if !self.apps.is_empty() {
-                    self.note_global(
+                    self.note_kept(
                         "Several <application> elements depend on feature flags; all are shown"
                             .to_string(),
                     );
@@ -700,7 +728,7 @@ impl Builder<'_> {
         self.check_attrs(el, &[attrs::MIN_SDK, attrs::TARGET_SDK], "<uses-sdk>");
         let sdk = self.r.uses_sdk(el);
         if self.r.res.take_capped() {
-            self.note_global(format!("<uses-sdk>: {NOTE_CAPPED}"));
+            self.note_kept(format!("<uses-sdk>: {NOTE_CAPPED}"));
         }
         match cond_text(own) {
             None => {
@@ -708,15 +736,18 @@ impl Builder<'_> {
                 self.m.target_sdk = sdk.target;
                 self.target_now = sdk.lowest;
             }
-            Some(flag) => {
+            Some(_) => {
                 self.target_now = self.target_now.min(sdk.lowest);
-                self.note_global(format!(
-                    "targetSdk depends on feature flag {flag} (exposure shown for the lower value)"
-                ));
+                // One kept note for all of them; manifest_child already
+                // noted the flag itself on the element.
+                self.note_kept(
+                    "targetSdk depends on feature flags (exposure shown for the lower value)"
+                        .to_string(),
+                );
             }
         }
         if sdk.uncertain {
-            self.note_global(
+            self.note_kept(
                 "targetSdk differs by device configuration or can't be read (exposure shown \
                  for the lowest value)"
                     .to_string(),
@@ -758,6 +789,10 @@ impl Builder<'_> {
             return;
         }
         if self.m.uses_permissions.len() >= MAX_USES_PERMISSIONS {
+            self.incomplete(format!(
+                "Not every requested permission was checked (more than {})",
+                grouped(MAX_USES_PERMISSIONS)
+            ));
             return;
         }
         self.m.uses_permissions.push(UsesPermission {
@@ -779,6 +814,10 @@ impl Builder<'_> {
             "<permission>",
         );
         if self.m.defined_permissions.len() >= MAX_DEFINED_PERMISSIONS {
+            self.incomplete(format!(
+                "Not every defined permission was checked (more than {})",
+                grouped(MAX_DEFINED_PERMISSIONS)
+            ));
             return;
         }
         let Some(name) = self.r.string(el, attrs::NAME).filter(|n| !n.is_empty()) else {
@@ -816,13 +855,13 @@ impl Builder<'_> {
         self.r.res.take_capped();
         let flags = self.r.app_flags(app, self.target_now);
         if flags.differs_by_config {
-            self.note_global(format!("<application>: {NOTE_CONFIG}"));
+            self.note_kept(format!("<application>: {NOTE_CONFIG}"));
         }
         if !flags.nsc_complete {
-            self.note_global(format!("<application>: {NOTE_NSC_INCOMPLETE}"));
+            self.note_kept(format!("<application>: {NOTE_NSC_INCOMPLETE}"));
         }
         if self.r.res.take_capped() {
-            self.note_global(format!("<application>: {NOTE_CAPPED}"));
+            self.note_kept(format!("<application>: {NOTE_CAPPED}"));
         }
         if self.apps.is_empty() {
             self.m.app = flags;
@@ -856,7 +895,7 @@ impl Builder<'_> {
         let app_permission = match self.r.permission(app, attrs::PERMISSION) {
             Perm::Sure(p) => p,
             Perm::Uncertain => {
-                self.note_global(format!(
+                self.note_kept(format!(
                     "<application>: android:permission {NOTE_CONFIG_LOWER}"
                 ));
                 None
@@ -900,6 +939,11 @@ impl Builder<'_> {
         };
         if self.m.components.len() < MAX_COMPONENTS {
             self.component(el, kind, own, app_permission, target);
+        } else {
+            self.incomplete(format!(
+                "Not every component was checked (more than {})",
+                grouped(MAX_COMPONENTS)
+            ));
         }
         None
     }
@@ -1000,6 +1044,16 @@ impl Builder<'_> {
             ),
             _ => (inherited, None, None),
         };
+        // An empty permission is no permission: ParsedActivityImpl
+        // .setPermission ("Empty string must be converted to null",
+        // ParsedActivityImpl.java:253-256). "" is non-null, so it already
+        // stopped the fallback above (ParsedActivityUtils:368,
+        // ParsedServiceUtils:93, ParsedProviderUtils:102-118). The service
+        // and provider setters aren't in the sources checked here; they are
+        // read the same way, the exposed reading.
+        let set = |p: Option<String>| p.filter(|p| !p.is_empty());
+        let (permission, read_permission, write_permission) =
+            (set(permission), set(read_permission), set(write_permission));
         let component = Component {
             kind,
             name,
@@ -1020,6 +1074,7 @@ impl Builder<'_> {
         };
         if self.r.res.take_capped() {
             self.note(format!("{context}: {NOTE_CAPPED}"));
+            self.note_kept(NOTE_CAPPED.to_string());
         }
         self.m.components.push(component);
     }
@@ -1062,18 +1117,27 @@ impl Builder<'_> {
         out: &mut Filters,
     ) {
         if out.count >= MAX_INTENT_FILTERS {
+            self.incomplete(format!(
+                "Not every intent-filter was counted (a component has more than \
+                 {MAX_INTENT_FILTERS})"
+            ));
             return;
         }
         let mut actions = Vec::new();
         let mut has_action = false;
+        let mut actions_cut = false;
         self.walk(f, cond, |_, el, parent, _| match el.name.as_str() {
             "action" => {
                 // getAttributeValue(ANDROID_RES_NAMESPACE, "name"); without
                 // one Android refuses the app.
                 if let Some(name) = xml_attr(el, Some(ANDROID_NS), "name").and_then(xml_value) {
                     has_action = true;
-                    if actions.len() < MAX_ACTIONS {
-                        actions.push(name);
+                    if !actions.contains(&name) {
+                        if actions.len() < MAX_ACTIONS {
+                            actions.push(name);
+                        } else {
+                            actions_cut = true;
+                        }
                     }
                 }
                 Some(parent.clone())
@@ -1091,8 +1155,23 @@ impl Builder<'_> {
             return;
         }
         out.count += 1;
-        let room = MAX_ACTIONS.saturating_sub(out.actions.len());
-        out.actions.extend(actions.into_iter().take(room));
+        // The component's distinct actions, at most MAX_ACTIONS.
+        for a in actions {
+            if out.actions.contains(&a) {
+                continue;
+            }
+            if out.actions.len() < MAX_ACTIONS {
+                out.actions.push(a);
+            } else {
+                actions_cut = true;
+            }
+        }
+        if actions_cut {
+            self.incomplete(format!(
+                "Not every intent-filter action is listed (a component has more than \
+                 {MAX_ACTIONS})"
+            ));
+        }
     }
 
     fn finish(mut self) -> Manifest {
@@ -1109,16 +1188,16 @@ impl Builder<'_> {
             }
         }
         if self.r.res.over_budget.get() {
-            self.note_global(
+            self.note_kept(
                 "Too many resource references; some values couldn't be read".to_string(),
             );
         }
-        if self.notes_left_out {
-            self.note_global(format!(
-                "More than {MAX_NOTES} notes; later ones are left out"
-            ));
+        if !self.notes_cut.is_empty() {
+            self.m
+                .notes
+                .push(format!("… {} more notes", self.notes_cut.len()));
         }
-        let mut notes = std::mem::take(&mut self.global_notes);
+        let mut notes = std::mem::take(&mut self.kept_notes);
         notes.append(&mut self.m.notes);
         self.m.notes = notes;
         self.m
@@ -1166,6 +1245,19 @@ struct SdkRead {
     lowest: i64,
     /// More than one targetSdk is possible, or one can't be read.
     uncertain: bool,
+}
+
+/// A count with a space between thousands ("10 000").
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `ParsingUtils.buildClassName`.
@@ -1402,13 +1494,22 @@ impl Reader<'_> {
         if !c.complete {
             return (Protection::from_level(0), true);
         }
-        let weakest = c
+        let levels: Vec<Protection> = c
             .values
             .iter()
             .map(|v| Protection::from_level(*v as u32))
-            .min_by_key(|p| p.base.rank())
-            .unwrap_or(Protection::from_level(0));
-        (weakest, uncertain)
+            .collect();
+        let Some(rank) = levels.iter().map(|p| p.base.rank()).min() else {
+            return (Protection::from_level(0), uncertain);
+        };
+        // Among the weakest, every flag bit any of them has: the flags are
+        // extra grant routes (privileged, development, appop, …).
+        let mut weakest = levels.iter().filter(|p| p.base.rank() == rank);
+        let mut shown = weakest.next().copied().unwrap_or(Protection::from_level(0));
+        for p in weakest {
+            shown.flags |= p.flags;
+        }
+        (shown, uncertain)
     }
 
     /// `<permission>`: `parsePermission` returns before `parseAllMetaData`
@@ -2991,7 +3092,11 @@ mod tests {
         );
         assert!(has_note(
             &m,
-            "targetSdk depends on feature flag no.such.flag (exposure shown for the lower value)"
+            "targetSdk depends on feature flags (exposure shown for the lower value)"
+        ));
+        assert!(has_note(
+            &m,
+            "<uses-sdk>: Depends on feature flag no.such.flag"
         ));
         // A flag-gated lower target lowers the exposure, not target_sdk.
         let m = manifest(
@@ -3941,5 +4046,336 @@ mod tests {
             assert_eq!(c.permission, None, "{}", c.name);
         }
         assert!(has_note(&m, "Too many resource references"));
+    }
+
+    // ---- re-review 4 repros ----
+    #[test]
+    fn rr4_empty_permission_is_no_permission() {
+        // ParsedActivityImpl.setPermission: "Empty string must be converted
+        // to null". The own "" is non-null, so the app's permission isn't
+        // inherited either: the device enforces nothing. Providers: a ""
+        // readPermission is non-null, so no fallback; setReadPermission
+        // then stores null.
+        let el = root().child(
+            TestEl::new("application")
+                .android("permission", attrs::PERMISSION, s("com.example.APP"))
+                .child(with(
+                    with(named("activity", ".A"), exported(true)),
+                    ("permission", attrs::PERMISSION, s("")),
+                ))
+                .child(with(
+                    with(named("provider", ".P"), exported(true)),
+                    ("readPermission", attrs::READ_PERMISSION, s("")),
+                )),
+        );
+        let m = manifest(el);
+        let a = component(&m, "com.example.app.A");
+        let p = component(&m, "com.example.app.P");
+        eprintln!(
+            "A.permission={:?} P.read={:?} notes={:?}",
+            a.permission, p.read_permission, m.notes
+        );
+        assert_eq!(a.permission, None, "device: no permission");
+        assert_eq!(p.read_permission, None, "device: no read permission");
+    }
+
+    #[test]
+    fn rr4_components_past_the_cap_vanish_without_a_note() {
+        let mut services: Vec<XmlElement> = (0..MAX_COMPONENTS)
+            .map(|i| xel("service", name_attr(format!(".S{i}")), vec![]))
+            .collect();
+        services.push(xel("activity", name_attr(".Hidden".into()), vec![]));
+        let package = vec![XmlAttr {
+            name: "package".into(),
+            namespace: None,
+            res_id: None,
+            raw: Some(PKG.into()),
+            value: AttrValue::Str(PKG.into()),
+        }];
+        let m = manifest_from_xml(
+            &xel(
+                "manifest",
+                package,
+                vec![xel("application", vec![], services)],
+            ),
+            None,
+        )
+        .unwrap();
+        let hidden = m.components.iter().any(|c| c.name.ends_with(".Hidden"));
+        eprintln!("hidden shown={hidden} notes={:?}", m.notes);
+        assert!(hidden || !m.notes.is_empty(), "dropped with no note");
+    }
+
+    #[test]
+    fn rr4_global_notes_crowd_out_the_application_cap_note() {
+        // 100 flag-gated <uses-sdk> (distinct flags) fill global_notes; then
+        // the "More than 8 <application>" note can't be added and the ninth
+        // flag-gated <application> is skipped silently.
+        let mut el = root();
+        for i in 0..MAX_NOTES {
+            el = el.child(flagged(sdk(Some(21), Some(34)), &format!("f.u{i}")));
+        }
+        for i in 0..9 {
+            let mut a = flagged(app(vec![]), &format!("f.a{i}"));
+            if i == 8 {
+                a = a.child(with(named("activity", ".Hidden"), exported(true)));
+            }
+            el = el.child(a);
+        }
+        let m = manifest(el);
+        let hidden = m.components.iter().any(|c| c.name.ends_with(".Hidden"));
+        let noted = m.notes.iter().any(|n| n.contains("More than"));
+        eprintln!(
+            "hidden shown={hidden} cap noted={noted} notes={}",
+            m.notes.len()
+        );
+        assert!(hidden || noted, "ninth application dropped with no note");
+    }
+
+    #[test]
+    fn rr4_spec_flags_of_a_second_same_id_package_are_ignored() {
+        // Two 0x7f package chunks. Package 1: spec flags 0, default
+        // "com.example.PERM". Package 2: spec flags 0x400 (orientation),
+        // v23 "com.example.PERM". AssetManager2 groups both;
+        // FindEntryInternal ORs type_flags over every package of the group
+        // (AssetManager2.cpp:944-948), so STYLE_CHANGING_CONFIGURATIONS is
+        // 0x400 on every device: getNonConfigurationString gives null.
+        let t = parse_arsc(&crate::arsc::tests::two_package_table(
+            0x02,
+            &["com.example.PERM"],
+            &[
+                (0, vec![(0, vec![Some((0x03, 0))])]),
+                (0x0400, vec![(23, vec![Some((0x03, 0))])]),
+            ],
+        ))
+        .unwrap();
+        let el = root().child(app(vec![with(
+            with(named("activity", ".A"), exported(true)),
+            ("permission", attrs::PERMISSION, TestVal::Ref(0x7f02_0000)),
+        )]));
+        let m = manifest_from_xml(&parse_axml(&axml(&el)).unwrap(), Some(&t)).unwrap();
+        let a = component(&m, "com.example.app.A");
+        eprintln!(
+            "permission={:?} differs={} notes={:?}",
+            a.permission, a.differs_by_config, m.notes
+        );
+        assert_eq!(a.permission, None, "device: no permission");
+    }
+
+    // ---- fix round 5 ----
+
+    fn package_attr() -> Vec<XmlAttr> {
+        vec![XmlAttr {
+            name: "package".into(),
+            namespace: None,
+            res_id: None,
+            raw: Some(PKG.into()),
+            value: AttrValue::Str(PKG.into()),
+        }]
+    }
+
+    /// A manifest of `children` under `<manifest>`, built without the
+    /// binary writer (fast for big lists).
+    fn big(children: Vec<XmlElement>) -> Manifest {
+        manifest_from_xml(&xel("manifest", package_attr(), children), None).unwrap()
+    }
+
+    #[test]
+    fn every_list_cap_is_noted_and_marks_the_manifest_incomplete() {
+        let services = |n: usize| -> Vec<XmlElement> {
+            (0..n)
+                .map(|i| xel("service", name_attr(format!(".S{i}")), vec![]))
+                .collect()
+        };
+        let named_list = |tag: &str, n: usize| -> Vec<XmlElement> {
+            (0..n)
+                .map(|i| xel(tag, name_attr(format!("com.example.P{i}")), vec![]))
+                .collect()
+        };
+        type Build = Box<dyn Fn(usize) -> Vec<XmlElement>>;
+        let cases: Vec<(&str, Build, usize)> = vec![
+            (
+                "Not every component was checked (more than 10 000)",
+                Box::new(move |n| vec![xel("application", vec![], services(n))]),
+                MAX_COMPONENTS,
+            ),
+            (
+                "Not every requested permission was checked (more than 2 000)",
+                Box::new(move |n| named_list("uses-permission", n)),
+                MAX_USES_PERMISSIONS,
+            ),
+            (
+                "Not every defined permission was checked (more than 500)",
+                Box::new(move |n| named_list("permission", n)),
+                MAX_DEFINED_PERMISSIONS,
+            ),
+            (
+                "Not every intent-filter was counted (a component has more than 64)",
+                Box::new(|n| {
+                    let filters = (0..n)
+                        .map(|_| {
+                            xel(
+                                "intent-filter",
+                                vec![],
+                                vec![xel("action", name_attr("a.B".into()), vec![])],
+                            )
+                        })
+                        .collect();
+                    let svc = xel("service", name_attr(".S".into()), filters);
+                    vec![xel("application", vec![], vec![svc])]
+                }),
+                MAX_INTENT_FILTERS as usize,
+            ),
+            (
+                "Not every intent-filter action is listed (a component has more than 16)",
+                Box::new(|n| {
+                    let actions = (0..n)
+                        .map(|i| xel("action", name_attr(format!("a.B{i}")), vec![]))
+                        .collect();
+                    let filter = xel("intent-filter", vec![], actions);
+                    let svc = xel("service", name_attr(".S".into()), vec![filter]);
+                    vec![xel("application", vec![], vec![svc])]
+                }),
+                MAX_ACTIONS,
+            ),
+        ];
+        for (note, build, cap) in &cases {
+            let at = big(build(*cap));
+            assert!(at.complete, "{note}: {:?}", at.notes);
+            assert!(!has_note(&at, note), "{note}");
+            let past = big(build(cap + 1));
+            assert!(!past.complete, "{note}");
+            assert!(has_note(&past, note), "{note}: {:?}", past.notes);
+        }
+        // The flag-gated <application> cap.
+        let mut el = root();
+        for i in 0..=MAX_APPLICATIONS {
+            el = el.child(flagged(app(vec![]), &format!("f.a{i}")));
+        }
+        let m = manifest(el);
+        assert!(!m.complete);
+        assert!(has_note(
+            &m,
+            "<application> elements depend on feature flags"
+        ));
+        assert!(manifest(root().child(app(vec![]))).complete);
+    }
+
+    #[test]
+    fn element_notes_are_cut_with_a_count_and_kept_notes_stay_first() {
+        // 150 flag-gated services: one element note each. A flag-gated
+        // <uses-sdk> adds a kept note.
+        let mut application = TestEl::new("application");
+        for i in 0..150 {
+            application = application.child(flagged(named("service", &format!(".S{i}")), "f.s"));
+        }
+        let m = manifest(
+            root()
+                .child(flagged(sdk(Some(21), Some(30)), "f.u"))
+                .child(application),
+        );
+        assert!(m.notes[0].starts_with("targetSdk depends on feature flags"));
+        assert_eq!(m.notes.last().map(String::as_str), Some("… 51 more notes"));
+        // The kept note, MAX_NOTES element notes, the count.
+        assert_eq!(m.notes.len(), 1 + MAX_NOTES + 1, "{:?}", m.notes);
+        // A cut is not an incomplete check.
+        assert!(m.complete);
+    }
+
+    #[test]
+    fn empty_permission_is_no_permission_and_stops_the_fallback() {
+        // Service "" under an application permission: none, not inherited.
+        // An application permission "": an activity inherits none.
+        // Provider permission "": read and write stop there, then none.
+        let el = root().child(with(
+            app(vec![
+                with(
+                    with(named("service", ".S"), exported(true)),
+                    ("permission", attrs::PERMISSION, s("")),
+                ),
+                with(
+                    with(named("provider", ".P"), exported(true)),
+                    ("permission", attrs::PERMISSION, s("")),
+                ),
+            ]),
+            ("permission", attrs::PERMISSION, s("com.example.APP")),
+        ));
+        let m = manifest(el);
+        assert_eq!(component(&m, "com.example.app.S").permission, None);
+        let p = component(&m, "com.example.app.P");
+        assert_eq!(p.read_permission, None);
+        assert_eq!(p.write_permission, None);
+        let el = root().child(with(
+            app(vec![with(named("activity", ".A"), exported(true))]),
+            ("permission", attrs::PERMISSION, s("")),
+        ));
+        assert_eq!(
+            component(&manifest(el), "com.example.app.A").permission,
+            None
+        );
+        // "" from a resource, on every configuration.
+        let t = parse_arsc(&string_table(0x02, &[(0, vec![Some("")])])).unwrap();
+        let el = root().child(with(
+            app(vec![with(
+                with(named("activity", ".A"), exported(true)),
+                ("permission", attrs::PERMISSION, TestVal::Ref(0x7f02_0000)),
+            )]),
+            ("permission", attrs::PERMISSION, s("com.example.APP")),
+        ));
+        let m = with_table(&el, &t);
+        assert_eq!(component(&m, "com.example.app.A").permission, None);
+    }
+
+    #[test]
+    fn a_second_package_with_the_same_id_is_read_and_noted() {
+        // Both packages say false; the second package's v23 true is read
+        // too, and the table is noted as incomplete.
+        let t = parse_arsc(&crate::arsc::tests::two_package_table(
+            0x02,
+            &[],
+            &[
+                (0, vec![(0, vec![Some((0x12, 0))])]),
+                (0, vec![(23, vec![Some((0x12, u32::MAX))])]),
+            ],
+        ))
+        .unwrap();
+        let el = root().child(app(vec![with(
+            named("service", ".S"),
+            ("exported", attrs::EXPORTED, TestVal::Ref(0x7f02_0000)),
+        )]));
+        let m = with_table(&el, &t);
+        let c = component(&m, "com.example.app.S");
+        assert_eq!(c.exported, Exported::Explicit(true));
+        assert!(c.differs_by_config);
+        assert!(!m.complete);
+        assert!(has_note(&m, "more than one package with id 0x7f"));
+        // One package: complete, no note.
+        let t = parse_arsc(&config_table(0x02, &[(0, vec![Some((0x12, 0))])])).unwrap();
+        let m = with_table(&el, &t);
+        assert!(m.complete);
+        assert!(!has_note(&m, "more than one package"));
+    }
+
+    #[test]
+    fn tied_weakest_protection_keeps_every_flag() {
+        // signature|privileged by default, signature|development in v23:
+        // both grant routes stay.
+        let t = parse_arsc(&config_table(
+            0x02,
+            &[
+                (0, vec![Some((0x11, 0x12))]),
+                (23, vec![Some((0x11, 0x22))]),
+            ],
+        ))
+        .unwrap();
+        let el = root().child(named("permission", "com.example.app.P").android(
+            "protectionLevel",
+            attrs::PROTECTION_LEVEL,
+            TestVal::Ref(0x7f02_0000),
+        ));
+        let m = with_table(&el, &t);
+        let p = m.defined_permissions[0].protection;
+        assert_eq!(p.base, ProtectionBase::Signature);
+        assert_eq!(p.flags, 0x30);
     }
 }
