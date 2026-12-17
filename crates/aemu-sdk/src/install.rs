@@ -13,7 +13,7 @@ use crate::repo::{ArchiveFormat, Checksum, RemotePackage};
 /// Zip-bomb guard: refuse archives that unpack to more than this many bytes.
 const MAX_UNCOMPRESSED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// The most an xz archive may unpack to when installed (a Frida server is far smaller).
-pub const MAX_XZ_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_XZ_UNPACKED_BYTES: u64 = crate::frida::MAX_FRIDA_BINARY;
 /// The xz decoder's memory limit in KiB (64 MiB: enough for any preset's dictionary).
 const XZ_MEM_LIMIT_KIB: u32 = 65_536;
 /// Symlink targets are short paths; anything longer is not a real link.

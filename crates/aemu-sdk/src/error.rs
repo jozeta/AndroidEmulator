@@ -22,6 +22,8 @@ pub enum SdkError {
     NotFound(String),
     #[error("too large: {0}")]
     TooLarge(String),
+    #[error("{0} is not the pinned Frida release")]
+    UnpinnedFrida(String),
     #[error("unexpected binary: {0}")]
     UnexpectedBinary(String),
     #[error("cancelled")]

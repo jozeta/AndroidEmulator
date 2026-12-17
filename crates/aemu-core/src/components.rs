@@ -20,10 +20,8 @@ pub(crate) async fn view(core: &SharedCore) -> ComponentsView {
     view_of(&m, core.settings().channel, &core.host)
 }
 
-/// Frida's packages: offered only from the Frida tab, never in first run.
-fn is_frida(path: &str) -> bool {
-    path.split(';').next() == Some("frida")
-}
+// Frida's packages: offered only from the Frida tab, never in first run.
+use aemu_sdk::is_frida_path as is_frida;
 
 /// The view of `m`. Frida's packages are left out of `licenses_pending`, `missing_base` and
 /// `images` (first run never asks for Frida's license); they still appear in `installed`

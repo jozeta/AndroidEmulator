@@ -10,6 +10,11 @@ const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
 
 pub trait ComponentSource: Send + Sync {
     fn name(&self) -> &str;
+    /// Whether this source's `frida;` packages and Frida license are taken. Only
+    /// [`crate::FridaSource`] says yes; from every other source they are dropped.
+    fn provides_frida(&self) -> bool {
+        false
+    }
     fn fetch<'a>(
         &'a self,
         client: &'a reqwest::Client,

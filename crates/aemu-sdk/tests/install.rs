@@ -193,17 +193,20 @@ fn frida_packages_are_checked_before_the_swap() {
     let xz = |name: &str| ArchiveFormat::Xz {
         file_name: name.into(),
     };
+    // A real zip that unpacks fine, so only the Frida check can refuse it.
+    let zip = d.path().join("f.zip");
+    make_zip(&zip, &[Entry::File("aemu-fs", b"bin", 0o755)]);
     // Not an ELF; an unknown Frida path; the wrong file name; a zip.
     let cases = [
-        ("frida;server;android-arm64", xz("aemu-fs")),
-        ("frida;17.0.0;arm64", xz("aemu-fs")),
-        ("frida;server;android-arm64", xz("aemu-fi")),
-        ("frida;server;android-arm64", ArchiveFormat::Zip),
+        ("frida;server;android-arm64", xz("aemu-fs"), &src),
+        ("frida;17.0.0;arm64", xz("aemu-fs"), &src),
+        ("frida;server;android-arm64", xz("aemu-fi"), &src),
+        ("frida;server;android-arm64", ArchiveFormat::Zip, &zip),
     ];
-    for (path, format) in cases {
-        let err = install_atomically(&src, &sdk, &pkg(path, 17), &sha, &format).unwrap_err();
+    for (path, format, archive) in cases {
+        let err = install_atomically(archive, &sdk, &pkg(path, 17), &sha, &format).unwrap_err();
         assert!(
-            matches!(err, SdkError::UnexpectedBinary(_)) || matches!(format, ArchiveFormat::Zip),
+            matches!(err, SdkError::UnexpectedBinary(_)),
             "{path} {format:?}: {err:?}"
         );
         assert!(!sdk.join("frida").exists(), "{path} {format:?}");

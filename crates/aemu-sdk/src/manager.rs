@@ -3,10 +3,11 @@
 
 use crate::download::{DownloadProgress, download_verified, http_client};
 use crate::error::SdkError;
-use crate::install::install_atomically;
+use crate::frida::{FRIDA_LICENSE_ID, FridaPins, check_pinned, is_frida_path};
+use crate::install::{MAX_XZ_UNPACKED_BYTES, install_atomically};
 use crate::inventory::{InstalledComponent, scan_installed};
 use crate::license::LicenseStore;
-use crate::repo::{Archive, ArchiveFormat, Channel, License, RemotePackage, Revision};
+use crate::repo::{Archive, ArchiveFormat, Channel, License, RemotePackage, Repository, Revision};
 use crate::source::ComponentSource;
 use crate::user_error::UserError;
 use aemu_platform::{AppPaths, Host};
@@ -58,6 +59,8 @@ pub struct ComponentManager {
     free_space: SharedFreeSpaceFn,
     /// Held for a whole install so two installs never race on the same target directory.
     install_lock: Arc<Mutex<()>>,
+    /// What a `frida;` package must be exactly to be installed.
+    frida_pins: FridaPins,
 }
 
 /// Fetches the component list without borrowing the manager, so a caller can
@@ -92,8 +95,11 @@ impl Fetcher {
         let mut ok = 0usize;
         for source in self.sources.iter() {
             match source.fetch(&client).await {
-                Ok(repo) => {
+                Ok(mut repo) => {
                     ok += 1;
+                    if !source.provides_frida() {
+                        drop_frida(&mut repo);
+                    }
                     for l in repo.licenses {
                         if !licenses.contains(&l) {
                             licenses.push(l);
@@ -120,6 +126,19 @@ impl Fetcher {
     }
 }
 
+/// Removes Frida's packages and license from a source other than [`crate::FridaSource`]:
+/// they come only from the pins. Logs each dropped path (nothing else of the entry).
+fn drop_frida(repo: &mut Repository) {
+    repo.packages.retain(|p| {
+        let frida = is_frida_path(&p.path);
+        if frida {
+            tracing::warn!(path = %p.path, "ignored a Frida package from another source");
+        }
+        !frida
+    });
+    repo.licenses.retain(|l| l.id != FRIDA_LICENSE_ID);
+}
+
 /// One package of an install plan.
 struct Step {
     pkg: RemotePackage,
@@ -141,9 +160,13 @@ pub struct InstallJob {
     lock: Arc<Mutex<()>>,
 }
 
-/// Disk needed for an archive: download plus unpacked copy plus the previous version.
+/// Disk needed for an archive: download plus unpacked copy plus the previous version. An xz
+/// file may unpack to many times its size, so its cap is counted instead.
 fn space_needed(archive: &Archive) -> u64 {
-    archive.size.saturating_mul(22) / 10
+    match archive.format {
+        ArchiveFormat::Zip => archive.size.saturating_mul(22) / 10,
+        ArchiveFormat::Xz { .. } => archive.size.saturating_add(MAX_XZ_UNPACKED_BYTES),
+    }
 }
 
 /// `api_level` as comparable numbers (`"36"` -> (36, 0), `"37.2"` -> (37, 2)).
@@ -166,7 +189,15 @@ impl ComponentManager {
             channel_max: Channel::Stable,
             free_space: Arc::new(aemu_platform::free_space),
             install_lock: Arc::new(Mutex::new(())),
+            frida_pins: FridaPins::pinned(),
         }
+    }
+
+    /// Tests serve Frida assets from a local server, with pins to match.
+    #[cfg(test)]
+    pub(crate) fn with_frida_pins(mut self, pins: FridaPins) -> Self {
+        self.frida_pins = pins;
+        self
     }
 
     /// Replace the free-space probe (tests inject a small or fixed value).
@@ -275,7 +306,7 @@ impl ComponentManager {
     }
 
     /// Highest revision of `path` offered for this host within `channel_max`.
-    fn latest(&self, path: &str, channel_max: Channel) -> Option<&RemotePackage> {
+    pub(crate) fn latest(&self, path: &str, channel_max: Channel) -> Option<&RemotePackage> {
         self.packages
             .iter()
             .filter(|p| p.path == path && self.offered(p, channel_max))
@@ -389,6 +420,10 @@ impl ComponentManager {
     /// The plan, after checking that every license it needs is known and accepted.
     fn check_plan(&self, path: &str) -> Result<PlanSteps<'_>, SdkError> {
         let plan = self.plan_steps(path)?;
+        // Before any license check or download: a Frida package must be exactly the pin.
+        for (p, _, _) in &plan {
+            check_pinned(p, &self.frida_pins)?;
+        }
         let store = LicenseStore::new(&self.paths.sdk);
         for id in plan.iter().filter_map(|(p, _, _)| p.license_ref.as_deref()) {
             let accepted = self
@@ -530,4 +565,27 @@ async fn emit_failed(events: &Sender<ComponentEvent>, path: &str, err: &SdkError
             error: UserError::for_component(err, path),
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::Checksum;
+
+    #[test]
+    fn xz_space_counts_the_unpack_cap() {
+        let mut a = Archive {
+            host_os: None,
+            host_arch: None,
+            size: 1000,
+            checksum: Checksum::Sha256("ab".repeat(32)),
+            format: ArchiveFormat::Zip,
+            url: String::new(),
+        };
+        assert_eq!(space_needed(&a), 2200);
+        a.format = ArchiveFormat::Xz {
+            file_name: "aemu-fs".into(),
+        };
+        assert_eq!(space_needed(&a), 1000 + MAX_XZ_UNPACKED_BYTES);
+    }
 }

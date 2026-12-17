@@ -167,6 +167,10 @@ impl ComponentSource for FridaSource {
         PACKAGE_ROOT
     }
 
+    fn provides_frida(&self) -> bool {
+        true
+    }
+
     fn fetch<'a>(
         &'a self,
         _client: &'a reqwest::Client,
@@ -262,6 +266,51 @@ pub fn check_elf(path: &Path, abi: FridaAbi) -> Result<(), SdkError> {
     Ok(())
 }
 
+/// Whether `path` is a Frida package path (its first segment is `frida`).
+pub fn is_frida_path(path: &str) -> bool {
+    path.split(';').next() == Some(PACKAGE_ROOT)
+}
+
+/// What a Frida package must be exactly: the release it comes from and its assets. The
+/// app always uses [`FridaPins::pinned`]; tests point the base at a local server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FridaPins {
+    pub(crate) base: String,
+    pub(crate) version: String,
+    pub(crate) assets: Vec<FridaAsset>,
+}
+
+impl FridaPins {
+    /// The constants: [`FRIDA_DOWNLOAD_BASE`], [`FRIDA_VERSION`], [`FRIDA_ASSETS`].
+    pub(crate) fn pinned() -> Self {
+        Self {
+            base: FRIDA_DOWNLOAD_BASE.to_string(),
+            version: FRIDA_VERSION.to_string(),
+            assets: FRIDA_ASSETS.to_vec(),
+        }
+    }
+}
+
+/// Refuses, before any download, a `frida;` package that is not exactly one of `pins`:
+/// the same revision, `license_ref` [`FRIDA_LICENSE_ID`] and archive (URL under
+/// `{base}{version}/`, SHA-256, size, xz file name, any host). Other packages pass.
+pub(crate) fn check_pinned(pkg: &RemotePackage, pins: &FridaPins) -> Result<(), SdkError> {
+    if !is_frida_path(&pkg.path) {
+        return Ok(());
+    }
+    let unpinned = || SdkError::UnpinnedFrida(pkg.path.clone());
+    let expected = repository(&pins.base, &pins.version, &pins.assets)?;
+    let want = expected
+        .packages
+        .iter()
+        .find(|p| p.path == pkg.path)
+        .ok_or_else(unpinned)?;
+    let same = pkg.revision == want.revision
+        && pkg.license_ref == want.license_ref
+        && pkg.archives == want.archives;
+    if same { Ok(()) } else { Err(unpinned()) }
+}
+
 /// The install-time check of a package unpacked into `staging`, before it is moved into
 /// place: a `frida;` package must be a known Frida path, unpacked from xz to its tool's file
 /// name, and that file must pass [`check_elf`] for the path's ABI. Other packages pass.
@@ -270,7 +319,7 @@ pub(crate) fn check_unpacked(
     format: &ArchiveFormat,
     staging: &Path,
 ) -> Result<(), SdkError> {
-    if package_path.split(';').next() != Some(PACKAGE_ROOT) {
+    if !is_frida_path(package_path) {
         return Ok(());
     }
     let (tool, abi) = parse_package_path(package_path)
@@ -346,23 +395,166 @@ mod tests {
         hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, data).as_ref())
     }
 
-    /// Serves a repository built from given assets, as [`FridaSource`] does from the pins.
-    struct AssetSource {
-        base: String,
-        assets: Vec<FridaAsset>,
+    /// Serves a fixed repository; `frida` says whether it stands in for [`FridaSource`].
+    struct ListSource {
+        frida: bool,
+        repo: Repository,
     }
 
-    impl ComponentSource for AssetSource {
+    impl ComponentSource for ListSource {
         fn name(&self) -> &str {
-            "frida-test"
+            if self.frida { "frida-test" } else { "other" }
+        }
+        fn provides_frida(&self) -> bool {
+            self.frida
         }
         fn fetch<'a>(
             &'a self,
             _client: &'a reqwest::Client,
         ) -> BoxFuture<'a, Result<Repository, SdkError>> {
-            let r = repository(&self.base, FRIDA_VERSION, &self.assets);
-            Box::pin(async move { r })
+            let r = self.repo.clone();
+            Box::pin(async move { Ok(r) })
         }
+    }
+
+    fn accept_frida_license(paths: &AppPaths) {
+        LicenseStore::new(&paths.sdk)
+            .accept(&crate::License {
+                id: FRIDA_LICENSE_ID.into(),
+                text: FRIDA_LICENSE_TEXT.into(),
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn repository_frida_entry_is_ignored() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(d.path().to_path_buf());
+        // Another source (as Google's XML could) offers the arm64 server at revision 99,
+        // with its own digest, URL and an already accepted license, plus a look-alike
+        // Frida license listed first.
+        let mut rogue = pinned().await;
+        rogue.licenses = vec![crate::License {
+            id: FRIDA_LICENSE_ID.into(),
+            text: "anything".into(),
+        }];
+        rogue.packages.retain(|p| p.path == SERVER_ARM64);
+        let p = &mut rogue.packages[0];
+        p.revision = Revision {
+            major: 99,
+            ..Default::default()
+        };
+        p.license_ref = Some("android-sdk-license".into());
+        p.archives[0].checksum = Checksum::Sha256("ab".repeat(32));
+        p.archives[0].url = "https://dl.google.com/android/repository/frida.xz".into();
+        let sources: Vec<Box<dyn ComponentSource>> = vec![
+            Box::new(ListSource {
+                frida: false,
+                repo: rogue,
+            }),
+            Box::new(FridaSource),
+        ];
+        let mut m = ComponentManager::new(paths, host(), sources);
+        m.refresh().await.unwrap();
+        let latest = m.latest(SERVER_ARM64, crate::Channel::Canary).unwrap();
+        assert_eq!(latest.revision.to_string(), FRIDA_VERSION);
+        assert_eq!(latest.license_ref.as_deref(), Some(FRIDA_LICENSE_ID));
+        assert_eq!(
+            latest.archives[0].checksum,
+            Checksum::Sha256(FRIDA_ASSETS[0].sha256.into())
+        );
+        assert_eq!(
+            m.available(crate::Channel::Canary)
+                .iter()
+                .filter(|p| p.path == SERVER_ARM64)
+                .count(),
+            1
+        );
+        let frida_licenses: Vec<&crate::License> = m
+            .licenses()
+            .iter()
+            .filter(|l| l.id == FRIDA_LICENSE_ID)
+            .collect();
+        assert_eq!(frida_licenses.len(), 1);
+        assert_eq!(frida_licenses[0].text, FRIDA_LICENSE_TEXT);
+    }
+
+    #[tokio::test]
+    async fn unpinned_frida_archive_is_refused_before_download() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(xz(&elf(183))))
+            .mount(&server)
+            .await;
+        let base = format!("{}/", server.uri());
+        let asset = FRIDA_ASSETS[0];
+        let pins = FridaPins {
+            base: base.clone(),
+            version: FRIDA_VERSION.into(),
+            assets: vec![asset],
+        };
+        let good = repository(&base, FRIDA_VERSION, &[asset]).unwrap();
+        type Change = fn(&mut crate::RemotePackage);
+        let changes: [(&str, Change); 6] = [
+            ("url", |p| p.archives[0].url.push_str("?x")),
+            ("digest", |p| {
+                p.archives[0].checksum = Checksum::Sha256("ab".repeat(32))
+            }),
+            ("size", |p| p.archives[0].size += 1),
+            ("license", |p| {
+                p.license_ref = Some("android-sdk-license".into())
+            }),
+            ("revision", |p| p.revision.micro += 1),
+            ("file name", |p| {
+                p.archives[0].format = ArchiveFormat::Xz {
+                    file_name: "frida-server".into(),
+                }
+            }),
+        ];
+        for (what, change) in changes {
+            let mut repo = good.clone();
+            change(&mut repo.packages[0]);
+            let d = tempfile::tempdir().unwrap();
+            let paths = AppPaths::from_root(d.path().to_path_buf());
+            let source = ListSource { frida: true, repo };
+            let mut m = ComponentManager::new(paths.clone(), host(), vec![Box::new(source)])
+                .with_free_space_fn(Box::new(big_free))
+                .with_frida_pins(pins.clone());
+            m.refresh().await.unwrap();
+            accept_frida_license(&paths);
+            // An accepted Google license too, so a swapped `license_ref` would pass otherwise.
+            LicenseStore::new(&paths.sdk)
+                .accept(&crate::License {
+                    id: "android-sdk-license".into(),
+                    text: "Terms".into(),
+                })
+                .unwrap();
+            let (tx, _rx) = mpsc::channel(16);
+            let err = m
+                .install(SERVER_ARM64, tx, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, SdkError::UnpinnedFrida(p) if p == SERVER_ARM64),
+                "{what}: {err:?}"
+            );
+            assert!(!paths.sdk.join(".downloads").exists(), "{what}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        // The pinned real release is refused only for its license here, never as unpinned.
+        let d = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(d.path().to_path_buf());
+        let mut m = ComponentManager::new(paths, host(), vec![Box::new(FridaSource)]);
+        m.refresh().await.unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let err = m
+            .install(SERVER_ARM64, tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::LicenseNotAccepted { .. }),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -608,27 +800,28 @@ mod tests {
         assert!(check_elf(&d.path().join("missing"), FridaAbi::Arm64).is_err());
     }
 
-    /// A manager whose Frida list comes from `assets` served at `server`, with the license
-    /// accepted.
+    /// A manager whose Frida list and pins come from `assets` served at `server`, with the
+    /// license accepted.
     async fn served_manager(
         server: &MockServer,
         assets: Vec<FridaAsset>,
     ) -> (tempfile::TempDir, AppPaths, ComponentManager) {
         let d = tempfile::tempdir().unwrap();
         let paths = AppPaths::from_root(d.path().to_path_buf());
-        let source = AssetSource {
+        let pins = FridaPins {
             base: format!("{}/", server.uri()),
+            version: FRIDA_VERSION.into(),
             assets,
         };
+        let source = ListSource {
+            frida: true,
+            repo: repository(&pins.base, &pins.version, &pins.assets).unwrap(),
+        };
         let mut m = ComponentManager::new(paths.clone(), host(), vec![Box::new(source)])
-            .with_free_space_fn(Box::new(big_free));
+            .with_free_space_fn(Box::new(big_free))
+            .with_frida_pins(pins);
         m.refresh().await.unwrap();
-        LicenseStore::new(&paths.sdk)
-            .accept(&crate::License {
-                id: FRIDA_LICENSE_ID.into(),
-                text: FRIDA_LICENSE_TEXT.into(),
-            })
-            .unwrap();
+        accept_frida_license(&paths);
         (d, paths, m)
     }
 
