@@ -1,18 +1,29 @@
 //! The Traffic tab's Map view: the endpoints the traffic shows, grouped by
-//! app, then host, then path template (`/users/{id}`), then method, with
-//! counts, status classes, errors and findings (`⚑ n`). A click on a method
-//! shows its flows in the Flows view (`package:` `host:` `method:` `path:`);
-//! "Copy list" puts the map on the clipboard as plain text and "Save as
-//! Markdown…" writes it (`ProxyCommand::ExportEndpoints`).
+//! app, then host, then one row per path template (`/users/{id}`) and
+//! method, drawn as aligned columns: a method tag, the template (its
+//! placeholders muted), a count bar scaled to the host's busiest endpoint,
+//! status chips ("200 ×118") and errors and findings as words. A click on a
+//! row (or Enter when it has the focus) shows its flows in the Flows view
+//! (`package:` `host:` `method:` `path:`); "Find a path" narrows the rows by
+//! template or host without building the map again. "Copy list" puts the
+//! map on the clipboard as plain text and "Save as Markdown…" writes it
+//! (`ProxyCommand::ExportEndpoints`).
 //!
 //! The map is built by `aemu_core::build_map_where` and rebuilt at most once
 //! a second, never every frame. Names came from the device and the network:
-//! the core made them plain and cut them.
+//! the core made them plain (`sanitize_line`) and cut them; templates are cut
+//! again here for drawing, and the typed find text is cut before it is shown.
 
 use super::traffic_filters as filt;
+use crate::theme::{self, Palette};
 use crate::widgets::{muted, truncate};
-use aemu_core::{EndpointMap, HostNode, MethodNode, PathNode};
-use egui::{Button, CollapsingHeader, Label, RichText, Ui};
+use aemu_core::{AppNode, EndpointMap, HostNode, MethodNode, PathNode};
+use egui::collapsing_header::{CollapsingState, paint_default_icon};
+use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::{
+    Align, Button, Color32, FontId, Galley, Id, Label, Layout, Rect, RichText, Role, Sense, Stroke,
+    TextEdit, TextStyle, Ui, WidgetInfo, pos2, vec2,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,19 +33,42 @@ pub const COPY_LIST: &str = "Copy list";
 /// Saves the map as a Markdown file.
 pub const SAVE_MARKDOWN: &str = "Save as Markdown…";
 /// Under the buttons: what the map is, and what a click does.
-pub const ABOUT_LINE: &str = "Endpoints by app and host. Numbers in a path ({id}) stand for ids; queries are left out. Click a method to see its flows in the Flows view.";
+pub const ABOUT_LINE: &str = "Endpoints by app and host. Numbers in a path ({id}) stand for ids; queries are left out. Click a row to see its flows in the Flows view.";
 /// No flows (in scope).
 pub const EMPTY_LINE: &str = "No traffic to map yet.";
 /// Why the buttons are off.
 pub const NOTHING_TO_EXPORT: &str = "No traffic to export yet";
+/// The same reason, written out under the buttons when the map is empty.
+pub const EXPORT_OFF_LINE: &str =
+    "Copy list and Save as Markdown are off: no traffic to export yet.";
+/// The find box's label.
+pub const FIND_LABEL: &str = "Find a path";
 /// The map is rebuilt at most this often.
 pub const REBUILD_EVERY: Duration = Duration::from_secs(1);
 /// Path templates drawn per host (the list and the Markdown have them all).
 const DRAWN_TEMPLATES: usize = 300;
 /// Characters of a template drawn.
 const TEMPLATE_SHOWN: usize = 160;
+/// Characters of the find text kept and echoed.
+const FIND_CHARS: usize = 120;
 /// A host is open at first when its app has at most this many hosts.
 const OPEN_HOSTS_UP_TO: usize = 8;
+/// The count bar: full width, height and the least width drawn.
+const BAR_FULL: f32 = 72.0;
+const BAR_HEIGHT: f32 = 4.0;
+const BAR_MIN: f32 = 2.0;
+/// The template column's narrowest and widest width.
+const PATH_MIN: f32 = 120.0;
+const PATH_MAX: f32 = 520.0;
+/// The find field's width, and the width from which the toolbar is one row.
+const FIND_WIDTH: f32 = 200.0;
+const TOOLBAR_ONE_ROW: f32 = 720.0;
+/// Space between columns, and inside a row, tag and chip.
+const GAP: f32 = 12.0;
+const ROW_PAD: f32 = 6.0;
+const TAG_PAD: f32 = 6.0;
+const CHIP_PAD: f32 = 6.0;
+const CHIP_GAP: f32 = 4.0;
 
 /// The part of `template` before its first `{id}`, as the `path:` filter's
 /// text; none when that is only `/` (it would match everything).
@@ -67,46 +101,130 @@ pub fn filter_query(
     parts.join(" ")
 }
 
-/// Statuses as classes: "2xx 10 · 4xx 2".
-fn status_classes(statuses: &BTreeMap<u16, u32>) -> String {
-    let mut classes: BTreeMap<u16, u32> = BTreeMap::new();
-    for (status, n) in statuses {
-        let c = if (100..600).contains(status) {
-            status / 100
-        } else {
-            0
-        };
-        let total = classes.entry(c).or_insert(0);
-        *total = total.saturating_add(*n);
-    }
-    classes
-        .into_iter()
-        .map(|(c, n)| match c {
-            0 => format!("other {n}"),
-            c => format!("{c}xx {n}"),
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
+/// How a chip or a note is coloured. The words always carry the meaning;
+/// the colour only repeats it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    /// 2xx.
+    Ok,
+    /// 1xx, 3xx and anything else.
+    Neutral,
+    /// 4xx; findings.
+    Warn,
+    /// 5xx; errors.
+    Bad,
 }
 
-/// What follows a method's chip: status classes, errors and findings.
-fn facts_line(m: &MethodNode) -> String {
-    let mut parts = Vec::new();
-    let classes = status_classes(&m.statuses);
-    if !classes.is_empty() {
-        parts.push(classes);
+impl Tone {
+    fn of_class(class: u16) -> Self {
+        match class {
+            2 => Self::Ok,
+            4 => Self::Warn,
+            5 => Self::Bad,
+            _ => Self::Neutral,
+        }
     }
+
+    /// The fill and the text colour.
+    fn colors(self, p: &Palette) -> (Color32, Color32) {
+        let (base, text) = match self {
+            Self::Ok => (p.ok, p.ok_text),
+            Self::Neutral => (p.muted, p.muted),
+            Self::Warn => (p.warn, p.warn_text),
+            Self::Bad => (p.bad, p.bad_text),
+        };
+        (base.gamma_multiply(0.16), text)
+    }
+}
+
+/// A status's class (`2` for 2xx), or `0` outside 100..600.
+fn class_of(status: u16) -> u16 {
+    if (100..600).contains(&status) {
+        status / 100
+    } else {
+        0
+    }
+}
+
+/// The status chips of an endpoint: one per status when there are three
+/// or fewer ("200 ×118"), otherwise one per class ("2xx ×120"), "other"
+/// last.
+fn status_chips(statuses: &BTreeMap<u16, u32>) -> Vec<(String, Tone)> {
+    if statuses.len() <= 3 {
+        return statuses
+            .iter()
+            .map(|(s, n)| (format!("{s} ×{n}"), Tone::of_class(class_of(*s))))
+            .collect();
+    }
+    let mut classes: BTreeMap<u16, u32> = BTreeMap::new();
+    for (status, n) in statuses {
+        let total = classes.entry(class_of(*status)).or_insert(0);
+        *total = total.saturating_add(*n);
+    }
+    let mut chips: Vec<(String, Tone)> = classes
+        .iter()
+        .filter(|(c, _)| **c != 0)
+        .map(|(c, n)| (format!("{c}xx ×{n}"), Tone::of_class(*c)))
+        .collect();
+    if let Some(n) = classes.get(&0) {
+        chips.push((format!("other ×{n}"), Tone::Neutral));
+    }
+    chips
+}
+
+/// Errors and findings, as words.
+fn notes(m: &MethodNode) -> Vec<(String, Tone)> {
+    let mut out = Vec::new();
     if m.errors > 0 {
-        parts.push(format!(
-            "{} {}",
-            m.errors,
-            if m.errors == 1 { "error" } else { "errors" }
-        ));
+        out.push((plural(m.errors as usize, "error"), Tone::Bad));
     }
     if m.findings > 0 {
-        parts.push(format!("⚑ {}", m.findings));
+        out.push((plural(m.findings as usize, "finding"), Tone::Warn));
     }
-    parts.join(" · ")
+    out
+}
+
+/// The count bar's width for `count` flows when the busiest endpoint has
+/// `busiest`: in proportion, never under `BAR_MIN` nor over `full`.
+fn bar_width(count: u32, busiest: u32, full: f32) -> f32 {
+    if busiest == 0 {
+        return BAR_MIN;
+    }
+    let share = (f64::from(count) / f64::from(busiest)).min(1.0) as f32;
+    (full * share).clamp(BAR_MIN, full)
+}
+
+/// A template as text, its placeholders (`{id}`, `{uuid}`, `{redacted}`, any
+/// closed `{…}`) in `quiet` and the literal parts in `text`.
+fn template_job(template: &str, font: FontId, text: Color32, quiet: Color32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let mut add = |part: &str, color: Color32| {
+        if !part.is_empty() {
+            job.append(part, 0.0, TextFormat::simple(font.clone(), color));
+        }
+    };
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(len) = rest[open..].find('}') else {
+            break;
+        };
+        add(&rest[..open], text);
+        add(&rest[open..=open + len], quiet);
+        rest = &rest[open + len + 1..];
+    }
+    add(rest, text);
+    job
+}
+
+/// The id of an endpoint row (for the keyboard focus).
+fn row_id(id: &str, package: &str, host: &str, template: &str, method: &str) -> Id {
+    Id::unique(("map-row", id, package, host, template, method))
+}
+
+/// Whether an endpoint of `host` with `template` matches the find text
+/// (already lowercase; empty matches all).
+fn matches(find: &str, host: &str, template: &str) -> bool {
+    find.is_empty() || template.to_lowercase().contains(find) || host.to_lowercase().contains(find)
 }
 
 /// What the view asks of the tab.
@@ -131,10 +249,12 @@ struct Cached {
     map: Arc<EndpointMap>,
 }
 
-/// The map as last built.
+/// The map as last built, and the find text.
 #[derive(Debug, Default)]
 pub struct EndpointsView {
     cache: Option<Cached>,
+    /// "Find a path": narrows the rows drawn, never the map.
+    find: String,
 }
 
 impl EndpointsView {
@@ -186,7 +306,48 @@ impl EndpointsView {
         every_device: &mut bool,
     ) -> Option<EndpointsAction> {
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
+        let p = theme::palette_of(ui);
+        self.toolbar(ui, id, map, every_device, &mut action);
+        ui.add(Label::new(RichText::new(ABOUT_LINE).color(p.muted)).wrap());
+        if map.is_empty() {
+            muted(ui, EXPORT_OFF_LINE);
+            ui.add_space(8.0);
+            ui.label(EMPTY_LINE);
+            return action;
+        }
+        if self.find.chars().count() > FIND_CHARS {
+            self.find = self.find.chars().take(FIND_CHARS).collect();
+        }
+        let find = self.find.trim().to_lowercase();
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt(("endpoint-map", id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let mut any = false;
+                for app in &map.apps {
+                    any |= app_ui(ui, id, app, &find, &p, &mut action);
+                }
+                if !any {
+                    ui.add_space(8.0);
+                    let shown = sanitize(self.find.trim());
+                    muted(ui, format!("No paths match \"{shown}\""));
+                }
+            });
+        action
+    }
+
+    /// Copy list, Save as Markdown, All devices, and the find box on the
+    /// right (it wraps under them when narrow).
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        map: &EndpointMap,
+        every_device: &mut bool,
+        action: &mut Option<EndpointsAction>,
+    ) {
+        let mut buttons = |ui: &mut Ui, action: &mut Option<EndpointsAction>| {
             let copy = ui.add_enabled(!map.is_empty(), Button::new(COPY_LIST));
             let save = ui.add_enabled(!map.is_empty(), Button::new(SAVE_MARKDOWN));
             if map.is_empty() {
@@ -194,138 +355,467 @@ impl EndpointsView {
                 save.on_disabled_hover_text(NOTHING_TO_EXPORT);
             } else {
                 if copy.on_hover_text("Copy the map as plain text").clicked() {
-                    action = Some(EndpointsAction::Copy(aemu_core::map_list(map)));
+                    *action = Some(EndpointsAction::Copy(aemu_core::map_list(map)));
                 }
                 if save
                     .on_hover_text("Save the map as a Markdown file")
                     .clicked()
                 {
-                    action = Some(EndpointsAction::SaveMarkdown);
+                    *action = Some(EndpointsAction::SaveMarkdown);
                 }
             }
             ui.checkbox(every_device, "All devices")
                 .on_hover_text("Endpoints of every device's flows, not only this device's");
-        });
-        let note = crate::theme::palette_of(ui).muted;
-        ui.add(Label::new(RichText::new(ABOUT_LINE).color(note)).wrap());
+        };
         if map.is_empty() {
-            ui.add_space(8.0);
-            ui.label(EMPTY_LINE);
-            return action;
+            ui.horizontal_wrapped(|ui| buttons(ui, action));
+            return;
         }
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical()
-            .id_salt(("endpoint-map", id))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for app in &map.apps {
-                    let open_hosts = app.hosts.len() <= OPEN_HOSTS_UP_TO;
-                    CollapsingHeader::new(format!(
-                        "{} · {}",
-                        app.package,
-                        count(app.hosts.len() + app.more_hosts, "host")
-                    ))
-                    .id_salt(("map-app", id, &app.package))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        if ui.button("Show this app's flows").clicked() {
-                            action = Some(EndpointsAction::Filter(filter_query(
-                                &app.package,
-                                None,
-                                None,
-                                None,
-                            )));
-                        }
-                        for host in &app.hosts {
-                            host_ui(ui, id, &app.package, host, open_hosts, &mut action);
-                        }
-                        if app.more_hosts > 0 {
-                            muted(ui, format!("{} more hosts not shown", app.more_hosts));
-                        }
-                    });
-                }
+        // One row with the find box on the right when there's room, else
+        // the find box on a row of its own.
+        if ui.available_width() >= TOOLBAR_ONE_ROW {
+            ui.horizontal(|ui| {
+                buttons(ui, action);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.find_box(ui, id);
+                });
             });
-        action
+        } else {
+            ui.horizontal_wrapped(|ui| buttons(ui, action));
+            ui.horizontal(|ui| self.find_box(ui, id));
+        }
+    }
+
+    /// "Find a path" and its field (in a right-to-left row, the field comes
+    /// first so it sits at the right edge).
+    fn find_box(&mut self, ui: &mut Ui, id: &str) {
+        let rtl = ui.layout().prefer_right_to_left();
+        let field = |ui: &mut Ui, find: &mut String| {
+            ui.add(
+                TextEdit::singleline(find)
+                    .id_salt(("map-find", id))
+                    .hint_text("Path or host")
+                    .char_limit(FIND_CHARS)
+                    .desired_width(FIND_WIDTH),
+            )
+            .on_hover_text("Show only the paths whose template or host contains this text")
+        };
+        if rtl {
+            let edit = field(ui, &mut self.find);
+            let label = ui.label(FIND_LABEL);
+            edit.labelled_by(label.id);
+        } else {
+            let label = ui.label(FIND_LABEL);
+            field(ui, &mut self.find).labelled_by(label.id);
+        }
     }
 }
 
-fn count(n: usize, word: &str) -> String {
+/// Device and network text made plain once more, for text that didn't go
+/// through the core (the typed find text).
+fn sanitize(text: &str) -> String {
+    aemu_core::sanitize_line(&truncate(text, FIND_CHARS), false)
+}
+
+fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
-/// One host: its templates, each with a chip per method.
+/// A header's text: `name` in the text colour, then the muted parts, wide
+/// apart.
+fn header_job(ui: &Ui, name: &str, rest: &[String], p: &Palette) -> LayoutJob {
+    let font = TextStyle::Body.resolve(ui.style());
+    let mut job = LayoutJob::default();
+    job.append(name, 0.0, TextFormat::simple(font.clone(), p.text));
+    for part in rest.iter().filter(|r| !r.is_empty()) {
+        job.append(
+            &format!("   {part}"),
+            0.0,
+            TextFormat::simple(font.clone(), p.muted),
+        );
+    }
+    job
+}
+
+/// A collapsible header: the toggle, the text (a click on it toggles too),
+/// and a small "Show flows" button on the right. True when that button was
+/// clicked.
+fn header(
+    ui: &mut Ui,
+    state: &mut CollapsingState,
+    job: LayoutJob,
+    show_hint: &str,
+) -> (egui::Response, bool) {
+    let mut show = false;
+    let row = ui.horizontal(|ui| {
+        state.show_toggle_button(ui, paint_default_icon);
+        // Not focusable: the toggle before it already takes the keyboard.
+        let text = ui.add(
+            Label::new(job)
+                .sense(Sense::CLICK)
+                .selectable(false)
+                .truncate(),
+        );
+        if text.clicked() {
+            state.toggle(ui);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            show = ui
+                .add(Button::new(RichText::new("Show flows").small()))
+                .on_hover_text(show_hint)
+                .clicked();
+        });
+    });
+    (row.response, show)
+}
+
+/// What of one host is shown: the endpoint rows that match (capped for
+/// drawing), the matching templates and endpoints in all, and how many
+/// templates aren't drawn.
+struct HostRows<'a> {
+    host: &'a HostNode,
+    rows: Vec<(&'a PathNode, &'a MethodNode)>,
+    paths: usize,
+    endpoints: usize,
+    more: usize,
+}
+
+impl<'a> HostRows<'a> {
+    fn of(host: &'a HostNode, find: &str) -> Self {
+        let mut rows = Vec::new();
+        let (mut paths, mut endpoints, mut beyond) = (0usize, 0usize, 0usize);
+        for path in &host.paths {
+            if !matches(find, &host.host, &path.template) {
+                continue;
+            }
+            paths += 1;
+            endpoints += path.methods.len();
+            if paths > DRAWN_TEMPLATES {
+                beyond += 1;
+            } else {
+                rows.extend(path.methods.iter().map(|m| (path, m)));
+            }
+        }
+        // Templates the core dropped can't be matched: counted only when
+        // not finding.
+        let dropped = if find.is_empty() { host.more_paths } else { 0 };
+        Self {
+            host,
+            rows,
+            paths: paths + dropped,
+            endpoints,
+            more: beyond + dropped,
+        }
+    }
+}
+
+/// One app; false (and nothing drawn) when none of its rows match.
+fn app_ui(
+    ui: &mut Ui,
+    id: &str,
+    app: &AppNode,
+    find: &str,
+    p: &Palette,
+    action: &mut Option<EndpointsAction>,
+) -> bool {
+    let hosts: Vec<HostRows> = app
+        .hosts
+        .iter()
+        .map(|h| HostRows::of(h, find))
+        .filter(|h| h.paths > 0)
+        .collect();
+    let more_hosts = if find.is_empty() { app.more_hosts } else { 0 };
+    if hosts.is_empty() && more_hosts == 0 {
+        return false;
+    }
+    let endpoints: usize = hosts.iter().map(|h| h.endpoints).sum();
+    let facts = format!(
+        "{}, {}",
+        plural(hosts.len() + more_hosts, "host"),
+        plural(endpoints, "endpoint")
+    );
+    let open_hosts = app.hosts.len() <= OPEN_HOSTS_UP_TO;
+    let mut state = CollapsingState::load_with_default_open(
+        ui.ctx(),
+        Id::unique(("map-app", id, &app.package)),
+        true,
+    );
+    let job = header_job(ui, &app.package, &[facts], p);
+    let (head, show) = header(
+        ui,
+        &mut state,
+        job,
+        "Show this app's flows in the Flows view",
+    );
+    if show {
+        *action = Some(EndpointsAction::Filter(filter_query(
+            &app.package,
+            None,
+            None,
+            None,
+        )));
+    }
+    state.show_body_indented(&head, ui, |ui| {
+        for h in &hosts {
+            host_ui(ui, id, &app.package, h, open_hosts, p, action);
+        }
+        if more_hosts > 0 {
+            muted(ui, format!("{more_hosts} more hosts not shown"));
+        }
+    });
+    true
+}
+
+/// One host: its header, then its endpoint rows in aligned columns.
 fn host_ui(
     ui: &mut Ui,
     id: &str,
     package: &str,
-    host: &HostNode,
+    h: &HostRows,
     open: bool,
+    p: &Palette,
     action: &mut Option<EndpointsAction>,
 ) {
-    let schemes: Vec<&str> = host.schemes.iter().map(String::as_str).collect();
-    let title = if schemes.is_empty() {
-        host.host.clone()
-    } else {
-        format!("{} ({})", host.host, schemes.join(", "))
-    };
-    CollapsingHeader::new(format!(
-        "{title} · {}",
-        count(host.paths.len() + host.more_paths, "path")
-    ))
-    .id_salt(("map-host", id, package, &host.host))
-    .default_open(open)
-    .show(ui, |ui| {
-        if ui.button("Show this host's flows").clicked() {
-            *action = Some(EndpointsAction::Filter(filter_query(
-                package,
-                Some(&host.host),
-                None,
-                None,
-            )));
-        }
-        for path in host.paths.iter().take(DRAWN_TEMPLATES) {
-            path_ui(ui, package, &host.host, path, action);
-        }
-        let hidden = host.paths.len().saturating_sub(DRAWN_TEMPLATES) + host.more_paths;
-        if hidden > 0 {
+    let host = &h.host.host;
+    let schemes: Vec<&str> = h.host.schemes.iter().map(String::as_str).collect();
+    let job = header_job(ui, host, &[schemes.join(" "), plural(h.paths, "path")], p);
+    let mut state = CollapsingState::load_with_default_open(
+        ui.ctx(),
+        Id::unique(("map-host", id, package, host)),
+        open,
+    );
+    let (head, show) = header(
+        ui,
+        &mut state,
+        job,
+        "Show this host's flows in the Flows view",
+    );
+    if show {
+        *action = Some(EndpointsAction::Filter(filter_query(
+            package,
+            Some(host),
+            None,
+            None,
+        )));
+    }
+    state.show_body_indented(&head, ui, |ui| {
+        endpoint_rows(ui, id, package, host, &h.rows, p, action);
+        if h.more > 0 {
             muted(
                 ui,
-                format!("{hidden} more not shown here (the list and the Markdown have them)"),
+                format!(
+                    "{} more not shown here (the list and the Markdown have them)",
+                    h.more
+                ),
             );
         }
     });
 }
 
-/// One template and its methods.
-fn path_ui(
+/// One row's text, laid out once.
+struct RowText {
+    method: Arc<Galley>,
+    path: LayoutJob,
+    path_width: f32,
+    count: Arc<Galley>,
+    chips: Vec<(Arc<Galley>, Tone)>,
+    notes: Vec<Arc<Galley>>,
+}
+
+/// The rows of one host, columns sized to their widest cell, the template
+/// column shrinking (to `PATH_MIN`, then cut with "…") when room is short.
+fn endpoint_rows(
     ui: &mut Ui,
+    id: &str,
     package: &str,
     host: &str,
-    path: &PathNode,
+    rows: &[(&PathNode, &MethodNode)],
+    p: &Palette,
     action: &mut Option<EndpointsAction>,
 ) {
-    ui.add(Label::new(RichText::new(truncate(&path.template, TEMPLATE_SHOWN)).monospace()).wrap());
-    for m in &path.methods {
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(12.0);
-            if ui
-                .button(format!("{} · {}", m.method, m.count))
-                .on_hover_text("Show these flows in the Flows view")
-                .clicked()
-            {
-                *action = Some(EndpointsAction::Filter(filter_query(
-                    package,
-                    Some(host),
-                    Some(&m.method),
-                    Some(&path.template),
-                )));
-            }
-            let facts = facts_line(m);
-            if !facts.is_empty() {
-                muted(ui, facts);
-            }
-        });
+    if rows.is_empty() {
+        return;
     }
+    let mono = TextStyle::Monospace.resolve(ui.style());
+    let small = TextStyle::Small.resolve(ui.style());
+    let body = TextStyle::Body.resolve(ui.style());
+    let painter = ui.painter().clone();
+    let busiest = rows.iter().map(|(_, m)| m.count).max().unwrap_or(0);
+    let texts: Vec<RowText> = rows
+        .iter()
+        .map(|(path, m)| {
+            let template = truncate(&path.template, TEMPLATE_SHOWN);
+            let job = template_job(&template, mono.clone(), p.text, p.muted);
+            let path_width = painter.layout_job(job.clone()).size().x;
+            RowText {
+                method: painter.layout_no_wrap(m.method.clone(), mono.clone(), p.text),
+                path: job,
+                path_width,
+                count: painter.layout_no_wrap(m.count.to_string(), mono.clone(), p.text),
+                chips: status_chips(&m.statuses)
+                    .into_iter()
+                    .map(|(t, tone)| {
+                        let (_, color) = tone.colors(p);
+                        (painter.layout_no_wrap(t, small.clone(), color), tone)
+                    })
+                    .collect(),
+                notes: notes(m)
+                    .into_iter()
+                    .map(|(t, tone)| {
+                        let color = if tone == Tone::Bad {
+                            p.bad_text
+                        } else {
+                            p.warn_text
+                        };
+                        painter.layout_no_wrap(t, body.clone(), color)
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    let widest = |f: &dyn Fn(&RowText) -> f32| texts.iter().map(f).fold(0.0_f32, f32::max);
+    let tag_w = widest(&|t| t.method.size().x) + 2.0 * TAG_PAD;
+    let count_w = BAR_FULL + 6.0 + widest(&|t| t.count.size().x);
+    let chips_w = widest(&|t| {
+        t.chips
+            .iter()
+            .map(|(g, _)| g.size().x + 2.0 * CHIP_PAD + CHIP_GAP)
+            .sum()
+    });
+    let notes_w = widest(&|t| t.notes.iter().map(|g| g.size().x + GAP).sum());
+    let width = ui.available_width();
+    let fixed = ROW_PAD + tag_w + GAP + GAP + count_w + GAP + chips_w + notes_w + ROW_PAD;
+    let path_w = widest(&|t| t.path_width)
+        .min(PATH_MAX)
+        .min(width - fixed)
+        .max(PATH_MIN);
+    let row_h = texts
+        .iter()
+        .map(|t| t.method.size().y)
+        .fold(0.0_f32, f32::max)
+        + 2.0 * ROW_PAD;
+    let radius = ui.visuals().widgets.inactive.corner_radius;
+    let spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for ((path, m), t) in rows.iter().zip(texts) {
+        let rect = Rect::from_min_size(ui.cursor().min, vec2(width, row_h));
+        ui.advance_cursor_after_rect(rect);
+        let row = ui.interact(
+            rect,
+            row_id(id, package, host, &path.template, &m.method),
+            Sense::click(),
+        );
+        let label = format!(
+            "{} {} {}",
+            m.method,
+            path.template,
+            plural(m.count as usize, "flow")
+        );
+        row.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+        if row.gained_focus() {
+            row.scroll_to_me(None);
+        }
+        if !ui.is_rect_visible(rect) {
+            if row.clicked() {
+                *action = Some(row_filter(package, host, path, m));
+            }
+            continue;
+        }
+        let cut = t.path_width > path_w + 0.5 || path.template.chars().count() > TEMPLATE_SHOWN;
+        let paint = ui.painter_at(rect);
+        if row.hovered() || row.has_focus() {
+            paint.rect_filled(rect, radius, p.elevated);
+        }
+        if row.has_focus() {
+            paint.rect_stroke(
+                rect.shrink(1.0),
+                radius,
+                Stroke::new(1.5, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let mid = rect.center().y;
+        let mut x = rect.left() + ROW_PAD;
+        // Method tag.
+        let tag = Rect::from_min_size(
+            pos2(x, mid - t.method.size().y / 2.0 - 2.0),
+            vec2(tag_w, t.method.size().y + 4.0),
+        );
+        paint.rect(
+            tag,
+            radius,
+            p.elevated,
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+        paint.galley(
+            pos2(
+                tag.center().x - t.method.size().x / 2.0,
+                mid - t.method.size().y / 2.0,
+            ),
+            t.method,
+            p.text,
+        );
+        x += tag_w + GAP;
+        // Template, cut to its column.
+        let mut job = t.path;
+        job.wrap = TextWrapping::truncate_at_width(path_w);
+        let galley = paint.layout_job(job);
+        paint.galley(pos2(x, mid - galley.size().y / 2.0), galley, p.text);
+        x += path_w + GAP;
+        // Count bar and number.
+        let bar = bar_width(m.count, busiest, BAR_FULL);
+        paint.rect_filled(
+            Rect::from_min_size(pos2(x, mid - BAR_HEIGHT / 2.0), vec2(bar, BAR_HEIGHT)),
+            BAR_HEIGHT / 2.0,
+            p.accent,
+        );
+        paint.galley(
+            pos2(x + bar + 6.0, mid - t.count.size().y / 2.0),
+            t.count,
+            p.text,
+        );
+        x += count_w + GAP;
+        // Status chips.
+        let mut cx = x;
+        for (g, tone) in t.chips {
+            let (fill, _) = tone.colors(p);
+            let chip = Rect::from_min_size(
+                pos2(cx, mid - g.size().y / 2.0 - 2.0),
+                vec2(g.size().x + 2.0 * CHIP_PAD, g.size().y + 4.0),
+            );
+            paint.rect_filled(chip, radius, fill);
+            let w = chip.width();
+            paint.galley(pos2(cx + CHIP_PAD, mid - g.size().y / 2.0), g, p.text);
+            cx += w + CHIP_GAP;
+        }
+        x += chips_w;
+        // Errors and findings.
+        for g in t.notes {
+            let w = g.size().x;
+            paint.galley(pos2(x, mid - g.size().y / 2.0), g, p.text);
+            x += w + GAP;
+        }
+        if row.clicked() {
+            *action = Some(row_filter(package, host, path, m));
+        }
+        // A cut template is shown whole on hover too (the core keeps it
+        // plain and short); the row works the same without it.
+        if cut {
+            row.on_hover_text(path.template.as_str());
+        }
+    }
+    ui.spacing_mut().item_spacing.y = spacing;
+}
+
+/// The Flows filter a row sets.
+fn row_filter(package: &str, host: &str, path: &PathNode, m: &MethodNode) -> EndpointsAction {
+    EndpointsAction::Filter(filter_query(
+        package,
+        Some(host),
+        Some(&m.method),
+        Some(&path.template),
+    ))
 }
 
 #[cfg(test)]
@@ -335,8 +825,8 @@ mod tests {
     use crate::panels::traffic::{TrafficMode, TrafficView};
     use crate::pickers::Pick;
     use aemu_core::{
-        Command, DeviceKind, FlowId, FlowStore, NewFlow, OffsetDateTime, Protocol, ProxyCommand,
-        StoreLimits, Transport,
+        AppNode, Command, DeviceKind, FlowId, FlowStore, NewFlow, OffsetDateTime, Protocol,
+        ProxyCommand, StoreLimits, Transport,
     };
     use std::sync::Arc;
 
@@ -445,8 +935,85 @@ mod tests {
         (out, pick)
     }
 
+    /// `com.a` with two hosts (`api.test`: three endpoints, the busiest
+    /// 120 flows and one 60; `cdn.test`: one) and `com.b` with one host.
+    fn sample_map() -> EndpointMap {
+        let method = |m: &str, count: u32| MethodNode {
+            method: m.into(),
+            count,
+            ..MethodNode::default()
+        };
+        let path = |t: &str, methods| PathNode {
+            template: t.into(),
+            methods,
+        };
+        let host = |h: &str, paths| HostNode {
+            host: h.into(),
+            schemes: ["https".to_owned()].into(),
+            paths,
+            more_paths: 0,
+        };
+        EndpointMap {
+            apps: vec![
+                AppNode {
+                    package: "com.a".into(),
+                    hosts: vec![
+                        host(
+                            "api.test",
+                            vec![
+                                path("/v1/users", vec![method("POST", 60)]),
+                                path(
+                                    "/v1/users/{id}",
+                                    vec![method("DELETE", 1), method("GET", 120)],
+                                ),
+                            ],
+                        ),
+                        host("cdn.test", vec![path("/logo.png", vec![method("GET", 3)])]),
+                    ],
+                    more_hosts: 0,
+                },
+                AppNode {
+                    package: "com.b".into(),
+                    hosts: vec![host("b.test", vec![path("/ping", vec![method("HEAD", 1)])])],
+                    more_hosts: 0,
+                },
+            ],
+        }
+    }
+
+    /// One pass of the view alone: its action and the shapes drawn.
+    fn view_pass(
+        ctx: &egui::Context,
+        view: &mut EndpointsView,
+        map: &EndpointMap,
+        events: Vec<egui::Event>,
+    ) -> (Option<EndpointsAction>, Vec<egui::Shape>) {
+        let mut action = None;
+        let mut every = false;
+        let mut input = table::testing::input((1400.0, 12_000.0), events);
+        input.focused = true;
+        let mut output = ctx.run_ui(input, |ui| {
+            action = view.ui(ui, "d", map, &mut every).or(action.take());
+        });
+        output.textures_delta.clear();
+        (action, output.shapes.into_iter().map(|c| c.shape).collect())
+    }
+
+    fn view_texts(view: &mut EndpointsView, map: &EndpointMap) -> Vec<String> {
+        let ctx = egui::Context::default();
+        view_pass(&ctx, view, map, vec![]);
+        view_pass(&ctx, view, map, vec![])
+            .1
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn click_on_a_method_sets_the_filter() {
+    fn endpoint_row_click_sets_the_filter() {
         let f = fixture();
         let mut v = tab(&f);
         let texts = texts_of(&mut v);
@@ -456,7 +1023,9 @@ mod tests {
             !texts.iter().any(|t| t.contains("e.test")),
             "device e left out: {texts:?}"
         );
-        click(&mut v, "GET · 2");
+        // The GET row comes first (methods by name); a click on its path,
+        // not on a button, picks the row.
+        click(&mut v, "/users/{id}");
         assert_eq!(v.mode(), TrafficMode::Flows);
         assert_eq!(
             v.query_text(),
@@ -475,6 +1044,256 @@ mod tests {
         assert_eq!(path_prefix("/a/b"), Some("/a/b"));
         assert_eq!(path_prefix("/a/{id}/c"), Some("/a/"));
         assert_eq!(path_prefix("/{id}"), None);
+    }
+
+    #[test]
+    fn endpoint_row_answers_the_keyboard() {
+        let map = sample_map();
+        let mut view = EndpointsView::default();
+        let ctx = egui::Context::default();
+        view_pass(&ctx, &mut view, &map, vec![]);
+        view_pass(&ctx, &mut view, &map, vec![]);
+        // Tab reaches the first row; Enter on it picks it.
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let row = row_id("d", "com.a", "api.test", "/v1/users", "POST");
+        let mut reached = false;
+        for _ in 0..20 {
+            view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Tab, true)]);
+            view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Tab, false)]);
+            if ctx.memory(|m| m.focused()) == Some(row) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "the row takes the keyboard focus");
+        let (a, _) = view_pass(&ctx, &mut view, &map, vec![key(egui::Key::Enter, true)]);
+        assert_eq!(
+            a,
+            Some(EndpointsAction::Filter(
+                "package:com.a host:api.test method:POST path:/v1/users".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn placeholders_are_muted_segments() {
+        let (text, quiet) = (egui::Color32::WHITE, egui::Color32::GRAY);
+        let parts = |template: &str| {
+            let job = template_job(template, egui::FontId::monospace(13.0), text, quiet);
+            assert_eq!(job.text, template);
+            job.sections
+                .iter()
+                .map(|s| {
+                    (
+                        job.text[s.byte_range.start.0..s.byte_range.end.0].to_owned(),
+                        s.format.color,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let own = |v: Vec<(&str, egui::Color32)>| {
+            v.into_iter()
+                .map(|(s, c)| (s.to_owned(), c))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parts("/v1/users/{id}/x"),
+            own(vec![("/v1/users/", text), ("{id}", quiet), ("/x", text)])
+        );
+        // Several kinds (side by side they share one section), and a brace
+        // a cut left open.
+        assert_eq!(
+            parts("/{uuid}/{redacted}{id}/a/{i…"),
+            own(vec![
+                ("/", text),
+                ("{uuid}", quiet),
+                ("/", text),
+                ("{redacted}{id}", quiet),
+                ("/a/{i…", text)
+            ])
+        );
+        assert_eq!(parts("/plain"), own(vec![("/plain", text)]));
+    }
+
+    #[test]
+    fn status_chips_by_class_with_counts() {
+        let of = |pairs: &[(u16, u32)]| pairs.iter().copied().collect::<BTreeMap<u16, u32>>();
+        let chips = |v: &[(&str, Tone)]| {
+            v.iter()
+                .map(|(s, t)| ((*s).to_owned(), *t))
+                .collect::<Vec<_>>()
+        };
+        // Three or fewer statuses: one chip each.
+        assert_eq!(
+            status_chips(&of(&[(200, 118), (404, 2)])),
+            chips(&[("200 ×118", Tone::Ok), ("404 ×2", Tone::Warn)])
+        );
+        assert_eq!(
+            status_chips(&of(&[(301, 1), (500, 3), (999, 1)])),
+            chips(&[
+                ("301 ×1", Tone::Neutral),
+                ("500 ×3", Tone::Bad),
+                ("999 ×1", Tone::Neutral)
+            ])
+        );
+        // More: one chip per class, summed.
+        assert_eq!(
+            status_chips(&of(&[
+                (0, 1),
+                (101, 1),
+                (200, 5),
+                (201, 1),
+                (204, 2),
+                (403, 1),
+                (503, 4)
+            ])),
+            chips(&[
+                ("1xx ×1", Tone::Neutral),
+                ("2xx ×8", Tone::Ok),
+                ("4xx ×1", Tone::Warn),
+                ("5xx ×4", Tone::Bad),
+                ("other ×1", Tone::Neutral)
+            ])
+        );
+        assert!(status_chips(&BTreeMap::new()).is_empty());
+        // Errors and findings are words.
+        let m = MethodNode {
+            method: "GET".into(),
+            count: 3,
+            errors: 1,
+            findings: 2,
+            ..MethodNode::default()
+        };
+        assert_eq!(
+            notes(&m),
+            vec![
+                ("1 error".to_owned(), Tone::Bad),
+                ("2 findings".to_owned(), Tone::Warn)
+            ]
+        );
+        assert!(notes(&MethodNode::default()).is_empty());
+    }
+
+    #[test]
+    fn count_bar_scales_to_the_busiest_endpoint() {
+        assert_eq!(bar_width(120, 120, 80.0), 80.0);
+        assert_eq!(bar_width(60, 120, 80.0), 40.0);
+        // A single flow among many still shows.
+        assert_eq!(bar_width(1, 10_000, 80.0), BAR_MIN);
+        assert_eq!(bar_width(0, 0, 80.0), BAR_MIN);
+        assert!(bar_width(u32::MAX, 1, 80.0) <= 80.0);
+        // Drawn: the busiest of `api.test` (120) is full, 60 is half, and
+        // `cdn.test`'s only endpoint (3) is full in its own host.
+        let map = sample_map();
+        let mut view = EndpointsView::default();
+        let ctx = egui::Context::default();
+        view_pass(&ctx, &mut view, &map, vec![]);
+        let (_, shapes) = view_pass(&ctx, &mut view, &map, vec![]);
+        let bars: Vec<f32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) if (r.rect.height() - BAR_HEIGHT).abs() < 0.01 => {
+                    Some(r.rect.width())
+                }
+                _ => None,
+            })
+            .collect();
+        let near = |w: f32| bars.iter().filter(|b| (**b - w).abs() < 0.01).count();
+        assert_eq!(near(BAR_FULL), 3, "{bars:?}");
+        assert_eq!(near(BAR_FULL / 2.0), 1, "{bars:?}");
+        assert_eq!(near(BAR_MIN), 1, "{bars:?}");
+    }
+
+    #[test]
+    fn find_a_path_filters_rows_and_hides_empty_hosts() {
+        let map = sample_map();
+        let mut view = EndpointsView {
+            find: "USERS".into(),
+            ..EndpointsView::default()
+        };
+        let texts = view_texts(&mut view, &map);
+        assert!(texts.iter().any(|t| t == "/v1/users/{id}"), "{texts:?}");
+        // The headers count what matches.
+        assert!(
+            texts.iter().any(|t| t == "com.a   1 host, 3 endpoints"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "api.test   https   2 paths"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.starts_with("com.a")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("logo")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("cdn.test")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("com.b")), "{texts:?}");
+        // By host too.
+        view.find = "cdn".into();
+        let texts = view_texts(&mut view, &map);
+        assert!(texts.iter().any(|t| t == "/logo.png"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("users")), "{texts:?}");
+        // The map itself is untouched.
+        assert_eq!(map, sample_map());
+    }
+
+    #[test]
+    fn no_match_says_so() {
+        let map = sample_map();
+        let mut view = EndpointsView {
+            find: "nothing".into(),
+            ..EndpointsView::default()
+        };
+        let texts = view_texts(&mut view, &map);
+        assert!(
+            texts.iter().any(|t| t == "No paths match \"nothing\""),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.starts_with("com.a")), "{texts:?}");
+    }
+
+    #[test]
+    fn an_empty_map_says_why_the_buttons_are_off() {
+        let mut view = EndpointsView::default();
+        let texts = view_texts(&mut view, &EndpointMap::default());
+        assert!(texts.iter().any(|t| t == EMPTY_LINE), "{texts:?}");
+        assert!(texts.iter().any(|t| t == EXPORT_OFF_LINE), "{texts:?}");
+    }
+
+    #[test]
+    fn many_templates_are_capped_with_a_note() {
+        let paths = (0..DRAWN_TEMPLATES + 5)
+            .map(|i| PathNode {
+                template: format!("/p{i}"),
+                methods: vec![MethodNode {
+                    method: "GET".into(),
+                    count: 1,
+                    ..MethodNode::default()
+                }],
+            })
+            .collect();
+        let map = EndpointMap {
+            apps: vec![AppNode {
+                package: "com.a".into(),
+                hosts: vec![HostNode {
+                    host: "h.test".into(),
+                    schemes: ["https".to_owned()].into(),
+                    paths,
+                    more_paths: 2,
+                }],
+                more_hosts: 0,
+            }],
+        };
+        let mut view = EndpointsView::default();
+        let texts = view_texts(&mut view, &map);
+        assert!(
+            texts.iter().any(|t| t.starts_with("7 more not shown here")),
+            "{texts:?}"
+        );
     }
 
     #[test]
