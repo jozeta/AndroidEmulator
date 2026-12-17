@@ -3,16 +3,17 @@
 //! it starts; its events (already plain and capped by `aemu-frida`) are kept
 //! in arrival order up to [`MAX_TRACE_EVENTS`] and [`MAX_TRACE_BYTES`], and
 //! the rest only counted, so pages stay stable while a run goes on. At most
-//! [`MAX_TRACES`] traces are kept per device: the oldest goes first, an
-//! ended one before one whose run still records.
+//! [`MAX_TRACES`] recorded traces are kept per device: the oldest goes
+//! first, an ended one before one whose run still records.
 //!
 //! The events are untrusted text from the app's process: shown as plain
 //! text only, searched only by plain substrings ([`trace_query`]).
 //!
 //! A traffic session (format 3) saves a device's traces as attachments
 //! ([`TraceStore::attachments`]); opening one adds them back as read-only
-//! "From <file>" traces ([`TraceStore::load_attachments`]), which count
-//! against [`MAX_TRACES`] like any other.
+//! "From <file>" traces ([`TraceStore::load_attachments`]). Those have their
+//! own limit of [`MAX_TRACES`] per device: a loaded trace replaces only an
+//! older loaded one, never a recorded one.
 
 use aemu_frida::{Preset, RunId, TraceEvent, parse_trace_line, trace_line};
 use aemu_proxy::{Attachment, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_META, is_attachment_name};
@@ -139,14 +140,25 @@ impl TraceStore {
     ) -> String {
         let mut devices = self.lock();
         let d = devices.entry(device.to_owned()).or_default();
-        while d.len() >= MAX_TRACES {
-            let oldest = d.iter().position(|t| !t.live).unwrap_or(0);
-            d.remove(oldest);
+        // Recorded traces have their own limit: a recording drops only
+        // recorded traces, never a loaded one.
+        while d.iter().filter(|t| t.run.is_some()).count() >= MAX_TRACES {
+            let oldest = d
+                .iter()
+                .position(|t| t.run.is_some() && !t.live)
+                .or_else(|| d.iter().position(|t| t.run.is_some()));
+            match oldest {
+                Some(i) => {
+                    d.remove(i);
+                }
+                None => break,
+            }
         }
         let base = trace_name(package, presets, local);
         let taken = |n: &str| d.iter().any(|t| t.meta.name == n);
-        // At most MAX_TRACES - 1 others: one of 1..=MAX_TRACES is free.
-        let name = (1..=MAX_TRACES)
+        // At most MAX_TRACES - 1 recorded and MAX_TRACES loaded others: one
+        // of 1..=2 * MAX_TRACES is free (`-16` fits SUFFIX_ROOM).
+        let name = (1..=2 * MAX_TRACES)
             .map(|n| {
                 if n == 1 {
                     base.clone()
@@ -264,14 +276,15 @@ impl TraceStore {
     /// load returned; untrusted) as read-only "From <file>" traces, each on
     /// the device its details name. Left out: a name that isn't
     /// `[a-z0-9-]{1,64}`, details that aren't valid (JSON, a safe AVD id, a
-    /// package name, known presets), and traces past the room on their
-    /// device. They count against [`MAX_TRACES`]: each replaces the oldest
-    /// ended trace of a full device, never a live one, so at most
-    /// `MAX_TRACES` minus the live ones are added per device (the first in
-    /// the file's order). A name already used on the device gets `-2`,
-    /// `-3`, … Lines that aren't events are skipped and counted; events
-    /// past [`MAX_TRACE_EVENTS`] or [`MAX_TRACE_BYTES`] are counted as
-    /// dropped.
+    /// package name, known presets), and traces with no room on their
+    /// device. Loaded traces have their own limit of [`MAX_TRACES`] per
+    /// device, beside the recorded ones: a loaded trace replaces only the
+    /// oldest loaded trace of a full device, never a recorded one, and one
+    /// load adds at most `MAX_TRACES` per device (the first in the file's
+    /// order; a later one never replaces an earlier one of the same load).
+    /// A name already used on the device gets `-2`, `-3`, … Lines that
+    /// aren't events are skipped and counted; events past
+    /// [`MAX_TRACE_EVENTS`] or [`MAX_TRACE_BYTES`] are counted as dropped.
     pub fn load_attachments(&self, file: &str, attachments: &[Attachment]) -> LoadedTraces {
         let mut out = LoadedTraces::default();
         let mut added: HashMap<String, usize> = HashMap::new();
@@ -280,15 +293,8 @@ impl TraceStore {
                 out.left_out += 1;
                 continue;
             };
-            let room = {
-                let devices = self.lock();
-                let live = devices
-                    .get(&saved.device)
-                    .map_or(0, |d| d.iter().filter(|t| t.live).count());
-                MAX_TRACES.saturating_sub(live)
-            };
             let count = added.entry(saved.device.clone()).or_default();
-            if *count >= room {
+            if *count >= MAX_TRACES {
                 out.left_out += 1;
                 continue;
             }
@@ -296,8 +302,10 @@ impl TraceStore {
             out.lines_skipped += skipped;
             let mut devices = self.lock();
             let d = devices.entry(saved.device.clone()).or_default();
-            if d.len() >= MAX_TRACES {
-                match d.iter().position(|t| !t.live) {
+            if d.iter().filter(|t| t.run.is_none()).count() >= MAX_TRACES {
+                // The oldest loaded one: from an earlier load, since this
+                // one has added fewer than MAX_TRACES.
+                match d.iter().position(|t| t.run.is_none()) {
                     Some(oldest) => {
                         d.remove(oldest);
                     }
@@ -401,8 +409,9 @@ fn unique_name(d: &VecDeque<Trace>, want: &str) -> String {
     if !taken(want) {
         return want.to_owned();
     }
-    // At most MAX_TRACES - 1 others: one of these is free.
-    (2..=MAX_TRACES + 1)
+    // At most MAX_TRACES recorded and MAX_TRACES - 1 loaded others: one of
+    // these is free.
+    (2..=2 * MAX_TRACES + 1)
         .map(|n| {
             let suffix = format!("-{n}");
             // ASCII only (a valid attachment name).
@@ -747,24 +756,91 @@ mod tests {
         a.jsonl = long.into_bytes();
         let got = TraceStore::default().load_attachments("f", &[a]);
         assert_eq!((got.traces, got.lines_skipped), (1, 1));
+    }
 
-        // Loaded traces count against MAX_TRACES: they replace the oldest
-        // ended traces, never a live one, and those past the room left are
-        // left out.
-        let full = TraceStore::default();
-        let live = begin(&full, 100, "com.example.live");
-        let many: Vec<Attachment> = (0..10)
+    /// `n` attachments `<prefix>-<i>` of one saved trace of device "dev".
+    fn saved_copies(prefix: &str, n: usize) -> Vec<Attachment> {
+        let store = TraceStore::default();
+        begin(&store, 1, "com.example.app");
+        store.push("dev", RunId(1), &[event(1)]);
+        store.end("dev", RunId(1));
+        let one = store.attachments("dev").remove(0);
+        (0..n)
             .map(|i| Attachment {
-                name: format!("t-{i}"),
-                ..saved[0].clone()
+                name: format!("{prefix}-{i}"),
+                ..one.clone()
             })
-            .collect();
-        let got = full.load_attachments("many", &many);
-        assert_eq!((got.traces, got.left_out), (MAX_TRACES - 1, 3));
-        let kept: Vec<String> = full.traces("dev").into_iter().map(|m| m.name).collect();
-        assert_eq!(kept.len(), MAX_TRACES);
-        assert_eq!(kept[0], live);
-        assert_eq!(kept[1], "t-0");
+            .collect()
+    }
+
+    fn names(store: &TraceStore) -> Vec<String> {
+        store.traces("dev").into_iter().map(|m| m.name).collect()
+    }
+
+    #[test]
+    fn loading_a_session_never_evicts_recorded_traces() {
+        let store = TraceStore::default();
+        // A full device: one live run and MAX_TRACES - 1 ended ones.
+        let mut recorded = vec![begin(&store, 100, "com.example.live")];
+        for run in 1..MAX_TRACES as u64 {
+            recorded.push(begin(&store, run, &format!("com.example.app{run}")));
+            store.end("dev", RunId(run));
+        }
+        assert_eq!(names(&store), recorded);
+        // A session with more traces than the loaded limit: the first
+        // MAX_TRACES are added beside the recorded ones, the rest left out.
+        let got = store.load_attachments("s", &saved_copies("t", MAX_TRACES + 2));
+        assert_eq!((got.traces, got.left_out), (MAX_TRACES, 2));
+        let now = names(&store);
+        for r in &recorded {
+            assert!(now.contains(r), "{r} evicted: {now:?}");
+        }
+        let loaded = store
+            .traces("dev")
+            .into_iter()
+            .filter(|m| m.from_file.is_some())
+            .count();
+        assert_eq!(loaded, MAX_TRACES);
+        assert_eq!(now.len(), 2 * MAX_TRACES, "each kind has its own limit");
+        // A new recording drops the oldest ended recorded trace, never a
+        // loaded one.
+        let next = begin(&store, 50, "com.example.next");
+        let now = names(&store);
+        assert!(!now.contains(&recorded[1]), "{now:?}");
+        assert!(now.contains(&recorded[0]) && now.contains(&next));
+        assert!(now.contains(&"t-0".to_owned()), "{now:?}");
+        assert_eq!(now.len(), 2 * MAX_TRACES);
+    }
+
+    #[test]
+    fn loaded_traces_evict_only_loaded_ones() {
+        let store = TraceStore::default();
+        let mine = begin(&store, 1, "com.example.mine");
+        store.end("dev", RunId(1));
+        // A first session fills the loaded limit.
+        let got = store.load_attachments("a", &saved_copies("a", MAX_TRACES));
+        assert_eq!((got.traces, got.left_out), (MAX_TRACES, 0));
+        // A second one replaces the oldest loaded traces, one by one.
+        let got = store.load_attachments("b", &saved_copies("b", 3));
+        assert_eq!((got.traces, got.left_out), (3, 0));
+        let now = names(&store);
+        assert_eq!(now.len(), 1 + MAX_TRACES);
+        assert!(now.contains(&mine), "{now:?}");
+        for gone in ["a-0", "a-1", "a-2"] {
+            assert!(!now.contains(&gone.to_owned()), "{now:?}");
+        }
+        for kept in ["a-3", "b-0", "b-2"] {
+            assert!(now.contains(&kept.to_owned()), "{now:?}");
+        }
+        // Within one load, a later trace never pushes out an earlier one.
+        let got = store.load_attachments("c", &saved_copies("c", MAX_TRACES + 1));
+        assert_eq!((got.traces, got.left_out), (MAX_TRACES, 1));
+        let now = names(&store);
+        assert!(
+            now.contains(&"c-0".to_owned()) && now.contains(&mine),
+            "{now:?}"
+        );
+        assert!(!now.contains(&format!("c-{MAX_TRACES}")), "{now:?}");
     }
 
     #[test]

@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- Traffic sessions can now carry Frida traces (format 3; files without traces stay format 2).
 - Device names `COM0` and `LPT0` are treated as reserved Windows names, like `COM1` to `COM9`.
 - The Traffic tab hides plain CONNECT tunnels by default, with the new filter `-tunnel:plain`. CONNECT rows that were TLS-rejected, refused or failed always stay visible, so pinning failures are never hidden. The Methods row's **CONNECT** box stands for the plain tunnels and starts unchecked; **Reset filters** and **Clear filter** go back to that. The default counts as no filter (no count on Filters and tools, no "Filter on" banner).
 - Each device window remembers its view settings across restarts and reboots, in `ui/<device>.json` in the data folder: the open tab, the Traffic view, filter, columns you hid, sort, layout and inspector tab, the Findings, Map and Timeline choices, the Logcat query, level, wrap and buffers, and the Apps, Processes and Files filters, sorts and folder. Only what you changed in that window is saved: opening a window writes nothing, and the columns and Filters panel follow the shared settings until you change them there. **Reset this device's view** (in the Columns menu) forgets a device's own settings. Intercept, the Match & Replace switch, Remove HSTS, Repeater tabs and anything secret are never saved. Deleting a device deletes its file; cloning copies it.

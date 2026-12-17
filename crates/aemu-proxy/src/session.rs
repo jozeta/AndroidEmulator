@@ -49,7 +49,8 @@ use crate::ws::{MAX_WS_KEPT, MAX_WS_MESSAGE_KEPT, MAX_WS_MESSAGES, WsDir, WsKind
 
 /// The `format` a session's manifest names.
 pub const SESSION_FORMAT: &str = "aemu-traffic";
-/// The newest session format this app reads and the one it writes.
+/// The newest session format this app reads; it writes it only for a
+/// session with attachments (one without is written as version 2).
 pub const SESSION_VERSION: u32 = 3;
 /// The first version with attachments (`traces/`).
 const ATTACHMENTS_SINCE: u64 = 3;
@@ -562,7 +563,13 @@ fn write_session(
         .unwrap_or_default();
     let manifest = serde_json::to_vec(&Manifest {
         format: SESSION_FORMAT.into(),
-        version: u64::from(SESSION_VERSION),
+        // The lowest format that holds the content: without attachments,
+        // version 2 (which 1.1.0 opens).
+        version: if attachments.is_empty() {
+            ATTACHMENTS_SINCE - 1
+        } else {
+            u64::from(SESSION_VERSION)
+        },
         app: app_version.into(),
         created,
     })
@@ -2502,7 +2509,7 @@ mod tests {
                 .unwrap();
             serde_json::from_str(&text).unwrap()
         };
-        assert_eq!(manifest["version"], 3);
+        assert_eq!(manifest["version"], 2, "no traces: format 2");
         assert_eq!(SESSION_VERSION, 3);
 
         let (loaded, report) = load(&dest, tmp.path()).unwrap();
@@ -2970,6 +2977,26 @@ mod tests {
         let (loaded, report) = load(&plain, tmp.path().join("p").as_path()).unwrap();
         assert!(report.attachments.is_empty());
         assert!(loaded.shutdown(WAIT));
+    }
+
+    #[test]
+    fn session_without_traces_is_saved_as_v2() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (live, ids) = sample_store_v2(tmp.path());
+        // No attachments: the lowest format that holds it, so 1.1.0 opens it.
+        let plain = tmp.path().join("plain.aemutraffic");
+        save_session(&live, &ids, &plain, "1.2.0").unwrap();
+        assert_eq!(manifest_version(&plain), 2);
+        let empty = tmp.path().join("empty.aemutraffic");
+        save_session_with(&live, &ids, &empty, "1.2.0", &[]).unwrap();
+        assert_eq!(manifest_version(&empty), 2);
+        let (loaded, report) = load(&plain, tmp.path()).unwrap();
+        assert_eq!((report.flows, report.skipped), (4, 0));
+        assert!(loaded.shutdown(WAIT));
+        // With traces: format 3.
+        let traced = tmp.path().join("traced.aemutraffic");
+        save_session_with(&live, &ids, &traced, "1.2.0", &[attachment("a", &["{}"])]).unwrap();
+        assert_eq!(manifest_version(&traced), 3);
     }
 
     #[test]
