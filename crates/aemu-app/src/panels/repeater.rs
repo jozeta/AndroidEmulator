@@ -22,8 +22,8 @@ use crate::widgets::{muted, truncate};
 use aemu_core::{
     ANALYSIS_BODY, BodyDecoding, BodyForm, CUT_NOT_DECODED, Command, Event, FlowDetail, FlowId,
     FlowStore, MAX_EDIT_BODY, Protocol, RepeaterBody, RepeaterCommand, RepeaterRequest,
-    RepeaterResponse, RequestHead, Side, curl_parts, editable_text, parse_target, pretty_json,
-    render_request_head, sanitize_line,
+    RepeaterResponse, RequestHead, Side, curl_parts, editable_text, parse_target,
+    pretty_json_checked, render_request_head, sanitize_line,
 };
 use egui::{Button, Id, Key, Label, Modifiers, RichText, ScrollArea, TextEdit, Ui, vec2};
 use std::fmt;
@@ -419,7 +419,7 @@ impl RepeaterTab {
                 return None;
             };
             // The body as shown: decoded when it was; an older body let go
-            // is said in the title.
+            // is said in the title and in place of the body.
             let body = match &r.decoded {
                 _ if sent.body_dropped => Vec::new(),
                 BodyDecoding::Decoded { body, .. } => body.clone(),
@@ -432,6 +432,7 @@ impl RepeaterTab {
             let copy = ResponseCopy {
                 head: r.head.clone(),
                 body,
+                dropped: sent.body_dropped,
             };
             Some((title, Arc::new(copy)))
         };
@@ -527,7 +528,11 @@ impl ResponseView {
                     Ok(t) => t,
                     Err(e) => std::str::from_utf8(&shown[..e.valid_up_to()]).unwrap_or(""),
                 };
-                let pretty = if key.1 { pretty_json(text) } else { None };
+                let pretty = if key.1 {
+                    pretty_json_checked(text)
+                } else {
+                    None
+                };
                 lines.push(String::new());
                 lines.extend(
                     plain_body(pretty.as_deref().unwrap_or(text))
@@ -1658,6 +1663,22 @@ mod tests {
             shown.iter().any(|s| s.contains("didn't answer in time")),
             "{shown:?}"
         );
+    }
+
+    #[test]
+    fn pretty_json_leaves_plain_text_alone() {
+        let mut v = RepeaterView::default();
+        v.new_tab().unwrap();
+        v.open_tab_mut().unwrap().target = "https://api.test".into();
+        v.open_tab_mut().unwrap().pretty = true;
+        send_and_answer(&mut v, Ok(response("HTTP/1.1 200 OK", b"[INFO] a\n  b c")));
+        let shown = texts(&mut v);
+        assert!(shown.contains(&"[INFO] a".to_owned()), "{shown:?}");
+        assert!(shown.contains(&"  b c".to_owned()), "{shown:?}");
+        // JSON is still indented.
+        send_and_answer(&mut v, Ok(response("HTTP/1.1 200 OK", b"{\"k\":[1]}")));
+        let shown = texts(&mut v);
+        assert!(shown.contains(&"  \"k\": [".to_owned()), "{shown:?}");
     }
 
     #[test]

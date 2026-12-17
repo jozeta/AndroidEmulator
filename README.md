@@ -559,7 +559,7 @@ addresses and the app's own ports are refused, and the upstream proxy and server
 have received it)"); a late answer to a cancelled send is never shown as the next one's. Under the
 request the response shows: the status line, its size, the time and the protocol, the flow number, the
 headers and the body as plain text (the first 256 KiB; a binary body shows only its size), indented
-with **Pretty JSON**. A gzip or deflate body is shown decoded (the first 1 MiB, "gzip-decoded" in the
+with **Pretty JSON** (only a body that is JSON; other text shows as it is). A gzip or deflate body is shown decoded (the first 1 MiB, "gzip-decoded" in the
 facts line); other encodings such as `br` and `zstd` show as binary with the reason. What is sent is
 not changed: the request keeps its own `Accept-Encoding`. **◀** and **▶** walk the tab's last 20
 sends, each with its request back in the fields; **Copy as cURL** copies the shown send's request,
@@ -581,14 +581,17 @@ comparison is open. Each side is compared as text: for a flow its request line (
 headers, its body, the status and response headers and its body (the first 1 MiB of each body, gzip
 and deflate decoded); for a Repeater send its status line, headers and the body as shown. A binary
 body is one line, "[binary body: N bytes, sha256 …]", so two binary bodies compare equal only when
-their hashes do; a body that can't be read says so. Everything is made plain first (control
-characters become visible symbols). The older flow (or the earlier send) is the first side, marked
+their hashes do; a body that can't be read says so, and a Repeater body no longer kept in the tab's
+history shows as "[body no longer kept]". Line endings count: a line that ended in CRLF ends in a
+visible `␍`, and a body without a final line feed gets a last line "[no newline at end]", so bodies
+that differ only there show as changed. Everything is made plain first (control characters become
+visible symbols). The older flow (or the earlier send) is the first side, marked
 **−**, the other the second, marked **+**; lines only in the first start with **−** and lines only
 in the second with **+** (red and green repeat it), with the line numbers of each side.
 
 | Option | Default | What it does |
 |---|---|---|
-| Pretty JSON | on | Indents a body that starts with `{` or `[` before comparing, so a change in one field shows as one line. Turning it off compares the bodies as sent |
+| Pretty JSON | on | Indents a body that is JSON before comparing, so a change in one field shows as one line; any other text is compared as it is. Turning it off compares the bodies as sent |
 | ◀ ▶ | — | Walk the changes ("Change 2 of 5"); the list scrolls to the one shown |
 | Back | — | Closes the comparison and returns to Flows or the Repeater |
 

@@ -89,8 +89,8 @@ pub use chrome_fix::{CHROME_FIX_FOREIGN, CHROME_FIX_NEEDS_ROOT, CHROME_FIX_RESTA
 pub use commands::Command;
 pub use content::Content;
 pub use diff::{
-    Diff, DiffLine, DiffOp, MAX_DIFF_EDITS, MAX_DIFF_LINES, flow_text, line_diff, response_text,
-    stored_flow_text,
+    Diff, DiffLine, DiffOp, MAX_DIFF_EDITS, MAX_DIFF_LINES, NO_NEWLINE_AT_END, flow_text,
+    line_diff, response_text, stored_flow_text,
 };
 pub use endpoints::{
     AppNode, EndpointMap, HostNode, MAX_HOSTS, MAX_TEMPLATES, MethodNode, PathNode, build_map,

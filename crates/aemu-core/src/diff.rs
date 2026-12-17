@@ -12,7 +12,7 @@
 //! are untrusted network data.
 
 use crate::analysis::{AnalysisBody, body_with_info};
-use crate::view::{pretty_json as indent_json, sha256_hex};
+use crate::view::{pretty_json_checked, sha256_hex};
 use aemu_adb::sanitize_line;
 use aemu_proxy::{FlowDetail, FlowId, FlowState, FlowStore, Header, Side};
 use std::collections::HashMap;
@@ -21,6 +21,8 @@ use std::collections::HashMap;
 pub const MAX_DIFF_LINES: usize = 20_000;
 /// Edits (removed plus added lines) a diff has at most.
 pub const MAX_DIFF_EDITS: usize = 5_000;
+/// The line after a text body that doesn't end in a line feed.
+pub const NO_NEWLINE_AT_END: &str = "[no newline at end]";
 
 /// What a line of the diff is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +120,11 @@ impl<'a> Myers<'a> {
     }
 
     fn slot(&self, k: isize) -> usize {
+        // Sized for every diagonal a search reaches: a miss is a bug.
+        debug_assert!(
+            self.mid + k >= 0 && ((self.mid + k) as usize) < self.fwd.len(),
+            "diagonal {k} outside the V arrays"
+        );
         (self.mid + k).max(0) as usize
     }
 
@@ -382,16 +389,23 @@ fn push_body(out: &mut String, body: &AnalysisBody, pretty_json: bool) {
             binary(out, t.as_bytes());
         }
         AnalysisBody::Text(t) => {
-            // The indenter doesn't check JSON's grammar (it would join a
-            // plain text's lines): only what starts like JSON is indented.
-            let json = matches!(t.trim_start().as_bytes().first(), Some(b'{' | b'['));
-            let pretty = if pretty_json && json {
-                indent_json(t)
+            // Only JSON is indented (the indenter would join other text's
+            // lines).
+            let pretty = if pretty_json {
+                pretty_json_checked(t)
             } else {
                 None
             };
-            for line in pretty.as_deref().unwrap_or(t).lines() {
+            let text = pretty.as_deref().unwrap_or(t);
+            // Split on line feeds only: a carriage return before one stays
+            // and shows as `␍` (`sanitize_line`), so CRLF and LF differ.
+            let text = text.strip_suffix('\n').unwrap_or(text);
+            for line in text.split('\n') {
                 push_line(out, line);
+            }
+            // The body's own ending, also when indented.
+            if !t.ends_with('\n') {
+                push_line(out, NO_NEWLINE_AT_END);
             }
         }
         AnalysisBody::Bytes(b) => binary(out, b),
@@ -590,6 +604,55 @@ mod tests {
         // One more is too many (odd and even distances both counted).
         let b1 = format!("{b}extra\n");
         assert!(matches!(line_diff(&a, &b1), Diff::TooDifferent { .. }));
+    }
+
+    #[test]
+    fn crlf_only_difference_is_shown() {
+        let head = "HTTP/1.1 200 OK\r\n";
+        let crlf = response_text(head, b"a\r\nb\r\n", false);
+        let lf = response_text(head, b"a\nb\n", false);
+        // The carriage return stays visible at the line's end.
+        assert!(crlf.ends_with("\na\u{240d}\nb\u{240d}\n"), "{crlf:?}");
+        assert!(lf.ends_with("\na\nb\n"), "{lf:?}");
+        let d = line_diff(&crlf, &lf);
+        assert_eq!(edits(&d), 4, "both body lines changed");
+        check_valid(&crlf, &lf, &d);
+    }
+
+    #[test]
+    fn missing_final_newline_is_shown() {
+        let head = "HTTP/1.1 200 OK\r\n";
+        let without = response_text(head, b"a\nb", false);
+        let with = response_text(head, b"a\nb\n", false);
+        assert!(
+            without.ends_with("\na\nb\n[no newline at end]\n"),
+            "{without:?}"
+        );
+        assert!(!with.contains("[no newline at end]"), "{with:?}");
+        assert_eq!(edits(&line_diff(&without, &with)), 1);
+        // Indenting JSON keeps the body's own ending.
+        let json = response_text(head, b"{\"a\":1}\n", true);
+        assert!(json.ends_with("\n{\n  \"a\": 1\n}\n"), "{json:?}");
+        let json = response_text(head, b"{\"a\":1}", true);
+        assert!(json.ends_with("\n}\n[no newline at end]\n"), "{json:?}");
+        // Text that only starts like JSON is left as it is.
+        let log = response_text(head, b"[INFO] a\n  b\n", true);
+        assert!(log.ends_with("\n[INFO] a\n  b\n"), "{log:?}");
+    }
+
+    #[test]
+    fn diff_near_the_cap_is_fast() {
+        let a: Vec<String> = (0..MAX_DIFF_LINES).map(|i| format!("line {i}")).collect();
+        let mut b = a.clone();
+        for i in (0..MAX_DIFF_LINES).step_by(8) {
+            b[i] = format!("changed {i}");
+        }
+        let (a, b) = (a.join("\n"), b.join("\n"));
+        let start = std::time::Instant::now();
+        let d = line_diff(&a, &b);
+        let took = start.elapsed();
+        assert_eq!(edits(&d), MAX_DIFF_EDITS);
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
     }
 
     #[test]

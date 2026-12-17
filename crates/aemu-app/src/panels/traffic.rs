@@ -3298,7 +3298,12 @@ impl TrafficView {
         let mut picked: Option<(RowAction, usize)> = None;
         // A saved session's rows aren't this device's live traffic.
         let live = self.source.as_ref().is_none_or(|(s, _)| !s.read_only());
-        let pair = self.compare_pair();
+        // Both flows must be rows shown (not hidden by the filter).
+        let pair = self.compare_pair().filter(|(a, b)| {
+            [a, b]
+                .iter()
+                .all(|id| shown.iter().any(|&i| rows[i].id == **id))
+        });
         let mut menu = |ui: &mut Ui, row: usize| {
             for (action, label) in [
                 (RowAction::CopyUrl, "Copy URL"),

@@ -55,6 +55,21 @@ pub fn layout_for(width: f32) -> Layout {
 pub struct ResponseCopy {
     pub head: String,
     pub body: Vec<u8>,
+    /// The body was let go to keep the history small (`body` is empty).
+    pub dropped: bool,
+}
+
+/// The line that stands for a body the Repeater no longer keeps.
+pub const BODY_NOT_KEPT: &str = "[body no longer kept]";
+
+/// A Repeater response's text form; a body let go is one marker line.
+fn response_copy_text(r: &ResponseCopy, pretty: bool) -> String {
+    let mut text = response_text(&r.head, &r.body, pretty);
+    if r.dropped {
+        text.push_str(BODY_NOT_KEPT);
+        text.push('\n');
+    }
+    text
 }
 
 /// What is compared.
@@ -177,10 +192,9 @@ fn compute(source: &CompareSource, pretty: bool) -> Result<Ready, String> {
             stored_flow_text(store, *a, pretty).ok_or(FLOW_GONE)?,
             stored_flow_text(store, *b, pretty).ok_or(FLOW_GONE)?,
         ),
-        CompareSource::Responses { a, b } => (
-            response_text(&a.head, &a.body, pretty),
-            response_text(&b.head, &b.body, pretty),
-        ),
+        CompareSource::Responses { a, b } => {
+            (response_copy_text(a, pretty), response_copy_text(b, pretty))
+        }
     };
     let diff = line_diff(&a, &b);
     Ok(Ready::new(&a, &b, diff))
@@ -640,6 +654,7 @@ mod tests {
             Arc::new(ResponseCopy {
                 head: "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n".into(),
                 body: body.as_bytes().to_vec(),
+                dropped: false,
             })
         };
         CompareSource::Responses {
@@ -743,6 +758,19 @@ mod tests {
         let ctx = egui::Context::default();
         let texts = pass(&ctx, &mut far, 900.0);
         assert!(texts.contains(&TOO_DIFFERENT.to_string()), "{texts:?}");
+    }
+
+    #[test]
+    fn a_body_no_longer_kept_says_so() {
+        let copy = ResponseCopy {
+            head: "HTTP/1.1 200 OK\r\n".into(),
+            body: Vec::new(),
+            dropped: true,
+        };
+        assert!(
+            response_copy_text(&copy, true).ends_with(&format!("\n{BODY_NOT_KEPT}\n")),
+            "a marker, not an empty body"
+        );
     }
 
     #[test]

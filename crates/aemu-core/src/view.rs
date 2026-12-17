@@ -127,6 +127,33 @@ pub fn detect(path: &str, bytes: &[u8]) -> ViewKind {
     ViewKind::Text
 }
 
+/// `text` indented by [`pretty_json`] only when it is JSON: it starts with
+/// `{` or `[` and parses. `None` otherwise (show the text as it is), since
+/// the indenter would join the lines of other text.
+pub fn pretty_json_checked(text: &str) -> Option<String> {
+    if !matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'[')) {
+        return None;
+    }
+    // A raw control character inside a string (strict JSON wants it
+    // escaped) still counts: it is checked as a space.
+    let checked: std::borrow::Cow<'_, str> = if text.chars().any(char::is_control) {
+        text.chars()
+            .map(|c| {
+                if c.is_control() && !matches!(c, '\t' | '\n' | '\r') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .into()
+    } else {
+        text.into()
+    };
+    serde_json::from_str::<serde::de::IgnoredAny>(&checked).ok()?;
+    pretty_json(text)
+}
+
 /// `text` (JSON) indented with two spaces, in one pass that knows strings
 /// and escapes but not JSON's grammar. `None` when the brackets don't match,
 /// a string is left open, or the text is too large, too deep or would grow
