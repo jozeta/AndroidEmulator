@@ -242,6 +242,12 @@ pub struct TlsRejectView {
     open_hosts: BTreeSet<(String, String)>,
     /// The device's Frida state (fed by the panel each pass).
     pub frida: Option<FridaView>,
+    /// The wall clock for outcomes; `None`: the real one (tests set it).
+    pub clock: Option<OffsetDateTime>,
+    /// An ended Unpin's outcome is still settling (see
+    /// [`aemu_core::OUTCOME_GRACE`]): the view is drawn again until it
+    /// freezes.
+    settling: bool,
 }
 
 impl Default for TlsRejectView {
@@ -259,6 +265,8 @@ impl Default for TlsRejectView {
             unpins: HashMap::new(),
             open_hosts: BTreeSet::new(),
             frida: None,
+            clock: None,
+            settling: false,
         }
     }
 }
@@ -604,8 +612,15 @@ impl TlsRejectView {
                 Outcome::Next(unpin_outcome(cx.rows, cx.id, package, since, now, ended))
             }
         };
-        if run.ended.is_some() {
-            u.frozen = Some(outcome.clone());
+        if let Some(ended) = run.ended {
+            // A flow of the run gets its app only seconds later: flows that
+            // started before the end keep counting for a grace, then the
+            // outcome is fixed.
+            if now >= ended + aemu_core::OUTCOME_GRACE {
+                u.frozen = Some(outcome.clone());
+            } else {
+                self.settling = true;
+            }
         }
         Some((outcome, active.then_some(run.run)))
     }
@@ -635,7 +650,8 @@ impl TlsRejectView {
             return None;
         }
         let groups = std::mem::take(&mut self.groups);
-        let now = OffsetDateTime::now_utc();
+        let now = self.clock.unwrap_or_else(OffsetDateTime::now_utc);
+        self.settling = false;
         let mut action = None;
         let mut waiting = false;
         ScrollArea::vertical()
@@ -661,8 +677,9 @@ impl TlsRejectView {
         if let Some(wait) = self.next_retry(Instant::now()) {
             ui.ctx().request_repaint_after(wait);
         }
-        if waiting {
-            // "No new connection yet" comes by time alone.
+        if waiting || self.settling {
+            // "No new connection yet" comes by time alone, and so does
+            // the end of an ended run's grace.
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         action
@@ -1298,6 +1315,55 @@ mod tests {
         decrypted(&s, 1, "a1.test", 50);
         v.pull(&s, 1);
         v.tls.frida = Some(frida(true, vec![]));
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.contains(&closed), "{texts:?}");
+    }
+
+    #[test]
+    fn late_attributed_flow_still_decides_outcome() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        // The app's connection 2 was rejected at 25 s; the run ended at
+        // 30 s, before the connection's app was known.
+        rejected(&s, 2, "late.test", 25);
+        v.pull(&s, 1);
+        v.tls.frida = Some(frida(true, vec![unpin_run(7, Some(10), Some(30))]));
+        v.tls.clock = Some(at(31));
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.contains(&UnpinOutcome::AppClosed.text()), "{texts:?}");
+        // Within the grace the app is attributed: that flow decides.
+        s.set_package_for_conn("d", 2, "com.a".into());
+        v.pull(&s, 1);
+        v.tls.clock = Some(at(33));
+        let still = UnpinOutcome::StillRejected("late.test".into()).text();
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.contains(&still), "{texts:?}");
+        // And stays once the grace is over.
+        v.tls.clock = Some(at(40));
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.contains(&still), "{texts:?}");
+    }
+
+    #[test]
+    fn outcome_freezes_after_grace() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = one_app(&dir);
+        let mut v = tab(&s);
+        click(&mut v, DeviceKind::Research, UNPIN_BUTTON);
+        rejected(&s, 2, "late.test", 25);
+        v.pull(&s, 1);
+        v.tls.frida = Some(frida(true, vec![unpin_run(7, Some(10), Some(30))]));
+        // 5 s after the end: frozen as it is.
+        v.tls.clock = Some(at(35));
+        let closed = UnpinOutcome::AppClosed.text();
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(texts.contains(&closed), "{texts:?}");
+        // An attribution after the grace changes nothing.
+        s.set_package_for_conn("d", 2, "com.a".into());
+        v.pull(&s, 1);
+        v.tls.clock = Some(at(36));
         let (_, texts) = draw(&mut v, DeviceKind::Research);
         assert!(texts.contains(&closed), "{texts:?}");
     }

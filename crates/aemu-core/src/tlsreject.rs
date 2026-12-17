@@ -24,6 +24,11 @@ const MAX_COUNTED_HOSTS: usize = 4 * MAX_GROUP_HOSTS;
 pub const MAX_GROUP_FLOWS: usize = 1000;
 /// How long the outcome of an Unpin waits for the app's next connection.
 pub const OUTCOME_WINDOW: Duration = Duration::from_secs(60);
+/// How long after an Unpin run ended its outcome keeps being read: a
+/// connection gets its app only after `uidmap`'s window and slack (up to
+/// 3 s), so a flow that started before the end may count late. Flows that
+/// start after the end never count.
+pub const OUTCOME_GRACE: Duration = Duration::from_secs(5);
 
 /// TLS rejections of one app on one device (or, when the app isn't known,
 /// of one host).
@@ -274,7 +279,8 @@ impl UnpinOutcome {
 /// it runs). Only the bypassed run's connections count: flows of that app
 /// on that device that start in `[since, ended)`. The first of them that
 /// decides (a decrypted request, or a TLS rejection) gives it; without one,
-/// an ended run is "The app closed" for good, and an active one waits up to
+/// an ended run is "The app closed" (the UI reads it again for [`OUTCOME_GRACE`]
+/// after the end, then fixes it), and an active one waits up to
 /// [`OUTCOME_WINDOW`]. Flows of other apps and devices never count.
 ///
 /// The brief had `run_ended: bool`; `ended` replaces it (fix round 1) so
