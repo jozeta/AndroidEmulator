@@ -111,8 +111,9 @@ pub use aemu_proxy::{
     WsPage,
 };
 pub use aemu_sdk::{
-    Channel, ComponentEvent, ComponentSource, FRIDA_LICENSE_ID, FRIDA_VERSION, FridaAbi, FridaTool,
-    InstalledComponent, License, Phase, Revision, UserError, frida_package_path,
+    Channel, ComponentEvent, ComponentSource, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_VERSION,
+    FridaAbi, FridaTool, InstalledComponent, License, Phase, Revision, UserError,
+    frida_package_path,
 };
 pub use analysis::{ANALYSIS_BODY, AnalysisBody};
 pub use backup_format::{BackupError, BackupHeader, inflate_to_tar, read_header};
@@ -209,7 +210,7 @@ pub use traces::{
     TraceMeta, TraceStore, left_out_note, trace_query,
 };
 pub use ui_state::{
-    AppsUi, DeviceUiState, FilesUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,
+    AppsUi, DeviceUiState, FilesUi, FridaUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,
     UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver, UiStateStore, WindowUi,
 };
 pub use uidmap::{Assignment, UidCorrelator, package_for};

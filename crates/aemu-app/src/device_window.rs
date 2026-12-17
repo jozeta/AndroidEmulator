@@ -491,6 +491,12 @@ pub fn hand_off_window_events(
                     repaint.push(w.viewport());
                 }
             }
+            WindowEvent::Frida(id, update) => {
+                if let Some(w) = windows.get(&id).filter(|w| !w.is_closed()) {
+                    w.frida_event(update);
+                    repaint.push(w.viewport());
+                }
+            }
             WindowEvent::Tool(id, update) => match windows.get(&id) {
                 // A window that is closing is dropped on the app's next pass.
                 Some(w) if !w.is_closed() => {
@@ -754,6 +760,30 @@ impl DeviceWindow {
             st.shared_width = Some(cell);
         }
         self
+    }
+
+    /// Reads the Frida traces from `source` (the core's trace store).
+    pub fn with_traces(
+        self,
+        source: Arc<dyn crate::panels::traces::TraceSource + Send + Sync>,
+    ) -> Self {
+        lock(&self.state).tools.traces = Some(crate::panels::traces::SharedTraces(source));
+        self
+    }
+
+    /// What the core said about Frida on this device.
+    pub fn frida_event(&self, update: crate::view_state::FridaUpdate) {
+        let mut st = lock(&self.state);
+        match update {
+            crate::view_state::FridaUpdate::View(view) => st.tools.frida.on_view(view),
+            crate::view_state::FridaUpdate::Run(run, update) => st.tools.frida.on_run(run, update),
+        }
+    }
+
+    /// The Frida download's progress and how many Frida installs ended;
+    /// true if the window must redraw.
+    pub fn set_frida_install(&self, progress: Option<(u64, u64)>, ended: u64) -> bool {
+        lock(&self.state).tools.frida.set_install(progress, ended)
     }
 
     /// Fetches frames from `source` in the window's own passes.

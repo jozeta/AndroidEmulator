@@ -51,6 +51,7 @@ pub struct DeviceUiState {
     pub apps: AppsUi,
     pub processes: ProcessesUi,
     pub files: FilesUi,
+    pub frida: FridaUi,
 }
 
 impl Default for DeviceUiState {
@@ -63,6 +64,7 @@ impl Default for DeviceUiState {
             apps: AppsUi::default(),
             processes: ProcessesUi::default(),
             files: FilesUi::default(),
+            frida: FridaUi::default(),
         }
     }
 }
@@ -187,6 +189,21 @@ pub struct FilesUi {
     pub show_columns: Option<bool>,
 }
 
+/// The Frida tab's choices (never a token or anything from the device).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FridaUi {
+    /// The trace view's filter text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_filter: Option<String>,
+    /// The trace presets chosen (their ids, `Preset::id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presets: Option<Vec<String>>,
+    /// Trace by starting the app (true) or by attaching to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<bool>,
+}
+
 /// `s` cut to at most `max` bytes on a character boundary.
 fn cut(s: &mut String, max: usize) {
     if s.len() > max {
@@ -245,6 +262,10 @@ impl DeviceUiState {
         cut_opt(&mut self.processes.sort, MAX_NAME);
         cut_opt(&mut self.files.path, MAX_TEXT);
         cut_opt(&mut self.files.sort, MAX_NAME);
+        cut_opt(&mut self.frida.trace_filter, MAX_TEXT);
+        if let Some(p) = &mut self.frida.presets {
+            cut_list(p);
+        }
         self
     }
 }
@@ -776,6 +797,32 @@ mod tests {
         assert_eq!(names.len(), 1, "{names:?}");
         // A device without a file gets the defaults.
         assert_eq!(store.load("Other"), DeviceUiState::default());
+    }
+
+    #[test]
+    fn frida_choices_roundtrip_and_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UiStateStore::new(dir.path());
+        let mut s = DeviceUiState::default();
+        s.frida.trace_filter = Some("getInstance".into());
+        s.frida.presets = Some(vec!["crypto".into(), "network".into()]);
+        s.frida.spawn = Some(false);
+        store.save("Pixel_9", &s).unwrap();
+        assert_eq!(store.load("Pixel_9"), s);
+        // A file of an older version has no Frida choices: the defaults.
+        let ui = dir.path().join("ui");
+        std::fs::write(ui.join("Old.json"), "{\"version\":1}").unwrap();
+        assert_eq!(store.load("Old").frida, FridaUi::default());
+        // A hand-edited file can't make the tab hold more than it would.
+        let long = format!(
+            "{{\"version\":1,\"frida\":{{\"trace_filter\":\"{}\",\"presets\":[{}]}}}}",
+            "x".repeat(MAX_TEXT + 10),
+            vec!["\"crypto\""; MAX_LIST + 5].join(",")
+        );
+        std::fs::write(ui.join("Long.json"), long).unwrap();
+        let f = store.load("Long").frida;
+        assert_eq!(f.trace_filter.map(|t| t.len()), Some(MAX_TEXT));
+        assert_eq!(f.presets.map(|p| p.len()), Some(MAX_LIST));
     }
 
     #[test]

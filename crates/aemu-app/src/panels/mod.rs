@@ -1,5 +1,5 @@
 //! The developer tools panel on the right of a device window: one tab at a
-//! time (Apps, Logcat, Traffic, Processes, Files, Shell, adb), a notice for the last tool
+//! time (Apps, Logcat, Traffic, Frida, Processes, Files, Shell, adb), a notice for the last tool
 //! result, and the rules for files dropped on the window.
 //!
 //! The panel's width is the window's width beyond the screen and the toolbar.
@@ -25,6 +25,7 @@ pub mod files;
 pub mod find;
 pub mod finding_explain;
 pub mod findings;
+pub mod frida;
 pub mod h2tab;
 pub mod highlight;
 pub mod imagepreview;
@@ -46,6 +47,7 @@ pub mod table;
 pub mod terminal;
 pub mod text;
 pub mod timeline;
+pub mod traces;
 pub mod traffic;
 pub mod traffic_filters;
 pub mod viewer;
@@ -55,6 +57,7 @@ pub use adb::AdbView;
 pub use apps::AppsView;
 pub use context::{AppContext, context_chip};
 pub use files::FilesView;
+pub use frida::FridaTab;
 pub use logcat::LogcatView;
 pub use processes::ProcessesView;
 pub use shell::ShellView;
@@ -89,6 +92,7 @@ pub enum PanelKind {
     Apps,
     Logcat,
     Traffic,
+    Frida,
     Processes,
     Files,
     Shell,
@@ -96,10 +100,11 @@ pub enum PanelKind {
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 7] = [
+    pub const ALL: [PanelKind; 8] = [
         PanelKind::Apps,
         PanelKind::Logcat,
         PanelKind::Traffic,
+        PanelKind::Frida,
         PanelKind::Processes,
         PanelKind::Files,
         PanelKind::Shell,
@@ -111,6 +116,7 @@ impl PanelKind {
             PanelKind::Apps => "Apps",
             PanelKind::Logcat => "Logcat",
             PanelKind::Traffic => "Traffic",
+            PanelKind::Frida => "Frida",
             PanelKind::Processes => "Processes",
             PanelKind::Files => "Files",
             PanelKind::Shell => "Shell",
@@ -255,6 +261,10 @@ pub struct Tools {
     pub shell: ShellView,
     pub adb: AdbView,
     pub traffic: TrafficView,
+    pub frida: FridaTab,
+    /// The Frida traces (the core's store), for the Frida tab and the
+    /// Traffic tab's Save session.
+    pub traces: Option<traces::SharedTraces>,
     /// The app the Logcat, Files and Processes tabs are scoped to.
     pub context: Option<AppContext>,
     /// The context changed since the tabs last looked (see
@@ -303,6 +313,8 @@ impl Default for Tools {
             shell: ShellView::default(),
             adb: AdbView::default(),
             traffic: TrafficView::default(),
+            frida: FridaTab::default(),
+            traces: None,
             context: None,
             context_changed: false,
             pick: None,
@@ -334,6 +346,7 @@ impl Tools {
             apps: self.apps.ui_state(),
             processes: self.processes.ui_state(),
             files: self.files.ui_state(),
+            frida: self.frida.ui_state(),
         }
     }
 
@@ -350,6 +363,7 @@ impl Tools {
         self.apps.restore_ui(&s.apps);
         self.processes.restore_ui(&s.processes);
         self.files.restore_ui(&s.files);
+        self.frida.restore_ui(&s.frida);
     }
 
     /// Opens the panel on its last tab, or closes it.
@@ -564,6 +578,7 @@ impl Tools {
         match update {
             ToolUpdate::Failed(e) => {
                 self.adb.clipboard.failed();
+                self.frida.tool_failed();
                 self.set_notice(Message::error(e));
             }
             ToolUpdate::Clipboard(state) => self.adb.clipboard.answered(state),
@@ -775,6 +790,7 @@ impl Tools {
         self.shell.device_stopped();
         self.adb.device_stopped();
         self.traffic.device_stopped();
+        self.frida.device_stopped();
     }
 
     pub fn dismiss_notice(&mut self) {
@@ -1007,6 +1023,19 @@ impl Tools {
         let has_path = self.notice_path.is_some();
         if kind == PanelKind::Traffic {
             self.feed_timeline(id, out);
+            // Save session offers the traces it would save.
+            let count = self.traces.as_ref().map_or(0, |t| {
+                if self.traffic.session_shown() {
+                    t.0.loaded().len()
+                } else {
+                    t.0.traces(id).len()
+                }
+            });
+            self.traffic.set_traces(id, count);
+        }
+        if kind == PanelKind::Frida && device == DeviceKind::Research && self.apps.wants_list() {
+            // The app choice is the Apps tab's list.
+            self.apps.request(id, out);
         }
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room));
         {
@@ -1015,6 +1044,14 @@ impl Tools {
                 PanelKind::Apps => self.apps.ui(ui, id, device, &busy, &mut self.pick, out),
                 PanelKind::Logcat => self.logcat.ui(ui, id, &busy, out),
                 PanelKind::Traffic => self.traffic.ui(ui, id, device, &mut self.pick, out),
+                PanelKind::Frida => {
+                    let traces = self
+                        .traces
+                        .as_ref()
+                        .map(|t| &*t.0 as &dyn traces::TraceSource);
+                    self.frida
+                        .ui(ui, id, device, &self.apps.apps, traces, now, out);
+                }
                 PanelKind::Processes => self.processes.ui(ui, id, device, now, &busy, out),
                 PanelKind::Files => self.files.ui(ui, id, device, &busy, &mut self.pick, out),
                 PanelKind::Shell => {
@@ -1659,7 +1696,8 @@ mod tests {
     #[test]
     fn panel_availability_by_kind() {
         // Every tab works on both kinds, the shell included (as the shell user
-        // on a Play Store device).
+        // on a Play Store device); the Frida tab says on a Play Store device
+        // why it has nothing to offer.
         for kind in PanelKind::ALL {
             assert_eq!(panel_availability(kind, DeviceKind::Research), Ok(()));
             assert_eq!(panel_availability(kind, DeviceKind::PlayStore), Ok(()));
@@ -1671,6 +1709,7 @@ mod tests {
                 "Apps",
                 "Logcat",
                 "Traffic",
+                "Frida",
                 "Processes",
                 "Files",
                 "Shell",

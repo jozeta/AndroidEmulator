@@ -26,8 +26,12 @@ pub enum Pick {
         epoch: u64,
     },
     /// Where to save the traffic shown (the store at `epoch`) as a session
-    /// file.
-    SaveSession { epoch: u64 },
+    /// file; `traces_of`: with the Frida traces of this device (or of the
+    /// open session; see `ProxyCommand::SaveSession`).
+    SaveSession {
+        epoch: u64,
+        traces_of: Option<String>,
+    },
     /// A session file to open.
     OpenSession,
     /// Where to save the findings report of the store at `epoch` (the
@@ -166,14 +170,14 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                 })
             })
             .collect(),
-        Pick::SaveSession { epoch } => paths
+        Pick::SaveSession { epoch, traces_of } => paths
             .into_iter()
             .take(1)
             .map(|dest| {
                 Command::Proxy(ProxyCommand::SaveSession {
                     epoch: *epoch,
                     dest,
-                    traces_of: None,
+                    traces_of: traces_of.clone(),
                 })
             })
             .collect(),

@@ -3867,6 +3867,65 @@ mod tests {
     }
 
     #[test]
+    fn save_dialog_offers_include_frida_traces() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        begin(&s, "a.test", vec![]);
+        let mut v = view(&s, 1);
+        v.set_prefs(&aemu_core::TrafficPrefs {
+            filters_open: true,
+            ..Default::default()
+        });
+        // No traces: no box, and the save carries none.
+        let texts = drawn(&mut v);
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Include Frida traces")),
+            "{texts:?}"
+        );
+        let (_, pick) = click(&mut v, "Save session…");
+        let epoch = s.version().0;
+        assert_eq!(
+            pick,
+            Some(Pick::SaveSession {
+                epoch,
+                traces_of: None
+            })
+        );
+        // The device has traces: the box shows their number, ticked.
+        v.set_traces("d", 2);
+        let texts = drawn(&mut v);
+        assert!(
+            texts.iter().any(|t| t == "Include Frida traces (2)"),
+            "{texts:?}"
+        );
+        let (_, pick) = click(&mut v, "Save session…");
+        let pick = pick.expect("asks where");
+        assert_eq!(
+            pick,
+            Pick::SaveSession {
+                epoch,
+                traces_of: Some("d".into())
+            }
+        );
+        let dest = dir.path().join("t.aemutraffic");
+        let out = pickers::commands_for("d", &pick, vec![dest]);
+        assert!(
+            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::SaveSession { traces_of: Some(d), .. })] if d == "d"),
+            "{out:?}"
+        );
+        // Unticked: the save carries none.
+        click(&mut v, "Include Frida traces (2)");
+        let (_, pick) = click(&mut v, "Save session…");
+        assert_eq!(
+            pick,
+            Some(Pick::SaveSession {
+                epoch,
+                traces_of: None
+            })
+        );
+    }
+
+    #[test]
     fn save_and_load_session_buttons_send_commands() {
         let dir = tempfile::tempdir().expect("dir");
         let s = store(&dir);
@@ -3881,7 +3940,13 @@ mod tests {
         assert!(out.is_empty());
         let pick = pick.expect("asks where");
         let epoch = s.version().0;
-        assert_eq!(pick, Pick::SaveSession { epoch });
+        assert_eq!(
+            pick,
+            Pick::SaveSession {
+                epoch,
+                traces_of: None
+            }
+        );
         let dest = dir.path().join("new.aemutraffic");
         assert_eq!(pickers::refusal(&pick, std::slice::from_ref(&dest)), None);
         let out = pickers::commands_for("d", &pick, vec![dest.clone()]);

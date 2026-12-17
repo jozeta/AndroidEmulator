@@ -1188,6 +1188,11 @@ pub struct TrafficView {
     pending: bool,
     /// The saved session shown, if any (its file name, plain text).
     session: Option<String>,
+    /// The Frida traces Save session would include (see
+    /// [`TrafficView::set_traces`]): the window's device and how many.
+    traces: (String, usize),
+    /// "Include Frida traces (N)" is ticked (on unless the user unticks it).
+    include_traces: bool,
     /// Clear was clicked: waiting for the confirmation.
     confirm_clear: bool,
     /// The Raw capture section is open.
@@ -1408,6 +1413,8 @@ impl Default for TrafficView {
             source: None,
             pending: false,
             session: None,
+            traces: (String::new(), 0),
+            include_traces: true,
             confirm_clear: false,
             capture_open: false,
             footer_want: [FOOTER_BODY_CAP; 3],
@@ -1801,6 +1808,22 @@ impl TrafficView {
 
     /// The settings' Traffic choices: taken in when they changed since
     /// last time.
+    /// Whether a saved session is shown instead of the live traffic.
+    pub fn session_shown(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// The Frida traces a Save session would carry: with the live traffic,
+    /// device `device`'s recorded ones; with a session open, that
+    /// session's own (the core picks them by what is shown). `count` of
+    /// them; Save session offers "Include Frida traces (N)" when there are
+    /// any.
+    pub fn set_traces(&mut self, device: &str, count: usize) {
+        if self.traces.0 != device || self.traces.1 != count {
+            self.traces = (device.to_owned(), count);
+        }
+    }
+
     pub fn set_prefs(&mut self, prefs: &TrafficPrefs) {
         if self.prefs_in.as_ref() == Some(prefs) {
             return;
@@ -3849,8 +3872,11 @@ impl TrafficView {
                     {
                         self.action = None;
                         if let Some(store) = self.store() {
+                            let (device, count) = &self.traces;
                             self.pick = Some(Pick::SaveSession {
                                 epoch: store.version().0,
+                                traces_of: (self.include_traces && *count > 0)
+                                    .then(|| device.clone()),
                             });
                         }
                     }
@@ -3858,6 +3884,16 @@ impl TrafficView {
                 Err(why) => {
                     response.on_disabled_hover_text(why);
                 }
+            }
+            if self.traces.1 > 0 {
+                ui.checkbox(
+                    &mut self.include_traces,
+                    format!("Include Frida traces ({})", self.traces.1),
+                )
+                .on_hover_text(
+                    "Saves the Frida traces with the traffic, as recorded (their arguments \
+                     may hold secrets)",
+                );
             }
             let available = gate(false, "");
             let response = ui.add_enabled(available.is_ok(), Button::new("Open session…"));

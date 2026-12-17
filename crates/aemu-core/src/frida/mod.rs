@@ -77,6 +77,13 @@ pub enum FridaCommand {
     Install {
         device: String,
     },
+    /// The user clicked "Accept and download" on Frida's license: records
+    /// that acceptance (the component list is loaded first when needed),
+    /// then installs as [`FridaCommand::Install`] does. Sent only from that
+    /// click; the license is never accepted any other way.
+    AcceptAndInstall {
+        device: String,
+    },
     StartServer(String),
     StopServer(String),
     CheckServer(String),
@@ -103,6 +110,7 @@ impl FridaCommand {
     fn device(&self) -> &str {
         match self {
             FridaCommand::Install { device }
+            | FridaCommand::AcceptAndInstall { device }
             | FridaCommand::Unpin { device, .. }
             | FridaCommand::Trace { device, .. }
             | FridaCommand::StopRun { device, .. } => device,
@@ -257,7 +265,8 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
     tokio::spawn(async move {
         let device = cmd.device().to_owned();
         let result = match cmd {
-            FridaCommand::Install { device } => install(&c, &device).await,
+            FridaCommand::Install { device } => install(&c, &device, false).await,
+            FridaCommand::AcceptAndInstall { device } => install(&c, &device, true).await,
             FridaCommand::StartServer(d) => start_server(&c, &d).await,
             FridaCommand::StopServer(d) => stop_server(&c, &d).await,
             FridaCommand::CheckServer(d) => check_server(&c, &d).await,
@@ -385,8 +394,10 @@ pub(crate) async fn emit_view(core: &SharedCore, device: &str) {
 /// Installs both binaries for the device's ABI through the component
 /// pipeline (its progress and failures arrive as `ComponentProgress`). An
 /// unaccepted license is one `Failed` (`LicenseNotAccepted`) for the server
-/// package, and nothing is downloaded.
-async fn install(core: &SharedCore, device: &str) -> Result<(), UserError> {
+/// package, and nothing is downloaded. `accept`: the user accepted Frida's
+/// license with this click; it is recorded (through the components'
+/// license store) once the component list knows it, before the check.
+async fn install(core: &SharedCore, device: &str, accept: bool) -> Result<(), UserError> {
     let abi = supported(core, device)?;
     let paths: Vec<String> = TOOLS.iter().map(|t| frida_package_path(*t, abi)).collect();
     let known = |m: &aemu_sdk::ComponentManager| {
@@ -395,6 +406,10 @@ async fn install(core: &SharedCore, device: &str) -> Result<(), UserError> {
     };
     if !known(&*core.components.read().await) {
         crate::components::refresh(core.clone()).await;
+    }
+    if accept {
+        crate::components::accept_license(core.clone(), aemu_sdk::FRIDA_LICENSE_ID.to_owned())
+            .await?;
     }
     let pending = {
         let m = core.components.read().await;

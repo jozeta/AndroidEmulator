@@ -1,0 +1,1425 @@
+//! The Frida tab (Research devices): top to bottom, Frida's status and its
+//! download (behind its license, accepted by the user's click), the
+//! frida-server switch with its health and "Use with my tools", the app
+//! actions (Unpin and restart, Trace…), one row per injection run, and the
+//! trace view ([`super::traces`]).
+//!
+//! The tab's state lives here, not in widgets, so it survives the panel
+//! closing and opening. Nothing secret ever reaches it: the server's token
+//! goes from the core to the clipboard only (`Event::CopySecret`). Run
+//! texts (package names, hooked and missing lists, script errors, end
+//! texts) come from the device: plain text, cut, never markup.
+
+use super::traces::{TraceSource, TraceView, plain, preset_names};
+use crate::model::Availability;
+use crate::widgets::{self, muted, primary_button};
+use aemu_core::{
+    Command, DeviceKind, FRIDA_LICENSE_ID, FRIDA_LICENSE_TEXT, FRIDA_NEEDS_ROOT, FRIDA_VERSION,
+    FridaAbi, FridaCommand, FridaRunState, FridaUi, FridaView, MAX_RUNS_PER_DEVICE, PackageInfo,
+    Preset, RunId, RunKind, RunUpdate, RunView, ServerHealth,
+};
+use egui::{Id, Label, Modal, ProgressBar, RichText, ScrollArea, Ui};
+use std::collections::{BTreeSet, HashMap};
+
+/// The license dialog's accept button.
+pub const ACCEPT_LABEL: &str = "Accept and download";
+/// The server switch's label.
+pub const SERVER_LABEL: &str = "Run the server";
+pub const TOOLS_LABEL: &str = "Use with my tools…";
+pub const UNPIN_LABEL: &str = "Unpin and restart";
+pub const TRACE_LABEL: &str = "Trace…";
+pub const START_TRACE_LABEL: &str = "Start trace";
+/// What "Use with my tools" asks the user to understand before the copy.
+pub const TOKEN_WARNING: &str =
+    "Anyone with this token and access to this device can control every app on it.";
+/// The confirm dialog's copy button.
+pub const COPY_LABEL: &str = "Copy";
+/// Seconds between health checks while the server runs and the tab shows.
+const CHECK_EVERY: f64 = 10.0;
+/// Most entries of a hooked or missing list shown.
+const LIST_SHOWN: usize = 60;
+/// Most characters of one entry, a package name or an error.
+const NAME_CHARS: usize = 160;
+const ERROR_CHARS: usize = 600;
+
+const NOT_DOWNLOADED: &str = "Download Frida first";
+const NO_APP: &str = "Choose an app first";
+const TOO_MANY: &str = "At most 4 Frida runs at a time. Stop one first.";
+const NO_PRESET: &str = "Choose at least one preset";
+const NOT_RUNNING: &str = "Start the server first";
+const DOWNLOADING: &str = "Frida is being downloaded";
+
+/// The tab's state for one device window.
+#[derive(Debug)]
+pub struct FridaTab {
+    /// The core's last view of Frida on the device (`None` until asked).
+    pub view: Option<FridaView>,
+    /// The view was asked for in this device run.
+    asked: bool,
+    /// When the server's health was last asked for (window time).
+    last_check: f64,
+    /// The server switch was turned (to this) and the core hasn't answered.
+    server_pending: Option<bool>,
+    /// The app the actions are for.
+    pub package: Option<String>,
+    /// The presets ticked for Trace, in `Preset::ALL` order.
+    pub presets: Vec<Preset>,
+    /// Trace by starting the app (true) or by attaching to it.
+    pub spawn: bool,
+    /// The Trace… box is open.
+    trace_open: bool,
+    /// The license dialog is open, and since when (window time; `None`
+    /// until first drawn).
+    license: Option<Option<f64>>,
+    /// The "Use with my tools" confirmation is open.
+    confirm_copy: bool,
+    /// "Accept and download" was clicked and that install hasn't ended.
+    downloading: bool,
+    /// The download's bytes so far and in all, while it runs.
+    progress: Option<(u64, u64)>,
+    /// Frida installs that ended so far (the app counts them).
+    installs_ended: u64,
+    /// Each run's latest script error (plain, cut), by run id.
+    last_error: HashMap<u64, String>,
+    /// Runs whose details are open.
+    open_runs: BTreeSet<u64>,
+    pub traces: TraceView,
+}
+
+impl Default for FridaTab {
+    fn default() -> Self {
+        FridaTab {
+            view: None,
+            asked: false,
+            last_check: f64::NEG_INFINITY,
+            server_pending: None,
+            package: None,
+            presets: vec![Preset::Crypto, Preset::Network],
+            spawn: true,
+            trace_open: false,
+            license: None,
+            confirm_copy: false,
+            downloading: false,
+            progress: None,
+            installs_ended: 0,
+            last_error: HashMap::new(),
+            open_runs: BTreeSet::new(),
+            traces: TraceView::default(),
+        }
+    }
+}
+
+/// The download button: "Download Frida <pinned version>…".
+pub fn download_label() -> String {
+    format!("Download Frida {FRIDA_VERSION}…")
+}
+
+/// The ABI as Android names it.
+fn abi_name(abi: FridaAbi) -> &'static str {
+    match abi {
+        FridaAbi::Arm64 => "arm64-v8a",
+        FridaAbi::X86_64 => "x86_64",
+    }
+}
+
+fn count(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+fn is_active(r: &RunView) -> bool {
+    !matches!(r.state, FridaRunState::Ended(_))
+}
+
+fn kind_text(kind: &RunKind) -> String {
+    match kind {
+        RunKind::Unpin => "Unpin".to_owned(),
+        RunKind::Trace(p) => format!("Trace: {}", preset_names(p)),
+    }
+}
+
+fn state_text(s: &FridaRunState) -> String {
+    match s {
+        FridaRunState::Starting => "Starting…".to_owned(),
+        FridaRunState::Running => "Running".to_owned(),
+        FridaRunState::Ended(t) => plain(t, ERROR_CHARS),
+    }
+}
+
+/// A device list (hooked or missing) as one plain line.
+fn list_text(items: &[String]) -> String {
+    let mut shown: Vec<String> = items
+        .iter()
+        .take(LIST_SHOWN)
+        .map(|s| plain(s, NAME_CHARS))
+        .collect();
+    if items.len() > LIST_SHOWN {
+        shown.push(format!("… {} more", items.len() - LIST_SHOWN));
+    }
+    shown.join(", ")
+}
+
+/// The server's health as one line.
+pub fn health_text(h: &ServerHealth) -> String {
+    match h {
+        ServerHealth::Stopped => "Stopped".to_owned(),
+        ServerHealth::Running { port, .. } => format!("Running on the device's 127.0.0.1:{port}"),
+        ServerHealth::Unhealthy(why) => format!("Not responding: {}", plain(why, ERROR_CHARS)),
+    }
+}
+
+impl FridaTab {
+    /// The core's new view of Frida on the device.
+    pub fn on_view(&mut self, view: FridaView) {
+        self.server_pending = None;
+        self.last_error
+            .retain(|run, _| view.runs.iter().any(|r| r.run.0 == *run));
+        self.open_runs
+            .retain(|run| view.runs.iter().any(|r| r.run.0 == *run));
+        if view.installed.is_some() && self.progress.is_none() {
+            self.downloading = false;
+        }
+        self.view = Some(view);
+    }
+
+    /// What run `run` reported (between views).
+    pub fn on_run(&mut self, run: RunId, update: RunUpdate) {
+        if let RunUpdate::ScriptError(text) = &update {
+            self.last_error.insert(run.0, plain(text, ERROR_CHARS));
+        }
+        let Some(r) = self
+            .view
+            .as_mut()
+            .and_then(|v| v.runs.iter_mut().find(|r| r.run == run))
+        else {
+            return;
+        };
+        match update {
+            RunUpdate::State(s) => r.state = s,
+            RunUpdate::Unpin { hooked, missing } => {
+                r.hooked = hooked;
+                r.missing = missing;
+            }
+            RunUpdate::Hit { .. } => r.hits = r.hits.saturating_add(1),
+            RunUpdate::Trace(events) => {
+                r.events = r.events.saturating_add(events.len() as u64);
+            }
+            RunUpdate::Dropped(total) => r.dropped = r.dropped.max(total),
+            RunUpdate::ScriptError(_) => r.errors = r.errors.saturating_add(1),
+        }
+    }
+
+    /// The Frida download's progress (`None`: none runs) and how many
+    /// Frida installs have ended; an install that ended means a new view.
+    pub fn set_install(&mut self, progress: Option<(u64, u64)>, ended: u64) -> bool {
+        let mut changed = self.progress != progress;
+        self.progress = progress;
+        if ended != self.installs_ended {
+            self.installs_ended = ended;
+            self.downloading = false;
+            self.asked = false;
+            changed = true;
+        }
+        changed
+    }
+
+    /// The device's error notice came (a Frida command failed): a
+    /// download that hadn't begun won't, so the tab stops waiting for it.
+    /// (A download that runs keeps its progress.)
+    pub fn tool_failed(&mut self) {
+        if self.progress.is_none() {
+            self.downloading = false;
+        }
+        self.server_pending = None;
+    }
+
+    /// The device stopped: its server and runs are gone.
+    pub fn device_stopped(&mut self) {
+        self.view = None;
+        self.asked = false;
+        self.server_pending = None;
+        self.confirm_copy = false;
+        self.last_error.clear();
+        self.open_runs.clear();
+    }
+
+    /// Whether a run is starting or running.
+    pub fn any_active(&self) -> bool {
+        self.active_runs() > 0
+    }
+
+    fn active_runs(&self) -> usize {
+        self.view
+            .as_ref()
+            .map_or(0, |v| v.runs.iter().filter(|r| is_active(r)).count())
+    }
+
+    pub fn ui_state(&self) -> FridaUi {
+        let filter = self.traces.filter.trim();
+        FridaUi {
+            trace_filter: (!filter.is_empty()).then(|| filter.to_owned()),
+            presets: Some(self.presets.iter().map(|p| p.id().to_owned()).collect()),
+            spawn: Some(self.spawn),
+        }
+    }
+
+    pub fn restore_ui(&mut self, s: &FridaUi) {
+        if let Some(f) = &s.trace_filter {
+            self.traces.filter = f.chars().take(200).collect();
+        }
+        if let Some(p) = &s.presets {
+            self.presets = Preset::ALL
+                .into_iter()
+                .filter(|preset| p.iter().any(|id| id == preset.id()))
+                .collect();
+        }
+        if let Some(spawn) = s.spawn {
+            self.spawn = spawn;
+        }
+    }
+
+    fn installed(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| v.installed.is_some())
+    }
+
+    fn health(&self) -> ServerHealth {
+        self.view
+            .as_ref()
+            .map_or(ServerHealth::Stopped, |v| v.server.clone())
+    }
+
+    /// Whether Unpin and Trace can be used, or why not.
+    fn run_availability(&self) -> Availability {
+        if !self.installed() {
+            Err(NOT_DOWNLOADED)
+        } else if self.package.is_none() {
+            Err(NO_APP)
+        } else if self.active_runs() >= MAX_RUNS_PER_DEVICE {
+            Err(TOO_MANY)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The tab. `apps`: the Apps tab's list (the package choice).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        device: DeviceKind,
+        apps: &[PackageInfo],
+        traces: Option<&dyn TraceSource>,
+        now: f64,
+        out: &mut Vec<Command>,
+    ) {
+        let has_loaded = traces.is_some_and(|t| !t.loaded().is_empty());
+        if device == DeviceKind::PlayStore {
+            // No buttons: Frida needs root.
+            ui.label(RichText::new(FRIDA_NEEDS_ROOT).strong());
+            if let (true, Some(t)) = (has_loaded, traces) {
+                ui.add_space(8.0);
+                self.traces.ui(ui, id, t, now);
+            }
+            return;
+        }
+        if !self.asked {
+            self.asked = true;
+            self.last_check = now;
+            out.push(Command::Frida(FridaCommand::CheckServer(id.to_owned())));
+        }
+        if matches!(self.health(), ServerHealth::Running { .. })
+            && now - self.last_check >= CHECK_EVERY
+        {
+            self.last_check = now;
+            out.push(Command::Frida(FridaCommand::CheckServer(id.to_owned())));
+        }
+        if matches!(self.health(), ServerHealth::Running { .. }) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(CHECK_EVERY));
+        }
+        let supported = match self.view.as_ref().map(|v| &v.support) {
+            Some(Err(why)) => Err(plain(why, ERROR_CHARS)),
+            Some(Ok(abi)) => Ok(Some(*abi)),
+            None => Ok(None),
+        };
+        let has_device_traces = traces.is_some_and(|t| !t.traces(id).is_empty());
+        let show_traces = traces.is_some() && (has_loaded || has_device_traces);
+        let top = if show_traces {
+            (ui.available_height() * 0.5).max(160.0)
+        } else {
+            f32::INFINITY
+        };
+        ScrollArea::vertical()
+            .id_salt(("frida-tab", id))
+            .max_height(top)
+            .auto_shrink([false, true])
+            .show(ui, |ui| match &supported {
+                Err(why) => {
+                    ui.label(RichText::new(why.as_str()).strong());
+                }
+                Ok(abi) => {
+                    self.status(ui, *abi);
+                    ui.separator();
+                    self.server(ui, id, out);
+                    ui.separator();
+                    self.apps(ui, id, apps, out);
+                    ui.separator();
+                    self.runs(ui, id, out);
+                }
+            });
+        if let (true, Some(t)) = (show_traces, traces) {
+            ui.separator();
+            if self.any_active() {
+                active_line(ui);
+            }
+            self.traces.ui(ui, id, t, now);
+        }
+        self.license_dialog(ui, id, now, out);
+        self.copy_dialog(ui, id, out);
+    }
+
+    /// Frida's state on this computer, and the download.
+    fn status(&mut self, ui: &mut Ui, abi: Option<FridaAbi>) {
+        let Some(view) = &self.view else {
+            muted(ui, "Checking Frida…");
+            return;
+        };
+        if let Some(abi) = abi {
+            muted(ui, format!("Research device · {}", abi_name(abi)));
+        }
+        match &view.installed {
+            Some(v) => {
+                ui.label(format!("Frida {} downloaded", plain(v, 32)));
+            }
+            None => {
+                ui.label("Frida isn't downloaded yet");
+            }
+        }
+        let current = view.installed.as_deref() == Some(FRIDA_VERSION);
+        if let Some((done, total)) = self.progress {
+            let fraction = if total > 0 {
+                done as f32 / total as f32
+            } else {
+                0.0
+            };
+            ui.add(ProgressBar::new(fraction.clamp(0.0, 1.0)).text(format!(
+                "Downloading Frida… {}",
+                crate::model::format_bytes(done)
+            )));
+        } else if self.downloading {
+            muted(ui, "Starting the download…");
+        } else if !current {
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(ui, true, &download_label())
+                    .on_hover_text("Shows Frida's license; it is downloaded once you accept it")
+                    .clicked()
+                {
+                    self.license = Some(None);
+                }
+            });
+            muted(
+                ui,
+                "Frida's server and inject tool for this device, from Frida's GitHub releases, \
+                 checked against pinned hashes.",
+            );
+        }
+    }
+
+    /// The server switch, its health and "Use with my tools".
+    fn server(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        ui.label(RichText::new("Server").strong());
+        let health = self.health();
+        let on = !matches!(health, ServerHealth::Stopped);
+        let available: Availability = if !self.installed() {
+            Err(NOT_DOWNLOADED)
+        } else if self.downloading || self.progress.is_some() {
+            Err(DOWNLOADING)
+        } else {
+            Ok(())
+        };
+        ui.horizontal_wrapped(|ui| {
+            let shown = self.server_pending.unwrap_or(on);
+            let r = widgets::switch(ui, shown, SERVER_LABEL, available.is_ok());
+            match available {
+                Err(why) => {
+                    r.on_hover_text(why);
+                }
+                Ok(()) => {
+                    if r.on_hover_text(
+                        "Starts or stops Frida's server on the device (loopback only)",
+                    )
+                    .clicked()
+                    {
+                        let cmd = if shown {
+                            FridaCommand::StopServer(id.to_owned())
+                        } else {
+                            FridaCommand::StartServer(id.to_owned())
+                        };
+                        self.server_pending = Some(!shown);
+                        out.push(Command::Frida(cmd));
+                    }
+                }
+            }
+        });
+        if let Err(why) = available {
+            muted(ui, why);
+        }
+        let text = match self.server_pending {
+            Some(true) => "Starting…".to_owned(),
+            Some(false) => "Stopping…".to_owned(),
+            None => health_text(&health),
+        };
+        ui.horizontal_wrapped(|ui| {
+            let p = crate::theme::palette_of(ui);
+            let dot = match health {
+                ServerHealth::Running { .. } => p.ok,
+                ServerHealth::Unhealthy(_) => p.bad,
+                ServerHealth::Stopped => p.muted,
+            };
+            widgets::status_dot(ui, dot);
+            ui.add(Label::new(text).wrap());
+            if matches!(health, ServerHealth::Unhealthy(_))
+                && self.server_pending.is_none()
+                && available.is_ok()
+                && ui
+                    .button("Restart")
+                    .on_hover_text("Stops the server and starts it again")
+                    .clicked()
+            {
+                self.server_pending = Some(true);
+                out.push(Command::Frida(FridaCommand::StartServer(id.to_owned())));
+            }
+        });
+        let copy: Availability = if matches!(health, ServerHealth::Running { .. }) {
+            Ok(())
+        } else {
+            Err(NOT_RUNNING)
+        };
+        ui.horizontal_wrapped(|ui| {
+            if widgets::action_button(ui, TOOLS_LABEL, copy) {
+                self.confirm_copy = true;
+            }
+            if let Err(why) = copy {
+                muted(ui, why);
+            }
+        });
+    }
+
+    /// The app choice and its actions.
+    fn apps(&mut self, ui: &mut Ui, id: &str, apps: &[PackageInfo], out: &mut Vec<Command>) {
+        ui.label(RichText::new("Apps").strong());
+        let selected = self
+            .package
+            .as_deref()
+            .map_or_else(|| "Choose an app".to_owned(), |p| plain(p, NAME_CHARS));
+        egui::ComboBox::from_id_salt(("frida-app", id))
+            .selected_text(selected)
+            .width(ui.available_width().min(320.0))
+            .show_ui(ui, |ui| {
+                if apps.is_empty() {
+                    muted(ui, "No apps listed yet");
+                }
+                for a in apps {
+                    let chosen = self.package.as_deref() == Some(a.package.as_str());
+                    if ui
+                        .selectable_label(chosen, plain(&a.package, NAME_CHARS))
+                        .clicked()
+                    {
+                        self.package = Some(a.package.clone());
+                    }
+                }
+            });
+        let available = self.run_availability();
+        ui.horizontal_wrapped(|ui| {
+            let unpin = ui.add_enabled(available.is_ok(), egui::Button::new(UNPIN_LABEL));
+            match available {
+                Ok(()) => {
+                    if unpin
+                        .on_hover_text(
+                            "Force-stops the app and starts it again with certificate pinning \
+                             switched off",
+                        )
+                        .clicked()
+                        && let Some(package) = self.package.clone()
+                    {
+                        out.push(Command::Frida(FridaCommand::Unpin {
+                            device: id.to_owned(),
+                            package,
+                        }));
+                    }
+                }
+                Err(why) => {
+                    unpin.on_disabled_hover_text(why);
+                }
+            }
+            let trace = ui.add_enabled(
+                available.is_ok(),
+                egui::Button::selectable(self.trace_open, TRACE_LABEL),
+            );
+            match available {
+                Ok(()) => {
+                    if trace
+                        .on_hover_text(
+                            "Records the app's calls to the APIs of the presets you choose",
+                        )
+                        .clicked()
+                    {
+                        self.trace_open = !self.trace_open;
+                    }
+                }
+                Err(why) => {
+                    trace.on_disabled_hover_text(why);
+                }
+            }
+        });
+        if let Err(why) = available {
+            muted(ui, why);
+            return;
+        }
+        if self.trace_open {
+            self.trace_box(ui, id, out);
+        }
+    }
+
+    /// Trace…: the presets, Spawn or Attach, and Start trace.
+    fn trace_box(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        widgets::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for preset in Preset::ALL {
+                    let mut on = self.presets.contains(&preset);
+                    if ui.checkbox(&mut on, preset.label()).changed() {
+                        self.presets = Preset::ALL
+                            .into_iter()
+                            .filter(|p| {
+                                if *p == preset {
+                                    on
+                                } else {
+                                    self.presets.contains(p)
+                                }
+                            })
+                            .collect();
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.radio_value(&mut self.spawn, true, "Start the app")
+                    .on_hover_text(
+                        "Force-stops the app, then starts it traced from its first call",
+                    );
+                ui.radio_value(&mut self.spawn, false, "Attach to it")
+                    .on_hover_text("Traces the app as it runs now; it must be running");
+            });
+            let available: Availability = if self.presets.is_empty() {
+                Err(NO_PRESET)
+            } else {
+                Ok(())
+            };
+            ui.horizontal_wrapped(|ui| {
+                if widgets::action_button(ui, START_TRACE_LABEL, available)
+                    && let Some(package) = self.package.clone()
+                {
+                    out.push(Command::Frida(FridaCommand::Trace {
+                        device: id.to_owned(),
+                        package,
+                        presets: self.presets.clone(),
+                        spawn: self.spawn,
+                    }));
+                    self.trace_open = false;
+                }
+                if let Err(why) = available {
+                    muted(ui, why);
+                }
+            });
+        });
+    }
+
+    /// One row per run, newest first.
+    fn runs(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        let mut runs: Vec<RunView> = self
+            .view
+            .as_ref()
+            .map(|v| v.runs.clone())
+            .unwrap_or_default();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.started));
+        let active = runs.iter().filter(|r| is_active(r)).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Runs").strong());
+            if active > 0 {
+                muted(ui, format!("{active} active"));
+            }
+        });
+        if runs.is_empty() {
+            muted(ui, "No runs yet. Unpin or trace an app to start one.");
+            return;
+        }
+        for r in &runs {
+            self.run_row(ui, id, r, out);
+        }
+    }
+
+    fn run_row(&mut self, ui: &mut Ui, id: &str, r: &RunView, out: &mut Vec<Command>) {
+        let p = crate::theme::palette_of(ui);
+        let error = self.last_error.get(&r.run.0).cloned();
+        let has_details = !r.hooked.is_empty() || !r.missing.is_empty() || error.is_some();
+        let open = self.open_runs.contains(&r.run.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut toggle = false;
+            if has_details {
+                toggle |= super::table::disclosure(ui, open);
+            }
+            let dot = match &r.state {
+                FridaRunState::Running => p.ok,
+                FridaRunState::Starting => p.warn,
+                FridaRunState::Ended(t) if t.starts_with("Frida couldn't start") => p.bad,
+                FridaRunState::Ended(_) => p.muted,
+            };
+            widgets::status_dot(ui, dot);
+            let name = ui.add(
+                Label::new(RichText::new(plain(&r.package, NAME_CHARS)).strong())
+                    .sense(egui::Sense::click()),
+            );
+            if has_details {
+                toggle |= name
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+            }
+            muted(ui, kind_text(&r.kind));
+            ui.label(state_text(&r.state));
+            let counted = match r.kind {
+                RunKind::Unpin => count(r.hits, "hit", "hits"),
+                RunKind::Trace(_) => count(r.events, "call", "calls"),
+            };
+            muted(ui, counted);
+            if r.dropped > 0 {
+                let mut text = format!("{} dropped", r.dropped);
+                if r.too_long > 0 {
+                    text.push_str(&format!(
+                        " ({})",
+                        count(r.too_long, "line too long", "lines too long")
+                    ));
+                }
+                ui.label(RichText::new(text).color(p.warn_text))
+                    .on_hover_text("Calls or lines over the rate or size limits were not kept");
+            }
+            if r.errors > 0 {
+                let label = ui.label(
+                    RichText::new(count(r.errors, "script error", "script errors"))
+                        .color(p.bad_text),
+                );
+                if let Some(e) = &error {
+                    label.on_hover_text(format!("Latest: {e}"));
+                }
+            }
+            if is_active(r)
+                && ui
+                    .button("Stop")
+                    .on_hover_text("Stops this run on the device")
+                    .clicked()
+            {
+                out.push(Command::Frida(FridaCommand::StopRun {
+                    device: id.to_owned(),
+                    run: r.run,
+                }));
+            }
+            if toggle {
+                if open {
+                    self.open_runs.remove(&r.run.0);
+                } else {
+                    self.open_runs.insert(r.run.0);
+                }
+            }
+        });
+        if open && has_details {
+            ui.indent(("frida-run", r.run.0), |ui| {
+                if !r.hooked.is_empty() {
+                    ui.add(Label::new(format!("Hooked: {}", list_text(&r.hooked))).wrap());
+                }
+                if !r.missing.is_empty() {
+                    ui.add(Label::new(format!("Not found: {}", list_text(&r.missing))).wrap());
+                }
+                if let Some(e) = &error {
+                    ui.add(Label::new(format!("Latest script error: {e}")).wrap());
+                }
+            });
+        }
+    }
+
+    /// Frida's license, in full, before the download: the download starts
+    /// only with the user's click on "Accept and download", once the text
+    /// has been on screen for a moment.
+    fn license_dialog(&mut self, ui: &mut Ui, id: &str, now: f64, out: &mut Vec<Command>) {
+        let Some(since) = self.license else {
+            return;
+        };
+        let since = since.unwrap_or(now);
+        self.license = Some(Some(since));
+        let armed = now - since >= crate::view_state::LICENSE_ARM_AFTER;
+        if !armed {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let mut close = false;
+        let response = Modal::new(Id::unique(("frida-license", id))).show(ui.ctx(), |ui| {
+            ui.set_width(520.0);
+            ui.heading("Frida's license");
+            ui.add_space(4.0);
+            ui.label(
+                "Frida is free software by its authors, downloaded from its GitHub releases. \
+                 Read and accept its license to download it.",
+            );
+            ui.horizontal(|ui| {
+                muted(ui, format!("License: {FRIDA_LICENSE_ID}"));
+                muted(ui, "·");
+                ui.label("frida.re");
+            });
+            ui.add_space(4.0);
+            crate::dialogs::license_box(ui, FRIDA_LICENSE_TEXT, "frida-license-text", 300.0);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let accept = primary_button(ui, armed, ACCEPT_LABEL);
+                if !armed {
+                    accept.on_disabled_hover_text("Read the license first");
+                } else if accept.clicked() {
+                    out.push(Command::Frida(FridaCommand::AcceptAndInstall {
+                        device: id.to_owned(),
+                    }));
+                    self.downloading = true;
+                    close = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || response.should_close() {
+            self.license = None;
+        }
+    }
+
+    /// "Use with my tools": what the copy gives away, before it is made.
+    fn copy_dialog(&mut self, ui: &mut Ui, id: &str, out: &mut Vec<Command>) {
+        if !self.confirm_copy {
+            return;
+        }
+        let mut close = false;
+        let response = Modal::new(Id::unique(("frida-copy", id))).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.heading("Use with my tools");
+            ui.add_space(4.0);
+            ui.label(
+                "Copies the adb forward command and the server's token, for Frida's own tools \
+                 on this computer. The token is never shown.",
+            );
+            let p = crate::theme::palette_of(ui);
+            ui.label(RichText::new(TOKEN_WARNING).color(p.warn_text).strong());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                // The risky choice is not the accent button.
+                if ui.button(COPY_LABEL).clicked() {
+                    out.push(Command::Frida(FridaCommand::CopyServerAccess(
+                        id.to_owned(),
+                    )));
+                    close = true;
+                }
+                if primary_button(ui, true, "Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || response.should_close() {
+            self.confirm_copy = false;
+        }
+    }
+}
+
+/// The line over the trace view while runs record.
+fn active_line(ui: &mut Ui) {
+    let p = crate::theme::palette_of(ui);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, p.accent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::table::testing as input;
+    use super::super::traces::testing::{FakeTraces, call};
+    use super::*;
+    use aemu_core::OffsetDateTime;
+
+    fn texts(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The tab of one test: its window context, the device and the time.
+    struct Bench {
+        ctx: egui::Context,
+        tab: FridaTab,
+        device: DeviceKind,
+        apps: Vec<PackageInfo>,
+        traces: Option<FakeTraces>,
+        now: f64,
+    }
+
+    impl Bench {
+        fn new(device: DeviceKind) -> Bench {
+            Bench {
+                ctx: egui::Context::default(),
+                tab: FridaTab::default(),
+                device,
+                apps: vec![PackageInfo {
+                    package: "com.example.app".into(),
+                    apk_path: "/data/app/base.apk".into(),
+                }],
+                traces: None,
+                now: 1.0,
+            }
+        }
+
+        fn research() -> Bench {
+            let mut b = Bench::new(DeviceKind::Research);
+            b.tab
+                .on_view(view(Some(FRIDA_VERSION), ServerHealth::Stopped, vec![]));
+            b
+        }
+
+        /// One pass: the commands and what was drawn.
+        fn pass(&mut self, events: Vec<egui::Event>) -> (Vec<Command>, egui::FullOutput) {
+            let mut out = vec![];
+            let (tab, device, apps, now) = (&mut self.tab, self.device, &self.apps, self.now);
+            let traces = self.traces.as_ref().map(|t| t as &dyn TraceSource);
+            let mut output = self
+                .ctx
+                .run_ui(input::input((900.0, 1400.0), events), |ui| {
+                    tab.ui(ui, "d", device, apps, traces, now, &mut out);
+                });
+            output.textures_delta.clear();
+            (out, output)
+        }
+
+        fn drawn(&mut self) -> Vec<String> {
+            self.pass(vec![]);
+            texts(&self.pass(vec![]).1)
+                .into_iter()
+                .map(|t| t.0)
+                .collect()
+        }
+
+        /// Clicks the last text `label` drawn; the commands of the click.
+        fn click(&mut self, label: &str) -> Vec<Command> {
+            self.pass(vec![]);
+            let shown = texts(&self.pass(vec![]).1);
+            let at = shown
+                .iter()
+                .rev()
+                .find(|(t, _)| t == label)
+                .unwrap_or_else(|| panic!("{label} in {shown:?}"))
+                .1
+                .center();
+            let [down, up] = input::click_at(at);
+            let mut out = self.pass(down).0;
+            out.extend(self.pass(up).0);
+            out
+        }
+    }
+
+    fn frida(out: &[Command]) -> Vec<&FridaCommand> {
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Frida(f) => Some(f),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn not_check(out: &[Command]) -> Vec<&FridaCommand> {
+        frida(out)
+            .into_iter()
+            .filter(|c| !matches!(c, FridaCommand::CheckServer(_)))
+            .collect()
+    }
+
+    fn view(installed: Option<&str>, server: ServerHealth, runs: Vec<RunView>) -> FridaView {
+        FridaView {
+            support: Ok(FridaAbi::Arm64),
+            installed: installed.map(str::to_owned),
+            on_device: installed.is_some(),
+            server,
+            runs,
+        }
+    }
+
+    fn run(id: u64, kind: RunKind, state: FridaRunState) -> RunView {
+        RunView {
+            run: RunId(id),
+            package: "com.example.app".into(),
+            kind,
+            started: OffsetDateTime::UNIX_EPOCH,
+            state,
+            hooked: vec![],
+            missing: vec![],
+            hits: 0,
+            events: 0,
+            dropped: 0,
+            too_long: 0,
+            errors: 0,
+        }
+    }
+
+    fn running() -> ServerHealth {
+        ServerHealth::Running {
+            pid: 1,
+            port: 41234,
+        }
+    }
+
+    #[test]
+    fn play_store_shows_reason_and_no_buttons() {
+        let mut b = Bench::new(DeviceKind::PlayStore);
+        b.traces = Some(FakeTraces::default());
+        let mut all = b.pass(vec![]).0;
+        let (out, output) = b.pass(vec![]);
+        all.extend(out);
+        let shown: Vec<String> = texts(&output).into_iter().map(|t| t.0).collect();
+        assert!(shown.iter().any(|t| t == FRIDA_NEEDS_ROOT), "{shown:?}");
+        for label in [
+            download_label().as_str(),
+            SERVER_LABEL,
+            TOOLS_LABEL,
+            UNPIN_LABEL,
+            TRACE_LABEL,
+            "Stop",
+        ] {
+            assert!(!shown.iter().any(|t| t == label), "{label} in {shown:?}");
+        }
+        // Not even the core is asked.
+        assert!(all.is_empty(), "{all:?}");
+        // A Research device's view naming a reason shows it, without buttons.
+        let mut b = Bench::new(DeviceKind::Research);
+        let mut v = view(None, ServerHealth::Stopped, vec![]);
+        v.support = Err("Frida has no Android build for mips.".into());
+        b.tab.on_view(v);
+        let shown = b.drawn();
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "Frida has no Android build for mips.")
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|t| *t == download_label() || t == UNPIN_LABEL || t == SERVER_LABEL)
+        );
+    }
+
+    #[test]
+    fn download_needs_license_accept_click() {
+        let mut b = Bench::new(DeviceKind::Research);
+        // The view is asked for once.
+        let (out, _) = b.pass(vec![]);
+        assert!(matches!(frida(&out).as_slice(), [FridaCommand::CheckServer(d)] if d == "d"));
+        b.tab.on_view(view(None, ServerHealth::Stopped, vec![]));
+        assert!(b.drawn().iter().any(|t| t == "Frida isn't downloaded yet"));
+        // The download button only opens the license.
+        let out = b.click(&download_label());
+        assert!(not_check(&out).is_empty(), "{out:?}");
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == "Frida's license"), "{shown:?}");
+        // Before the license has been on screen a moment, Accept does nothing.
+        let out = b.click(ACCEPT_LABEL);
+        assert!(not_check(&out).is_empty(), "{out:?}");
+        // Cancel closes it with nothing sent.
+        let out = b.click("Cancel");
+        assert!(not_check(&out).is_empty(), "{out:?}");
+        assert!(!b.drawn().iter().any(|t| t == "Frida's license"));
+        // The user reads, then clicks Accept and download.
+        b.click(&download_label());
+        b.now += crate::view_state::LICENSE_ARM_AFTER + 0.5;
+        let out = b.click(ACCEPT_LABEL);
+        assert!(
+            matches!(not_check(&out).as_slice(), [FridaCommand::AcceptAndInstall { device }] if device == "d"),
+            "{out:?}"
+        );
+        // It closed, and the download's progress shows.
+        let shown = b.drawn();
+        assert!(!shown.iter().any(|t| t == "Frida's license"));
+        assert!(
+            shown.iter().any(|t| t == "Starting the download…"),
+            "{shown:?}"
+        );
+        b.tab.set_install(Some((512, 2048)), 0);
+        assert!(
+            b.drawn()
+                .iter()
+                .any(|t| t.starts_with("Downloading Frida…"))
+        );
+        // The install ended: the view is asked for again.
+        assert!(b.tab.set_install(None, 1));
+        let (out, _) = b.pass(vec![]);
+        assert!(matches!(
+            frida(&out).as_slice(),
+            [FridaCommand::CheckServer(_)]
+        ));
+        // A download refused before it began (the device's error notice)
+        // doesn't leave the tab waiting for it.
+        b.tab.set_install(None, 1);
+        b.click(&download_label());
+        b.now += crate::view_state::LICENSE_ARM_AFTER + 0.5;
+        b.click(ACCEPT_LABEL);
+        assert!(b.drawn().iter().any(|t| t == "Starting the download…"));
+        b.tab.tool_failed();
+        let shown = b.drawn();
+        assert!(!shown.iter().any(|t| t == "Starting the download…"));
+        assert!(shown.iter().any(|t| *t == download_label()), "{shown:?}");
+    }
+
+    #[test]
+    fn license_dialog_shows_full_text() {
+        let mut b = Bench::new(DeviceKind::Research);
+        b.tab.on_view(view(None, ServerHealth::Stopped, vec![]));
+        b.click(&download_label());
+        let shown = b.drawn();
+        // The whole text, as plain text, in its scrolling box.
+        assert!(
+            shown.iter().any(|t| t == FRIDA_LICENSE_TEXT),
+            "the full license text"
+        );
+        assert!(FRIDA_LICENSE_TEXT.len() > 1000);
+        assert!(shown.iter().any(|t| t == "frida.re"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == ACCEPT_LABEL));
+        assert!(shown.iter().any(|t| t == "Cancel"));
+        // An installed current Frida offers no download.
+        let mut b = Bench::research();
+        let shown = b.drawn();
+        assert!(!shown.iter().any(|t| *t == download_label()));
+        assert!(
+            shown
+                .iter()
+                .any(|t| *t == format!("Frida {FRIDA_VERSION} downloaded"))
+        );
+    }
+
+    #[test]
+    fn server_switch_sends_start_and_stop() {
+        // Without Frida the switch can't be used, and says why.
+        let mut b = Bench::new(DeviceKind::Research);
+        b.tab.on_view(view(None, ServerHealth::Stopped, vec![]));
+        assert!(b.drawn().iter().any(|t| t == NOT_DOWNLOADED));
+        assert!(not_check(&b.click(SERVER_LABEL)).is_empty());
+        let mut b = Bench::research();
+        assert!(b.drawn().iter().any(|t| t == "Stopped"));
+        let out = b.click(SERVER_LABEL);
+        assert!(
+            matches!(not_check(&out).as_slice(), [FridaCommand::StartServer(d)] if d == "d"),
+            "{out:?}"
+        );
+        assert!(b.drawn().iter().any(|t| t == "Starting…"));
+        b.tab.on_view(view(Some(FRIDA_VERSION), running(), vec![]));
+        assert!(
+            b.drawn()
+                .iter()
+                .any(|t| t == "Running on the device's 127.0.0.1:41234")
+        );
+        let out = b.click(SERVER_LABEL);
+        assert!(
+            matches!(not_check(&out).as_slice(), [FridaCommand::StopServer(d)] if d == "d"),
+            "{out:?}"
+        );
+        // Not responding: the reason (plain) and Restart.
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Unhealthy("the server's process ended\u{1b}[2J".into()),
+            vec![],
+        ));
+        let shown = b.drawn();
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "Not responding: the server's process ended␛[2J"),
+            "{shown:?}"
+        );
+        let out = b.click("Restart");
+        assert!(matches!(
+            not_check(&out).as_slice(),
+            [FridaCommand::StartServer(_)]
+        ));
+        // While it runs, its health is asked for now and then.
+        b.tab.on_view(view(Some(FRIDA_VERSION), running(), vec![]));
+        b.pass(vec![]);
+        b.now += CHECK_EVERY + 1.0;
+        let (out, _) = b.pass(vec![]);
+        assert!(matches!(
+            frida(&out).as_slice(),
+            [FridaCommand::CheckServer(_)]
+        ));
+    }
+
+    #[test]
+    fn use_with_my_tools_confirms_before_copy() {
+        // Only for a running server.
+        let mut b = Bench::research();
+        assert!(b.drawn().iter().any(|t| t == NOT_RUNNING));
+        assert!(not_check(&b.click(TOOLS_LABEL)).is_empty());
+        assert!(!b.drawn().iter().any(|t| t == TOKEN_WARNING));
+        b.tab.on_view(view(Some(FRIDA_VERSION), running(), vec![]));
+        let out = b.click(TOOLS_LABEL);
+        assert!(not_check(&out).is_empty(), "{out:?}");
+        assert!(b.drawn().iter().any(|t| t == TOKEN_WARNING));
+        // Cancel copies nothing.
+        assert!(not_check(&b.click("Cancel")).is_empty());
+        assert!(!b.drawn().iter().any(|t| t == TOKEN_WARNING));
+        b.click(TOOLS_LABEL);
+        let out = b.click(COPY_LABEL);
+        assert!(
+            matches!(not_check(&out).as_slice(), [FridaCommand::CopyServerAccess(d)] if d == "d"),
+            "{out:?}"
+        );
+        assert!(!b.drawn().iter().any(|t| t == TOKEN_WARNING));
+    }
+
+    #[test]
+    fn copy_server_access_never_shows_the_token() {
+        let token = "tok-0123456789abcdef0123456789abcdef";
+        let mut b = Bench::research();
+        b.tab.on_view(view(Some(FRIDA_VERSION), running(), vec![]));
+        b.click(TOOLS_LABEL);
+        let out = b.click(COPY_LABEL);
+        assert!(!format!("{out:?}").contains("tok-"));
+        // The core answers with the secret: it goes to the clipboard only.
+        let mut state = crate::view_state::ViewState::new();
+        let effects = state.apply(aemu_core::Event::CopySecret {
+            text: aemu_core::SecretText::new(format!("adb forward\n--token {token}")),
+            note: aemu_core::SERVER_ACCESS_COPIED.into(),
+        });
+        assert!(matches!(
+            effects.as_slice(),
+            [crate::view_state::Effect::CopySecret(_)]
+        ));
+        assert!(!format!("{effects:?}").contains(token));
+        // Nothing reaches the window, and the tab shows no part of it.
+        assert!(state.window_events.is_empty());
+        for (_, output) in [b.pass(vec![]), b.pass(vec![])] {
+            for (t, _) in texts(&output) {
+                assert!(!t.contains(token) && !t.contains("--token"), "{t}");
+            }
+            assert!(
+                !output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t.contains(token)))
+            );
+        }
+        assert!(!format!("{:?}", b.tab).contains(token));
+        assert!(
+            state
+                .messages
+                .iter()
+                .all(|m| !format!("{m:?}").contains(token))
+        );
+    }
+
+    #[test]
+    fn active_runs_show_coloured_line() {
+        let line = |b: &mut Bench| {
+            b.pass(vec![]);
+            let (_, output) = b.pass(vec![]);
+            output.shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Rect(r) => {
+                    r.rect.height() <= 2.5
+                        && r.rect.width() > 100.0
+                        && (r.fill == crate::theme::DARK.accent
+                            || r.fill == crate::theme::LIGHT.accent)
+                }
+                _ => false,
+            })
+        };
+        let mut b = Bench::research();
+        b.traces = Some(FakeTraces::with_device(
+            "t1",
+            vec![call("a.B.c", &[], None)],
+        ));
+        let trace = RunKind::Trace(vec![Preset::Crypto]);
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![run(1, trace.clone(), FridaRunState::Running)],
+        ));
+        assert!(line(&mut b), "a running run shows the line");
+        b.tab.on_run(
+            RunId(1),
+            RunUpdate::State(FridaRunState::Ended("Stopped".into())),
+        );
+        assert!(!line(&mut b), "no line once every run ended");
+        b.tab.on_view(view(
+            Some(FRIDA_VERSION),
+            ServerHealth::Stopped,
+            vec![run(2, trace, FridaRunState::Starting)],
+        ));
+        assert!(line(&mut b), "a starting run shows it too");
+    }
+
+    #[test]
+    fn trace_table_values_are_sanitized() {
+        // The tab's own rows: package names, hooked lists and end texts
+        // from the device are plain text.
+        let mut b = Bench::research();
+        let mut r = run(
+            1,
+            RunKind::Unpin,
+            FridaRunState::Ended("Frida couldn't start: bad\u{1b}[31m".into()),
+        );
+        r.package = "com.evil\u{202e}gpj".into();
+        r.hooked = vec!["okhttp3\u{0}CertificatePinner".into()];
+        b.tab
+            .on_view(view(Some(FRIDA_VERSION), ServerHealth::Stopped, vec![r]));
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == "com.evilgpj"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "Frida couldn't start: bad␛[31m"));
+        b.click("com.evilgpj");
+        let shown = b.drawn();
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "Hooked: okhttp3␀CertificatePinner"),
+            "{shown:?}"
+        );
+        for t in &shown {
+            assert!(
+                !t.contains('\u{1b}') && !t.contains('\u{202e}') && !t.contains('\u{0}'),
+                "{t:?}"
+            );
+        }
+        // And the trace table under them.
+        b.traces = Some(FakeTraces::with_device(
+            "t1",
+            vec![call("a.B.c\u{1b}[2J", &["x\u{202e}y"], Some("\u{0}"))],
+        ));
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == "a.B.c␛[2J"), "{shown:?}");
+        for t in &shown {
+            assert!(!t.contains('\u{1b}') && !t.contains('\u{202e}'), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn trace_filter_matches_args() {
+        let mut b = Bench::research();
+        b.traces = Some(FakeTraces::with_device(
+            "t1",
+            vec![
+                call("okhttp3.Call.execute", &["https://api.test/login"], None),
+                call("java.io.File.<init>", &["/data/x"], None),
+            ],
+        ));
+        b.tab.traces.filter = "API.TEST".into();
+        b.drawn();
+        let apis: Vec<&str> = b.tab.traces.rows().iter().map(|e| e.api.as_str()).collect();
+        assert_eq!(apis, ["okhttp3.Call.execute"]);
+        // The filter is one of the tab's saved choices (no device text).
+        let saved = b.tab.ui_state();
+        assert_eq!(saved.trace_filter.as_deref(), Some("API.TEST"));
+        let mut again = FridaTab::default();
+        again.restore_ui(&saved);
+        assert_eq!(again.traces.filter, "API.TEST");
+        assert_eq!(again.presets, b.tab.presets);
+    }
+
+    #[test]
+    fn script_errors_show_count_and_text() {
+        let mut b = Bench::research();
+        let trace = RunKind::Trace(vec![Preset::Crypto]);
+        let mut r = run(5, trace, FridaRunState::Running);
+        r.events = 10;
+        r.dropped = 3;
+        r.too_long = 2;
+        b.tab
+            .on_view(view(Some(FRIDA_VERSION), ServerHealth::Stopped, vec![r]));
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == "10 calls"), "{shown:?}");
+        assert!(
+            shown.iter().any(|t| t == "3 dropped (2 lines too long)"),
+            "{shown:?}"
+        );
+        assert!(!shown.iter().any(|t| t.contains("script error")));
+        b.tab.on_run(
+            RunId(5),
+            RunUpdate::ScriptError("TypeError: x is null\u{1b}[31m\u{202e}".into()),
+        );
+        b.tab
+            .on_run(RunId(5), RunUpdate::Trace(vec![call("a.B.c", &[], None)]));
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == "1 script error"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "11 calls"), "{shown:?}");
+        // The latest text, plain, in the run's details.
+        b.click("com.example.app");
+        let shown = b.drawn();
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "Latest script error: TypeError: x is null␛[31m"),
+            "{shown:?}"
+        );
+        b.tab
+            .on_run(RunId(5), RunUpdate::ScriptError("second".into()));
+        let shown = b.drawn();
+        assert!(shown.iter().any(|t| t == "2 script errors"));
+        assert!(shown.iter().any(|t| t == "Latest script error: second"));
+        // Stop goes to the core for this run.
+        let out = b.click("Stop");
+        assert!(
+            matches!(not_check(&out).as_slice(), [FridaCommand::StopRun { device, run }] if device == "d" && run.0 == 5),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn unpin_and_trace_need_an_app_and_send_their_commands() {
+        let mut b = Bench::research();
+        assert!(b.drawn().iter().any(|t| t == NO_APP));
+        assert!(not_check(&b.click(UNPIN_LABEL)).is_empty());
+        b.tab.package = Some("com.example.app".into());
+        let out = b.click(UNPIN_LABEL);
+        assert!(
+            matches!(not_check(&out).as_slice(), [FridaCommand::Unpin { device, package }] if device == "d" && package == "com.example.app"),
+            "{out:?}"
+        );
+        b.click(TRACE_LABEL);
+        b.click("Attach to it");
+        b.click("File");
+        let out = b.click(START_TRACE_LABEL);
+        assert!(
+            matches!(not_check(&out).as_slice(), [FridaCommand::Trace { presets, spawn: false, .. }]
+                if *presets == [Preset::Crypto, Preset::File, Preset::Network]),
+            "{out:?}"
+        );
+        // No preset: Start trace says why.
+        b.click(TRACE_LABEL);
+        for p in ["Crypto", "File", "Network"] {
+            b.click(p);
+        }
+        assert!(b.drawn().iter().any(|t| t == NO_PRESET));
+        assert!(not_check(&b.click(START_TRACE_LABEL)).is_empty());
+        // Four active runs: no fifth.
+        let runs = (1..=4)
+            .map(|i| run(i, RunKind::Unpin, FridaRunState::Running))
+            .collect();
+        b.tab
+            .on_view(view(Some(FRIDA_VERSION), ServerHealth::Stopped, runs));
+        assert!(b.drawn().iter().any(|t| t == TOO_MANY));
+        assert!(TOO_MANY.contains(&MAX_RUNS_PER_DEVICE.to_string()));
+    }
+}

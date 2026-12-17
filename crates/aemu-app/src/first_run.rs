@@ -6,7 +6,7 @@ use crate::theme;
 use crate::view_state::{AccelState, Refresh};
 use crate::widgets::{card, muted, primary_button, truncate};
 use aemu_core::{AccelStatus, Command, ComponentsView, Phase};
-use egui::{ProgressBar, RichText, ScrollArea, TextEdit, TextStyle, Ui};
+use egui::{ProgressBar, RichText, ScrollArea, Ui};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Progress of one component's install.
@@ -122,27 +122,9 @@ pub fn license_step(
         );
         ui.add_space(4.0);
         ui.label(format!("License: {}", truncate(&license.id, 80)));
-        let p = theme::palette_of(ui);
-        egui::Frame::new()
-            .fill(p.code)
-            .corner_radius(egui::CornerRadius::same(9))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("license-text")
-                    .max_height(280.0)
-                    .show(ui, |ui| {
-                        // Untrusted text: read-only plain text, never markup.
-                        // (Its size is already bounded by the core.)
-                        let mut text: &str = &license.text;
-                        ui.add(
-                            TextEdit::multiline(&mut text)
-                                .font(TextStyle::Monospace)
-                                .desired_width(f32::INFINITY)
-                                .frame(egui::Frame::NONE),
-                        );
-                    });
-            });
+        // Untrusted text: read-only plain text, never markup. (Its size is
+        // already bounded by the core.)
+        crate::dialogs::license_box(ui, &license.text, "license-text", 280.0);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let accept = primary_button(ui, armed, "Accept");

@@ -304,6 +304,94 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
         assert_eq!(v.installed, None);
     }
 
+    /// Frida's packages as a source that isn't the pinned one: their
+    /// archives point at this computer, so the install pipeline refuses
+    /// them before any download (nothing ever leaves the computer).
+    struct LocalFrida;
+
+    impl ComponentSource for LocalFrida {
+        fn name(&self) -> &str {
+            "frida-local"
+        }
+        fn provides_frida(&self) -> bool {
+            true
+        }
+        fn fetch<'a>(
+            &'a self,
+            _c: &'a reqwest::Client,
+        ) -> futures::future::BoxFuture<'a, Result<aemu_sdk::Repository, aemu_sdk::SdkError>>
+        {
+            let package = |tool: FridaTool| aemu_sdk::RemotePackage {
+                path: frida_package_path(tool, FridaAbi::Arm64),
+                display_name: "Frida".into(),
+                revision: Revision {
+                    major: 17,
+                    minor: 32,
+                    micro: 1,
+                    ..Default::default()
+                },
+                channel: Channel::Stable,
+                license_ref: Some(FRIDA_LICENSE_ID.into()),
+                dependencies: vec![],
+                archives: vec![aemu_sdk::Archive {
+                    host_os: None,
+                    host_arch: None,
+                    size: 10,
+                    checksum: aemu_sdk::Checksum::sha256(&"a".repeat(64)).unwrap(),
+                    format: aemu_sdk::ArchiveFormat::Xz {
+                        file_name: tool.file_name().to_string(),
+                    },
+                    url: "http://127.0.0.1:9/frida.xz".into(),
+                }],
+                sys_img: None,
+                obsolete: false,
+            };
+            let repo = aemu_sdk::Repository {
+                licenses: vec![License {
+                    id: FRIDA_LICENSE_ID.into(),
+                    text: FRIDA_LICENSE_TEXT.into(),
+                }],
+                packages: vec![package(FridaTool::Server), package(FridaTool::Inject)],
+            };
+            Box::pin(async move { Ok(repo) })
+        }
+    }
+
+    #[test]
+    fn accept_and_install_records_the_license_before_installing() {
+        let mut h = Harness::new();
+        let id = h.create_kind("Phone", DeviceKind::Research);
+        let mut opts = h.options(RUN_FOREVER);
+        opts.sources = Some(vec![Box::new(LocalFrida)]);
+        h.start(opts);
+        let license = License {
+            id: FRIDA_LICENSE_ID.into(),
+            text: FRIDA_LICENSE_TEXT.into(),
+        };
+        let store = aemu_sdk::LicenseStore::new(&h.paths.sdk);
+        assert!(!store.is_accepted(&license));
+        // The component list isn't loaded yet: the command loads it, then
+        // records the user's acceptance, then installs.
+        h.send(Command::Frida(FridaCommand::AcceptAndInstall {
+            device: id.clone(),
+        }));
+        let e = h.wait_for("the install's end", |e| {
+            matches!(e, Event::ComponentProgress(ComponentEvent::Failed { path, .. })
+                if path.starts_with("frida;"))
+                || matches!(e, Event::InstallRejected { .. })
+        });
+        assert!(store.is_accepted(&license));
+        // The install got past the license (and was refused for the
+        // unpinned archive, before any download).
+        let title = match e {
+            Event::ComponentProgress(ComponentEvent::Failed { error, .. })
+            | Event::InstallRejected { error, .. } => error.title,
+            _ => unreachable!(),
+        };
+        assert_ne!(title, "License not accepted");
+        assert!(!h.paths.sdk.join("frida").join("server").exists());
+    }
+
     #[test]
     fn push_verifies_hash_and_repushes_on_mismatch() {
         let (mut h, id, dev) = frida_device(|dev| {

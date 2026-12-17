@@ -1,5 +1,5 @@
 //! Modal dialogs: settings, certificates, about, clone, confirm and the
-//! components list.
+//! components list, and the license text box the license screens share.
 
 use crate::app::{Action, Dialog};
 use crate::certs_settings::{self, CertsData};
@@ -635,6 +635,30 @@ fn edit_dialog(
         }
     });
     close
+}
+
+/// A license's full text in a fixed-height box that scrolls: read-only
+/// plain text, never markup (`salt` keeps its scroll place apart).
+pub fn license_box(ui: &mut Ui, text: &str, salt: &str, height: f32) {
+    let p = theme::palette_of(ui);
+    egui::Frame::new()
+        .fill(p.code)
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(salt)
+                .max_height(height)
+                .show(ui, |ui| {
+                    let mut text: &str = text;
+                    ui.add(
+                        TextEdit::multiline(&mut text)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .frame(egui::Frame::NONE),
+                    );
+                });
+        });
 }
 
 fn confirm_dialog(

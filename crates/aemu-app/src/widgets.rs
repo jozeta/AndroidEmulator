@@ -126,6 +126,65 @@ fn action_button_wide(ui: &mut Ui, text: &str, availability: Availability) -> bo
     }
 }
 
+/// An on/off switch with its label on the right; a click on either turns
+/// it. Returns the response (`clicked()`: the user asked for the other
+/// state; the caller sends it, the switch shows what is, not what was
+/// asked).
+pub fn switch(ui: &mut Ui, on: bool, label: &str, enabled: bool) -> egui::Response {
+    let p = theme::palette_of(ui);
+    let track = Vec2::new(30.0, 16.0);
+    let galley = egui::WidgetText::from(label).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let gap = ui.spacing().item_spacing.x;
+    let height = ui.spacing().interact_size.y.max(track.y);
+    let size = Vec2::new(track.x + gap + galley.size().x, height);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, on, label));
+    if ui.is_rect_visible(rect) {
+        let t = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x, rect.center().y - track.y / 2.0),
+            track,
+        );
+        let fill = match (enabled, on) {
+            (false, _) => p.border,
+            (true, true) => p.accent,
+            (true, false) => p.muted.gamma_multiply(0.6),
+        };
+        let painter = ui.painter();
+        painter.rect_filled(t, egui::CornerRadius::same(8), fill);
+        let x = if on { t.max.x - 8.0 } else { t.min.x + 8.0 };
+        painter.circle_filled(egui::pos2(x, t.center().y), 6.0, p.on_accent);
+        if response.has_focus() {
+            painter.rect_stroke(
+                t.expand(2.0),
+                egui::CornerRadius::same(10),
+                Stroke::new(1.0, p.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let color = if enabled { p.text } else { p.muted };
+        painter.galley(
+            egui::pos2(t.max.x + gap, rect.center().y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 /// A small filled circle, next to a status text (colour is never the only cue).
 pub fn status_dot(ui: &mut Ui, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());

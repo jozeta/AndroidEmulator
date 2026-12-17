@@ -21,6 +21,11 @@ rest of the security toolbox (Frida, assessment workspace) comes in later milest
 - The Apps tab reads an app's APK: **App analysis** in the detail view shows the manifest, permissions
   by class, exported components and package facts, and **Analyze an APK file...** does the same for a
   file on this computer. See "Read an app's manifest and permissions" under How to.
+- A **Frida** tab on Research devices: download Frida 17.32.1 after accepting its license, run its
+  server (with "Use with my tools" for your own Frida), **Unpin and restart** an app to bypass
+  certificate pinning, and **Trace…** its Crypto, File, Network, Intents, Prefs and WebView calls into
+  a filterable trace view that can be saved with a traffic session. See "Download Frida", "Bypass
+  certificate pinning" and "Trace an app's API calls" under How to.
 
 ### 1.1.0 (2026-12-17, milestone M3b: traffic power tools)
 
@@ -239,6 +244,47 @@ opens the same report for an `.apk` on this computer, in its own window, with no
 comes from the APK, which is untrusted: it is shown as plain text, with control and direction
 characters made visible, cut to a safe length. If two analyses are already running you are told to try
 again in a moment.
+
+**Download Frida.** Frida works on Research devices only (a Play Store device's **Frida** tab says
+"Frida needs root. Use a Research device." and offers nothing else). Open the **Frida** tab and click
+**Download Frida 17.32.1…**. Frida's license (wxWindows Library Licence 3.1) opens in full in a box
+you can scroll; **Accept and download** unlocks after a short moment, and **Cancel** closes it without
+downloading anything. Accepting records the license like the Android licenses, then downloads Frida's
+server and inject tool for the device's ABI from Frida's GitHub releases (frida.re), checks each
+against its pinned size and SHA-256 before it is unpacked, and shows the progress in the tab. The
+status line then says "Frida 17.32.1 downloaded". Nothing is put on the device until you use it.
+
+**Run Frida's server.** In the **Frida** tab's **Server** section turn on **Run the server**. The app
+copies the server to the device (root-owned, checked by hash), starts it on a random port on the
+device's own 127.0.0.1 with a fresh token, and says "Running on the device's 127.0.0.1:<port>"; if it
+stops answering it says "Not responding: <reason>" with **Restart**. **Use with my tools…** asks you
+to confirm ("Anyone with this token and access to this device can control every app on it.") and
+then copies the `adb forward` command and the token for your own Frida tools to the clipboard. The
+token is never shown on screen or written to a log. The server stops when you turn the switch off,
+close the window, stop the device or quit.
+
+**Bypass certificate pinning.** In the **Frida** tab's **Apps** section choose the app, then click
+**Unpin and restart**. The app is force-stopped and started again with Frida's pinning bypass
+(OkHttp, TrustKit, Conscrypt's TrustManager, WebView and the Network Security Config; not Flutter or
+other native TLS). Its row under **Runs** shows the
+state, the number of hits (pinning checks that were bypassed) and, when you open it with the
+triangle or the app's name, which hooks were placed and which weren't found. With the proxy on and
+the CA installed, the app's HTTPS traffic then shows in the Traffic tab. **Stop** ends the run; at most
+four runs (Unpin or Trace) can be active per device, and Unpin replaces an earlier run of the same app.
+
+**Trace an app's API calls.** Choose the app, click **Trace…**, tick the presets (Crypto, File,
+Network, Intents, Prefs, WebView) and choose **Start the app** (force-stops it and traces it from its
+first call) or **Attach to it** (it must be running), then **Start trace**. The run's row counts the
+calls, what was dropped over the rate or size limits ("3 dropped (2 lines too long)") and script
+errors (the latest is in the row's details). The **trace view** below lists the calls: time, preset,
+API, arguments and return value, 500 rows a page with **Previous** and **Next**; a thin accent line
+above it shows while runs are active. Type in the filter to keep the calls whose API, arguments or
+return value contain the text (any case). Click a call to see it in full as plain text. Each device
+keeps its last 8 traces (20,000 calls each) until the app quits. **Save session…** in the Traffic
+tab offers **Include Frida traces (N)**, ticked by default, to save them with the traffic (as
+recorded: arguments may hold secrets); a session you open shows its traces in the trace view under
+**From <file>**, read-only, until you close it. Everything a trace shows comes from the app: plain
+text, control characters made visible, cut to a safe length.
 
 **Permissions and app ops.** In an app's detail view, open **Permissions** to see what the app asks
 for: install-time permissions (always on, shown as "install-time") and runtime ones, each with a

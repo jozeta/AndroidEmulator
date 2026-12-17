@@ -129,6 +129,20 @@ pub enum WindowEvent {
     /// is shown, or a capture list, summary or failure (each tab keeps
     /// what is its own).
     Traffic(Event),
+    /// For this device's Frida tab (no token is ever in it).
+    Frida(String, FridaUpdate),
+}
+
+/// What the core said about Frida on one device.
+#[derive(Debug, Clone)]
+pub enum FridaUpdate {
+    View(aemu_core::FridaView),
+    Run(aemu_core::RunId, aemu_core::RunUpdate),
+}
+
+/// Whether a component path is one of Frida's packages.
+pub fn is_frida_path(path: &str) -> bool {
+    path.starts_with("frida;")
 }
 
 /// What the core said about one device's proxy, kept for its window (which
@@ -184,6 +198,9 @@ pub struct ViewState {
     pub finished_installs: Vec<(String, bool)>,
     /// Answers to `CreateDevice` since the app last looked: `true` if created.
     pub device_answers: Vec<bool>,
+    /// Frida installs that ended (installed, failed or refused), so far:
+    /// the Frida tabs ask for a new view when it changes.
+    pub frida_installs_ended: u64,
     pub messages: Vec<Message>,
     /// Screen events for the device windows, in the order they arrived.
     pub window_events: Vec<WindowEvent>,
@@ -228,6 +245,7 @@ impl ViewState {
             install_failed: false,
             finished_installs: vec![],
             device_answers: vec![],
+            frida_installs_ended: 0,
             messages: vec![],
             window_events: vec![],
             traffic: BTreeMap::new(),
@@ -401,6 +419,9 @@ impl ViewState {
             }
             Event::ComponentProgress(ev) => self.on_component_event(ev),
             Event::InstallRejected { path, error } => {
+                if is_frida_path(&path) {
+                    self.frida_installs_ended += 1;
+                }
                 self.finished_installs.push((path, false));
                 self.push_error(error);
             }
@@ -567,7 +588,18 @@ impl ViewState {
             },
             Event::Accel(status) => self.accel = AccelState::Known(status),
             // Shown by the Frida panel, which isn't there yet.
-            Event::Frida { .. } | Event::FridaRun { .. } => {}
+            Event::Frida { device, view } => {
+                self.window_events
+                    .push(WindowEvent::Frida(device, FridaUpdate::View(view)));
+            }
+            Event::FridaRun {
+                device,
+                run,
+                update,
+            } => {
+                self.window_events
+                    .push(WindowEvent::Frida(device, FridaUpdate::Run(run, update)));
+            }
             // For the device's window (its Traffic and Logcat jumps and
             // the Timeline).
             Event::DeviceClock { .. } => {
@@ -650,11 +682,17 @@ impl ViewState {
                 self.progress.insert(path, Progress { phase, done, total });
             }
             ComponentEvent::Installed(c) => {
+                if is_frida_path(&c.path) {
+                    self.frida_installs_ended += 1;
+                }
                 self.progress.remove(&c.path);
                 self.installing.remove(&c.path);
                 self.finished_installs.push((c.path, true));
             }
             ComponentEvent::Failed { path, error } => {
+                if is_frida_path(&path) {
+                    self.frida_installs_ended += 1;
+                }
                 self.progress.remove(&path);
                 self.installing.remove(&path);
                 self.install_failed = true;
@@ -790,6 +828,49 @@ mod tests {
                 ]
             )
         );
+    }
+
+    #[test]
+    fn frida_events_go_to_their_window_and_installs_are_counted() {
+        let mut s = ViewState::new();
+        let view = aemu_core::FridaView {
+            support: Err(aemu_core::FRIDA_NEEDS_ROOT.into()),
+            installed: None,
+            on_device: false,
+            server: aemu_core::ServerHealth::Stopped,
+            runs: vec![],
+        };
+        s.apply(Event::Frida {
+            device: "a".into(),
+            view: view.clone(),
+        });
+        s.apply(Event::FridaRun {
+            device: "a".into(),
+            run: aemu_core::RunId(3),
+            update: aemu_core::RunUpdate::Dropped(4),
+        });
+        assert!(matches!(
+            s.window_events.as_slice(),
+            [
+                WindowEvent::Frida(a, FridaUpdate::View(v)),
+                WindowEvent::Frida(b, FridaUpdate::Run(aemu_core::RunId(3), aemu_core::RunUpdate::Dropped(4))),
+            ] if a == "a" && b == "a" && *v == view
+        ));
+        // Only Frida's installs count for the Frida tabs.
+        let failed = |path: &str| {
+            Event::ComponentProgress(ComponentEvent::Failed {
+                path: path.into(),
+                error: err("x"),
+            })
+        };
+        s.apply(failed("emulator"));
+        assert_eq!(s.frida_installs_ended, 0);
+        s.apply(failed("frida;server;android-arm64"));
+        s.apply(Event::InstallRejected {
+            path: "frida;inject;android-arm64".into(),
+            error: err("busy"),
+        });
+        assert_eq!(s.frida_installs_ended, 2);
     }
 
     #[test]

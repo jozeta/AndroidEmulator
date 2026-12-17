@@ -4,6 +4,12 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- A **Frida** tab (after Traffic) on Research devices. **Download Frida 17.32.1…** shows Frida's license in full; only **Accept and download** records it and downloads the pinned, hash-checked server and inject tool, with the progress in the tab. A Play Store device's tab says why Frida isn't available and offers no buttons.
+- **Run the server** switch with its health ("Running on the device's 127.0.0.1:<port>", "Not responding: <reason>" with **Restart**), and **Use with my tools…**, which asks first and then copies the `adb forward` command and the token to the clipboard only (never on screen or in a log).
+- **Unpin and restart** for the chosen app (pinning bypass), and **Trace…** with preset boxes and Start the app or Attach to it. Each run has a row: state, hits or calls, dropped (with lines too long), script errors (the latest on hover and in the details), hooked and not-found hooks, and **Stop**.
+- A trace view: time, preset, API, arguments and return value, 500 rows a page, a filter over the API, arguments and return value, the selected call as plain text, and a thin accent line while runs are active. A session's traces show under **From <file>**, read-only, until the session is closed.
+- **Save session…** offers **Include Frida traces (N)**, on by default when there are traces; traces that don't fit are left out with a notice ("N traces left out of the save: too large").
+- The Frida tab remembers its trace filter, presets and Start/Attach choice per device.
 - Traffic sessions can now carry Frida traces (format 3; files without traces stay format 2).
 - Device names `COM0` and `LPT0` are treated as reserved Windows names, like `COM1` to `COM9`.
 - The Traffic tab hides plain CONNECT tunnels by default, with the new filter `-tunnel:plain`. CONNECT rows that were TLS-rejected, refused or failed always stay visible, so pinning failures are never hidden. The Methods row's **CONNECT** box stands for the plain tunnels and starts unchecked; **Reset filters** and **Clear filter** go back to that. The default counts as no filter (no count on Filters and tools, no "Filter on" banner).

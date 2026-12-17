@@ -277,6 +277,7 @@ impl App {
             DeviceWindow::new(device.clone(), monitor)
                 .with_panel_width(self.panel_width.clone())
                 .with_frames(std::sync::Arc::new(self.core.frames.clone()))
+                .with_traces(self.core.traces())
                 .with_ui_store(self.ui_store.clone()),
         );
     }
@@ -307,6 +308,21 @@ impl App {
         }
         for window in self.windows.values() {
             if window.set_identities(self.state.identities_seq, &self.state.identities) {
+                ctx.request_repaint_of(window.viewport());
+            }
+        }
+        // The Frida download (both of its packages together).
+        let frida = self
+            .state
+            .progress
+            .iter()
+            .filter(|(path, _)| crate::view_state::is_frida_path(path))
+            .fold(None, |acc: Option<(u64, u64)>, (_, p)| {
+                let (done, total) = acc.unwrap_or((0, 0));
+                Some((done + p.done, total + p.total))
+            });
+        for window in self.windows.values() {
+            if window.set_frida_install(frida, self.state.frida_installs_ended) {
                 ctx.request_repaint_of(window.viewport());
             }
         }
