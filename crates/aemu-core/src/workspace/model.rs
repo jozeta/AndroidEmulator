@@ -9,10 +9,12 @@ use std::fmt;
 
 use aemu_avd::DeviceKind;
 use aemu_certs::IdentityId;
+use aemu_proxy::{MAX_ATTACHMENTS, is_attachment_name};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::secrets::has_secret;
+use crate::secrets::{has_secret, rule_ids_in};
+use crate::settings::valid_upstream_host;
 use crate::{InterceptSettings, MAX_RULES, Preset, Rule, sanitize_line, valid_package_name};
 
 /// `"format"` in `workspace.json`.
@@ -37,10 +39,6 @@ pub const MAX_CAPTURE_PARTS: usize = 64;
 pub const MAX_FRIDA_PLAN: usize = 16;
 /// The longest display string kept from a manifest, in characters.
 const MAX_DISPLAY: usize = 255;
-/// The most trace attachment names in one traffic part.
-const MAX_PART_TRACES: usize = 64;
-/// The longest Intercept "pause when" query, in characters.
-const MAX_PAUSE_WHEN: usize = 500;
 
 /// Why a workspace could not be read, written or changed. The texts name
 /// parts and never repeat content.
@@ -283,17 +281,6 @@ fn is_hex64(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// A name usable as an attachment file name: not empty, not a path.
-fn is_plain_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.chars().count() <= MAX_DISPLAY
-        && name != "."
-        && name != ".."
-        && !name.chars().any(|c| {
-            c.is_control() || aemu_adb::is_invisible_format(c) || matches!(c, '/' | '\\' | ':')
-        })
-}
-
 impl WorkspaceManifest {
     /// Reads and checks a manifest. Refuses another format
     /// (`NotAWorkspace`), a newer version (`NewerVersion`), and anything
@@ -325,7 +312,8 @@ impl WorkspaceManifest {
         let bytes = serde_json::to_vec_pretty(&copy)
             .map_err(|_| WorkspaceError::Io("the manifest could not be written".into()))?;
         let text = String::from_utf8_lossy(&bytes);
-        if has_secret(&text) {
+        // The whole text, not only the first 4 KiB `has_secret` reads.
+        if !rule_ids_in(&text).is_empty() {
             return Err(WorkspaceError::LooksSecret);
         }
         if bytes.len() as u64 > MAX_MANIFEST_BYTES {
@@ -370,11 +358,10 @@ impl WorkspaceManifest {
             }
             i.name = display(&i.name);
         }
-        if let Some((host, port)) = &mut self.proxy.upstream {
-            *host = display(host);
-            if host.trim().is_empty() || *port == 0 {
-                return Err(damaged("the upstream proxy is not usable"));
-            }
+        if let Some((host, port)) = &self.proxy.upstream
+            && (!valid_upstream_host(host) || *port == 0)
+        {
+            return Err(damaged("the upstream proxy is not usable"));
         }
         self.check_parts()
     }
@@ -394,11 +381,14 @@ impl WorkspaceManifest {
             if !seen.insert(part.name.as_str()) {
                 return Err(damaged("a traffic part name is used twice"));
             }
-            if part.traces.len() > MAX_PART_TRACES {
+            if part.traces.len() > MAX_ATTACHMENTS {
                 return Err(WorkspaceError::TooLarge("list of traces"));
             }
-            if !part.traces.iter().all(|t| is_plain_file_name(t)) {
-                return Err(damaged("a trace name is not usable"));
+            let mut traces = HashSet::new();
+            for t in &part.traces {
+                if !is_attachment_name(t) || !traces.insert(t.as_str()) {
+                    return Err(damaged("a trace name is not usable or is used twice"));
+                }
             }
         }
         let mut seen = HashSet::new();
@@ -542,8 +532,16 @@ impl WorkspaceScripts {
                 return Err(WorkspaceError::TooLarge("list of presets"));
             }
         }
-        if self.intercept.pause_when.chars().count() > MAX_PAUSE_WHEN {
-            return Err(WorkspaceError::TooLarge("Intercept filter"));
+        // The checks the settings path runs on the same data.
+        if self.intercept.problem().is_some() {
+            return Err(damaged("the Intercept settings are not usable"));
+        }
+        if let Err(errors) = crate::rules::compile(&self.rules) {
+            let index = errors.first().map_or(0, |e| e.index);
+            return Err(WorkspaceError::Damaged(format!(
+                "rule {} is not usable",
+                index + 1
+            )));
         }
         Ok(())
     }
@@ -594,7 +592,7 @@ mod tests {
                 name: "t-first".into(),
                 saved: datetime!(2026-12-17 10:30:00 UTC),
                 flows: 12,
-                traces: vec!["trace-1.jsonl".into()],
+                traces: vec!["trace-1".into()],
                 bytes: 4096,
             }],
             captures: vec![CapturePart {
@@ -690,8 +688,89 @@ mod tests {
     #[test]
     fn secret_in_another_field_is_refused_on_write() {
         let mut m = manifest();
-        m.traffic[0].traces = vec![format!("AKIA{}", "ABCDEFGHIJKLMNOP")];
+        m.captures[0].from = format!("AKIA{}", "ABCDEFGHIJKLMNOP");
         assert_eq!(m.to_json(), Err(WorkspaceError::LooksSecret));
+    }
+
+    #[test]
+    fn secret_late_in_manifest_is_refused() {
+        let mut m = manifest();
+        m.captures = (0..30)
+            .map(|i| CapturePart {
+                name: format!("c-{i}"),
+                from: format!("{}-{i}.pcap", "x".repeat(120)),
+                ..manifest().captures[0].clone()
+            })
+            .collect();
+        let late = m.captures.len() - 1;
+        m.captures[late].from = format!("AKIA{}", "ABCDEFGHIJKLMNOP");
+        let plain = serde_json::to_string_pretty(&m).unwrap();
+        assert!(plain.len() > 4096 + 1024, "the secret must lie past 4 KiB");
+        assert_eq!(m.to_json(), Err(WorkspaceError::LooksSecret));
+    }
+
+    #[test]
+    fn invalid_upstream_host_is_refused() {
+        for bad in [
+            "\u{430}pple.com",
+            "a b",
+            "127.0.0.1 (this computer) evil.example",
+            "user@host",
+            "host/path",
+            "",
+        ] {
+            let mut m = manifest();
+            m.proxy.upstream = Some((bad.into(), 8080));
+            assert!(
+                matches!(m.to_json(), Err(WorkspaceError::Damaged(_))),
+                "{bad:?}"
+            );
+            let mut v = json_of(&manifest());
+            v["proxy"]["upstream"] = serde_json::json!([bad, 8080]);
+            assert!(
+                matches!(from_value(&v), Err(WorkspaceError::Damaged(_))),
+                "{bad:?}"
+            );
+        }
+        for good in ["proxy.example.com", "127.0.0.1", "[::1]", "::1"] {
+            let mut m = manifest();
+            m.proxy.upstream = Some((good.into(), 8080));
+            assert!(m.to_json().is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn trace_names_follow_the_session_rule() {
+        for bad in ["trace-1.jsonl", "T", "a/b", "", "\u{430}bc", "con.x"] {
+            let mut m = manifest();
+            m.traffic[0].traces = vec![bad.into()];
+            assert!(
+                matches!(m.to_json(), Err(WorkspaceError::Damaged(_))),
+                "{bad:?}"
+            );
+        }
+        let mut m = manifest();
+        m.traffic[0].traces = vec!["trace-1".into(), "trace-1".into()];
+        assert!(matches!(m.to_json(), Err(WorkspaceError::Damaged(_))));
+        let mut m = manifest();
+        m.traffic[0].traces = (0..=aemu_proxy::MAX_ATTACHMENTS)
+            .map(|i| format!("trace-{i}"))
+            .collect();
+        assert!(matches!(m.to_json(), Err(WorkspaceError::TooLarge(_))));
+        let mut m = manifest();
+        m.traffic[0].traces = (0..aemu_proxy::MAX_ATTACHMENTS)
+            .map(|i| format!("trace-{i}"))
+            .collect();
+        assert!(m.to_json().is_ok());
+    }
+
+    #[test]
+    fn name_limit_text_names_the_constant() {
+        let Err(WorkspaceError::BadName(text)) = check_name(&"a".repeat(MAX_WORKSPACE_NAME + 1))
+        else {
+            panic!("expected BadName");
+        };
+        assert!(text.contains(&MAX_WORKSPACE_NAME.to_string()), "{text}");
     }
 
     #[test]
@@ -874,6 +953,28 @@ mod tests {
             WorkspaceScripts::from_json(&big),
             Err(WorkspaceError::TooLarge("scripts file"))
         );
+    }
+
+    #[test]
+    fn bad_intercept_or_rule_is_refused() {
+        let mut s = scripts();
+        s.intercept.auto_forward_secs = 0;
+        assert!(matches!(s.to_json(), Err(WorkspaceError::Damaged(_))));
+        let mut s = scripts();
+        s.intercept.pause_when = "host:a\u{7}b".into();
+        assert!(matches!(s.to_json(), Err(WorkspaceError::Damaged(_))));
+        let mut s = scripts();
+        s.rules[0].mode = MatchMode::Regex;
+        s.rules[0].find = "(".into();
+        assert!(matches!(s.to_json(), Err(WorkspaceError::Damaged(_))));
+        let mut s = scripts();
+        s.rules[0].name = "n".repeat(10_000);
+        assert!(matches!(s.to_json(), Err(WorkspaceError::Damaged(_))));
+        let text = br#"{"intercept":{"auto_forward_secs":0}}"#;
+        assert!(matches!(
+            WorkspaceScripts::from_json(text),
+            Err(WorkspaceError::Damaged(_))
+        ));
     }
 
     #[test]
