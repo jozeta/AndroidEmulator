@@ -45,7 +45,9 @@
 #[cfg(test)]
 use crate::analysis::body_text;
 use crate::findings::FindingKind;
-use crate::logquery::{MAX_QUERY_CHARS, QueryError, Token, tokenize};
+use crate::logquery::{
+    MAX_QUERY_CHARS, QueryError, TIME_HELP, Token, parse_query_time_ms, tokenize,
+};
 use aemu_proxy::{FlowId, FlowState, FlowSummary, Header, Origin, Protocol, Transport};
 use std::cmp::Ordering;
 
@@ -298,6 +300,10 @@ enum Test {
     ResSize(Cmp, u64),
     ReqSize(Cmp, u64),
     DurationMs(Cmp, u64),
+    /// Started at or after this local time ([`crate::parse_log_time_ms`]).
+    After(u64),
+    /// Started at or before this local time.
+    Before(u64),
     Scheme(String),
     Proto(Proto),
     Error,
@@ -503,12 +509,13 @@ enum Proto {
     Quic,
 }
 
-const KEYS: [&str; 19] = [
-    "host", "path", "method", "status", "kind", "size", "reqsize", "duration", "scheme", "proto",
-    "device", "package", "type", "is", "body", "header", "req", "res", "finding",
+const KEYS: [&str; 21] = [
+    "host", "path", "method", "status", "kind", "size", "reqsize", "duration", "after", "before",
+    "scheme", "proto", "device", "package", "type", "is", "body", "header", "req", "res",
+    "finding",
 ];
 /// The keys the filter knows (for its help).
-pub const FLOW_QUERY_KEYS: [&str; 19] = KEYS;
+pub const FLOW_QUERY_KEYS: [&str; 21] = KEYS;
 /// What `is:` takes.
 pub const FLOW_IS_VALUES: [&str; 6] = [
     "error",
@@ -562,6 +569,14 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                 "duration" => (
                     "duration:>500  duration:<2s".into(),
                     "how long it took, in ms or s",
+                ),
+                "after" => (
+                    "after:\"12-16 10:00:05\"".into(),
+                    "started at or after a time on this computer, MM-DD HH:MM:SS with .mmm if you like (quote it)",
+                ),
+                "before" => (
+                    "before:\"12-16 10:00:15.500\"".into(),
+                    "started at or before a time on this computer, the same way",
                 ),
                 "scheme" => (
                     "scheme:http".into(),
@@ -748,6 +763,8 @@ impl Test {
             Test::ResSize(cmp, n) => cmp.holds(s.res_size, *n),
             Test::ReqSize(cmp, n) => cmp.holds(s.req_size, *n),
             Test::DurationMs(cmp, n) => s.duration_ms.is_some_and(|d| cmp.holds(d, *n)),
+            Test::After(from) => crate::timeline::local_log_ms(s.started) >= *from,
+            Test::Before(to) => crate::timeline::local_log_ms(s.started) <= *to,
             Test::Scheme(v) => s.scheme.eq_ignore_ascii_case(v),
             Test::Proto(p) => match (s.transport, s.protocol) {
                 (Transport::Udp, _) => *p == Proto::Quic,
@@ -935,6 +952,8 @@ fn keyed(key: &str, value: &str) -> Result<Test, String> {
             )?;
             Test::DurationMs(cmp, n)
         }
+        "after" => Test::After(parse_query_time_ms(value).ok_or(TIME_HELP)?),
+        "before" => Test::Before(parse_query_time_ms(value).ok_or(TIME_HELP)?),
         "scheme" => match lower.as_str() {
             "http" | "https" | "tunnel" => Test::Scheme(lower),
             _ => return Err("scheme is http, https or tunnel".into()),
@@ -1055,6 +1074,19 @@ mod tests {
         assert!(help.iter().all(|(k, w)| !k.is_empty() && !w.is_empty()));
         assert!(text.contains("-"), "negation");
         assert!(text.contains('"'), "quotes");
+    }
+
+    #[test]
+    fn help_lists_after_and_before() {
+        let text: String = flow_query_help()
+            .iter()
+            .map(|(k, w)| format!("{k} {w}\n"))
+            .collect();
+        assert!(
+            text.contains("after:") && text.contains("before:"),
+            "{text}"
+        );
+        assert!(FLOW_QUERY_KEYS.contains(&"after") && FLOW_QUERY_KEYS.contains(&"before"));
     }
 
     use super::*;
@@ -1673,6 +1705,61 @@ mod tests {
             "no content, no facts needed"
         );
         assert!(NoFacts.findings(aemu_proxy::FlowId(1)).is_none());
+    }
+
+    /// Logcat-style text for `ms` (as `parse_log_time_ms` counts them).
+    fn stamp_of(ms: u64) -> String {
+        let (s, msec) = (ms / 1000, ms % 1000);
+        let (days, secs) = (s / 86_400, s % 86_400);
+        let lens = [31u64, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let (mut mo, mut day) = (0usize, days);
+        while day >= lens[mo] {
+            day -= lens[mo];
+            mo += 1;
+        }
+        format!(
+            "{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+            mo + 1,
+            day + 1,
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60,
+            msec
+        )
+    }
+
+    #[test]
+    fn flow_after_and_before_use_local_time() {
+        let mut r = row(1, "a.com", "GET", Some(200));
+        r.started = OffsetDateTime::from_unix_timestamp(1_765_843_200).unwrap()
+            + time::Duration::milliseconds(250);
+        let local = crate::query_time(r.started);
+        let ms = crate::parse_log_time_ms(&local).unwrap();
+        let bound = |text: &str| {
+            let (query, e) = FlowQuery::parse(text);
+            assert!(e.is_empty(), "{text}: {e:?}");
+            query.matches(&r)
+        };
+        let key = |k: &str, delta: i64| format!("{k}:\"{}\"", stamp_of((ms as i64 + delta) as u64));
+        assert!(bound(&key("after", 0)), "inclusive");
+        assert!(bound(&key("before", 0)), "inclusive");
+        assert!(!bound(&key("after", 1)));
+        assert!(bound(&key("after", -1)));
+        assert!(!bound(&key("before", -1)));
+        assert!(bound(&key("before", 1)));
+        assert!(!bound(&format!(
+            "{} {}",
+            key("after", -1000),
+            key("before", -1)
+        )));
+        // Seconds only is fine; a time that isn't one is skipped with a message.
+        assert!(FlowQuery::parse("after:\"05-01 10:00:00\"").1.is_empty());
+        for bad in ["after:\"05-01 25:00:00\"", "before:05-01", "after:nope"] {
+            let (q, e) = FlowQuery::parse(bad);
+            assert_eq!(e.len(), 1, "{bad}");
+            assert!(e[0].reason.contains("time"), "{}", e[0].reason);
+            assert!(q.matches(&r), "{bad} is skipped");
+        }
     }
 
     #[test]

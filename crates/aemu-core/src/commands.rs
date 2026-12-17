@@ -48,6 +48,9 @@ pub enum Command {
         on: bool,
     },
     DeleteDevice(String),
+    /// Reads the device's clock (UTC offset and skew to this computer) with
+    /// `date +%s:%z`, once per device run; answered with `Event::DeviceClock`.
+    DeviceClock(String),
     SaveSnapshot {
         id: String,
         name: String,
@@ -204,6 +207,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::CloneDevice { id, new_name } => devices::clone(core, &id, &new_name)?,
         Command::SetChromeFix { id, on } => crate::chrome_fix::set(core, &id, on)?,
         Command::DeleteDevice(id) => devices::delete(core, &id)?,
+        Command::DeviceClock(id) => crate::timeline::handle(core, id),
         Command::SaveSnapshot { id, name } => {
             let client = core.client(&id)?;
             let c = core.clone();
@@ -232,6 +236,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
                 crate::certs::on_device_up(&c, &id);
                 crate::proxy::on_device_up(&c, &id);
                 crate::chrome_fix::on_device_up(&c, &id);
+                crate::timeline::on_device_change(&c, &id);
                 Ok(())
             });
         }

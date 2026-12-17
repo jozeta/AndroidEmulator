@@ -117,6 +117,7 @@ fn finish_stopped(core: &SharedCore, id: &str) {
     tracing::info!("{id} stopped");
     core.frames.remove(id);
     crate::proxy::device_gone(core, id);
+    crate::timeline::on_device_change(core, id);
     core.emit_devices();
     if relist {
         crate::capture::emit_list(core, id.to_string());
@@ -157,6 +158,7 @@ fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
     drop(copies);
     core.frames.remove(id);
     crate::proxy::device_gone(core, id);
+    crate::timeline::on_device_change(core, id);
     core.error(err);
     if let Some(name) = lost {
         report_lost_recording(core, &name, "the emulator stopped".into());
@@ -447,6 +449,7 @@ async fn run_spawned(
     crate::certs::on_device_up(&core, &id);
     crate::proxy::on_device_up(&core, &id);
     crate::chrome_fix::on_device_up(&core, &id);
+    crate::timeline::on_device_change(&core, &id);
     start_screen_poll(&core, &id, console_port, adb);
     loop {
         match or_ctl(&mut ctl, tokio::time::sleep(EXIT_POLL)).await {
@@ -673,6 +676,7 @@ pub(crate) async fn rediscover(core: &SharedCore) {
         crate::certs::on_device_up(core, &avd.id);
         crate::proxy::on_device_up(core, &avd.id);
         crate::chrome_fix::on_device_up(core, &avd.id);
+        crate::timeline::on_device_change(core, &avd.id);
         if let Some(port) = info.console_port {
             start_screen_poll(core, &avd.id, port, None);
         }

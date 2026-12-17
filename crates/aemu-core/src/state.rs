@@ -438,6 +438,8 @@ pub(crate) struct Core {
     /// The Chrome graphics fix: one change at a time per device, and the
     /// notes already shown.
     pub chrome_fix: crate::chrome_fix::ChromeFixState,
+    /// The devices' clocks, read once per device run.
+    pub(crate) clocks: crate::timeline::ClockCache,
     /// The traffic proxy: its engine, flow store and devices that use it.
     pub proxy: crate::proxy::Proxy,
     /// The cancel flag of the capture summary that runs (at most one).

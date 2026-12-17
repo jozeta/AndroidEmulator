@@ -557,6 +557,8 @@ impl ViewState {
                 }
             },
             Event::Accel(status) => self.accel = AccelState::Known(status),
+            // Used by the timeline views (the next task).
+            Event::DeviceClock { .. } => {}
             Event::QuitReady => {
                 self.quit.core_ready();
                 return vec![Effect::Close];

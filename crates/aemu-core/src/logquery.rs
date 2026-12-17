@@ -9,6 +9,8 @@
 //! - `age:5m` keeps lines at most that old relative to the newest line
 //!   (`s`, `m`, `h`, `d`); `package:mine` or `package:name` keeps the lines
 //!   of an app; `pid:123`, `tid:123`; `is:crash|anr|stacktrace|secret|marker`.
+//! - `after:"MM-DD HH:MM:SS[.mmm]"` and `before:...` keep lines at or after,
+//!   or at or before, a device time (a line whose time can't be read is kept).
 //! - A leading `-` negates any keyed token; values may be quoted:
 //!   `message:"slow query"`.
 //!
@@ -84,6 +86,10 @@ enum Test {
     Any(Matcher),
     Level(LogLevel),
     AgeMs(u64),
+    /// At or after this time ([`parse_log_time_ms`]).
+    After(u64),
+    /// At or before this time.
+    Before(u64),
     Package(String),
     Pid(u32),
     Tid(u32),
@@ -180,6 +186,8 @@ impl Test {
                 // Unknown time, or a wrap over New Year: keep the line.
                 _ => true,
             },
+            Test::After(from) => parse_log_time_ms(&line.time).is_none_or(|t| t >= *from),
+            Test::Before(to) => parse_log_time_ms(&line.time).is_none_or(|t| t <= *to),
             Test::Package(p) => facts.pid_in_package(p),
             Test::Pid(p) => line.pid == *p,
             Test::Tid(t) => line.tid == *t,
@@ -326,11 +334,11 @@ fn parse_is(v: &str) -> Option<IsKey> {
     }
 }
 
-const KEYS: [&str; 8] = [
-    "tag", "message", "level", "age", "package", "pid", "tid", "is",
+const KEYS: [&str; 10] = [
+    "tag", "message", "level", "age", "after", "before", "package", "pid", "tid", "is",
 ];
 /// The keys the query knows (for its help).
-pub const LOG_QUERY_KEYS: [&str; 8] = KEYS;
+pub const LOG_QUERY_KEYS: [&str; 10] = KEYS;
 /// What `is:` takes.
 pub const LOG_IS_VALUES: [&str; 5] = ["crash", "anr", "stacktrace", "secret", "marker"];
 
@@ -353,6 +361,14 @@ pub fn log_query_help() -> Vec<(String, String)> {
                 "age" => (
                     "age:5m".into(),
                     "lines at most that old by the newest line (s, m, h, d)",
+                ),
+                "after" => (
+                    "after:\"12-16 10:00:05\"".into(),
+                    "lines at or after a device time, MM-DD HH:MM:SS with .mmm if you like (quote it)",
+                ),
+                "before" => (
+                    "before:\"12-16 10:00:15.500\"".into(),
+                    "lines at or before a device time, the same way",
                 ),
                 "package" => (
                     "package:name".into(),
@@ -441,6 +457,8 @@ fn keyed(key: &str, regex: bool, value: &str, context: Option<&str>) -> Result<T
             parse_level(value).ok_or("level is one of verbose, debug, info, warn, error, fatal")?,
         ),
         "age" => Test::AgeMs(parse_age_ms(value)?),
+        "after" => Test::After(parse_query_time_ms(value).ok_or(TIME_HELP)?),
+        "before" => Test::Before(parse_query_time_ms(value).ok_or(TIME_HELP)?),
         "package" => {
             if value.eq_ignore_ascii_case("mine") {
                 match context {
@@ -466,6 +484,21 @@ fn keyed(key: &str, regex: bool, value: &str, context: Option<&str>) -> Result<T
         }
         _ => return Err("unknown key".into()),
     })
+}
+
+/// What `after:` and `before:` say about a bad time.
+pub(crate) const TIME_HELP: &str =
+    "a time is like \"12-16 10:00:05\" or \"12-16 10:00:05.250\" (month-day, quoted)";
+
+/// The value of `after:` or `before:`: a logcat time with or without
+/// milliseconds, as [`parse_log_time_ms`] counts them. `None` for anything
+/// else.
+pub(crate) fn parse_query_time_ms(value: &str) -> Option<u64> {
+    if value.len() == 14 {
+        parse_log_time_ms(&format!("{value}.000"))
+    } else {
+        parse_log_time_ms(value)
+    }
 }
 
 /// Milliseconds since January 1 (of an arbitrary year) for a logcat time
@@ -536,6 +569,19 @@ mod tests {
         assert!(text.contains('"'), "quotes");
     }
 
+    #[test]
+    fn help_lists_after_and_before() {
+        let text: String = log_query_help()
+            .iter()
+            .map(|(k, w)| format!("{k} {w}\n"))
+            .collect();
+        assert!(
+            text.contains("after:") && text.contains("before:"),
+            "{text}"
+        );
+        assert!(LOG_QUERY_KEYS.contains(&"after") && LOG_QUERY_KEYS.contains(&"before"));
+    }
+
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -578,6 +624,45 @@ mod tests {
         let (query, errors) = LogQuery::parse(q, None);
         assert!(errors.is_empty(), "{errors:?}");
         query.matches(ln, &Facts::default(), 0)
+    }
+
+    #[test]
+    fn log_after_and_before_bound_lines() {
+        let at = |t: &str| line(t, LogLevel::Info, "t", "m");
+        let (q, e) = LogQuery::parse(
+            "after:\"01-01 10:00:05\" before:\"01-01 10:00:10.500\"",
+            None,
+        );
+        assert!(e.is_empty(), "{e:?}");
+        let f = Facts::default();
+        for (time, want) in [
+            ("01-01 10:00:04.999", false),
+            ("01-01 10:00:05.000", true),
+            ("01-01 10:00:08.000", true),
+            ("01-01 10:00:10.500", true),
+            ("01-01 10:00:10.501", false),
+            // A line without a time we can read is kept.
+            ("garbage", true),
+        ] {
+            assert_eq!(q.matches(&at(time), &f, 0), want, "{time}");
+        }
+    }
+
+    #[test]
+    fn log_time_key_refuses_bad_times() {
+        for bad in [
+            "after:10:00:05",
+            "after:\"13-01 10:00:00\"",
+            "after:\"01-01 25:00:00\"",
+            "before:\"01-01 10:00:00.5\"",
+            "before:soon",
+            "after:\"01-01 10:00:00.00é\"",
+        ] {
+            let (q, e) = LogQuery::parse(bad, None);
+            assert_eq!(e.len(), 1, "{bad}");
+            assert!(e[0].reason.contains("time"), "{}", e[0].reason);
+            assert!(q.is_empty(), "{bad}");
+        }
     }
 
     #[test]

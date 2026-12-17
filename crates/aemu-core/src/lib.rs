@@ -36,6 +36,7 @@ mod settings;
 mod state;
 mod supervisor;
 mod sweep;
+mod timeline;
 mod tools;
 mod uidmap;
 mod view;
@@ -131,6 +132,10 @@ pub use settings::{
 pub use sweep::sweep_stale;
 /// Flow times (`FlowSummary::started`), for the UI and its tests.
 pub use time::OffsetDateTime;
+pub use timeline::{
+    AFTER_CRASH, AROUND, BEFORE_CRASH, DeviceClock, MAX_TIMELINE, TimelineItem, host_time_of,
+    log_time_of, merge_timeline, parse_device_clock, query_time,
+};
 pub use tools::{
     AdbExit, AppAction, AppDetail, AppInfo, AppOp, AppOpMode, BACKUP_CAP, BACKUP_KEY_PREFIX,
     CLEAR_LOG_KEY, CLIPBOARD_NOT_CONFIRMED, CLIPBOARD_TOO_LARGE, CLIPBOARD_UNAVAILABLE, ClipText,
@@ -270,6 +275,11 @@ pub enum Event {
     },
     /// Text for the clipboard.
     Clipboard(String),
+    /// The answer to `Command::DeviceClock`.
+    DeviceClock {
+        device: String,
+        clock: Result<DeviceClock, UserError>,
+    },
     /// The answer to (or output of) a developer tool command for a device;
     /// also an error the core can pin on one device (its rotation, input or
     /// screen), as `ToolUpdate::Failed`, so the device's window shows it.
@@ -659,6 +669,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         certs_tx,
         cert_ops: Mutex::default(),
         chrome_fix: chrome_fix::ChromeFixState::default(),
+        clocks: timeline::ClockCache::default(),
         proxy,
         capture_job: Mutex::default(),
     });
