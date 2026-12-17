@@ -6,6 +6,18 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+/// The prefixes of the temporary folders in `<data>/tmp` that the start-up
+/// sweeper removes old leftovers of: database copies, flow spill folders,
+/// loaded sessions and app analysis runs.
+pub(crate) fn swept_prefixes() -> [&'static str; 4] {
+    [
+        crate::tools::DB_COPY_PREFIX,
+        "flows-",
+        crate::proxy::SESSION_PREFIX,
+        crate::apkscan::APK_DIR_PREFIX,
+    ]
+}
+
 /// Removes the folders in `dir` whose name is one of `prefixes` followed by
 /// nothing or by our generated suffix (lower-hex digits, ASCII digits and
 /// `-`), last changed more than `older_than` ago. Only real folders are

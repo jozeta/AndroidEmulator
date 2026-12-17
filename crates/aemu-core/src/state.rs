@@ -442,6 +442,8 @@ pub(crate) struct Core {
     pub(crate) clocks: crate::timeline::ClockCache,
     /// The app reports made so far (see `apkscan`).
     pub(crate) apk_cache: Mutex<crate::apkscan::ApkCache>,
+    /// App analyses running, orphaned ones included (see `apkscan::RunSlot`).
+    pub(crate) apk_running: Arc<std::sync::atomic::AtomicUsize>,
     /// The traffic proxy: its engine, flow store and devices that use it.
     pub proxy: crate::proxy::Proxy,
     /// The cancel flag of the capture summary that runs (at most one).

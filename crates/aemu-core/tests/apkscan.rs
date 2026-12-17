@@ -120,10 +120,13 @@ fn rules(h: &Harness, apk: &Path, version: u32) -> (Vec<AdbRule>, PathBuf) {
     std::fs::write(&ver, version.to_string()).unwrap();
     let dump = h.tmp.path().join("dump");
     std::fs::write(&dump, DUMPSYS_PACKAGE_NOTES).unwrap();
+    let upd = h.tmp.path().join("upd");
+    std::fs::write(&upd, "2026-12-15 10:14:40").unwrap();
     let rules = vec![
         AdbRule::ok("*exec-out*\"'dumpsys' 'package'\"*", "").then(&format!(
-            "sed \"s/versionCode=42 /versionCode=$(cat '{}') /\" '{}'",
+            "sed -e \"s/versionCode=42 /versionCode=$(cat '{}') /\" -e \"s/lastUpdateTime=2026-12-15 10:14:40/lastUpdateTime=$(cat '{}')/\" '{}'",
             ver.display(),
+            upd.display(),
             dump.display()
         )),
         AdbRule::ok(
@@ -372,7 +375,7 @@ fn sizes_over_1_gib_in_total_are_refused_before_a_pull() {
     );
     r.insert(
         0,
-        AdbRule::ok("*\"'stat' '-c'\"*", "800000000\n800000000\n"),
+        AdbRule::ok("*\"'stat' '-L' '-c'\"*", "800000000\n800000000\n"),
     );
     h.with_adb(&r);
     let id = h.running(DeviceKind::Research);
@@ -380,5 +383,93 @@ fn sizes_over_1_gib_in_total_are_refused_before_a_pull() {
     let e = failed(h.wait_tool(&id, any_update));
     assert_eq!(e.title, "The APK is larger than 1 GiB");
     assert_eq!(pulls(&h), 0);
+    h.quit(true);
+}
+
+#[test]
+fn reinstall_with_same_version_code_misses_the_cache() {
+    let mut h = Harness::new();
+    let apk = write_apk(h.tmp.path(), "dev.apk", &axml("com.example.notes"));
+    let (r, _) = rules(&h, &apk, 42);
+    h.with_adb(&r);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    let (_, first) = report(h.wait_tool(&id, any_update));
+    std::fs::write(h.tmp.path().join("upd"), "2026-12-16 08:00:00").unwrap();
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    let (_, second) = report(h.wait_tool(&id, any_update));
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(pulls(&h), 2);
+    h.quit(true);
+}
+
+#[test]
+fn missing_update_time_skips_the_cache() {
+    let mut h = Harness::new();
+    let apk = write_apk(h.tmp.path(), "dev.apk", &axml("com.example.notes"));
+    let (mut r, _) = rules(&h, &apk, 42);
+    let dump = h.tmp.path().join("dump");
+    r[0] = AdbRule::ok("*exec-out*\"'dumpsys' 'package'\"*", "")
+        .then(&format!("sed -e '/lastUpdateTime/d' '{}'", dump.display()));
+    h.with_adb(&r);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    let (_, first) = report(h.wait_tool(&id, any_update));
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    let (_, second) = report(h.wait_tool(&id, any_update));
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_eq!(pulls(&h), 2);
+    h.quit(true);
+}
+
+#[test]
+fn system_ext_app_is_allowed() {
+    let mut h = Harness::new();
+    let apk = write_apk(h.tmp.path(), "dev.apk", &axml("com.example.notes"));
+    let (mut r, _) = rules(&h, &apk, 42);
+    r[1] = AdbRule::ok(
+        "*\"'pm' 'path'\"*",
+        "package:/system_ext/priv-app/SystemUI/SystemUI.apk\n",
+    );
+    h.with_adb(&r);
+    let id = h.running(DeviceKind::Research);
+    tool(&h, &id, ToolCommand::AnalyzeApp(PKG.into()));
+    report(h.wait_tool(&id, any_update));
+    assert_eq!(pulls(&h), 1);
+    h.quit(true);
+}
+
+#[test]
+fn third_concurrent_analysis_is_refused() {
+    let mut h = Harness::new();
+    let apk = write_apk(h.tmp.path(), "dev.apk", &axml("com.example.notes"));
+    let (mut r, _) = rules(&h, &apk, 42);
+    let dump = h.tmp.path().join("dump");
+    // The dump names whichever package was asked for; every pull stalls.
+    r[0] = AdbRule::ok("*exec-out*\"'dumpsys' 'package'\"*", "").then(&format!(
+        "for a; do :; done; sed \"s/com.example.notes/$a/g\" '{}'",
+        dump.display()
+    ));
+    r[2] = AdbRule::ok("*exec-out*\"'sh' '-c' 'cat --\"*", "").then("sleep 4");
+    h.with_adb(&r);
+    let id = h.running(DeviceKind::Research);
+    for pkg in ["com.example.notes", "com.example.notes2"] {
+        tool(&h, &id, ToolCommand::AnalyzeApp(pkg.into()));
+    }
+    // Both hold their place once their pulls have started.
+    for _ in 0..100 {
+        if pulls(&h) >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(pulls(&h), 2);
+    tool(
+        &h,
+        &id,
+        ToolCommand::AnalyzeApp("com.example.notes3".into()),
+    );
+    let e = failed(h.wait_tool(&id, any_update));
+    assert_eq!(e.title, "An analysis is still finishing");
     h.quit(true);
 }

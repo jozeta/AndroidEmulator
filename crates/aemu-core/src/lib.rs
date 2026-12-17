@@ -736,6 +736,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         chrome_fix: chrome_fix::ChromeFixState::default(),
         clocks: timeline::ClockCache::default(),
         apk_cache: Mutex::default(),
+        apk_running: Arc::default(),
         proxy,
         capture_job: Mutex::default(),
     });
@@ -880,7 +881,7 @@ async fn run(
     // without removing them (this run's folder is new).
     let tmp = tools::copies_dir(&core.paths.root);
     tokio::task::spawn_blocking(move || {
-        sweep::sweep_stale(&tmp, &apkscan::swept_prefixes(), tools::STALE_DB_AGE);
+        sweep::sweep_stale(&tmp, &sweep::swept_prefixes(), tools::STALE_DB_AGE);
     });
 
     loop {

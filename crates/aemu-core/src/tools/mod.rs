@@ -184,6 +184,10 @@ pub mod keys {
     pub fn export_data(package: &str) -> String {
         format!("export-data:{package}")
     }
+    /// The analysis of a local APK file.
+    pub fn analyze_file() -> String {
+        "analyze-file".to_string()
+    }
     /// The analysis of the app `package`.
     pub fn analyze(package: &str) -> String {
         format!("analyze:{package}")
@@ -422,7 +426,7 @@ impl ToolCommand {
             ToolCommand::ExportAppData(p) => keys::export_data(p),
             ToolCommand::BackupApp(p) => backup_key(p),
             ToolCommand::AnalyzeApp(p) => keys::analyze(p),
-            ToolCommand::AnalyzeApkFile(_) => "analyze-file".to_string(),
+            ToolCommand::AnalyzeApkFile(_) => keys::analyze_file(),
             ToolCommand::Pull(path) | ToolCommand::PullFolder(path) => keys::pull(path),
             ToolCommand::Push { .. } => PUSH_KEY.to_string(),
             ToolCommand::RecentFiles { .. } => FIND_RECENT_KEY.to_string(),
@@ -1339,7 +1343,7 @@ async fn run(
         ToolCommand::ListApps { include_system } => one(apps::list(core, id, include_system).await),
         ToolCommand::AppDetail(pkg) => one(apps::detail(core, id, &pkg).await),
         ToolCommand::AnalyzeApp(pkg) => one(crate::apkscan::analyze_app(core, id, &pkg).await),
-        ToolCommand::AnalyzeApkFile(path) => one(crate::apkscan::analyze_file(path).await),
+        ToolCommand::AnalyzeApkFile(path) => one(crate::apkscan::analyze_file(core, path).await),
         ToolCommand::SetPermission {
             package,
             permission,

@@ -1,7 +1,8 @@
 //! App analysis in the core: an app's APKs (the base and its splits) are
 //! pulled from the device into a private temporary folder, or one local APK
 //! file is taken; `aemu_apk::analyze_apks` runs on a blocking worker with a
-//! time limit; the reports are cached by device, package and version code.
+//! time limit; the reports are cached by device, package, version code,
+//! install time and code path.
 //!
 //! Everything from the device and the file is hostile: the `pm path` output
 //! is checked path by path before a pull, the pulls are capped in number and
@@ -10,8 +11,7 @@
 
 use crate::state::{SharedCore, uerr};
 use crate::tools::{
-    DB_COPY_PREFIX, RemoveOnDrop, ToolUpdate, copies_dir, new_private_dir, pull_error,
-    pull_private_with, target,
+    RemoveOnDrop, ToolUpdate, copies_dir, new_private_dir, pull_error, pull_private_with, target,
 };
 use aemu_adb::{AdbError, TransferLimits, parse_dumpsys_package, valid_package_name};
 use aemu_apk::{ApkError, AppReport, MAX_APK_BYTES};
@@ -19,6 +19,7 @@ use aemu_sdk::UserError;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Prefix of a run's temporary folder (`apk-<hex>`) in `<data>/tmp`.
@@ -33,21 +34,73 @@ const MAX_PULLED_BYTES: u64 = MAX_APK_BYTES;
 const ANALYZE_LIMIT: Duration = Duration::from_secs(120);
 /// The marker `pull_private_with` asks the device to print after a file.
 const MARKER_SLACK: u64 = 16;
-/// Where an app's own APK files can be on a device.
-const DEVICE_APK_ROOTS: [&str; 4] = ["/data/app/", "/system/", "/product/", "/vendor/"];
+/// The most analyses running at once, counting those that timed out but
+/// whose thread hasn't ended yet.
+const MAX_RUNNING: usize = 2;
+/// Where an app's own APK files can be on a device: the user's apps, the
+/// partitions Android scans for apps (`system`, `system_ext`, `product`,
+/// `vendor`, `odm`, `oem`: the partitions page of source.android.com lists
+/// the first five; `oem` and the two below are from AOSP's package manager,
+/// not checked online), mainline modules (`/apex/<module>/app|priv-app`) and
+/// adopted storage (`/mnt/expand/<uuid>/app`).
+const DEVICE_APK_ROOTS: [&str; 10] = [
+    "/data/app/",
+    "/system/",
+    "/system_ext/",
+    "/product/",
+    "/vendor/",
+    "/odm/",
+    "/oem/",
+    "/apex/",
+    "/mnt/expand/",
+    "/data/apex/",
+];
 const MANIFEST_TITLE: &str = "Couldn't read AndroidManifest.xml: ";
 
-/// The folder prefixes the start-up sweeper removes old leftovers of.
-pub(crate) fn swept_prefixes() -> [&'static str; 4] {
-    [
-        DB_COPY_PREFIX,
-        "flows-",
-        crate::proxy::SESSION_PREFIX,
-        APK_DIR_PREFIX,
-    ]
+/// Device, package, version code, last update time and code path: a reinstall
+/// with the same version code (a debug build) is a different key.
+type Key = (String, String, u64, String, String);
+
+/// The key for what `dumpsys` says, or `None` when the cache must not be
+/// used: the dump looks forged, or the install time or the path is missing.
+fn cache_key(device: &str, info: &aemu_adb::AppInfo) -> Option<Key> {
+    (!info.tampered && !info.last_update.is_empty() && !info.code_path.is_empty()).then(|| {
+        (
+            device.to_owned(),
+            info.package.clone(),
+            info.version_code,
+            info.last_update.clone(),
+            info.code_path.clone(),
+        )
+    })
 }
 
-type Key = (String, String, u64);
+/// One of the at most [`MAX_RUNNING`] analyses; released when dropped (the
+/// blocking thread drops it, so a timed-out analysis still counts).
+pub(crate) struct RunSlot(Arc<AtomicUsize>);
+
+impl RunSlot {
+    fn take(running: &Arc<AtomicUsize>) -> Result<RunSlot, UserError> {
+        running
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_RUNNING).then_some(n + 1)
+            })
+            .map(|_| RunSlot(Arc::clone(running)))
+            .map_err(|_| {
+                uerr(
+                    "An analysis is still finishing",
+                    "Try again in a moment.",
+                    "",
+                )
+            })
+    }
+}
+
+impl Drop for RunSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The reports made so far, least recently used out first.
 #[derive(Default)]
@@ -184,11 +237,13 @@ async fn analyze(
     base: PathBuf,
     splits: Vec<PathBuf>,
     folder: Option<RemoveOnDrop>,
+    slot: RunSlot,
     limit: Duration,
 ) -> Result<Arc<AppReport>, UserError> {
     let result = blocking_with_limit(limit, move || {
         let result = aemu_apk::analyze_apks(&base, &splits);
         drop(folder);
+        drop(slot);
         result
     })
     .await?;
@@ -196,7 +251,10 @@ async fn analyze(
 }
 
 /// The report of the local APK file `path` (no device, no cache).
-pub(crate) async fn analyze_file(path: PathBuf) -> Result<ToolUpdate, UserError> {
+pub(crate) async fn analyze_file(
+    core: &SharedCore,
+    path: PathBuf,
+) -> Result<ToolUpdate, UserError> {
     let meta = std::fs::metadata(&path).map_err(|e| {
         uerr(
             "Couldn't read that file",
@@ -210,7 +268,8 @@ pub(crate) async fn analyze_file(path: PathBuf) -> Result<ToolUpdate, UserError>
     if meta.len() > MAX_APK_BYTES {
         return Err(too_big());
     }
-    let report = analyze(path, Vec::new(), None, ANALYZE_LIMIT).await?;
+    let slot = RunSlot::take(&core.apk_running)?;
+    let report = analyze(path, Vec::new(), None, slot, ANALYZE_LIMIT).await?;
     Ok(ToolUpdate::AppReport {
         package: None,
         report,
@@ -251,10 +310,11 @@ pub(crate) async fn report_for(
         )
     })?;
     let info = parse_dumpsys_package(&dump.text, package).ok_or_else(not_installed)?;
-    let key: Key = (device.to_owned(), package.to_owned(), info.version_code);
-    if let Some(hit) = cache(core).get(&key) {
+    let key = cache_key(device, &info);
+    if let Some(hit) = key.as_ref().and_then(|k| cache(core).get(k)) {
         return Ok(hit);
     }
+    let slot = RunSlot::take(&core.apk_running)?;
 
     let remote = t.adb.apk_paths(&t.serial, package).await.map_err(|e| {
         uerr(
@@ -306,7 +366,8 @@ pub(crate) async fn report_for(
             other => pull_error("the app", other),
         })
         .await?;
-        total = total.saturating_add(std::fs::metadata(&local).map_or(0, |m| m.len()));
+        let size = std::fs::metadata(&local).map_err(|e| temp_error(&e))?.len();
+        total = total.saturating_add(size);
         if total > MAX_PULLED_BYTES {
             return Err(too_big());
         }
@@ -320,8 +381,10 @@ pub(crate) async fn report_for(
     let (_, base) = files.remove(at);
     let splits = files.into_iter().map(|(_, local)| local).collect();
 
-    let report = analyze(base, splits, Some(folder), ANALYZE_LIMIT).await?;
-    cache(core).put(key, Arc::clone(&report));
+    let report = analyze(base, splits, Some(folder), slot, ANALYZE_LIMIT).await?;
+    if let Some(key) = key {
+        cache(core).put(key, Arc::clone(&report));
+    }
     Ok(report)
 }
 
@@ -341,7 +404,8 @@ fn temp_error(e: &std::io::Error) -> UserError {
 /// number per file); `None` when it doesn't, which leaves the size to the
 /// check made while pulling.
 async fn sizes_total(t: &crate::tools::Target, paths: &[String]) -> Option<u64> {
-    let mut args = vec!["stat", "-c", "%s", "--"];
+    // `-L`: the size of the file a link points to, not of the link.
+    let mut args = vec!["stat", "-L", "-c", "%s", "--"];
     args.extend(paths.iter().map(String::as_str));
     let out = t.adb.shell(&t.serial, &args).await.ok()?;
     let sizes: Vec<u64> = out
@@ -357,7 +421,17 @@ mod tests {
     use std::time::SystemTime;
 
     fn key(n: u64) -> Key {
-        ("dev".into(), "com.example".into(), n)
+        key_of("dev", "com.example", n)
+    }
+
+    fn key_of(device: &str, package: &str, n: u64) -> Key {
+        (
+            device.into(),
+            package.into(),
+            n,
+            "2026-12-15 10:14:40".into(),
+            "/data/app/x".into(),
+        )
     }
 
     /// A report for the cache tests (only its identity matters there).
@@ -472,8 +546,14 @@ mod tests {
         let mut c = ApkCache::default();
         c.put(key(1), r);
         assert!(c.get(&key(2)).is_none());
-        assert!(c.get(&("other".into(), "com.example".into(), 1)).is_none());
-        assert!(c.get(&("dev".into(), "com.other".into(), 1)).is_none());
+        assert!(c.get(&key_of("other", "com.example", 1)).is_none());
+        assert!(c.get(&key_of("dev", "com.other", 1)).is_none());
+        let mut later = key(1);
+        later.3 = "2026-12-16 09:00:00".into();
+        assert!(c.get(&later).is_none());
+        let mut moved = key(1);
+        moved.4 = "/data/app/y".into();
+        assert!(c.get(&moved).is_none());
     }
 
     #[test]
@@ -483,6 +563,10 @@ mod tests {
             "/system/app/Foo/Foo.apk",
             "/product/app/Foo/Foo.apk",
             "/vendor/app/Foo.apk",
+            "/system_ext/priv-app/SystemUI/SystemUI.apk",
+            "/odm/app/Foo/Foo.apk",
+            "/apex/com.android.permission/priv-app/PermissionController/PermissionController.apk",
+            "/mnt/expand/0123-4567/app/x/base.apk",
         ] {
             assert!(valid_device_apk_path(ok), "{ok}");
         }
@@ -512,6 +596,41 @@ mod tests {
     }
 
     #[test]
+    fn run_slots_are_capped_and_released() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let a = RunSlot::take(&n).unwrap();
+        let b = RunSlot::take(&n).unwrap();
+        assert_eq!(
+            RunSlot::take(&n).err().map(|e| e.title),
+            Some("An analysis is still finishing".to_string())
+        );
+        drop(a);
+        let c = RunSlot::take(&n).unwrap();
+        drop((b, c));
+        assert_eq!(n.load(Ordering::Acquire), 0);
+    }
+
+    fn info(update: &str, path: &str, tampered: bool) -> aemu_adb::AppInfo {
+        let mut i = aemu_adb::parse_dumpsys_package(
+            aemu_testkit::fixtures::DUMPSYS_PACKAGE_NOTES,
+            "com.example.notes",
+        )
+        .unwrap();
+        i.last_update = update.into();
+        i.code_path = path.into();
+        i.tampered = tampered;
+        i
+    }
+
+    #[test]
+    fn the_cache_is_skipped_without_install_time_or_path_or_when_forged() {
+        assert!(cache_key("d", &info("t", "/p", false)).is_some());
+        assert!(cache_key("d", &info("", "/p", false)).is_none());
+        assert!(cache_key("d", &info("t", "", false)).is_none());
+        assert!(cache_key("d", &info("t", "/p", true)).is_none());
+    }
+
+    #[test]
     fn apk_errors_name_the_part() {
         let e = apk_error(&ApkError::Malformed {
             part: "string pool",
@@ -535,7 +654,7 @@ mod tests {
         let later = SystemTime::now() + Duration::from_secs(25 * 3600);
         crate::sweep::sweep_stale_at(
             dir.path(),
-            &swept_prefixes(),
+            &crate::sweep::swept_prefixes(),
             crate::tools::STALE_DB_AGE,
             later,
         );
