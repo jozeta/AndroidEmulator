@@ -5,7 +5,7 @@
 //! plain text only.
 
 use super::Tools;
-use crate::widgets::truncate;
+use crate::widgets::{TEXT_POPUP_CLOSE, truncate};
 use aemu_core::{DeviceKind, valid_package_name};
 use egui::{Button, ComboBox, Id, ScrollArea, TextEdit, Ui};
 
@@ -128,6 +128,7 @@ pub fn package_picker(
     let mut changed = false;
     let combo = ComboBox::from_id_salt(id)
         .selected_text(selected)
+        .close_behavior(TEXT_POPUP_CLOSE)
         .show_ui(ui, |ui| {
             let mut query: String = ui.data_mut(|d| d.get_temp(search_id).unwrap_or_default());
             ui.add(
@@ -136,12 +137,15 @@ pub fn package_picker(
                     .hint_text("Search apps"),
             );
             ui.data_mut(|d| d.insert_temp(search_id, query.clone()));
-            if query.trim().is_empty()
-                && ui.selectable_label(current.is_none(), ANY_APP).clicked()
-                && current.is_some()
+            // The popup stays open for clicks in the search field, so each
+            // choice closes it (see `TEXT_POPUP_CLOSE`).
+            if query.trim().is_empty() && ui.selectable_label(current.is_none(), ANY_APP).clicked()
             {
-                *current = None;
-                changed = true;
+                if current.is_some() {
+                    *current = None;
+                    changed = true;
+                }
+                ui.close();
             }
             ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
                 for p in filter_packages(packages, &query)
@@ -149,9 +153,12 @@ pub fn package_picker(
                     .take(PICKER_ROWS)
                 {
                     let on = current.as_deref() == Some(p.as_str());
-                    if ui.selectable_label(on, truncate(p, CHIP_LIMIT)).clicked() && !on {
-                        *current = Some(p.clone());
-                        changed = true;
+                    if ui.selectable_label(on, truncate(p, CHIP_LIMIT)).clicked() {
+                        if !on {
+                            *current = Some(p.clone());
+                            changed = true;
+                        }
+                        ui.close();
                     }
                 }
             });

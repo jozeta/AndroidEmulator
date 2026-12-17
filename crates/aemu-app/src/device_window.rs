@@ -1953,7 +1953,7 @@ fn tool_button(
         }
         egui::Popup::menu(&response)
             .align(RectAlign::LEFT_START)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .close_behavior(crate::widgets::TEXT_POPUP_CLOSE)
             .show(|ui| snapshot_popup(ui, id, st, out));
     }
 }
@@ -6409,5 +6409,155 @@ mod tests {
             ),
             "{out:?}"
         );
+    }
+
+    /// The Logcat tab open with lines from one app, so its app picker is
+    /// enabled; returns the window and its size.
+    fn logcat_window(ctx: &Context) -> (DeviceWindow, Vec2) {
+        let w = running_window(ctx);
+        let line = aemu_core::LogLine {
+            time: "12-15 10:00:00.000".into(),
+            pid: 1,
+            tid: 1,
+            level: aemu_core::LogLevel::Info,
+            tag: "T".into(),
+            message: "m".into(),
+            process: Some("com.example.notes".into()),
+        };
+        lock(&w.state).tools.apply(ToolUpdate::Logcat(vec![line]));
+        w.open_panel(PanelKind::Logcat);
+        let (_, viewport) = pass_in(ctx, &w, vec![], 1.0, vec2(444.0, 800.0), None);
+        let wide = inner_sizes(&viewport)[0];
+        for i in 0..3 {
+            pass_in(ctx, &w, vec![], 1.01 + f64::from(i) * 0.01, wide, None);
+        }
+        (w, wide)
+    }
+
+    /// Clicks the text field `field` (drawn last pass) and types `text`;
+    /// returns the commands of the typing pass.
+    fn click_and_type(
+        ctx: &Context,
+        w: &DeviceWindow,
+        size: Vec2,
+        field: Id,
+        text: &str,
+        t: f64,
+    ) -> Vec<Command> {
+        let pos = ctx
+            .read_response(field)
+            .expect("the field is drawn")
+            .rect
+            .center();
+        let mut out = click_at(ctx, w, size, pos, t);
+        assert!(ctx.memory(|m| m.has_focus(field)), "the click focused it");
+        out.extend(
+            pass_in(
+                ctx,
+                w,
+                vec![egui::Event::Text(text.into())],
+                t + 0.1,
+                size,
+                None,
+            )
+            .0,
+        );
+        out
+    }
+
+    #[test]
+    fn typing_in_the_app_picker_search_keeps_it_open_and_sends_nothing_to_the_device() {
+        let ctx = Context::default();
+        let (w, wide) = logcat_window(&ctx);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.1, wide, None);
+        let picker = text_rect(&output, "All apps").expect("the picker is drawn");
+        click_at(&ctx, &w, wide, picker.center(), 1.2);
+        pass_in(&ctx, &w, vec![], 1.3, wide, None);
+        assert!(egui::Popup::is_any_open(&ctx), "the picker opened");
+        let search = Id::unique(("logcat-package", "d"))
+            .with("search")
+            .with("field");
+        let mut out = click_and_type(&ctx, &w, wide, search, "n", 1.4);
+        for i in 0..3 {
+            out.extend(pass_in(&ctx, &w, vec![], 1.6 + f64::from(i) * 0.01, wide, None).0);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "the picker stayed open");
+        assert!(
+            ctx.memory(|m| m.has_focus(search)),
+            "the search kept the keyboard"
+        );
+        assert!(
+            texts(&out).is_empty(),
+            "typed text reached the device: {out:?}"
+        );
+        let out = pass_in(
+            &ctx,
+            &w,
+            vec![egui::Event::Text("o".into())],
+            1.7,
+            wide,
+            None,
+        )
+        .0;
+        assert!(texts(&out).is_empty(), "{out:?}");
+        let query: String = ctx.data_mut(|d| {
+            d.get_temp(Id::unique(("logcat-package", "d")).with("search"))
+                .unwrap_or_default()
+        });
+        assert_eq!(query, "no");
+        // Choosing an app still closes it.
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.8, wide, None);
+        let row = text_rect(&output, "com.example.notes").expect("the app is listed");
+        click_at(&ctx, &w, wide, row.center(), 1.9);
+        pass_in(&ctx, &w, vec![], 2.0, wide, None);
+        assert!(!egui::Popup::is_any_open(&ctx), "the picker closed");
+        assert!(
+            lock(&w.state)
+                .tools
+                .logcat
+                .active
+                .filter
+                .query_text
+                .contains("package:com.example.notes"),
+            "the choice set the query"
+        );
+    }
+
+    #[test]
+    fn typing_in_the_saved_menu_name_keeps_it_open_and_sends_nothing_to_the_device() {
+        let ctx = Context::default();
+        let (w, wide) = logcat_window(&ctx);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.1, wide, None);
+        let menu = text_rect(&output, "Saved").expect("the menu button is drawn");
+        click_at(&ctx, &w, wide, menu.center(), 1.2);
+        let (_, output) = run_pass(&ctx, &w, vec![], 1.3, wide, None);
+        assert!(egui::Popup::is_any_open(&ctx), "the menu opened");
+        let field = text_rect(&output, "Name for this query").expect("the name field is drawn");
+        let mut out = click_at(&ctx, &w, wide, field.center(), 1.4);
+        assert!(ctx.text_edit_focused(), "the click focused the field");
+        for (i, text) in ["E", "r"].into_iter().enumerate() {
+            let t = 1.5 + f64::from(u8::try_from(i).expect("small")) * 0.1;
+            out.extend(
+                pass_in(
+                    &ctx,
+                    &w,
+                    vec![egui::Event::Text(text.into())],
+                    t,
+                    wide,
+                    None,
+                )
+                .0,
+            );
+        }
+        for i in 0..3 {
+            out.extend(pass_in(&ctx, &w, vec![], 1.8 + f64::from(i) * 0.01, wide, None).0);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "the menu stayed open");
+        assert!(ctx.text_edit_focused(), "the field kept the keyboard");
+        assert!(
+            texts(&out).is_empty(),
+            "typed text reached the device: {out:?}"
+        );
+        assert_eq!(lock(&w.state).tools.logcat.bar.save_name, "Er");
     }
 }

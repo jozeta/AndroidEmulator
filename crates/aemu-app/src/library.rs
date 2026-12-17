@@ -9,7 +9,8 @@ use crate::model::{
 use crate::theme;
 use crate::view_state::AccelState;
 use crate::widgets::{
-    action_button, card, menu_item, muted, primary_button, state_color, status_dot, truncate,
+    action_button, card, menu_item, muted, primary_button, state_color, status_dot,
+    text_menu_button, truncate,
 };
 use aemu_core::{AccelStatus, Command, DeviceKind, DeviceSummary, FormFactor, RunState};
 use egui::{Layout, RichText, ScrollArea, TextEdit, Ui};
@@ -215,7 +216,7 @@ fn buttons(
     if action_button(ui, "Restart", a.restart) {
         actions.push(Action::Send(Command::RestartDevice(id.clone())));
     }
-    ui.menu_button("Snapshots ▾", |ui| {
+    text_menu_button(ui, "Snapshots ▾", |ui| {
         snapshots_menu(ui, d, a, snapshot_name, actions)
     });
     ui.menu_button("⋯", |ui| more_menu(ui, d, a, actions))

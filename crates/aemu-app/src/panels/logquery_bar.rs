@@ -6,7 +6,7 @@
 use super::context::package_picker;
 use super::logbuffer::MARKER_TAG;
 use super::logcat::{LEVELS, LogcatView, level_name};
-use crate::widgets::{muted, truncate};
+use crate::widgets::{muted, text_menu_button, truncate};
 use aemu_core::{
     Command, IsKey, LineFacts, LogLevel, LogLine, LogQuery, MAX_QUERY_CHARS, QueryError,
     SavedFilter, TokenMeaning, query_tokens, token_meaning,
@@ -648,7 +648,7 @@ impl LogcatView {
     }
 
     fn saved_menu(&mut self, ui: &mut Ui, out: &mut Vec<Command>) {
-        ui.menu_button("Saved", |ui| {
+        text_menu_button(ui, "Saved", |ui| {
             if self.saved.is_empty() {
                 muted(ui, "No saved queries yet");
             }

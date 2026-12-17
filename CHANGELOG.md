@@ -68,6 +68,7 @@ done, so screenshots of the new views are not in the README yet.
 - Unpin's hooked and not-found list, its hits and a trace's calls now show while the run runs, not only when it is stopped: frida-inject runs under a terminal on the device, so it no longer holds its output back in 4 KiB blocks.
 - Stopping a Frida run keeps its last lines (up to 2 seconds of what frida-inject writes as it stops), so an Unpin report or a trace's last calls are no longer lost at the stop.
 - Java `long` values in traces now show as numbers: the Crypto and Network presets show their decimal value instead of nothing, and the Prefs preset shows a `long` default or result as "number" instead of "object".
+- Logcat's app picker no longer closes when you start typing in its **Search apps** field, and the rest of what you type no longer goes to the device. The same holds for the name field of the **Saved** menu and the library's **Snapshots** menu: a click in a dropdown's text field no longer closes the dropdown; a choice, a click outside it or Escape does.
 
 ## 1.1.0 (2026-12-17), milestone M3b: traffic power tools
 

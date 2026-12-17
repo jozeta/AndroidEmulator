@@ -103,6 +103,26 @@ pub fn action_button(ui: &mut Ui, text: &str, availability: Availability) -> boo
     }
 }
 
+/// How every popup or menu holding a text field closes: on a click outside
+/// it, Escape, or the `ui.close()` of a choice made in it. egui's default
+/// closes on any click, the one that puts the cursor in the field too, so
+/// the field went away at the first key and the rest reached the device.
+pub const TEXT_POPUP_CLOSE: egui::PopupCloseBehavior =
+    egui::PopupCloseBehavior::CloseOnClickOutside;
+
+/// `ui.menu_button` for a menu with a text field in it (see
+/// [`TEXT_POPUP_CLOSE`]): its entries close it with `ui.close()`.
+pub fn text_menu_button<R>(
+    ui: &mut Ui,
+    text: &str,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let (response, inner) = egui::containers::menu::MenuButton::new(text)
+        .config(egui::containers::menu::MenuConfig::new().close_behavior(TEXT_POPUP_CLOSE))
+        .ui(ui, add_contents);
+    egui::InnerResponse::new(inner.map(|i| i.inner), response)
+}
+
 /// A menu entry that explains why it is disabled; closes the menu on click.
 pub fn menu_item(ui: &mut Ui, text: &str, availability: Availability) -> bool {
     let clicked = action_button_wide(ui, text, availability);
