@@ -111,8 +111,6 @@ struct Scan {
     scanned: usize,
     /// The indices of the calls that match, in order.
     found: Vec<usize>,
-    /// The whole trace (as it was) has been checked once.
-    caught_up: bool,
     /// The page the rows were collected for.
     page: usize,
 }
@@ -269,8 +267,9 @@ impl TraceView {
             events: meta.events,
             from_file: meta.from_file.clone(),
         };
-        let caught_up = self.scan.as_ref().is_none_or(|s| s.caught_up);
-        if self.fetched.as_ref() == Some(&want) && caught_up {
+        let total = scan_total(meta);
+        let checked = self.scan.as_ref().is_none_or(|s| s.scanned >= total);
+        if self.fetched.as_ref() == Some(&want) && checked {
             return None;
         }
         let same_view = self
@@ -278,8 +277,13 @@ impl TraceView {
             .as_ref()
             .is_some_and(|f| f.key == want.key && f.filter == want.filter && f.page == want.page);
         let waited = now - self.fetched_at;
-        // A trace that only grew is read again now and then, not every frame.
-        if same_view && caught_up && waited < REFRESH_EVERY {
+        // A trace that grew is read again now and then, not every frame (calls
+        // already there but not checked yet are checked a chunk a frame).
+        let grew = self
+            .fetched
+            .as_ref()
+            .is_some_and(|f| f.events != want.events);
+        if same_view && grew && waited < REFRESH_EVERY {
             return Some(REFRESH_EVERY - waited);
         }
         let read = |from: usize, n: usize| match &key {
@@ -303,7 +307,6 @@ impl TraceView {
                     needle: needle(&want.filter),
                     scanned: 0,
                     found: Vec::new(),
-                    caught_up: false,
                     page: self.page,
                 });
                 self.rows.clear();
@@ -313,9 +316,6 @@ impl TraceView {
                 scan.page = self.page;
                 self.rows = page_of(&read, &scan.found, self.page * PAGE_ROWS);
             }
-            let total = usize::try_from(meta.events)
-                .unwrap_or(usize::MAX)
-                .min(aemu_core::MAX_TRACE_EVENTS);
             if scan.scanned < total {
                 let from = scan.scanned;
                 let chunk = read(from, SCAN_CHUNK.min(total - from));
@@ -330,15 +330,12 @@ impl TraceView {
                         scan.found.push(from + i);
                     }
                 }
-                scan.scanned = from + got;
-                // A short read: the trace is gone or smaller than it said.
-                if got == 0 || scan.scanned >= total {
-                    scan.caught_up = true;
-                } else {
+                // A short read: the trace is gone or smaller than it said, so
+                // it counts as checked (no read again every frame).
+                scan.scanned = if got == 0 { total } else { from + got };
+                if scan.scanned < total {
                     again = Some(0.0);
                 }
-            } else {
-                scan.caught_up = true;
             }
             self.matches = scan.found.len();
         }
@@ -540,8 +537,8 @@ impl TraceView {
         let checking = self
             .scan
             .as_ref()
-            .filter(|s| !s.caught_up)
-            .map(|s| s.scanned);
+            .map(|s| s.scanned)
+            .filter(|scanned| *scanned < scan_total(meta));
         ui.horizontal(|ui| {
             let text = if let Some(scanned) = checking {
                 format!(
@@ -611,6 +608,13 @@ fn page_of(
         from += got;
     }
     rows
+}
+
+/// The calls of a trace a filter checks (its count, within the store's cap).
+fn scan_total(meta: &TraceMeta) -> usize {
+    usize::try_from(meta.events)
+        .unwrap_or(usize::MAX)
+        .min(aemu_core::MAX_TRACE_EVENTS)
 }
 
 /// A filter as [`matches`] wants it: lowercased once.
@@ -1086,6 +1090,85 @@ mod tests {
         }
         assert_eq!(calls_read(&src), 5000);
         assert_eq!(v.rows().len(), 1);
+    }
+
+    /// Adds `n` calls to the trace (every third has "LOGIN").
+    fn grow(src: &FakeTraces, n: usize) {
+        let mut d = src.device.lock().unwrap();
+        let at = d[0].1.len();
+        for i in at..at + n {
+            let arg = if i % 3 == 0 { "LOGIN" } else { "x" };
+            d[0].1.push(call(&format!("a.B.n{i}"), &[arg], None));
+        }
+        d[0].0.events += n as u64;
+    }
+
+    /// The calls of the trace the core's filter keeps.
+    fn core_count(src: &FakeTraces, filter: &str) -> usize {
+        let d = src.device.lock().unwrap();
+        d[0].1
+            .iter()
+            .filter(|e| aemu_core::trace_query(e, filter))
+            .count()
+    }
+
+    #[test]
+    fn burst_over_a_chunk_is_fully_scanned() {
+        let src = FakeTraces::with_device("t1", calls_with_login(100, 2));
+        let ctx = egui::Context::default();
+        let mut v = TraceView {
+            filter: "login".into(),
+            ..TraceView::default()
+        };
+        pass(&ctx, &mut v, &src, vec![], 1.0);
+        pass(&ctx, &mut v, &src, vec![], 1.0);
+        assert_eq!(v.matches, 50);
+        // 5000 calls at once, then nothing more: the scan goes on until
+        // every one was checked, a chunk a frame.
+        grow(&src, 5000);
+        for _ in 0..10 {
+            pass(&ctx, &mut v, &src, vec![], 2.0);
+        }
+        let shown = pass(&ctx, &mut v, &src, vec![], 2.0);
+        let want = core_count(&src, "login");
+        assert_eq!(v.matches, want);
+        assert!(
+            shown
+                .iter()
+                .any(|(t, _)| *t == format!("1–500 of {want} matching calls")),
+            "{shown:?}"
+        );
+        assert!(!shown.iter().any(|(t, _)| t.starts_with("Filtering…")));
+    }
+
+    #[test]
+    fn scan_completes_after_the_trace_ends() {
+        let src = FakeTraces::with_device("t1", calls_with_login(100, 2));
+        let ctx = egui::Context::default();
+        let mut v = TraceView {
+            filter: "login".into(),
+            ..TraceView::default()
+        };
+        pass(&ctx, &mut v, &src, vec![], 1.0);
+        // The run's last bursts, then it ends: the trace stops growing.
+        grow(&src, 2500);
+        let shown = pass(&ctx, &mut v, &src, vec![], 1.5);
+        assert!(
+            shown.iter().any(|(t, _)| t.starts_with("Filtering…")),
+            "{shown:?}"
+        );
+        grow(&src, 2100);
+        let mut now = 2.0;
+        for _ in 0..10 {
+            pass(&ctx, &mut v, &src, vec![], now);
+            now += 0.1;
+        }
+        assert_eq!(v.matches, core_count(&src, "login"));
+        // Done: nothing is read again.
+        src.reads.lock().unwrap().clear();
+        let shown = pass(&ctx, &mut v, &src, vec![], now + 1.0);
+        assert!(src.reads.lock().unwrap().is_empty());
+        assert!(!shown.iter().any(|(t, _)| t.starts_with("Filtering…")));
     }
 
     #[test]
