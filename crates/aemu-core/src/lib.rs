@@ -614,6 +614,9 @@ pub struct CoreOptions {
     /// Set host isolation rules on Research devices (default true). Only
     /// tests that count a device's adb calls turn it off; the app never does.
     pub host_isolation: bool,
+    /// How long the Frida server's start script may take (default 15 s;
+    /// tests make it shorter).
+    pub frida_start_timeout: Duration,
 }
 
 /// See [`CoreOptions::pick_ports`]: `in_use` -> `(console, grpc)`.
@@ -638,6 +641,7 @@ impl Default for CoreOptions {
             keystore: None,
             verify_timeout: Duration::from_secs(20),
             host_isolation: true,
+            frida_start_timeout: Duration::from_secs(15),
         }
     }
 }

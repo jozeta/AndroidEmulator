@@ -553,6 +553,31 @@ fn start_output_is_parsed() {
 }
 
 #[test]
+fn start_failures_say_what_may_run() {
+    for nothing in [
+        "error arguments\n",
+        "error root\n",
+        "error folder\n",
+        "error missing\n",
+    ] {
+        assert_eq!(
+            start_failure(nothing),
+            StartFailure::NothingStarted,
+            "{nothing:?}"
+        );
+    }
+    assert_eq!(start_failure("error running\n"), StartFailure::OursRunning);
+    for unknown in [
+        "error pid\n",
+        "",
+        "started 1\nWARNING: linker\n",
+        "started x\n",
+    ] {
+        assert_eq!(start_failure(unknown), StartFailure::Unknown, "{unknown:?}");
+    }
+}
+
+#[test]
 fn health_needs_a_root_owned_listener() {
     // The same loopback port, but the socket belongs to an app (uid 10123).
     let tcp = "   0: 0100007F:A112 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10123        0 12345 1 0000000000000000 100 0 0 10 0\n";

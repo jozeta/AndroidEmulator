@@ -28,10 +28,11 @@ use crate::tools::Target;
 use crate::{Event, devices};
 use aemu_avd::{Avd, DeviceKind};
 use aemu_frida::{
-    InstalledFile, RunId, SERVER_ENDED, ServerHealth, ServerPlan, ServerToken, StopOutcome,
-    install_check_args, parse_health, parse_install_check, parse_listening_ports, parse_run_list,
-    parse_secure, parse_start, parse_stop, run_list_args, run_stop_args, secure_args,
-    server_health_args, server_start_args, server_start_stdin, server_stop_args, version_dir,
+    InstalledFile, RunId, SERVER_ENDED, ServerHealth, ServerPlan, ServerToken, StartFailure,
+    StopOutcome, install_check_args, parse_health, parse_install_check, parse_listening_ports,
+    parse_run_list, parse_secure, parse_start, parse_stop, run_list_args, run_stop_args,
+    secure_args, server_health_args, server_start_args, server_start_stdin, server_stop_args,
+    start_failure, version_dir,
 };
 use aemu_sdk::{
     ComponentEvent, FridaAbi, FridaTool, SdkError, UserError, frida_package_path, is_frida_path,
@@ -52,8 +53,6 @@ pub(crate) const FRIDA_OFF_LIMIT: Duration = Duration::from_secs(3);
 
 /// Starts tried (each on a new random port) before giving up.
 const START_ATTEMPTS: usize = 3;
-/// The start script's time (it backgrounds the server and returns).
-const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// A stop script's time (it waits up to 3 s before `kill -9`).
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The other scripts' time (`install_check` hashes up to 256 MiB).
@@ -262,7 +261,8 @@ struct Installed {
 }
 
 /// Runs a Frida command in the background; it ends with `Event::Frida`,
-/// and a failure also as the device's `ToolUpdate::Failed`.
+/// and a failure also as the device's `ToolUpdate::Failed` (an Unpin's as
+/// `ToolUpdate::UnpinFailed`, naming its app).
 pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
     let c = core.clone();
     tokio::spawn(async move {
@@ -275,7 +275,15 @@ pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
             FridaCommand::CheckServer(d) => check_server(&c, &d).await,
             FridaCommand::CopyServerAccess(d) => copy_access(&c, &d),
             FridaCommand::Unpin { device, package } => {
-                runs::unpin(&c, &device, package).await.map(|_| ())
+                if let Err(error) = runs::unpin(&c, &device, package.clone()).await {
+                    tracing::warn!(device, title = %error.title, details = %error.details, "unpin failed");
+                    c.emit(Event::Tool {
+                        id: device.clone(),
+                        update: crate::ToolUpdate::UnpinFailed { package, error },
+                        credit: crate::Credit::default(),
+                    });
+                }
+                Ok(())
             }
             FridaCommand::StopRun { device, run } => runs::stop_run(&c, &device, run),
             FridaCommand::Trace {
@@ -803,7 +811,7 @@ async fn start_in(
             &t,
             &server_start_args(&inst.version, &plan),
             Some(server_start_stdin(&plan)),
-            START_TIMEOUT,
+            core.knobs.frida_start_timeout,
         )
         .await;
         if cancelled(core, device, generation) {
@@ -811,7 +819,28 @@ async fn start_in(
             stop_logged(&t, device).await;
             return Ok(());
         }
-        if let Err(why) = parse_start(&out?) {
+        let out = match out {
+            Ok(out) => out,
+            Err(e) => {
+                // Timed out or failed after the script was sent: it may
+                // have started a server nobody recorded.
+                stop_logged(&t, device).await;
+                return Err(e);
+            }
+        };
+        if let Err(why) = parse_start(&out) {
+            match start_failure(&out) {
+                StartFailure::NothingStarted => {}
+                StartFailure::OursRunning => {
+                    // Our own server, unrecorded (nothing is recorded for
+                    // this start): stopped by its pid file, then a fresh
+                    // start. The stop script never touches another binary.
+                    stop_logged(&t, device).await;
+                    last = why;
+                    continue;
+                }
+                StartFailure::Unknown => stop_logged(&t, device).await,
+            }
             return Err(uerr("Couldn't start the Frida server", "Try again.", why));
         }
         // Recorded at once (with the check, under the map's lock), so every

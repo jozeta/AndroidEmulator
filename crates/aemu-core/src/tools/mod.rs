@@ -692,6 +692,13 @@ pub enum ToolUpdate {
     /// `ListApps` failed (a plain `Failed` could answer any command; the
     /// Apps tab must know its list won't come).
     AppsFailed(UserError),
+    /// Frida's Unpin of `package` was refused or failed before its run was
+    /// listed: shown as the device window's notice, and only that app's
+    /// TLS rejections card stops waiting.
+    UnpinFailed {
+        package: String,
+        error: UserError,
+    },
     /// `AppDetail` of `package` failed: the detail view stops waiting.
     AppDetailFailed {
         package: String,

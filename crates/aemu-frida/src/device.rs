@@ -187,6 +187,29 @@ pub fn parse_start(out: &str) -> Result<u32, String> {
     Err(reason.to_owned())
 }
 
+/// What a start that [`parse_start`] refused may have left on the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartFailure {
+    /// Refused before anything was launched (arguments, root, folder,
+    /// missing binary).
+    NothingStarted,
+    /// A live server of ours (by its pid file) was already running.
+    OursRunning,
+    /// Anything else (the pid file, unexpected output): a server may run.
+    Unknown,
+}
+
+/// Classifies the output of a start that [`parse_start`] refused.
+pub fn start_failure(out: &str) -> StartFailure {
+    match lines(out).next().unwrap_or_default() {
+        "error arguments" | "error root" | "error folder" | "error missing" => {
+            StartFailure::NothingStarted
+        }
+        "error running" => StartFailure::OursRunning,
+        _ => StartFailure::Unknown,
+    }
+}
+
 /// The `adb shell` arguments that stop our server.
 pub fn server_stop_args() -> Vec<String> {
     script_args(SERVER_STOP_SH, &[])

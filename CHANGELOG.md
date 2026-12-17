@@ -58,6 +58,9 @@ done, so screenshots of the new views are not in the README yet.
 - A clearer Map view: one aligned row per endpoint with a method tag, its path (ids greyed), a count bar, status chips such as "200 ×118", and errors and findings in words. Click a row, or press Enter, to see its flows; **Find a path** narrows the rows.
 - App analysis of an app whose configuration splits carry their own resources says the report is incomplete ("This app has configuration splits with their own resources; values that depend on them were not checked."), and its TLS reasons read the network security config as the most permissive, since a split can change values Android reads.
 - App analysis waits for a free slot (up to a minute) while two analyses run, instead of failing with "An analysis is still finishing". A TLS rejections card whose app couldn't be checked asks again after 10 seconds.
+- A Frida run that couldn't start (the app couldn't be spawned or attached to, or the script didn't load) now ends with "Frida couldn't start: <reason>" in Frida's own words, made plain, instead of "The app closed".
+- A Frida server start that times out or answers unexpectedly stops the server again before it says so, and **Run the server** replaces a server of this app left running unrecorded (it no longer fails with "already running" until the device restarts). Only our own server binary is ever stopped.
+- A refused Unpin now names its app, so only that app's TLS rejections card says "Unpinning didn't start"; other errors on the device no longer end a card's wait.
 
 ## 1.1.0 (2026-12-17), milestone M3b: traffic power tools
 

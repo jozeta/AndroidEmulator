@@ -778,7 +778,9 @@ fn now_unix() -> i64 {
 /// in that tab, so it is dropped with the window, like streamed output.
 pub fn banner_for(update: &ToolUpdate) -> Option<Message> {
     match update {
-        ToolUpdate::Failed(e) => Some(Message::error(e.clone())),
+        ToolUpdate::Failed(e) | ToolUpdate::UnpinFailed { error: e, .. } => {
+            Some(Message::error(e.clone()))
+        }
         ToolUpdate::Saved { what, path } => Some(Message::info(saved_text(what, path))),
         ToolUpdate::Installed { file_name } => {
             Some(Message::info(format!("Installed {file_name}")))

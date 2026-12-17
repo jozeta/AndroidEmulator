@@ -35,6 +35,9 @@ pub struct Harness {
     /// the device and add adb calls that tests counting calls don't expect;
     /// the proxy tests turn it on).
     pub host_isolation: bool,
+    /// The Frida server start script's time limit (tests of a hung start
+    /// shorten it).
+    pub frida_start_timeout: Duration,
 }
 
 fn free_port() -> Option<u16> {
@@ -82,6 +85,7 @@ impl Harness {
             seen: vec![],
             keys: std::sync::Arc::new(aemu_platform::MemoryKeyStore::new()),
             host_isolation: false,
+            frida_start_timeout: Duration::from_secs(15),
         }
     }
 
@@ -115,6 +119,7 @@ impl Harness {
             keystore: Some(self.keys.clone()),
             verify_timeout: Duration::from_secs(20),
             host_isolation: self.host_isolation,
+            frida_start_timeout: self.frida_start_timeout,
         }
     }
 

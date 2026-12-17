@@ -63,9 +63,13 @@ else echo missing; fi"#
             AdbRule::ok("*\"Starts aemu-fs\"*", "").then(&format!(
                 r#"IFS= read -r tok; printf '%s\n' "$tok" >> '{d}/tokens'; echo "${{11}}" >> '{d}/ports'
 while [ -f '{d}/hold-start' ]; do : > '{d}/start-held'; sleep 0.05; done
+if [ -f '{d}/check-running' ] && [ "$(cat '{d}/state' 2>/dev/null)" = ours ]; then echo 'error running'; exit 69; fi
 n=$(cat '{d}/busy' 2>/dev/null || echo 0)
 if [ "$n" -gt 0 ]; then echo $((n - 1)) > '{d}/busy'; echo dead > '{d}/state'; else echo ours > '{d}/state'; fi
-echo "${{11}}" > '{d}/port'; echo started 4242"#
+echo "${{11}}" > '{d}/port'
+[ -f '{d}/start-hang' ] && sleep 30
+[ -f '{d}/start-stray' ] && echo 'WARNING: linker: unused DT entry' >&2
+echo started 4242"#
             )),
             AdbRule::ok("*\"Reports on the frida-server of this app\"*", "").then(&format!(
                 r#"while [ -f '{d}/hold-health' ]; do : > '{d}/health-held'; sleep 0.05; done
@@ -108,6 +112,7 @@ if [ -f '{d}/run-secure-fail' ]; then echo 'error owner'; elif [ -f '{d}'/"${{10
                 r#"id="${{11}}"; echo "$id ${{12}} ${{13}}" >> '{d}/injects'; echo $$ > '{d}'/inject-pid-"$id"
 [ -f '{d}'/"$id".js ] || {{ echo 'error script'; exit 66; }}
 cat '{d}/inject-out' 2>/dev/null
+[ -f '{d}/inject-err' ] && {{ cat '{d}/inject-err' >&2; exit 4; }}
 [ -f '{d}/inject-exit' ] && exit 0
 while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
             )),
@@ -207,12 +212,16 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
         wait_view(h, id, |v| v.server == ServerHealth::Stopped);
     }
 
+    /// Waits for the device's error notice whose title has `title_part`
+    /// (an Unpin's names its app).
     fn device_error(h: &mut Harness, id: &str, title_part: &str) -> UserError {
-        match h.wait_tool(
-            id,
-            |u| matches!(u, ToolUpdate::Failed(e) if e.title.contains(title_part)),
-        ) {
-            ToolUpdate::Failed(e) => e,
+        match h.wait_tool(id, |u| match u {
+            ToolUpdate::Failed(e) | ToolUpdate::UnpinFailed { error: e, .. } => {
+                e.title.contains(title_part)
+            }
+            _ => false,
+        }) {
+            ToolUpdate::Failed(e) | ToolUpdate::UnpinFailed { error: e, .. } => e,
             _ => unreachable!(),
         }
     }
@@ -552,6 +561,76 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
         assert_eq!(lines(&dev, "ports").len(), 6);
         let v = wait_view(&mut h, &id, |_| true);
         assert!(running(&v).is_none(), "{v:?}");
+    }
+
+    /// A Frida device whose server start script may take at most
+    /// `start_timeout`.
+    fn frida_device_timed(start_timeout: Duration) -> (Harness, String, PathBuf) {
+        let mut h = Harness::new();
+        h.frida_start_timeout = start_timeout;
+        let dev = h.tmp.path().join("dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        h.with_adb(&device_rules(&dev));
+        plant_frida(&h);
+        let id = h.running(DeviceKind::Research);
+        h.drain(Duration::from_millis(300));
+        (h, id, dev)
+    }
+
+    /// Waits for the device's next error notice.
+    fn any_device_error(h: &mut Harness, id: &str) -> UserError {
+        match h.wait_tool(id, |u| matches!(u, ToolUpdate::Failed(_))) {
+            ToolUpdate::Failed(e) => e,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn timed_out_start_stops_the_server() {
+        let (mut h, id, dev) = frida_device_timed(Duration::from_secs(1));
+        // The start script backgrounds the server, then adb hangs.
+        std::fs::write(dev.join("start-hang"), "").unwrap();
+        let before = lines(&dev, "stops").len();
+        h.send(Command::Frida(FridaCommand::StartServer(id.clone())));
+        any_device_error(&mut h, &id);
+        // Our stop script ran before the failure was reported, so no
+        // unrecorded server is left behind.
+        assert_eq!(lines(&dev, "stops").len(), before + 1);
+        assert!(!dev.join("state").exists());
+        let v = wait_view(&mut h, &id, |_| true);
+        assert_eq!(v.server, ServerHealth::Stopped);
+    }
+
+    #[test]
+    fn unexpected_start_output_stops_the_server() {
+        let (mut h, id, dev) = frida_device_timed(Duration::from_secs(15));
+        // The server started, but a stray stderr line made the output
+        // unreadable.
+        std::fs::write(dev.join("start-stray"), "").unwrap();
+        let before = lines(&dev, "stops").len();
+        h.send(Command::Frida(FridaCommand::StartServer(id.clone())));
+        let e = device_error(&mut h, &id, "Couldn't start the Frida server");
+        assert!(e.details.contains("unexpected"), "{e:?}");
+        assert_eq!(lines(&dev, "stops").len(), before + 1);
+        assert!(!dev.join("state").exists());
+    }
+
+    #[test]
+    fn start_replaces_an_unrecorded_server_of_ours() {
+        let (mut h, id, dev) = frida_device_timed(Duration::from_secs(15));
+        std::fs::write(dev.join("check-running"), "").unwrap();
+        // Our aemu-fs runs on the device, but this app run never recorded
+        // it (a start that failed earlier, say).
+        std::fs::write(dev.join("state"), "ours\n").unwrap();
+        let before = lines(&dev, "stops").len();
+        let port = start(&mut h, &id);
+        // Stopped once by its pid file, then started fresh.
+        assert_eq!(lines(&dev, "stops").len(), before + 1);
+        assert_eq!(lines(&dev, "ports").last(), Some(&port.to_string()));
+        assert_eq!(
+            std::fs::read_to_string(dev.join("state")).unwrap(),
+            "ours\n"
+        );
     }
 
     #[test]
@@ -1445,7 +1524,13 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
                 std::fs::write(dev.join("missing-com.example.gone"), "").unwrap();
             });
             unpin(&mut h, &id, "com.example.gone");
-            let e = device_error(&mut h, &id, "That app isn't installed");
+            // The refusal names its app (a TLS card of another app keeps
+            // waiting).
+            let u = h.wait_tool(&id, |u| matches!(u, ToolUpdate::UnpinFailed { .. }));
+            let ToolUpdate::UnpinFailed { package, error: e } = u else {
+                unreachable!()
+            };
+            assert_eq!(package, "com.example.gone");
             assert_eq!(e.title, "That app isn't installed");
             h.drain(Duration::from_millis(200));
             // Nothing was stopped or started.
@@ -1501,6 +1586,34 @@ while [ ! -f '{d}'/stop-"$id" ]; do sleep 0.05; done"#
                 ended_of(&mut h, &id, run),
                 "Frida couldn't start: Unable to find application with identifier 'com.example.app'"
             );
+            assert_eq!(lines(&dev, "force-stops"), [PKG]);
+        }
+
+        /// frida-inject's `start()` failures (spawn, attach, script load)
+        /// are `printerr ("%s\n", e.message)` and exit code 4: plain text
+        /// on stderr, not a JSON message.
+        #[test]
+        fn plain_text_spawn_failure_reports_frida_error() {
+            let (mut h, id, dev) = frida_device(|dev| {
+                std::fs::write(
+                    dev.join("inject-err"),
+                    "Unable to find application with identifier 'com.example.app'\u{1b}[31m\n",
+                )
+                .unwrap();
+            });
+            unpin(&mut h, &id, PKG);
+            let (run, _) = wait_run(&mut h, &id, "the start", |u| {
+                matches!(u, RunUpdate::State(FridaRunState::Starting))
+            });
+            let ended = ended_of(&mut h, &id, run);
+            assert!(
+                ended.starts_with(
+                    "Frida couldn't start: Unable to find application with identifier 'com.example.app'"
+                ),
+                "{ended}"
+            );
+            // Made plain: no escape sequence reaches the UI.
+            assert!(!ended.contains('\u{1b}'), "{ended:?}");
             assert_eq!(lines(&dev, "force-stops"), [PKG]);
         }
 

@@ -311,21 +311,22 @@ fn cut_label(ui: &mut Ui, text: RichText) -> egui::Response {
 }
 
 impl TlsRejectView {
-    /// The core's facts of `package` (`ToolUpdate::RejectionFacts`). An app
-    /// not asked for is left out.
-    /// The device's error notice came (`ToolUpdate::Failed`). A refused
-    /// Unpin comes only this way, naming no app: every Unpin still waiting
-    /// for its run takes it as its refusal. One whose run is listed is
-    /// left alone.
-    pub fn unpin_failed(&mut self, error: &UserError) {
+    /// The core refused or failed the Unpin of `package`
+    /// (`ToolUpdate::UnpinFailed`): that app's Unpin, if it still waits for
+    /// its run, takes it as its refusal. Another app's, and one whose run is
+    /// listed, are left alone.
+    pub fn unpin_failed(&mut self, package: &str, error: &UserError) {
         let why = plain(&error.title, ERROR_CHARS);
-        for u in self.unpins.values_mut() {
-            if u.run.is_none() && u.frozen.is_none() {
-                u.frozen = Some(Outcome::Failed(format!("{NOT_STARTED} {why}")));
-            }
+        if let Some(u) = self.unpins.get_mut(package)
+            && u.run.is_none()
+            && u.frozen.is_none()
+        {
+            u.frozen = Some(Outcome::Failed(format!("{NOT_STARTED} {why}")));
         }
     }
 
+    /// The core's facts of `package` (`ToolUpdate::RejectionFacts`). An app
+    /// not asked for is left out.
     pub fn facts_answered(&mut self, package: &str, rules: Vec<(String, bool, bool)>) {
         let Some(f) = self.facts.get_mut(package) else {
             return;
@@ -1317,12 +1318,26 @@ mod tests {
         assert!(waiting(&texts), "{texts:?}");
         // Pending: no second click.
         assert!(unpins(&click(&mut v, DeviceKind::Research, UNPIN_BUTTON)).is_empty());
-        // The core refused it (its error notice), before any run.
-        v.tls.unpin_failed(&UserError {
-            title: "The app isn't installed\u{1b}".into(),
-            next_step: String::new(),
-            details: String::new(),
-        });
+        // Another app's refusal (say, the Frida tab's) isn't this one's.
+        v.tls.unpin_failed(
+            "com.other",
+            &UserError {
+                title: "Another app's refusal".into(),
+                next_step: String::new(),
+                details: String::new(),
+            },
+        );
+        let (_, texts) = draw(&mut v, DeviceKind::Research);
+        assert!(waiting(&texts), "{texts:?}");
+        // The core refused it, naming the app, before any run.
+        v.tls.unpin_failed(
+            "com.a",
+            &UserError {
+                title: "The app isn't installed\u{1b}".into(),
+                next_step: String::new(),
+                details: String::new(),
+            },
+        );
         let (_, texts) = draw(&mut v, DeviceKind::Research);
         assert!(!waiting(&texts), "{texts:?}");
         assert!(
@@ -1338,11 +1353,14 @@ mod tests {
         // An error once a run is listed is that run's business.
         v.tls.frida = Some(frida(true, vec![unpin_run(9, Some(10), None)]));
         draw(&mut v, DeviceKind::Research);
-        v.tls.unpin_failed(&UserError {
-            title: "Something else".into(),
-            next_step: String::new(),
-            details: String::new(),
-        });
+        v.tls.unpin_failed(
+            "com.a",
+            &UserError {
+                title: "Something else".into(),
+                next_step: String::new(),
+                details: String::new(),
+            },
+        );
         let (_, texts) = draw(&mut v, DeviceKind::Research);
         assert!(waiting(&texts), "{texts:?}");
     }

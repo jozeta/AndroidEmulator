@@ -931,6 +931,10 @@ struct Pump {
     seen_event: bool,
     /// The unpin report was seen (its view is sent once).
     ready_seen: bool,
+    /// The last plain line before the script sent anything, made plain and
+    /// cut: frida-inject prints why it couldn't start (spawn, attach,
+    /// script load) as plain text on stderr and exits.
+    last_log: Option<String>,
 }
 
 impl Pump {
@@ -949,6 +953,7 @@ impl Pump {
             dirty: false,
             seen_event: false,
             ready_seen: false,
+            last_log: None,
         }
     }
 
@@ -1009,7 +1014,22 @@ impl Pump {
                 self.script_error(core, device, run, &text);
                 None
             }
-            InjectLine::Log(_) => None,
+            InjectLine::Log(text) => {
+                if !self.seen_event && !text.trim().is_empty() {
+                    self.last_log = Some(cut_bytes(&text, aemu_frida::ERROR_MAX_BYTES).to_owned());
+                }
+                None
+            }
+        }
+    }
+
+    /// How a run whose output ended goes: Frida couldn't start it when the
+    /// script never sent anything and frida-inject said why; otherwise the
+    /// app closed.
+    fn ended(&self) -> Outcome {
+        match &self.last_log {
+            Some(line) if !self.seen_event => Outcome::Failed(line.clone()),
+            _ => Outcome::Exited,
         }
     }
 
@@ -1135,7 +1155,7 @@ async fn run_task(
                         restart_server(&core, &device);
                     }
                 }
-                None => break Outcome::Exited,
+                None => break pump.ended(),
             },
             _ = tick.tick() => pump.flush(&core, &device, run),
         }
