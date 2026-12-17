@@ -3,7 +3,9 @@
 
 use crate::download::{DownloadProgress, download_verified, http_client};
 use crate::error::SdkError;
-use crate::frida::{FRIDA_LICENSE_ID, FridaPins, check_pinned, is_frida_path};
+use crate::frida::{
+    FRIDA_LICENSE_ID, FridaPins, check_pinned, is_case_variant_frida_path, is_frida_path,
+};
 use crate::install::{MAX_XZ_UNPACKED_BYTES, install_atomically};
 use crate::inventory::{InstalledComponent, scan_installed};
 use crate::license::LicenseStore;
@@ -97,6 +99,7 @@ impl Fetcher {
             match source.fetch(&client).await {
                 Ok(mut repo) => {
                     ok += 1;
+                    drop_case_variant_frida(&mut repo);
                     if !source.provides_frida() {
                         drop_frida(&mut repo);
                     }
@@ -137,6 +140,18 @@ fn drop_frida(repo: &mut Repository) {
         !frida
     });
     repo.licenses.retain(|l| l.id != FRIDA_LICENSE_ID);
+}
+
+/// Removes packages whose first path segment is `frida` in another case (`Frida;…`), from
+/// every source: they would install into Frida's folder on case-insensitive filesystems.
+fn drop_case_variant_frida(repo: &mut Repository) {
+    repo.packages.retain(|p| {
+        let variant = is_case_variant_frida_path(&p.path);
+        if variant {
+            tracing::warn!(path = %p.path, "ignored a package that names Frida in another case");
+        }
+        !variant
+    });
 }
 
 /// One package of an install plan.

@@ -266,9 +266,20 @@ pub fn check_elf(path: &Path, abi: FridaAbi) -> Result<(), SdkError> {
     Ok(())
 }
 
-/// Whether `path` is a Frida package path (its first segment is `frida`).
+/// Whether `path` is a Frida package path: its first segment is `frida` in any ASCII case.
+/// Case counts because `Frida;…` installs into the same folder as `frida;…` on
+/// case-insensitive filesystems. Non-ASCII lookalikes are ordinary paths: they install into
+/// folders of their own.
 pub fn is_frida_path(path: &str) -> bool {
-    path.split(';').next() == Some(PACKAGE_ROOT)
+    path.split(';')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(PACKAGE_ROOT))
+}
+
+/// A Frida path whose first segment is not exactly `frida` (such as `Frida;…`). Refused
+/// from every source, the Frida source included.
+pub(crate) fn is_case_variant_frida_path(path: &str) -> bool {
+    is_frida_path(path) && path.split(';').next() != Some(PACKAGE_ROOT)
 }
 
 /// What a Frida package must be exactly: the release it comes from and its assets. The
@@ -424,6 +435,134 @@ mod tests {
                 text: FRIDA_LICENSE_TEXT.into(),
             })
             .unwrap();
+    }
+
+    /// The pinned arm64 server package under another path.
+    async fn pinned_as(path: &str) -> crate::RemotePackage {
+        let mut p = pinned()
+            .await
+            .packages
+            .into_iter()
+            .find(|p| p.path == SERVER_ARM64)
+            .unwrap();
+        p.path = path.to_string();
+        p
+    }
+
+    const CASE_VARIANTS: [&str; 3] = [
+        "Frida;server;android-arm64",
+        "FRIDA;server;android-arm64",
+        "fRiDa",
+    ];
+
+    #[tokio::test]
+    async fn case_variant_frida_path_is_dropped_and_refused() {
+        // `install_dir` maps `Frida;…` to `<sdk>/Frida/…`, the same folder as `frida/…` on
+        // case-insensitive filesystems (APFS, NTFS), so case variants are Frida paths.
+        for v in CASE_VARIANTS {
+            assert!(is_frida_path(v), "{v}");
+        }
+        // Merging: dropped from every source, the Frida source included.
+        let mut variants = Vec::new();
+        for v in CASE_VARIANTS {
+            variants.push(pinned_as(v).await);
+        }
+        let repo = |packages: Vec<crate::RemotePackage>| Repository {
+            licenses: vec![],
+            packages,
+        };
+        let d = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(d.path().to_path_buf());
+        let sources: Vec<Box<dyn ComponentSource>> = vec![
+            Box::new(ListSource {
+                frida: false,
+                repo: repo(variants.clone()),
+            }),
+            Box::new(ListSource {
+                frida: true,
+                repo: repo(variants.clone()),
+            }),
+            Box::new(FridaSource),
+        ];
+        let mut m = ComponentManager::new(paths.clone(), host(), sources)
+            .with_free_space_fn(Box::new(big_free));
+        m.refresh().await.unwrap();
+        let listed: Vec<&str> = m
+            .available(crate::Channel::Canary)
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect();
+        assert_eq!(listed.len(), 4, "{listed:?}");
+        assert!(listed.iter().all(|p| p.starts_with("frida;")), "{listed:?}");
+        accept_frida_license(&paths);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = m
+            .install("Frida;server;android-arm64", tx, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SdkError::NotFound(_)), "{err:?}");
+
+        // Install: refused before any download, and again before the swap.
+        let pins = FridaPins::pinned();
+        let sdk = d.path().join("sdk2");
+        let src = d.path().join("f.xz");
+        std::fs::write(&src, xz(&elf(183))).unwrap();
+        for p in &variants {
+            let err = check_pinned(p, &pins).unwrap_err();
+            assert!(
+                matches!(err, SdkError::UnpinnedFrida(_)),
+                "{}: {err:?}",
+                p.path
+            );
+            let err = crate::install_atomically(
+                &src,
+                &sdk,
+                p,
+                &p.archives[0].checksum,
+                &p.archives[0].format,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, SdkError::UnexpectedBinary(_)),
+                "{}: {err:?}",
+                p.path
+            );
+        }
+        assert!(crate::scan_installed(&sdk).is_empty());
+    }
+
+    #[tokio::test]
+    async fn lookalike_frida_path_is_an_ordinary_path() {
+        // A non-ASCII lookalike (Cyrillic `а` U+0430, Ukrainian `і` U+0456) is not a Frida
+        // path: it is listed and installed like any other package. That is safe, because it
+        // installs into its own folder, which no filesystem folds into `frida` (case folding
+        // and Unicode normalization never map Cyrillic letters to Latin ones), so it can
+        // never stand in for the pinned binaries.
+        let lookalikes = [
+            "frid\u{0430};server;android-arm64",
+            "fr\u{0456}da;server;android-arm64",
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let real = crate::install_dir(d.path(), SERVER_ARM64).unwrap();
+        let mut packages = Vec::new();
+        for l in lookalikes {
+            assert!(!is_frida_path(l), "{l}");
+            assert_ne!(crate::install_dir(d.path(), l).unwrap(), real);
+            let p = pinned_as(l).await;
+            assert!(check_pinned(&p, &FridaPins::pinned()).is_ok());
+            packages.push(p);
+        }
+        let paths = AppPaths::from_root(d.path().to_path_buf());
+        let source = ListSource {
+            frida: false,
+            repo: Repository {
+                licenses: vec![],
+                packages,
+            },
+        };
+        let mut m = ComponentManager::new(paths, host(), vec![Box::new(source)]);
+        m.refresh().await.unwrap();
+        assert_eq!(m.available(crate::Channel::Canary).len(), 2);
     }
 
     #[tokio::test]
