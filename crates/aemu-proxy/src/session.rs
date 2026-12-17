@@ -10,10 +10,16 @@
 //! 1 MiB each), and for a WebSocket flow `ws/<flow id>.jsonl` (its kept
 //! messages, one JSON object per line: time, direction, kind, close code,
 //! full size and the kept bytes in base64; at most 10 000 lines and 16 MiB
-//! of message bytes). It holds only what the flows carried: no key, no
-//! certificate, no setting. Version 2 added origins, edit marks, originals,
-//! rule names, hold outcomes, trailers and WebSocket messages to the
-//! records; a version 1 file loads with their defaults.
+//! of message bytes). Version 3 adds [`Attachment`]s: `traces/<name>.json`
+//! (details, at most 4 KiB) and `traces/<name>.jsonl` (one line per event,
+//! at most 16 MiB, lines at most 64 KiB) for names `[a-z0-9-]{1,64}`, at
+//! most 32 of them (and 256 MiB together); this crate keeps their bytes
+//! without reading them (the core does). It holds only what the flows and
+//! attachments carried: no key, no certificate, no setting. Version 2 added
+//! origins, edit marks, originals, rule names, hold outcomes, trailers and
+//! WebSocket messages to the records; a version 1 file loads with their
+//! defaults, and a version 1 or 2 file's `traces/` entries are not read
+//! (counted as left out).
 //!
 //! A loaded file is hostile input (someone may have sent it). Entries are
 //! read only by those exact names, never by a name the file gives, and
@@ -44,7 +50,21 @@ use crate::ws::{MAX_WS_KEPT, MAX_WS_MESSAGE_KEPT, MAX_WS_MESSAGES, WsDir, WsKind
 /// The `format` a session's manifest names.
 pub const SESSION_FORMAT: &str = "aemu-traffic";
 /// The newest session format this app reads and the one it writes.
-pub const SESSION_VERSION: u32 = 2;
+pub const SESSION_VERSION: u32 = 3;
+/// The first version with attachments (`traces/`).
+const ATTACHMENTS_SINCE: u64 = 3;
+
+/// Most attachments in a session.
+pub const MAX_ATTACHMENTS: usize = 32;
+/// Largest attachment details entry (`traces/<name>.json`).
+pub const MAX_ATTACHMENT_META: usize = 4 * 1024;
+/// Largest attachment events entry (`traces/<name>.jsonl`).
+pub const MAX_ATTACHMENT_BYTES: usize = 16 << 20;
+/// Longest line of an events entry; a longer one is left out on load.
+pub const MAX_ATTACHMENT_LINE: usize = 64 * 1024;
+/// Longest attachment name.
+const ATTACHMENT_NAME_MAX: usize = 64;
+const TRACES_DIR: &str = "traces/";
 
 const MANIFEST: &str = "manifest.json";
 const FLOWS: &str = "flows.jsonl";
@@ -199,11 +219,66 @@ impl fmt::Debug for FlowRecord {
 /// What a load kept: `flows` loaded; `skipped` counts what was left out
 /// (a line too long or not a record, a record over a cap or beyond the
 /// store's budgets, a body the store couldn't keep, an entry name that
-/// isn't one of ours).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// isn't one of ours, an attachment's events without its details, and a
+/// version 1 or 2 file's `traces/` entries). `attachments` (version 3) in
+/// the file's order, each events entry without its blank lines and lines
+/// over [`MAX_ATTACHMENT_LINE`]; those long lines are counted in
+/// `trace_lines_skipped`. Their content is untrusted and not checked here.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadReport {
     pub flows: usize,
     pub skipped: usize,
+    pub attachments: Vec<Attachment>,
+    pub trace_lines_skipped: usize,
+}
+
+/// Extra data saved with the flows (version 3): a Frida trace's details
+/// (`meta`, JSON, at most [`MAX_ATTACHMENT_META`]) and events (`jsonl`, one
+/// JSON object per line, at most [`MAX_ATTACHMENT_BYTES`]), named
+/// `[a-z0-9-]{1,64}` ([`is_attachment_name`]). `Debug` shows the name and
+/// the sizes only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub name: String,
+    pub meta: Vec<u8>,
+    pub jsonl: Vec<u8>,
+}
+
+impl fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attachment")
+            .field("name", &self.name)
+            .field("meta", &format_args!("<{} bytes>", self.meta.len()))
+            .field("jsonl", &format_args!("<{} bytes>", self.jsonl.len()))
+            .finish()
+    }
+}
+
+/// Whether `name` is a valid attachment name: `[a-z0-9-]{1,64}`.
+pub fn is_attachment_name(name: &str) -> bool {
+    (1..=ATTACHMENT_NAME_MAX).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn attachment_meta_name(name: &str) -> String {
+    format!("{TRACES_DIR}{name}.json")
+}
+
+fn attachment_events_name(name: &str) -> String {
+    format!("{TRACES_DIR}{name}.jsonl")
+}
+
+/// The attachment `name` belongs to, and whether it is the events entry:
+/// exactly `traces/<name>.json` or `traces/<name>.jsonl` with a valid name.
+fn attachment_of(name: &[u8]) -> Option<(&str, bool)> {
+    let rest = std::str::from_utf8(name.strip_prefix(TRACES_DIR.as_bytes())?).ok()?;
+    let (stem, events) = match rest.strip_suffix(".jsonl") {
+        Some(stem) => (stem, true),
+        None => (rest.strip_suffix(".json")?, false),
+    };
+    is_attachment_name(stem).then_some((stem, events))
 }
 
 /// Why a session couldn't be saved or loaded. The texts name the file's
@@ -239,6 +314,16 @@ pub(crate) struct Caps {
     pub original: u64,
     /// One flow's WebSocket messages entry.
     pub ws: u64,
+    /// Attachments a session may hold.
+    pub attachments: usize,
+    /// One attachment's details entry.
+    pub attachment_meta: u64,
+    /// One attachment's events entry.
+    pub attachment: u64,
+    /// One line of an events entry.
+    pub attachment_line: usize,
+    /// Every attachment's bytes together (they are kept in memory).
+    pub attachments_total: u64,
     /// Uncompressed bytes of all entries together.
     pub total: u64,
     /// The session file itself.
@@ -261,6 +346,11 @@ impl Default for Caps {
             original: MAX_EDIT_BODY as u64,
             // 16 MiB of kept bytes in base64, and 10 000 lines' fields.
             ws: 32 * 1024 * 1024,
+            attachments: MAX_ATTACHMENTS,
+            attachment_meta: MAX_ATTACHMENT_META as u64,
+            attachment: MAX_ATTACHMENT_BYTES as u64,
+            attachment_line: MAX_ATTACHMENT_LINE,
+            attachments_total: 256 * 1024 * 1024,
             total: 4 * 1024 * 1024 * 1024,
             // The total, the central directory's budget and some slack.
             file: 4 * 1024 * 1024 * 1024 + 32 * 1024 * 1024 + FILE_SLACK,
@@ -278,7 +368,20 @@ pub fn save_session(
     dest: &Path,
     app_version: &str,
 ) -> Result<(), SessionError> {
-    save_capped(store, ids, dest, app_version, &Caps::default())
+    save_session_with(store, ids, dest, app_version, &[])
+}
+
+/// [`save_session`] with `attachments` (in that order). Refused, before
+/// the file is made, when there are more than [`MAX_ATTACHMENTS`], one is
+/// over its caps, or a name isn't valid or is used twice.
+pub fn save_session_with(
+    store: &FlowStore,
+    ids: &[FlowId],
+    dest: &Path,
+    app_version: &str,
+    attachments: &[Attachment],
+) -> Result<(), SessionError> {
+    save_capped(store, ids, dest, app_version, attachments, &Caps::default())
 }
 
 pub(crate) fn save_capped(
@@ -286,17 +389,46 @@ pub(crate) fn save_capped(
     ids: &[FlowId],
     dest: &Path,
     app_version: &str,
+    attachments: &[Attachment],
     caps: &Caps,
 ) -> Result<(), SessionError> {
+    check_attachments(attachments, caps)?;
     // Bytes still queued for the spill writer must be on disk first.
     store.sync();
     let file = aemu_platform::create_private_file(dest).map_err(io_error)?;
-    let written = write_session(store, ids, file, app_version, caps);
+    let written = write_session(store, ids, file, app_version, attachments, caps);
     if written.is_err() {
         // The file is ours (`create_new`); a partial session is no use.
         let _ = std::fs::remove_file(dest);
     }
     written
+}
+
+/// Whether `attachments` may be saved (see [`save_session_with`]).
+fn check_attachments(attachments: &[Attachment], caps: &Caps) -> Result<(), SessionError> {
+    if attachments.len() > caps.attachments {
+        return Err(SessionError::TooLarge("the number of traces"));
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut total = 0u64;
+    for a in attachments {
+        if !is_attachment_name(&a.name) || !names.insert(a.name.as_str()) {
+            return Err(SessionError::Io(
+                "a trace's name isn't valid or is used twice".into(),
+            ));
+        }
+        if a.meta.len() as u64 > caps.attachment_meta {
+            return Err(SessionError::TooLarge("a trace's details"));
+        }
+        if a.jsonl.len() as u64 > caps.attachment {
+            return Err(SessionError::TooLarge("a trace"));
+        }
+        total = total.saturating_add((a.meta.len() + a.jsonl.len()) as u64);
+    }
+    if total > caps.attachments_total {
+        return Err(SessionError::TooLarge("the traces"));
+    }
+    Ok(())
 }
 
 /// The largest page read from a stored body while saving.
@@ -417,6 +549,7 @@ fn write_session(
     ids: &[FlowId],
     file: std::fs::File,
     app_version: &str,
+    attachments: &[Attachment],
     caps: &Caps,
 ) -> Result<(), SessionError> {
     let mut total = Budget { left: caps.total };
@@ -526,6 +659,16 @@ fn write_session(
             line.push(b'\n');
             total.spend(line.len() as u64, "the whole file")?;
             zip.write_all(&line).map_err(io_error)?;
+        }
+    }
+    for a in attachments {
+        for (name, bytes) in [
+            (attachment_meta_name(&a.name), &a.meta),
+            (attachment_events_name(&a.name), &a.jsonl),
+        ] {
+            total.spend(bytes.len() as u64, "the whole file")?;
+            zip.start_file(name, options).map_err(zip_write_error)?;
+            zip.write_all(bytes).map_err(io_error)?;
         }
     }
     let out = zip.finish().map_err(zip_write_error)?;
@@ -788,7 +931,16 @@ fn load_from<R: Read + Seek>(
         return Err(corrupt("the manifest names no format version"));
     }
 
-    let mut skipped = foreign_entries(&archive);
+    let with_attachments = manifest.version >= ATTACHMENTS_SINCE;
+    let mut skipped = foreign_entries(&archive, with_attachments);
+    // Attachments before the store is made: a file over their caps is
+    // refused without one.
+    let (attachments, lonely, trace_lines_skipped) = if with_attachments {
+        read_attachments(&mut archive, caps, &mut reads)?
+    } else {
+        (Vec::new(), 0, 0)
+    };
+    skipped += lonely;
     let records = {
         let (cap, what) = reads.cap(caps.flows, FLOWS);
         let entry = match archive.by_name(FLOWS) {
@@ -913,6 +1065,8 @@ fn load_from<R: Read + Seek>(
         LoadReport {
             flows,
             skipped: skipped + cut,
+            attachments,
+            trace_lines_skipped,
         },
     ))
 }
@@ -962,19 +1116,117 @@ fn read_ws_lines(
     Ok((messages, skipped, used))
 }
 
-/// Entries whose names are none of ours (never opened; counted).
-fn foreign_entries<R: Read + Seek>(archive: &zip::ZipArchive<R>) -> usize {
+/// Entries whose names are none of ours (never opened; counted); an
+/// attachment's entry counts too in a file of a version without them.
+fn foreign_entries<R: Read + Seek>(archive: &zip::ZipArchive<R>, with_attachments: bool) -> usize {
     archive
         .file_names_raw()
-        .filter(|name| !is_our_name(name))
+        .filter(|name| !is_our_name(name) || (!with_attachments && attachment_of(name).is_some()))
         .count()
 }
 
-/// `manifest.json`, `flows.jsonl`, `bodies/<id>-req|res` or
-/// `bodies/<id>-req|res-orig`, exactly as we write them (an id without
-/// leading zeros).
+/// The attachments of a version 3 file, in the order of their details
+/// entries; how many events entries had no details (left out, counted);
+/// how many lines were too long. Refused when the file names more than
+/// `caps.attachments` (details or events, by name) or an entry is over its
+/// cap. Only entries named exactly as we write them are opened.
+fn read_attachments<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    caps: &Caps,
+    reads: &mut Reads,
+) -> Result<(Vec<Attachment>, usize, usize), SessionError> {
+    // Names in the file's order; whether each has its details entry.
+    let mut names: Vec<(String, bool)> = Vec::new();
+    for raw in archive.file_names_raw() {
+        let Some((name, events)) = attachment_of(raw) else {
+            continue;
+        };
+        if let Some(seen) = names.iter_mut().find(|(n, _)| n == name) {
+            seen.1 |= !events;
+            continue;
+        }
+        if names.len() >= caps.attachments {
+            return Err(SessionError::TooLarge("the number of traces"));
+        }
+        names.push((name.to_owned(), !events));
+    }
+    let lonely = names.iter().filter(|(_, meta)| !meta).count();
+    let mut total = 0u64;
+    let mut lines_skipped = 0;
+    let mut out = Vec::new();
+    for (name, _) in names.into_iter().filter(|(_, meta)| *meta) {
+        let meta = {
+            let index = archive
+                .index_for_name(&attachment_meta_name(&name))
+                .ok_or_else(|| corrupt("a trace's details are missing"))?;
+            let (cap, what) = reads.cap(caps.attachment_meta, "a trace's details");
+            let entry = archive.by_index(index).map_err(corrupt)?;
+            if entry.size() > cap {
+                return Err(SessionError::TooLarge(what));
+            }
+            let mut bytes = Vec::new();
+            entry
+                .take(cap + 1)
+                .read_to_end(&mut bytes)
+                .map_err(corrupt)?;
+            if bytes.len() as u64 > cap {
+                return Err(SessionError::TooLarge(what));
+            }
+            reads.spend(bytes.len() as u64);
+            bytes
+        };
+        let mut jsonl = Vec::new();
+        if let Some(index) = archive.index_for_name(&attachment_events_name(&name)) {
+            let (cap, what) = reads.cap(caps.attachment, "a trace");
+            let entry = archive.by_index(index).map_err(corrupt)?;
+            if entry.size() > cap {
+                return Err(SessionError::TooLarge(what));
+            }
+            let mut counted = Counted {
+                inner: entry.take(cap + 1),
+                n: 0,
+            };
+            let mut reader = io::BufReader::new(&mut counted);
+            let mut buf = Vec::new();
+            while let Some(too_long) =
+                read_line_capped(&mut reader, &mut buf, caps.attachment_line).map_err(corrupt)?
+            {
+                if too_long {
+                    lines_skipped += 1;
+                    continue;
+                }
+                if buf.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                // What is kept never passes the entry's cap.
+                if (jsonl.len() + buf.len() + 1) as u64 > cap {
+                    return Err(SessionError::TooLarge(what));
+                }
+                jsonl.extend_from_slice(&buf);
+                jsonl.push(b'\n');
+            }
+            drop(reader);
+            if counted.n > cap {
+                return Err(SessionError::TooLarge(what));
+            }
+            reads.spend(counted.n);
+        }
+        total = total.saturating_add((meta.len() + jsonl.len()) as u64);
+        if total > caps.attachments_total {
+            return Err(SessionError::TooLarge("the traces"));
+        }
+        jsonl.shrink_to_fit();
+        out.push(Attachment { name, meta, jsonl });
+    }
+    Ok((out, lonely, lines_skipped))
+}
+
+/// `manifest.json`, `flows.jsonl`, `bodies/<id>-req|res`,
+/// `bodies/<id>-req|res-orig`, `ws/<id>.jsonl` or
+/// `traces/<name>.json|jsonl`, exactly as we write them (an id without
+/// leading zeros, a name in `[a-z0-9-]{1,64}`).
 fn is_our_name(name: &[u8]) -> bool {
-    if name == MANIFEST.as_bytes() || name == FLOWS.as_bytes() {
+    if name == MANIFEST.as_bytes() || name == FLOWS.as_bytes() || attachment_of(name).is_some() {
         return true;
     }
     if let Some(id) = name
@@ -1433,7 +1685,9 @@ mod tests {
             report,
             LoadReport {
                 flows: 4,
-                skipped: 0
+                skipped: 0,
+                attachments: vec![],
+                trace_lines_skipped: 0,
             }
         );
         assert!(loaded.read_only());
@@ -1479,7 +1733,7 @@ mod tests {
             ..Caps::default()
         };
         assert!(matches!(
-            save_capped(&store, &ids, &dest, "0.3.0", &caps),
+            save_capped(&store, &ids, &dest, "0.3.0", &[], &caps),
             Err(SessionError::TooLarge(_))
         ));
         assert!(!dest.exists());
@@ -1544,7 +1798,9 @@ mod tests {
             report,
             LoadReport {
                 flows: 1,
-                skipped: 4
+                skipped: 4,
+                attachments: vec![],
+                trace_lines_skipped: 0,
             }
         );
         let row = &rows(&store)[0];
@@ -1685,7 +1941,9 @@ mod tests {
             report,
             LoadReport {
                 flows: 2,
-                skipped: 1
+                skipped: 1,
+                attachments: vec![],
+                trace_lines_skipped: 0,
             }
         );
         let paths: Vec<_> = rows(&store).into_iter().map(|r| r.path).collect();
@@ -1725,7 +1983,9 @@ mod tests {
             report,
             LoadReport {
                 flows: 2,
-                skipped: 7
+                skipped: 7,
+                attachments: vec![],
+                trace_lines_skipped: 0,
             }
         );
         let paths: Vec<_> = rows(&store).into_iter().map(|r| r.path).collect();
@@ -1825,7 +2085,9 @@ mod tests {
             report,
             LoadReport {
                 flows: 2,
-                skipped: 2
+                skipped: 2,
+                attachments: vec![],
+                trace_lines_skipped: 0,
             }
         );
         assert!(store.shutdown(WAIT));
@@ -1840,7 +2102,9 @@ mod tests {
             report,
             LoadReport {
                 flows: 4,
-                skipped: 1
+                skipped: 1,
+                attachments: vec![],
+                trace_lines_skipped: 0,
             }
         );
         let post = rows(&store)[1].id;
@@ -1881,7 +2145,7 @@ mod tests {
             zip.by_name(FLOWS).unwrap().read_to_end(&mut s).unwrap();
             s
         };
-        let m = manifest(2);
+        let m = manifest(3);
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let path = tmp.path().join("fuzz.aemutraffic");
         let (mut loaded, mut inner_loaded) = (0, 0);
@@ -1914,11 +2178,30 @@ mod tests {
                 let orig = (0..rng.below(64))
                     .map(|_| rng.next() as u8)
                     .collect::<Vec<_>>();
+                // Trace entries: good and bad names, damaged lines.
+                let trace = [
+                    "traces/a.json",
+                    "traces/a.jsonl",
+                    "traces/b-2.jsonl",
+                    "traces/../a.json",
+                    "traces/A.jsonl",
+                    "traces/a.jsonl/x",
+                    "traces/.json",
+                    "traces/b-2.json",
+                ][rng.below(8)];
+                let mut events = b"{\"at_ms\":1}\n{\"x\":2}\n\n".to_vec();
+                for _ in 0..rng.below(8) {
+                    let at = rng.below(events.len());
+                    events[at] = rng.next() as u8;
+                }
+                events.extend((0..rng.below(64)).map(|_| rng.next() as u8));
                 raw_zip(&[
                     e(MANIFEST, m.as_bytes()),
                     e(FLOWS, &l),
                     e(name, &body),
                     e("bodies/4-res-orig", &orig),
+                    e("traces/a.json", b"{}"),
+                    e(trace, &events),
                 ])
             } else if i % 3 == 0 {
                 let len = rng.below(4096);
@@ -1956,6 +2239,10 @@ mod tests {
                 loaded += 1;
                 inner_loaded += usize::from(inner);
                 assert_eq!(report.flows, store.ids().len());
+                for a in &report.attachments {
+                    assert!(is_attachment_name(&a.name), "{a:?}");
+                    assert!(a.jsonl.len() <= MAX_ATTACHMENT_BYTES, "{a:?}");
+                }
                 assert!(store.shutdown(WAIT));
             }
         }
@@ -2092,7 +2379,9 @@ mod tests {
             report,
             LoadReport {
                 flows: 1,
-                skipped: 0
+                skipped: 0,
+                attachments: vec![],
+                trace_lines_skipped: 0,
             }
         );
         assert!(store.shutdown(WAIT));
@@ -2133,7 +2422,9 @@ mod tests {
             report,
             LoadReport {
                 flows: 2,
-                skipped: 0
+                skipped: 0,
+                attachments: vec![],
+                trace_lines_skipped: 0,
             }
         );
         let ids = store.ids();
@@ -2211,8 +2502,8 @@ mod tests {
                 .unwrap();
             serde_json::from_str(&text).unwrap()
         };
-        assert_eq!(manifest["version"], 2);
-        assert_eq!(SESSION_VERSION, 2);
+        assert_eq!(manifest["version"], 3);
+        assert_eq!(SESSION_VERSION, 3);
 
         let (loaded, report) = load(&dest, tmp.path()).unwrap();
         assert_eq!(report.skipped, 0);
@@ -2281,7 +2572,9 @@ mod tests {
             report,
             LoadReport {
                 flows: 1,
-                skipped: 0
+                skipped: 0,
+                attachments: vec![],
+                trace_lines_skipped: 0,
             }
         );
         let d = store.detail(store.ids()[0]).unwrap();
@@ -2296,16 +2589,20 @@ mod tests {
     }
 
     #[test]
-    fn version_3_is_refused() {
+    fn v4_is_refused_naming_the_version() {
         let tmp = tempfile::tempdir().unwrap();
         let flows = line(&record(1));
-        let m = manifest(3);
-        let zip = raw_zip(&[e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())]);
-        let path = write_file(tmp.path(), "v3.aemutraffic", &zip);
-        assert!(matches!(
-            load(&path, tmp.path()),
-            Err(SessionError::NewerVersion(3))
-        ));
+        let m = manifest(4);
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("traces/a.json", b"{}"),
+            e("traces/a.jsonl", b""),
+        ]);
+        let path = write_file(tmp.path(), "v4.aemutraffic", &zip);
+        let err = load(&path, tmp.path()).unwrap_err();
+        assert!(matches!(err, SessionError::NewerVersion(4)), "{err:?}");
+        assert!(err.to_string().contains("version 4"), "{err}");
         assert!(!tmp.path().join("spill").exists(), "no store was made");
     }
 
@@ -2594,6 +2891,309 @@ mod tests {
             b"ws/-1.jsonl",
         ] {
             assert!(!is_our_name(name), "{}", String::from_utf8_lossy(name));
+        }
+    }
+
+    fn attachment(name: &str, lines: &[&str]) -> Attachment {
+        let mut jsonl = Vec::new();
+        for l in lines {
+            jsonl.extend_from_slice(l.as_bytes());
+            jsonl.push(b'\n');
+        }
+        Attachment {
+            name: name.into(),
+            meta: format!("{{\"package\":\"com.example\",\"of\":\"{name}\"}}").into_bytes(),
+            jsonl,
+        }
+    }
+
+    fn manifest_version(path: &Path) -> serde_json::Value {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+        let mut text = String::new();
+        zip.by_name(MANIFEST)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["version"].clone()
+    }
+
+    #[test]
+    fn v3_roundtrips_flows_and_traces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (live, ids) = sample_store_v2(tmp.path());
+        let long = "x".repeat(MAX_ATTACHMENT_LINE + 1);
+        let fits = "y".repeat(MAX_ATTACHMENT_LINE);
+        let a = attachment(
+            "com-example-crypto-20261217-090807",
+            &["{\"a\":1}", "{\"a\":2}"],
+        );
+        let b = attachment("b-2", &["{\"b\":1}", &long, "", &fits]);
+        let dest = tmp.path().join("t.aemutraffic");
+        save_session_with(&live, &ids, &dest, "1.2.0", &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(SESSION_VERSION, 3);
+        assert_eq!(manifest_version(&dest), 3);
+        let names = entry_names(&dest);
+        for n in [
+            "traces/com-example-crypto-20261217-090807.json",
+            "traces/com-example-crypto-20261217-090807.jsonl",
+            "traces/b-2.json",
+            "traces/b-2.jsonl",
+        ] {
+            assert!(names.iter().any(|x| x == n), "{n}: {names:?}");
+        }
+
+        let (loaded, report) = load(&dest, tmp.path()).unwrap();
+        assert_eq!((report.flows, report.skipped), (4, 0), "{report:?}");
+        // The line over 64 KiB is left out and counted; the one at the cap
+        // and the others stay, blank lines passed over.
+        assert_eq!(report.trace_lines_skipped, 1);
+        let fits_line = format!("{fits}\n");
+        let want_b = Attachment {
+            jsonl: [b"{\"b\":1}\n".as_slice(), fits_line.as_bytes()].concat(),
+            ..b
+        };
+        assert_eq!(report.attachments, vec![a, want_b]);
+        assert_eq!(rows(&loaded).len(), 4);
+        // `Debug` shows the name and sizes, never the content.
+        let dbg = format!("{:?}", report.attachments[0]);
+        assert!(
+            dbg.contains("com-example-crypto") && dbg.contains("16"),
+            "{dbg}"
+        );
+        assert!(!dbg.contains("\"a\""), "{dbg}");
+        assert!(loaded.shutdown(WAIT));
+
+        // Without attachments nothing is written under traces/.
+        let plain = tmp.path().join("plain.aemutraffic");
+        save_session(&live, &ids, &plain, "1.2.0").unwrap();
+        assert!(!entry_names(&plain).iter().any(|n| n.starts_with("traces/")));
+        let (loaded, report) = load(&plain, tmp.path().join("p").as_path()).unwrap();
+        assert!(report.attachments.is_empty());
+        assert!(loaded.shutdown(WAIT));
+    }
+
+    #[test]
+    fn v1_and_v2_files_still_open_without_traces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flows = line(&record(1));
+        for version in [1, 2] {
+            let m = manifest(version);
+            // Trace entries in an older file are not read, only counted.
+            let zip = raw_zip(&[
+                e(MANIFEST, m.as_bytes()),
+                e(FLOWS, flows.as_bytes()),
+                e("bodies/1-res", b"hello"),
+                e("traces/a.json", b"{}"),
+                e("traces/a.jsonl", b"{}\n"),
+            ]);
+            let path = write_file(tmp.path(), &format!("v{version}.aemutraffic"), &zip);
+            let spill = tmp.path().join(format!("s{version}"));
+            let (store, report) = load_session(&path, spill).unwrap();
+            assert_eq!(
+                report,
+                LoadReport {
+                    flows: 1,
+                    skipped: 2,
+                    attachments: vec![],
+                    trace_lines_skipped: 0,
+                },
+                "v{version}"
+            );
+            assert_eq!(body_of(&store, store.ids()[0], Side::Response), b"hello");
+            assert!(store.shutdown(WAIT));
+        }
+    }
+
+    #[test]
+    fn attachment_name_with_dot_dot_is_ignored() {
+        assert!(is_our_name(b"traces/a.json"));
+        assert!(is_our_name(b"traces/a.jsonl"));
+        let long = format!("traces/{}.json", "a".repeat(64));
+        assert!(is_our_name(long.as_bytes()));
+        let too_long = format!("traces/{}.json", "a".repeat(65));
+        for name in [
+            &b"traces/../a.json"[..],
+            b"traces/..json",
+            b"traces/...jsonl",
+            b"traces/.json",
+            b"traces/a/../b.json",
+            b"traces/a/b.json",
+            b"traces/A.json",
+            b"traces/a_b.json",
+            b"traces/a.b.json",
+            b"traces/a.json/x",
+            b"traces/a.jsonx",
+            b"traces/a.JSON",
+            b"/traces/a.json",
+            b"traces\\a.json",
+            b"traces/a .json",
+            b"traces/\xc3\xa4.json",
+            b"traces/a",
+            too_long.as_bytes(),
+        ] {
+            assert!(!is_our_name(name), "{}", String::from_utf8_lossy(name));
+        }
+
+        // In a file: the bad names are never read, only counted.
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let m = manifest(3);
+        let flows = line(&record(1));
+        let zip = raw_zip(&[
+            e(MANIFEST, m.as_bytes()),
+            e(FLOWS, flows.as_bytes()),
+            e("traces/../evil.json", b"{}"),
+            e("traces/../evil.jsonl", b"{}\n"),
+            e("traces/a/../b.json", b"{}"),
+            e("traces/ok.json", b"{\"m\":1}"),
+            e("traces/ok.jsonl", b"{\"e\":1}\n"),
+            // Events without their details are left out (counted).
+            e("traces/lonely.jsonl", b"{\"e\":2}\n"),
+            // Details without events: a trace with none.
+            e("traces/empty.json", b"{\"m\":2}"),
+        ]);
+        let path = write_file(tmp.path(), "names.aemutraffic", &zip);
+        let (store, report) = load_session(&path, work.join("spill")).unwrap();
+        assert_eq!(report.skipped, 4, "{report:?}");
+        assert_eq!(
+            report.attachments,
+            vec![
+                Attachment {
+                    name: "ok".into(),
+                    meta: b"{\"m\":1}".to_vec(),
+                    jsonl: b"{\"e\":1}\n".to_vec(),
+                },
+                Attachment {
+                    name: "empty".into(),
+                    meta: b"{\"m\":2}".to_vec(),
+                    jsonl: vec![],
+                },
+            ]
+        );
+        assert_eq!(tree(&work), ["spill"]);
+        assert!(!tmp.path().join("evil.json").exists());
+        assert!(store.shutdown(WAIT));
+
+        // Saving refuses a name that isn't ours, and leaves no file.
+        let (live, ids) = sample_store(&tmp.path().join("live"));
+        for bad in ["..", "../x", "a/b", "A", "", &"a".repeat(65)] {
+            let dest = tmp.path().join("bad.aemutraffic");
+            let err = save_session_with(&live, &ids, &dest, "1.2.0", &[attachment(bad, &[])])
+                .unwrap_err();
+            assert!(matches!(err, SessionError::Io(_)), "{bad}: {err:?}");
+            assert!(!dest.exists(), "{bad}");
+        }
+        // And the same name twice.
+        let dest = tmp.path().join("twice.aemutraffic");
+        let twice = [attachment("a", &[]), attachment("a", &[])];
+        assert!(save_session_with(&live, &ids, &dest, "1.2.0", &twice).is_err());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn the_33rd_attachment_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (live, ids) = sample_store(&tmp.path().join("live"));
+        let many: Vec<Attachment> = (0..=MAX_ATTACHMENTS)
+            .map(|i| attachment(&format!("t-{i}"), &["{}"]))
+            .collect();
+        assert_eq!(many.len(), 33);
+        let dest = tmp.path().join("many.aemutraffic");
+        assert!(matches!(
+            save_session_with(&live, &ids, &dest, "1.2.0", &many),
+            Err(SessionError::TooLarge(_))
+        ));
+        assert!(!dest.exists());
+        // 32 are fine.
+        save_session_with(&live, &ids, &dest, "1.2.0", &many[..MAX_ATTACHMENTS]).unwrap();
+        let (store, report) = load(&dest, tmp.path()).unwrap();
+        assert_eq!(report.attachments.len(), MAX_ATTACHMENTS);
+        assert!(store.shutdown(WAIT));
+
+        // A file with 33 (details or events, by name) is refused.
+        let m = manifest(3);
+        let flows = line(&record(1));
+        let names: Vec<String> = (0..MAX_ATTACHMENTS)
+            .map(|i| format!("traces/t-{i}.json"))
+            .collect();
+        let mut entries = vec![e(MANIFEST, m.as_bytes()), e(FLOWS, flows.as_bytes())];
+        entries.extend(names.iter().map(|n| e(n, b"{}")));
+        let path = write_file(tmp.path(), "32.aemutraffic", &raw_zip(&entries));
+        let (store, report) = load_session(&path, tmp.path().join("s32")).unwrap();
+        assert_eq!(report.attachments.len(), MAX_ATTACHMENTS);
+        assert!(store.shutdown(WAIT));
+        entries.push(e("traces/t-extra.jsonl", b"{}\n"));
+        let path = write_file(tmp.path(), "33.aemutraffic", &raw_zip(&entries));
+        let err = load_session(&path, tmp.path().join("s33")).unwrap_err();
+        assert!(matches!(err, SessionError::TooLarge(_)), "{err:?}");
+        assert!(!tmp.path().join("s33").exists(), "no store was made");
+    }
+
+    #[test]
+    fn attachment_over_16_mib_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (live, ids) = sample_store(&tmp.path().join("live"));
+        let dest = tmp.path().join("big.aemutraffic");
+        let mut big = attachment("big", &[]);
+        big.jsonl = vec![b'\n'; MAX_ATTACHMENT_BYTES + 1];
+        assert!(matches!(
+            save_session_with(&live, &ids, &dest, "1.2.0", std::slice::from_ref(&big)),
+            Err(SessionError::TooLarge(_))
+        ));
+        assert!(!dest.exists());
+        let mut meta = attachment("meta", &[]);
+        meta.meta = vec![b' '; MAX_ATTACHMENT_META + 1];
+        assert!(matches!(
+            save_session_with(&live, &ids, &dest, "1.2.0", &[meta]),
+            Err(SessionError::TooLarge(_))
+        ));
+        assert!(!dest.exists());
+        // At the caps it saves and loads.
+        big.jsonl.pop();
+        let mut meta = attachment("meta", &[]);
+        meta.meta = vec![b' '; MAX_ATTACHMENT_META];
+        save_session_with(&live, &ids, &dest, "1.2.0", &[big, meta.clone()]).unwrap();
+        let (store, report) = load(&dest, tmp.path()).unwrap();
+        assert_eq!(report.attachments.len(), 2);
+        assert!(report.attachments[0].jsonl.is_empty(), "blank lines only");
+        assert_eq!(report.attachments[1], meta);
+        assert!(store.shutdown(WAIT));
+
+        // In a file: honest and lying sizes over the caps refuse it.
+        let m = manifest(3);
+        let flows = line(&record(1));
+        let over = vec![b'\n'; MAX_ATTACHMENT_BYTES + 1];
+        let long_meta = vec![b' '; MAX_ATTACHMENT_META + 1];
+        let cases: Vec<Vec<u8>> = vec![
+            raw_zip(&[
+                e(MANIFEST, m.as_bytes()),
+                e(FLOWS, flows.as_bytes()),
+                e("traces/x.json", b"{}"),
+                e("traces/x.jsonl", &over),
+            ]),
+            raw_zip(&[
+                e(MANIFEST, m.as_bytes()),
+                e(FLOWS, flows.as_bytes()),
+                e("traces/x.json", b"{}"),
+                Entry {
+                    name: "traces/x.jsonl",
+                    data: b"{}\n",
+                    declared: Some(10 * 1024 * 1024 * 1024),
+                },
+            ]),
+            raw_zip(&[
+                e(MANIFEST, m.as_bytes()),
+                e(FLOWS, flows.as_bytes()),
+                e("traces/x.json", &long_meta),
+            ]),
+        ];
+        for (i, zip) in cases.iter().enumerate() {
+            let path = write_file(tmp.path(), &format!("over-{i}.aemutraffic"), zip);
+            let spill = tmp.path().join(format!("so-{i}"));
+            let err = load_session(&path, spill.clone()).unwrap_err();
+            assert!(matches!(err, SessionError::TooLarge(_)), "{i}: {err:?}");
+            assert!(!spill.exists(), "{i}");
         }
     }
 }

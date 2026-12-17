@@ -90,12 +90,20 @@ pub enum ProxyCommand {
     /// Save every flow of the store shown as a traffic session at `dest`
     /// (a new file: an existing one is an error, never replaced). `epoch`
     /// as for `ExportHar` (the error then says [`TRAFFIC_CHANGED_SAVE`]).
+    /// `traces_of`: the device (AVD id) whose Frida traces are saved with
+    /// the flows (format 3 attachments, as recorded); `None` saves none.
     /// Answered with `Event::Saved`, or `Event::Error`.
-    SaveSession { epoch: u64, dest: PathBuf },
+    SaveSession {
+        epoch: u64,
+        dest: PathBuf,
+        traces_of: Option<String>,
+    },
     /// Load a traffic session file (untrusted) into a read-only store and
     /// show it instead of the live one (which keeps recording); a session
-    /// shown before is closed. Answered with `Event::SessionLoaded`, or
-    /// `Event::Error` (the store shown stays).
+    /// shown before is closed. Its traces are added to the trace store as
+    /// read-only "From <file>" traces (see `TraceStore::load_attachments`).
+    /// Answered with `Event::SessionLoaded`, or `Event::Error` (the store
+    /// shown stays, and no trace is added).
     LoadSession(PathBuf),
     /// Show the live store again; the loaded session's files go.
     CloseSession,
@@ -560,10 +568,15 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
                 }
             });
         }
-        ProxyCommand::SaveSession { epoch, dest } => {
+        ProxyCommand::SaveSession {
+            epoch,
+            dest,
+            traces_of,
+        } => {
             let store = c.proxy.shown_store();
+            let traces = traces_of.map(|device| (Arc::clone(&c.traces), device));
             tokio::spawn(async move {
-                match save_session_file(store, epoch, dest).await {
+                match save_session_file(store, epoch, dest, traces).await {
                     Ok(path) => c.emit(Event::Saved {
                         what: SAVED_SESSION.into(),
                         path,
@@ -583,11 +596,16 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
         ProxyCommand::LoadSession(src) => {
             tokio::spawn(async move {
                 match load_session_into(&c.proxy, src).await {
-                    Ok((file, report)) => c.emit(Event::SessionLoaded {
-                        file,
-                        flows: report.flows,
-                        skipped: report.skipped,
-                    }),
+                    Ok((file, report)) => {
+                        let traces = c.traces.load_attachments(&file, &report.attachments);
+                        c.emit(Event::SessionLoaded {
+                            file,
+                            flows: report.flows,
+                            skipped: report.skipped + traces.left_out,
+                            traces: traces.traces,
+                            trace_lines_skipped: report.trace_lines_skipped + traces.lines_skipped,
+                        })
+                    }
                     Err(why) => c.emit(Event::Error(uerr(
                         SESSION_OPEN_FAILED,
                         "The traffic shown hasn't changed.",
@@ -684,21 +702,32 @@ fn next_step(why: &str, changed: &str, otherwise: &'static str) -> &'static str 
 }
 
 /// Saves every flow of `store` as a session at `dest` on a blocking
-/// worker; the path written. Refused when `store` is no longer at `epoch`
+/// worker, with the traces of `traces` (the store and a device), if given;
+/// the path written. Refused when `store` is no longer at `epoch`
 /// (cleared, or another store). The error text never quotes flow content.
 pub(crate) async fn save_session_file(
     store: Arc<FlowStore>,
     epoch: u64,
     dest: PathBuf,
+    traces: Option<(Arc<crate::TraceStore>, String)>,
 ) -> Result<PathBuf, String> {
     tokio::task::spawn_blocking(move || {
         if store.version().0 != epoch {
             return Err(TRAFFIC_CHANGED_SAVE.to_owned());
         }
         let ids = store.ids();
-        aemu_proxy::save_session(&store, &ids, &dest, aemu_platform::app_version())
-            .map(|()| dest)
-            .map_err(|e| e.to_string())
+        let attachments = traces
+            .map(|(traces, device)| traces.attachments(&device))
+            .unwrap_or_default();
+        aemu_proxy::save_session_with(
+            &store,
+            &ids,
+            &dest,
+            aemu_platform::app_version(),
+            &attachments,
+        )
+        .map(|()| dest)
+        .map_err(|e| e.to_string())
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()))
@@ -2645,7 +2674,7 @@ mod tests {
         let checked = store.version().0;
         store.clear();
         let dest = tmp.path().join("s.aemutraffic");
-        let e = save_session_file(store, checked, dest.clone())
+        let e = save_session_file(store, checked, dest.clone(), None)
             .await
             .unwrap_err();
         assert_eq!(e, TRAFFIC_CHANGED_SAVE);
@@ -2702,7 +2731,7 @@ mod tests {
         let path = tmp.path().join("a.aemutraffic");
         let s = Arc::new(store);
         assert_eq!(
-            save_session_file(Arc::clone(&s), s.version().0, path.clone())
+            save_session_file(Arc::clone(&s), s.version().0, path.clone(), None)
                 .await
                 .unwrap(),
             path
@@ -2754,6 +2783,57 @@ mod tests {
         // Closing again changes nothing.
         close_session(&proxy).await;
         assert_eq!(lock(&proxy.shown).1, back_epoch);
+    }
+
+    #[tokio::test]
+    async fn session_saves_and_opens_the_devices_traces() {
+        use aemu_frida::{Preset, RunId, TraceEvent};
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = Proxy::new(&tmp.path().join("tmp"), tmp.path().join("markers"));
+        let traces = Arc::new(crate::TraceStore::default());
+        let started = time::OffsetDateTime::from_unix_timestamp(1_797_494_887).unwrap();
+        let name = traces.begin(
+            "dev",
+            RunId(1),
+            "com.example.app",
+            &[Preset::Crypto],
+            started,
+        );
+        let event = TraceEvent {
+            at_ms: 1_797_494_887_000,
+            preset: Preset::Crypto,
+            api: "javax.crypto.Cipher.init".into(),
+            args: vec!["AES/GCM/NoPadding".into()],
+            ret: None,
+            thread: Some(3),
+        };
+        traces.push("dev", RunId(1), std::slice::from_ref(&event));
+        traces.begin("other", RunId(2), "com.other", &[Preset::File], started);
+        let (store, _) = store_with_body(tmp.path(), StoreLimits::default(), "", b"saved body");
+        let s = Arc::new(store);
+        let path = tmp.path().join("t.aemutraffic");
+        save_session_file(
+            Arc::clone(&s),
+            s.version().0,
+            path.clone(),
+            Some((Arc::clone(&traces), "dev".into())),
+        )
+        .await
+        .unwrap();
+
+        let (file, report) = load_session_into(&proxy, path).await.unwrap();
+        assert_eq!((report.flows, report.skipped), (1, 0));
+        // Only the chosen device's trace went into the file.
+        assert_eq!(report.attachments.len(), 1);
+        assert_eq!(report.attachments[0].name, name);
+        let opened = crate::TraceStore::default();
+        let got = opened.load_attachments(&file, &report.attachments);
+        assert_eq!((got.traces, got.lines_skipped, got.left_out), (1, 0, 0));
+        let m = &opened.traces("dev")[0];
+        assert_eq!(m.from_file.as_deref(), Some("t.aemutraffic"));
+        assert_eq!(opened.trace_page("dev", &m.name, 0, 10), vec![event]);
+        assert!(opened.traces("other").is_empty());
+        close_session(&proxy).await;
     }
 
     #[test]

@@ -205,8 +205,8 @@ pub use tools::{
     valid_package_name, valid_permission,
 };
 pub use traces::{
-    MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, TRACE_NAME_MAX, TraceMeta, TraceStore,
-    trace_query,
+    LoadedTraces, MAX_TRACE_BYTES, MAX_TRACE_EVENTS, MAX_TRACES, TRACE_NAME_MAX, TraceMeta,
+    TraceStore, trace_query,
 };
 pub use ui_state::{
     AppsUi, DeviceUiState, FilesUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,
@@ -404,11 +404,15 @@ pub enum Event {
     /// [`CoreHandle::flows`]): its file name (plain text from a path the
     /// user chose), the flows loaded and what was left out (lines or
     /// records that weren't valid or didn't fit, bodies that couldn't be
-    /// kept, entries that aren't ours).
+    /// kept, entries that aren't ours, traces that weren't valid or had no
+    /// room); `traces` Frida traces added as read-only "From <file>" traces
+    /// and `trace_lines_skipped` of their lines that weren't events.
     SessionLoaded {
         file: String,
         flows: usize,
         skipped: usize,
+        traces: usize,
+        trace_lines_skipped: usize,
     },
     /// Something about device `device`'s proxy the user should know (for
     /// example a proxy set outside the app that was left alone).

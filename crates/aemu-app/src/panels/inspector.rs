@@ -3706,7 +3706,7 @@ mod tests {
         assert_eq!(pickers::refusal(&pick, std::slice::from_ref(&dest)), None);
         let out = pickers::commands_for("d", &pick, vec![dest.clone()]);
         assert!(
-            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::SaveSession { epoch: e, dest: p })] if p == &dest && *e == epoch)
+            matches!(out.as_slice(), [Command::Proxy(ProxyCommand::SaveSession { epoch: e, dest: p, .. })] if p == &dest && *e == epoch)
         );
         // An existing file is never written over: said by the Save control.
         std::fs::write(&dest, b"x").expect("write");
@@ -3773,6 +3773,8 @@ mod tests {
                 file: "s.aemutraffic".into(),
                 flows: 1,
                 skipped: 0,
+                traces: 0,
+                trace_lines_skipped: 0,
             },
         );
         let texts = drawn(&mut v);

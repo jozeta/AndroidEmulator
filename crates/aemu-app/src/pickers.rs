@@ -173,6 +173,7 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                 Command::Proxy(ProxyCommand::SaveSession {
                     epoch: *epoch,
                     dest,
+                    traces_of: None,
                 })
             })
             .collect(),
