@@ -2073,9 +2073,9 @@ impl TrafficView {
             | Event::InterceptRefused { .. }
             | Event::InterceptSettings(_) => self.intercept.on_event(device, event),
             Event::RulesState { .. } | Event::RuleTest { .. } => self.rules.on_event(event),
-            Event::RepeaterResult { .. } | Event::IntruderProgress { .. } => {
-                self.repeater.on_event(device, event)
-            }
+            Event::RepeaterResult { .. }
+            | Event::IntruderProgress { .. }
+            | Event::IntruderFileCounted { .. } => self.repeater.on_event(device, event),
             Event::Captures { .. }
             | Event::CaptureRecorder { .. }
             | Event::CaptureSummary { .. }

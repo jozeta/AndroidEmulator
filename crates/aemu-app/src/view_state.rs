@@ -523,6 +523,7 @@ impl ViewState {
             | Event::RuleTest { .. }
             | Event::RepeaterResult { .. }
             | Event::IntruderProgress { .. }
+            | Event::IntruderFileCounted { .. }
             | Event::RemoveHsts { .. }
             | Event::ChromeHsts { .. }
             | Event::SessionLoaded { .. }

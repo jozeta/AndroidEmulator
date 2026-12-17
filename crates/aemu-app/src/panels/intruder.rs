@@ -22,9 +22,9 @@ use crate::theme;
 use crate::widgets::{muted, primary_button, truncate};
 use aemu_core::{
     Attack, Command, DEFAULT_CONCURRENCY, DEFAULT_RATE, Event, IntruderCommand, IntruderConsent,
-    IntruderPlan, MARK, MAX_CONCURRENCY, MAX_RATE, MAX_REQUESTS, PREVIEW_BYTES, Payloads,
-    RUN_STOPPED, ResultRow, anomaly_scores, check_plan, clamp_concurrency, clamp_rate, expand,
-    host_port, load_payloads, parse_target, positions, request_count, sanitize_line,
+    IntruderPlan, MARK, MAX_CONCURRENCY, MAX_RATE, MAX_REQUESTS, PREVIEW_BYTES, PayloadFile,
+    Payloads, RUN_STOPPED, ResultRow, anomaly_scores, check_plan, clamp_concurrency, clamp_rate,
+    expand, host_port, load_payloads, parse_target, positions, request_count, sanitize_line,
 };
 use egui::{Button, Id, Label, RichText, ScrollArea, TextEdit, Ui, vec2};
 use std::fmt;
@@ -53,8 +53,10 @@ pub const SEND_ROW: &str = "Send to Repeater";
 pub const SELECT_FIRST: &str = "Click into the head or the body first, then select the value";
 /// Why Attack… is off for a stored binary body.
 pub const NEEDS_TEXT_BODY: &str = "An attack needs a text body";
-/// Why Start… is off while another tab of the window runs one.
-pub const OTHER_TAB_RUNS: &str = "An attack is running in another tab; stop it first";
+/// Why Start… and Start are off while another tab of the window runs one.
+pub const OTHER_TAB_RUNS: &str = "Another tab in this window is running Intruder.";
+/// While the core counts a payload file.
+pub const COUNTING: &str = "Counting…";
 /// Preview bytes a tab keeps in all (later rows keep none).
 pub const KEPT_PREVIEWS: usize = 16 * 1024 * 1024;
 /// Characters of a payload drawn in the table.
@@ -119,6 +121,17 @@ struct Consent {
     line: String,
     ticked: bool,
     plan: IntruderPlan,
+    /// The request count the dialog names.
+    requests: usize,
+}
+
+/// A payload file's count, as the core gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Count {
+    /// To be asked for (the next pass sends the command).
+    Wanted(PathBuf),
+    Counting(PathBuf),
+    Counted(PathBuf, Result<usize, String>),
 }
 
 /// The column the results are sorted by.
@@ -306,6 +319,11 @@ pub struct Intruder {
     /// "Send to Repeater" was clicked: the row's target, head and body.
     to_repeater: Option<(String, String, String)>,
     last_field: Option<Field>,
+    /// The payload file's count.
+    count: Option<Count>,
+    /// Start… with a payload file: the plan and host whose dialog opens
+    /// once the file is counted.
+    after_count: Option<(IntruderPlan, String)>,
 }
 
 impl Default for Intruder {
@@ -326,6 +344,8 @@ impl Default for Intruder {
             want_file: false,
             to_repeater: None,
             last_field: None,
+            count: None,
+            after_count: None,
         }
     }
 }
@@ -344,15 +364,11 @@ impl fmt::Debug for Intruder {
     }
 }
 
-/// "Send 6 requests to host:port at 2 per second." (a file's count is
-/// known only when the core reads it).
-fn consent_line(requests: Option<usize>, host: &str, rate: u32) -> String {
+/// "Send 6 requests to host:port at 2 per second."
+fn consent_line(requests: usize, host: &str, rate: u32) -> String {
     match requests {
-        Some(1) => format!("Send 1 request to {host} at {rate} per second."),
-        Some(n) => format!("Send {n} requests to {host} at {rate} per second."),
-        None => format!(
-            "Send up to {MAX_REQUESTS} requests (one for each payload in the file, at each position) to {host} at {rate} per second."
-        ),
+        1 => format!("Send 1 request to {host} at {rate} per second."),
+        n => format!("Send {n} requests to {host} at {rate} per second."),
     }
 }
 
@@ -381,6 +397,22 @@ impl Intruder {
     /// The core's number of this tab's run, once known.
     pub fn run_id(&self) -> Option<u64> {
         self.run.as_ref().and_then(|r| r.id)
+    }
+
+    /// The consent dialog is open, or waits for the file's count.
+    pub fn asking(&self) -> bool {
+        self.consent.is_some() || self.after_count.is_some()
+    }
+
+    /// The core counts the payload file now.
+    fn counting(&self) -> bool {
+        matches!(self.count, Some(Count::Wanted(_) | Count::Counting(_)))
+    }
+
+    /// The last run's progress: sent and total (tests).
+    #[cfg(test)]
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        self.run.as_ref().map(|r| (r.sent, r.total))
     }
 
     /// The order the rows are shown in, as their numbers (tests).
@@ -414,9 +446,66 @@ impl Intruder {
     /// the core reads and checks the file when the run starts.
     pub fn file_chosen(&mut self, path: Option<PathBuf>) {
         if let Some(p) = path {
+            self.count = Some(Count::Wanted(p.clone()));
             self.file = Some(p);
             self.source = Source::File;
         }
+    }
+
+    /// Asks the core to count the file wanted, once.
+    fn send_count(&mut self, window: &str, out: &mut Vec<Command>) {
+        if let Some(Count::Wanted(path)) = &self.count {
+            let path = path.clone();
+            out.push(Command::Intruder(IntruderCommand::CountFile {
+                window: window.to_string(),
+                path: PayloadFile(path.clone()),
+            }));
+            self.count = Some(Count::Counting(path));
+        }
+    }
+
+    /// The core's count of payload file `path` (another file's is
+    /// ignored); a Start… that waits for it opens its dialog, or says why
+    /// it can't.
+    pub fn on_file_counted(&mut self, path: &PayloadFile, result: &Result<usize, String>) {
+        if !matches!(&self.count, Some(Count::Counting(p)) if *p == path.0) {
+            return;
+        }
+        self.count = Some(Count::Counted(path.0.clone(), result.clone()));
+        let Some((plan, host)) = self.after_count.take() else {
+            return;
+        };
+        if plan.payloads != Payloads::File(path.0.clone()) {
+            return;
+        }
+        let requests = match result {
+            Ok(n) => request_count(&plan, *n),
+            Err(why) => {
+                self.problem = Some(plain(why));
+                return;
+            }
+        };
+        if requests > MAX_REQUESTS {
+            self.problem = Some(format!(
+                "The run would send {requests} requests; at most 10 000 are allowed"
+            ));
+            return;
+        }
+        if requests == 0 {
+            self.problem = Some("The run would send no request".into());
+            return;
+        }
+        self.open_dialog(plan, host, requests);
+    }
+
+    fn open_dialog(&mut self, plan: IntruderPlan, host: String, requests: usize) {
+        self.consent = Some(Consent {
+            line: consent_line(requests, &host, plan.rate),
+            host,
+            ticked: false,
+            plan,
+            requests,
+        });
     }
 
     /// The payloads as set.
@@ -440,9 +529,11 @@ impl Intruder {
     }
 
     /// Start…: checks the plan and opens a fresh dialog (box clear), or
-    /// says why it can't run.
+    /// says why it can't run. A payload file is counted first (again), so
+    /// the dialog names the exact count.
     fn ask(&mut self, target: &str, head: &str, body: &str) {
         self.consent = None;
+        self.after_count = None;
         self.problem = None;
         if self.source == Source::File && self.file.is_none() {
             self.problem = Some("Choose a payload file first".into());
@@ -465,17 +556,12 @@ impl Intruder {
                 return;
             }
         };
-        // A check before asking; the core checks again with the answer.
-        let assumed = IntruderConsent {
-            hosts: vec![host.clone()],
-            owner_confirmed: true,
-        };
-        if let Err(why) = check_plan(&plan, &assumed) {
-            self.problem = Some(plain(&why));
-            return;
-        }
         let requests = match &plan.payloads {
-            Payloads::File(_) => None,
+            Payloads::File(path) => {
+                // Checked by the core when counted and again at Start.
+                self.count = Some(Count::Wanted(path.clone()));
+                None
+            }
             p => match load_payloads(p) {
                 Ok(list) => Some(request_count(&plan, list.len())),
                 Err(why) => {
@@ -484,12 +570,21 @@ impl Intruder {
                 }
             },
         };
-        self.consent = Some(Consent {
-            line: consent_line(requests, &host, plan.rate),
-            host,
-            ticked: false,
-            plan,
-        });
+        // A check before asking; the core checks again with the answer.
+        let assumed = IntruderConsent {
+            hosts: vec![host.clone()],
+            owner_confirmed: true,
+            expected_requests: requests.unwrap_or_default(),
+        };
+        if let Err(why) = check_plan(&plan, &assumed) {
+            self.problem = Some(plain(&why));
+            self.count = None;
+            return;
+        }
+        match requests {
+            Some(n) => self.open_dialog(plan, host, n),
+            None => self.after_count = Some((plan, host)),
+        }
     }
 
     /// The dialog's Start: the run starts with what the dialog named, and
@@ -517,6 +612,7 @@ impl Intruder {
             consent: IntruderConsent {
                 hosts: vec![c.host],
                 owner_confirmed: c.ticked,
+                expected_requests: c.requests,
             },
         }));
     }
@@ -583,8 +679,9 @@ impl Intruder {
         let mut back = false;
         let mut add = false;
         let mut clear = false;
+        let running = self.running();
         ui.horizontal_wrapped(|ui| {
-            if ui.button(BACK).clicked() {
+            if ui.add_enabled(!running, Button::new(BACK)).clicked() {
                 back = true;
             }
             if ui
@@ -627,6 +724,14 @@ impl Intruder {
             if let Some(b) = &mut editor.body {
                 *b = without_marks(b);
             }
+        }
+        if running {
+            muted(ui, "Stop the run to go back to the Repeater.");
+        }
+        if back {
+            // Nothing asked is kept.
+            self.consent = None;
+            self.after_count = None;
         }
         back
     }
@@ -675,8 +780,9 @@ impl Intruder {
         out: &mut Vec<Command>,
     ) {
         let p = theme::palette_of(ui);
+        self.send_count(window, out);
         self.settings_ui(ui, (window, tab));
-        let can_start = !self.running() && !other_runs && self.consent.is_none();
+        let can_start = !self.running() && !other_runs && !self.asking() && !self.counting();
         let mut ask = false;
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -686,18 +792,25 @@ impl Intruder {
             {
                 ask = true;
             }
-            if other_runs && !self.running() {
+            if other_runs && !self.running() && !self.asking() {
                 muted(ui, OTHER_TAB_RUNS);
             }
         });
         if ask {
             let (target, head, body) = request;
             self.ask(target, head, body);
+            self.send_count(window, out);
+        }
+        if self.after_count.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, COUNTING);
+            });
         }
         if let Some(why) = &self.problem {
             ui.add(Label::new(RichText::new(why.as_str()).color(p.bad_text)).wrap());
         }
-        self.consent_ui(ui, window, out);
+        self.consent_ui(ui, window, other_runs, out);
         self.run_line_ui(ui, window, out);
         self.results_ui(ui, (window, tab));
     }
@@ -705,7 +818,9 @@ impl Intruder {
     /// Attack type, payloads, rate and sends at once (fixed while a run
     /// is on).
     fn settings_ui(&mut self, ui: &mut Ui, (window, tab): (&str, u64)) {
-        let off = self.running();
+        // Fixed while a run is on or the dialog asks (the dialog names
+        // them).
+        let off = self.running() || self.asking();
         ui.add_enabled_ui(!off, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Attack");
@@ -760,6 +875,16 @@ impl Intruder {
                             }
                             None => muted(ui, "No file chosen"),
                         }
+                        match &self.count {
+                            Some(Count::Wanted(_) | Count::Counting(_)) => muted(ui, COUNTING),
+                            Some(Count::Counted(_, Ok(1))) => muted(ui, "1 payload"),
+                            Some(Count::Counted(_, Ok(n))) => muted(ui, format!("{n} payloads")),
+                            Some(Count::Counted(_, Err(why))) => {
+                                let p = theme::palette_of(ui);
+                                ui.label(RichText::new(plain(why)).color(p.bad_text));
+                            }
+                            None => {}
+                        }
                     });
                 }
             }
@@ -777,7 +902,7 @@ impl Intruder {
     }
 
     /// The consent dialog, while it asks.
-    fn consent_ui(&mut self, ui: &mut Ui, window: &str, out: &mut Vec<Command>) {
+    fn consent_ui(&mut self, ui: &mut Ui, window: &str, other_runs: bool, out: &mut Vec<Command>) {
         let Some(c) = &mut self.consent else {
             return;
         };
@@ -794,21 +919,23 @@ impl Intruder {
                 ui.add(Label::new(RichText::new(CONSENT_NOTE).color(p.warn_text)).wrap());
                 ui.checkbox(&mut c.ticked, CONSENT_BOX);
                 ui.horizontal_wrapped(|ui| {
-                    if primary_button(ui, c.ticked, START)
-                        .on_disabled_hover_text("Tick the box first")
-                        .clicked()
-                    {
+                    if primary_button(ui, c.ticked && !other_runs, START).clicked() {
                         answer = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
                         answer = Some(false);
                     }
+                    if other_runs {
+                        ui.label(RichText::new(OTHER_TAB_RUNS).color(p.warn_text));
+                    } else if !c.ticked {
+                        muted(ui, "Tick the box to start.");
+                    }
                 });
             });
         match answer {
-            Some(true) => self.start(window, out),
+            Some(true) if !other_runs => self.start(window, out),
             Some(false) => self.consent = None,
-            None => {}
+            _ => {}
         }
     }
 
@@ -883,10 +1010,12 @@ impl Intruder {
             if ui
                 .add_enabled(r.picked.is_some(), Button::new(SEND_ROW))
                 .on_hover_text("Open the picked result's request in a new Repeater tab")
-                .on_disabled_hover_text("Pick a result first")
                 .clicked()
             {
                 send = true;
+            }
+            if r.picked.is_none() {
+                muted(ui, "Pick a result to see it or send it to the Repeater.");
             }
             muted(ui, format!("{} results", r.rows.len()));
         });
@@ -1447,8 +1576,7 @@ mod tests {
         v.on_event("dev", &progress(5, rows, 2, 6, false));
         // The row is picked, then sent.
         click(&ctx, &mut v, "b");
-        let (_, drawn) = click(&ctx, &mut v, SEND_ROW);
-        assert!(has(&drawn, SEND_ROW) || v.tab_count() == 2);
+        click(&ctx, &mut v, SEND_ROW);
         assert_eq!(v.tab_count(), 2);
         let t = v.open_tab().unwrap();
         assert!(!t.attacking, "the new tab is a Repeater tab");
@@ -1458,5 +1586,173 @@ mod tests {
             "GET /items?id=42 HTTP/1.1\r\nHost: api.test\r\n"
         );
         assert_eq!(t.editor.body.as_deref(), Some("q=b"));
+    }
+
+    fn counted(path: &std::path::Path, result: Result<usize, String>) -> Event {
+        Event::IntruderFileCounted {
+            window: "dev".into(),
+            path: aemu_core::PayloadFile(path.to_path_buf()),
+            result,
+        }
+    }
+
+    #[test]
+    fn file_payload_consent_names_the_counted_requests() {
+        let ctx = egui::Context::default();
+        let mut v = attack_view(&ctx);
+        let tab = v.open_tab().unwrap().id;
+        let path = std::path::PathBuf::from("/data/payloads.txt");
+        v.payload_file_chosen(tab, Some(path.clone()));
+        // Picking a file counts it.
+        let mut out = vec![];
+        one(&ctx, &mut v, vec![], &mut out);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Intruder(IntruderCommand::CountFile { window, path: p })]
+                    if window == "dev" && p.0 == path
+            ),
+            "{out:?}"
+        );
+        let drawn = draw(&ctx, &mut v);
+        assert!(has(&drawn, COUNTING), "{drawn:?}");
+        v.on_event("dev", &counted(&path, Ok(7)));
+        assert!(has(&draw(&ctx, &mut v), "7 payloads"));
+        // Start… counts again and asks only when the count is known.
+        let (out, drawn) = click(&ctx, &mut v, START_ASK);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Intruder(IntruderCommand::CountFile { .. })]
+            ),
+            "{out:?}"
+        );
+        assert!(has(&drawn, COUNTING), "{drawn:?}");
+        assert!(!has(&drawn, CONSENT_BOX), "no dialog before the count");
+        // Another file's answer isn't this one's.
+        v.on_event("dev", &counted(std::path::Path::new("/other"), Ok(1)));
+        assert!(!has(&draw(&ctx, &mut v), CONSENT_BOX));
+        v.on_event("dev", &counted(&path, Ok(3)));
+        let drawn = draw(&ctx, &mut v);
+        assert!(
+            has(&drawn, "Send 3 requests to api.test:443 at 2 per second."),
+            "{drawn:?}"
+        );
+        let Command::Intruder(IntruderCommand::Start { consent, plan, .. }) = confirm(&ctx, &mut v)
+        else {
+            panic!()
+        };
+        assert_eq!(consent.expected_requests, 3);
+        assert_eq!(plan.payloads, aemu_core::Payloads::File(path.clone()));
+        // A file that can't be used says why, with no dialog.
+        v.on_event("dev", &progress(2, vec![], 3, 3, true));
+        click(&ctx, &mut v, START_ASK);
+        v.on_event(
+            "dev",
+            &counted(&path, Err("The payload file is larger than 1 MiB".into())),
+        );
+        let drawn = draw(&ctx, &mut v);
+        assert!(!has(&drawn, CONSENT_BOX));
+        assert!(
+            drawn
+                .iter()
+                .any(|(t, _)| t.contains("The payload file is larger than 1 MiB")),
+            "{drawn:?}"
+        );
+    }
+
+    /// Two tabs in Intruder mode; the first one's run started (as run
+    /// `run`), the second open.
+    fn two_tabs(ctx: &egui::Context, run: u64) -> (RepeaterView, u64, u64) {
+        let mut v = attack_view(ctx);
+        let a = v.open_tab().unwrap().id;
+        click(ctx, &mut v, START_ASK);
+        confirm(ctx, &mut v);
+        v.on_event("dev", &progress(run, vec![], 0, 3, false));
+        v.new_tab().unwrap();
+        let t = v.open_tab_mut().unwrap();
+        t.target = TARGET.into();
+        t.editor.head = HEAD.into();
+        let b = t.id;
+        click(ctx, &mut v, ATTACK);
+        v.open_tab_mut().unwrap().intruder.list = "x\n".into();
+        (v, a, b)
+    }
+
+    #[test]
+    fn second_tab_cannot_start_while_another_runs() {
+        let ctx = egui::Context::default();
+        // A dialog left open in the second tab before the first one ran.
+        let mut v = attack_view(&ctx);
+        v.new_tab().unwrap();
+        let t = v.open_tab_mut().unwrap();
+        t.target = TARGET.into();
+        t.editor.head = HEAD.into();
+        click(&ctx, &mut v, ATTACK);
+        v.open_tab_mut().unwrap().intruder.list = "x\n".into();
+        click(&ctx, &mut v, START_ASK);
+        click(&ctx, &mut v, CONSENT_BOX);
+        // The first tab starts a run.
+        v.show_tab(0);
+        click(&ctx, &mut v, START_ASK);
+        confirm(&ctx, &mut v);
+        // Back in the second tab, its Start is off, with the reason shown.
+        v.show_tab(1);
+        let drawn = draw(&ctx, &mut v);
+        assert!(has(&drawn, OTHER_TAB_RUNS), "{drawn:?}");
+        let (out, _) = click(&ctx, &mut v, START);
+        assert!(out.is_empty(), "{out:?}");
+        // And Start… too.
+        click(&ctx, &mut v, "Cancel");
+        let (out, drawn) = click(&ctx, &mut v, START_ASK);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(!has(&drawn, CONSENT_BOX), "{drawn:?}");
+        assert!(has(&drawn, OTHER_TAB_RUNS), "{drawn:?}");
+        // No Stop here: the run is the first tab's.
+        assert!(!has(&drawn, "Stop"), "{drawn:?}");
+    }
+
+    #[test]
+    fn progress_goes_only_to_the_owning_tab() {
+        let ctx = egui::Context::default();
+        let (mut v, a, b) = two_tabs(&ctx, 5);
+        v.on_event("dev", &progress(5, vec![row(0, "a", 200, 1)], 1, 3, false));
+        assert_eq!(v.tab(a).unwrap().intruder.progress(), Some((1, 3)));
+        assert_eq!(v.tab(b).unwrap().intruder.progress(), None);
+        // A refusal or a new run's event doesn't reach the other tab either.
+        v.on_event("dev", &progress(0, vec![], 0, 0, true));
+        v.on_event("dev", &progress(6, vec![], 2, 9, false));
+        assert_eq!(v.tab(b).unwrap().intruder.progress(), None);
+        // The run ends; the second tab starts the next one.
+        v.on_event("dev", &progress(5, vec![], 3, 3, true));
+        click(&ctx, &mut v, START_ASK);
+        confirm(&ctx, &mut v);
+        // A late event of the old run goes nowhere; the new run's to b.
+        v.on_event("dev", &progress(5, vec![], 1, 3, false));
+        assert_eq!(v.tab(b).unwrap().intruder.progress(), Some((0, 0)));
+        assert_eq!(v.tab(a).unwrap().intruder.progress(), Some((3, 3)));
+        v.on_event("dev", &progress(7, vec![], 1, 1, false));
+        assert_eq!(v.tab(b).unwrap().intruder.progress(), Some((1, 1)));
+        assert_eq!(v.tab(a).unwrap().intruder.progress(), Some((3, 3)));
+    }
+
+    #[test]
+    fn closing_the_owning_tab_stops_the_run() {
+        let ctx = egui::Context::default();
+        let (mut v, a, _) = two_tabs(&ctx, 5);
+        let mut out = vec![];
+        v.close_tab(a, "dev", &mut out);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Intruder(IntruderCommand::Stop { window })] if window == "dev"
+            ),
+            "{out:?}"
+        );
+        // The remaining tab may start now.
+        let (out, drawn) = click(&ctx, &mut v, START_ASK);
+        assert!(out.is_empty());
+        assert!(has(&drawn, CONSENT_BOX), "{drawn:?}");
+        assert!(!has(&drawn, OTHER_TAB_RUNS), "{drawn:?}");
     }
 }

@@ -619,16 +619,16 @@ request goes).
 | Setting | Default | What it does |
 |---|---|---|
 | Attack | Sniper | **Sniper**: one position at a time (each payload in position 1, then in position 2, …; the other positions keep their text), so positions × payloads requests. **Battering ram**: the same payload everywhere, one request per payload |
-| Payloads | List | **List**: one payload per line (blank lines skipped). **Numbers**: from, to and step (1 to 10 by 1). **File**: **Load file…** picks a text file of at most 1 MiB, one payload per line, read when the run starts. At most 10,000 payloads of at most 4,096 characters |
+| Payloads | List | **List**: one payload per line (blank lines skipped). **Numbers**: from, to and step (1 to 10 by 1). **File**: **Load file…** picks a text file of at most 1 MiB, one payload per line; the app counts its payloads ("Counting…", then "N payloads") and reads it again when the run starts. At most 10,000 payloads of at most 4,096 characters |
 | Rate | 2 per second | Requests per second, 1 to 10 |
 | At once | 1 | Requests in flight at once, 1 to 4 |
 
 **Start…** checks the plan (a problem shows under it) and asks, every run, in a dialog that names the
 target's `host:port` from the Target field, the request count and the rate ("Send 6 requests to
-api.example.com:443 at 2 per second."; for a file, "up to 10000"), with the box **I own this system or
+api.example.com:443 at 2 per second."; a payload file is counted again first, and the dialog opens once the count is known), with the box **I own this system or
 have permission to test it**; **Start** stays off until it is ticked, and **Cancel** closes it.
 Nothing is remembered: the next run asks again with the box clear, and the core refuses a run whose
-confirmed host isn't exactly the target. While it runs, a coloured line says "Intruder is sending to
+confirmed host isn't exactly the target, or whose request count isn't the one named ("The payload file changed; check the count and start again."). The settings and the request are fixed while the dialog is open. While it runs, a coloured line says "Intruder is sending to
 <host:port> · 120 of 400" with **Stop**; afterwards it says how it ended ("Finished", "Stopped", "The
 target stopped answering" after 20 errors in a row, or "Not started: <reason>"). The results table
 has #, Payload, Status (or Error, Not sent), Length, ms and Anomaly; click a title to sort (rows are
@@ -639,7 +639,7 @@ time over three times the median, +1 for an error. Click a row to see its first 
 request, with its payload filled in, in a new Repeater tab. A payload with a line break or another
 control character in the head is never sent ("Not sent: invalid header").
 
-Limits: at most 10,000 requests per run, one run per window and two in the whole app, 15 s per
+Limits: at most 10,000 requests per run, one run per window (the tab that started it shows its line and **Stop**; the window's other tabs say "Another tab in this window is running Intruder." and can't start one; closing that tab stops the run, and **Back to Repeater** waits until the run ends) and two in the whole app, 15 s per
 request; a tab keeps at most 16 MiB of previews (later rows keep none). Requests go through the
 proxy's own connection code (the same refused hosts, upstream proxy and certificate checks as the
 Repeater) and are **not** recorded as flows. Intruder-lite doesn't do cluster-bomb or pitchfork

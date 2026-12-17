@@ -73,6 +73,12 @@ pub const TARGET_STOPPED: &str = "The target stopped answering";
 pub const RUN_STOPPED: &str = "Stopped";
 /// The first response body bytes a result keeps.
 pub const PREVIEW_BYTES: usize = 4096;
+/// Why a run stops when its payload file no longer gives the count the
+/// user confirmed.
+pub const FILE_CHANGED: &str = "The payload file changed; check the count and start again.";
+/// Why a run is refused when its list or numbers don't give the count the
+/// user confirmed.
+pub const COUNT_CHANGED: &str = "The request count changed; check it and start again.";
 /// One send's timeout.
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often a run reports progress at most.
@@ -147,12 +153,14 @@ impl fmt::Debug for IntruderPlan {
 }
 
 /// What the user confirmed for this run: the hosts named in the dialog
-/// (`host:port`, an IPv6 address in brackets) and the "I own this system
-/// or have permission to test it" box.
+/// (`host:port`, an IPv6 address in brackets), the request count it named
+/// (for a payload file, the count of [`count_payload_file`]) and the "I
+/// own this system or have permission to test it" box.
 #[derive(Clone, PartialEq, Eq)]
 pub struct IntruderConsent {
     pub hosts: Vec<String>,
     pub owner_confirmed: bool,
+    pub expected_requests: usize,
 }
 
 /// The number of hosts only.
@@ -161,6 +169,7 @@ impl fmt::Debug for IntruderConsent {
         f.debug_struct("IntruderConsent")
             .field("hosts", &format_args!("<{} hosts>", self.hosts.len()))
             .field("owner_confirmed", &self.owner_confirmed)
+            .field("expected_requests", &self.expected_requests)
             .finish()
     }
 }
@@ -197,10 +206,22 @@ impl fmt::Debug for ResultRow {
     }
 }
 
+/// A payload file's path. Its `Debug` shows the length only (a file name
+/// can say what is tested).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PayloadFile(pub PathBuf);
+
+impl fmt::Debug for PayloadFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes path>", self.0.as_os_str().len())
+    }
+}
+
 /// An Intruder command (`Command::Intruder`); `window` is the device
 /// window's AVD id. A start is answered with `Event::IntruderProgress`
 /// events (a refused one with a single `done` event of run 0 saying why);
-/// a stop ends the window's run with a last event saying "Stopped".
+/// a stop ends the window's run with a last event saying "Stopped"; a
+/// count is answered with `Event::IntruderFileCounted`.
 #[derive(Debug, Clone)]
 pub enum IntruderCommand {
     Start {
@@ -210,6 +231,12 @@ pub enum IntruderCommand {
     },
     Stop {
         window: String,
+    },
+    /// Counts the payloads of a file (the run's checks and line rules), so
+    /// the consent dialog can name the exact request count.
+    CountFile {
+        window: String,
+        path: PayloadFile,
     },
 }
 
@@ -358,10 +385,18 @@ pub fn check_plan(plan: &IntruderPlan, consent: &IntruderConsent) -> Result<Send
         Payloads::Numbers { from, to, step } => Some(numbers_count(*from, *to, *step)?),
         Payloads::File(_) => None,
     };
-    if let Some(count) = known {
-        check_count(plan, count)?;
+    if let Some(count) = known
+        && check_count(plan, count)? != consent.expected_requests
+    {
+        return Err(COUNT_CHANGED.into());
     }
     Ok(target)
+}
+
+/// The payloads in file `path`, read and checked as a run reads it
+/// (blocking).
+pub fn count_payload_file(path: &Path) -> Result<usize, String> {
+    read_payload_file(path).map(|l| l.len())
 }
 
 /// The run's request count, or why it is too many.
@@ -593,6 +628,8 @@ struct Job {
     run: u64,
     target: SendTarget,
     plan: IntruderPlan,
+    /// The request count the user confirmed.
+    expected: usize,
     send: SendFn,
     emit: Emit,
     stop: CancellationToken,
@@ -695,6 +732,14 @@ impl Job {
             Ok(n) => n,
             Err(why) => return (Vec::new(), 0, 0, Some(why)),
         };
+        // A file read now must give what the dialog named.
+        if total != self.expected {
+            let why = match self.plan.payloads {
+                Payloads::File(_) => FILE_CHANGED,
+                _ => COUNT_CHANGED,
+            };
+            return (Vec::new(), 0, total, Some(why.into()));
+        }
         let (in_head, _) = position_counts(&self.plan.head, &self.plan.body);
         let rate = clamp_rate(self.plan.rate);
         let concurrency = clamp_concurrency(self.plan.concurrency) as usize;
@@ -898,6 +943,7 @@ impl Intruders {
             run,
             target,
             plan,
+            expected: consent.expected_requests,
             send,
             emit,
             stop: stop.clone(),
@@ -1021,6 +1067,22 @@ pub(crate) fn handle(core: &SharedCore, cmd: IntruderCommand) {
             }
         }
         IntruderCommand::Stop { window } => core.proxy.intruders.stop(&window),
+        IntruderCommand::CountFile { window, path } => {
+            let weak = Arc::downgrade(core);
+            tokio::spawn(async move {
+                let p = path.0.clone();
+                let result = tokio::task::spawn_blocking(move || count_payload_file(&p))
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()));
+                if let Some(core) = weak.upgrade() {
+                    core.emit(Event::IntruderFileCounted {
+                        window,
+                        path,
+                        result,
+                    });
+                }
+            });
+        }
     }
 }
 
@@ -1060,6 +1122,17 @@ mod tests {
         IntruderConsent {
             hosts: hosts.iter().map(|s| (*s).to_owned()).collect(),
             owner_confirmed: true,
+            expected_requests: 0,
+        }
+    }
+
+    /// The consent for `p` as the dialog would give it: the hosts and the
+    /// request count the plan makes now (0 when it can't be made).
+    fn consent_for(p: &IntruderPlan, hosts: &[&str]) -> IntruderConsent {
+        let expected = load_payloads(&p.payloads).map_or(0, |l| request_count(p, l.len()));
+        IntruderConsent {
+            expected_requests: expected,
+            ..consent(hosts)
         }
     }
 
@@ -1088,11 +1161,11 @@ mod tests {
     fn positions_in_the_target_are_impossible() {
         let mut p = plan(HEAD, "", Attack::Sniper, list(&["1"]));
         p.target = "https://§api.test§:8443".into();
-        let why = check_plan(&p, &consent(&[HOST_PORT])).unwrap_err();
+        let why = check_plan(&p, &consent_for(&p, &[HOST_PORT])).unwrap_err();
         assert!(why.contains("Target"), "{why}");
         // A plan without any position is refused too.
         let p = plan("GET / HTTP/1.1\r\n", "", Attack::Sniper, list(&["1"]));
-        let why = check_plan(&p, &consent(&[HOST_PORT])).unwrap_err();
+        let why = check_plan(&p, &consent_for(&p, &[HOST_PORT])).unwrap_err();
         assert!(why.contains("position"), "{why}");
         // Head and body positions together at most MAX_POSITIONS.
         let p = plan(
@@ -1101,14 +1174,14 @@ mod tests {
             Attack::Sniper,
             list(&["1"]),
         );
-        assert!(check_plan(&p, &consent(&[HOST_PORT])).is_err());
+        assert!(check_plan(&p, &consent_for(&p, &[HOST_PORT])).is_err());
     }
 
     #[test]
     fn sniper_count_is_positions_times_payloads() {
         let p = plan(HEAD, "id=§c§", Attack::Sniper, list(&["1", "2", "3", "4"]));
         assert_eq!(request_count(&p, 4), 12);
-        assert!(check_plan(&p, &consent(&[HOST_PORT])).is_ok());
+        assert!(check_plan(&p, &consent_for(&p, &[HOST_PORT])).is_ok());
     }
 
     #[test]
@@ -1155,24 +1228,30 @@ mod tests {
             &[HOST_PORT, "evil.test:1"][..],
             &[HOST_PORT, HOST_PORT][..],
         ] {
-            let why = check_plan(&p, &consent(hosts)).unwrap_err();
+            let why = check_plan(&p, &consent_for(&p, hosts)).unwrap_err();
             assert!(why.contains(HOST_PORT), "{hosts:?}: {why}");
         }
-        let t = check_plan(&p, &consent(&[HOST_PORT])).expect("confirmed");
+        let t = check_plan(&p, &consent_for(&p, &[HOST_PORT])).expect("confirmed");
         assert_eq!(t.host, "api.test");
         assert_eq!(t.port, 8443);
         assert_eq!(host_port(&t), HOST_PORT);
         // IPv6 targets are named with brackets.
         let mut p6 = p.clone();
         p6.target = "http://[::1]:8080".into();
-        assert!(check_plan(&p6, &consent(&["[::1]:8080"])).is_ok());
-        assert!(check_plan(&p6, &consent(&["::1:8080"])).is_err());
+        assert!(check_plan(&p6, &consent_for(&p6, &["[::1]:8080"])).is_ok());
+        assert!(check_plan(&p6, &consent_for(&p6, &["::1:8080"])).is_err());
         // The core refuses the run itself, before anything is sent.
         let reps: Arc<Intruders> = Arc::default();
         let (send, sends) = counting_sender(ok_answer);
         let (emit, _events) = collector();
         let why = reps
-            .start("w", p, &consent(&["evil.test:8443"]), send, emit)
+            .start(
+                "w",
+                p.clone(),
+                &consent_for(&p, &["evil.test:8443"]),
+                send,
+                emit,
+            )
             .unwrap_err();
         assert!(why.contains(HOST_PORT), "{why}");
         assert_eq!(sends.load(Ordering::SeqCst), 0);
@@ -1185,6 +1264,7 @@ mod tests {
         let c = IntruderConsent {
             hosts: vec![HOST_PORT.into()],
             owner_confirmed: false,
+            expected_requests: 1,
         };
         let why = check_plan(&p, &c).unwrap_err();
         assert!(why.contains("permission"), "{why}");
@@ -1202,7 +1282,7 @@ mod tests {
                 step: 0,
             },
         );
-        let why = check_plan(&p, &consent(&[HOST_PORT])).unwrap_err();
+        let why = check_plan(&p, &consent_for(&p, &[HOST_PORT])).unwrap_err();
         assert!(why.contains("step"), "{why}");
         let nums = |from, to, step| load_payloads(&Payloads::Numbers { from, to, step });
         assert_eq!(nums(1, 5, 2).unwrap(), ["1", "3", "5"]);
@@ -1218,12 +1298,12 @@ mod tests {
     #[test]
     fn over_10000_requests_is_refused() {
         let ok = plan(HEAD, "", Attack::Sniper, many(5000));
-        assert!(check_plan(&ok, &consent(&[HOST_PORT])).is_ok());
+        assert!(check_plan(&ok, &consent_for(&ok, &[HOST_PORT])).is_ok());
         let p = plan(HEAD, "", Attack::Sniper, many(5001));
-        let why = check_plan(&p, &consent(&[HOST_PORT])).unwrap_err();
+        let why = check_plan(&p, &consent_for(&p, &[HOST_PORT])).unwrap_err();
         assert!(why.contains("10 000") || why.contains("10000"), "{why}");
         let p = plan(HEAD, "", Attack::BatteringRam, many(MAX_PAYLOADS + 1));
-        assert!(check_plan(&p, &consent(&[HOST_PORT])).is_err());
+        assert!(check_plan(&p, &consent_for(&p, &[HOST_PORT])).is_err());
         let p = plan(
             HEAD,
             "",
@@ -1234,13 +1314,13 @@ mod tests {
                 step: 1,
             },
         );
-        assert!(check_plan(&p, &consent(&[HOST_PORT])).is_err());
+        assert!(check_plan(&p, &consent_for(&p, &[HOST_PORT])).is_err());
         // Empty lists and over-long payloads too.
         let p = plan(HEAD, "", Attack::Sniper, list(&[]));
-        assert!(check_plan(&p, &consent(&[HOST_PORT])).is_err());
+        assert!(check_plan(&p, &consent_for(&p, &[HOST_PORT])).is_err());
         let long = "x".repeat(MAX_PAYLOAD_CHARS + 1);
         let p = plan(HEAD, "", Attack::Sniper, list(&[&long]));
-        assert!(check_plan(&p, &consent(&[HOST_PORT])).is_err());
+        assert!(check_plan(&p, &consent_for(&p, &[HOST_PORT])).is_err());
     }
 
     #[test]
@@ -1298,7 +1378,7 @@ mod tests {
         let mut p = plan(HEAD, "", Attack::BatteringRam, many(12));
         p.rate = 50;
         p.concurrency = 9;
-        reps.start("w", p, &consent(&[HOST_PORT]), send, emit)
+        reps.start("w", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("started");
         let last = until_done(&events).await;
         assert_eq!(last.sent, 12);
@@ -1419,7 +1499,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         let p = plan(HEAD, "", Attack::BatteringRam, many(20));
         let run = reps
-            .start("w", p, &consent(&[HOST_PORT]), send, emit)
+            .start("w", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("started");
         let last = until_done(&events).await;
         assert_eq!(last.run, run);
@@ -1469,7 +1549,7 @@ mod tests {
         let (emit, events) = collector();
         let mut p = plan(HEAD, "", Attack::BatteringRam, many(100));
         p.rate = MAX_RATE;
-        reps.start("w", p, &consent(&[HOST_PORT]), send, emit)
+        reps.start("w", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("started");
         let last = until_done(&events).await;
         assert_eq!(last.stopped.as_deref(), Some(TARGET_STOPPED));
@@ -1493,7 +1573,7 @@ mod tests {
         let (emit, events) = collector();
         let mut p = plan(HEAD, "", Attack::BatteringRam, many(40));
         p.rate = MAX_RATE;
-        reps.start("w", p, &consent(&[HOST_PORT]), send, emit)
+        reps.start("w", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("started");
         let last = until_done(&events).await;
         assert_eq!(last.stopped, None);
@@ -1517,7 +1597,7 @@ mod tests {
         let (emit, events) = collector();
         let mut p = plan(HEAD, "", Attack::BatteringRam, many(50));
         p.rate = MAX_RATE;
-        reps.start("w", p, &consent(&[HOST_PORT]), send, emit)
+        reps.start("w", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("started");
         let last = until_done(&events).await;
         assert_eq!(
@@ -1578,7 +1658,7 @@ mod tests {
             reps.start(
                 w,
                 p.clone(),
-                &consent(&[HOST_PORT]),
+                &consent_for(&p, &[HOST_PORT]),
                 send,
                 Arc::clone(&emit),
             )
@@ -1589,7 +1669,7 @@ mod tests {
             .start(
                 "c",
                 p.clone(),
-                &consent(&[HOST_PORT]),
+                &consent_for(&p, &[HOST_PORT]),
                 send,
                 Arc::clone(&emit),
             )
@@ -1601,7 +1681,7 @@ mod tests {
             .start(
                 "a",
                 p.clone(),
-                &consent(&[HOST_PORT]),
+                &consent_for(&p, &[HOST_PORT]),
                 send,
                 Arc::clone(&emit),
             )
@@ -1611,7 +1691,7 @@ mod tests {
         // A slot frees when a run stops.
         reps.stop("a");
         let (send, _, _) = held_sender();
-        reps.start("c", p, &consent(&[HOST_PORT]), send, emit)
+        reps.start("c", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("after a stop");
         reps.quit().await;
     }
@@ -1623,7 +1703,7 @@ mod tests {
         // Stop: the send in flight ends and the run says it stopped.
         let (send, started, dropped) = held_sender();
         let (emit, events) = collector();
-        reps.start("a", p.clone(), &consent(&[HOST_PORT]), send, emit)
+        reps.start("a", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("started");
         until("the first send", || started.load(Ordering::SeqCst) == 1).await;
         reps.stop("a");
@@ -1636,7 +1716,7 @@ mod tests {
         // Window close: the run ends without a word.
         let (send, started, dropped) = held_sender();
         let (emit, events) = collector();
-        reps.start("b", p, &consent(&[HOST_PORT]), send, emit)
+        reps.start("b", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("started");
         until("the first send", || started.load(Ordering::SeqCst) == 1).await;
         reps.close("b");
@@ -1659,7 +1739,7 @@ mod tests {
             reps.start(
                 w,
                 p.clone(),
-                &consent(&[HOST_PORT]),
+                &consent_for(&p, &[HOST_PORT]),
                 send,
                 Arc::clone(&emit),
             )
@@ -1672,7 +1752,7 @@ mod tests {
         assert!(flags.iter().all(|f| f.load(Ordering::SeqCst)));
         let (send, _, _) = held_sender();
         assert!(
-            reps.start("c", p, &consent(&[HOST_PORT]), send, emit)
+            reps.start("c", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
                 .is_err()
         );
     }
@@ -1690,7 +1770,7 @@ mod tests {
         reps.start(
             "w",
             p.clone(),
-            &consent(&[HOST_PORT]),
+            &consent_for(&p, &[HOST_PORT]),
             send,
             Arc::clone(&emit),
         )
@@ -1704,11 +1784,46 @@ mod tests {
         p.payloads = Payloads::File(big);
         let (send, count) = counting_sender(ok_answer);
         let (emit, events) = collector();
-        reps.start("w", p, &consent(&[HOST_PORT]), send, emit)
+        reps.start("w", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("started");
         let last = until_done(&events).await;
         assert!(last.stopped.as_deref().unwrap().contains("1 MiB"));
         assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn changed_payload_file_is_refused_at_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("p.txt");
+        std::fs::write(&file, "a\nb\nc\n").unwrap();
+        // The count the dialog named: 3 payloads, Battering ram.
+        assert_eq!(count_payload_file(&file), Ok(3));
+        let p = plan(HEAD, "", Attack::BatteringRam, Payloads::File(file.clone()));
+        let c = consent_for(&p, &[HOST_PORT]);
+        assert_eq!(c.expected_requests, 3);
+        // The file changes before the run reads it.
+        std::fs::write(&file, "a\nb\nc\nd\n").unwrap();
+        let reps: Arc<Intruders> = Arc::default();
+        let (send, count) = counting_sender(ok_answer);
+        let (emit, events) = collector();
+        reps.start("w", p, &c, send, emit).expect("started");
+        let last = until_done(&events).await;
+        assert_eq!(last.stopped.as_deref(), Some(FILE_CHANGED));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        // A list whose count isn't the confirmed one is refused up front.
+        let p = plan(HEAD, "", Attack::Sniper, list(&["1", "2"]));
+        let mut c = consent_for(&p, &[HOST_PORT]);
+        assert_eq!(c.expected_requests, 4);
+        assert!(check_plan(&p, &c).is_ok());
+        c.expected_requests = 3;
+        assert_eq!(check_plan(&p, &c).unwrap_err(), COUNT_CHANGED);
+        // Counting uses the run's rules: blank lines skipped, 1 MiB cap.
+        std::fs::write(&file, "x\r\n\r\ny\n").unwrap();
+        assert_eq!(count_payload_file(&file), Ok(2));
+        let big = tmp.path().join("big.txt");
+        std::fs::write(&big, vec![b'a'; 2 * 1024 * 1024]).unwrap();
+        assert!(count_payload_file(&big).unwrap_err().contains("1 MiB"));
+        assert!(count_payload_file(tmp.path()).is_err());
     }
 
     // --- A real run through the engine (a loopback test server) ---
@@ -1783,7 +1898,7 @@ mod tests {
         };
         let hp = format!("127.0.0.1:{port}");
         let reps: Arc<Intruders> = Arc::default();
-        reps.start("w", p, &consent(&[&hp]), send, emit)
+        reps.start("w", p.clone(), &consent_for(&p, &[&hp]), send, emit)
             .expect("started");
         let last = until_done(&events).await;
         assert_eq!((last.sent, last.total), (4, 4));
@@ -1836,7 +1951,7 @@ mod tests {
         let (emit, events) = collector();
         let mut p = plan(HEAD, "", Attack::BatteringRam, many(1));
         p.rate = MAX_RATE;
-        reps.start("w", p, &consent(&[HOST_PORT]), send, emit)
+        reps.start("w", p.clone(), &consent_for(&p, &[HOST_PORT]), send, emit)
             .expect("started");
         until_done(&events).await;
         let rows: Vec<ResultRow> = events
@@ -1921,6 +2036,17 @@ mod tests {
             consent: consent(&[]),
         };
         assert!(!format!("{file:?}").contains("hunter2"));
+        let count = IntruderCommand::CountFile {
+            window: "dev".into(),
+            path: PayloadFile("/Users/me/hunter2.txt".into()),
+        };
+        assert!(!format!("{count:?}").contains("hunter2"));
+        let counted = crate::Event::IntruderFileCounted {
+            window: "dev".into(),
+            path: PayloadFile("/Users/me/hunter2.txt".into()),
+            result: Ok(3),
+        };
+        assert!(!format!("{counted:?}").contains("hunter2"));
         let mut r = row(1, Some(200), 7, 3, false);
         r.payload = "hunter2".into();
         r.preview = b"hunter2".to_vec();

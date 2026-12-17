@@ -670,6 +670,9 @@ pub struct RepeaterView {
     /// The highest Intruder run number given to a tab (an older run's late
     /// events never go to a new run).
     runs_seen: u64,
+    /// The tab whose Intruder run is on: the window's only run (the core
+    /// keeps one per window). Its events go to it alone.
+    run_owner: Option<u64>,
     /// The payload file picker asked for.
     pick: Option<Pick>,
 }
@@ -683,6 +686,30 @@ impl RepeaterView {
     #[cfg(test)]
     pub fn open_tab(&self) -> Option<&RepeaterTab> {
         self.tabs.get(self.open)
+    }
+
+    #[cfg(test)]
+    pub fn tab(&self, id: u64) -> Option<&RepeaterTab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    #[cfg(test)]
+    pub fn show_tab(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            self.open = i;
+        }
+    }
+
+    /// Who owns the window's run: the tab running one (only one can).
+    fn sync_owner(&mut self) {
+        let running = |id: u64| self.tabs.iter().any(|t| t.id == id && t.intruder.running());
+        if !self.run_owner.is_some_and(running) {
+            self.run_owner = self
+                .tabs
+                .iter()
+                .find(|t| t.intruder.running())
+                .map(|t| t.id);
+        }
     }
 
     #[cfg(test)]
@@ -830,6 +857,7 @@ impl RepeaterView {
         self.tabs[i].cancel(window, out);
         self.tabs[i].intruder.stop(window, out);
         self.tabs.remove(i);
+        self.sync_owner();
         if self.open > i || self.open >= self.tabs.len() {
             self.open = self.open.saturating_sub(1);
         }
@@ -855,21 +883,29 @@ impl RepeaterView {
                     t.answer(*send_id, result);
                 }
             }
-            // A window runs one attack at a time: a run's events go to the
-            // tab that has its number, a new run's first event (or a
-            // refusal, run 0) to the tab that waits for one.
+            // A window runs one attack at a time, owned by the tab that
+            // started it: its events go to that tab alone (its run's
+            // number, or while it waits, a new run's first event or a
+            // refusal, run 0). An older run's late events go nowhere.
             Event::IntruderProgress { window, run, .. } if window == device => {
-                if let Some(t) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|t| *run != 0 && t.intruder.run_id() == Some(*run))
-                {
-                    t.intruder.on_progress(e);
-                } else if (*run == 0 || *run > self.runs_seen)
-                    && let Some(t) = self.tabs.iter_mut().find(|t| t.intruder.awaiting())
-                {
-                    self.runs_seen = self.runs_seen.max(*run);
-                    t.intruder.on_progress(e);
+                let owner = self.run_owner;
+                if let Some(t) = self.tabs.iter_mut().find(|t| Some(t.id) == owner) {
+                    if *run != 0 && t.intruder.run_id() == Some(*run) {
+                        t.intruder.on_progress(e);
+                    } else if t.intruder.awaiting() && (*run == 0 || *run > self.runs_seen) {
+                        self.runs_seen = self.runs_seen.max(*run);
+                        t.intruder.on_progress(e);
+                    }
+                }
+                self.sync_owner();
+            }
+            Event::IntruderFileCounted {
+                window,
+                path,
+                result,
+            } if window == device => {
+                for t in &mut self.tabs {
+                    t.intruder.on_file_counted(path, result);
                 }
             }
             _ => {}
@@ -890,14 +926,11 @@ impl RepeaterView {
             return;
         }
         let open = self.open;
-        let other_runs = self
-            .tabs
-            .iter()
-            .enumerate()
-            .any(|(i, t)| i != open && t.intruder.running());
+        let owner = self.run_owner;
         let Some(t) = self.tabs.get_mut(open) else {
             return;
         };
+        let other_runs = owner.is_some_and(|o| o != t.id);
         if let Some(parts) = tab_ui(ui, window, t, &mut self.sends, other_runs, out) {
             self.curl = Some(parts);
         }
@@ -906,6 +939,9 @@ impl RepeaterView {
         }
         if t.intruder.take_want_file() {
             self.pick = Some(Pick::PayloadFile { tab: t.id });
+        }
+        if t.intruder.running() && self.run_owner.is_none() {
+            self.run_owner = Some(t.id);
         }
         if let Some(request) = t.intruder.take_to_repeater() {
             let name = format!("{} · result", t.name);
@@ -1069,7 +1105,7 @@ fn tab_ui(
         ui.label("Target");
         let width = (ui.available_width() - 90.0).max(120.0);
         ui.add_enabled(
-            !t.busy,
+            !t.busy && !t.intruder.asking(),
             TextEdit::singleline(&mut t.target)
                 .id(ids.0)
                 .hint_text(TARGET_HINT)
@@ -1150,7 +1186,8 @@ fn tab_ui(
         .auto_shrink([false, true])
         .max_height(request_height)
         .show(ui, |ui| {
-            t.editor.head_ui(ui, ids.1, t.busy);
+            let locked = t.busy || t.intruder.asking();
+            t.editor.head_ui(ui, ids.1, locked);
             let hidden = invisible_count(&t.editor.head)
                 + t.editor.body.as_deref().map_or(0, invisible_count);
             if hidden > 0 {
@@ -1160,7 +1197,7 @@ fn tab_ui(
                         .small(),
                 );
             }
-            t.editor.body_ui(ui, ids.1, t.busy);
+            t.editor.body_ui(ui, ids.1, locked);
             if t.stored.is_some()
                 && ui
                     .add_enabled(!t.busy, Button::new("Use a text body instead"))

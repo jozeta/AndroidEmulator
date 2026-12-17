@@ -124,10 +124,11 @@ pub use intercept::InterceptCommand;
 pub use intruder::{
     Attack, DEFAULT_CONCURRENCY, DEFAULT_RATE, ERRORS_IN_A_ROW, IntruderCommand, IntruderConsent,
     IntruderPlan, MARK, MAX_CONCURRENCY, MAX_PAYLOAD_CHARS, MAX_PAYLOADS, MAX_POSITIONS, MAX_RATE,
-    MAX_REQUESTS, MAX_RUNS, PAYLOAD_FILE_MAX, PREVIEW_BYTES, Payloads, RUN_STOPPED, ResultRow,
-    TARGET_STOPPED, anomaly_scores, check_plan, clamp_concurrency, clamp_rate, expand, host_port,
-    load_payloads, positions, request_count,
+    MAX_REQUESTS, MAX_RUNS, PAYLOAD_FILE_MAX, PREVIEW_BYTES, PayloadFile, Payloads, RUN_STOPPED,
+    ResultRow, TARGET_STOPPED, anomaly_scores, check_plan, clamp_concurrency, clamp_rate,
+    count_payload_file, expand, host_port, load_payloads, positions, request_count,
 };
+pub use intruder::{COUNT_CHANGED, FILE_CHANGED};
 pub use logevents::{Annotation, Annotator, LineKind, PidTracker};
 pub use logquery::{
     IsKey, LOG_IS_VALUES, LOG_QUERY_KEYS, LineFacts, LogQuery, MAX_QUERY_CHARS, QueryError,
@@ -483,6 +484,13 @@ pub enum Event {
         total: usize,
         done: bool,
         stopped: Option<String>,
+    },
+    /// The answer to `IntruderCommand::CountFile`: the payloads in the
+    /// file, or why it can't be used.
+    IntruderFileCounted {
+        window: String,
+        path: PayloadFile,
+        result: Result<usize, String>,
     },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
