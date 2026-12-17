@@ -1,0 +1,946 @@
+//! Frida in the core: installs Frida's device binaries for a Research
+//! device through the component pipeline, pushes them to the device and
+//! verifies them, runs our `frida-server` (`aemu-fs`) on a random loopback
+//! port with a random token, checks its health, and stops it on every way
+//! out (the window closing, the device stopping or exiting, quit).
+//!
+//! Device work goes through `aemu-frida`'s fixed scripts (values as
+//! positional arguments). The folders under [`aemu_frida::DEVICE_ROOT`]
+//! are made root's own (0700) before and after every push and checked each
+//! time, so a shell-user process can't swap `run/` under our scripts.
+//!
+//! The server token is a secret: it is held only in [`ServerPlan`] (which
+//! prints `[token]` and is wiped on drop), reaches the device on the start
+//! script's stdin (never in adb's command line), and leaves the core only in
+//! the user's explicit "Copy server access" (`Event::Clipboard`), which is
+//! never logged. Errors and events carry our own text, never script output.
+
+use crate::state::{SharedCore, uerr};
+use crate::tools::Target;
+use crate::{Event, devices};
+use aemu_avd::{Avd, DeviceKind};
+use aemu_frida::{
+    InstalledFile, RunId, SERVER_ENDED, ServerHealth, ServerPlan, ServerToken, StopOutcome,
+    install_check_args, parse_health, parse_install_check, parse_listening_ports, parse_run_list,
+    parse_secure, parse_start, parse_stop, run_list_args, run_stop_args, secure_args,
+    server_health_args, server_start_args, server_start_stdin, server_stop_args, version_dir,
+};
+use aemu_sdk::{
+    ComponentEvent, FridaAbi, FridaTool, SdkError, UserError, frida_package_path, is_frida_path,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// Why a Play Store device can't use Frida.
+pub const FRIDA_NEEDS_ROOT: &str = "Frida needs root. Use a Research device.";
+/// Why a device of another ABI can't (`{abi}` is replaced by the ABI).
+pub const FRIDA_NO_BUILD: &str = "Frida has no Android build for {abi}.";
+/// How long quit (all devices together) and a window or device stop wait
+/// for our servers and runs to stop.
+pub(crate) const FRIDA_OFF_LIMIT: Duration = Duration::from_secs(3);
+
+/// Starts tried (each on a new random port) before giving up.
+const START_ATTEMPTS: usize = 3;
+/// The start script's time (it backgrounds the server and returns).
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// A stop script's time (it waits up to 3 s before `kill -9`).
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The other scripts' time (`install_check` hashes up to 256 MiB).
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Health checks after a start until the server listens.
+const HEALTH_TRIES: usize = 10;
+const HEALTH_GAP: Duration = Duration::from_millis(300);
+/// The server's ports: below Linux's ephemeral range (32768 and up), where
+/// the device's own outgoing connections take theirs.
+const PORT_MIN: u16 = 20000;
+const PORT_MAX: u16 = 32767;
+/// Pushes of one binary before a wrong hash is an error.
+const PUSH_ATTEMPTS: usize = 2;
+/// Most bytes of script output kept (the health check prints `/proc/net/tcp`).
+const MAX_SCRIPT_OUTPUT: usize = 1024 * 1024;
+/// Both device binaries.
+const TOOLS: [FridaTool; 2] = [FridaTool::Server, FridaTool::Inject];
+
+/// What the UI asks of Frida (no secrets inside).
+#[derive(Debug, Clone)]
+pub enum FridaCommand {
+    /// Installs Frida's server and inject binaries for the device's ABI on
+    /// this computer (the license must be accepted first).
+    Install {
+        device: String,
+    },
+    StartServer(String),
+    StopServer(String),
+    CheckServer(String),
+    /// Puts the `adb forward` line and the server's `--token` on the
+    /// clipboard (the user's explicit "Use with my tools").
+    CopyServerAccess(String),
+    Unpin {
+        device: String,
+        package: String,
+    },
+    Trace {
+        device: String,
+        package: String,
+        presets: Vec<aemu_frida::Preset>,
+        spawn: bool,
+    },
+    StopRun {
+        device: String,
+        run: RunId,
+    },
+}
+
+impl FridaCommand {
+    fn device(&self) -> &str {
+        match self {
+            FridaCommand::Install { device }
+            | FridaCommand::Unpin { device, .. }
+            | FridaCommand::Trace { device, .. }
+            | FridaCommand::StopRun { device, .. } => device,
+            FridaCommand::StartServer(d)
+            | FridaCommand::StopServer(d)
+            | FridaCommand::CheckServer(d)
+            | FridaCommand::CopyServerAccess(d) => d,
+        }
+    }
+}
+
+/// One injection run on a device (filled in by the runs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunView {
+    pub run: RunId,
+    pub package: String,
+}
+
+/// Frida on one device, as the UI shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FridaView {
+    /// The device's ABI, or why Frida can't be used on it.
+    pub support: Result<FridaAbi, String>,
+    /// The Frida version installed on this computer for the device's ABI
+    /// (both binaries), if any.
+    pub installed: Option<String>,
+    /// Both binaries were put on the device and verified in this run.
+    pub on_device: bool,
+    pub server: ServerHealth,
+    pub runs: Vec<RunView>,
+}
+
+/// Frida's state in the core, per device.
+#[derive(Default)]
+pub(crate) struct Frida {
+    devices: Mutex<HashMap<String, DeviceFrida>>,
+    /// One server operation at a time per device.
+    ops: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Quit has begun: no new server.
+    closing: AtomicBool,
+}
+
+impl Frida {
+    fn devices(&self) -> MutexGuard<'_, HashMap<String, DeviceFrida>> {
+        self.devices.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn op_lock(&self, device: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut ops = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(ops.entry(device.to_owned()).or_default())
+    }
+}
+
+struct DeviceFrida {
+    /// Our server as started in this run (its token is wiped on drop).
+    server: Option<Server>,
+    health: ServerHealth,
+    /// Binaries verified on the device in this run.
+    verified: HashSet<FridaTool>,
+    runs: Vec<RunView>,
+    /// What an earlier run left on the device is still to be cleaned up.
+    cleanup_due: bool,
+}
+
+impl Default for DeviceFrida {
+    fn default() -> Self {
+        DeviceFrida {
+            server: None,
+            health: ServerHealth::Stopped,
+            verified: HashSet::new(),
+            runs: Vec::new(),
+            cleanup_due: false,
+        }
+    }
+}
+
+impl DeviceFrida {
+    fn active(&self) -> bool {
+        self.server.is_some() || !self.runs.is_empty()
+    }
+}
+
+struct Server {
+    plan: ServerPlan,
+    serial: String,
+}
+
+/// Frida's binaries for one ABI on this computer.
+struct Installed {
+    version: String,
+    files: HashMap<FridaTool, PathBuf>,
+}
+
+/// Runs a Frida command in the background; it ends with `Event::Frida`,
+/// and a failure also as the device's `ToolUpdate::Failed`.
+pub(crate) fn handle(core: &SharedCore, cmd: FridaCommand) {
+    let c = core.clone();
+    tokio::spawn(async move {
+        let device = cmd.device().to_owned();
+        let result = match cmd {
+            FridaCommand::Install { device } => install(&c, &device).await,
+            FridaCommand::StartServer(d) => start_server(&c, &d).await,
+            FridaCommand::StopServer(d) => stop_server(&c, &d).await,
+            FridaCommand::CheckServer(d) => check_server(&c, &d).await,
+            FridaCommand::CopyServerAccess(d) => copy_access(&c, &d),
+            FridaCommand::Unpin { .. }
+            | FridaCommand::Trace { .. }
+            | FridaCommand::StopRun { .. } => {
+                Err(uerr("This Frida action isn't available yet", "", ""))
+            }
+        };
+        if let Err(e) = result {
+            c.device_error(&device, e);
+        }
+        emit_view(&c, &device).await;
+    });
+}
+
+/// The device's ABI if Frida can run on it, else the reason.
+fn support_of(avd: &Avd) -> Result<FridaAbi, String> {
+    if avd.meta.kind == DeviceKind::PlayStore {
+        return Err(FRIDA_NEEDS_ROOT.to_owned());
+    }
+    let abi = avd.abi();
+    FridaAbi::from_device_abi(&abi).ok_or_else(|| FRIDA_NO_BUILD.replace("{abi}", &shown_abi(&abi)))
+}
+
+/// An ABI from the device's config, safe to show.
+fn shown_abi(abi: &str) -> String {
+    let clean: String = abi
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(32)
+        .collect();
+    if clean.is_empty() {
+        "this device's ABI".to_owned()
+    } else {
+        clean
+    }
+}
+
+fn supported(core: &SharedCore, device: &str) -> Result<FridaAbi, UserError> {
+    let avd = devices::find_avd(core, device)?;
+    support_of(&avd).map_err(|why| uerr("Frida isn't available on this device", why, ""))
+}
+
+/// A Frida version as the device scripts take it: digits and dots.
+fn valid_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 32
+        && !v.starts_with('.')
+        && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Both binaries for `abi` as installed on this computer, of one version.
+async fn installed(core: &SharedCore, abi: FridaAbi) -> Option<Installed> {
+    let list = core.components.read().await.installed();
+    let mut version: Option<String> = None;
+    let mut files = HashMap::new();
+    for tool in TOOLS {
+        let path = frida_package_path(tool, abi);
+        let c = list.iter().find(|c| c.path == path)?;
+        let v = c.revision.to_string();
+        if version.as_ref().is_some_and(|have| *have != v) || !valid_version(&v) {
+            return None;
+        }
+        version = Some(v);
+        files.insert(tool, c.dir.join(tool.file_name()));
+    }
+    Some(Installed {
+        version: version?,
+        files,
+    })
+}
+
+fn not_installed() -> UserError {
+    uerr(
+        "Frida isn't installed",
+        "Install Frida for this device first.",
+        "",
+    )
+}
+
+/// The view of Frida on `device` now.
+async fn view(core: &SharedCore, device: &str) -> FridaView {
+    let support = devices::find_avd(core, device)
+        .map_err(|e| e.title)
+        .and_then(|a| support_of(&a));
+    let installed = match &support {
+        Ok(abi) => installed(core, *abi).await.map(|i| i.version),
+        Err(_) => None,
+    };
+    let (on_device, server, runs) = match core.frida.devices().get(device) {
+        Some(d) => (
+            TOOLS.iter().all(|t| d.verified.contains(t)),
+            d.health.clone(),
+            d.runs.clone(),
+        ),
+        None => (false, ServerHealth::Stopped, Vec::new()),
+    };
+    FridaView {
+        support,
+        installed,
+        on_device,
+        server,
+        runs,
+    }
+}
+
+pub(crate) async fn emit_view(core: &SharedCore, device: &str) {
+    let view = view(core, device).await;
+    core.emit(Event::Frida {
+        device: device.to_owned(),
+        view,
+    });
+}
+
+/// Installs both binaries for the device's ABI through the component
+/// pipeline (its progress and failures arrive as `ComponentProgress`). An
+/// unaccepted license is one `Failed` (`LicenseNotAccepted`) for the server
+/// package, and nothing is downloaded.
+async fn install(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let abi = supported(core, device)?;
+    let paths: Vec<String> = TOOLS.iter().map(|t| frida_package_path(*t, abi)).collect();
+    let known = |m: &aemu_sdk::ComponentManager| {
+        let offered = m.available(aemu_sdk::Channel::Canary);
+        paths.iter().all(|p| offered.iter().any(|o| o.path == *p))
+    };
+    if !known(&*core.components.read().await) {
+        crate::components::refresh(core.clone()).await;
+    }
+    let pending = {
+        let m = core.components.read().await;
+        if !known(&m) {
+            return Err(uerr(
+                "Frida isn't offered for this device",
+                "Refresh the component list and try again.",
+                "",
+            ));
+        }
+        paths.iter().find_map(|p| {
+            m.required_licenses(p)
+                .first()
+                .map(|l| (p.clone(), l.id.clone()))
+        })
+    };
+    if let Some((path, id)) = pending {
+        let error = UserError::for_component(&SdkError::LicenseNotAccepted { id }, &path);
+        core.emit(Event::ComponentProgress(ComponentEvent::Failed {
+            path,
+            error,
+        }));
+        return Ok(());
+    }
+    for p in paths {
+        crate::components::install(core, p)?;
+    }
+    Ok(())
+}
+
+fn adb_failed(title: &str, e: aemu_adb::AdbError) -> UserError {
+    uerr(
+        title,
+        "Check that the device still runs, then try again.",
+        e.to_string(),
+    )
+}
+
+/// Runs one of our device scripts and returns its output (stdout and
+/// stderr, bounded), whatever its exit code: the parsers judge it. `stdin`
+/// is written as the first line of the script's stdin.
+async fn script(
+    t: &Target,
+    args: &[String],
+    stdin: Option<&str>,
+    limit: Duration,
+) -> Result<String, UserError> {
+    const TITLE: &str = "Couldn't reach the device";
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut s = t
+        .adb
+        .shell_lines(&t.serial, &argv, stdin.is_some())
+        .await
+        .map_err(|e| adb_failed(TITLE, e))?;
+    if let Some(line) = stdin
+        && let Err(e) = s.send_line(line).await
+    {
+        s.kill().await;
+        return Err(adb_failed(TITLE, e));
+    }
+    let read = async {
+        let mut out = String::new();
+        while let Some(l) = s.next_line().await {
+            if out.len() + l.len() < MAX_SCRIPT_OUTPUT {
+                out.push_str(&l);
+                out.push('\n');
+            }
+        }
+        out
+    };
+    let result = tokio::time::timeout(limit, read).await;
+    match result {
+        Ok(out) => Ok(out),
+        Err(_) => {
+            s.kill().await;
+            Err(uerr(
+                TITLE,
+                "Try again.",
+                "the device didn't answer in time",
+            ))
+        }
+    }
+}
+
+/// The SHA-256 of a host file, on a blocking worker.
+async fn host_sha256(path: PathBuf) -> Result<String, UserError> {
+    let digest = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path)?;
+        let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > aemu_sdk::MAX_FRIDA_BINARY {
+                return Err(std::io::Error::other("larger than a Frida binary can be"));
+            }
+            ctx.update(buf.get(..n).unwrap_or_default());
+        }
+        Ok(ctx
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    })
+    .await;
+    match digest {
+        Ok(Ok(d)) => Ok(d),
+        Ok(Err(e)) => Err(uerr(
+            "Couldn't read Frida's binary",
+            "Install Frida again.",
+            e.to_string(),
+        )),
+        Err(e) => Err(uerr(
+            "Couldn't read Frida's binary",
+            "Try again.",
+            e.to_string(),
+        )),
+    }
+}
+
+/// Makes Frida's folders (and binaries) root's own, and checks it.
+async fn secure(t: &Target, version: &str) -> Result<(), UserError> {
+    let out = script(t, &secure_args(version), None, SCRIPT_TIMEOUT).await?;
+    parse_secure(&out).map_err(|why| {
+        uerr(
+            "Frida's folder on the device isn't safe to use",
+            "Restart the device and try again.",
+            why,
+        )
+    })
+}
+
+/// The device's copy of one binary: its SHA-256, or `None` if missing.
+async fn device_sha256(
+    t: &Target,
+    version: &str,
+    tool: FridaTool,
+) -> Result<Option<String>, UserError> {
+    let out = script(t, &install_check_args(version, tool), None, SCRIPT_TIMEOUT).await?;
+    match parse_install_check(&out) {
+        Some(InstalledFile::Missing) => Ok(None),
+        Some(InstalledFile::Sha256(s)) => Ok(Some(s)),
+        None => Err(uerr(
+            "Couldn't check Frida on the device",
+            "Restart the device and try again.",
+            "the check printed something unexpected",
+        )),
+    }
+}
+
+/// Puts `tool` on the device (as root's 0700 file under its version's
+/// folder) unless the copy there has the host file's SHA-256, and checks
+/// it after every push; pushed once more on a wrong hash.
+async fn ensure_tool(
+    core: &SharedCore,
+    device: &str,
+    t: &Target,
+    inst: &Installed,
+    tool: FridaTool,
+) -> Result<String, UserError> {
+    let local = inst.files.get(&tool).cloned().ok_or_else(not_installed)?;
+    let want = host_sha256(local.clone()).await?;
+    let dir = version_dir(&inst.version);
+    secure(t, &inst.version).await?;
+    let mut pushes = 0;
+    while device_sha256(t, &inst.version, tool).await?.as_deref() != Some(want.as_str()) {
+        if pushes == PUSH_ATTEMPTS {
+            return Err(uerr(
+                "Frida's binary on the device doesn't match",
+                "Try again. If it keeps happening, restart the device.",
+                format!("{} differs from this computer's copy", tool.file_name()),
+            ));
+        }
+        t.adb
+            .push(&t.serial, &local, &dir)
+            .await
+            .map_err(|e| adb_failed("Couldn't copy Frida to the device", e))?;
+        pushes += 1;
+        secure(t, &inst.version).await?;
+    }
+    if let Some(d) = core.frida.devices().get_mut(device) {
+        d.verified.insert(tool);
+    }
+    Ok(format!("{dir}/{}", tool.file_name()))
+}
+
+/// Makes sure `tool` is on the Research device `device` and verified;
+/// returns its path there.
+#[expect(dead_code, reason = "the injection runs call it")]
+pub(crate) async fn ensure_on_device(
+    core: &SharedCore,
+    device: &str,
+    tool: FridaTool,
+) -> Result<String, UserError> {
+    let abi = supported(core, device)?;
+    let inst = installed(core, abi).await.ok_or_else(not_installed)?;
+    let t = crate::tools::target(core, device).await?;
+    t.require_root()?;
+    core.frida.devices().entry(device.to_owned()).or_default();
+    ensure_tool(core, device, &t, &inst, tool).await
+}
+
+/// A random port in our range that nothing listens on and wasn't tried.
+fn pick_port(avoid: &[u16]) -> Result<u16, UserError> {
+    let span = u32::from(PORT_MAX - PORT_MIN) + 1;
+    for _ in 0..64 {
+        let mut b = [0u8; 4];
+        aws_lc_rs::rand::fill(&mut b).map_err(|_| random_failed())?;
+        let offset = u32::from_le_bytes(b) % span;
+        let port = PORT_MIN.saturating_add(u16::try_from(offset).unwrap_or(0));
+        if !avoid.contains(&port) {
+            return Ok(port);
+        }
+    }
+    Err(uerr(
+        "Couldn't find a free port for Frida",
+        "Try again.",
+        "",
+    ))
+}
+
+fn random_failed() -> UserError {
+    uerr(
+        "Couldn't start the Frida server",
+        "Try again.",
+        "the random number generator failed",
+    )
+}
+
+async fn health(t: &Target, version: &str, port: u16) -> ServerHealth {
+    match script(t, &server_health_args(version), None, SCRIPT_TIMEOUT).await {
+        Ok(out) => parse_health(&out, Some(port)),
+        Err(_) => ServerHealth::Unhealthy("The health check failed".to_owned()),
+    }
+}
+
+/// Health checks after a start, until the server listens or has ended.
+async fn wait_healthy(t: &Target, version: &str, port: u16) -> ServerHealth {
+    let mut last = ServerHealth::Stopped;
+    for n in 0..HEALTH_TRIES {
+        if n > 0 {
+            tokio::time::sleep(HEALTH_GAP).await;
+        }
+        last = health(t, version, port).await;
+        match &last {
+            ServerHealth::Running { .. } => return last,
+            ServerHealth::Unhealthy(why) if why == SERVER_ENDED => return last,
+            _ => {}
+        }
+    }
+    last
+}
+
+fn set_health(core: &SharedCore, device: &str, health: ServerHealth) {
+    if let Some(d) = core.frida.devices().get_mut(device) {
+        d.health = health;
+    }
+}
+
+/// Forgets our server on `device` (its token is wiped).
+fn forget_server(core: &SharedCore, device: &str) {
+    if let Some(d) = core.frida.devices().get_mut(device) {
+        d.server = None;
+        d.health = ServerHealth::Stopped;
+    }
+}
+
+/// Stops our server (any version) on the device.
+async fn stop_on_device(t: &Target) -> Result<StopOutcome, UserError> {
+    let out = script(t, &server_stop_args(), None, STOP_TIMEOUT).await?;
+    parse_stop(&out).ok_or_else(|| {
+        uerr(
+            "Couldn't stop the Frida server",
+            "Try again, or restart the device.",
+            "the stop command printed something unexpected",
+        )
+    })
+}
+
+async fn start_server(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let abi = supported(core, device)?;
+    let lock = core.frida.op_lock(device);
+    let _one = lock.lock().await;
+    if core.frida.closing.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let inst = installed(core, abi).await.ok_or_else(not_installed)?;
+    let t = crate::tools::target(core, device).await?;
+    t.require_root()?;
+    core.frida.devices().entry(device.to_owned()).or_default();
+    cleanup_if_due(core, device, &t).await;
+    let known = core
+        .frida
+        .devices()
+        .get(device)
+        .and_then(|d| d.server.as_ref().map(|s| s.plan.port));
+    if let Some(port) = known {
+        let h = health(&t, &inst.version, port).await;
+        if matches!(h, ServerHealth::Running { .. }) {
+            set_health(core, device, h);
+            return Ok(());
+        }
+        // Not well: stopped before a new one starts.
+        let _ = stop_on_device(&t).await;
+        forget_server(core, device);
+    }
+    for tool in TOOLS {
+        ensure_tool(core, device, &t, &inst, tool).await?;
+    }
+    let mut avoid = match t.adb.proc_net_tcp(&t.serial).await {
+        Ok(text) => parse_listening_ports(&text),
+        Err(_) => Vec::new(),
+    };
+    let mut last = String::new();
+    for _ in 0..START_ATTEMPTS {
+        let port = pick_port(&avoid)?;
+        avoid.push(port);
+        let plan = ServerPlan {
+            port,
+            token: ServerToken::new_random().map_err(|_| random_failed())?,
+        };
+        let out = script(
+            &t,
+            &server_start_args(&inst.version, &plan),
+            Some(server_start_stdin(&plan)),
+            START_TIMEOUT,
+        )
+        .await?;
+        if let Err(why) = parse_start(&out) {
+            return Err(uerr("Couldn't start the Frida server", "Try again.", why));
+        }
+        // Recorded at once, so every way out stops it.
+        if let Some(d) = core.frida.devices().get_mut(device) {
+            d.server = Some(Server {
+                plan,
+                serial: t.serial.clone(),
+            });
+        }
+        let h = wait_healthy(&t, &inst.version, port).await;
+        if matches!(h, ServerHealth::Running { .. }) {
+            set_health(core, device, h);
+            if core.frida.closing.load(Ordering::SeqCst) {
+                let _ = stop_on_device(&t).await;
+                forget_server(core, device);
+            }
+            return Ok(());
+        }
+        last = match h {
+            ServerHealth::Unhealthy(why) => why,
+            _ => "it stopped".to_owned(),
+        };
+        let _ = stop_on_device(&t).await;
+        forget_server(core, device);
+    }
+    Err(uerr(
+        "Couldn't start the Frida server",
+        "Try again. If it keeps happening, restart the device.",
+        format!("{START_ATTEMPTS} attempts on different ports; the last: {last}"),
+    ))
+}
+
+async fn stop_server(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    supported(core, device)?;
+    let lock = core.frida.op_lock(device);
+    let _one = lock.lock().await;
+    let t = match crate::tools::target(core, device).await {
+        Ok(t) => t,
+        Err(e) => {
+            // Not running: nothing of ours runs there either.
+            forget_server(core, device);
+            return Err(e);
+        }
+    };
+    t.require_root()?;
+    let outcome = stop_on_device(&t).await?;
+    forget_server(core, device);
+    if outcome == StopOutcome::Foreign {
+        tracing::info!(
+            device,
+            "the Frida pid file named another process; left alone"
+        );
+    }
+    Ok(())
+}
+
+async fn check_server(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    supported(core, device)?;
+    let lock = core.frida.op_lock(device);
+    let _one = lock.lock().await;
+    let Some(port) = core
+        .frida
+        .devices()
+        .get(device)
+        .and_then(|d| d.server.as_ref().map(|s| s.plan.port))
+    else {
+        set_health(core, device, ServerHealth::Stopped);
+        return Ok(());
+    };
+    let abi = supported(core, device)?;
+    let inst = installed(core, abi).await.ok_or_else(not_installed)?;
+    let t = crate::tools::target(core, device).await?;
+    let h = health(&t, &inst.version, port).await;
+    set_health(core, device, h);
+    Ok(())
+}
+
+/// The forward line and the token for the user's own Frida tools, on the
+/// clipboard. The text goes nowhere else (never into the log).
+fn copy_access(core: &SharedCore, device: &str) -> Result<(), UserError> {
+    let text = {
+        let devices = core.frida.devices();
+        let server = devices
+            .get(device)
+            .filter(|d| matches!(d.health, ServerHealth::Running { .. }))
+            .and_then(|d| d.server.as_ref())
+            .ok_or_else(|| uerr("The Frida server isn't running", "Start it first.", ""))?;
+        format!(
+            "{} adb -s {} forward tcp:0 tcp:{}\n--token {}",
+            aemu_adb::tools_env_line(core.adb_port()),
+            server.serial,
+            server.plan.port,
+            server.plan.token.expose()
+        )
+    };
+    core.emit(Event::Clipboard(text));
+    Ok(())
+}
+
+/// Whether anything of Frida's runs on `device` in this run.
+pub(crate) fn is_active(core: &SharedCore, device: &str) -> bool {
+    core.frida
+        .devices()
+        .get(device)
+        .is_some_and(DeviceFrida::active)
+}
+
+/// Stops our server and runs on `device` (under its operation lock), then
+/// forgets them.
+async fn off(core: &SharedCore, device: &str) {
+    let lock = core.frida.op_lock(device);
+    let _one = lock.lock().await;
+    let runs: Vec<RunId> = match core.frida.devices().get(device) {
+        Some(d) if d.active() => d.runs.iter().map(|r| r.run).collect(),
+        _ => return,
+    };
+    match crate::tools::target(core, device).await {
+        Ok(t) => {
+            for run in runs {
+                if let Err(e) = script(&t, &run_stop_args(run), None, STOP_TIMEOUT).await {
+                    tracing::info!(device, details = %e.details, "a Frida run didn't stop");
+                }
+            }
+            if let Err(e) = stop_on_device(&t).await {
+                tracing::info!(device, details = %e.details, "the Frida server didn't stop");
+            }
+        }
+        Err(e) => tracing::info!(device, details = %e.details, "Frida not stopped on the device"),
+    }
+    forget_all(core, device);
+}
+
+/// Forgets the server and runs of `device`.
+fn forget_all(core: &SharedCore, device: &str) {
+    if let Some(d) = core.frida.devices().get_mut(device) {
+        d.server = None;
+        d.health = ServerHealth::Stopped;
+        d.runs.clear();
+    }
+}
+
+/// [`off`], bounded by [`FRIDA_OFF_LIMIT`] (for a device about to stop or
+/// restart); what didn't stop in time is forgotten.
+pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
+    if !is_active(core, device) {
+        return;
+    }
+    if tokio::time::timeout(FRIDA_OFF_LIMIT, off(core, device))
+        .await
+        .is_err()
+    {
+        tracing::warn!(device, "stopping Frida took too long");
+    }
+    forget_all(core, device);
+    emit_view(core, device).await;
+}
+
+/// The device's window closed: its server and runs stop in the background.
+pub(crate) fn window_closed(core: &SharedCore, device: &str) {
+    if is_active(core, device) {
+        let (c, d) = (core.clone(), device.to_owned());
+        tokio::spawn(async move { off_bounded(&c, &d).await });
+    }
+}
+
+/// The device exited or was lost: everything of it is forgotten at once
+/// (its processes ended with it; a snapshot that kept them is cleaned up
+/// when the device comes up again).
+pub(crate) fn device_gone(core: &SharedCore, device: &str) {
+    let was = core.frida.devices().remove(device);
+    if was.is_some_and(|d| d.active() || !d.verified.is_empty()) {
+        let (c, d) = (core.clone(), device.to_owned());
+        tokio::spawn(async move { emit_view(&c, &d).await });
+    }
+}
+
+/// Quit: no new server; every server and run stops, all devices together
+/// within [`FRIDA_OFF_LIMIT`].
+pub(crate) async fn quit(core: &SharedCore) {
+    core.frida.closing.store(true, Ordering::SeqCst);
+    let active: Vec<String> = core
+        .frida
+        .devices()
+        .iter()
+        .filter(|(_, d)| d.active())
+        .map(|(id, _)| id.clone())
+        .collect();
+    let offs = active.iter().map(|d| off(core, d));
+    if tokio::time::timeout(FRIDA_OFF_LIMIT, futures::future::join_all(offs))
+        .await
+        .is_err()
+    {
+        tracing::warn!("stopping Frida took too long");
+    }
+    core.frida.devices().clear();
+}
+
+/// A device came up (start, attach, snapshot load): what this app knew of
+/// Frida there no longer holds, and what an earlier run left (a server of
+/// ours named by its pid file, runs in `run/`) is stopped and cleared, by
+/// whichever comes first: this or a server start.
+pub(crate) fn on_device_up(core: &SharedCore, device: &str) {
+    core.frida.devices().insert(
+        device.to_owned(),
+        DeviceFrida {
+            cleanup_due: true,
+            ..DeviceFrida::default()
+        },
+    );
+    let (c, d) = (core.clone(), device.to_owned());
+    tokio::spawn(async move {
+        let lock = c.frida.op_lock(&d);
+        let _one = lock.lock().await;
+        let due = c.frida.devices().get(&d).is_some_and(|f| f.cleanup_due);
+        if !due || !worth_cleaning(&c, &d).await {
+            return;
+        }
+        match crate::tools::target(&c, &d).await {
+            Ok(t) if t.root => cleanup_if_due(&c, &d, &t).await,
+            Ok(_) => {}
+            Err(e) => tracing::info!(device = %d, details = %e.details, "Frida clean-up skipped"),
+        }
+    });
+}
+
+/// Only Research devices, and only when this app has Frida installed for
+/// some ABI (otherwise nothing of ours can be on the device).
+async fn worth_cleaning(core: &SharedCore, device: &str) -> bool {
+    let research =
+        devices::find_avd(core, device).is_ok_and(|a| a.meta.kind == DeviceKind::Research);
+    if !research {
+        return false;
+    }
+    core.components
+        .read()
+        .await
+        .installed()
+        .iter()
+        .any(|c| is_frida_path(&c.path))
+}
+
+/// The clean-up of [`on_device_up`], if still due (under the operation
+/// lock): our stale server is stopped, every run left in `run/` stopped
+/// and its files removed. Stays due when the device couldn't be asked.
+async fn cleanup_if_due(core: &SharedCore, device: &str, t: &Target) {
+    if !core
+        .frida
+        .devices()
+        .get(device)
+        .is_some_and(|d| d.cleanup_due)
+    {
+        return;
+    }
+    if let Err(e) = stop_on_device(t).await {
+        tracing::info!(device, details = %e.details, "stale Frida server not stopped");
+        return;
+    }
+    match script(t, &run_list_args(), None, SCRIPT_TIMEOUT).await {
+        Ok(out) => match parse_run_list(&out) {
+            Some(runs) => {
+                for run in runs {
+                    if let Err(e) = script(t, &run_stop_args(run), None, STOP_TIMEOUT).await {
+                        tracing::info!(device, details = %e.details, "stale Frida run not stopped");
+                    }
+                }
+            }
+            None => {
+                tracing::info!(device, "the Frida run list printed something unexpected");
+                return;
+            }
+        },
+        Err(e) => {
+            tracing::info!(device, details = %e.details, "stale Frida runs not listed");
+            return;
+        }
+    }
+    if let Some(d) = core.frida.devices().get_mut(device) {
+        d.cleanup_due = false;
+    }
+}

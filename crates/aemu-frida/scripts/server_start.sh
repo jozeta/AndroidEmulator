@@ -4,7 +4,8 @@
 # stdin, so it is never in the host's adb command line; only its hex digits
 # reach the inner script, as an argument through xargs. Every value arrives
 # as a positional argument; this text never changes. Prints "started <pid>",
-# or "error <what>" and exits non-zero.
+# or "error <what>" and exits non-zero. When the pid file can't be written,
+# the server just started is killed again ("error pid").
 #
 # The token is on frida-server's own command line (--token): unavoidable, as
 # frida-server takes it nowhere else. Apps can't read it (/proc is mounted
@@ -37,6 +38,7 @@ case "$3" in
   *) echo "error arguments"; exit 64;;
 esac
 nohup /data/local/tmp/aemu-frida/"$1"/aemu-fs -l 127.0.0.1:"$2" --token "$3" -d /data/local/tmp/aemu-frida/srv </dev/null >/dev/null 2>&1 &
-echo $! > /data/local/tmp/aemu-frida/run/fs.pid || { echo "error pid"; exit 68; }
+# Without its pid file the server could never be stopped: end it at once.
+echo $! > /data/local/tmp/aemu-frida/run/fs.pid || { kill -9 "$!" 2>/dev/null; echo "error pid"; exit 68; }
 echo "started $!"
 ' sh "$1" "$2" || exit 70

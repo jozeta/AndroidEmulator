@@ -24,6 +24,7 @@ mod findings;
 mod flowquery;
 mod flowsearch;
 mod frames;
+mod frida;
 mod h2view;
 mod history;
 mod hsts;
@@ -75,6 +76,8 @@ pub use aemu_certs::{
     TrustStore,
 };
 pub use aemu_emulator::{Frame, KeyPress, RunState, map_view_to_device};
+/// Frida's device side as the UI sees it (from `aemu-frida`).
+pub use aemu_frida::{Preset, RunId, SERVER_ENDED, ServerHealth};
 pub use aemu_platform::{AccelStatus, AppPaths};
 /// The URL as the HAR "Export without credentials" writes it (for reports).
 pub use aemu_proxy::redacted_url;
@@ -136,6 +139,7 @@ pub use flowquery::{
 };
 pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
+pub use frida::{FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, RunView};
 pub use h2view::{
     MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
 };
@@ -514,6 +518,13 @@ pub enum Event {
         path: PayloadFile,
         result: Result<usize, String>,
     },
+    /// Frida on device `device` (after every `FridaCommand`, and when the
+    /// device's server or runs end with its window, its stop or its exit).
+    /// Holds no token.
+    Frida {
+        device: String,
+        view: FridaView,
+    },
     Accel(AccelStatus),
     /// Quit is done; the UI may close.
     QuitReady,
@@ -749,6 +760,7 @@ pub fn start_with(paths: AppPaths, repaint: Waker, mut opts: CoreOptions) -> Cor
         apk_running: Arc::default(),
         proxy,
         capture_job: Mutex::default(),
+        frida: frida::Frida::default(),
     });
     let thread_core = core.clone();
     let thread = match std::thread::Builder::new()
@@ -897,8 +909,9 @@ async fn run(
     loop {
         match rx.recv().await {
             Some(Command::Quit) => {
-                // Devices are switched off the proxy before they stop.
-                proxy::quit(&core).await;
+                // Devices are switched off the proxy, and their Frida
+                // servers stopped, before they stop (each within 3 s).
+                tokio::join!(proxy::quit(&core), frida::quit(&core));
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 proxy::shutdown_store(&core).await;
                 core.flush_devices().await;
@@ -913,7 +926,7 @@ async fn run(
             Some(cmd) => commands::handle(&core, cmd),
             // The UI is gone without a Quit: follow the setting.
             None => {
-                proxy::quit(&core).await;
+                tokio::join!(proxy::quit(&core), frida::quit(&core));
                 supervisor::quit(&core, core.settings().stop_devices_on_quit).await;
                 proxy::shutdown_store(&core).await;
                 return;

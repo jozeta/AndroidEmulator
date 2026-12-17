@@ -217,6 +217,21 @@ impl Adb {
         })
     }
 
+    /// `adb -s <serial> shell <args>` (one quoted line, as [`Adb::shell`]
+    /// sends it), line by line; with `with_stdin` its stdin is piped for
+    /// [`LineStream::send_line`], so a secret can reach the device command
+    /// without being in the host's adb command line.
+    pub async fn shell_lines(
+        &self,
+        serial: &str,
+        args: &[&str],
+        with_stdin: bool,
+    ) -> Result<LineStream, AdbError> {
+        validate_serial(serial)?;
+        self.spawn_lines(device_argv(serial, "shell", args), with_stdin)
+            .await
+    }
+
     /// `adb -s <serial> <args>`, line by line: a command the user typed, run
     /// as argv (never through a host shell). The caller has checked `args`.
     pub async fn run_user(
@@ -660,6 +675,36 @@ mod tests {
         let mut s = adb.spawn_lines(vec![], false).await.unwrap();
         s.kill().await;
         assert_eq!(s.exit_code().await, None);
+    }
+
+    #[tokio::test]
+    async fn shell_lines_quotes_one_line_and_pipes_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        // The device's words arrive in $@ after "shell"; stdin is read.
+        let (adb, log) = adb(dir.path(), "read -r l; echo \"$6 $7 in:$l\"");
+        let mut s = adb
+            .shell_lines("emulator-5554", &["sh", "-c", "a b"], true)
+            .await
+            .unwrap();
+        s.send_line("secret").await.unwrap();
+        assert_eq!(all(&mut s).await, ["sh -c in:secret"]);
+        let argv = aemu_testkit::scripts::argv(&log);
+        assert_eq!(
+            argv,
+            [
+                "-P",
+                "5137",
+                "-s",
+                "emulator-5554",
+                "shell",
+                "'sh' '-c' 'a b'"
+            ]
+        );
+        assert!(argv.iter().all(|a| !a.contains("secret")));
+        assert!(matches!(
+            adb.shell_lines("-x", &["id"], false).await,
+            Err(AdbError::InvalidSerial)
+        ));
     }
 
     #[tokio::test]

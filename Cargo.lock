@@ -237,6 +237,7 @@ dependencies = [
  "aemu-capture",
  "aemu-certs",
  "aemu-emulator",
+ "aemu-frida",
  "aemu-platform",
  "aemu-proxy",
  "aemu-sdk",

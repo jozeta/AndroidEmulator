@@ -12,6 +12,7 @@ aemu-avd = { path = "../aemu-avd" }
 aemu-capture = { path = "../aemu-capture" }
 aemu-certs = { path = "../aemu-certs" }
 aemu-emulator = { path = "../aemu-emulator" }
+aemu-frida = { path = "../aemu-frida" }
 aemu-platform = { path = "../aemu-platform" }
 aemu-proxy = { path = "../aemu-proxy" }
 aemu-sdk = { path = "../aemu-sdk" }

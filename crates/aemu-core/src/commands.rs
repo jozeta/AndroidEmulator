@@ -141,6 +141,8 @@ pub enum Command {
     Repeater(crate::RepeaterCommand),
     /// An Intruder command (see [`crate::IntruderCommand`]).
     Intruder(crate::IntruderCommand),
+    /// A Frida command (see [`crate::FridaCommand`]).
+    Frida(crate::FridaCommand),
     /// Stop (or detach from) devices as the setting says, stop adb, then
     /// send `Event::QuitReady`.
     Quit,
@@ -187,11 +189,18 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             // Held items are released before the device stops.
             crate::intercept::off(core, &id);
             crate::hsts::off(core, &id);
-            if crate::proxy::is_on(core, &id) {
-                // Off goes to the device before it stops (bounded).
+            let proxy_on = crate::proxy::is_on(core, &id);
+            if proxy_on || crate::frida::is_active(core, &id) {
+                // Off goes to the device before it stops (bounded), and
+                // our Frida server stops before a snapshot could keep it.
                 let c = core.clone();
                 tokio::spawn(async move {
-                    crate::proxy::off_bounded(&c, &id).await;
+                    let frida = crate::frida::off_bounded(&c, &id);
+                    if proxy_on {
+                        tokio::join!(crate::proxy::off_bounded(&c, &id), frida);
+                    } else {
+                        frida.await;
+                    }
                     supervisor::request_stop(&c, &id);
                 });
             } else {
@@ -237,6 +246,8 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
                 // ... and its own certificate store state and proxy setting.
                 crate::certs::on_device_up(&c, &id);
                 crate::proxy::on_device_up(&c, &id);
+                // ... and Frida processes of its own time.
+                crate::frida::on_device_up(&c, &id);
                 crate::chrome_fix::on_device_up(&c, &id);
                 crate::timeline::on_device_change(&c, &id);
                 Ok(())
@@ -300,6 +311,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
             supervisor::close_stream(core, &id);
             // The app sends it when the device's window closes.
             crate::proxy::window_closed(core, &id);
+            crate::frida::window_closed(core, &id);
         }
         Command::UpdateSettings(settings) => {
             background(core, components::update_settings(core.clone(), settings));
@@ -340,6 +352,7 @@ fn dispatch(core: &SharedCore, cmd: Command) -> Result<(), UserError> {
         Command::Capture(cmd) => crate::capture::handle(core, cmd),
         Command::Repeater(cmd) => crate::repeater::handle(core, cmd),
         Command::Intruder(cmd) => crate::intruder::handle(core, cmd),
+        Command::Frida(cmd) => crate::frida::handle(core, cmd),
         // Handled by the command loop.
         Command::Quit => {}
     }

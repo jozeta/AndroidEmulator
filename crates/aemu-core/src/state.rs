@@ -451,6 +451,9 @@ pub(crate) struct Core {
     pub proxy: crate::proxy::Proxy,
     /// The cancel flag of the capture summary that runs (at most one).
     pub capture_job: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// Frida per device: our servers (their tokens), verified binaries and
+    /// runs.
+    pub(crate) frida: crate::frida::Frida,
 }
 
 impl Core {

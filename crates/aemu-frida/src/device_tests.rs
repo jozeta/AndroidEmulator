@@ -3,14 +3,95 @@ use super::*;
 const V: &str = "17.32.1";
 
 /// Every fixed script with its file name.
-const SCRIPTS: [(&str, &str); 6] = [
+const SCRIPTS: [(&str, &str); 8] = [
     ("server_start.sh", SERVER_START_SH),
     ("server_stop.sh", SERVER_STOP_SH),
     ("server_health.sh", SERVER_HEALTH_SH),
     ("inject_run.sh", INJECT_RUN_SH),
     ("run_stop.sh", RUN_STOP_SH),
     ("install_check.sh", INSTALL_CHECK_SH),
+    ("secure.sh", SECURE_SH),
+    ("run_list.sh", RUN_LIST_SH),
 ];
+
+#[test]
+fn start_kills_its_server_when_the_pid_file_fails() {
+    // The pid-file write is the only "error pid" of the start script, and
+    // its failure branch kills the server it just started.
+    let line = SERVER_START_SH
+        .lines()
+        .find(|l| l.contains("run/fs.pid ||"))
+        .unwrap_or_default();
+    assert!(line.starts_with("echo $! > "), "{line}");
+    assert!(
+        line.contains("|| { kill -9 \"$!\" 2>/dev/null; echo \"error pid\"; exit 68; }"),
+        "{line}"
+    );
+    assert_eq!(
+        SERVER_START_SH.matches("error pid").count(),
+        2,
+        "comment and branch"
+    );
+    assert!(parse_start("error pid\n").is_err_and(|r| r.contains("was stopped")));
+}
+
+#[test]
+fn secure_makes_every_folder_root_owned_and_checks_it() {
+    assert_eq!(
+        secure_args(V),
+        ["sh", "-c", SECURE_SH, "sh", V].map(str::to_owned)
+    );
+    for want in [
+        "chown 0:0 /data/local/tmp/aemu-frida /data/local/tmp/aemu-frida/\"$1\" /data/local/tmp/aemu-frida/run /data/local/tmp/aemu-frida/srv ||",
+        "chmod 700 /data/local/tmp/aemu-frida /data/local/tmp/aemu-frida/\"$1\" /data/local/tmp/aemu-frida/run /data/local/tmp/aemu-frida/srv ||",
+        "grep -cx '0 700' | grep -qx 4 ||",
+        "chmod 700 /data/local/tmp/aemu-frida/\"$1\"/aemu-fs;",
+        "chmod 700 /data/local/tmp/aemu-frida/\"$1\"/aemu-fi;",
+    ] {
+        assert!(SECURE_SH.contains(want), "{want}");
+    }
+    assert_eq!(parse_secure("ok\n"), Ok(()));
+    assert_eq!(parse_secure("ok\r\n"), Ok(()));
+    for (out, part) in [
+        ("error owner\n", "root's own"),
+        ("error root\n", "root"),
+        ("error folder\n", "unusable"),
+        ("error file\n", "plain file"),
+        ("", "unexpected"),
+        ("ok\nok\n", "unexpected"),
+        ("\u{1b}[1mok\n", "unexpected"),
+    ] {
+        match parse_secure(out) {
+            Err(r) => assert!(r.contains(part), "{out:?}: {r}"),
+            Ok(()) => panic!("{out:?} passed"),
+        }
+    }
+}
+
+#[test]
+fn run_list_is_parsed() {
+    assert_eq!(
+        run_list_args(),
+        ["sh", "-c", RUN_LIST_SH, "sh"].map(str::to_owned)
+    );
+    assert_eq!(parse_run_list("end\n"), Some(vec![]));
+    assert_eq!(
+        parse_run_list("run 3\nrun 12\nend\n"),
+        Some(vec![RunId(3), RunId(12)])
+    );
+    let many: String = (1..=65).map(|n| format!("run {n}\n")).collect();
+    for bad in [
+        "",
+        "run 3\n",
+        "run 0\nend\n",
+        "run 03\nend\n",
+        "run x\nend\n",
+        "error root\n",
+        many.as_str(),
+    ] {
+        assert_eq!(parse_run_list(bad), None, "{bad:?}");
+    }
+}
 
 /// `/proc/net/tcp` then `/proc/net/tcp6`: loopback listeners on 41234
 /// (127.0.0.1), 7000 (::1) and 8001 (::ffff:127.0.0.1); 8080 and 8002 listen

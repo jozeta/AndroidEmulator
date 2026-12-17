@@ -560,6 +560,8 @@ impl ViewState {
                 }
             },
             Event::Accel(status) => self.accel = AccelState::Known(status),
+            // Shown by the Frida panel, which isn't there yet.
+            Event::Frida { .. } => {}
             // For the device's window (its Traffic and Logcat jumps and
             // the Timeline).
             Event::DeviceClock { .. } => {

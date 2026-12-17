@@ -40,6 +40,19 @@ pub const RUN_STOP_SH: &str = include_str!("../scripts/run_stop.sh");
 /// Prints `sha <sha256>` or `missing` for one binary (`$1` version, `$2`
 /// file name); see [`parse_install_check`].
 pub const INSTALL_CHECK_SH: &str = include_str!("../scripts/install_check.sh");
+/// Makes [`DEVICE_ROOT`], `<version>`, `run/` and `srv/` (and the binaries
+/// in `<version>`) root's own with mode 0700 and checks it (`$1` version);
+/// see [`parse_secure`].
+pub const SECURE_SH: &str = include_str!("../scripts/secure.sh");
+/// Lists the run ids that left files in `run/` (no values); see
+/// [`parse_run_list`].
+pub const RUN_LIST_SH: &str = include_str!("../scripts/run_list.sh");
+
+/// [`parse_health`]'s reason when the pid file names a process that has
+/// ended (for a server just started: most likely its port was taken).
+pub const SERVER_ENDED: &str = "The server process has ended";
+/// Most ids [`parse_run_list`] accepts (the script prints at most 64).
+const MAX_RUN_LIST: usize = 64;
 
 /// `$0` of every script.
 const PLACEHOLDER: &str = "sh";
@@ -159,7 +172,7 @@ pub fn parse_start(out: &str) -> Result<u32, String> {
         "error folder" => "Frida's folder on the device is unusable",
         "error missing" => "The Frida server isn't installed on the device",
         "error running" => "A Frida server of this app is already running",
-        "error pid" => "The server's pid file could not be written",
+        "error pid" => "The server's pid file could not be written; the server was stopped",
         _ => match first.strip_prefix("started ").and_then(number::<u32>) {
             Some(pid) if pid > 0 && it.next().is_none() => return Ok(pid),
             _ => "The start command printed something unexpected",
@@ -181,6 +194,50 @@ pub fn server_health_args(version: &str) -> Vec<String> {
 /// The `adb shell` arguments that check one installed binary.
 pub fn install_check_args(version: &str, tool: FridaTool) -> Vec<String> {
     script_args(INSTALL_CHECK_SH, &[version, tool.file_name()])
+}
+
+/// The `adb shell` arguments that make Frida's folders root's own.
+pub fn secure_args(version: &str) -> Vec<String> {
+    script_args(SECURE_SH, &[version])
+}
+
+/// Reads [`SECURE_SH`]'s output: exactly `ok`, or our own reason (never
+/// device text).
+pub fn parse_secure(out: &str) -> Result<(), String> {
+    let mut it = lines(out);
+    let first = it.next().unwrap_or_default();
+    let reason = match first {
+        "ok" if it.next().is_none() => return Ok(()),
+        "error arguments" => "The folder command's arguments were refused",
+        "error root" => "The device doesn't give root to Frida",
+        "error folder" => "Frida's folder on the device is unusable",
+        "error file" => "A Frida binary on the device is not a plain file",
+        "error owner" => "Frida's folder on the device isn't root's own",
+        _ => "The folder command printed something unexpected",
+    };
+    Err(reason.to_owned())
+}
+
+/// The `adb shell` arguments that list leftover runs.
+pub fn run_list_args() -> Vec<String> {
+    script_args(RUN_LIST_SH, &[])
+}
+
+/// Reads [`RUN_LIST_SH`]'s output: `run <id>` lines (ids above 0, at most
+/// 64), then `end`; `None` for anything else.
+pub fn parse_run_list(out: &str) -> Option<Vec<RunId>> {
+    let mut ids = Vec::new();
+    for line in lines(out) {
+        if line == "end" {
+            return Some(ids);
+        }
+        let id = line.strip_prefix("run ").and_then(number::<u32>)?;
+        if id == 0 || ids.len() >= MAX_RUN_LIST {
+            return None;
+        }
+        ids.push(RunId(id));
+    }
+    None
 }
 
 /// What [`INSTALL_CHECK_SH`] found.
@@ -304,7 +361,7 @@ pub fn parse_health(out: &str, expect_port: Option<u16>) -> ServerHealth {
     }
     match state {
         Some("ours") => {}
-        Some("dead") => return unhealthy("The server process has ended"),
+        Some("dead") => return unhealthy(SERVER_ENDED),
         Some("foreign") => return unhealthy("The pid file names a process that isn't the server"),
         _ => return unhealthy("The health check printed something unexpected"),
     }

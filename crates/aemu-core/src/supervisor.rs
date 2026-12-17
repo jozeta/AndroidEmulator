@@ -117,6 +117,7 @@ fn finish_stopped(core: &SharedCore, id: &str) {
     tracing::info!("{id} stopped");
     core.frames.remove(id);
     crate::proxy::device_gone(core, id);
+    crate::frida::device_gone(core, id);
     crate::timeline::on_device_change(core, id);
     core.emit_devices();
     if relist {
@@ -158,6 +159,7 @@ fn fail(core: &SharedCore, id: &str, state_text: &str, err: UserError) {
     drop(copies);
     core.frames.remove(id);
     crate::proxy::device_gone(core, id);
+    crate::frida::device_gone(core, id);
     crate::timeline::on_device_change(core, id);
     core.error(err);
     if let Some(name) = lost {
@@ -448,6 +450,7 @@ async fn run_spawned(
     send_input_quiet(&core, &id, Input::SyncRotation);
     crate::certs::on_device_up(&core, &id);
     crate::proxy::on_device_up(&core, &id);
+    crate::frida::on_device_up(&core, &id);
     crate::chrome_fix::on_device_up(&core, &id);
     crate::timeline::on_device_change(&core, &id);
     start_screen_poll(&core, &id, console_port, adb);
@@ -675,6 +678,7 @@ pub(crate) async fn rediscover(core: &SharedCore) {
         // Also without gRPC: certificates and the proxy only need adb.
         crate::certs::on_device_up(core, &avd.id);
         crate::proxy::on_device_up(core, &avd.id);
+        crate::frida::on_device_up(core, &avd.id);
         crate::chrome_fix::on_device_up(core, &avd.id);
         crate::timeline::on_device_change(core, &avd.id);
         if let Some(port) = info.console_port {
@@ -816,7 +820,10 @@ pub(crate) fn request_stop(core: &SharedCore, id: &str) -> Option<oneshot::Recei
 
 /// Stop, then start again with a normal boot.
 pub(crate) async fn restart(core: SharedCore, id: String) -> Result<(), UserError> {
-    crate::proxy::off_bounded(&core, &id).await;
+    tokio::join!(
+        crate::proxy::off_bounded(&core, &id),
+        crate::frida::off_bounded(&core, &id)
+    );
     if let Some(done) = request_stop(&core, &id) {
         let _ = done.await;
     }
