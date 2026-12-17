@@ -156,6 +156,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aemu-apk"
+version = "1.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "aemu-app"
 version = "1.1.0"
 dependencies = [

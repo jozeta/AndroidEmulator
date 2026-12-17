@@ -1,0 +1,77 @@
+//! APK analysis: the binary XML (AXML) of `AndroidManifest.xml` and its
+//! string pool. UI-free. Every byte comes from an untrusted APK: reads go
+//! through the bounds-checked `Reader`, every count is checked against the
+//! bytes left (and a cap) before allocating, the element tree is built with an
+//! explicit stack, strings are cut and decoded lossily, and nothing here logs.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+mod axml;
+mod bytes;
+mod strings;
+#[cfg(test)]
+pub(crate) mod testxml;
+
+pub use axml::{AttrValue, XmlAttr, XmlElement, parse_axml, render_xml};
+
+/// Most strings one string pool may hold.
+pub const MAX_STRINGS: usize = 500_000;
+/// Longest string kept, in characters; longer ones are cut.
+pub const MAX_STRING_CHARS: usize = 65_536;
+/// Most elements one binary XML document may hold.
+pub const MAX_ELEMENTS: usize = 200_000;
+/// Deepest element nesting accepted.
+pub const MAX_DEPTH: usize = 64;
+/// Most attributes on one element.
+pub const MAX_ATTRS: usize = 256;
+
+/// Why an APK or one of its parts couldn't be read. The texts name the part,
+/// so the user sees which one failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApkError {
+    #[error("not an APK (no zip archive found)")]
+    NotAnApk,
+    #[error("{0} over the limit")]
+    TooLarge(&'static str),
+    #[error("damaged {part} at byte {offset}")]
+    Malformed { part: &'static str, offset: u64 },
+    #[error("{0} is missing")]
+    MissingEntry(&'static str),
+    #[error("zip archive: {0}")]
+    Zip(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+impl ApkError {
+    /// Moves a `Malformed` offset by `base`, for errors found in a sub-slice.
+    pub(crate) fn shifted(self, base: usize) -> ApkError {
+        match self {
+            ApkError::Malformed { part, offset } => ApkError::Malformed {
+                part,
+                offset: offset.saturating_add(base as u64),
+            },
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_texts_name_the_part() {
+        let e = ApkError::Malformed {
+            part: "string pool",
+            offset: 812,
+        };
+        assert_eq!(e.to_string(), "damaged string pool at byte 812");
+        assert_eq!(
+            ApkError::TooLarge("strings").to_string(),
+            "strings over the limit"
+        );
+    }
+}
