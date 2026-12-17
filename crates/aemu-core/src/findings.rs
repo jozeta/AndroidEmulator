@@ -4748,22 +4748,63 @@ mod tests {
             Arc::clone(&snap),
             1,
             Some("Phone".into()),
+            None,
             dest.clone(),
         )
         .await
         .unwrap();
         assert_eq!(path, dest);
         let md = std::fs::read_to_string(&dest).unwrap();
+        assert!(md.starts_with("# Findings report"), "no filter line: {md}");
         assert!(md.contains("Server version revealed"), "{md}");
         assert!(md.contains("device `Phone`"), "{md}");
         // Another store shown: nothing is written.
         let other = dir.path().join("other.md");
-        let err =
-            crate::proxy::export_findings(Arc::clone(&rig.shown), snap, 2, None, other.clone())
-                .await
-                .unwrap_err();
+        let err = crate::proxy::export_findings(
+            Arc::clone(&rig.shown),
+            snap,
+            2,
+            None,
+            None,
+            other.clone(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err, crate::TRAFFIC_CHANGED_SAVE);
         assert!(!other.exists());
+        rig.findings.quit().await;
+    }
+
+    #[tokio::test]
+    async fn report_export_follows_the_filter() {
+        let rig = Rig::new();
+        let a = leaky(&rig.store, "a.test");
+        let b = leaky(&rig.store, "b.test");
+        rig.start();
+        let snap = rig.until(|s| settled(s, &[a, b])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("findings.md");
+        crate::proxy::export_findings(
+            Arc::clone(&rig.shown),
+            Arc::clone(&snap),
+            1,
+            None,
+            Some(("host:a.test `x`\u{1b}[31m".into(), vec![a])),
+            dest.clone(),
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(&dest).unwrap();
+        assert!(
+            md.starts_with("Filter: `host:a.test 'x'"),
+            "the first line names the filter: {md}"
+        );
+        assert!(!md.lines().next().unwrap().contains('\u{1b}'), "{md}");
+        assert!(md.contains("a.test"), "{md}");
+        assert!(
+            !md.contains("b.test"),
+            "the flows the filter hides stay out: {md}"
+        );
         rig.findings.quit().await;
     }
 

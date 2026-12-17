@@ -1838,7 +1838,8 @@ mod tests {
             pick,
             Pick::SaveEndpoints {
                 epoch: 1,
-                device: Some("d".into())
+                device: Some("d".into()),
+                filter: None
             }
         );
         assert!(pick.is_traffic());
@@ -1846,7 +1847,7 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [Command::Proxy(ProxyCommand::ExportEndpoints { epoch: 1, device: Some(d), dest })]
+                [Command::Proxy(ProxyCommand::ExportEndpoints { epoch: 1, device: Some(d), filter: None, dest })]
                     if d == "d" && dest == &std::path::PathBuf::from("/tmp/m.md")
             ),
             "{cmds:?}"

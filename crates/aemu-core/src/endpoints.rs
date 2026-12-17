@@ -813,6 +813,7 @@ mod tests {
             Arc::clone(&snap),
             3,
             Some("Phone".into()),
+            None,
             dest.clone(),
         )
         .await
@@ -827,9 +828,16 @@ mod tests {
         );
         // Another store shown: nothing is written.
         let other = dir.path().join("other.md");
-        let err = crate::proxy::export_endpoints(shown, snap, 4, None, other.clone())
-            .await
-            .unwrap_err();
+        let err = crate::proxy::export_endpoints(
+            Arc::clone(&shown),
+            Arc::clone(&snap),
+            4,
+            None,
+            None,
+            other.clone(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err, crate::TRAFFIC_CHANGED_SAVE);
         assert!(!other.exists());
         // Findings of another store: no counts, and the file says so.
@@ -839,10 +847,33 @@ mod tests {
         });
         let shown: crate::proxy::Shown = Arc::new(Mutex::new((Arc::clone(&store), 3)));
         let dest2 = dir.path().join("map2.md");
-        crate::proxy::export_endpoints(shown, stale, 3, None, dest2.clone())
+        crate::proxy::export_endpoints(Arc::clone(&shown), stale, 3, None, None, dest2.clone())
             .await
             .unwrap();
         let md = std::fs::read_to_string(&dest2).unwrap();
         assert!(md.contains("Findings counts unavailable"), "{md}");
+        // map_markdown_follows_the_filter: only the flows that pass, and
+        // the filter on the first line.
+        let phone = vec![ids[0]];
+        let dest3 = dir.path().join("map3.md");
+        crate::proxy::export_endpoints(
+            shown,
+            Arc::clone(&snap),
+            3,
+            None,
+            Some(("host:phone.test".into(), phone)),
+            dest3.clone(),
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(&dest3).unwrap();
+        assert!(
+            md.starts_with("Filter: `host:phone.test`\n\n# Endpoint map"),
+            "{md}"
+        );
+        assert!(
+            md.contains("phone.test") && !md.contains("tablet.test"),
+            "{md}"
+        );
     }
 }

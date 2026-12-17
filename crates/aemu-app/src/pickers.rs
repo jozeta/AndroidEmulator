@@ -31,11 +31,20 @@ pub enum Pick {
     /// A session file to open.
     OpenSession,
     /// Where to save the findings report of the store at `epoch` (the
-    /// findings' epoch), for `device`'s flows or every device's.
-    SaveFindings { epoch: u64, device: Option<String> },
+    /// findings' epoch), for `device`'s flows or every device's; with the
+    /// Flows filter on, its text and the flows that pass it.
+    SaveFindings {
+        epoch: u64,
+        device: Option<String>,
+        filter: Option<(String, Vec<FlowId>)>,
+    },
     /// Where to save the endpoint map of the store at `epoch`, for
-    /// `device`'s flows or every device's.
-    SaveEndpoints { epoch: u64, device: Option<String> },
+    /// `device`'s flows or every device's (and the filter, as above).
+    SaveEndpoints {
+        epoch: u64,
+        device: Option<String>,
+        filter: Option<(String, Vec<FlowId>)>,
+    },
     /// A payload file for Repeater tab `tab`'s Intruder. Only the path goes
     /// back to the tab; the core reads and checks the file (size, regular
     /// file) when a run starts.
@@ -172,24 +181,34 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
             .take(1)
             .map(|p| Command::Proxy(ProxyCommand::LoadSession(p)))
             .collect(),
-        Pick::SaveFindings { epoch, device } => paths
+        Pick::SaveFindings {
+            epoch,
+            device,
+            filter,
+        } => paths
             .into_iter()
             .take(1)
             .map(|dest| {
                 Command::Proxy(ProxyCommand::ExportFindings {
                     epoch: *epoch,
                     device: device.clone(),
+                    filter: filter.clone(),
                     dest,
                 })
             })
             .collect(),
-        Pick::SaveEndpoints { epoch, device } => paths
+        Pick::SaveEndpoints {
+            epoch,
+            device,
+            filter,
+        } => paths
             .into_iter()
             .take(1)
             .map(|dest| {
                 Command::Proxy(ProxyCommand::ExportEndpoints {
                     epoch: *epoch,
                     device: device.clone(),
+                    filter: filter.clone(),
                     dest,
                 })
             })

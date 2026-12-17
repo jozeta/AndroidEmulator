@@ -1,7 +1,7 @@
 //! Why a flow is marked as a finding: for each finding on it, its title and
 //! severity, why that kind matters, and what was seen (names only, never a
-//! value). The Path cell's hover, the keyboard-focused row and the
-//! inspector's Overview show the same explanations.
+//! value). The Findings column's hover (on its mark) and the inspector's
+//! Overview show the same explanations.
 
 use crate::widgets::truncate;
 use aemu_core::{Finding, FindingKind, Side, Where, sanitize_line};

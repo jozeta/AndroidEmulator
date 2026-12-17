@@ -127,6 +127,10 @@ pub enum ProxyCommand {
     ExportFindings {
         epoch: u64,
         device: Option<String>,
+        /// The Flows filter shown, when one is on: its text and the flows
+        /// that pass it. Only those flows are reported, and the file
+        /// starts with a `Filter:` line.
+        filter: Option<(String, Vec<FlowId>)>,
         dest: PathBuf,
     },
     /// Write the endpoint map of the store shown (of `device`'s flows, or
@@ -138,6 +142,8 @@ pub enum ProxyCommand {
     ExportEndpoints {
         epoch: u64,
         device: Option<String>,
+        /// The Flows filter shown, as for `ExportFindings`.
+        filter: Option<(String, Vec<FlowId>)>,
         dest: PathBuf,
     },
 }
@@ -613,12 +619,13 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
         ProxyCommand::ExportFindings {
             epoch,
             device,
+            filter,
             dest,
         } => {
             let snap = c.proxy.findings.snapshot();
             let shown = c.proxy.shown();
             tokio::spawn(async move {
-                match export_findings(shown, snap, epoch, device, dest).await {
+                match export_findings(shown, snap, epoch, device, filter, dest).await {
                     Ok(path) => c.emit(Event::Saved {
                         what: SAVED_FINDINGS.into(),
                         path,
@@ -638,12 +645,13 @@ pub(crate) fn handle(core: &SharedCore, cmd: ProxyCommand) {
         ProxyCommand::ExportEndpoints {
             epoch,
             device,
+            filter,
             dest,
         } => {
             let snap = c.proxy.findings.snapshot();
             let shown = c.proxy.shown();
             tokio::spawn(async move {
-                match export_endpoints(shown, snap, epoch, device, dest).await {
+                match export_endpoints(shown, snap, epoch, device, filter, dest).await {
                     Ok(path) => c.emit(Event::Saved {
                         what: SAVED_ENDPOINTS.into(),
                         path,
@@ -796,15 +804,49 @@ fn write_har_file(
     })
 }
 
+/// The rows of `rows` that `filter` keeps (all without one).
+fn filtered(
+    mut rows: Vec<aemu_proxy::FlowSummary>,
+    filter: &Option<(String, Vec<FlowId>)>,
+) -> Vec<aemu_proxy::FlowSummary> {
+    if let Some((_, ids)) = filter {
+        let keep: std::collections::HashSet<FlowId> = ids.iter().copied().collect();
+        rows.retain(|r| keep.contains(&r.id));
+    }
+    rows
+}
+
+/// Characters of a filter quoted at most on an export's first line.
+const FILTER_LINE_CHARS: usize = 300;
+
+/// The first line of an export made through a filter: "Filter: `<query>`"
+/// (the query plain, one line, capped, without backticks), then a blank
+/// line; empty without a filter.
+pub fn filter_line(filter: &Option<(String, Vec<FlowId>)>) -> String {
+    match filter {
+        Some((query, _)) => {
+            let plain = crate::sanitize_line(query, false).replace('`', "'");
+            let mut q: String = plain.chars().take(FILTER_LINE_CHARS).collect();
+            if plain.chars().count() > FILTER_LINE_CHARS {
+                q.push('…');
+            }
+            format!("Filter: `{q}`\n\n")
+        }
+        None => String::new(),
+    }
+}
+
 /// Writes the findings of `snap` on the store `shown` (of `device`, or
-/// every device) as a Markdown report at `dest` on a blocking worker; the
-/// path written. Refused, writing nothing, when the store shown or the
-/// findings are no longer of `epoch`.
+/// every device; only the flows of `filter` when given) as a Markdown
+/// report at `dest` on a blocking worker; the path written. Refused,
+/// writing nothing, when the store shown or the findings are no longer of
+/// `epoch`.
 pub(crate) async fn export_findings(
     shown: Shown,
     snap: Arc<crate::findings::FindingsSnapshot>,
     epoch: u64,
     device: Option<String>,
+    filter: Option<(String, Vec<FlowId>)>,
     dest: PathBuf,
 ) -> Result<PathBuf, String> {
     tokio::task::spawn_blocking(move || {
@@ -812,13 +854,14 @@ pub(crate) async fn export_findings(
         if shown_epoch != epoch || snap.epoch != epoch {
             return Err(TRAFFIC_CHANGED_SAVE.to_owned());
         }
-        let rows = all_rows(&store);
-        let md = crate::findings::findings_report(
-            &snap,
-            &rows,
-            device.as_deref(),
-            aemu_platform::app_version(),
-        );
+        let rows = filtered(all_rows(&store), &filter);
+        let md = filter_line(&filter)
+            + &crate::findings::findings_report(
+                &snap,
+                &rows,
+                device.as_deref(),
+                aemu_platform::app_version(),
+            );
         write_replacing(&dest, |out| {
             std::io::Write::write_all(out, md.as_bytes()).map_err(|e| e.to_string())
         })
@@ -845,14 +888,15 @@ fn all_rows(store: &aemu_proxy::FlowStore) -> Vec<aemu_proxy::FlowSummary> {
 }
 
 /// Writes the endpoint map of the store shown (of `device`'s flows, or
-/// every device's) as Markdown at `dest` on a blocking worker; the path
-/// written. Refused, writing nothing, when the store shown or the findings
-/// are no longer of `epoch`.
+/// every device's; only the flows of `filter` when given) as Markdown at
+/// `dest` on a blocking worker; the path written. Refused, writing
+/// nothing, when the store shown or the findings are no longer of `epoch`.
 pub(crate) async fn export_endpoints(
     shown: Shown,
     snap: Arc<crate::findings::FindingsSnapshot>,
     epoch: u64,
     device: Option<String>,
+    filter: Option<(String, Vec<FlowId>)>,
     dest: PathBuf,
 ) -> Result<PathBuf, String> {
     tokio::task::spawn_blocking(move || {
@@ -862,7 +906,7 @@ pub(crate) async fn export_endpoints(
         }
         // Findings are counted only when they are of the store shown.
         let current = snap.epoch == epoch;
-        let rows = all_rows(&store);
+        let rows = filtered(all_rows(&store), &filter);
         let map = crate::endpoints::build_map_where(
             &rows,
             &|r| device.as_deref().is_none_or(|d| r.device == d),
@@ -874,7 +918,7 @@ pub(crate) async fn export_endpoints(
                 }
             },
         );
-        let mut md = crate::endpoints::map_markdown(&map);
+        let mut md = filter_line(&filter) + &crate::endpoints::map_markdown(&map);
         if !current {
             md = md.replacen(
                 "# Endpoint map\n",

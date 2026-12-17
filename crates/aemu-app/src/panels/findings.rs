@@ -226,15 +226,74 @@ fn flows(n: usize) -> String {
     format!("{n} {}", if n == 1 { "flow" } else { "flows" })
 }
 
-/// The line over the groups: how many flows have findings, and whether
-/// some are still being checked.
-pub fn status_line(groups: &[KindCount], with_findings: usize, pending: usize) -> String {
+/// The findings of one scope as the Findings tab's badge and the view's
+/// line count them: each finding of Low severity and above by its
+/// severity, Info apart, and the flows with one of Low or above.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FindingsCount {
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+    /// Info findings (technologies included): never in the total.
+    pub info: usize,
+    /// The flows with a finding of Low severity or above.
+    pub flows: usize,
+}
+
+impl FindingsCount {
+    /// The findings of Low severity and above.
+    pub fn total(self) -> usize {
+        self.high + self.medium + self.low
+    }
+
+    /// Counts the findings of `snap` on `rows`.
+    pub fn of<'a>(
+        snap: &FindingsSnapshot,
+        rows: impl IntoIterator<Item = &'a FlowSummary>,
+    ) -> FindingsCount {
+        let mut count = FindingsCount::default();
+        for r in rows {
+            let mut flagged = false;
+            for f in snap.by_flow.get(&r.id).map_or(&[][..], Vec::as_slice) {
+                match f.severity() {
+                    Severity::High => count.high += 1,
+                    Severity::Medium => count.medium += 1,
+                    Severity::Low => count.low += 1,
+                    Severity::Info => {
+                        count.info += 1;
+                        continue;
+                    }
+                }
+                flagged = true;
+            }
+            count.flows += usize::from(flagged);
+        }
+        count
+    }
+}
+
+/// The line over the groups: how many findings of Low severity and above
+/// (the number on the tab's badge) in how many flows, the Info findings
+/// apart, the kinds, and whether some flows are still being checked.
+pub fn status_line(groups: &[KindCount], count: FindingsCount, pending: usize) -> String {
     let found = if groups.is_empty() {
         "No findings".to_owned()
     } else {
+        let n = count.total();
+        let mut line = if n == 0 {
+            "No findings of Low severity or above".to_owned()
+        } else {
+            format!(
+                "{n} {} in {}",
+                if n == 1 { "finding" } else { "findings" },
+                flows(count.flows)
+            )
+        };
+        if count.info > 0 {
+            line.push_str(&format!(" + {} info", count.info));
+        }
         format!(
-            "{} with findings, {} {}",
-            flows(with_findings),
+            "{line}, {} {}",
             groups.len(),
             if groups.len() == 1 { "kind" } else { "kinds" }
         )
@@ -279,7 +338,7 @@ type GroupsKey = (u64, u64, u64, bool, u64);
 /// The grouping as last made, and for which snapshot, rows and scope.
 #[derive(Debug, Default)]
 pub struct FindingsView {
-    cache: Option<(GroupsKey, (Vec<KindCount>, usize))>,
+    cache: Option<(GroupsKey, (Vec<KindCount>, FindingsCount))>,
     /// The technologies of the same flows as the cached groups.
     tech: Vec<TechRow>,
     /// The Technologies table is sorted by category (else by host).
@@ -298,7 +357,7 @@ impl FindingsView {
         rows_version: u64,
         device: Option<&str>,
         filter: (u64, &dyn Fn(&FlowSummary) -> bool),
-    ) -> (Vec<KindCount>, usize) {
+    ) -> (Vec<KindCount>, FindingsCount) {
         let (filter_key, matches) = filter;
         let key = (
             snap.epoch,
@@ -314,11 +373,7 @@ impl FindingsView {
         }
         let keep = |r: &FlowSummary| device.is_none_or(|d| r.device == d) && matches(r);
         let groups = group_where(snap, rows, &keep);
-        let with = rows
-            .iter()
-            .filter(|r| keep(r))
-            .filter(|r| snap.by_flow.get(&r.id).is_some_and(|l| !l.is_empty()))
-            .count();
+        let with = FindingsCount::of(snap, rows.iter().filter(|r| keep(r)));
         self.tech = technology_rows(snap, rows.iter().filter(|r| keep(r)));
         self.cache = Some((key, (groups.clone(), with)));
         (groups, with)
@@ -330,7 +385,7 @@ impl FindingsView {
         ui: &mut Ui,
         id: &str,
         groups: &[KindCount],
-        with_findings: usize,
+        count: FindingsCount,
         pending: usize,
         every_device: &mut bool,
     ) -> Option<FindingsAction> {
@@ -349,7 +404,7 @@ impl FindingsView {
             ui.checkbox(every_device, "All devices")
                 .on_hover_text("Findings of every device's flows, not only this device's");
         });
-        muted(ui, status_line(groups, with_findings, pending));
+        muted(ui, status_line(groups, count, pending));
         note(ui, ABOUT_LINE);
         if groups.is_empty() {
             ui.add_space(8.0);
@@ -604,7 +659,16 @@ mod tests {
         // The view draws them in that order, with counts.
         let mut v = FindingsView::default();
         let (groups, with) = v.groups(&f.snap, &f.rows, 1, Some("d"), (0, &|_| true));
-        assert_eq!(with, 3);
+        assert_eq!(
+            with,
+            FindingsCount {
+                high: 1,
+                medium: 2,
+                low: 0,
+                info: 1,
+                flows: 2
+            }
+        );
         let texts = draw(&mut v, &groups, with, 2);
         let at = |t: &str| {
             texts
@@ -619,7 +683,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t == "3 flows with findings, 2 kinds · still checking 2 flows…"),
+                .any(|t| t == "3 findings in 2 flows + 1 info, 2 kinds · still checking 2 flows…"),
             "{texts:?}"
         );
     }
@@ -628,7 +692,12 @@ mod tests {
     fn severity_shown_as_text() {
         let f = fixture();
         let groups = group(&f.snap, &f.rows, Some("d"));
-        let texts = draw(&mut FindingsView::default(), &groups, 3, 0);
+        let texts = draw(
+            &mut FindingsView::default(),
+            &groups,
+            FindingsCount::default(),
+            0,
+        );
         let joined = texts.join("\n");
         // The header carries the words, not only a colour.
         assert!(
@@ -644,7 +713,12 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Info"), "{texts:?}");
         assert_eq!(severity_text(Severity::Low, Severity::Low), "Low");
         // An empty view says so.
-        let texts = draw(&mut FindingsView::default(), &[], 0, 0);
+        let texts = draw(
+            &mut FindingsView::default(),
+            &[],
+            FindingsCount::default(),
+            0,
+        );
         assert!(texts.iter().any(|t| t == EMPTY_LINE), "{texts:?}");
     }
 
@@ -732,7 +806,8 @@ mod tests {
         let shown = v.visible("d");
         assert_eq!(shown.len(), 2, "{shown:?}");
         let texts: Vec<String> = two_passes(&mut v).2.into_iter().map(|t| t.0).collect();
-        assert!(texts.iter().any(|t| t == "⚑ /x"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "⚑"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "/x"), "{texts:?}");
     }
 
     #[test]
@@ -743,7 +818,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t.starts_with("3 flows with findings, 2 kinds")),
+                .any(|t| t.starts_with("3 findings in 2 flows + 1 info, 2 kinds")),
             "{texts:?}"
         );
         v.set_query("host:a1.test");
@@ -751,7 +826,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t.starts_with("1 flow with findings, 2 kinds")),
+                .any(|t| t.starts_with("2 findings in 1 flow, 2 kinds")),
             "{texts:?}"
         );
         assert!(!texts.iter().any(|t| t.starts_with("com.b")), "{texts:?}");
@@ -762,7 +837,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t.starts_with("2 flows with findings, 2 kinds")),
+                .any(|t| t.starts_with("2 findings in 1 flow + 1 info, 2 kinds")),
             "{texts:?}"
         );
         // Nothing matches: nothing listed.
@@ -782,7 +857,8 @@ mod tests {
             pick,
             Pick::SaveFindings {
                 epoch: 1,
-                device: Some("d".into())
+                device: Some("d".into()),
+                filter: None
             }
         );
         assert!(pick.is_traffic());
@@ -790,7 +866,7 @@ mod tests {
         assert!(
             matches!(
                 cmds.as_slice(),
-                [Command::Proxy(ProxyCommand::ExportFindings { epoch: 1, device: Some(d), dest })]
+                [Command::Proxy(ProxyCommand::ExportFindings { epoch: 1, device: Some(d), filter: None, dest })]
                     if d == "d" && dest == &std::path::PathBuf::from("/tmp/f.md")
             ),
             "{cmds:?}"
@@ -806,6 +882,7 @@ mod tests {
         );
         let (ok, line) = v.action_line().expect("said");
         assert!(ok && line.contains("Findings report"), "{line}");
+        assert!(!line.contains("filtered"), "{line}");
         // A snapshot of another store is not used.
         let mut other = f.snap.clone();
         other.epoch = 9;
@@ -928,7 +1005,7 @@ mod tests {
     fn draw(
         v: &mut FindingsView,
         groups: &[KindCount],
-        with: usize,
+        with: FindingsCount,
         pending: usize,
     ) -> Vec<String> {
         let ctx = egui::Context::default();
@@ -950,5 +1027,50 @@ mod tests {
                 .collect();
         }
         texts
+    }
+
+    #[test]
+    fn filtered_report_names_the_filter_and_says_n_of_m() {
+        let f = fixture();
+        let mut v = tab(&f);
+        v.set_query("host:a1.test");
+        let (_, pick) = click(&mut v, SAVE_REPORT);
+        let pick = pick.expect("a picker");
+        let a1 = v
+            .rows()
+            .iter()
+            .find(|r| r.host == "a1.test")
+            .expect("a1")
+            .id;
+        assert_eq!(
+            pick,
+            Pick::SaveFindings {
+                epoch: 1,
+                device: Some("d".into()),
+                filter: Some(("host:a1.test".into(), vec![a1]))
+            }
+        );
+        let cmds = crate::pickers::commands_for("d", &pick, vec!["/tmp/f.md".into()]);
+        assert!(
+            matches!(
+                cmds.as_slice(),
+                [Command::Proxy(ProxyCommand::ExportFindings { filter: Some((q, ids)), .. })]
+                    if q == "host:a1.test" && ids == &[a1]
+            ),
+            "{cmds:?}"
+        );
+        v.after_pick(&pick, true, None);
+        v.on_event(
+            "d",
+            &aemu_core::Event::Saved {
+                what: aemu_core::SAVED_FINDINGS.into(),
+                path: "/tmp/f.md".into(),
+            },
+        );
+        let (ok, line) = v.action_line().expect("said");
+        assert!(
+            ok && line.ends_with("Saved 1 of 3 flows (filtered)"),
+            "{line}"
+        );
     }
 }

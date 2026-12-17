@@ -27,7 +27,7 @@
 //!   [`is_decrypted_tunnel`]).
 //! - `is:edited` (a rule or the owner changed the request or response),
 //!   or more precisely `edited:hand` (the owner changed it in Intercept),
-//!   `edited:rules` (a Match & Replace rule did) and `edited:any` (either),
+//!   `edited:rules` (a Match & Replace rule or Remove HSTS did) and `edited:any` (either),
 //!   `is:sent` (the owner sent it from the Repeater or the Intruder),
 //!   `is:websocket` (a WebSocket upgrade, whether it opened or not; see
 //!   [`is_websocket`]).
@@ -317,7 +317,8 @@ enum Test {
     Edited,
     /// `edited:hand`: the owner changed a side in Intercept.
     EditedByHand,
-    /// `edited:rules`: a Match & Replace rule changed a side.
+    /// `edited:rules`: a Match & Replace rule (or Remove HSTS) changed a
+    /// side.
     EditedByRules,
     Sent,
     WebSocket,
@@ -631,7 +632,7 @@ pub fn flow_query_help() -> Vec<(String, String)> {
                         .map(|v| format!("edited:{v}"))
                         .collect::<Vec<_>>()
                         .join("  "),
-                    "changed by you in Intercept, by a Match & Replace rule, or either",
+                    "changed by you in Intercept, by a Match & Replace rule (or Remove HSTS), or either",
                 ),
                 "finding" => (
                     "finding:token-in-url  finding:cleartext".into(),
@@ -1049,6 +1050,9 @@ pub enum SortKey {
     ReqSize,
     ResSize,
     Duration,
+    /// The most severe finding. Summaries don't hold findings: the caller
+    /// sorts by them, and here every flow compares equal.
+    Findings,
 }
 
 /// Compares text ignoring case, without allocating.
@@ -1079,6 +1083,7 @@ fn cmp_by(key: SortKey, a: &FlowSummary, b: &FlowSummary) -> Ordering {
         SortKey::ReqSize => a.req_size.cmp(&b.req_size),
         SortKey::ResSize => a.res_size.cmp(&b.res_size),
         SortKey::Duration => a.duration_ms.cmp(&b.duration_ms),
+        SortKey::Findings => Ordering::Equal,
     }
 }
 

@@ -412,7 +412,7 @@ WebSocket), `device:`, `package:`, `type:`,
 time on this computer, as the Time column shows it: month-day and time, `.mmm` if you like, quoted),
 `is:error`, `is:tls-rejected`, `is:tunnel` (a CONNECT tunnel whose TLS was decrypted, as in an opened
 session; the live proxy records only its requests), `is:edited` (a rule or you changed the request or
-response; `edited:hand` only your Intercept edits, `edited:rules` only Match & Replace rules,
+response; `edited:hand` only your Intercept edits, `edited:rules` only Match & Replace rules (or Remove HSTS, which works as a rule),
 `edited:any` either), `is:sent` (sent from the Repeater or the Intruder), `is:websocket` (a WebSocket upgrade,
 opened or not), `is:finding` (a passive check found
 something; see **Findings** below) and `finding:<kind>` (one kind, such as `finding:token-in-url`), `-` to leave rows out,
@@ -719,20 +719,27 @@ beyond, with both sizes).
 **Find weak spots in an app's traffic (Findings).** Every completed flow of the traffic shown (live
 or an opened session) is checked once in the background by passive checks: they only read the URL,
 headers and bodies (the first 1 MiB of each, gzip and deflate decoded), and never send or change
-anything. A flow with findings gets **⚑** at the start of its Path cell. Its hover explains each
-finding (at most five, then "… N more (see the Findings view)"): the title and severity ("Cookie
-without Secure · Low"), why that kind matters, and what was seen on this flow (which header, cookie,
-parameter, field or secret rule; names only, never a value). The row the keyboard is on shows the same
-without hover, and the inspector's Overview lists them under **Findings**.
-`is:finding` shows those flows and `finding:<kind>` one kind. The **Findings** tab in the strip at
+anything. The Flows table's narrow **⚑** column (before Path) marks them: **⚑** for a flow with a
+finding of Low severity or above, a small hollow circle for a flow with Info findings only, nothing
+otherwise (technologies are not findings). Hold the pointer on the mark to see each finding explained
+(at most five, then "… N more (see the Findings view)"): the title and severity ("Cookie without
+Secure · Low"), why that kind matters, and what was seen on this flow (which header, cookie,
+parameter, field or secret rule; names only, never a value); the box goes when the pointer leaves
+the mark. Without a pointer (keyboard, screen reader), select the flow: the inspector's Overview lists
+the same under **Findings**, with a quiet **Technologies** line under it. The column can be hidden
+in **Columns** and sorts by the most severe finding. `is:finding` shows the flows with any finding
+(Info too) and `finding:<kind>` one kind. The **Findings** tab in the strip at
 the top of the Traffic tab carries a badge with the number of findings of Low severity and above
 (Info is not counted, and technologies never are), coloured by the most severe one, up to "999+", in the
 same scope as the view (this device or all devices, narrowed by the Flows filter); its hover splits
-the count by severity, and the badge is hidden at zero. The **Findings** view groups them by kind (the most severe first) and then by app, with the
-number of flows and the severity as a word (and a colour); "still checking N flows…" shows while the
+the count by severity, and the badge is hidden at zero. The view's first line says the same number:
+"20 findings in 12 flows + 3 info, 4 kinds". The **Findings** view groups them by kind (the most
+severe first) and then by app, with the number of flows and the severity as a word (and a colour); "still checking N flows…" shows while the
 check catches up. Click an app to see its flows in the Flows view (the filter becomes
 `finding:<kind> package:<app>`). **All devices** widens the view from this device's flows to every
-device's. **Save report…** writes a Markdown report: the date, the scope, a summary table (kind,
+device's. **Save report…** writes a Markdown report (while a Flows filter is on, only the flows that
+pass it: the file starts with ``Filter: `<query>` ``, and the message says "Saved N of M flows
+(filtered)"; **Save as Markdown…** in the Map view does the same): the date, the scope, a summary table (kind,
 severity, flows, apps), then per kind its advice and per app the flows (method, URL, status and
 where; 50 per app, then "and N more"). Findings never hold the matched text: they name where
 something is (the URL, a query parameter, header or cookie name, the body), never its value, and
@@ -780,7 +787,7 @@ paths and, on HTML pages only, markers in the page. The **Technologies** section
 Findings view lists them per app and host, with the version when one was exposed, the category and
 what showed it ("nginx 1.25.3 · Web server · Server header"); sort by host or by category, and click
 a host to see its flows (the filter becomes `host:` and `package:`). It follows the Flows filter.
-Technologies are Info and kept apart from findings: they never set **⚑**, never count for
+Technologies are Info and kept apart from findings: they never set **⚑** or the Info circle, never count for
 `is:finding`, the Findings tab's badge or the Map's counts, and have no kind group of their own;
 `finding:technology` filters the flows that show one. The report lists them in a **Technologies**
 table (app, host, technology, version, category, evidence).

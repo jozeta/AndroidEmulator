@@ -30,14 +30,14 @@ use crate::pickers::Pick;
 use crate::widgets::{self, MessageKind, muted, truncate};
 use aemu_core::{
     BodyForm, CREDENTIALS_LEFT_OUT, Command, CredentialCheck, CredentialMode, DECODE_FAILED,
-    DeviceKind, ENDPOINTS_SAVE_FAILED, Event, FINDINGS_SAVE_FAILED, FindingKind, FindingTag,
-    FindingsSnapshot, FlowFacts, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary,
-    HAR_EXPORT_FAILED, HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand,
-    InterceptSettings, MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings, Origin, ProxyCommand,
-    QUIC_NEEDS_ROOT, QueryError, SAVED_ENDPOINTS, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT,
-    SAVED_SESSION, SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, SearchSnapshot, Side, SortKey,
-    TrafficPrefs, Transport, UserError, flow_kind, flow_token, flows_credential_check, has_secret,
-    is_websocket, query_tokens, sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
+    DeviceKind, ENDPOINTS_SAVE_FAILED, Event, FINDINGS_SAVE_FAILED, FindingTag, FindingsSnapshot,
+    FlowFacts, FlowId, FlowKind, FlowQuery, FlowState, FlowStore, FlowSummary, HAR_EXPORT_FAILED,
+    HarCredentials, HeldId, HeldView, HostIsolation, InterceptCommand, InterceptSettings,
+    MAX_CURL_BODY, MAX_QUERY_CHARS, MatchReplaceSettings, Origin, ProxyCommand, QUIC_NEEDS_ROOT,
+    QueryError, SAVED_ENDPOINTS, SAVED_FINDINGS, SAVED_HAR, SAVED_HAR_LEFT_OUT, SAVED_SESSION,
+    SESSION_OPEN_FAILED, SESSION_SAVE_FAILED, SearchSnapshot, Side, SortKey, TrafficPrefs,
+    Transport, UserError, flow_kind, flow_token, flows_credential_check, has_secret, is_websocket,
+    query_tokens, sanitize_line, sort_flows, tls_rejected_label, to_curl_checked,
 };
 use egui::{Button, Id, Label, Modifiers, RichText, TextEdit, Ui, vec2};
 use std::collections::{BTreeSet, HashMap};
@@ -48,6 +48,9 @@ use std::time::Instant;
 /// Under the switches on a Play Store device (the App column is always
 /// `unknown` there).
 pub const APP_NAMES_PLAY: &str = "App names need root (Research devices)";
+/// Beside the App picker when it is off: short, the section's note says
+/// the rest.
+pub const APP_PICKER_OFF: &str = "Needs root";
 /// Under the switches on a Research device.
 pub const APP_NAMES_GUESS: &str = "App names are a best guess from the device's connection table";
 /// Clear while a saved session is shown.
@@ -196,7 +199,7 @@ pub fn app_labels(apps: &[String]) -> Vec<String> {
 /// Whether the app filter can be used (app names need root).
 pub fn app_filter_availability(kind: DeviceKind) -> Availability {
     match kind {
-        DeviceKind::PlayStore => Err(APP_NAMES_PLAY),
+        DeviceKind::PlayStore => Err(APP_PICKER_OFF),
         DeviceKind::Research => Ok(()),
     }
 }
@@ -232,15 +235,23 @@ fn saved_line(what: &str, path: &std::path::Path) -> String {
 }
 
 /// The names the settings keep the columns under, in [`columns`] order.
-pub const COLUMN_NAMES: [&str; 13] = [
-    "time", "device", "app", "method", "host", "path", "status", "kind", "type", "proto", "req",
-    "res", "duration",
+pub const COLUMN_NAMES: [&str; 14] = [
+    "time", "device", "app", "method", "host", "findings", "path", "status", "kind", "type",
+    "proto", "req", "res", "duration",
 ];
+
+/// The Findings column (in [`columns`] order).
+pub const FINDINGS_COL: usize = 5;
+/// The Path column.
+pub const PATH_COL: usize = 6;
+
+/// The Findings column's title hover.
+pub const FINDINGS_COL_HOVER: &str = "Findings: ⚑ a finding of Low severity or above, ○ Info findings only. Hover the mark to see why; the inspector's Overview lists them too.";
 
 /// The traffic table's columns, in [`SORT_KEYS`] order. The highest
 /// priority number goes first when the panel is narrow: Device, Proto,
 /// Type, Req and Res before the rest. The user picks which are on.
-pub fn columns() -> [Col<'static>; 13] {
+pub fn columns() -> [Col<'static>; 14] {
     [
         Col::new("Time", 92.0)
             .priority(3)
@@ -251,6 +262,7 @@ pub fn columns() -> [Col<'static>; 13] {
             .hover("The app that probably opened the connection: a best guess, never certain"),
         Col::new("Method", 64.0).priority(1),
         Col::new("Host", 160.0).priority(1),
+        Col::new("⚑", 28.0).priority(1).hover(FINDINGS_COL_HOVER),
         Col::fill("Path"),
         Col::new("Status", 70.0).priority(1),
         Col::new("Kind", 64.0)
@@ -275,12 +287,13 @@ pub fn columns() -> [Col<'static>; 13] {
 }
 
 /// The sort key of each column (`None`: the column doesn't sort).
-pub const SORT_KEYS: [Option<SortKey>; 13] = [
+pub const SORT_KEYS: [Option<SortKey>; 14] = [
     Some(SortKey::Time),
     Some(SortKey::Device),
     Some(SortKey::Package),
     Some(SortKey::Method),
     Some(SortKey::Host),
+    Some(SortKey::Findings),
     Some(SortKey::Path),
     Some(SortKey::Status),
     None,
@@ -439,18 +452,15 @@ fn plain(text: &str) -> String {
 }
 
 /// The marks at the start of a Path cell (Decision 25): `✎` a side was
-/// edited (by rules or by hand), `↻` sent by you (Repeater, Intruder), `⚑`
-/// a passive check found something (`flagged`); each followed by a space.
-pub fn path_marks(s: &FlowSummary, flagged: bool) -> String {
+/// edited (by rules or by hand), `↻` sent by you (Repeater, Intruder), `⇄`
+/// a WebSocket; each followed by a space. Findings have their own column.
+pub fn path_marks(s: &FlowSummary) -> String {
     let mut marks = String::new();
     if s.req_edit.is_edited() || s.res_edit.is_edited() {
         marks.push_str("✎ ");
     }
     if s.origin != Origin::Device {
         marks.push_str("↻ ");
-    }
-    if flagged {
-        marks.push_str("⚑ ");
     }
     if is_websocket(s) {
         marks.push_str("⇄ ");
@@ -535,14 +545,30 @@ fn method_cell(ui: &mut Ui, method: String, tag: EditTag, p: &crate::theme::Pale
     }
 }
 
+/// The Findings cell: `⚑` for a finding of Low severity or above, a small
+/// muted hollow circle for Info findings only (a shape, not only a
+/// colour), else nothing.
+fn findings_cell(ui: &mut Ui, mark: FindingMark, p: &crate::theme::Palette) {
+    match mark {
+        FindingMark::Flagged => {
+            ui.add(Label::new("⚑"));
+        }
+        FindingMark::Info => {
+            let (rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter()
+                .circle_stroke(rect.center(), 3.0, egui::Stroke::new(1.2, p.muted));
+        }
+        FindingMark::None => {}
+    }
+}
+
 /// How wide a findings tip may grow before it wraps.
 const TIP_WIDTH: f32 = 420.0;
 
-/// The Path cell's tip for a flow with findings: `head` (the URL and what
-/// its marks mean), then each finding explained (at most
-/// [`finding_explain::MAX_EXPLAINED`]), titles in `strong`.
-pub fn path_tip(
-    head: &str,
+/// The Findings cell's tip: each finding of the flow explained (at most
+/// [`finding_explain::MAX_EXPLAINED`], then "… N more"), titles in
+/// `strong`. Shown while the pointer is on the mark, gone when it leaves.
+pub fn findings_tip(
     list: &[aemu_core::Finding],
     font: egui::FontId,
     strong: egui::Color32,
@@ -550,18 +576,14 @@ pub fn path_tip(
 ) -> egui::text::LayoutJob {
     let (shown, more) = finding_explain::explain(list);
     let mut job = egui::text::LayoutJob::default();
-    let plain = egui::TextFormat::simple(font.clone(), text);
-    job.append(head, 0.0, plain.clone());
-    job.append("\n\n", 0.0, plain);
     finding_explain::append_explained(&mut job, &shown, more, font, strong, text);
     job.wrap.max_width = TIP_WIDTH;
     job
 }
 
-/// What a Path cell's marks mean, for its hover; `findings` are the kinds
-/// found on the flow (explained in full after this, see
-/// [`finding_explain`]).
-fn mark_meaning(s: &FlowSummary, findings: &[FindingTag]) -> Option<String> {
+/// What a Path cell's marks mean, for its hover (findings are explained on
+/// the Findings column's mark).
+fn mark_meaning(s: &FlowSummary) -> Option<String> {
     let mut parts = Vec::new();
     if s.req_edit.is_edited() || s.res_edit.is_edited() {
         parts.push("✎ Edited before it went on (the inspector shows the original)".to_string());
@@ -572,34 +594,65 @@ fn mark_meaning(s: &FlowSummary, findings: &[FindingTag]) -> Option<String> {
     if is_websocket(s) {
         parts.push("⇄ WebSocket (the Messages tab shows its messages)".to_string());
     }
-    if !findings.is_empty() {
-        let titles: Vec<&str> = findings
-            .iter()
-            .filter_map(|t| FindingKind::from_id(t.0).map(FindingKind::title))
-            .collect();
-        parts.push(format!(
-            "⚑ Findings: {} (see the Findings view)",
-            titles.join(", ")
-        ));
-    }
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-/// The text of column `col` (in [`columns`] order) for one flow, without
-/// the findings mark (tests).
-#[cfg(test)]
-pub fn cell_text(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> String {
-    cell_text_marked(s, col, api, system_trusted, false)
+/// What a flow's Findings cell shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FindingMark {
+    /// No findings (technologies are not findings).
+    None,
+    /// Info findings only: a small hollow circle, muted.
+    Info,
+    /// A finding of Low severity or above: `⚑`.
+    Flagged,
 }
 
-/// [`cell_text`], the Path cell marked `⚑` when `flagged` (the flow has
-/// findings).
+impl FindingMark {
+    /// The mark of a flow with `list` as its findings.
+    pub fn of(list: &[aemu_core::Finding]) -> FindingMark {
+        if list
+            .iter()
+            .any(|f| f.severity() != aemu_core::Severity::Info)
+        {
+            FindingMark::Flagged
+        } else if list.is_empty() {
+            FindingMark::None
+        } else {
+            FindingMark::Info
+        }
+    }
+}
+
+/// The highest severity among `list` as a sort rank (0: no findings).
+fn severity_rank(list: &[aemu_core::Finding]) -> u8 {
+    use aemu_core::Severity;
+    list.iter()
+        .map(|f| match f.severity() {
+            Severity::Info => 1,
+            Severity::Low => 2,
+            Severity::Medium => 3,
+            Severity::High => 4,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The text of column `col` (in [`columns`] order) for one flow, without
+/// findings (tests).
+#[cfg(test)]
+pub fn cell_text(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> String {
+    cell_text_marked(s, col, api, system_trusted, FindingMark::None)
+}
+
+/// [`cell_text`], the Findings cell `⚑` when `mark` is
+/// [`FindingMark::Flagged`] (the Info mark is painted, not written).
 pub fn cell_text_marked(
     s: &FlowSummary,
     col: usize,
     api: u32,
     system_trusted: bool,
-    flagged: bool,
+    mark: FindingMark,
 ) -> String {
     match col {
         0 => clock(s),
@@ -607,31 +660,27 @@ pub fn cell_text_marked(
         2 => plain(s.package_label()),
         3 => plain(&s.method),
         4 => plain(&s.host),
-        5 => format!("{}{}", path_marks(s, flagged), plain(&s.path)),
-        6 => status_text(s, api, system_trusted),
-        7 => kind_label(flow_kind(s)).to_string(),
-        8 => s.content_type.as_deref().map(plain).unwrap_or_default(),
-        9 if s.transport == Transport::Udp => QUIC_LABEL.to_string(),
-        9 => s
+        FINDINGS_COL if mark == FindingMark::Flagged => "⚑".to_owned(),
+        FINDINGS_COL => String::new(),
+        PATH_COL => format!("{}{}", path_marks(s), plain(&s.path)),
+        7 => status_text(s, api, system_trusted),
+        8 => kind_label(flow_kind(s)).to_string(),
+        9 => s.content_type.as_deref().map(plain).unwrap_or_default(),
+        10 if s.transport == Transport::Udp => QUIC_LABEL.to_string(),
+        10 => s
             .protocol
             .map(|p| p.label().to_string())
             .unwrap_or_default(),
-        10 => format_bytes(s.req_size),
-        11 => format_bytes(s.res_size),
-        12 => duration(s.duration_ms),
+        11 => format_bytes(s.req_size),
+        12 => format_bytes(s.res_size),
+        13 => duration(s.duration_ms),
         _ => String::new(),
     }
 }
 
-/// The hover text of a cell, where the cell may be cut or says more;
-/// `findings` are the kinds found on the flow.
-fn cell_hover(
-    s: &FlowSummary,
-    col: usize,
-    api: u32,
-    system_trusted: bool,
-    findings: &[FindingTag],
-) -> Option<String> {
+/// The hover text of a cell, where the cell may be cut or says more (the
+/// Findings cell's tip is [`findings_tip`]).
+fn cell_hover(s: &FlowSummary, col: usize, api: u32, system_trusted: bool) -> Option<String> {
     let long = |t: &str| sanitize_line(&truncate(t, HOVER_CHARS), false);
     match col {
         2 => Some(format!(
@@ -639,16 +688,16 @@ fn cell_hover(
             long(s.package_label())
         )),
         4 => Some(long(&s.host)),
-        5 => Some(match mark_meaning(s, findings) {
+        PATH_COL => Some(match mark_meaning(s) {
             Some(meaning) => format!("{}\n{meaning}", long(&s.url())),
             None => long(&s.url()),
         }),
-        6 => match &s.state {
+        7 => match &s.state {
             FlowState::Error(e) => Some(long(e)),
             FlowState::TlsRejected => Some(tls_rejected_label(api, system_trusted).to_string()),
             _ => None,
         },
-        8 => s.content_type.as_deref().map(long),
+        9 => s.content_type.as_deref().map(long),
         _ => None,
     }
 }
@@ -859,20 +908,12 @@ pub fn filter_banner_id(id: &str) -> Id {
     Id::unique(("traffic-filter-banner", id))
 }
 
-/// How many findings of Low severity and above the Findings tab's badge
-/// counts (Info is left out: it would swamp the count).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BadgeCount {
-    pub high: usize,
-    pub medium: usize,
-    pub low: usize,
-}
+/// What the Findings tab's badge counts: the findings of Low severity and
+/// above (Info is left out: it would swamp the count), the same number the
+/// Findings view's line starts with.
+pub type BadgeCount = super::findings::FindingsCount;
 
 impl BadgeCount {
-    pub fn total(self) -> usize {
-        self.high + self.medium + self.low
-    }
-
     /// The most severe level counted (`None`: nothing counted).
     pub fn top(self) -> Option<aemu_core::Severity> {
         use aemu_core::Severity;
@@ -952,7 +993,14 @@ fn findings_pill(ui: &mut Ui, badge: BadgeCount) -> egui::Response {
 
 /// What the badge count was made from: the findings (epoch, version), the
 /// rows, the scope and the Flows filter.
-type BadgeKey = (u64, u64, u64, bool, String, u64, u64);
+type BadgeKey = (u64, u64, u64, bool, String, u64, (u64, u64));
+
+/// One number for a cache key made of several counters: a hash of them as a
+/// tuple (never a sum, which two different states can share).
+fn key_hash(key: impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(key)
+}
 
 /// The Intercept view counts as visible this long after it was drawn.
 const SHOWN_FOR: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1088,6 +1136,8 @@ pub struct TrafficView {
     checking: Option<Receiver<(Vec<FlowId>, u64, CredentialCheck)>>,
     /// The export or session action whose answer is awaited.
     awaiting: Option<Awaiting>,
+    /// The flows a filtered export holds, and of how many in its scope.
+    export_counts: Option<(usize, usize)>,
     /// What the last export, copy or session action said: `(ok, text)`.
     action: Option<(bool, String)>,
     /// The table's share of the room above the Raw capture section.
@@ -1293,6 +1343,7 @@ impl Default for TrafficView {
             dialog: None,
             checking: None,
             awaiting: None,
+            export_counts: None,
             action: None,
             split: 0.45,
             nav: ListNav::default(),
@@ -1616,6 +1667,22 @@ impl TrafficView {
         if self.sort == (SortKey::Time, false) && self.in_time_order(&picked) {
             return picked;
         }
+        if self.sort.0 == SortKey::Findings {
+            // The most severe finding first (descending), stable.
+            let by_flow = self.current_findings().map(|s| &s.by_flow);
+            let rank = |i: usize| {
+                by_flow
+                    .and_then(|b| b.get(&self.rows[i].id))
+                    .map_or(0, |l| severity_rank(l))
+            };
+            let mut picked = picked;
+            if self.sort.1 {
+                picked.sort_by_key(|&i| std::cmp::Reverse(rank(i)));
+            } else {
+                picked.sort_by_key(|&i| rank(i));
+            }
+            return picked;
+        }
         // `sort_flows` sorts summaries; the id says where each came from.
         let mut sorted: Vec<FlowSummary> = picked.iter().map(|&i| self.rows[i].clone()).collect();
         sort_flows(&mut sorted, self.sort.0, self.sort.1);
@@ -1642,7 +1709,7 @@ impl TrafficView {
             all_devices: self.all_devices,
             device: device.to_string(),
             search: self.search_seq,
-            findings: if self.query.names_findings() {
+            findings: if self.query.names_findings() || self.sort.0 == SortKey::Findings {
                 self.findings_seq
             } else {
                 0
@@ -2169,22 +2236,44 @@ impl TrafficView {
         {
             return *count;
         }
-        let mut count = BadgeCount::default();
-        for r in &self.rows {
-            if !(self.all_devices || r.device == device) || !self.passes(r) {
-                continue;
-            }
-            for f in snap.by_flow.get(&r.id).map_or(&[][..], Vec::as_slice) {
-                match f.severity() {
-                    aemu_core::Severity::High => count.high += 1,
-                    aemu_core::Severity::Medium => count.medium += 1,
-                    aemu_core::Severity::Low => count.low += 1,
-                    aemu_core::Severity::Info => {}
-                }
-            }
-        }
+        let count = BadgeCount::of(
+            &snap,
+            self.rows
+                .iter()
+                .filter(|r| (self.all_devices || r.device == device) && self.passes(r)),
+        );
         self.badge = Some((key, count));
         count
+    }
+
+    /// The Flows filter for an export of `device`'s flows (or every
+    /// device's): its text and the flows that pass it, `None` when no
+    /// filter is on. Remembers "N of M" for the answer.
+    fn export_filter(&mut self, device: Option<&str>) -> Option<(String, Vec<FlowId>)> {
+        if !self.filter_on() {
+            self.export_counts = None;
+            return None;
+        }
+        let in_scope = |r: &&FlowSummary| device.is_none_or(|d| r.device == d);
+        let total = self.rows.iter().filter(in_scope).count();
+        let ids: Vec<FlowId> = self
+            .rows
+            .iter()
+            .filter(in_scope)
+            .filter(|r| self.passes(r))
+            .map(|r| r.id)
+            .collect();
+        self.export_counts = Some((ids.len(), total));
+        Some((self.query_text.clone(), ids))
+    }
+
+    /// `line` (an export was saved), with "Saved N of M flows (filtered)"
+    /// when it went through the Flows filter.
+    fn saved_filtered(&mut self, line: String) -> String {
+        match self.export_counts.take() {
+            Some((n, m)) => format!("{line}. Saved {n} of {m} flows (filtered)"),
+            None => line,
+        }
     }
 
     /// Whether the Flows filter narrows anything (it isn't the default).
@@ -2193,9 +2282,10 @@ impl TrafficView {
         !q.is_empty() && q != filt::DEFAULT_QUERY
     }
 
-    /// A number that changes whenever what the filter matches on (the body
-    /// search, the findings) changes; the query itself is `query_gen`.
-    fn filter_data(&self) -> u64 {
+    /// What the filter matches on besides the query: the body search's
+    /// sequence (0 without one) and the findings' (0 when the query names
+    /// none). Kept apart, never added: a sum could match another state.
+    fn filter_data(&self) -> (u64, u64) {
         let search = if self.search_asked.is_some() {
             self.search_seq
         } else {
@@ -2206,7 +2296,13 @@ impl TrafficView {
         } else {
             0
         };
-        search.wrapping_mul(1_000_003).wrapping_add(findings)
+        (search, findings)
+    }
+
+    /// The Flows filter as a cache key: the query generation and
+    /// [`Self::filter_data`], as one hash of the three kept apart.
+    fn filter_key(&self) -> u64 {
+        key_hash((self.query_gen, self.filter_data()))
     }
 
     /// Whether row `r` passes the Flows filter (the device scope aside),
@@ -2860,13 +2956,15 @@ impl TrafficView {
             }
             (Awaiting::OpenSession, Event::SessionLoaded { .. }) => self.action = None,
             (Awaiting::Findings, Event::Saved { what, path }) if what == SAVED_FINDINGS => {
-                self.say(true, saved_line(what, path));
+                let line = self.saved_filtered(saved_line(what, path));
+                self.say(true, line);
             }
             (Awaiting::Findings, Event::Error(e)) if e.title == FINDINGS_SAVE_FAILED => {
                 self.say(false, error_line(e));
             }
             (Awaiting::Endpoints, Event::Saved { what, path }) if what == SAVED_ENDPOINTS => {
-                self.say(true, saved_line(what, path));
+                let line = self.saved_filtered(saved_line(what, path));
+                self.say(true, line);
             }
             (Awaiting::Endpoints, Event::Error(e)) if e.title == ENDPOINTS_SAVE_FAILED => {
                 self.say(false, error_line(e));
@@ -3002,7 +3100,11 @@ impl TrafficView {
         let on = self.columns_on();
         let cols: Vec<Col<'static>> = on.iter().map(|&i| all[i]).collect();
         let fit = table::fit(ui, &cols);
-        let count = format!("{} of {} flows", shown.len(), self.rows.len());
+        let mut count = format!("{} of {} flows", shown.len(), self.rows.len());
+        if self.all_devices {
+            // The scope switch sits in Filters and tools, maybe shut.
+            count.push_str(" · all devices");
+        }
         let count = if dropped > 0 {
             format!("{count} · {dropped} oldest dropped")
         } else {
@@ -3118,6 +3220,10 @@ impl TrafficView {
                     .focus
                     .and_then(|f| self.current_findings()?.by_flow.get(&f).cloned())
                     .unwrap_or_default();
+                self.inspector.technologies = self
+                    .focus
+                    .and_then(|f| self.current_findings()?.tech.get(&f).cloned())
+                    .unwrap_or_default();
                 ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                     if self.focus.is_none() {
                         muted(ui, SELECT_A_REQUEST);
@@ -3175,10 +3281,7 @@ impl TrafficView {
         let snap = self.current_findings().cloned();
         let snap_ref = snap.as_deref().unwrap_or(&empty);
         // Only the flows that pass the Flows filter.
-        let filter_key = self
-            .query_gen
-            .wrapping_mul(1_000_003)
-            .wrapping_add(self.filter_data());
+        let filter_key = self.filter_key();
         let mut view = std::mem::take(&mut self.findings_view);
         let (groups, with) = view.groups(
             snap_ref,
@@ -3206,9 +3309,11 @@ impl TrafficView {
             Some(FindingsAction::SaveReport) => {
                 if let Some(s) = &snap {
                     self.action = None;
+                    let filter = self.export_filter(device);
                     self.pick = Some(Pick::SaveFindings {
                         epoch: s.epoch,
                         device: device.map(str::to_owned),
+                        filter,
                     });
                 }
             }
@@ -3228,12 +3333,7 @@ impl TrafficView {
         let device = (!self.all_devices).then_some(id);
         let snap = self.current_findings().cloned();
         let now = Instant::now();
-        let data = self
-            .version
-            .wrapping_mul(1_000_003)
-            .wrapping_add(self.findings_seq)
-            .wrapping_mul(1_000_003)
-            .wrapping_add(self.filter_data());
+        let data = key_hash((self.version, self.findings_seq, self.filter_data()));
         let scope = (id.to_owned(), self.all_devices, self.query_gen);
         let mut view = std::mem::take(&mut self.endpoints_view);
         let (map, stale) = view.map(now, scope, data, || {
@@ -3269,9 +3369,11 @@ impl TrafficView {
             }
             Some(EndpointsAction::SaveMarkdown) => {
                 self.action = None;
+                let filter = self.export_filter(device);
                 self.pick = Some(Pick::SaveEndpoints {
                     epoch: self.store_epoch,
                     device: device.map(str::to_owned),
+                    filter,
                 });
             }
             None => {}
@@ -3284,10 +3386,7 @@ impl TrafficView {
     fn timeline_ui(&mut self, ui: &mut Ui, id: &str) {
         let now = Instant::now();
         let wall = aemu_core::OffsetDateTime::now_utc();
-        let data = self
-            .version
-            .wrapping_mul(1_000_003)
-            .wrapping_add(self.filter_data());
+        let data = key_hash((self.version, self.filter_data()));
         let mut view = std::mem::take(&mut self.timeline);
         let wait = view.refresh(
             now,
@@ -3851,15 +3950,8 @@ impl TrafficView {
             scroll_bottom: self.scroll_to_end(),
         };
         let (rows, api, trusted) = (&self.rows, self.api, self.system_trusted);
-        let tags = self
-            .current_findings()
-            .is_some()
-            .then_some(&self.finding_tags);
-        let tags_of = |id: FlowId| -> &[FindingTag] {
-            tags.and_then(|t| t.get(&id)).map_or(&[], Vec::as_slice)
-        };
-        // Each flow's findings, explained on its Path cell's hover and,
-        // for the row the keyboard is on, without hover.
+        // Each flow's findings: marked in the Findings column and
+        // explained while the pointer is on the mark.
         let snap = self.current_findings().cloned();
         let findings_of = |id: FlowId| -> &[aemu_core::Finding] {
             snap.as_ref()
@@ -3868,15 +3960,6 @@ impl TrafficView {
         };
         let tip_font = egui::TextStyle::Body.resolve(ui.style());
         let (strong, plain_color) = (ui.visuals().strong_text_color(), ui.visuals().text_color());
-        let tip = |s: &FlowSummary, head: String| -> egui::WidgetText {
-            let list = findings_of(s.id);
-            if list.is_empty() {
-                head.into()
-            } else {
-                path_tip(&head, list, tip_font.clone(), strong, plain_color).into()
-            }
-        };
-        let focus_row = self.nav.focused.then_some(self.nav.selected).flatten();
         let p = crate::theme::palette_of(ui);
         let mut picked: Option<(RowAction, usize)> = None;
         // A saved session's rows aren't this device's live traffic.
@@ -3946,19 +4029,11 @@ impl TrafficView {
                         let Some(&col) = map.get(col) else {
                             return;
                         };
-                        let flagged = !tags_of(s.id).is_empty();
-                        let text = cell_text_marked(s, col, api, trusted, flagged);
-                        if col == 5
-                            && focus_row == Some(row)
-                            && !findings_of(s.id).is_empty()
-                            && let Some(head) = cell_hover(s, 5, api, trusted, tags_of(s.id))
-                        {
-                            // The row the keyboard is on explains its
-                            // findings without hover.
-                            let rect = ui.max_rect();
-                            let tip_id = Id::unique(("traffic-findings-tip", id, row));
-                            ui.interact(rect, tip_id, egui::Sense::hover())
-                                .show_tooltip_text(tip(s, head));
+                        let mark = FindingMark::of(findings_of(s.id));
+                        let text = cell_text_marked(s, col, api, trusted, mark);
+                        if col == FINDINGS_COL {
+                            findings_cell(ui, mark, &p);
+                            return;
                         }
                         if col == 3
                             && let Some(tag) = EditTag::of(s)
@@ -3967,14 +4042,14 @@ impl TrafficView {
                             return;
                         }
                         let rich = match col {
-                            0 | 10 | 11 | 12 => mono(text),
+                            0 | 11 | 12 | 13 => mono(text),
                             2 if s.package.as_deref().is_none_or(|p| p == "unknown") => {
                                 RichText::new(text).color(p.muted)
                             }
-                            6 if matches!(s.state, FlowState::Error(_)) => {
+                            7 if matches!(s.state, FlowState::Error(_)) => {
                                 RichText::new(text).color(p.bad_text)
                             }
-                            6 if s.state == FlowState::TlsRejected => {
+                            7 if s.state == FlowState::TlsRejected => {
                                 RichText::new(text).color(p.warn_text)
                             }
                             _ => RichText::new(text),
@@ -3984,8 +4059,13 @@ impl TrafficView {
                     |row, col| {
                         let s = shown.get(row).map(|&i| &rows[i])?;
                         let col = *map.get(col)?;
-                        let head = cell_hover(s, col, api, trusted, tags_of(s.id))?;
-                        Some(if col == 5 { tip(s, head) } else { head.into() })
+                        if col == FINDINGS_COL {
+                            let list = findings_of(s.id);
+                            return (!list.is_empty()).then(|| {
+                                findings_tip(list, tip_font.clone(), strong, plain_color).into()
+                            });
+                        }
+                        cell_hover(s, col, api, trusted).map(egui::WidgetText::from)
                     },
                     Some(&mut menu),
                     Some(&mut header_menu),
@@ -4274,8 +4354,8 @@ mod tests {
     use super::*;
     use crate::panels::table;
     use aemu_core::{
-        FlowState, NewFlow, OffsetDateTime, Protocol, ProxyCommand, QUIC_NEEDS_ROOT, StoreLimits,
-        Transport,
+        FindingKind, FlowState, NewFlow, OffsetDateTime, Protocol, ProxyCommand, QUIC_NEEDS_ROOT,
+        StoreLimits, Transport,
     };
 
     #[test]
@@ -4970,6 +5050,13 @@ mod tests {
         v.prefs.filters_open = true;
         let texts = drawn(&mut v, DeviceKind::PlayStore);
         assert!(texts.iter().any(|t| t == APP_NAMES_PLAY), "{texts:?}");
+        // Said once; beside the picker only the short reason.
+        assert_eq!(
+            texts.iter().filter(|t| *t == APP_NAMES_PLAY).count(),
+            1,
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == APP_PICKER_OFF), "{texts:?}");
         let texts = drawn(&mut v, DeviceKind::Research);
         assert!(texts.iter().any(|t| t == APP_NAMES_GUESS), "{texts:?}");
         // The App column says that it is inferred in its title.
@@ -5345,7 +5432,7 @@ mod tests {
         assert_eq!(v.app_shown(), ALL_APPS);
         assert_eq!(
             app_filter_availability(DeviceKind::PlayStore),
-            Err(APP_NAMES_PLAY)
+            Err(APP_PICKER_OFF)
         );
         assert_eq!(app_filter_availability(DeviceKind::Research), Ok(()));
     }
@@ -5474,25 +5561,25 @@ mod tests {
         let s = store(&dir, 100);
         begin(&s, "d", "a.test", 1);
         let plain = s.summaries_since(0, 10).rows.remove(0);
-        assert_eq!(cell_text(&plain, 5, 34, false), "/x");
+        assert_eq!(cell_text(&plain, PATH_COL, 34, false), "/x");
         let mut edited = plain.clone();
         edited.res_edit.rules = true;
-        assert_eq!(cell_text(&edited, 5, 34, false), "✎ /x");
+        assert_eq!(cell_text(&edited, PATH_COL, 34, false), "✎ /x");
         let mut sent = plain.clone();
         sent.origin = aemu_core::Origin::Repeater;
-        assert_eq!(cell_text(&sent, 5, 34, false), "↻ /x");
+        assert_eq!(cell_text(&sent, PATH_COL, 34, false), "↻ /x");
         let mut both = sent.clone();
         both.req_edit.hand = true;
-        assert_eq!(cell_text(&both, 5, 34, false), "✎ ↻ /x");
+        assert_eq!(cell_text(&both, PATH_COL, 34, false), "✎ ↻ /x");
         let mut ws = plain.clone();
         ws.scheme = "wss".into();
-        assert_eq!(cell_text(&ws, 5, 34, false), "⇄ /x");
-        let hover = cell_hover(&ws, 5, 34, false, &[]).expect("hover");
+        assert_eq!(cell_text(&ws, PATH_COL, 34, false), "⇄ /x");
+        let hover = cell_hover(&ws, PATH_COL, 34, false).expect("hover");
         assert!(hover.contains("WebSocket"), "{hover}");
         // The hover says what the marks mean (they are in none of egui's
         // own fonts; eframe's system fonts draw them, as the shortcuts'
         // arrows).
-        let hover = cell_hover(&both, 5, 34, false, &[]).expect("hover");
+        let hover = cell_hover(&both, PATH_COL, 34, false).expect("hover");
         assert!(hover.contains("Edited"), "{hover}");
         assert!(hover.contains("Sent by you"), "{hover}");
     }
@@ -5518,6 +5605,7 @@ mod tests {
                 "App (inferred)",
                 "Method",
                 "Host",
+                "⚑",
                 "Path",
                 "Status",
                 "Kind",
@@ -5530,21 +5618,21 @@ mod tests {
         );
         assert_eq!(COLUMN_NAMES.len(), cols.len());
         let wide = table::fitting_columns(&cols, 5000.0, 10.0);
-        assert_eq!(wide.visible.len(), 13);
+        assert_eq!(wide.visible.len(), 14);
         // Narrower: Device, Type, Proto, Req and Res go before the others.
-        let first_five: BTreeSet<usize> = (0..13)
+        let first_five: BTreeSet<usize> = (0..14)
             .filter(|&i| {
                 let mut w = 5000.0;
                 loop {
                     let fit = table::fitting_columns(&cols, w, 10.0);
-                    if fit.visible.len() <= 8 {
+                    if fit.visible.len() <= 9 {
                         return !fit.visible.contains(&i);
                     }
                     w -= 10.0;
                 }
             })
             .collect();
-        assert_eq!(first_five, BTreeSet::from([1, 8, 9, 10, 11]));
+        assert_eq!(first_five, BTreeSet::from([1, 9, 10, 11, 12]));
     }
 
     fn saved_prefs(out: &[Command]) -> Option<TrafficPrefs> {
@@ -5664,18 +5752,18 @@ mod tests {
     fn column_choice_keeps_one_on_and_is_saved() {
         let mut v = TrafficView::default();
         let mut out = vec![];
-        assert_eq!(v.columns_on().len(), 13, "every column by default");
+        assert_eq!(v.columns_on().len(), 14, "every column by default");
         v.set_column(4, false, &mut out);
         assert!(!v.columns_on().contains(&4));
         let saved = saved_prefs(&out).and_then(|p| p.columns).expect("saved");
         assert!(!saved.iter().any(|c| c == "host"));
         assert!(saved.iter().any(|c| c == "path"));
-        for i in 0..13 {
+        for i in 0..14 {
             v.set_column(i, false, &mut out);
         }
         assert_eq!(v.columns_on().len(), 1, "the last one stays on");
         v.reset_columns(&mut out);
-        assert_eq!(v.columns_on().len(), 13);
+        assert_eq!(v.columns_on().len(), 14);
         assert_eq!(saved_prefs(&out).map(|p| p.columns), Some(None));
         // From the settings: unknown names are ignored; none known is the
         // default.
@@ -5683,12 +5771,12 @@ mod tests {
             columns: Some(vec!["status".into(), "bogus".into(), "path".into()]),
             ..TrafficPrefs::default()
         });
-        assert_eq!(v.columns_on(), [5, 6]);
+        assert_eq!(v.columns_on(), [PATH_COL, PATH_COL + 1]);
         v.set_prefs(&TrafficPrefs {
             columns: Some(vec!["bogus".into()]),
             ..TrafficPrefs::default()
         });
-        assert_eq!(v.columns_on().len(), 13);
+        assert_eq!(v.columns_on().len(), 14);
     }
 
     #[test]
@@ -5718,7 +5806,7 @@ mod tests {
             assert!(!texts.iter().any(|x| x == t), "{t} in {texts:?}");
         }
         let row = &v.rows()[0];
-        assert_eq!(cell_text(row, 7, 37, false), "Image");
+        assert_eq!(cell_text(row, 8, 37, false), "Image");
     }
 
     #[test]
@@ -6271,8 +6359,13 @@ mod tests {
         let Err(why) = app_filter_availability(DeviceKind::PlayStore) else {
             panic!("the app filter needs root");
         };
-        // Once beside the picker, once as the note about app names.
-        assert_eq!(texts.iter().filter(|t| *t == why).count(), 2, "{texts:?}");
+        // Short beside the picker; the note about app names says the rest.
+        assert_eq!(texts.iter().filter(|t| *t == why).count(), 1, "{texts:?}");
+        assert_eq!(
+            texts.iter().filter(|t| *t == APP_NAMES_PLAY).count(),
+            1,
+            "{texts:?}"
+        );
     }
 
     /// The tools the Filters and tools section holds.
@@ -6450,8 +6543,7 @@ mod tests {
     }
 
     fn tip_of(list: &[aemu_core::Finding]) -> egui::text::LayoutJob {
-        path_tip(
-            "https://a.test/x",
+        findings_tip(
             list,
             egui::FontId::proportional(13.0),
             egui::Color32::WHITE,
@@ -6474,7 +6566,6 @@ mod tests {
             "cleartext",
         );
         let tip = tip_of(&[f]);
-        assert!(tip.text.starts_with("https://a.test/x\n\n"), "{}", tip.text);
         assert!(tip.text.contains("Cleartext HTTP · Medium"), "{}", tip.text);
         assert!(
             tip.text
@@ -6568,8 +6659,8 @@ mod tests {
         assert!(!tech[0].seen.contains('\u{202e}'), "{}", tech[0].seen);
         // The most severe first.
         assert_eq!(shown[0].title, "Secret or personal data · High");
-        // The row the keyboard is on shows them without hover; the value
-        // of the secret is never in a finding, so never on screen.
+        // Only the mark's hover shows them in the table; the value of the
+        // secret is never in a finding, so never on screen.
         let dir = tempfile::tempdir().expect("dir");
         let s = Arc::new(store(&dir, 100));
         let id = begin(&s, "d", "a.test", 1);
@@ -6588,20 +6679,25 @@ mod tests {
             !texts
                 .iter()
                 .any(|t| t.contains("Secret or personal data · High")),
-            "no tip without hover or focus: {texts:?}"
+            "no tip without hover: {texts:?}"
         );
+        // Selected (with the keyboard on the list): still no tip, the
+        // inspector's Overview lists them.
         v.selected = BTreeSet::from([id]);
         v.focus = Some(id);
         v.nav.focused = true;
         let texts = drawn(&mut v, DeviceKind::Research);
-        let tip = texts
-            .iter()
-            .find(|t| {
-                t.starts_with("https://a.test/x") && t.contains("Secret or personal data · High")
-            })
-            .unwrap_or_else(|| panic!("the focused row's tip: {texts:?}"));
-        // The inspector's Overview lists them too.
         assert!(texts.iter().any(|t| t == "Secret or personal data · High"));
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Secret or personal data · High\n")),
+            "no pinned tip: {texts:?}"
+        );
+        let tip = hover_texts(&mut v, "⚑")
+            .into_iter()
+            .find(|t| t.contains("Secret or personal data · High\n"))
+            .expect("the mark's tip");
         assert!(tip.contains("(rule aws-access-key)"), "{tip}");
         assert!(!tip.contains('\u{202e}'), "{tip}");
     }
@@ -6695,9 +6791,11 @@ mod tests {
             BadgeCount {
                 high: 1,
                 medium: 1,
-                low: 2
+                low: 2,
+                info: 1,
+                flows: 2
             },
-            "Info and Technology left out, device e left out"
+            "Info apart, technologies and device e left out"
         );
         assert_eq!(
             badge.breakdown(),
@@ -6804,7 +6902,12 @@ mod tests {
             );
             assert_eq!(badge_colors(Severity::Low, &p), (p.accent, p.on_accent));
         }
-        let count = |high, medium, low| BadgeCount { high, medium, low };
+        let count = |high, medium, low| BadgeCount {
+            high,
+            medium,
+            low,
+            ..Default::default()
+        };
         assert_eq!(count(1, 3, 3).top(), Some(Severity::High));
         assert_eq!(count(0, 3, 3).top(), Some(Severity::Medium));
         assert_eq!(count(0, 0, 3).top(), Some(Severity::Low));
@@ -6844,7 +6947,9 @@ mod tests {
             BadgeCount {
                 high: 0,
                 medium: 0,
-                low: 1
+                low: 1,
+                info: 0,
+                flows: 1
             }
         );
         let texts = drawn(&mut v, DeviceKind::Research);
@@ -6868,8 +6973,312 @@ mod tests {
             high: 0,
             medium: 600,
             low: 600,
+            ..Default::default()
         };
         assert_eq!(big.text(), "999+");
         assert_eq!(big.breakdown(), "600 medium, 600 low (Info not counted)");
+    }
+
+    /// The texts drawn while the pointer rests on the row's `mark` (the
+    /// lowest one drawn, so not the column title), after a few passes.
+    fn hover_texts(v: &mut TrafficView, mark: &str) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        pass(&ctx, v, DeviceKind::Research, vec![]);
+        let (_, texts) = pass(&ctx, v, DeviceKind::Research, vec![]);
+        let at = texts
+            .iter()
+            .filter(|(t, _)| t == mark)
+            .max_by(|a, b| a.1.center().y.total_cmp(&b.1.center().y))
+            .unwrap_or_else(|| panic!("{mark} in {texts:?}"))
+            .1
+            .center();
+        let mut texts = vec![];
+        for _ in 0..4 {
+            texts = pass(
+                &ctx,
+                v,
+                DeviceKind::Research,
+                vec![egui::Event::PointerMoved(at)],
+            )
+            .1;
+        }
+        texts.into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// A tab with flows a.test (a Low finding), i.test (Info only), t.test
+    /// (a technology only) and n.test (nothing).
+    fn mark_tab(dir: &tempfile::TempDir) -> (TrafficView, [FlowId; 4]) {
+        use aemu_core::Where;
+        let s = Arc::new(store(dir, 100));
+        let a = begin(&s, "d", "a.test", 1);
+        let i = begin(&s, "d", "i.test", 2);
+        let t = begin(&s, "d", "t.test", 3);
+        let n = begin(&s, "d", "n.test", 4);
+        let mut v = TrafficView::default();
+        v.set_source(Arc::clone(&s), 1);
+        v.pull(&s, 1);
+        let f = |kind, rule| finding(kind, Side::Response, Where::Body, rule);
+        v.set_findings(Arc::new(FindingsSnapshot {
+            epoch: 1,
+            version: 1,
+            by_flow: HashMap::from([
+                (a, vec![f(FindingKind::CookieNoSecure, "cookie-no-secure")]),
+                (i, vec![f(FindingKind::ServerVersion, "server-version")]),
+            ]),
+            tech: HashMap::from([(t, vec![f(FindingKind::Technology, "nginx")])]),
+            pending: 0,
+        }));
+        (v, [a, i, t, n])
+    }
+
+    /// The hollow circles drawn (the Info mark).
+    fn hollow_circles(v: &mut TrafficView) -> usize {
+        let ctx = egui::Context::default();
+        let mut count = 0;
+        for _ in 0..2 {
+            let input = table::testing::input((1400.0, 900.0), vec![]);
+            let mut output = ctx.run_ui(input, |ui| {
+                v.ui(ui, "d", DeviceKind::Research, &mut None, &mut vec![]);
+            });
+            output.textures_delta.clear();
+            count = output
+                .shapes
+                .iter()
+                .filter(|c| {
+                    matches!(&c.shape, egui::Shape::Circle(k)
+                        if k.fill == egui::Color32::TRANSPARENT && k.radius <= 4.0)
+                })
+                .count();
+        }
+        count
+    }
+
+    #[test]
+    fn info_only_flow_has_no_flag() {
+        use aemu_core::Where;
+        let info = finding(
+            FindingKind::ServerVersion,
+            Side::Response,
+            Where::Body,
+            "server-version",
+        );
+        assert_eq!(FindingMark::of(&[info]), FindingMark::Info);
+        assert_eq!(FindingMark::of(&[]), FindingMark::None);
+    }
+
+    #[test]
+    fn low_finding_flags_the_row() {
+        use aemu_core::Where;
+        let low = finding(
+            FindingKind::CookieNoSecure,
+            Side::Response,
+            Where::Body,
+            "cookie-no-secure",
+        );
+        let info = finding(
+            FindingKind::ServerVersion,
+            Side::Response,
+            Where::Body,
+            "server-version",
+        );
+        assert_eq!(FindingMark::of(&[info, low]), FindingMark::Flagged);
+    }
+
+    #[test]
+    fn findings_column_shows_flag_for_low_and_above() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut v, _) = mark_tab(&dir);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        // The column title and a.test's row only.
+        assert_eq!(texts.iter().filter(|t| *t == "⚑").count(), 2, "{texts:?}");
+        let row = v.rows()[0].clone();
+        assert_eq!(
+            cell_text_marked(&row, FINDINGS_COL, 34, false, FindingMark::Flagged),
+            "⚑"
+        );
+        assert_eq!(
+            cell_text_marked(&row, FINDINGS_COL, 34, false, FindingMark::Info),
+            ""
+        );
+        assert_eq!(columns()[FINDINGS_COL].hover, Some(FINDINGS_COL_HOVER));
+        assert!(FINDINGS_COL_HOVER.starts_with("Findings"));
+    }
+
+    #[test]
+    fn info_only_row_shows_quiet_marker() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut v, _) = mark_tab(&dir);
+        // i.test only: a technology is not a finding.
+        assert_eq!(hollow_circles(&mut v), 1);
+    }
+
+    #[test]
+    fn hovering_the_flag_shows_the_box() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut v, _) = mark_tab(&dir);
+        let why = finding_explain::why(FindingKind::CookieNoSecure);
+        let texts = hover_texts(&mut v, "⚑");
+        assert!(texts.iter().any(|t| t.contains(why)), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Cookie without Secure · Low")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn moving_away_hides_the_box() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut v, _) = mark_tab(&dir);
+        let why = finding_explain::why(FindingKind::CookieNoSecure);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        pass(&ctx, &mut v, DeviceKind::Research, vec![]);
+        let (_, texts) = pass(&ctx, &mut v, DeviceKind::Research, vec![]);
+        let at = texts
+            .iter()
+            .filter(|(t, _)| t == "⚑")
+            .max_by(|a, b| a.1.center().y.total_cmp(&b.1.center().y))
+            .expect("mark")
+            .1
+            .center();
+        let mut shown = false;
+        for _ in 0..4 {
+            let texts = pass(
+                &ctx,
+                &mut v,
+                DeviceKind::Research,
+                vec![egui::Event::PointerMoved(at)],
+            )
+            .1;
+            shown |= texts.iter().any(|(t, _)| t.contains(why));
+        }
+        assert!(shown, "on the mark: the box");
+        // To the next cell (Path), then off the table.
+        for to in [at + vec2(60.0, 0.0), egui::pos2(5.0, 890.0)] {
+            let mut texts = vec![];
+            for _ in 0..3 {
+                texts = pass(
+                    &ctx,
+                    &mut v,
+                    DeviceKind::Research,
+                    vec![egui::Event::PointerMoved(to)],
+                )
+                .1;
+            }
+            assert!(
+                !texts.iter().any(|(t, _)| t.contains(why)),
+                "{to:?}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_cell_no_longer_carries_the_flag() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut v, _) = mark_tab(&dir);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(texts.iter().any(|t| t == "/x"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.starts_with("⚑ ")), "{texts:?}");
+        let row = v.rows()[0].clone();
+        assert_eq!(path_marks(&row), "");
+        let hover = cell_hover(&row, PATH_COL, 34, false).expect("hover");
+        assert!(!hover.contains('⚑'), "{hover}");
+    }
+
+    #[test]
+    fn findings_column_can_be_hidden_and_sorted() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut v, [a, i, t, n]) = mark_tab(&dir);
+        let mut out = vec![];
+        v.set_column(FINDINGS_COL, false, &mut out);
+        let saved = saved_prefs(&out).and_then(|p| p.columns).expect("saved");
+        assert!(!saved.iter().any(|c| c == "findings"));
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(!texts.iter().any(|t| t == "⚑"), "{texts:?}");
+        assert_eq!(hollow_circles(&mut v), 0);
+        v.reset_columns(&mut out);
+        assert_eq!(SORT_KEYS[FINDINGS_COL], Some(SortKey::Findings));
+        let order = |v: &TrafficView| -> Vec<FlowId> {
+            v.visible("d").iter().map(|&k| v.rows()[k].id).collect()
+        };
+        v.click_sort(SortKey::Findings);
+        assert_eq!(order(&v), [t, n, i, a], "least severe first, stable");
+        v.click_sort(SortKey::Findings);
+        assert_eq!(order(&v), [a, i, t, n], "most severe first");
+    }
+
+    #[test]
+    fn findings_view_rebuilds_for_a_new_query_even_when_counters_collide() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = badge_tab(&dir);
+        v.set_mode(TrafficMode::Findings);
+        // The old filter: generation 10, a body search at sequence 3.
+        v.set_query("host:a.test");
+        v.query_gen = 10;
+        v.search_asked = Some("x".into());
+        v.search_seq = 3;
+        let old = v.filter_key();
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts.iter().any(|t| t.starts_with("3 findings in 1 flow")),
+            "{texts:?}"
+        );
+        // A new query three keystrokes on, no search any more, no new rows:
+        // a sum of the counters would be the same number.
+        v.set_query("host:b.test");
+        v.query_gen = 13;
+        v.search_asked = None;
+        assert_ne!(v.filter_key(), old);
+        let texts = drawn(&mut v, DeviceKind::Research);
+        assert!(
+            texts.iter().any(|t| t.starts_with("1 finding in 1 flow")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn badge_matches_the_view_header() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut v = badge_tab(&dir);
+        v.set_mode(TrafficMode::Findings);
+        let check = |v: &mut TrafficView| {
+            let badge = v.findings_badge("d");
+            let line = super::super::findings::status_line(&[], badge, 0);
+            let _ = line;
+            let texts = drawn(v, DeviceKind::Research);
+            let want = format!(
+                "{} {} in",
+                badge.total(),
+                if badge.total() == 1 {
+                    "finding"
+                } else {
+                    "findings"
+                }
+            );
+            assert!(
+                texts.iter().any(|t| t.starts_with(&want)),
+                "{want} in {texts:?}"
+            );
+            let at = texts.iter().position(|t| t == "Findings").expect("tab");
+            assert_eq!(
+                texts.get(at + 1).map(String::as_str),
+                Some(badge.text().as_str())
+            );
+        };
+        check(&mut v);
+        v.set_all_devices(true);
+        check(&mut v);
+        v.set_all_devices(false);
+        v.set_query("host:b.test");
+        check(&mut v);
     }
 }
