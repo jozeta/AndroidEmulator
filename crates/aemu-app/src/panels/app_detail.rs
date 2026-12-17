@@ -3,6 +3,7 @@
 //! ops, Backup of the app's data). Everything in it
 //! comes from the device: shown as plain, truncated labels only.
 
+use super::app_report::{ReportView, show_report_sections};
 use super::context::{ContextLink, context_links};
 use crate::theme::palette_of;
 use crate::widgets::{muted, truncate};
@@ -42,6 +43,10 @@ pub struct DetailView {
     pub state: DetailState,
     /// The change the user asked for and has not confirmed.
     pub pending: Option<Pending>,
+    /// The APK analysis (manifest, permissions, components, package).
+    pub report: ReportView,
+    /// Commands the view asked for while drawing; the tab sends them.
+    pub outbox: Vec<aemu_core::Command>,
     /// Where the change question was drawn last (tests check it stays in view).
     #[cfg(test)]
     bar_rect: Option<egui::Rect>,
@@ -53,6 +58,8 @@ impl DetailView {
             package: package.to_owned(),
             state: DetailState::Loading,
             pending: None,
+            report: ReportView::for_app("", package),
+            outbox: Vec::new(),
             #[cfg(test)]
             bar_rect: None,
         }
@@ -361,6 +368,7 @@ pub fn ui(
                         &mut actions,
                     );
                     backup_section(ui, &detail.info, backup, &mut actions);
+                    show_report_sections(ui, &mut view.report, &mut view.outbox);
                 })
                 .inner
         }

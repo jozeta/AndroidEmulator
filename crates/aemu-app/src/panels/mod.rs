@@ -12,6 +12,7 @@
 pub mod adb;
 pub mod adb_complete;
 pub mod app_detail;
+pub mod app_report;
 pub mod apps;
 pub mod capture;
 pub mod certs;
@@ -518,6 +519,7 @@ impl Tools {
     pub fn apply(&mut self, update: ToolUpdate) {
         match update {
             ToolUpdate::Failed(e) => {
+                self.apps.note_failure(&e);
                 self.adb.clipboard.failed();
                 self.set_notice(Message::error(e));
             }
@@ -531,8 +533,9 @@ impl Tools {
                 self.set_notice(Message::error(e));
             }
             ToolUpdate::AppDetail(detail) => self.apps.set_detail(*detail),
-            // The report's view comes with the Apps tab's analysis page.
-            ToolUpdate::AppReport { .. } => {}
+            ToolUpdate::AppReport { package, report } => {
+                self.apps.set_report(package.as_deref(), report);
+            }
             ToolUpdate::BackupWaiting { package } => self.apps.backup_asked = Some(package),
             ToolUpdate::AppDetailFailed { package, error } => {
                 self.apps.detail_failed(&package, error);
@@ -554,6 +557,7 @@ impl Tools {
                 }
             }
             ToolUpdate::ActionEnded(key) => {
+                self.apps.action_ended(&key);
                 if key.starts_with(aemu_core::BACKUP_KEY_PREFIX) {
                     self.apps.backup_asked = None;
                 }

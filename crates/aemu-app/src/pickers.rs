@@ -14,6 +14,8 @@ pub const SESSION_EXISTS: &str =
 pub enum Pick {
     /// APKs to install.
     Apks,
+    /// One APK file to analyze (no device is used).
+    AnalyzeApk,
     /// Files to copy to the device folder `remote_dir`.
     Push { remote_dir: String },
     /// Where to write a HAR file of the flows `ids`, checked in the store
@@ -63,6 +65,11 @@ pub fn run_pick(pick: &Pick) -> Vec<PathBuf> {
             .set_title("Install APK")
             .add_filter("Android app (APK)", &["apk"])
             .pick_files(),
+        Pick::AnalyzeApk => dialog
+            .set_title("Analyze an APK file")
+            .add_filter("Android app (APK)", &["apk"])
+            .pick_file()
+            .map(|p| vec![p]),
         Pick::Push { .. } => dialog.set_title("Copy to device").pick_files(),
         Pick::SaveHar { .. } => dialog
             .set_title("Export HAR")
@@ -187,6 +194,9 @@ pub fn commands_for(id: &str, pick: &Pick, paths: Vec<PathBuf>) -> Vec<Command> 
                 })
             })
             .collect(),
+        // The Apps tab opens the report's window and sends the command
+        // (`analyze_apk`).
+        Pick::AnalyzeApk => vec![],
         // The chosen path goes to the tab (`payload_file`), not to a command.
         Pick::PayloadFile { .. } => vec![],
     }
@@ -201,9 +211,30 @@ pub fn payload_file(pick: &Pick, paths: &[PathBuf]) -> Option<(u64, Option<PathB
     }
 }
 
+/// The APK file chosen in `pick` to analyze, or `None` (cancelled, or
+/// another picker).
+pub fn analyze_apk(pick: &Pick, paths: &[PathBuf]) -> Option<PathBuf> {
+    match pick {
+        Pick::AnalyzeApk => paths.first().cloned(),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picked_apk_file_is_analyzed_not_installed() {
+        let paths = vec![PathBuf::from("a.apk")];
+        assert_eq!(
+            analyze_apk(&Pick::AnalyzeApk, &paths),
+            Some(PathBuf::from("a.apk"))
+        );
+        assert_eq!(analyze_apk(&Pick::AnalyzeApk, &[]), None, "cancelled");
+        assert_eq!(analyze_apk(&Pick::Apks, &paths), None);
+        assert!(commands_for("d", &Pick::AnalyzeApk, paths).is_empty());
+    }
 
     #[test]
     fn each_picked_apk_is_installed() {

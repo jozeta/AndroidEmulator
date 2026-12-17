@@ -16,6 +16,12 @@ rest of the security toolbox (Frida, assessment workspace) comes in later milest
 
 ## What's new
 
+### Unreleased (milestone M4: app analysis)
+
+- The Apps tab reads an app's APK: **App analysis** in the detail view shows the manifest, permissions
+  by class, exported components and package facts, and **Analyze an APK file...** does the same for a
+  file on this computer. See "Read an app's manifest and permissions" under How to.
+
 ### 1.1.0 (2026-12-17, milestone M3b: traffic power tools)
 
 - **Intercept:** hold requests (and, if you choose, responses) before they leave or reach the
@@ -211,6 +217,25 @@ comes from the device's own report (an app can influence what is said about itse
 cut to a safe length. Whether an app is debuggable is decided by asking the device (`run-as`), not by
 the flag in the report, which an app can influence; if the report has repeated or extra lines the
 card says "This app's report contains extra lines; values may be forged" and shows none of its flags.
+
+**Read an app's manifest and permissions.** In an app's detail view open **App analysis**. The app's
+APK files (the base and its splits) are copied from the device into a private temporary folder, read
+and removed again; the report is kept for the session, so opening it again is instant until the app
+is updated. **Manifest** shows the package, version, minimum, target and compile SDK and the flags
+that matter (debuggable, allowBackup, cleartext HTTP, the network security config), then notes on what
+Android reads differently from what the file seems to say. If part of the app could not be checked
+(a cut list, an unreadable network security config) the report says **Incomplete** in words and shows
+the most exposed reading. **Show manifest** opens the manifest as text with **Find** (lines containing
+the text, with their numbers). **Permissions** counts them by class (dangerous, signature, normal,
+custom, another app's) and lists each with its class and protection level; **Exported components**
+lists activities, services, receivers and providers other apps can reach, with the word
+**Unprotected** where no permission (or only one any app can get) guards them; **Package** shows the
+size, SHA-256 (with Copy), signing schemes, dex files, native ABIs, the largest files and the splits.
+Click a row, or press Enter on it, to copy its name. **Analyze an APK file...** in the Apps tab header
+opens the same report for an `.apk` on this computer, in its own window, with no device. Everything
+comes from the APK, which is untrusted: it is shown as plain text, with control and direction
+characters made visible, cut to a safe length. If two analyses are already running you are told to try
+again in a moment.
 
 **Permissions and app ops.** In an app's detail view, open **Permissions** to see what the app asks
 for: install-time permissions (always on, shown as "install-time") and runtime ones, each with a

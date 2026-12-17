@@ -3,15 +3,18 @@
 //! plain, truncated labels only.
 
 use super::app_detail::{self, BackupState, DetailActions, DetailState, DetailView};
+use super::app_report::{self, ReportView};
 use super::listnav::ListNav;
 use super::{Busy, focus_ring, list_row};
 use crate::pickers::Pick;
 use crate::widgets::{muted, truncate};
 use aemu_core::{
-    AppAction, AppDetail, Command, DeviceKind, PackageInfo, ToolCommand, UserError, backup_key,
-    keys, valid_package_name,
+    AppAction, AppDetail, AppReport, Command, DeviceKind, PackageInfo, ToolCommand, UserError,
+    backup_key, keys, valid_package_name,
 };
 use egui::{Align, Id, Label, Layout, ScrollArea, TextEdit, Ui};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The id of the filter field of device `device`'s Apps tab.
 pub fn filter_id(device: &str) -> Id {
@@ -24,6 +27,8 @@ const PACKAGE_LIMIT: usize = 80;
 const MORE: &str = "…";
 /// Most apps whose debuggable flag is remembered.
 const KNOWN_LIMIT: usize = 512;
+/// Most APK file reports kept open at once; the oldest goes first.
+const MAX_FILE_REPORTS: usize = 6;
 /// Hover text of Export data on Play Store devices.
 pub const EXPORT_DATA_PLAY_STORE: &str = "Works only for debuggable apps on Play Store devices";
 
@@ -52,6 +57,11 @@ pub struct AppsView {
     /// The package whose running backup the device asked the user to
     /// confirm (`ToolUpdate::BackupWaiting`); cleared when the backup ends.
     pub backup_asked: Option<String>,
+    /// The reports of APK files chosen on this computer, one window each.
+    pub file_reports: Vec<ReportView>,
+    /// The last refusal a tool answered with; the analysis that ends right
+    /// after it shows it as its reason.
+    pub last_failure: Option<UserError>,
 }
 
 impl AppsView {
@@ -112,11 +122,68 @@ impl AppsView {
         if !valid_package_name(package) {
             return;
         }
-        self.detail = Some(DetailView::new(package));
+        let mut view = DetailView::new(package);
+        view.report.device = id.to_owned();
+        self.detail = Some(view);
         out.push(Command::Tool {
             id: id.to_string(),
             cmd: ToolCommand::AppDetail(package.to_owned()),
         });
+    }
+
+    /// Starts the report of the APK file `path` in a window of its own.
+    pub fn open_file_report(&mut self, id: &str, path: PathBuf, out: &mut Vec<Command>) {
+        if self.file_reports.len() >= MAX_FILE_REPORTS {
+            self.file_reports.remove(0);
+        }
+        out.push(Command::Tool {
+            id: id.to_owned(),
+            cmd: ToolCommand::AnalyzeApkFile(path.clone()),
+        });
+        self.file_reports.push(ReportView::for_file(id, path));
+    }
+
+    /// The analysis answered: `package` is the app, or `None` for an APK
+    /// file (the one waiting the longest; only one runs at a time).
+    pub fn set_report(&mut self, package: Option<&str>, report: Arc<AppReport>) {
+        match package {
+            Some(p) => {
+                if let Some(d) = self.detail.as_mut()
+                    && d.package == p
+                {
+                    d.report.loaded(report);
+                }
+            }
+            None => {
+                if let Some(v) = self.file_reports.iter_mut().find(|v| v.loading()) {
+                    v.loaded(report);
+                }
+            }
+        }
+    }
+
+    /// A tool refused (`ToolUpdate::Failed`): kept for the analysis that
+    /// ends next.
+    pub fn note_failure(&mut self, error: &UserError) {
+        self.last_failure = Some(error.clone());
+    }
+
+    /// Action `key` ended: an analysis that has no report by now shows why.
+    pub fn action_ended(&mut self, key: &str) {
+        let reason = self.last_failure.take().unwrap_or_else(|| UserError {
+            title: "The analysis stopped".to_owned(),
+            next_step: "Try again.".to_owned(),
+            details: String::new(),
+        });
+        if key == keys::analyze_file() {
+            if let Some(v) = self.file_reports.iter_mut().find(|v| v.loading()) {
+                v.failed(reason);
+            }
+        } else if let Some(d) = self.detail.as_mut()
+            && key == keys::analyze(&d.package)
+        {
+            d.report.failed(reason);
+        }
     }
 
     /// Back to the list.
@@ -192,6 +259,7 @@ impl AppsView {
         pick: &mut Option<Pick>,
         out: &mut Vec<Command>,
     ) {
+        self.file_report_windows(ui.ctx(), out);
         if self.detail.is_some() {
             self.detail_ui(ui, id, device, busy, out);
             return;
@@ -225,6 +293,15 @@ impl AppsView {
             }
             if self.loading {
                 ui.spinner();
+            }
+            let analyzing = busy.is(&keys::analyze_file());
+            if ui
+                .add_enabled(!analyzing, egui::Button::new("Analyze an APK file…"))
+                .on_hover_text("Reads an APK on this computer: manifest, permissions, components")
+                .on_disabled_hover_text("An APK file is being analyzed")
+                .clicked()
+            {
+                *pick = Some(Pick::AnalyzeApk);
             }
         });
         ui.add_space(4.0);
@@ -313,6 +390,7 @@ impl AppsView {
         let package = view.package.clone();
         let changing = busy.is(&keys::app_setting(&package));
         let actions = app_detail::ui(ui, view, device, &backup, changing);
+        out.append(&mut view.outbox);
         detail_commands(id, &package, &actions, out);
         if actions.back {
             self.close_detail();
@@ -330,6 +408,15 @@ impl AppsView {
 }
 
 impl AppsView {
+    /// The windows of the APK file reports; a closed one is dropped.
+    fn file_report_windows(&mut self, ctx: &egui::Context, out: &mut Vec<Command>) {
+        let mut n = 0;
+        self.file_reports.retain_mut(|view| {
+            n += 1;
+            app_report::show_file_window(ctx, n, view, out)
+        });
+    }
+
     /// The running backup as the detail view shows it.
     pub fn backup_state(&self, busy: &Busy) -> BackupState {
         match busy.backup() {
@@ -721,6 +808,67 @@ mod tests {
             v.detail.as_ref().map(|d| &d.state),
             Some(DetailState::Loading)
         ));
+    }
+
+    #[test]
+    fn the_report_follows_the_open_app_and_shows_a_refusal_as_its_reason() {
+        use super::super::app_report::{ReportState, tests::report};
+        let mut v = AppsView::default();
+        let mut out = vec![];
+        v.open_detail("d", "com.example.notes", &mut out);
+        let view = v.detail.as_mut().expect("open");
+        assert_eq!(view.report.device, "d");
+        let mut cmds = vec![];
+        view.report.request(&mut cmds);
+        assert!(matches!(
+            cmds.as_slice(),
+            [Command::Tool { id, cmd: ToolCommand::AnalyzeApp(p) }]
+                if id == "d" && p == "com.example.notes"
+        ));
+        // A report for another app is dropped; the open app's is kept.
+        v.set_report(Some("org.other"), Arc::new(report()));
+        let loaded = |v: &AppsView| {
+            v.detail
+                .as_ref()
+                .map(|d| matches!(d.report.state, ReportState::Loaded(_)))
+        };
+        assert_eq!(loaded(&v), Some(false));
+        v.set_report(Some("com.example.notes"), Arc::new(report()));
+        assert_eq!(loaded(&v), Some(true));
+        // A refusal, then the end of the action, becomes the reason.
+        let view = v.detail.as_mut().expect("open");
+        view.report.state = ReportState::Loading;
+        v.note_failure(&UserError {
+            title: "An analysis is still finishing".into(),
+            next_step: "Try again in a moment.".into(),
+            details: String::new(),
+        });
+        v.action_ended(&keys::analyze("com.example.notes"));
+        match &v.detail.as_ref().expect("open").report.state {
+            ReportState::Failed(e) => assert_eq!(e.title, "An analysis is still finishing"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_apk_file_report_has_its_own_window_state_and_answer() {
+        use super::super::app_report::ReportState;
+        let mut v = AppsView::default();
+        let mut out = vec![];
+        v.open_file_report("d", PathBuf::from("/x/a.apk"), &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool { cmd: ToolCommand::AnalyzeApkFile(p), .. }]
+                if p == &PathBuf::from("/x/a.apk")
+        ));
+        assert!(v.file_reports[0].loading());
+        v.action_ended(&keys::analyze_file());
+        assert!(matches!(v.file_reports[0].state, ReportState::Failed(_)));
+        // The oldest report goes when too many are open.
+        for n in 0..MAX_FILE_REPORTS {
+            v.open_file_report("d", PathBuf::from(format!("/x/{n}.apk")), &mut out);
+        }
+        assert_eq!(v.file_reports.len(), MAX_FILE_REPORTS);
     }
 
     #[test]

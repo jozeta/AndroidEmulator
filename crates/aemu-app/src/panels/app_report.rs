@@ -1,0 +1,1294 @@
+//! The APK report sections of the Apps tab: the manifest summary, the
+//! permissions, the exported components and the package facts of an app (or
+//! of an APK file chosen on this computer). Everything shown comes out of an
+//! APK, which is untrusted: every string goes through `clean` (control and
+//! bidi characters made harmless, cut to a limit) and is drawn as plain text.
+//! Long lists draw only the rows on screen.
+
+use crate::model::format_bytes;
+use crate::theme::palette_of;
+use crate::widgets::muted;
+use aemu_core::{
+    AppReport, ClassifiedPermission, Command, ComponentKind, Exported, ExportedComponent,
+    FLAG_PRIVILEGED, NOTE_INCOMPLETE, NOTE_NSC_INCOMPLETE, NoteLevel, PackageFacts,
+    PermissionClass, Protection, ProtectionBase, ToolCommand, UserError, sanitize_line,
+};
+use egui::text::{LayoutJob, TextWrapping};
+use egui::{
+    CollapsingHeader, Id, Label, Response, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui,
+    vec2,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Characters of one value shown in the summary grid.
+const VALUE_LIMIT: usize = 160;
+/// Characters of a name shown in a list row.
+const NAME_LIMIT: usize = 200;
+/// Characters of a note shown.
+const NOTE_LIMIT: usize = 400;
+/// Characters of a manifest line shown.
+const LINE_LIMIT: usize = 2_000;
+/// Most manifest lines kept for the text view.
+const MAX_LINES: usize = 50_000;
+/// Most matching lines a find lists.
+const MAX_FOUND: usize = 5_000;
+/// Height of a scrolling list.
+const LIST_HEIGHT: f32 = 260.0;
+/// Padding inside a row.
+const ROW_PAD: f32 = 6.0;
+/// Space between a row's marks.
+const MARK_GAP: f32 = 10.0;
+/// Shown for a value the APK doesn't give.
+const DASH: &str = "–";
+
+/// Where the report comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// An app installed on the device.
+    App(String),
+    /// An APK file on this computer.
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub enum ReportState {
+    /// Not asked for yet (the sections have not been opened).
+    Idle,
+    Loading,
+    Loaded(Arc<AppReport>),
+    Failed(UserError),
+}
+
+/// The manifest as text, ready to scroll and search.
+#[derive(Debug, Default)]
+struct ManifestText {
+    lines: Vec<String>,
+    /// Lines were left out ([`MAX_LINES`]) or the report cut the text.
+    cut: bool,
+    find: String,
+}
+
+/// One report on show: its state and what the user typed into its filters.
+#[derive(Debug)]
+pub struct ReportView {
+    /// The device the commands go to (not used for a file).
+    pub device: String,
+    pub source: Source,
+    pub state: ReportState,
+    /// Whether the sections start open (a file's window shows them at once;
+    /// an app's report waits until the user opens it).
+    pub default_open: bool,
+    pub permission_filter: String,
+    pub component_filter: String,
+    pub entry_filter: String,
+    manifest: Option<ManifestText>,
+}
+
+impl ReportView {
+    pub fn for_app(device: &str, package: &str) -> ReportView {
+        ReportView::new(device, Source::App(package.to_owned()), false)
+    }
+
+    /// A report of a file whose analysis was just asked for.
+    pub fn for_file(device: &str, path: PathBuf) -> ReportView {
+        let mut view = ReportView::new(device, Source::File(path), true);
+        view.state = ReportState::Loading;
+        view
+    }
+
+    fn new(device: &str, source: Source, default_open: bool) -> ReportView {
+        ReportView {
+            device: device.to_owned(),
+            source,
+            state: ReportState::Idle,
+            default_open,
+            permission_filter: String::new(),
+            component_filter: String::new(),
+            entry_filter: String::new(),
+            manifest: None,
+        }
+    }
+
+    /// Asks for the analysis once: a view that has asked (or answered) does
+    /// not ask again until [`ReportView::retry`].
+    pub fn request(&mut self, out: &mut Vec<Command>) {
+        if !matches!(self.state, ReportState::Idle) {
+            return;
+        }
+        let cmd = match &self.source {
+            Source::App(package) => ToolCommand::AnalyzeApp(package.clone()),
+            Source::File(path) => ToolCommand::AnalyzeApkFile(path.clone()),
+        };
+        out.push(Command::Tool {
+            id: self.device.clone(),
+            cmd,
+        });
+        self.state = ReportState::Loading;
+    }
+
+    /// Asks again after a failure.
+    pub fn retry(&mut self, out: &mut Vec<Command>) {
+        if matches!(self.state, ReportState::Failed(_)) {
+            self.state = ReportState::Idle;
+            self.request(out);
+        }
+    }
+
+    /// Whether the answer is awaited.
+    pub fn loading(&self) -> bool {
+        matches!(self.state, ReportState::Loading)
+    }
+
+    /// The report arrived; one nobody asked for is ignored.
+    pub fn loaded(&mut self, report: Arc<AppReport>) {
+        if self.loading() {
+            self.state = ReportState::Loaded(report);
+        }
+    }
+
+    /// The analysis failed or stopped; the reason is shown with Try again.
+    pub fn failed(&mut self, error: UserError) {
+        if self.loading() {
+            self.state = ReportState::Failed(error);
+        }
+    }
+}
+
+// ---- Text helpers (everything from the APK goes through `clean`) --------
+
+/// Plain, one-line text of an APK string: control and invisible characters
+/// (bidi marks too) made harmless, cut to `max` characters.
+pub fn clean(text: &str, max: usize) -> String {
+    let plain = sanitize_line(text, false);
+    match plain.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &plain[..i]),
+        None => plain,
+    }
+}
+
+fn number_or_dash(n: Option<impl ToString>) -> String {
+    n.map_or_else(|| DASH.to_owned(), |n| n.to_string())
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+pub fn class_label(class: PermissionClass) -> &'static str {
+    match class {
+        PermissionClass::Dangerous => "dangerous",
+        PermissionClass::Signature => "signature",
+        PermissionClass::Normal => "normal",
+        PermissionClass::Custom => "custom",
+        PermissionClass::Unknown => "other app's",
+    }
+}
+
+/// The level by its base (`Protection::base`), with the privileged flag.
+pub fn protection_label(protection: Option<Protection>) -> String {
+    let Some(p) = protection else {
+        return "defined by another app".to_owned();
+    };
+    let base = match p.base {
+        ProtectionBase::Normal => "normal",
+        ProtectionBase::Dangerous => "dangerous",
+        ProtectionBase::Signature => "signature",
+        ProtectionBase::SignatureOrSystem => "signature or system",
+        ProtectionBase::Internal => "internal",
+        ProtectionBase::Unknown => "unknown",
+    };
+    if p.flags & FLAG_PRIVILEGED != 0 {
+        format!("{base}, privileged")
+    } else {
+        base.to_owned()
+    }
+}
+
+/// "3 dangerous · 2 signature · …", only the classes that occur.
+pub fn class_summary(permissions: &[ClassifiedPermission]) -> String {
+    const ORDER: [PermissionClass; 5] = [
+        PermissionClass::Dangerous,
+        PermissionClass::Signature,
+        PermissionClass::Normal,
+        PermissionClass::Custom,
+        PermissionClass::Unknown,
+    ];
+    let parts: Vec<String> = ORDER
+        .iter()
+        .filter_map(|c| {
+            let n = permissions.iter().filter(|p| p.class == *c).count();
+            (n > 0).then(|| format!("{n} {}", class_label(*c)))
+        })
+        .collect();
+    if parts.is_empty() {
+        "No permissions".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn kind_label(kind: ComponentKind) -> &'static str {
+    match kind {
+        ComponentKind::Activity => "Activity",
+        ComponentKind::ActivityAlias => "Activity alias",
+        ComponentKind::Service => "Service",
+        ComponentKind::Receiver => "Receiver",
+        ComponentKind::Provider => "Provider",
+    }
+}
+
+/// The words marking a component that needs a look (never colour alone).
+pub fn component_marks(c: &ExportedComponent) -> Vec<&'static str> {
+    let mut marks = vec![];
+    if c.unprotected {
+        marks.push("Unprotected");
+    }
+    if !c.component.enabled {
+        marks.push("Disabled");
+    }
+    if c.component.differs_by_config {
+        marks.push("Varies by device");
+    }
+    marks
+}
+
+/// The muted second line of a component row.
+pub fn component_detail(c: &ExportedComponent) -> String {
+    let k = &c.component;
+    let how = match k.exported {
+        Exported::Explicit(_) => "explicit",
+        Exported::Implicit(_) => "implicit",
+    };
+    let permission = if k.kind == ComponentKind::Provider {
+        let side = |p: &Option<String>| p.as_deref().map_or("none".to_owned(), |s| clean(s, 80));
+        format!(
+            "read {}, write {}",
+            side(&k.read_permission),
+            side(&k.write_permission)
+        )
+    } else {
+        format!(
+            "permission {}",
+            k.permission
+                .as_deref()
+                .map_or("none".to_owned(), |s| clean(s, 80))
+        )
+    };
+    format!("{} · exported ({how}) · {permission}", kind_label(k.kind))
+}
+
+fn contains_ci(hay: &str, needle_lower: &str) -> bool {
+    needle_lower.is_empty() || hay.to_lowercase().contains(needle_lower)
+}
+
+/// The permissions whose name, class or level contains `filter`.
+pub fn filter_permissions<'a>(
+    list: &'a [ClassifiedPermission],
+    filter: &str,
+) -> Vec<&'a ClassifiedPermission> {
+    let q = filter.trim().to_lowercase();
+    list.iter()
+        .filter(|p| {
+            contains_ci(&p.name, &q)
+                || contains_ci(class_label(p.class), &q)
+                || contains_ci(&protection_label(p.protection), &q)
+        })
+        .collect()
+}
+
+/// The components whose name, kind or permission contains `filter`.
+pub fn filter_components<'a>(
+    list: &'a [ExportedComponent],
+    filter: &str,
+) -> Vec<&'a ExportedComponent> {
+    let q = filter.trim().to_lowercase();
+    list.iter()
+        .filter(|c| {
+            q.is_empty()
+                || contains_ci(&c.component.name, &q)
+                || contains_ci(kind_label(c.component.kind), &q)
+                || contains_ci(&component_detail(c), &q)
+        })
+        .collect()
+}
+
+/// The network security verdict as the lines to show.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Network {
+    /// Not every config could be checked: trust is shown as the most
+    /// permissive reading.
+    pub incomplete: bool,
+    pub cleartext: String,
+    pub user_certs: String,
+    pub pinned_domains: usize,
+}
+
+pub fn network(r: &AppReport) -> Network {
+    let incomplete = !r.manifest.app.nsc_complete
+        || r.nsc.as_ref().is_some_and(|n| n.truncated)
+        || !r.nsc_effective.complete;
+    let e = &r.nsc_effective;
+    let some = |anywhere: bool, base: bool| -> String {
+        if base {
+            "yes".to_owned()
+        } else if anywhere {
+            "for some domains".to_owned()
+        } else {
+            "no".to_owned()
+        }
+    };
+    let (cleartext, user_certs) = if incomplete {
+        (
+            "yes (not every config could be checked)".to_owned(),
+            "yes (not every config could be checked)".to_owned(),
+        )
+    } else {
+        (
+            some(e.cleartext_anywhere(), e.base.cleartext),
+            some(e.trusts_user_anywhere(), e.base.trusts_user),
+        )
+    };
+    Network {
+        incomplete,
+        cleartext,
+        user_certs,
+        pinned_domains: e.pinned_domains(),
+    }
+}
+
+/// Whether the report didn't check everything.
+pub fn is_incomplete(r: &AppReport) -> bool {
+    !r.complete || !r.manifest.complete
+}
+
+/// The rows of the manifest summary grid.
+pub fn manifest_rows(r: &AppReport) -> Vec<(&'static str, String)> {
+    let m = &r.manifest;
+    let version = match (&m.version_name, m.version_code) {
+        (Some(n), Some(c)) => format!("{} ({c})", clean(n, VALUE_LIMIT)),
+        (Some(n), None) => clean(n, VALUE_LIMIT),
+        (None, Some(c)) => format!("({c})"),
+        (None, None) => DASH.to_owned(),
+    };
+    let flag = |b: bool| {
+        if m.app.differs_by_config {
+            format!("{} (varies by device)", yes_no(b))
+        } else {
+            yes_no(b).to_owned()
+        }
+    };
+    let net = network(r);
+    let mut rows = vec![
+        ("Package", clean(&m.package, VALUE_LIMIT)),
+        ("Version", version),
+        ("Min SDK", number_or_dash(m.min_sdk)),
+        ("Target SDK", number_or_dash(m.target_sdk)),
+        ("Compile SDK", number_or_dash(m.compile_sdk)),
+        (
+            "Shared user ID",
+            m.shared_user_id
+                .as_deref()
+                .map_or_else(|| DASH.to_owned(), |s| clean(s, VALUE_LIMIT)),
+        ),
+        ("Debuggable", flag(m.app.debuggable)),
+        ("Allow backup", flag(m.app.allow_backup)),
+        ("Cleartext HTTP (manifest)", flag(m.app.cleartext_allowed)),
+        ("Test only", yes_no(m.app.test_only).to_owned()),
+        ("Cleartext allowed", net.cleartext),
+        ("User certificates trusted", net.user_certs),
+        ("Pinned domains", net.pinned_domains.to_string()),
+    ];
+    if let Some(path) = &m.app.network_security_config {
+        rows.push(("Network security config", clean(path, VALUE_LIMIT)));
+    }
+    rows
+}
+
+/// "v1, v2, v3" or "none found".
+pub fn signing_text(p: &PackageFacts) -> String {
+    let s = &p.signing;
+    let names: Vec<&str> = [("v1", s.v1), ("v2", s.v2), ("v3", s.v3), ("v3.1", s.v31)]
+        .into_iter()
+        .filter_map(|(n, on)| on.then_some(n))
+        .collect();
+    if names.is_empty() {
+        "none found".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// The manifest's text as plain lines: each line cleaned, long ones cut, the
+/// count capped. Returns the lines and whether any were left out.
+fn manifest_lines(text: &str) -> (Vec<String>, bool) {
+    let mut lines: Vec<String> = text
+        .lines()
+        .take(MAX_LINES + 1)
+        .map(|l| clean(l, LINE_LIMIT))
+        .collect();
+    let cut = lines.len() > MAX_LINES;
+    lines.truncate(MAX_LINES);
+    (lines, cut)
+}
+
+// ---- Drawing ------------------------------------------------------------
+
+/// The sections under one header "App analysis": asks for the analysis the
+/// first time the header is open.
+pub fn show_report_sections(ui: &mut Ui, view: &mut ReportView, out: &mut Vec<Command>) {
+    let salt = format!("{:?}", view.source);
+    CollapsingHeader::new("App analysis")
+        .id_salt(("app-report", salt))
+        .default_open(view.default_open)
+        .show(ui, |ui| show_report_body(ui, view, out));
+}
+
+/// The sections themselves, without the header (a file's own window).
+pub fn show_report_body(ui: &mut Ui, view: &mut ReportView, out: &mut Vec<Command>) {
+    view.request(out);
+    match view.state.clone() {
+        ReportState::Idle | ReportState::Loading => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted(ui, "Reading the APK…");
+            });
+        }
+        ReportState::Failed(e) => {
+            let bad = palette_of(ui).bad_text;
+            ui.add(
+                Label::new(
+                    RichText::new(clean(&e.title, NOTE_LIMIT))
+                        .strong()
+                        .color(bad),
+                )
+                .wrap(),
+            );
+            if !e.next_step.is_empty() {
+                ui.add(Label::new(clean(&e.next_step, NOTE_LIMIT)).wrap());
+            }
+            if !e.details.is_empty() {
+                muted(ui, clean(&e.details, NOTE_LIMIT));
+            }
+            if ui.button("Try again").clicked() {
+                view.retry(out);
+            }
+        }
+        ReportState::Loaded(report) => {
+            if view.manifest.is_some() {
+                manifest_text_view(ui, view);
+            } else {
+                sections(ui, view, &report);
+            }
+        }
+    }
+}
+
+fn warn_label(ui: &mut Ui, text: &str) {
+    let warn = palette_of(ui).warn_text;
+    ui.add(Label::new(RichText::new(text).strong().color(warn)).wrap());
+}
+
+fn sections(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
+    // Said in words at the top, not on hover: part of the app wasn't checked.
+    if is_incomplete(r) {
+        warn_label(ui, &format!("Incomplete: {NOTE_INCOMPLETE}"));
+        ui.add_space(4.0);
+    }
+    CollapsingHeader::new("Manifest")
+        .default_open(true)
+        .show(ui, |ui| manifest_section(ui, view, r));
+    CollapsingHeader::new(format!("Permissions ({})", r.permissions.len()))
+        .default_open(false)
+        .show(ui, |ui| permissions_section(ui, view, r));
+    CollapsingHeader::new(format!("Exported components ({})", r.exported.len()))
+        .default_open(false)
+        .show(ui, |ui| components_section(ui, view, r));
+    CollapsingHeader::new("Package")
+        .default_open(false)
+        .show(ui, |ui| package_section(ui, view, r));
+}
+
+fn manifest_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
+    egui::Grid::new(("report-manifest", &r.manifest.package))
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            for (label, value) in manifest_rows(r) {
+                muted(ui, label);
+                ui.add(Label::new(value).wrap());
+                ui.end_row();
+            }
+        });
+    if network(r).incomplete {
+        ui.add_space(2.0);
+        warn_label(ui, &format!("Warning: {NOTE_NSC_INCOMPLETE}"));
+    }
+    if !r.notes.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new("Notes").strong());
+        ScrollArea::vertical()
+            .id_salt(("report-notes", &r.manifest.package))
+            .max_height(LIST_HEIGHT)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let p = palette_of(ui);
+                for n in &r.notes {
+                    let (word, color) = match n.level {
+                        NoteLevel::Warn => ("Warning: ", p.warn_text),
+                        NoteLevel::Info => ("Note: ", p.muted),
+                    };
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!("{word}{}", clean(&n.text, NOTE_LIMIT)))
+                                .color(color),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+    }
+    ui.add_space(6.0);
+    if ui.button("Show manifest").clicked() {
+        let (lines, cut) = manifest_lines(&r.manifest_text);
+        view.manifest = Some(ManifestText {
+            lines,
+            cut: cut || r.manifest_cut,
+            find: String::new(),
+        });
+    }
+}
+
+/// The manifest as text, with Find: with a search the lines that contain it
+/// are listed (with their numbers), otherwise all of them.
+fn manifest_text_view(ui: &mut Ui, view: &mut ReportView) {
+    let Some(text) = view.manifest.as_mut() else {
+        return;
+    };
+    let mut back = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Back").clicked() {
+            back = true;
+        }
+        ui.add(
+            TextEdit::singleline(&mut text.find)
+                .hint_text("Find in the manifest")
+                .char_limit(255)
+                .desired_width(ui.available_width().clamp(120.0, 240.0)),
+        );
+        if ui.button("Copy all").clicked() {
+            let all = text.lines.join("\n");
+            ui.ctx().copy_text(all);
+        }
+    });
+    if text.cut {
+        muted(ui, "The manifest is cut: showing the first part.");
+    }
+    let q = text.find.trim().to_lowercase();
+    let shown: Vec<usize> = if q.is_empty() {
+        (0..text.lines.len()).collect()
+    } else {
+        text.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.to_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .take(MAX_FOUND)
+            .collect()
+    };
+    if !q.is_empty() {
+        muted(
+            ui,
+            if shown.is_empty() {
+                "No line contains that.".to_owned()
+            } else if shown.len() >= MAX_FOUND {
+                format!("Showing the first {MAX_FOUND} matching lines")
+            } else {
+                format!("{} matching lines", shown.len())
+            },
+        );
+    }
+    let font = TextStyle::Monospace.resolve(ui.style());
+    let row_height = ui.fonts_mut(|f| f.row_height(&font));
+    ScrollArea::both()
+        .id_salt("report-manifest-text")
+        .max_height(ui.available_height().max(LIST_HEIGHT))
+        .auto_shrink([false, false])
+        .show_rows(ui, row_height, shown.len(), |ui, range| {
+            for &i in shown.get(range).unwrap_or_default() {
+                if let Some(line) = text.lines.get(i) {
+                    ui.add(
+                        Label::new(RichText::new(format!("{:>5}  {line}", i + 1)).monospace())
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                }
+            }
+        });
+    if back {
+        view.manifest = None;
+    }
+}
+
+fn filter_field(ui: &mut Ui, text: &mut String, hint: &str) {
+    ui.add(
+        TextEdit::singleline(text)
+            .hint_text(hint)
+            .char_limit(255)
+            .desired_width(ui.available_width().clamp(120.0, 240.0)),
+    );
+}
+
+fn permissions_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
+    muted(ui, class_summary(&r.permissions));
+    filter_field(ui, &mut view.permission_filter, "Filter permissions");
+    let rows = filter_permissions(&r.permissions, &view.permission_filter);
+    if rows.is_empty() {
+        muted(ui, "No permissions match.");
+        return;
+    }
+    list(ui, "report-permissions", rows.len(), |ui, i| {
+        let Some(p) = rows.get(i) else { return };
+        let mut detail = format!(
+            "{} · level {}",
+            class_label(p.class),
+            protection_label(p.protection)
+        );
+        if let Some(max) = p.max_sdk {
+            detail.push_str(&format!(" · up to SDK {max}"));
+        }
+        info_row(
+            ui,
+            Id::unique(("perm", &view.source, i)),
+            &p.name,
+            &[],
+            &detail,
+        );
+    });
+}
+
+fn components_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
+    let unprotected = r.exported.iter().filter(|c| c.unprotected).count();
+    muted(
+        ui,
+        format!("{} exported, {unprotected} unprotected", r.exported.len()),
+    );
+    filter_field(ui, &mut view.component_filter, "Filter components");
+    let rows = filter_components(&r.exported, &view.component_filter);
+    if rows.is_empty() {
+        muted(ui, "No exported components match.");
+        return;
+    }
+    list(ui, "report-components", rows.len(), |ui, i| {
+        let Some(c) = rows.get(i) else { return };
+        info_row(
+            ui,
+            Id::unique(("comp", &view.source, i)),
+            &c.component.name,
+            &component_marks(c),
+            &component_detail(c),
+        );
+    });
+}
+
+fn package_section(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
+    let p = &r.package;
+    egui::Grid::new(("report-package", &r.manifest.package))
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            let mut row = |label: &str, value: String| {
+                muted(ui, label);
+                ui.add(Label::new(value).wrap());
+                ui.end_row();
+            };
+            row("Size", format_bytes(p.size));
+            row("Files in the APK", p.entries.to_string());
+            row("Signing schemes", signing_text(p));
+            row("Dex files", p.dex_files.to_string());
+            row(
+                "Native ABIs",
+                if p.native_abis.is_empty() {
+                    "none".to_owned()
+                } else {
+                    p.native_abis
+                        .iter()
+                        .map(|a| clean(a, 40))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            );
+            row("Splits", r.splits.len().to_string());
+        });
+    sha_row(ui, "SHA-256", &p.sha256);
+    if p.odd_names > 0 {
+        warn_label(
+            ui,
+            &format!("Warning: {} odd file names in the APK", p.odd_names),
+        );
+    }
+    for o in &p.oddities {
+        muted(ui, clean(o, NOTE_LIMIT));
+    }
+    for (n, s) in r.splits.iter().enumerate() {
+        sha_row(
+            ui,
+            &format!("Split {} ({})", n + 1, format_bytes(s.size)),
+            &s.sha256,
+        );
+    }
+    if !p.largest.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new("Largest files").strong());
+        filter_field(ui, &mut view.entry_filter, "Filter files");
+        let q = view.entry_filter.trim().to_lowercase();
+        let rows: Vec<_> = p
+            .largest
+            .iter()
+            .filter(|e| contains_ci(&e.name, &q))
+            .collect();
+        if rows.is_empty() {
+            muted(ui, "No files match.");
+        } else {
+            list(ui, "report-entries", rows.len(), |ui, i| {
+                let Some(e) = rows.get(i) else { return };
+                let detail = format!(
+                    "{} · {} compressed",
+                    format_bytes(e.size),
+                    format_bytes(e.compressed)
+                );
+                info_row(
+                    ui,
+                    Id::unique(("entry", &view.source, i)),
+                    &e.name,
+                    &[],
+                    &detail,
+                );
+            });
+        }
+    }
+}
+
+/// A label, the hash and a Copy button.
+fn sha_row(ui: &mut Ui, label: &str, sha: &str) {
+    ui.horizontal_wrapped(|ui| {
+        muted(ui, label);
+        ui.add(Label::new(RichText::new(clean(sha, 64)).monospace()).wrap());
+        if ui.button("Copy").clicked() {
+            ui.ctx().copy_text(clean(sha, 64));
+        }
+    });
+}
+
+/// The height of a two-line row.
+fn row_height(ui: &Ui) -> f32 {
+    let body = TextStyle::Body.resolve(ui.style());
+    let small = TextStyle::Small.resolve(ui.style());
+    let (a, b) = ui.fonts_mut(|f| (f.row_height(&body), f.row_height(&small)));
+    a + b + 2.0 * ROW_PAD
+}
+
+/// A scrolling list drawing only the rows on screen.
+fn list(ui: &mut Ui, salt: &str, len: usize, mut row: impl FnMut(&mut Ui, usize)) {
+    let h = row_height(ui);
+    ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height(LIST_HEIGHT)
+        .auto_shrink([false, true])
+        .show_rows(ui, h, len, |ui, range| {
+            for i in range {
+                row(ui, i);
+            }
+        });
+}
+
+/// One row: the name, then the marks (in words) and a muted detail line.
+/// Focusable with Tab; Enter or a click copies the name.
+fn info_row(ui: &mut Ui, id: Id, name: &str, marks: &[&str], detail: &str) -> Response {
+    let p = palette_of(ui);
+    let h = row_height(ui);
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), h));
+    let row = ui.interact(rect, id, Sense::click());
+    let shown = clean(name, NAME_LIMIT);
+    row.widget_info(|| {
+        let mut label = shown.clone();
+        for m in marks {
+            label.push_str(&format!(", {m}"));
+        }
+        label.push_str(&format!(", {detail}"));
+        egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
+    });
+    if row.clicked() {
+        ui.ctx().copy_text(name.to_owned());
+    }
+    if !ui.is_rect_visible(rect) {
+        return row;
+    }
+    let paint = ui.painter_at(rect);
+    let radius = ui.visuals().widgets.inactive.corner_radius;
+    if row.hovered() || row.has_focus() {
+        paint.rect(
+            rect,
+            radius,
+            p.elevated,
+            egui::Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if row.has_focus() {
+        paint.rect_stroke(
+            rect.shrink(1.0),
+            radius,
+            egui::Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let width = (rect.width() - 2.0 * ROW_PAD).max(20.0);
+    let cut = |text: String, font: TextStyle, color: egui::Color32, w: f32| {
+        let mut job = LayoutJob::simple_singleline(text, font.resolve(ui.style()), color);
+        job.wrap = TextWrapping::truncate_at_width(w);
+        paint.layout_job(job)
+    };
+    let name_galley = cut(shown, TextStyle::Body, p.text, width);
+    let line1_h = name_galley.size().y;
+    paint.galley(
+        egui::pos2(rect.left() + ROW_PAD, rect.top() + ROW_PAD),
+        name_galley,
+        p.text,
+    );
+    let mut x = rect.left() + ROW_PAD;
+    let y = rect.top() + ROW_PAD + line1_h;
+    let right = rect.right() - ROW_PAD;
+    for m in marks {
+        let g = cut(
+            (*m).to_owned(),
+            TextStyle::Small,
+            p.warn_text,
+            (right - x).max(1.0),
+        );
+        let w = g.size().x;
+        paint.galley(egui::pos2(x, y), g, p.warn_text);
+        x += w + MARK_GAP;
+    }
+    if x < right {
+        let g = cut(detail.to_owned(), TextStyle::Small, p.muted, right - x);
+        paint.galley(egui::pos2(x, y), g, p.muted);
+    }
+    row
+}
+
+/// The window of one APK file's report.
+pub fn show_file_window(
+    ctx: &egui::Context,
+    n: usize,
+    view: &mut ReportView,
+    out: &mut Vec<Command>,
+) -> bool {
+    let title = match &view.source {
+        Source::File(path) => path
+            .file_name()
+            .map_or_else(|| "APK".to_owned(), |f| clean(&f.to_string_lossy(), 60)),
+        Source::App(package) => clean(package, 60),
+    };
+    let mut open = true;
+    egui::Window::new(format!("Analysis of {title}"))
+        .id(Id::unique(("apk-report-window", n)))
+        .open(&mut open)
+        .default_size([560.0, 520.0])
+        .show(ctx, |ui| {
+            ScrollArea::vertical()
+                .id_salt(("apk-report-scroll", n))
+                .auto_shrink([false, false])
+                .show(ui, |ui| show_report_body(ui, view, out));
+        });
+    open
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use aemu_core::{
+        ApkEntry, AppFlags, Component, EffectiveNsc, EffectiveRules, Manifest, Note, SigningSchemes,
+    };
+
+    fn manifest() -> Manifest {
+        Manifest {
+            package: "com.example.app".into(),
+            version_code: Some(7),
+            version_name: Some("1.2".into()),
+            min_sdk: Some(24),
+            target_sdk: Some(34),
+            exposure_target_sdk: 34,
+            compile_sdk: Some(34),
+            shared_user_id: None,
+            app: AppFlags::default(),
+            uses_permissions: vec![],
+            defined_permissions: vec![],
+            components: vec![],
+            notes: vec![],
+            complete: true,
+        }
+    }
+
+    fn facts() -> PackageFacts {
+        PackageFacts {
+            size: 2 * 1024 * 1024,
+            sha256: "ab".repeat(32),
+            entries: 12,
+            dex_files: 2,
+            native_abis: vec!["arm64-v8a".into()],
+            signing: SigningSchemes {
+                v1: true,
+                v2: true,
+                v3: false,
+                v31: false,
+            },
+            largest: vec![ApkEntry {
+                name: "classes.dex".into(),
+                size: 1000,
+                compressed: 500,
+            }],
+            odd_names: 0,
+            oddities: vec![],
+        }
+    }
+
+    fn perm(name: &str, class: PermissionClass) -> ClassifiedPermission {
+        ClassifiedPermission {
+            name: name.into(),
+            class,
+            protection: Some(Protection {
+                base: ProtectionBase::Normal,
+                flags: 0,
+            }),
+            max_sdk: None,
+        }
+    }
+
+    fn component(name: &str, unprotected: bool, enabled: bool) -> ExportedComponent {
+        ExportedComponent {
+            component: Component {
+                kind: ComponentKind::Activity,
+                name: name.into(),
+                exported: Exported::Implicit(true),
+                enabled,
+                permission: None,
+                read_permission: None,
+                write_permission: None,
+                authorities: None,
+                grant_uri: false,
+                intent_filters: 1,
+                actions: vec![],
+                missing_exported_on_31: false,
+                conditional_on_flag: None,
+                differs_by_config: false,
+                path_permissions: vec![],
+                path_permissions_complete: true,
+            },
+            unprotected,
+        }
+    }
+
+    pub(crate) fn report() -> AppReport {
+        AppReport {
+            manifest: manifest(),
+            permissions: vec![
+                perm("android.permission.CAMERA", PermissionClass::Dangerous),
+                perm(
+                    "android.permission.RECORD_AUDIO",
+                    PermissionClass::Dangerous,
+                ),
+                perm("android.permission.INTERNET", PermissionClass::Normal),
+            ],
+            exported: vec![component("com.example.app.Main", true, true)],
+            nsc: None,
+            nsc_effective: EffectiveNsc {
+                base: EffectiveRules {
+                    cleartext: false,
+                    trusts_user: false,
+                },
+                domains: vec![],
+                candidates: 1,
+                complete: true,
+            },
+            notes: vec![Note {
+                level: NoteLevel::Warn,
+                text: "Debuggable".into(),
+            }],
+            package: facts(),
+            splits: vec![],
+            manifest_text: "<manifest/>".into(),
+            manifest_cut: false,
+            complete: true,
+        }
+    }
+
+    fn texts_in(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn screen() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(700.0, 900.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// One pass of `f`; the text it drew.
+    fn run(ctx: &egui::Context, f: impl FnMut(&mut Ui)) -> Vec<String> {
+        let mut o = ctx.run_ui(screen(), f);
+        o.textures_delta.clear();
+        texts_in(&o.shapes)
+    }
+
+    /// Draws `view` three passes and returns the text of the last.
+    fn draw(view: &mut ReportView, out: &mut Vec<Command>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut shown = vec![];
+        for _ in 0..3 {
+            shown = run(&ctx, |ui| show_report_sections(ui, view, out));
+        }
+        shown
+    }
+
+    #[test]
+    fn sections_request_analysis_once_on_first_open() {
+        let mut view = ReportView::for_app("d", "com.example.app");
+        view.default_open = true;
+        let mut out = vec![];
+        let _ = draw(&mut view, &mut out);
+        let _ = draw(&mut view, &mut out);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Command::Tool { id, cmd: ToolCommand::AnalyzeApp(p) }]
+                    if id == "d" && p == "com.example.app"
+            ),
+            "{out:?}"
+        );
+        assert!(view.loading());
+        // A closed header asks for nothing.
+        let mut closed = ReportView::for_app("d", "com.example.app");
+        let mut out = vec![];
+        let _ = draw(&mut closed, &mut out);
+        assert!(out.is_empty());
+        assert!(matches!(closed.state, ReportState::Idle));
+    }
+
+    #[test]
+    fn loaded_report_shows_counts_per_class() {
+        let r = report();
+        assert_eq!(class_summary(&r.permissions), "2 dangerous · 1 normal");
+        assert_eq!(class_summary(&[]), "No permissions");
+        // The sections show the summary text.
+        let mut view = ReportView::for_app("d", "com.example.app");
+        view.default_open = true;
+        view.state = ReportState::Loaded(Arc::new(r.clone()));
+        let ctx = egui::Context::default();
+        let mut all = vec![];
+        for _ in 0..3 {
+            all = run(&ctx, |ui| sections_open(ui, &mut view, &r));
+        }
+        assert!(all.iter().any(|t| t == "2 dangerous · 1 normal"), "{all:?}");
+        assert!(all.iter().any(|t| t == "com.example.app"), "{all:?}");
+    }
+
+    /// The sections with every header forced open.
+    fn sections_open(ui: &mut Ui, view: &mut ReportView, r: &AppReport) {
+        manifest_section(ui, view, r);
+        permissions_section(ui, view, r);
+        components_section(ui, view, r);
+        package_section(ui, view, r);
+    }
+
+    #[test]
+    fn unprotected_component_is_marked_without_hover() {
+        let r = report();
+        assert_eq!(
+            component_marks(&r.exported[0]),
+            ["Unprotected"],
+            "a word, not only a colour"
+        );
+        let both = component("x.Y", true, false);
+        assert_eq!(component_marks(&both), ["Unprotected", "Disabled"]);
+        assert!(component_marks(&component("x.Z", false, true)).is_empty());
+        let mut view = ReportView::for_app("d", "com.example.app");
+        let ctx = egui::Context::default();
+        let all = run(&ctx, |ui| components_section(ui, &mut view, &r));
+        assert!(all.iter().any(|t| t == "Unprotected"), "{all:?}");
+        assert!(
+            all.iter().any(|t| t.contains("exported (implicit)")),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn failed_report_shows_reason_and_retry() {
+        let mut view = ReportView::for_app("d", "com.example.app");
+        view.default_open = true;
+        view.state = ReportState::Loading;
+        view.failed(UserError {
+            title: "An analysis is still finishing".into(),
+            next_step: "Try again in a moment.".into(),
+            details: String::new(),
+        });
+        let mut out = vec![];
+        let shown = draw(&mut view, &mut out);
+        assert!(
+            shown.iter().any(|t| t == "An analysis is still finishing"),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|t| t == "Try again in a moment."));
+        assert!(shown.iter().any(|t| t == "Try again"));
+        assert!(out.is_empty(), "drawing a failure asks for nothing");
+        view.retry(&mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::Tool {
+                cmd: ToolCommand::AnalyzeApp(_),
+                ..
+            }]
+        ));
+        assert!(view.loading());
+        // An answer nobody waits for changes nothing.
+        let mut idle = ReportView::for_app("d", "a.b");
+        idle.loaded(Arc::new(report()));
+        assert!(matches!(idle.state, ReportState::Idle));
+    }
+
+    #[test]
+    fn manifest_text_is_sanitized() {
+        let dirty = "<a name=\"x\u{202e}evil\u{200f}\x1b[31m\" \u{0}/>\n\ttwo\r";
+        let (lines, cut) = manifest_lines(dirty);
+        assert!(!cut);
+        assert_eq!(lines.len(), 2);
+        for l in &lines {
+            assert!(
+                !l.chars()
+                    .any(|c| c.is_control() || c == '\u{202e}' || c == '\u{200f}'),
+                "{l:?}"
+            );
+        }
+        assert!(lines[0].contains('\u{241b}'), "escape made visible");
+        assert_eq!(clean("a\u{202e}b\x07", 10), "ab\u{2407}");
+        // The summary grid and the rows clean the same way.
+        let mut r = report();
+        r.manifest.package = "com.\u{202e}evil\x1b".into();
+        let rows = manifest_rows(&r);
+        assert!(
+            !rows[0].1.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{:?}",
+            rows[0]
+        );
+    }
+
+    #[test]
+    fn long_values_are_truncated() {
+        let long = "a".repeat(10_000);
+        let c = clean(&long, 200);
+        assert_eq!(c.chars().count(), 201);
+        assert!(c.ends_with('…'));
+        let mut r = report();
+        r.manifest.package = long.clone();
+        r.manifest.version_name = Some(long.clone());
+        for (_, v) in manifest_rows(&r) {
+            assert!(v.chars().count() <= VALUE_LIMIT + 40, "{}", v.len());
+        }
+        let text = format!("{}\n", long.repeat(3));
+        let (lines, _) = manifest_lines(&text);
+        assert_eq!(lines[0].chars().count(), LINE_LIMIT + 1);
+        let many = "x\n".repeat(MAX_LINES + 10);
+        let (lines, cut) = manifest_lines(&many);
+        assert_eq!((lines.len(), cut), (MAX_LINES, true));
+    }
+
+    #[test]
+    fn incomplete_network_check_shows_the_note_and_the_open_reading() {
+        let mut r = report();
+        assert!(!network(&r).incomplete);
+        assert_eq!(network(&r).cleartext, "no");
+        r.manifest.app.nsc_complete = false;
+        let n = network(&r);
+        assert!(n.incomplete);
+        assert!(n.cleartext.starts_with("yes"), "{}", n.cleartext);
+        assert!(n.user_certs.starts_with("yes"));
+        // A cut config or an unreadable file counts the same.
+        let mut r = report();
+        r.nsc_effective.complete = false;
+        assert!(network(&r).incomplete);
+        // The page shows the note, and the report as incomplete in words.
+        r.manifest.complete = false;
+        assert!(is_incomplete(&r));
+        let mut view = ReportView::for_app("d", "a.b");
+        let ctx = egui::Context::default();
+        let all = run(&ctx, |ui| manifest_section(ui, &mut view, &r));
+        assert!(
+            all.iter().any(|t| t.contains(NOTE_NSC_INCOMPLETE)),
+            "{all:?}"
+        );
+        let all = run(&ctx, |ui| sections(ui, &mut view, &r));
+        assert!(all.iter().any(|t| t.contains("Incomplete")), "{all:?}");
+    }
+
+    #[test]
+    fn filters_match_name_class_and_level() {
+        let r = report();
+        assert_eq!(filter_permissions(&r.permissions, "").len(), 3);
+        assert_eq!(filter_permissions(&r.permissions, "camera").len(), 1);
+        assert_eq!(filter_permissions(&r.permissions, "NORMAL").len(), 3);
+        assert_eq!(filter_permissions(&r.permissions, "nothing").len(), 0);
+        let list = vec![
+            component("a.Main", true, true),
+            component("a.Other", false, true),
+        ];
+        assert_eq!(filter_components(&list, "other").len(), 1);
+        assert_eq!(filter_components(&list, "activity").len(), 2);
+        assert_eq!(signing_text(&facts()), "v1, v2");
+        assert_eq!(
+            protection_label(Some(Protection {
+                base: ProtectionBase::Signature,
+                flags: FLAG_PRIVILEGED
+            })),
+            "signature, privileged"
+        );
+    }
+
+    #[test]
+    fn a_file_report_window_draws_and_stays_open() {
+        let mut view = ReportView::for_file("d", PathBuf::from("/x/\u{202e}a.apk"));
+        view.state = ReportState::Loaded(Arc::new(report()));
+        let ctx = egui::Context::default();
+        let mut out = vec![];
+        let mut open = false;
+        for _ in 0..2 {
+            let mut o = ctx.run_ui(screen(), |ui| {
+                open = show_file_window(ui.ctx(), 1, &mut view, &mut out);
+            });
+            o.textures_delta.clear();
+        }
+        assert!(open && out.is_empty());
+    }
+
+    #[test]
+    fn only_visible_rows_are_drawn() {
+        let mut r = report();
+        r.permissions = (0..2_000)
+            .map(|i| perm(&format!("com.example.PERM_{i:04}"), PermissionClass::Custom))
+            .collect();
+        let mut view = ReportView::for_app("d", "a.b");
+        let ctx = egui::Context::default();
+        let names = run(&ctx, |ui| permissions_section(ui, &mut view, &r))
+            .into_iter()
+            .filter(|t| t.starts_with("com.example.PERM_"))
+            .count();
+        assert!(names > 0 && names < 60, "{names} rows drawn");
+    }
+}

@@ -4,6 +4,7 @@ All notable changes to AndroidEmulator are listed here, newest first.
 
 ## Unreleased
 
+- The manifest, permissions, exported components and package facts of an app: **App analysis** in the Apps tab's detail view, and **Analyze an APK file...** for an APK on this computer. Incomplete reports and unchecked network security configs are said in words; the manifest opens as text with Find.
 - A clearer HTTP/2 tab: a connection timeline you can click, and gRPC status at a glance.
 - A clearer Map view: one aligned row per endpoint with a method tag, its path (ids greyed), a count bar, status chips such as "200 ×118", and errors and findings in words. Click a row, or press Enter, to see its flows; **Find a path** narrows the rows.
 

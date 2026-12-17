@@ -994,6 +994,12 @@ impl DeviceWindow {
                         .repeater
                         .payload_file_chosen(tab, path);
                 }
+                if let Some(path) = pickers::analyze_apk(&pick, &paths) {
+                    lock(&state)
+                        .tools
+                        .apps
+                        .open_file_report(&id, path, &mut out);
+                }
                 if pick.is_traffic() {
                     lock(&state)
                         .tools
