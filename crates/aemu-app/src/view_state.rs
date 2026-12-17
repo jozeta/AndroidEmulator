@@ -111,6 +111,8 @@ impl Quit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Clipboard(String),
+    /// On the clipboard only, never shown (its `Debug` prints `[secret]`).
+    CopySecret(aemu_core::SecretText),
     Close,
 }
 
@@ -444,6 +446,10 @@ impl ViewState {
             Event::Clipboard(text) => {
                 self.tools_line = Some(text.clone());
                 return vec![Effect::Clipboard(text)];
+            }
+            Event::CopySecret { text, note } => {
+                self.push_message(Message::info(note));
+                return vec![Effect::CopySecret(text)];
             }
             Event::Error(e) => {
                 if e.title == aemu_core::SESSION_SAVE_FAILED
@@ -859,6 +865,28 @@ mod tests {
         );
         assert_eq!(s.apply(Event::QuitReady), vec![Effect::Close]);
         assert!(s.quit.is_ready());
+    }
+
+    #[test]
+    fn copy_server_access_never_shows_or_debugs_the_token() {
+        let mut s = ViewState::new();
+        let token = "0123456789abcdef0123456789abcdef";
+        let event = Event::CopySecret {
+            text: aemu_core::SecretText::new(format!("adb forward\n--token {token}")),
+            note: "Server access copied".into(),
+        };
+        assert!(!format!("{event:?} {event:#?}").contains(token));
+        let effects = s.apply(event);
+        // Only the clipboard gets it; nothing on screen holds it.
+        let [Effect::CopySecret(text)] = effects.as_slice() else {
+            panic!("{effects:?}");
+        };
+        assert!(text.expose().ends_with(token));
+        assert!(!format!("{effects:?}").contains(token));
+        assert_eq!(s.tools_line, None);
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.messages[0].title, "Server access copied");
+        assert!(!format!("{:?}", s.messages).contains(token));
     }
 
     #[test]

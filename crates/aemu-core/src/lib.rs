@@ -44,6 +44,7 @@ mod sweep;
 mod technology;
 mod timeline;
 mod tools;
+mod ui_state;
 mod uidmap;
 mod view;
 
@@ -139,7 +140,10 @@ pub use flowquery::{
 };
 pub use flowsearch::SearchSnapshot;
 pub use frames::FrameStore;
-pub use frida::{FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, RunView};
+pub use frida::{
+    FRIDA_NEEDS_ROOT, FRIDA_NO_BUILD, FridaCommand, FridaView, RunView, SERVER_ACCESS_COPIED,
+    SecretText,
+};
 pub use h2view::{
     MAX_STREAMS, StreamRow, connection_streams, grpc_status, peak_concurrency, pseudo_headers,
 };
@@ -180,6 +184,10 @@ pub use settings::{
 };
 pub use sweep::sweep_stale;
 pub use technology::{TECH_SIGNATURES, TechCategory};
+pub use ui_state::{
+    AppsUi, DeviceUiState, FilesUi, LogcatUi, MAX_UI_STATE_BYTES, ProcessesUi, TrafficUi,
+    UI_SAVE_DELAY, UI_STATE_VERSION, UiStateError, UiStateSaver, UiStateStore, WindowUi,
+};
 /// Flow times (`FlowSummary::started`), for the UI and its tests.
 pub use time::OffsetDateTime;
 pub use timeline::{
@@ -325,6 +333,12 @@ pub enum Event {
     },
     /// Text for the clipboard.
     Clipboard(String),
+    /// Text for the clipboard only, never shown or logged (a Frida server
+    /// token); the app shows `note` instead.
+    CopySecret {
+        text: SecretText,
+        note: String,
+    },
     /// The answer to `Command::DeviceClock`.
     DeviceClock {
         device: String,

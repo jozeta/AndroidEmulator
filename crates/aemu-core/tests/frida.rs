@@ -22,7 +22,10 @@ mod frida {
     /// taken), `state` (`ours` or `dead`: a server of ours, by its pid
     /// file), `stops` (one line per stop), `stop-delay` (seconds a stop
     /// takes: then it reports `killed`), `runs` (`run <id>` lines left on
-    /// the device) and `run-stops` (one id per run stop).
+    /// the device) and `run-stops` (one id per run stop). `hold-start`
+    /// holds a start before the server comes up, and
+    /// `hold-health` holds every health check (each writes `*-held` while
+    /// it waits).
     ///
     /// After the fake's prelude a device command's words are in `$@`:
     /// `-P <port> -s <serial> shell sh -c <script> sh <$1> <$2>`, so the
@@ -42,12 +45,14 @@ else echo missing; fi"#
             )),
             AdbRule::ok("*\"Starts aemu-fs\"*", "").then(&format!(
                 r#"IFS= read -r tok; printf '%s\n' "$tok" >> '{d}/tokens'; echo "${{11}}" >> '{d}/ports'
+while [ -f '{d}/hold-start' ]; do : > '{d}/start-held'; sleep 0.05; done
 n=$(cat '{d}/busy' 2>/dev/null || echo 0)
 if [ "$n" -gt 0 ]; then echo $((n - 1)) > '{d}/busy'; echo dead > '{d}/state'; else echo ours > '{d}/state'; fi
 echo "${{11}}" > '{d}/port'; echo started 4242"#
             )),
             AdbRule::ok("*\"Reports on the frida-server of this app\"*", "").then(&format!(
-                r#"if [ ! -f '{d}/state' ]; then echo 'pid none'; else
+                r#"while [ -f '{d}/hold-health' ]; do : > '{d}/health-held'; sleep 0.05; done
+if [ ! -f '{d}/state' ]; then echo 'pid none'; else
 echo 'pid 4242'; s=$(cat '{d}/state'); p=$(cat '{d}/port'); echo "state $s"
 if [ "$s" = ours ]; then echo "listen 127.0.0.1:$p"; fi
 echo tcp
@@ -317,11 +322,14 @@ else echo 'pid none'; fi; echo end"#
         assert!(!adb_text(&h).contains(&token));
 
         h.send(Command::Frida(FridaCommand::CopyServerAccess(id.clone())));
-        let Event::Clipboard(text) =
-            h.wait_for("the server access", |e| matches!(e, Event::Clipboard(_)))
-        else {
+        let Event::CopySecret { text, note } = h.wait_for("the server access", |e| {
+            matches!(e, Event::CopySecret { .. })
+        }) else {
             unreachable!()
         };
+        assert_eq!(note, "Server access copied");
+        assert_eq!(format!("{text:?}"), "[secret]");
+        let text = text.expose().to_owned();
         assert!(
             text.contains(&format!("ADB_SERVER_SOCKET=tcp:127.0.0.1:{}", h.adb_port)),
             "{text}"
@@ -451,12 +459,80 @@ else echo 'pid none'; fi; echo end"#
         let t = Instant::now();
         h.quit(false);
         let took = t.elapsed();
-        assert!(took < Duration::from_secs(8), "{took:?}");
+        // The 3 s limit plus a margin for the rest of quit: a doubled
+        // limit would not fit.
+        assert!(took < Duration::from_millis(5500), "{took:?}");
         assert_eq!(
             wait_lines(&dev, "stops", before + 2).len(),
             before + 2,
             "both servers"
         );
+    }
+
+    /// Waits until `file` exists in `dev`.
+    fn wait_file(dev: &Path, file: &str) {
+        let deadline = Instant::now() + WAIT;
+        while !dev.join(file).exists() {
+            assert!(Instant::now() < deadline, "{file} never appeared");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // These two use real time: the core runs on its own runtime thread,
+    // which a test can't pause; the fake device holds the start instead.
+
+    #[test]
+    fn window_close_during_start_stops_the_new_server() {
+        let (mut h, id, dev) = frida_device(|dev| {
+            std::fs::write(dev.join("hold-start"), "").unwrap();
+        });
+        h.send(Command::Frida(FridaCommand::StartServer(id.clone())));
+        // The start is under way; its server isn't up yet.
+        wait_file(&dev, "start-held");
+        let before = lines(&dev, "stops").len();
+        h.send(Command::CloseStream(id.clone()));
+        // The window's stop finds nothing yet.
+        wait_lines(&dev, "stops", before + 1);
+        assert!(!dev.join("state").exists());
+        std::fs::remove_file(dev.join("hold-start")).unwrap();
+        // The start finishes after the window is gone: it stops what it made.
+        wait_lines(&dev, "stops", before + 2);
+        // (The fake logs the stop before it removes the state.)
+        let deadline = Instant::now() + WAIT;
+        while dev.join("state").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!dev.join("state").exists(), "the new server was stopped");
+        h.drain(Duration::from_millis(500));
+        let v = last_view(&h, &id);
+        assert_eq!(v.server, ServerHealth::Stopped, "{v:?}");
+        assert!(
+            !h.seen.iter().any(|e| matches!(e, Event::Frida { view, .. }
+                if running(view).is_some())),
+            "never reported running"
+        );
+        h.send(Command::Frida(FridaCommand::CopyServerAccess(id.clone())));
+        device_error(&mut h, &id, "Frida server");
+    }
+
+    #[test]
+    fn quit_timeout_does_not_orphan_a_late_start() {
+        let (mut h, id, dev) = frida_device(|_| {});
+        // The start is past its start script (the server is recorded) and
+        // stuck in its health check beyond the quit limit.
+        std::fs::write(dev.join("hold-health"), "").unwrap();
+        h.send(Command::Frida(FridaCommand::StartServer(id.clone())));
+        wait_file(&dev, "health-held");
+        assert!(dev.join("state").exists());
+        let before = lines(&dev, "stops").len();
+        let t = Instant::now();
+        h.quit(false);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(5500), "{took:?}");
+        // Quit stopped the server without waiting for the stuck start.
+        assert_eq!(lines(&dev, "stops").len(), before + 1);
+        assert!(!dev.join("state").exists(), "no orphaned server");
+        let _ = std::fs::remove_file(dev.join("hold-health"));
     }
 
     #[test]
@@ -547,11 +623,18 @@ else echo 'pid none'; fi; echo end"#
         h.send(Command::Frida(FridaCommand::StartServer(id.clone())));
         device_error(&mut h, &id, "Couldn't start");
         start(&mut h, &id);
+        // The user's explicit copy: the token is in the secret only.
+        h.send(Command::Frida(FridaCommand::CopyServerAccess(id.clone())));
+        let copied = match h.wait_for("the copy", |e| matches!(e, Event::CopySecret { .. })) {
+            Event::CopySecret { text, .. } => text.expose().to_owned(),
+            _ => unreachable!(),
+        };
         h.send(Command::CloseStream(id.clone()));
         wait_view(&mut h, &id, |v| v.server == ServerHealth::Stopped);
         h.quit(false);
 
         let tokens = lines(&dev, "tokens");
+        assert!(tokens.last().is_some_and(|t| copied.contains(t.as_str())));
         assert_eq!(tokens.len(), 6, "{tokens:?}");
         let events: Vec<String> = h.seen.iter().map(|e| format!("{e:?} {e:#?}")).collect();
         let adb = adb_text(&h);

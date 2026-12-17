@@ -12,8 +12,9 @@
 //! The server token is a secret: it is held only in [`ServerPlan`] (which
 //! prints `[token]` and is wiped on drop), reaches the device on the start
 //! script's stdin (never in adb's command line), and leaves the core only in
-//! the user's explicit "Copy server access" (`Event::Clipboard`), which is
-//! never logged. Errors and events carry our own text, never script output.
+//! the user's explicit "Copy server access" (`Event::CopySecret`, a
+//! [`SecretText`] the app puts on the clipboard only), which is never shown
+//! or logged. Errors and events carry our own text, never script output.
 
 use crate::state::{SharedCore, uerr};
 use crate::tools::Target;
@@ -160,6 +161,14 @@ struct DeviceFrida {
     runs: Vec<RunView>,
     /// What an earlier run left on the device is still to be cleaned up.
     cleanup_due: bool,
+    /// Changes when what runs on the device must end (the window closed,
+    /// the device stops or restarts, quit): a start of an older generation
+    /// records nothing and stops the server it made. A new entry (device
+    /// up) has a new one, and a removed entry (device gone) has none.
+    generation: u64,
+    /// Starts of this generation in flight (recorded before their first
+    /// adb call).
+    starting: u32,
 }
 
 impl Default for DeviceFrida {
@@ -170,15 +179,62 @@ impl Default for DeviceFrida {
             verified: HashSet::new(),
             runs: Vec::new(),
             cleanup_due: false,
+            generation: crate::state::next_epoch(),
+            starting: 0,
         }
     }
 }
 
 impl DeviceFrida {
     fn active(&self) -> bool {
-        self.server.is_some() || !self.runs.is_empty()
+        self.server.is_some() || !self.runs.is_empty() || self.starting > 0
+    }
+
+    /// Ends this generation: starts in flight are cancelled.
+    fn cancel(&mut self) -> u64 {
+        self.generation = crate::state::next_epoch();
+        self.starting = 0;
+        self.generation
     }
 }
+
+/// Text for the clipboard that must never be shown or logged (a server
+/// token): `Debug` and `Display` print `[secret]`, the text is wiped on
+/// drop and only [`SecretText::expose`] reads it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretText(String);
+
+impl SecretText {
+    pub fn new(text: String) -> SecretText {
+        SecretText(text)
+    }
+
+    /// The text itself, for the clipboard only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[secret]")
+    }
+}
+
+impl std::fmt::Display for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[secret]")
+    }
+}
+
+/// The note the app shows after "Copy server access".
+pub const SERVER_ACCESS_COPIED: &str = "Server access copied";
 
 struct Server {
     plan: ServerPlan,
@@ -614,17 +670,57 @@ async fn stop_on_device(t: &Target) -> Result<StopOutcome, UserError> {
     })
 }
 
+/// Whether the start of generation `generation` on `device` was cancelled
+/// (quit, or the device's generation ended or its entry went).
+fn cancelled(core: &SharedCore, device: &str, generation: u64) -> bool {
+    core.frida.closing.load(Ordering::SeqCst)
+        || core
+            .frida
+            .devices()
+            .get(device)
+            .is_none_or(|d| d.generation != generation)
+}
+
+/// Stops our server on the device, and says so in the log when it couldn't
+/// (the token is then forgotten while that server may still run).
+async fn stop_logged(t: &Target, device: &str) {
+    if let Err(e) = stop_on_device(t).await {
+        tracing::info!(device, details = %e.details, "the Frida server didn't stop");
+    }
+}
+
 async fn start_server(core: &SharedCore, device: &str) -> Result<(), UserError> {
     let abi = supported(core, device)?;
+    // Recorded before the first adb call, so every way out sees the start.
+    let generation = {
+        let mut devices = core.frida.devices();
+        let d = devices.entry(device.to_owned()).or_default();
+        d.starting += 1;
+        d.generation
+    };
+    let result = start_in(core, device, abi, generation).await;
+    if let Some(d) = core.frida.devices().get_mut(device)
+        && d.generation == generation
+    {
+        d.starting = d.starting.saturating_sub(1);
+    }
+    result
+}
+
+async fn start_in(
+    core: &SharedCore,
+    device: &str,
+    abi: FridaAbi,
+    generation: u64,
+) -> Result<(), UserError> {
     let lock = core.frida.op_lock(device);
     let _one = lock.lock().await;
-    if core.frida.closing.load(Ordering::SeqCst) {
+    if cancelled(core, device, generation) {
         return Ok(());
     }
     let inst = installed(core, abi).await.ok_or_else(not_installed)?;
     let t = crate::tools::target(core, device).await?;
     t.require_root()?;
-    core.frida.devices().entry(device.to_owned()).or_default();
     cleanup_if_due(core, device, &t).await;
     let known = core
         .frida
@@ -638,7 +734,7 @@ async fn start_server(core: &SharedCore, device: &str) -> Result<(), UserError> 
             return Ok(());
         }
         // Not well: stopped before a new one starts.
-        let _ = stop_on_device(&t).await;
+        stop_logged(&t, device).await;
         forget_server(core, device);
     }
     for tool in TOOLS {
@@ -650,6 +746,9 @@ async fn start_server(core: &SharedCore, device: &str) -> Result<(), UserError> 
     };
     let mut last = String::new();
     for _ in 0..START_ATTEMPTS {
+        if cancelled(core, device, generation) {
+            return Ok(());
+        }
         let port = pick_port(&avoid)?;
         avoid.push(port);
         let plan = ServerPlan {
@@ -662,31 +761,52 @@ async fn start_server(core: &SharedCore, device: &str) -> Result<(), UserError> 
             Some(server_start_stdin(&plan)),
             START_TIMEOUT,
         )
-        .await?;
-        if let Err(why) = parse_start(&out) {
+        .await;
+        if cancelled(core, device, generation) {
+            // The script may have started it, whatever it answered.
+            stop_logged(&t, device).await;
+            return Ok(());
+        }
+        if let Err(why) = parse_start(&out?) {
             return Err(uerr("Couldn't start the Frida server", "Try again.", why));
         }
-        // Recorded at once, so every way out stops it.
-        if let Some(d) = core.frida.devices().get_mut(device) {
-            d.server = Some(Server {
-                plan,
-                serial: t.serial.clone(),
-            });
+        // Recorded at once (with the check, under the map's lock), so every
+        // way out stops it; a start cancelled meanwhile stops it here.
+        let recorded = {
+            let mut devices = core.frida.devices();
+            match devices.get_mut(device) {
+                Some(d)
+                    if d.generation == generation && !core.frida.closing.load(Ordering::SeqCst) =>
+                {
+                    d.server = Some(Server {
+                        plan,
+                        serial: t.serial.clone(),
+                    });
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !recorded {
+            stop_logged(&t, device).await;
+            return Ok(());
         }
         let h = wait_healthy(&t, &inst.version, port).await;
+        if cancelled(core, device, generation) {
+            // Whoever cancelled forgets it; stopped here too in case their
+            // stop came before the server was up.
+            stop_logged(&t, device).await;
+            return Ok(());
+        }
         if matches!(h, ServerHealth::Running { .. }) {
             set_health(core, device, h);
-            if core.frida.closing.load(Ordering::SeqCst) {
-                let _ = stop_on_device(&t).await;
-                forget_server(core, device);
-            }
             return Ok(());
         }
         last = match h {
             ServerHealth::Unhealthy(why) => why,
             _ => "it stopped".to_owned(),
         };
-        let _ = stop_on_device(&t).await;
+        stop_logged(&t, device).await;
         forget_server(core, device);
     }
     Err(uerr(
@@ -721,7 +841,7 @@ async fn stop_server(core: &SharedCore, device: &str) -> Result<(), UserError> {
 }
 
 async fn check_server(core: &SharedCore, device: &str) -> Result<(), UserError> {
-    supported(core, device)?;
+    let abi = supported(core, device)?;
     let lock = core.frida.op_lock(device);
     let _one = lock.lock().await;
     let Some(port) = core
@@ -733,7 +853,6 @@ async fn check_server(core: &SharedCore, device: &str) -> Result<(), UserError> 
         set_health(core, device, ServerHealth::Stopped);
         return Ok(());
     };
-    let abi = supported(core, device)?;
     let inst = installed(core, abi).await.ok_or_else(not_installed)?;
     let t = crate::tools::target(core, device).await?;
     let h = health(&t, &inst.version, port).await;
@@ -759,7 +878,12 @@ fn copy_access(core: &SharedCore, device: &str) -> Result<(), UserError> {
             server.plan.token.expose()
         )
     };
-    core.emit(Event::Clipboard(text));
+    // Only the clipboard gets it: the app never shows it, and its Debug
+    // prints `[secret]`.
+    core.emit(Event::CopySecret {
+        text: SecretText::new(text),
+        note: SERVER_ACCESS_COPIED.to_owned(),
+    });
     Ok(())
 }
 
@@ -771,15 +895,20 @@ pub(crate) fn is_active(core: &SharedCore, device: &str) -> bool {
         .is_some_and(DeviceFrida::active)
 }
 
-/// Stops our server and runs on `device` (under its operation lock), then
-/// forgets them.
-async fn off(core: &SharedCore, device: &str) {
-    let lock = core.frida.op_lock(device);
-    let _one = lock.lock().await;
-    let runs: Vec<RunId> = match core.frida.devices().get(device) {
-        Some(d) if d.active() => d.runs.iter().map(|r| r.run).collect(),
-        _ => return,
-    };
+/// Ends the generation of `device` if anything of Frida's is active there
+/// (starts in flight are cancelled: they record nothing and stop what they
+/// made); returns the new generation and the runs to stop.
+fn cancel(core: &SharedCore, device: &str) -> Option<(u64, Vec<RunId>)> {
+    let mut devices = core.frida.devices();
+    let d = devices.get_mut(device).filter(|d| d.active())?;
+    let runs = d.runs.iter().map(|r| r.run).collect();
+    Some((d.cancel(), runs))
+}
+
+/// Stops our server and `runs` on `device`. It doesn't wait for the
+/// operation lock: a start holding it was cancelled first and stops its
+/// own server; the stop here covers one already up.
+async fn stop_all(core: &SharedCore, device: &str, runs: Vec<RunId>) {
     match crate::tools::target(core, device).await {
         Ok(t) => {
             for run in runs {
@@ -787,51 +916,58 @@ async fn off(core: &SharedCore, device: &str) {
                     tracing::info!(device, details = %e.details, "a Frida run didn't stop");
                 }
             }
-            if let Err(e) = stop_on_device(&t).await {
-                tracing::info!(device, details = %e.details, "the Frida server didn't stop");
-            }
+            stop_logged(&t, device).await;
         }
         Err(e) => tracing::info!(device, details = %e.details, "Frida not stopped on the device"),
     }
-    forget_all(core, device);
 }
 
-/// Forgets the server and runs of `device`.
-fn forget_all(core: &SharedCore, device: &str) {
-    if let Some(d) = core.frida.devices().get_mut(device) {
+/// Forgets the server and runs of `device`, if its generation is still
+/// `generation` (a device that came up since has a new entry).
+fn forget_all(core: &SharedCore, device: &str, generation: u64) {
+    if let Some(d) = core.frida.devices().get_mut(device)
+        && d.generation == generation
+    {
         d.server = None;
         d.health = ServerHealth::Stopped;
         d.runs.clear();
     }
 }
 
-/// [`off`], bounded by [`FRIDA_OFF_LIMIT`] (for a device about to stop or
-/// restart); what didn't stop in time is forgotten.
-pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
-    if !is_active(core, device) {
-        return;
-    }
-    if tokio::time::timeout(FRIDA_OFF_LIMIT, off(core, device))
+/// Cancels and stops, bounded by [`FRIDA_OFF_LIMIT`]; what didn't stop in
+/// time is forgotten (a cancelled start still stops its own server).
+async fn off_after_cancel(core: &SharedCore, device: &str, generation: u64, runs: Vec<RunId>) {
+    if tokio::time::timeout(FRIDA_OFF_LIMIT, stop_all(core, device, runs))
         .await
         .is_err()
     {
         tracing::warn!(device, "stopping Frida took too long");
     }
-    forget_all(core, device);
+    forget_all(core, device, generation);
     emit_view(core, device).await;
 }
 
-/// The device's window closed: its server and runs stop in the background.
+/// Everything of Frida's on `device` stops, bounded by [`FRIDA_OFF_LIMIT`]
+/// (for a device about to stop or restart).
+pub(crate) async fn off_bounded(core: &SharedCore, device: &str) {
+    if let Some((generation, runs)) = cancel(core, device) {
+        off_after_cancel(core, device, generation, runs).await;
+    }
+}
+
+/// The device's window closed: starts in flight are cancelled now, its
+/// server and runs stop in the background.
 pub(crate) fn window_closed(core: &SharedCore, device: &str) {
-    if is_active(core, device) {
+    if let Some((generation, runs)) = cancel(core, device) {
         let (c, d) = (core.clone(), device.to_owned());
-        tokio::spawn(async move { off_bounded(&c, &d).await });
+        tokio::spawn(async move { off_after_cancel(&c, &d, generation, runs).await });
     }
 }
 
 /// The device exited or was lost: everything of it is forgotten at once
 /// (its processes ended with it; a snapshot that kept them is cleaned up
-/// when the device comes up again).
+/// when the device comes up again). A start in flight finds no entry and
+/// stops what it made.
 pub(crate) fn device_gone(core: &SharedCore, device: &str) {
     let was = core.frida.devices().remove(device);
     if was.is_some_and(|d| d.active() || !d.verified.is_empty()) {
@@ -840,18 +976,17 @@ pub(crate) fn device_gone(core: &SharedCore, device: &str) {
     }
 }
 
-/// Quit: no new server; every server and run stops, all devices together
-/// within [`FRIDA_OFF_LIMIT`].
+/// Quit: no new server; every start in flight is cancelled and every
+/// server and run stops, all devices together within [`FRIDA_OFF_LIMIT`].
+/// If the core's runtime ends before a stop got through (devices left
+/// running), the next app start's device-up clean-up stops what's left.
 pub(crate) async fn quit(core: &SharedCore) {
     core.frida.closing.store(true, Ordering::SeqCst);
-    let active: Vec<String> = core
-        .frida
-        .devices()
+    let ids: Vec<String> = core.frida.devices().keys().cloned().collect();
+    let offs: Vec<_> = ids
         .iter()
-        .filter(|(_, d)| d.active())
-        .map(|(id, _)| id.clone())
+        .filter_map(|id| cancel(core, id).map(|(_, runs)| stop_all(core, id, runs)))
         .collect();
-    let offs = active.iter().map(|d| off(core, d));
     if tokio::time::timeout(FRIDA_OFF_LIMIT, futures::future::join_all(offs))
         .await
         .is_err()

@@ -228,6 +228,7 @@ impl App {
         for effect in self.state.apply_batch(batch) {
             match effect {
                 Effect::Clipboard(text) => ctx.copy_text(text),
+                Effect::CopySecret(text) => ctx.copy_text(text.expose().to_owned()),
                 Effect::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }
         }
