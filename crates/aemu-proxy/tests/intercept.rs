@@ -412,6 +412,7 @@ async fn edited_response_reaches_the_client() {
     let original = flow.res_original.as_ref().unwrap();
     assert!(original.head.starts_with("HTTP/1.1 200 OK\r\n"));
     assert_eq!(original.body.as_deref(), Some(&b"hello"[..]));
+    assert!(original.body_changed, "the edit changed the body");
     assert_eq!(
         stored_body(&rig, flow.summary.id, Side::Response),
         b"changed!"

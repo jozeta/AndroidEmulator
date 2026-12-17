@@ -752,6 +752,9 @@ pub struct Inspector {
     /// What changed on the side shown against its original, marked on its
     /// views (made again when the flow, side or body page changes).
     changes: Option<ChangeCache>,
+    /// The flow whose edited side was last brought into view: a flow with
+    /// one edited side opens on it once, then the user's pick stays.
+    edited_side_shown: Option<FlowId>,
     /// The Intercept auto-forward time, for "Auto-forwarded after N min".
     pub auto_forward_secs: u16,
     /// The findings of the flow shown (set by the tab each pass), explained
@@ -805,6 +808,7 @@ impl Default for Inspector {
             decode_error: None,
             original: [false; 2],
             original_view: None,
+            edited_side_shown: None,
             changes: None,
             auto_forward_secs: aemu_core::InterceptSettings::default().auto_forward_secs,
             findings: Vec::new(),
@@ -932,10 +936,32 @@ impl Inspector {
         match store.detail(id) {
             Some(d) => {
                 self.seq = d.summary.seq;
+                self.show_edited_side(&d);
                 self.detail = Some(d);
             }
             None => self.lose(),
         }
+    }
+
+    /// Brings a flow's edited side into view, once per flow: the side a
+    /// rule or an Intercept edit changed, when only one side was (its
+    /// highlights are there). A flow picked while still held switches when
+    /// the edit arrives; after that the user's pick of a side stays.
+    fn show_edited_side(&mut self, d: &FlowDetail) {
+        if self.edited_side_shown == Some(d.summary.id) {
+            return;
+        }
+        let side = match (d.req_original.is_some(), d.res_original.is_some()) {
+            (true, false) => Side::Request,
+            (false, true) => Side::Response,
+            (true, true) => {
+                self.edited_side_shown = Some(d.summary.id);
+                return;
+            }
+            (false, false) => return,
+        };
+        self.edited_side_shown = Some(d.summary.id);
+        self.side = side;
     }
 
     /// The table's row of the flow shown is at `seq`: a newer row (a
@@ -4756,6 +4782,64 @@ mod tests {
         // Multi-byte characters are never split.
         let wide = "é".repeat(3000);
         assert!(changes::capped(&wide).ends_with("… (cut)"));
+    }
+
+    #[test]
+    fn a_request_edit_is_highlighted_where_the_inspector_opens() {
+        // The user edits a held request's header and forwards it, then
+        // picks the row and the Headers tab: the edited side is the one
+        // shown, with its highlight.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let id = edited(&s);
+        s.respond(id, 200, vec![h("Content-Type", "text/plain")]);
+        let mut v = view(&s, 1);
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Headers;
+        let (on, _) = hover_then_away(
+            &mut v,
+            "User-Agent: AndroidEmulator-test",
+            egui::pos2(5.0, 5.0),
+        );
+        assert!(on.iter().any(|t| t == "Original:"), "{on:?}");
+        // The user's own pick of a side stays.
+        v.inspector.side = Side::Response;
+        let texts = drawn(&mut v);
+        assert!(
+            texts.iter().any(|t| t == "Content-Type: text/plain"),
+            "{texts:?}"
+        );
+        // A response edit opens on the response side.
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(&dir);
+        let other = begin(&s, "b.test", vec![h("Accept", "*/*")]);
+        s.respond(other, 200, vec![h("X-A", "1")]);
+        s.edit_response(
+            other,
+            &aemu_core::ResponseHead {
+                status: 200,
+                reason: "OK".into(),
+                headers: vec![h("X-A", "2")],
+            },
+            aemu_core::EditMark {
+                rules: false,
+                hand: true,
+            },
+            Some(aemu_core::Original {
+                head: "HTTP/1.1 200 OK\r\nX-A: 1\r\n".into(),
+                body: None,
+                body_changed: false,
+            }),
+            &[],
+        );
+        let mut v = view(&s, 1);
+        v.inspector.side = Side::Request;
+        let shown = v.visible("d");
+        v.click_row(&shown, 0, Modifiers::NONE);
+        v.inspector.tab = InspectTab::Headers;
+        let (on, _) = hover_then_away(&mut v, "X-A: 2", egui::pos2(5.0, 5.0));
+        assert!(on.iter().any(|t| t == "X-A: 1"), "{on:?}");
     }
 
     #[test]

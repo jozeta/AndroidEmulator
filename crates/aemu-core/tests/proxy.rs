@@ -1963,6 +1963,62 @@ mod intercept {
     }
 
     #[test]
+    fn forward_edited_records_the_original_and_the_body_change() {
+        // What the user does: Intercept on, a POST is held, a header value
+        // and the body are changed in the editor, Forward.
+        let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
+        let port = r.enable();
+        turn_on(&mut r);
+        let _client = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let _ = reqwest::Client::builder()
+                    .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).unwrap())
+                    .timeout(Duration::from_secs(6))
+                    .build()
+                    .unwrap()
+                    .post("http://192.0.2.1/form")
+                    .header("x-a", "1")
+                    .body("name=device")
+                    .send()
+                    .await;
+            })
+        });
+        let items = held(&r, 1);
+        let item = &items[0];
+        let full =
+            r.h.handle()
+                .intercept_held_body(&r.id, item.id)
+                .expect("held");
+        let head = full.head.replace("x-a: 1\r\n", "x-a: 2\r\n");
+        assert_ne!(head, *full.head, "the header was in the head");
+        send(
+            &r,
+            InterceptCommand::ForwardEdited {
+                device: r.id.clone(),
+                id: item.id,
+                head,
+                body: Some("name=mine".into()),
+            },
+        );
+        let store = r.h.handle().flows().0;
+        eventually("the edit", || {
+            outcome(&store, item.flow) == Some(HoldOutcome::Edited)
+        });
+        let d = store.detail(item.flow).unwrap();
+        assert!(d.summary.req_edit.hand);
+        let original = d.req_original.as_ref().expect("the device's version");
+        assert!(original.head.contains("x-a: 1\r\n"), "{:?}", original.head);
+        assert_eq!(original.body.as_deref(), Some(&b"name=device"[..]));
+        assert!(original.body_changed);
+        let x_a = d
+            .req_headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("x-a"));
+        assert_eq!(x_a.map(|h| h.value.as_slice()), Some(&b"2"[..]));
+    }
+
+    #[test]
     fn forward_edited_with_crlf_answers_refused() {
         let (mut r, _) = Rig::running(DeviceKind::PlayStore, None, &[]);
         let port = r.enable();

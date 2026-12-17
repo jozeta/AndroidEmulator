@@ -630,7 +630,8 @@ was dropped to save memory, it is highlighted as a whole ("Body changed"), and t
 in its slot ("Binary, 4 bytes", "Original body not kept (dropped to save memory)", "Too many changes
 to compare line by line", or the text). Headers the proxy sets or drops itself (Connection,
 Keep-Alive, Transfer-Encoding, Content-Length and the like) and Cookie headers it joins into one are
-not counted as changes. Its
+not counted as changes. A flow with one edited side opens on that side (Request or Response), so
+its highlights are in view; your own pick of a side then stays. Its
 inspector says "Edited by rules: <names>" or "Edited by you" (an Intercept edit), what happened at
 a pause ("Request auto-forwarded after 2 min"), and on the Headers, Cookies, Body and Raw tabs an
 **Original** / **Edited** switch per side shows what the device or server sent and what went on.
