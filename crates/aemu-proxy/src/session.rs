@@ -1180,6 +1180,7 @@ mod tests {
                 hand: true,
             },
             Some(Original {
+                body_changed: false,
                 head: render_request_head(&RequestHead {
                     method: "POST".into(),
                     target: "/grpc.Service/Call".into(),
@@ -1207,6 +1208,7 @@ mod tests {
                 hand: true,
             },
             Some(Original {
+                body_changed: false,
                 head: render_response_head(&ResponseHead {
                     status: 200,
                     reason: "OK".into(),
@@ -2314,6 +2316,7 @@ mod tests {
             hand: true,
         };
         r.req_original = Some(Original {
+            body_changed: false,
             head: "GET / HTTP/1.1\r\n\r\n".into(),
             body: None,
         });
@@ -2406,6 +2409,7 @@ mod tests {
         let m = manifest(2);
         let mut long_head = edited_record(4);
         long_head.req_original = Some(Original {
+            body_changed: false,
             head: "h".repeat(200 * 1024),
             body: None,
         });
@@ -2455,6 +2459,7 @@ mod tests {
         many_rules.rules_applied = (0..17).map(|i| format!("r{i}")).collect();
         let mut long_head = edited_record(4);
         long_head.req_original = Some(Original {
+            body_changed: false,
             head: "h".repeat(200 * 1024),
             body: None,
         });

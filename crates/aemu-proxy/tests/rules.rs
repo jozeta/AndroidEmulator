@@ -337,6 +337,7 @@ async fn edited_flow_keeps_the_original_and_rule_names() {
     );
     assert!(original.head.to_ascii_lowercase().contains("x-a: 1\r\n"));
     assert_eq!(original.body.as_deref(), Some(&b"hello"[..]));
+    assert!(original.body_changed, "the rule changed the body");
     assert_eq!(header(&flow.req_headers, "x-a"), Some(&b"2"[..]));
     assert_eq!(stored_body(&rig, &flow, Side::Request), b"goodbye");
 }

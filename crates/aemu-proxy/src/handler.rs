@@ -493,6 +493,13 @@ pub(crate) fn headers_of(map: &http::HeaderMap) -> Vec<Header> {
         .collect()
 }
 
+/// Whether an edit changed the body: `edited` is the body the edit sends
+/// (`None`: the body goes on as it came), `held` the whole body as read
+/// (`None`: not read in full, so an edited body replaces bytes never held).
+fn body_differs(edited: Option<&[u8]>, held: Option<&Bytes>) -> bool {
+    edited.is_some_and(|e| held.is_none_or(|h| h.as_ref() != e))
+}
+
 /// `true` for a WebSocket upgrade request, read byte for byte like
 /// hyper-tungstenite does (so values that aren't valid text count too).
 fn is_upgrade<B>(req: &Request<B>) -> bool {
@@ -1320,6 +1327,7 @@ impl FlowHandler {
         // hudsucker sets `Host` from the destination; the edit can't move it.
         headers.retain(|h| !h.name.eq_ignore_ascii_case("host"));
         let original = Original {
+            body_changed: body_differs(body.as_deref().map(str::as_bytes), read.whole()),
             head: self.original_request_head(parts.uri.authority().map(|a| a.as_str())),
             body: read.whole().map(|b| b.to_vec()),
         };
@@ -1482,6 +1490,7 @@ impl FlowHandler {
         };
         let mut headers = without_hop_by_hop(edit.headers);
         let original = Original {
+            body_changed: body_differs(body.as_deref().map(str::as_bytes), read.whole()),
             head: self.original_response_head(&parts),
             body: read.whole().map(|b| b.to_vec()),
         };
@@ -1746,6 +1755,7 @@ impl FlowHandler {
             return (parts, prepared);
         };
         let original = Original {
+            body_changed: body_differs(msg.body.as_deref(), prepared.whole()),
             head: self.original_request_head(parts.uri.authority().map(|a| a.as_str())),
             body: prepared.whole().map(|b| b.to_vec()),
         };
@@ -1881,6 +1891,7 @@ impl FlowHandler {
             return (parts, prepared);
         };
         let original = Original {
+            body_changed: body_differs(msg.body.as_deref(), prepared.whole()),
             head: self.original_response_head(&parts),
             body: prepared.whole().map(|b| b.to_vec()),
         };
@@ -1924,6 +1935,7 @@ impl FlowHandler {
         }
         let (mut parts, body) = res.into_parts();
         let original = Original {
+            body_changed: false,
             head: self.original_response_head(&parts),
             body: None,
         };

@@ -156,6 +156,12 @@ pub struct Original {
     pub head: String,
     #[serde(skip)]
     pub body: Option<Vec<u8>>,
+    /// Whether the edit changed the body's bytes, set where the edit was
+    /// applied (the edited body against the one held, or a rule's body
+    /// result against the body read). Kept when the body itself is let go
+    /// of, so a dropped original still says the body changed.
+    #[serde(default)]
+    pub body_changed: bool,
 }
 
 impl fmt::Debug for Original {
@@ -166,6 +172,7 @@ impl fmt::Debug for Original {
             Some(body) => s.field("body", &format_args!("<{} bytes>", body.len())),
             None => s.field("body", &format_args!("<not kept>")),
         };
+        s.field("body_changed", &self.body_changed);
         s.finish()
     }
 }
@@ -492,6 +499,7 @@ mod tests {
             req_body: BodyInfo::default(),
             res_body: BodyInfo::default(),
             req_original: Some(Original {
+                body_changed: false,
                 head: "GET /login?token=QUERYSECRET HTTP/1.1\r\n\r\n".into(),
                 body: None,
             }),
@@ -517,6 +525,7 @@ mod tests {
     #[test]
     fn original_debug_shows_lengths_only() {
         let o = Original {
+            body_changed: false,
             head: "POST /a?key=HEADSECRET HTTP/1.1\r\nAuthorization: Bearer HDRSECRET\r\n\r\n"
                 .into(), // secret-scan:allow
             body: Some(b"password=BODYSECRET".to_vec()),
@@ -528,6 +537,7 @@ mod tests {
         assert!(text.contains(&format!("{} bytes", o.head.len())), "{text}");
         assert!(text.contains("19 bytes"), "{text}");
         let none = Original {
+            body_changed: false,
             head: String::new(),
             body: None,
         };

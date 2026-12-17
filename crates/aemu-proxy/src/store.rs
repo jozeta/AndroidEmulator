@@ -192,6 +192,7 @@ fn original_meta(original: Option<&Original>) -> usize {
 /// `MAX_ORIGINAL_HEAD`, a body over `MAX_EDIT_BODY` not kept.
 fn kept_original(o: Original) -> Original {
     Original {
+        body_changed: o.body_changed,
         head: cut(o.head, MAX_ORIGINAL_HEAD),
         body: o.body.filter(|b| b.len() <= MAX_EDIT_BODY).map(|mut b| {
             b.shrink_to_fit();
@@ -202,12 +203,18 @@ fn kept_original(o: Original) -> Original {
 
 /// Keeps the first original (the message as it came from the network). A
 /// later step that read the body fills in a body the first one lacked: an
-/// unread body went on unchanged, so it is still the network's.
+/// unread body went on unchanged, so it is still the network's. The body
+/// counts as changed when any step changed it.
 fn keep_first(slot: &mut Option<Original>, new: Option<Original>) {
     match (slot.as_mut(), new) {
         (None, new) => *slot = new,
-        (Some(kept), Some(new)) if kept.body.is_none() => kept.body = new.body,
-        _ => {}
+        (Some(kept), Some(new)) => {
+            kept.body_changed |= new.body_changed;
+            if kept.body.is_none() {
+                kept.body = new.body;
+            }
+        }
+        (Some(_), None) => {}
     }
 }
 
@@ -3089,6 +3096,7 @@ mod tests {
 
     fn original(head: &str, body: Option<&[u8]>) -> Original {
         Original {
+            body_changed: false,
             head: head.into(),
             body: body.map(<[u8]>::to_vec),
         }
@@ -3143,7 +3151,7 @@ mod tests {
         );
         let d = store.detail(id).unwrap();
         assert_eq!(d.summary.method, "PUT");
-        assert_eq!(d.req_original, Some(first));
+        assert_eq!(d.req_original, Some(first.clone()));
         assert_eq!(
             d.summary.req_edit,
             EditMark {
@@ -3152,6 +3160,23 @@ mod tests {
             }
         );
         assert_eq!(d.rules_applied, vec!["strip-auth".to_string()]);
+        // A later step that changed the body marks the kept original's body
+        // as changed; a later one that didn't leaves the mark.
+        for changed in [true, false] {
+            store.edit_request(
+                id,
+                &edited_head("PUT", "/again", vec![]),
+                EditMark::default(),
+                Some(Original {
+                    body_changed: changed,
+                    ..original("PUT /other HTTP/1.1\r\n\r\n", None)
+                }),
+                &[],
+            );
+            let kept = store.detail(id).unwrap().req_original.unwrap();
+            assert!(kept.body_changed);
+            assert_eq!(kept.head, first.head);
+        }
     }
 
     #[test]
@@ -3276,12 +3301,16 @@ mod tests {
             id,
             &edited_head("POST", "/", vec![]),
             EditMark::default(),
-            Some(original("GET / HTTP/1.1\r\n\r\n", Some(&body))),
+            Some(Original {
+                body_changed: true,
+                ..original("GET / HTTP/1.1\r\n\r\n", Some(&body))
+            }),
             &[],
         );
         assert!(tiny.meta_used() <= 64 * 1024, "{}", tiny.meta_used());
         let kept = tiny.detail(id).unwrap().req_original.unwrap();
         assert!(kept.body.is_none(), "the body was let go, the head stays");
+        assert!(kept.body_changed, "and it still says the body changed");
     }
 
     #[tokio::test]

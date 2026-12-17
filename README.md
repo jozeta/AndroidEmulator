@@ -624,8 +624,13 @@ Headers and Body tabs highlight each change with a tint and an underline: a chan
 by name) or body line, an added one, and a removed one as a thin bar where it stood; the request
 line at the top is highlighted when its method or path changed. Hold the pointer on a highlight to
 see **Original:** and **Now:** (plain text, at most 2 KiB each, "… (cut)" beyond); the box goes when
-the pointer leaves the highlight. A body whose original wasn't kept in full (over 1 MiB) or isn't
-text is highlighted as a whole ("Body changed", and the hover says why). Its
+the pointer leaves the highlight. A body is highlighted only when the edit changed its bytes (an
+edit of the head alone, such as Remove HSTS, leaves it unmarked); when it isn't text, or its original
+was dropped to save memory, it is highlighted as a whole ("Body changed"), and the hover puts each value
+in its slot ("Binary, 4 bytes", "Original body not kept (dropped to save memory)", "Too many changes
+to compare line by line", or the text). Headers the proxy sets or drops itself (Connection,
+Keep-Alive, Transfer-Encoding, Content-Length and the like) and Cookie headers it joins into one are
+not counted as changes. Its
 inspector says "Edited by rules: <names>" or "Edited by you" (an Intercept edit), what happened at
 a pause ("Request auto-forwarded after 2 min"), and on the Headers, Cookies, Body and Raw tabs an
 **Original** / **Edited** switch per side shows what the device or server sent and what went on.

@@ -53,6 +53,7 @@ async fn hsts_header_is_removed_when_on() {
     );
     assert!(head.contains("max-age=1; includesubdomains"));
     assert_eq!(original.body, None);
+    assert!(!original.body_changed, "Remove HSTS changes the head only");
 }
 
 #[tokio::test]

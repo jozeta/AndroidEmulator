@@ -167,6 +167,7 @@ async fn edited_request_reaches_the_server() {
     assert!(original.head.starts_with("POST /echo-all/a HTTP/1.1\r\n"));
     assert!(original.head.contains("x-a: 1\r\n"));
     assert_eq!(original.body.as_deref(), Some(&b"hello"[..]));
+    assert!(original.body_changed, "the edit changed the body");
     // The flow stores what went on the wire.
     assert_eq!(stored_body(&rig, s.id, Side::Request), b"changed body");
     assert_eq!(s.req_size, 12);

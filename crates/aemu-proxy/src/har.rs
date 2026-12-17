@@ -1393,6 +1393,7 @@ mod tests {
         let sent = vec![h("X-Device", "original")];
         let a = begin(&s, "/v1/device", Some(Protocol::Http1), sent.clone());
         let original = Original {
+            body_changed: false,
             head: render_request_head(&RequestHead {
                 method: "POST".into(),
                 target: "/v1/device".into(),

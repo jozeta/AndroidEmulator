@@ -871,6 +871,7 @@ impl Inspector {
         self.decoding = None;
         self.decode_error = None;
         self.original_view = None;
+        self.changes = None;
     }
 
     /// Whether a detail or body page is held.
@@ -953,29 +954,54 @@ impl Inspector {
 
     /// What changed on the side shown against its original (`None`: the
     /// side wasn't changed, so it has no original). Made again when the
-    /// flow, its version, the side or the body lines read change.
-    fn changes_for(&mut self, d: &FlowDetail) -> Option<&ChangeCache> {
-        original_of(d, self.side)?;
+    /// flow, its version, the side or the body read (its form, length,
+    /// decoded copy or lines) change; the original view is the one the
+    /// Original switch shows.
+    fn changes_for(&mut self) -> Option<&ChangeCache> {
+        let d = self.detail.as_ref()?;
+        let original = original_of(d, self.side)?;
         let body = self.body.as_ref().filter(|b| b.side == self.side);
         let key = (
             self.flow,
             d.summary.seq,
             self.side,
-            body.map_or(0, |b| b.lines.len()),
+            body.map(|b| (b.form, b.len, b.decoded, b.lines.len())),
         );
         if self.changes.as_ref().is_none_or(|c| c.key != key) {
-            let original = OriginalView::of(d, self.side, (self.flow, d.summary.seq, self.side))?;
+            let view_key = (self.flow, d.summary.seq, self.side);
+            if self
+                .original_view
+                .as_ref()
+                .is_none_or(|o| o.key != view_key)
+            {
+                self.original_view = OriginalView::of(d, self.side, view_key);
+            }
+            let view = self.original_view.as_ref()?;
             let now = match self.side {
                 Side::Request => &d.req_headers,
                 Side::Response => &d.res_headers,
             };
-            let headers = changes::header_marks(&original.headers, now);
+            let headers = changes::header_marks(&view.headers, now);
             let info = match self.side {
                 Side::Request => &d.req_body,
                 Side::Response => &d.res_body,
             };
-            let body = body_changes(original.body.as_ref(), body, info);
-            self.changes = Some(ChangeCache { key, headers, body });
+            let was = view.body.as_ref().map(|o| BodySide {
+                view: &o.view,
+                lines: &o.lines,
+                len: o.bytes.len() as u64,
+            });
+            let now = body.map(|b| BodySide {
+                view: &b.view,
+                lines: &b.lines,
+                len: info.len,
+            });
+            let body = body_changes(original.body_changed, was, now, info);
+            self.changes = Some(ChangeCache {
+                key,
+                headers: Arc::new(headers),
+                body: Arc::new(body),
+            });
         }
         self.changes.as_ref()
     }
@@ -1322,16 +1348,19 @@ impl Inspector {
                         (line, hits)
                     })
                     .collect();
-                let marks = self.changes_for(&d).map(|c| c.headers.clone());
-                if lines.is_empty() && marks.as_ref().is_none_or(|m| m.removed.is_empty()) {
+                let marks = self.changes_for().map(|c| Arc::clone(&c.headers));
+                if lines.is_empty() {
                     muted(ui, format!("No {side} headers"));
+                    if let Some(n) = marks.as_ref().map(|m| m.removed.len()).filter(|n| *n > 0) {
+                        muted(ui, format!("{n} removed by the edit (see Original)"));
+                    }
                 } else {
                     text_lines_marked(
                         ui,
                         ("inspector-headers", salt),
                         &lines,
                         &[],
-                        marks.as_ref().filter(|m| !m.is_empty()),
+                        marks.as_deref().filter(|m| !m.is_empty()),
                         height,
                         &p,
                     );
@@ -1477,10 +1506,7 @@ impl Inspector {
             text_lines(ui, ("inspector-form", salt), lines, &[], h, p);
             ui.add_space(4.0);
         }
-        let body_marks = self
-            .detail
-            .clone()
-            .and_then(|d| self.changes_for(&d).map(|c| c.body.clone()));
+        let body_marks = self.changes_for().map(|c| Arc::clone(&c.body));
         if let Some(c) = body_marks.as_ref().and_then(|m| m.whole.as_ref()) {
             marked_label(ui, RichText::new("Body changed"), c, p);
         }
@@ -1496,7 +1522,7 @@ impl Inspector {
                         ("inspector-body", salt),
                         &b.lines,
                         &b.colors,
-                        body_marks.as_ref().filter(|m| !m.is_empty()),
+                        body_marks.as_deref().filter(|m| !m.is_empty()),
                         rest,
                         p,
                     );
@@ -1814,29 +1840,35 @@ fn mark_row<'a>(
     bars
 }
 
-/// The hover of a change: "Original:" and "Now:" with the values, plain
-/// and capped, in monospace.
+/// The hover of a change: "Original:" and "Now:", each with its own value
+/// (plain and capped, in monospace) or a note about it (in italics).
 fn change_tip(ui: &mut Ui, c: &changes::Change) {
     ui.set_max_width(520.0);
-    for (title, value, none) in [
+    for (title, slot, missing) in [
         ("Original:", &c.original, "(not there)"),
         ("Now:", &c.now, "(removed)"),
     ] {
         ui.label(RichText::new(title).strong());
-        match value {
-            Some(v) => ui.add(Label::new(RichText::new(v.as_str()).monospace()).wrap()),
-            None => ui.label(RichText::new(none).italics()),
+        match slot {
+            changes::Slot::Text(v) => {
+                ui.add(Label::new(RichText::new(v.as_str()).monospace()).wrap())
+            }
+            changes::Slot::Note(v) => ui.label(RichText::new(v.as_str()).italics()),
+            changes::Slot::Missing => ui.label(RichText::new(missing).italics()),
         };
     }
 }
 
 /// A one-line view marked as changed (the request line, a whole body):
-/// tinted and underlined, its change on hover.
+/// tinted under the text and underlined, its change on hover.
 fn marked_label(ui: &mut Ui, text: RichText, c: &changes::Change, p: &theme::Palette) {
+    let tint = ui.painter().add(egui::Shape::Noop);
     let response = ui.add(Label::new(text).truncate());
     let rect = response.rect;
-    ui.painter()
-        .rect_filled(rect, 2.0, p.accent.gamma_multiply(0.18));
+    ui.painter().set(
+        tint,
+        egui::Shape::rect_filled(rect, 2.0, p.accent.gamma_multiply(0.18)),
+    );
     ui.painter().hline(
         rect.x_range(),
         rect.bottom(),
@@ -1845,48 +1877,95 @@ fn marked_label(ui: &mut Ui, text: RichText, c: &changes::Change, p: &theme::Pal
     response.on_hover_ui(|ui| change_tip(ui, c));
 }
 
-/// A body's changes against its original: line by line when both are text,
-/// else the whole body when it differs, or when its original wasn't kept
-/// in full (a body over the edit cap).
-fn body_changes(
-    original: Option<&OriginalBody>,
-    now: Option<&LoadedBody>,
-    info: &BodyInfo,
-) -> changes::Marks {
-    let text = |v: &BodyView| {
+/// One body as [`body_changes`] compares it: its view, its lines and its
+/// length in bytes.
+#[derive(Clone, Copy)]
+struct BodySide<'a> {
+    view: &'a BodyView,
+    lines: &'a [(String, Vec<Hit>)],
+    len: u64,
+}
+
+impl BodySide<'_> {
+    fn is_text(&self) -> bool {
         matches!(
-            v,
+            self.view,
             BodyView::Text(_) | BodyView::Json(_) | BodyView::Xml(_) | BodyView::Html(_)
         )
-    };
-    match (original, now) {
-        (None, _) if info.len > aemu_core::MAX_EDIT_BODY as u64 => changes::whole(format!(
-            "Original body not kept in full: {} bytes",
-            info.len
-        )),
-        (None, _) | (_, None) => changes::Marks::default(),
-        (Some(o), Some(n)) if text(&o.view) && text(&n.view) => {
-            let a: Vec<&str> = o.lines.iter().map(|(t, _)| t.as_str()).collect();
-            let b: Vec<&str> = n.lines.iter().map(|(t, _)| t.as_str()).collect();
-            changes::text_marks(&a, &b)
+    }
+
+    /// The body as a hover value: its text, or what it is.
+    fn slot(&self) -> changes::Slot {
+        match self.view {
+            _ if self.len == 0 => changes::Slot::Missing,
+            BodyView::Text(t) | BodyView::Json(t) | BodyView::Xml(t) | BodyView::Html(t) => {
+                changes::Slot::Text(changes::capped(t))
+            }
+            _ => changes::Slot::Note(format!("Binary, {} bytes", self.len)),
         }
-        (Some(o), Some(n)) if o.bytes != n.bytes => changes::whole(format!(
-            "Original body not shown as text: {} bytes (now {})",
-            o.bytes.len(),
-            n.bytes.len()
-        )),
-        _ => changes::Marks::default(),
     }
 }
 
-/// What changed on one side of the flow shown, worked out once.
+/// The note for a changed body whose original was let go of.
+const ORIGINAL_DROPPED: &str = "Original body not kept (dropped to save memory)";
+
+/// A body's changes against its original. Only a body the proxy saw change
+/// is marked (`changed`, set where the edit was applied; a head-only edit
+/// leaves it unset): line by line when both are text, else the whole body
+/// with each value in its slot. A changed body whose original was let go
+/// of says so.
+fn body_changes(
+    changed: bool,
+    original: Option<BodySide>,
+    now: Option<BodySide>,
+    info: &BodyInfo,
+) -> changes::Marks {
+    if !changed {
+        return changes::Marks::default();
+    }
+    let now_slot = match now {
+        Some(n) => n.slot(),
+        None if info.len == 0 => changes::Slot::Missing,
+        None => changes::Slot::Note(format!("{} bytes", info.len)),
+    };
+    let whole = |original: changes::Slot| changes::Marks {
+        whole: Some(changes::Change {
+            original,
+            now: now_slot.clone(),
+        }),
+        ..changes::Marks::default()
+    };
+    match (original, now) {
+        (None, _) => whole(changes::Slot::Note(ORIGINAL_DROPPED.into())),
+        (Some(o), Some(n)) if o.is_text() && n.is_text() => {
+            let a: Vec<&str> = o.lines.iter().map(|(t, _)| t.as_str()).collect();
+            let b: Vec<&str> = n.lines.iter().map(|(t, _)| t.as_str()).collect();
+            match changes::text_marks(&a, &b) {
+                Some(marks) if marks.is_empty() => whole(o.slot()),
+                Some(marks) => marks,
+                None => whole(changes::Slot::Note(changes::TOO_DIFFERENT.into())),
+            }
+        }
+        (Some(o), _) => whole(o.slot()),
+    }
+}
+
+/// What changed on one side of the flow shown, worked out once (shared,
+/// so a frame takes it without copying).
 #[derive(Debug)]
 struct ChangeCache {
-    /// The flow, its version, the side and the body lines it was made for.
-    key: (Option<FlowId>, u64, Side, usize),
-    headers: changes::Marks,
-    body: changes::Marks,
+    /// The flow, its version, the side and the body read it was made for.
+    key: ChangeKey,
+    headers: Arc<changes::Marks>,
+    body: Arc<changes::Marks>,
 }
+
+type ChangeKey = (
+    Option<FlowId>,
+    u64,
+    Side,
+    Option<(BodyForm, u64, Option<(u64, bool)>, usize)>,
+);
 
 /// A binary body's type, size, SHA-256 and a hex preview.
 #[allow(clippy::too_many_arguments)]
@@ -1928,19 +2007,56 @@ mod changes {
     /// Bytes of a value a hover shows at most.
     pub const HOVER_CAP: usize = 2048;
 
-    /// One change: the value before (`None`: it wasn't there) and now
-    /// (`None`: removed).
+    /// The note for texts too different to compare line by line.
+    pub const TOO_DIFFERENT: &str = "Too many changes to compare line by line";
+
+    /// Headers the proxy sets or drops itself (hop-by-hop and framing):
+    /// left out of the comparison on both sides.
+    pub const NOT_COMPARED: [&str; 8] = [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "te",
+        "upgrade",
+        "content-length",
+        "trailer",
+    ];
+
+    /// One value of a change: the text (plain, capped), a note about it
+    /// (the body wasn't kept, is binary, ...), or not there.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Slot {
+        Text(String),
+        Note(String),
+        Missing,
+    }
+
+    impl Slot {
+        /// The text, when the slot holds one.
+        #[cfg(test)]
+        pub fn text(&self) -> Option<&str> {
+            match self {
+                Slot::Text(t) => Some(t),
+                _ => None,
+            }
+        }
+    }
+
+    /// One change: the value before (missing: it wasn't there) and now
+    /// (missing: removed).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Change {
-        pub original: Option<String>,
-        pub now: Option<String>,
+        pub original: Slot,
+        pub now: Slot,
     }
 
     impl Change {
         pub fn new(original: Option<&str>, now: Option<&str>) -> Change {
+            let slot = |v: Option<&str>| v.map_or(Slot::Missing, |v| Slot::Text(capped(v)));
             Change {
-                original: original.map(capped),
-                now: now.map(capped),
+                original: slot(original),
+                now: slot(now),
             }
         }
     }
@@ -1980,85 +2096,130 @@ mod changes {
         format!("{}… (cut)", &plain[..end])
     }
 
-    fn line(h: &Header) -> String {
-        format!("{}: {}", h.name, String::from_utf8_lossy(&h.value))
+    /// A header as compared: where it is in its list, its name (as shown
+    /// and in lower case) and its value as text.
+    struct Compared {
+        at: usize,
+        shown: String,
+        name: String,
+        value: String,
     }
 
-    /// The headers `now` against `original`, by name (case ignored, the
-    /// n-th of a name against the n-th): changed values, added headers,
-    /// and the removed ones before the header that took their place.
+    impl Compared {
+        fn line(&self) -> String {
+            format!("{}: {}", self.shown, self.value)
+        }
+    }
+
+    /// A side's headers as compared, the same way on both sides: without
+    /// [`NOT_COMPARED`], `Cookie` headers joined into one at the first
+    /// one's place (as the proxy sends them), values read as text with
+    /// invalid bytes replaced (the original head keeps them only that way,
+    /// so equal bytes compare equal).
+    fn compared(list: &[Header]) -> Vec<Compared> {
+        let mut out: Vec<Compared> = Vec::new();
+        for (at, h) in list.iter().enumerate() {
+            let name = h.name.trim().to_ascii_lowercase();
+            if NOT_COMPARED.contains(&name.as_str()) {
+                continue;
+            }
+            let value = String::from_utf8_lossy(&h.value).trim().to_string();
+            if name == "cookie"
+                && let Some(c) = out.iter_mut().find(|c| c.name == "cookie")
+            {
+                c.value.push_str("; ");
+                c.value.push_str(&value);
+                continue;
+            }
+            out.push(Compared {
+                at,
+                shown: h.name.clone(),
+                name,
+                value,
+            });
+        }
+        out
+    }
+
+    /// The headers `now` against `original`, compared as [`compared`]
+    /// reads them: equal headers pair first, then the rest of a name in
+    /// order (a changed value); unpaired ones are added or removed. A
+    /// removed header stands before the first header now that came after
+    /// it in the original.
     pub fn header_marks(original: &[Header], now: &[Header]) -> Marks {
-        let key = |list: &[Header], i: usize| {
-            let name = list[i].name.to_ascii_lowercase();
-            let nth = list[..i]
-                .iter()
-                .filter(|h| h.name.eq_ignore_ascii_case(&name))
-                .count();
-            (name, nth)
-        };
-        let orig: Vec<(String, usize)> = (0..original.len()).map(|i| key(original, i)).collect();
+        let (a, b) = (compared(original), compared(now));
+        let mut used = vec![false; a.len()];
+        let mut pair: Vec<Option<usize>> = vec![None; b.len()];
+        for (i, n) in b.iter().enumerate() {
+            let same =
+                (0..a.len()).find(|&j| !used[j] && a[j].name == n.name && a[j].value == n.value);
+            if let Some(j) = same {
+                used[j] = true;
+                pair[i] = Some(j);
+            }
+        }
         let mut marks = Marks::default();
-        let mut matched = vec![false; original.len()];
-        for i in 0..now.len() {
-            let k = key(now, i);
-            match orig.iter().position(|o| *o == k) {
+        for (i, n) in b.iter().enumerate() {
+            if pair[i].is_some() {
+                continue;
+            }
+            match (0..a.len()).find(|&j| !used[j] && a[j].name == n.name) {
                 Some(j) => {
-                    matched[j] = true;
-                    if original[j].value != now[i].value {
-                        marks.lines.insert(
-                            i,
-                            Change::new(Some(&line(&original[j])), Some(&line(&now[i]))),
-                        );
-                    }
-                }
-                None => {
+                    used[j] = true;
+                    pair[i] = Some(j);
                     marks
                         .lines
-                        .insert(i, Change::new(None, Some(&line(&now[i]))));
+                        .insert(n.at, Change::new(Some(&a[j].line()), Some(&n.line())));
+                }
+                None => {
+                    marks.lines.insert(n.at, Change::new(None, Some(&n.line())));
                 }
             }
         }
-        for (j, h) in original.iter().enumerate() {
-            if !matched[j] {
-                marks
-                    .removed
-                    .push((j.min(now.len()), Change::new(Some(&line(h)), None)));
-            }
+        for (j, o) in a.iter().enumerate().filter(|(j, _)| !used[*j]) {
+            let at = b
+                .iter()
+                .zip(&pair)
+                .filter(|(_, p)| p.is_some_and(|p| p > j))
+                .map(|(n, _)| n.at)
+                .min()
+                .unwrap_or(now.len());
+            marks.removed.push((at, Change::new(Some(&o.line()), None)));
         }
+        marks.removed.sort_by_key(|(at, _)| *at);
         marks
     }
 
     /// The text lines `now` against `original` (a line diff): a removed
     /// line followed by an added one is a change, an added line alone an
-    /// addition, a removed line alone a bar before the next line. Too many
-    /// changes to compare marks the whole view.
-    pub fn text_marks(original: &[&str], now: &[&str]) -> Marks {
+    /// addition, a removed line alone a bar before the next line. `None`:
+    /// too many changes to compare line by line.
+    pub fn text_marks(original: &[&str], now: &[&str]) -> Option<Marks> {
         let mut marks = Marks::default();
         if original == now {
-            return marks;
+            return Some(marks);
         }
-        let lines = match line_diff(&original.join("\n"), &now.join("\n")) {
-            Diff::Lines(lines) => lines,
-            Diff::TooDifferent { .. } => {
-                marks.whole = Some(Change {
-                    original: Some("Too many changes to mark line by line".into()),
-                    now: None,
-                });
-                return marks;
-            }
+        let Diff::Lines(lines) = line_diff(&original.join("\n"), &now.join("\n")) else {
+            return None;
         };
-        for run in lines.split(|l| l.op == DiffOp::Same) {
+        let mut k = 0;
+        while k < lines.len() {
+            if lines[k].op == DiffOp::Same {
+                k += 1;
+                continue;
+            }
+            let start = k;
+            while k < lines.len() && lines[k].op != DiffOp::Same {
+                k += 1;
+            }
+            let run = &lines[start..k];
             let removed: Vec<usize> = run.iter().filter_map(|l| l.a).collect();
             let added: Vec<usize> = run.iter().filter_map(|l| l.b).collect();
             // Where a run's removed lines stood in `now`: before the line
             // after the run.
-            let next = run
-                .last()
-                .and_then(|l| lines.iter().position(|x| x == l))
-                .and_then(|at| lines[at + 1..].iter().find_map(|l| l.b))
-                .unwrap_or(now.len());
-            for (k, &b) in added.iter().enumerate() {
-                let was = removed.get(k).and_then(|&a| original.get(a)).copied();
+            let next = lines[k..].iter().find_map(|l| l.b).unwrap_or(now.len());
+            for (i, &b) in added.iter().enumerate() {
+                let was = removed.get(i).and_then(|&a| original.get(a)).copied();
                 marks.lines.insert(b, Change::new(was, now.get(b).copied()));
             }
             for &a in removed.iter().skip(added.len()) {
@@ -2068,19 +2229,7 @@ mod changes {
                 ));
             }
         }
-        marks
-    }
-
-    /// The whole body marked: its original wasn't kept in full (`len`
-    /// bytes now) or isn't text.
-    pub fn whole(why: String) -> Marks {
-        Marks {
-            whole: Some(Change {
-                original: Some(capped(&why)),
-                now: None,
-            }),
-            ..Marks::default()
-        }
+        Some(marks)
     }
 }
 
@@ -2128,8 +2277,8 @@ fn request_change(d: &FlowDetail) -> Option<changes::Change> {
         return None;
     }
     Some(changes::Change::new(
-        Some(first),
-        Some(&format!("{} {} HTTP/1.1", s.method, s.path)),
+        Some(&format!("{method} {target}")),
+        Some(&format!("{} {}", s.method, s.path)),
     ))
 }
 
@@ -3645,6 +3794,7 @@ mod tests {
             headers: vec![h("User-Agent", "AndroidEmulator-test")],
         };
         let original = aemu_core::Original {
+            body_changed: false,
             head: "GET /x?q=1 HTTP/1.1\r\nUser-Agent: device\r\n".into(),
             body: None,
         };
@@ -4274,9 +4424,20 @@ mod tests {
             Some(&changes::Change::new(None, Some("C: 1")))
         );
         assert_eq!(marks.lines.get(&2), None, "B: 2 kept");
+        // `b: 3` came after `B: 2`, the last header now: after the end.
         assert_eq!(
             marks.removed,
-            [(2, changes::Change::new(Some("b: 3"), None))]
+            [(3, changes::Change::new(Some("b: 3"), None))]
+        );
+        // Of two headers of a name, deleting the first marks only it.
+        let first_gone = changes::header_marks(
+            &[h("Set-Cookie", "a=1"), h("Set-Cookie", "b=2")],
+            &[h("Set-Cookie", "b=2")],
+        );
+        assert!(first_gone.lines.is_empty(), "{first_gone:?}");
+        assert_eq!(
+            first_gone.removed,
+            [(0, changes::Change::new(Some("Set-Cookie: a=1"), None))]
         );
         // Drawn: the removed one is a thin bar, the others tinted.
         let lines: Vec<(String, Vec<Hit>)> = ["a: 9", "C: 1", "B: 2"]
@@ -4313,7 +4474,8 @@ mod tests {
 
     #[test]
     fn body_line_change_is_highlighted() {
-        let marks = changes::text_marks(&["{", "  \"a\": 1", "}"], &["{", "  \"a\": 2", "}", "x"]);
+        let marks = changes::text_marks(&["{", "  \"a\": 1", "}"], &["{", "  \"a\": 2", "}", "x"])
+            .expect("compared");
         assert_eq!(
             marks.lines.get(&1),
             Some(&changes::Change::new(
@@ -4327,10 +4489,10 @@ mod tests {
         );
         assert_eq!(marks.lines.len(), 2);
         assert!(marks.removed.is_empty());
-        let gone = changes::text_marks(&["a", "b", "c"], &["a", "c"]);
+        let gone = changes::text_marks(&["a", "b", "c"], &["a", "c"]).expect("compared");
         assert!(gone.lines.is_empty());
         assert_eq!(gone.removed, [(1, changes::Change::new(Some("b"), None))]);
-        assert!(changes::text_marks(&["a"], &["a"]).is_empty());
+        assert!(changes::text_marks(&["a"], &["a"]).is_some_and(|m| m.is_empty()));
     }
 
     #[test]
@@ -4348,25 +4510,237 @@ mod tests {
         assert!(!off.iter().any(|t| t == "User-Agent: device"), "{off:?}");
     }
 
-    #[test]
-    fn capped_original_says_so() {
-        let info = BodyInfo {
-            len: aemu_core::MAX_EDIT_BODY as u64 + 1,
+    /// A body's facts for [`body_changes`]: `len` bytes, all of them
+    /// shown.
+    fn body_info(len: u64) -> BodyInfo {
+        BodyInfo {
+            len,
             truncated: false,
             encoding: None,
             sha256: None,
             decoded: None,
-        };
-        let marks = body_changes(None, None, &info);
-        let why = format!(
-            "Original body not kept in full: {} bytes",
-            aemu_core::MAX_EDIT_BODY + 1
+        }
+    }
+
+    /// A text body as [`body_changes`] reads it.
+    fn text_body(text: &str) -> (BodyView, Vec<(String, Vec<Hit>)>) {
+        let lines = text.split('\n').map(|l| (l.to_string(), vec![])).collect();
+        (BodyView::Text(text.into()), lines)
+    }
+
+    fn side<'a>(b: &'a (BodyView, Vec<(String, Vec<Hit>)>), len: u64) -> BodySide<'a> {
+        BodySide {
+            view: &b.0,
+            lines: &b.1,
+            len,
+        }
+    }
+
+    #[test]
+    fn capped_original_says_so() {
+        // A body over the edit cap can't have been edited: its original
+        // isn't kept and nothing is marked.
+        let big = aemu_core::MAX_EDIT_BODY as u64 + 1;
+        let now = text_body("x");
+        assert!(body_changes(false, None, Some(side(&now, big)), &body_info(big)).is_empty());
+        // A changed body whose original wasn't kept says so, in the
+        // Original slot, with the body as sent in the Now slot.
+        let marks = body_changes(true, None, Some(side(&now, 1)), &body_info(1));
+        let whole = marks.whole.as_ref().expect("the whole body");
+        assert_eq!(whole.original, changes::Slot::Note(ORIGINAL_DROPPED.into()));
+        assert_eq!(whole.now, changes::Slot::Text("x".into()));
+        assert_eq!(marks.line(99), marks.line(0), "every line");
+    }
+
+    #[test]
+    fn head_only_edit_on_large_body_marks_no_body_change() {
+        // Remove HSTS, a header rule or a hand edit of the head: the body
+        // went through as it came, so nothing in it is marked, kept
+        // original or not.
+        let big = aemu_core::MAX_EDIT_BODY as u64 * 2;
+        let now = text_body("a\nb");
+        let info = body_info(big);
+        assert!(body_changes(false, None, Some(side(&now, big)), &info).is_empty());
+        assert!(body_changes(false, None, None, &info).is_empty());
+        let was = text_body("a\nB");
+        assert!(
+            body_changes(
+                false,
+                Some(side(&was, 3)),
+                Some(side(&now, 3)),
+                &body_info(3)
+            )
+            .is_empty()
         );
-        assert_eq!(marks.line(0), Some(&changes::Change::new(Some(&why), None)));
-        assert_eq!(marks.line(99), marks.line(0), "the whole body");
-        // A small body without its original went on as it came.
-        let small = BodyInfo { len: 10, ..info };
-        assert!(body_changes(None, None, &small).is_empty());
+    }
+
+    #[test]
+    fn dropped_original_body_with_a_change_says_so() {
+        let now = text_body("{\"a\": 2}");
+        let marks = body_changes(true, None, Some(side(&now, 8)), &body_info(8));
+        let c = marks.line(0).expect("marked");
+        assert_eq!(c.original, changes::Slot::Note(ORIGINAL_DROPPED.into()));
+        assert_eq!(c.now, changes::Slot::Text("{\"a\": 2}".into()));
+        // Drawn in the hover: the note, then the body as sent.
+        let texts = tip_texts(c);
+        assert_eq!(
+            texts,
+            ["Original:", ORIGINAL_DROPPED, "Now:", "{\"a\": 2}"],
+            "{texts:?}"
+        );
+        // Not read yet: its size, never "(removed)".
+        let unread = body_changes(true, None, None, &body_info(8));
+        assert_eq!(
+            unread.whole.as_ref().map(|c| &c.now),
+            Some(&changes::Slot::Note("8 bytes".into()))
+        );
+    }
+
+    /// The texts [`change_tip`] draws for `c`.
+    fn tip_texts(c: &changes::Change) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let input = table::testing::input((800.0, 600.0), vec![]);
+        let mut output = ctx.run_ui(input, |ui| change_tip(ui, c));
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn whole_body_hover_puts_each_value_in_its_slot() {
+        // Binary on both sides: what each is, by its size.
+        let bin = |len: u64| BodyView::Binary {
+            mime: "application/octet-stream".into(),
+            len,
+            sha256: String::new(),
+            hex: String::new(),
+        };
+        let (was, now) = ((bin(4), vec![]), (bin(6), vec![]));
+        let marks = body_changes(
+            true,
+            Some(side(&was, 4)),
+            Some(side(&now, 6)),
+            &body_info(6),
+        );
+        let c = marks.whole.as_ref().expect("the whole body");
+        assert_eq!(c.original, changes::Slot::Note("Binary, 4 bytes".into()));
+        assert_eq!(c.now, changes::Slot::Note("Binary, 6 bytes".into()));
+        let texts = tip_texts(c);
+        assert_eq!(
+            texts,
+            ["Original:", "Binary, 4 bytes", "Now:", "Binary, 6 bytes"]
+        );
+        // Text that became binary: the text, then what the body is now.
+        let text = text_body("hello");
+        let marks = body_changes(
+            true,
+            Some(side(&text, 5)),
+            Some(side(&now, 6)),
+            &body_info(6),
+        );
+        let c = marks.whole.as_ref().expect("the whole body");
+        assert_eq!(c.original, changes::Slot::Text("hello".into()));
+        assert_eq!(c.now, changes::Slot::Note("Binary, 6 bytes".into()));
+        // Too different to compare line by line: the note, then the body.
+        let many: String = (0..aemu_core::MAX_DIFF_LINES + 1)
+            .map(|i| format!("{i}\n"))
+            .collect();
+        let (a, b) = (text_body(&many), text_body("short"));
+        let marks = body_changes(true, Some(side(&a, 9)), Some(side(&b, 5)), &body_info(5));
+        let c = marks.whole.as_ref().expect("the whole body");
+        assert_eq!(
+            c.original,
+            changes::Slot::Note(changes::TOO_DIFFERENT.into())
+        );
+        assert_eq!(c.now, changes::Slot::Text("short".into()));
+        // "(removed)" only when the body is empty now.
+        let empty = text_body("");
+        let marks = body_changes(
+            true,
+            Some(side(&was, 4)),
+            Some(side(&empty, 0)),
+            &body_info(0),
+        );
+        let tip = tip_texts(marks.line(0).expect("marked"));
+        assert_eq!(tip, ["Original:", "Binary, 4 bytes", "Now:", "(removed)"]);
+    }
+
+    #[test]
+    fn proxy_normalisation_is_not_shown_as_an_edit() {
+        let original = [
+            h("Host", "a.test"),
+            h("Connection", "Keep-Alive"),
+            h("Keep-Alive", "timeout=5"),
+            h("Proxy-Connection", "keep-alive"),
+            h("TE", "trailers"),
+            h("Transfer-Encoding", "chunked"),
+            h("Upgrade", "h2c"),
+            h("Trailer", "x-checksum"),
+            h("User-Agent", "device"),
+        ];
+        // Only framing differs: nothing is marked.
+        let framed = [
+            h("host", "a.test"),
+            h("User-Agent", "device"),
+            h("content-length", "12"),
+        ];
+        assert!(changes::header_marks(&original, &framed).is_empty());
+        // A real edit next to it: only that header.
+        let edited = [
+            h("host", "a.test"),
+            h("User-Agent", "mine"),
+            h("content-length", "12"),
+        ];
+        let marks = changes::header_marks(&original, &edited);
+        assert_eq!(marks.lines.keys().copied().collect::<Vec<_>>(), [1]);
+        assert!(marks.removed.is_empty(), "{marks:?}");
+    }
+
+    #[test]
+    fn split_cookie_join_is_not_an_edit() {
+        let split = [h("cookie", "a=1"), h("x", "y"), h("cookie", "b=2")];
+        let joined = [h("cookie", "a=1; b=2"), h("x", "y")];
+        assert!(changes::header_marks(&split, &joined).is_empty());
+        assert!(changes::header_marks(&joined, &split).is_empty());
+        // A changed crumb is one change of the joined cookie.
+        let marks = changes::header_marks(&split, &[h("cookie", "a=1; b=3"), h("x", "y")]);
+        assert_eq!(
+            marks.lines.get(&0),
+            Some(&changes::Change::new(
+                Some("cookie: a=1; b=2"),
+                Some("cookie: a=1; b=3")
+            ))
+        );
+        assert_eq!(marks.lines.len(), 1);
+        assert!(marks.removed.is_empty());
+    }
+
+    #[test]
+    fn non_utf8_unchanged_value_is_not_marked() {
+        // The original head keeps an invalid byte as U+FFFD; the wire
+        // version has the byte itself.
+        let wire = Header {
+            name: "X-Raw".into(),
+            value: b"a\xffb".to_vec(),
+        };
+        let kept = Header {
+            name: "X-Raw".into(),
+            value: String::from_utf8_lossy(&wire.value).as_bytes().to_vec(),
+        };
+        let (kept_one, wire_one) = (std::slice::from_ref(&kept), std::slice::from_ref(&wire));
+        assert!(changes::header_marks(kept_one, wire_one).is_empty());
+        assert!(changes::header_marks(wire_one, wire_one).is_empty());
+        let other = Header {
+            name: "X-Raw".into(),
+            value: b"a\xfec".to_vec(),
+        };
+        assert_eq!(changes::header_marks(&[kept], &[other]).lines.len(), 1);
     }
 
     #[test]
@@ -4377,12 +4751,8 @@ mod tests {
         assert!(c.ends_with("… (cut)"));
         assert!(c.len() <= changes::HOVER_CAP + "… (cut)".len());
         let ch = changes::Change::new(Some(&long), Some("ok\nnext"));
-        assert!(
-            ch.original
-                .as_deref()
-                .is_some_and(|o| o.ends_with("… (cut)"))
-        );
-        assert!(!ch.now.as_deref().unwrap_or_default().contains('\n'));
+        assert!(ch.original.text().is_some_and(|o| o.ends_with("… (cut)")));
+        assert!(ch.now.text().is_some_and(|n| !n.contains('\n')));
         // Multi-byte characters are never split.
         let wide = "é".repeat(3000);
         assert!(changes::capped(&wide).ends_with("… (cut)"));
@@ -4412,7 +4782,7 @@ mod tests {
             &[],
         );
         let c = request_change(&s.detail(id).expect("flow")).expect("marked");
-        assert_eq!(c.original.as_deref(), Some("GET /x?q=1 HTTP/1.1"));
-        assert_eq!(c.now.as_deref(), Some("POST /y HTTP/1.1"));
+        assert_eq!(c.original.text(), Some("GET /x?q=1"));
+        assert_eq!(c.now.text(), Some("POST /y"));
     }
 }
