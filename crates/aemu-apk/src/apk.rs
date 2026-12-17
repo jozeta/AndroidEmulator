@@ -368,7 +368,7 @@ fn part_name(name: &str) -> &'static str {
 
 /// An entry name for a text: control, bidi and invisible characters shown
 /// as `\u{…}`, cut to a few hundred characters.
-fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     let mut out = String::new();
     for (i, c) in name.chars().enumerate() {
         if i == MAX_QUOTED_NAME {

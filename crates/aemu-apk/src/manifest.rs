@@ -128,7 +128,7 @@ impl ProtectionBase {
     /// How much a level protects, for picking the weakest: normal (and an
     /// unknown base, which grants like normal here) below dangerous below
     /// internal below the signature levels.
-    fn rank(self) -> u8 {
+    pub(crate) fn rank(self) -> u8 {
         match self {
             ProtectionBase::Normal | ProtectionBase::Unknown => 0,
             ProtectionBase::Dangerous => 1,

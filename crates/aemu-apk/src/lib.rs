@@ -1,6 +1,7 @@
 //! APK analysis: the binary XML (AXML) of `AndroidManifest.xml` and its
-//! string pool, `resources.arsc`, the manifest model and the network
-//! security config. UI-free. Every byte comes from an untrusted APK: reads go
+//! string pool, `resources.arsc`, the manifest model, the network
+//! security config, permission classes (with the vendored AOSP platform
+//! permission table) and the app report. UI-free. Every byte comes from an untrusted APK: reads go
 //! through the bounds-checked `Reader`, every count is checked against the
 //! bytes left (and a cap) before allocating, the element tree is built with an
 //! explicit stack, strings are cut and decoded lossily, and nothing here logs.
@@ -16,6 +17,9 @@ mod axml;
 mod bytes;
 mod manifest;
 mod nsc;
+mod permissions;
+mod permtable;
+mod report;
 mod resolve;
 mod strings;
 #[cfg(test)]
@@ -33,6 +37,15 @@ pub use manifest::{
 pub use nsc::{
     DomainConfig, DomainRules, MAX_DOMAIN_CONFIGS, MAX_DOMAINS_PER_CONFIG, MAX_HOST_LEN,
     NetworkSecurityConfig, PinSet, parse_nsc,
+};
+pub use permissions::{
+    ClassifiedPermission, FLAG_PRIVILEGED, PermissionClass, classify, classify_permissions,
+    platform_protection,
+};
+pub use report::{
+    AppReport, ExportedComponent, MAX_MANIFEST_TEXT, NOTE_BACKUP, NOTE_CLEARTEXT,
+    NOTE_CLEARTEXT_SOME, NOTE_DEBUGGABLE, NOTE_INCOMPLETE, NOTE_NSC_DIFFERS, NOTE_NSC_UNREADABLE,
+    NOTE_UNKNOWN_PERMISSION, NOTE_USER_TRUST, Note, NoteLevel, analyze_apks,
 };
 
 /// Most strings one string pool may hold.

@@ -12,6 +12,8 @@ flate2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# Only the ignored test that regenerates `permtable.rs` reads XML with it.
+quick-xml = { workspace = true }
 tempfile = { workspace = true }
 # Test APKs are built with `zip::ZipWriter`; reading never uses `zip`.
 zip = { workspace = true }
